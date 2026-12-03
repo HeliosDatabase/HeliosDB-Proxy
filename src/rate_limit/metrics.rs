@@ -8,9 +8,82 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use parking_lot::RwLock;
 
 use super::limiter::{LimiterKey, RateLimitResult};
+
+/// What became of one request at the limiter, the `decision` label of
+/// `heliosdb_proxy_rate_limit_decisions_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionKind {
+    /// Admitted at once.
+    Allowed,
+    /// Admitted after waiting its turn in the bucket's queue.
+    Queued,
+    /// Admitted after throttle delays.
+    Throttled,
+    /// Admitted over the limit with a warning (`ExceededAction::Warn`).
+    Warned,
+    /// Refused: over the limit, its queue full, or no token within the
+    /// longest wait.
+    Refused,
+    /// A message continuing an admitted request that waited for its token
+    /// (never refused).
+    Paced,
+    /// Cancelled by its client (a CancelRequest) while it waited for its
+    /// token: neither admitted nor refused.
+    Cancelled,
+}
+
+impl DecisionKind {
+    /// Every kind, in label order.
+    pub const ALL: [DecisionKind; 7] = [
+        DecisionKind::Allowed,
+        DecisionKind::Queued,
+        DecisionKind::Throttled,
+        DecisionKind::Warned,
+        DecisionKind::Refused,
+        DecisionKind::Paced,
+        DecisionKind::Cancelled,
+    ];
+
+    /// The metric label.
+    pub fn label(self) -> &'static str {
+        match self {
+            DecisionKind::Allowed => "allowed",
+            DecisionKind::Queued => "queued",
+            DecisionKind::Throttled => "throttled",
+            DecisionKind::Warned => "warned",
+            DecisionKind::Refused => "refused",
+            DecisionKind::Paced => "paced",
+            DecisionKind::Cancelled => "cancelled",
+        }
+    }
+
+    fn of(result: &RateLimitResult) -> Self {
+        match result {
+            RateLimitResult::Allowed => DecisionKind::Allowed,
+            RateLimitResult::Queued(_) => DecisionKind::Queued,
+            RateLimitResult::Throttled(_) => DecisionKind::Throttled,
+            RateLimitResult::Warned(_) => DecisionKind::Warned,
+            RateLimitResult::Denied(_) => DecisionKind::Refused,
+        }
+    }
+
+    /// Whether the request went on to run (`None`: cancelled, neither).
+    fn admitted(self) -> Option<bool> {
+        match self {
+            DecisionKind::Refused => Some(false),
+            DecisionKind::Cancelled => None,
+            _ => Some(true),
+        }
+    }
+}
+
+/// Decision times in power-of-two microsecond buckets (bucket `i` holds
+/// times below `2^i` us, the last one everything longer): a lock-free
+/// record on the per-request path, where a shared vector of samples used
+/// to take a global write lock per decision.
+const TIMING_BUCKETS: usize = 24;
 
 /// Rate limit metrics collector
 pub struct RateLimitMetrics {
@@ -32,17 +105,23 @@ pub struct RateLimitMetrics {
     /// Requests denied
     denied: AtomicU64,
 
+    /// Continuation messages paced (waited for their token)
+    paced: AtomicU64,
+
+    /// Requests cancelled while they waited for a token
+    cancelled: AtomicU64,
+
     /// Per-key statistics, indexed by the key's rendered `Display` form.
     /// Keyed by `Arc<str>` (not `String`) so the per-query path can hand over
-    /// the caller's already-rendered key: a hit borrows it as `&str` and a
-    /// miss clones the `Arc`, so no key is ever formatted per request.
+    /// the caller's already-rendered key or `&str`: a hit borrows `&str` with
+    /// zero allocation.
     key_stats: DashMap<Arc<str>, KeyStats>,
 
-    /// Decision timing (microseconds)
-    decision_times_us: RwLock<Vec<u64>>,
+    /// Decision times, power-of-two microsecond buckets.
+    timing_buckets: [AtomicU64; TIMING_BUCKETS],
 
-    /// Maximum timing samples
-    max_timing_samples: usize,
+    /// Sum of decision times in microseconds.
+    timing_sum_us: AtomicU64,
 
     /// Start time
     started_at: Instant,
@@ -58,96 +137,113 @@ impl RateLimitMetrics {
             throttled: AtomicU64::new(0),
             warned: AtomicU64::new(0),
             denied: AtomicU64::new(0),
+            paced: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
             key_stats: DashMap::new(),
-            decision_times_us: RwLock::new(Vec::with_capacity(1000)),
-            max_timing_samples: 1000,
+            timing_buckets: Default::default(),
+            timing_sum_us: AtomicU64::new(0),
             started_at: Instant::now(),
         }
     }
 
     /// Record a rate limit decision, rendering the key's `Display` form.
-    ///
-    /// Prefer [`record_decision_keyed`](Self::record_decision_keyed) on hot
-    /// paths, which reuses an already-rendered key.
     pub fn record_decision(&self, key: &LimiterKey, result: &RateLimitResult, elapsed: Duration) {
         let key_str = key.to_string();
-        self.record_totals(result);
-        self.touch_key_stats(&key_str, || Arc::from(key_str.as_str()), result);
-        self.record_timing(elapsed);
+        self.record_kind_str(&key_str, DecisionKind::of(result), elapsed);
     }
 
     /// Record a rate limit decision for a key whose `Display` form was
-    /// rendered once (see `CachedLimiterKey`). Identical bookkeeping to
-    /// [`record_decision`](Self::record_decision) with no per-call formatting.
+    /// rendered once (see `CachedLimiterKey`).
     pub fn record_decision_keyed(
         &self,
         key: &Arc<str>,
         result: &RateLimitResult,
         elapsed: Duration,
     ) {
-        self.record_totals(result);
-        self.touch_key_stats(key, || Arc::clone(key), result);
+        self.record_kind(key, DecisionKind::of(result), elapsed);
+    }
+
+    /// Record a decision of `kind` for the key rendered as `key`; `elapsed`
+    /// is the time the decision took (not a wait).
+    pub fn record_kind(&self, key: &Arc<str>, kind: DecisionKind, elapsed: Duration) {
+        self.record_totals(kind);
+        self.touch_key_stats(key, || Arc::clone(key), kind);
+        self.record_timing(elapsed);
+    }
+
+    /// Record a decision of `kind` for a borrowed `&str` key without
+    /// allocating an `Arc<str>` on existing-key hits.
+    pub fn record_kind_str(&self, key: &str, kind: DecisionKind, elapsed: Duration) {
+        self.record_totals(kind);
+        self.touch_key_stats(key, || Arc::from(key), kind);
         self.record_timing(elapsed);
     }
 
     /// Bump the aggregate counters for a decision.
-    fn record_totals(&self, result: &RateLimitResult) {
+    fn record_totals(&self, kind: DecisionKind) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.counter(kind).fetch_add(1, Ordering::Relaxed);
+    }
 
-        match result {
-            RateLimitResult::Allowed => {
-                self.allowed.fetch_add(1, Ordering::Relaxed);
-            }
-            RateLimitResult::Queued(_) => {
-                self.queued.fetch_add(1, Ordering::Relaxed);
-            }
-            RateLimitResult::Throttled(_) => {
-                self.throttled.fetch_add(1, Ordering::Relaxed);
-            }
-            RateLimitResult::Warned(_) => {
-                self.warned.fetch_add(1, Ordering::Relaxed);
-            }
-            RateLimitResult::Denied(_) => {
-                self.denied.fetch_add(1, Ordering::Relaxed);
-            }
+    fn counter(&self, kind: DecisionKind) -> &AtomicU64 {
+        match kind {
+            DecisionKind::Allowed => &self.allowed,
+            DecisionKind::Queued => &self.queued,
+            DecisionKind::Throttled => &self.throttled,
+            DecisionKind::Warned => &self.warned,
+            DecisionKind::Refused => &self.denied,
+            DecisionKind::Paced => &self.paced,
+            DecisionKind::Cancelled => &self.cancelled,
         }
+    }
+
+    /// Decisions of `kind` so far.
+    pub fn decisions(&self, kind: DecisionKind) -> u64 {
+        self.counter(kind).load(Ordering::Relaxed)
     }
 
     /// Record a decision against the per-key stats. The owned key is only
     /// materialized when the entry has to be created.
-    fn touch_key_stats(
-        &self,
-        key: &str,
-        owned: impl FnOnce() -> Arc<str>,
-        result: &RateLimitResult,
-    ) {
-        // A shard *read* guard is enough here, unlike the limiter's bucket
-        // maps: `KeyStats::record` only does atomic fetch_add/store, so two
-        // threads recording the same key concurrently cannot lose an update.
+    fn touch_key_stats(&self, key: &str, owned: impl FnOnce() -> Arc<str>, kind: DecisionKind) {
         if let Some(stats) = self.key_stats.get(key) {
-            stats.record(result);
+            stats.record(kind);
             return;
         }
 
         self.key_stats
             .entry(owned())
-            .and_modify(|stats| stats.record(result))
+            .and_modify(|stats| stats.record(kind))
             .or_insert_with(|| {
                 let stats = KeyStats::new();
-                stats.record(result);
+                stats.record(kind);
                 stats
             });
     }
 
-    /// Record timing sample
+    /// Record a decision time: one relaxed add into its power-of-two
+    /// bucket and one into the sum.
     fn record_timing(&self, elapsed: Duration) {
-        let us = elapsed.as_micros() as u64;
-        let mut times = self.decision_times_us.write();
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let bucket = ((u64::BITS - us.leading_zeros()) as usize).min(TIMING_BUCKETS - 1);
+        self.timing_buckets[bucket].fetch_add(1, Ordering::Relaxed);
+        self.timing_sum_us.fetch_add(us, Ordering::Relaxed);
+    }
 
-        if times.len() >= self.max_timing_samples {
-            times.drain(0..self.max_timing_samples / 2);
+    /// The upper bound (us) of the bucket holding the `q` quantile of `total`
+    /// samples (0 without samples).
+    fn timing_quantile(counts: &[u64; TIMING_BUCKETS], total: u64, q: f64) -> u64 {
+        if total == 0 {
+            return 0;
         }
-        times.push(us);
+        let rank = ((total as f64) * q).ceil().max(1.0) as u64;
+        let mut seen = 0;
+        for (i, n) in counts.iter().enumerate() {
+            seen += n;
+            if seen >= rank {
+                return if i == 0 { 0 } else { 1u64 << i };
+            }
+        }
+        1u64 << (TIMING_BUCKETS - 1)
     }
 
     /// Reset stats for a key
@@ -160,6 +256,11 @@ impl RateLimitMetrics {
     /// evicted as idle).
     pub fn forget_key(&self, key: &str) {
         self.key_stats.remove(key);
+    }
+
+    /// The statistics of the key rendered as `key`, if it has any.
+    pub fn get_stats_for(&self, key: &str) -> Option<KeyStatsSnapshot> {
+        self.key_stats.get(key).map(|stats| stats.snapshot())
     }
 
     /// Keys with statistics.
@@ -175,27 +276,20 @@ impl RateLimitMetrics {
         let throttled = self.throttled.load(Ordering::Relaxed);
         let warned = self.warned.load(Ordering::Relaxed);
         let denied = self.denied.load(Ordering::Relaxed);
+        let paced = self.paced.load(Ordering::Relaxed);
+        let cancelled = self.cancelled.load(Ordering::Relaxed);
 
-        // Calculate timing stats
-        let times = self.decision_times_us.read();
-        let (avg_time_us, p50_time_us, p99_time_us) = if times.is_empty() {
-            (0, 0, 0)
-        } else {
-            let mut sorted = times.clone();
-            sorted.sort_unstable();
+        let counts: [u64; TIMING_BUCKETS] =
+            std::array::from_fn(|i| self.timing_buckets[i].load(Ordering::Relaxed));
+        let samples: u64 = counts.iter().sum();
+        let avg_time_us = self
+            .timing_sum_us
+            .load(Ordering::Relaxed)
+            .checked_div(samples)
+            .unwrap_or(0);
+        let p50_time_us = Self::timing_quantile(&counts, samples, 0.50);
+        let p99_time_us = Self::timing_quantile(&counts, samples, 0.99);
 
-            let avg = sorted.iter().sum::<u64>() / sorted.len() as u64;
-            let p50 = sorted[sorted.len() / 2];
-            let p99_idx = ((sorted.len() as f64) * 0.99) as usize;
-            let p99 = sorted
-                .get(p99_idx)
-                .copied()
-                .unwrap_or(sorted[sorted.len() - 1]);
-
-            (avg, p50, p99)
-        };
-
-        // Collect per-key stats
         let key_stats: HashMap<_, _> = self
             .key_stats
             .iter()
@@ -209,6 +303,8 @@ impl RateLimitMetrics {
             throttled,
             warned,
             denied,
+            paced,
+            cancelled,
             avg_decision_time_us: avg_time_us,
             p50_decision_time_us: p50_time_us,
             p99_decision_time_us: p99_time_us,
@@ -222,9 +318,11 @@ impl RateLimitMetrics {
         self.total_requests.load(Ordering::Relaxed)
     }
 
-    /// Get allowed count
+    /// Get allowed count (immediate admissions plus paced continuations,
+    /// preserving the `v3.1.0` contract; use [`Self::decisions`] for per-kind
+    /// breakdown).
     pub fn allowed(&self) -> u64 {
-        self.allowed.load(Ordering::Relaxed)
+        self.allowed.load(Ordering::Relaxed) + self.paced.load(Ordering::Relaxed)
     }
 
     /// Get denied count
@@ -257,8 +355,13 @@ impl RateLimitMetrics {
         self.throttled.store(0, Ordering::Relaxed);
         self.warned.store(0, Ordering::Relaxed);
         self.denied.store(0, Ordering::Relaxed);
+        self.paced.store(0, Ordering::Relaxed);
+        self.cancelled.store(0, Ordering::Relaxed);
         self.key_stats.clear();
-        self.decision_times_us.write().clear();
+        self.timing_buckets
+            .iter()
+            .for_each(|b| b.store(0, Ordering::Relaxed));
+        self.timing_sum_us.store(0, Ordering::Relaxed);
     }
 }
 
@@ -283,19 +386,10 @@ impl std::fmt::Debug for RateLimitMetrics {
 
 /// Per-key statistics
 pub struct KeyStats {
-    /// Total requests for this key
     total: AtomicU64,
-
-    /// Allowed requests
     allowed: AtomicU64,
-
-    /// Denied requests
     denied: AtomicU64,
-
-    /// Last request time (nanos since epoch)
     last_request_ns: AtomicU64,
-
-    /// Epoch for time calculations
     epoch: Instant,
 }
 
@@ -310,19 +404,17 @@ impl KeyStats {
         }
     }
 
-    fn record(&self, result: &RateLimitResult) {
+    fn record(&self, kind: DecisionKind) {
         self.total.fetch_add(1, Ordering::Relaxed);
 
-        match result {
-            RateLimitResult::Allowed
-            | RateLimitResult::Queued(_)
-            | RateLimitResult::Throttled(_)
-            | RateLimitResult::Warned(_) => {
+        match kind.admitted() {
+            Some(true) => {
                 self.allowed.fetch_add(1, Ordering::Relaxed);
             }
-            RateLimitResult::Denied(_) => {
+            Some(false) => {
                 self.denied.fetch_add(1, Ordering::Relaxed);
             }
+            None => {}
         }
 
         self.last_request_ns
@@ -331,11 +423,11 @@ impl KeyStats {
 
     fn snapshot(&self) -> KeyStatsSnapshot {
         let last_ns = self.last_request_ns.load(Ordering::Relaxed);
-        let last_request = if last_ns > 0 {
-            Some(Duration::from_nanos(last_ns))
-        } else {
-            None
-        };
+        let last_request = (last_ns > 0).then(|| {
+            self.epoch
+                .elapsed()
+                .saturating_sub(Duration::from_nanos(last_ns))
+        });
 
         KeyStatsSnapshot {
             total: self.total.load(Ordering::Relaxed),
@@ -347,7 +439,7 @@ impl KeyStats {
 }
 
 /// Snapshot of per-key statistics
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct KeyStatsSnapshot {
     /// Total requests
     pub total: u64,
@@ -383,7 +475,7 @@ impl KeyStatsSnapshot {
 }
 
 /// Overall rate limit statistics snapshot
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RateLimitStats {
     /// Total requests checked
     pub total_requests: u64,
@@ -402,6 +494,12 @@ pub struct RateLimitStats {
 
     /// Requests denied
     pub denied: u64,
+
+    /// Continuation messages paced
+    pub paced: u64,
+
+    /// Requests cancelled while they waited for a token
+    pub cancelled: u64,
 
     /// Average decision time (microseconds)
     pub avg_decision_time_us: u64,
@@ -569,7 +667,6 @@ mod tests {
         let metrics = RateLimitMetrics::new();
         let key = LimiterKey::User("test".to_string());
 
-        // 3 allowed, 2 denied = 40% denial rate
         for _ in 0..3 {
             metrics.record_decision(&key, &RateLimitResult::Allowed, Duration::from_micros(10));
         }
@@ -648,9 +745,6 @@ mod tests {
         assert!(stats.key_stats.contains_key("user:user2"));
     }
 
-    /// `record_decision_keyed` (the per-query path, which passes an
-    /// already-rendered `Arc<str>`) must land in the same per-key bucket as
-    /// `record_decision` (which formats the key) and produce identical totals.
     #[test]
     fn test_record_decision_keyed_matches_formatted_path() {
         let metrics = RateLimitMetrics::new();
@@ -673,11 +767,7 @@ mod tests {
         assert_eq!(stats.total_requests, 3);
         assert_eq!(stats.allowed, 2);
         assert_eq!(stats.warned, 1);
-        assert_eq!(
-            stats.key_stats.len(),
-            1,
-            "the rendered key must not create a second bucket"
-        );
+        assert_eq!(stats.key_stats.len(), 1);
 
         let per_key = stats.key_stats.get("user:cached").unwrap();
         assert_eq!(per_key.total, 3);
@@ -685,8 +775,6 @@ mod tests {
         assert_eq!(per_key.denied, 0);
     }
 
-    /// `reset_key` still finds an entry that was written through the keyed
-    /// (`Arc<str>`) path — the map is looked up by borrowed `&str`.
     #[test]
     fn test_reset_key_clears_keyed_entry() {
         let metrics = RateLimitMetrics::new();
@@ -713,6 +801,8 @@ mod tests {
             throttled: 5,
             warned: 5,
             denied: 5,
+            paced: 0,
+            cancelled: 0,
             avg_decision_time_us: 50,
             p50_decision_time_us: 45,
             p99_decision_time_us: 100,
@@ -766,6 +856,8 @@ mod tests {
             throttled: 0,
             warned: 0,
             denied: 160,
+            paced: 0,
+            cancelled: 0,
             avg_decision_time_us: 50,
             p50_decision_time_us: 45,
             p99_decision_time_us: 100,
@@ -773,11 +865,9 @@ mod tests {
             uptime_secs: 60,
         };
 
-        // Top denied should be "high" (50% denial rate)
         let top_denied = stats.top_denied_keys(1);
         assert_eq!(top_denied[0].0, "user:high");
 
-        // Top requests should be "most" (1000 requests)
         let top_requests = stats.top_request_keys(1);
         assert_eq!(top_requests[0].0, "user:most");
     }

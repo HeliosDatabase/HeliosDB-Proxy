@@ -125,7 +125,13 @@ impl<'a> StmtFacts<'a> {
 
     /// The statement text the facts describe — so a gate that also needs the
     /// SQL itself does not re-walk the payload for its own copy.
-    #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+    #[cfg(any(
+        feature = "pool-modes",
+        feature = "query-cache",
+        feature = "edge-proxy",
+        feature = "query-analytics",
+        feature = "rate-limiting"
+    ))]
     pub(super) fn sql(&self) -> &'a str {
         self.sql
     }
@@ -196,5 +202,234 @@ impl<'a> StmtFacts<'a> {
         Self::memo(&mut self.standby_read, self.sql, |sql| {
             ProxyServer::standby_safe_read(sql, policy)
         })
+    }
+}
+
+/// Memoized lexical facts for an extended-protocol prepared statement
+/// (named in `stmt_registry`, or the session's current unnamed statement).
+///
+/// Built once per `Parse` definition and shared behind an `Arc`, so repeated
+/// `Bind`s never re-parse `Parse` wire frames or re-scan stored SQL text for
+/// `tr_bound`, `session_bound`, advisory-lock tracking, write routing, or
+/// standby-read eligibility. Each `OnceLock` cell is populated lazily on first
+/// ask so unused features/gates still pay zero work.
+#[derive(Debug)]
+pub(super) struct PreparedStmtFacts {
+    /// Raw SQL bytes from the `Parse` payload when not valid UTF-8 (e.g. LATIN1),
+    /// retained so byte-level classifiers (`tr_bound`, `takes_session_lock`) still
+    /// classify accurately.
+    raw_non_utf8: Option<Box<[u8]>>,
+    /// Valid UTF-8 SQL text (`""` when `!is_utf8`).
+    sql: Box<str>,
+    is_utf8: bool,
+    is_set_like: std::sync::OnceLock<bool>,
+    is_write: std::sync::OnceLock<bool>,
+    tr_bound: std::sync::OnceLock<super::ext_set::Bound>,
+    session_bound_effect: std::sync::OnceLock<super::session_bound::Effect>,
+    takes_advisory_lock: std::sync::OnceLock<bool>,
+    releases_session_locks: std::sync::OnceLock<bool>,
+    prepares: std::sync::OnceLock<bool>,
+    standby_read: std::sync::OnceLock<bool>,
+}
+
+impl PreparedStmtFacts {
+    /// Build a memoized facts handle from a `Parse` message payload
+    /// (`stmt_name\0 query\0 param_count ...`).
+    pub(super) fn from_parse_payload(payload: &[u8]) -> Arc<Self> {
+        match ProxyServer::parse_payload_sql_bytes(payload) {
+            Some(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => Self::from_sql(text),
+                Err(_) => Arc::new(Self {
+                    raw_non_utf8: Some(bytes.into()),
+                    sql: "".into(),
+                    is_utf8: false,
+                    is_set_like: std::sync::OnceLock::new(),
+                    is_write: std::sync::OnceLock::new(),
+                    tr_bound: std::sync::OnceLock::new(),
+                    session_bound_effect: std::sync::OnceLock::new(),
+                    takes_advisory_lock: std::sync::OnceLock::new(),
+                    releases_session_locks: std::sync::OnceLock::new(),
+                    prepares: std::sync::OnceLock::new(),
+                    standby_read: std::sync::OnceLock::new(),
+                }),
+            },
+            None => Arc::new(Self {
+                raw_non_utf8: None,
+                sql: "".into(),
+                is_utf8: false,
+                is_set_like: std::sync::OnceLock::new(),
+                is_write: std::sync::OnceLock::new(),
+                tr_bound: std::sync::OnceLock::new(),
+                session_bound_effect: std::sync::OnceLock::new(),
+                takes_advisory_lock: std::sync::OnceLock::new(),
+                releases_session_locks: std::sync::OnceLock::new(),
+                prepares: std::sync::OnceLock::new(),
+                standby_read: std::sync::OnceLock::new(),
+            }),
+        }
+    }
+
+    /// Build a memoized facts handle from valid UTF-8 SQL text.
+    pub(super) fn from_sql(sql: &str) -> Arc<Self> {
+        Arc::new(Self {
+            raw_non_utf8: None,
+            sql: sql.into(),
+            is_utf8: true,
+            is_set_like: std::sync::OnceLock::new(),
+            is_write: std::sync::OnceLock::new(),
+            tr_bound: std::sync::OnceLock::new(),
+            session_bound_effect: std::sync::OnceLock::new(),
+            takes_advisory_lock: std::sync::OnceLock::new(),
+            releases_session_locks: std::sync::OnceLock::new(),
+            prepares: std::sync::OnceLock::new(),
+            standby_read: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Valid UTF-8 SQL text, or `None` when the `Parse` payload was non-UTF-8
+    /// or structurally truncated.
+    #[inline]
+    pub(super) fn sql(&self) -> Option<&str> {
+        self.is_utf8.then_some(&self.sql)
+    }
+
+    fn raw_bytes(&self) -> Option<&[u8]> {
+        if self.is_utf8 {
+            Some(self.sql.as_bytes())
+        } else {
+            self.raw_non_utf8.as_deref()
+        }
+    }
+
+    /// Whether the statement leads with `SET`, `RESET` or `DISCARD` (comments aside).
+    pub(super) fn is_set_like(&self) -> bool {
+        *self.is_set_like.get_or_init(|| {
+            self.raw_bytes()
+                .is_some_and(ProxyServer::tr_is_set_like_bytes)
+        })
+    }
+
+    /// Routing-level write / transaction-control / `SET` classification,
+    /// looking past leading SQL comments so comment tags never mask a write verb.
+    pub(super) fn is_write(&self) -> bool {
+        *self.is_write.get_or_init(|| {
+            if self.is_utf8 {
+                let core = crate::protocol::skip_leading_comments(&self.sql);
+                ProxyServer::is_write_query(core)
+                    || crate::protocol::leads_with_keyword(core.as_bytes(), "MERGE")
+                    || crate::protocol::leads_with_keyword(core.as_bytes(), "CALL")
+                    || crate::protocol::leads_with_keyword(core.as_bytes(), "DO")
+            } else if let Some(raw) = self.raw_non_utf8.as_deref() {
+                let lossy = String::from_utf8_lossy(raw);
+                let core = crate::protocol::skip_leading_comments(&lossy);
+                ProxyServer::is_write_query(core)
+                    || crate::protocol::leads_with_keyword(core.as_bytes(), "MERGE")
+                    || crate::protocol::leads_with_keyword(core.as_bytes(), "CALL")
+                    || crate::protocol::leads_with_keyword(core.as_bytes(), "DO")
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Extended-protocol `ext_set::Bound` classification, computed at most once
+    /// per prepared statement instead of re-scanning wire bytes on every `Bind`.
+    pub(super) fn tr_bound(&self) -> &super::ext_set::Bound {
+        self.tr_bound.get_or_init(|| match self.raw_bytes() {
+            Some(bytes) => ProxyServer::tr_bound(bytes),
+            None => super::ext_set::Bound::Unknown,
+        })
+    }
+
+    /// Effect on session-bound state (`TEMP_OBJECTS`, `HELD_CURSOR`, etc.).
+    pub(super) fn session_bound_effect(&self) -> super::session_bound::Effect {
+        *self.session_bound_effect.get_or_init(|| {
+            if self.is_utf8 {
+                super::session_bound::text_effect(&self.sql)
+            } else {
+                super::session_bound::Effect::default()
+            }
+        })
+    }
+
+    /// Whether executing this statement may acquire a session-level advisory lock.
+    pub(super) fn takes_advisory_lock(&self) -> bool {
+        *self.takes_advisory_lock.get_or_init(|| {
+            self.raw_bytes()
+                .is_some_and(ProxyServer::takes_session_lock)
+        })
+    }
+
+    /// Whether a successful execution of this statement releases all
+    /// session-level advisory locks (`pg_advisory_unlock_all()`, `DISCARD ALL`).
+    pub(super) fn releases_session_locks(&self) -> bool {
+        *self
+            .releases_session_locks
+            .get_or_init(|| self.is_utf8 && ProxyServer::releases_session_locks(&self.sql))
+    }
+
+    /// Whether executing this statement may modify SQL `PREPARE` state.
+    pub(super) fn prepares(&self) -> bool {
+        *self
+            .prepares
+            .get_or_init(|| self.is_utf8 && super::sql_prepared::may_change(&self.sql))
+    }
+
+    /// Whether executing this statement is a standby-safe read under `policy`.
+    pub(super) fn standby_read(&self, policy: &TrReadPolicy) -> bool {
+        *self
+            .standby_read
+            .get_or_init(|| self.is_utf8 && ProxyServer::standby_safe_read(&self.sql, policy))
+    }
+}
+
+#[cfg(test)]
+mod prepared_facts_tests {
+    use super::*;
+
+    fn parse_payload(name: &str, sql: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(sql.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    #[test]
+    fn prepared_stmt_facts_memoizes_write_lock_unlock_and_tr_bound() {
+        let unlock = PreparedStmtFacts::from_parse_payload(&parse_payload(
+            "",
+            "SELECT pg_advisory_unlock_all()",
+        ));
+        assert_eq!(unlock.sql(), Some("SELECT pg_advisory_unlock_all()"));
+        assert!(!unlock.is_write());
+        assert!(!unlock.takes_advisory_lock());
+        assert!(unlock.releases_session_locks());
+        assert_eq!(unlock.tr_bound(), &super::super::ext_set::Bound::Other);
+
+        let lock = PreparedStmtFacts::from_parse_payload(&parse_payload(
+            "l1",
+            "SELECT pg_advisory_lock(7)",
+        ));
+        assert!(lock.takes_advisory_lock());
+        assert!(!lock.releases_session_locks());
+
+        let commented_write = PreparedStmtFacts::from_parse_payload(&parse_payload(
+            "w1",
+            "/* app=shop */ INSERT INTO items VALUES ($1)",
+        ));
+        assert!(commented_write.is_write());
+        assert!(!commented_write.standby_read(&TrReadPolicy::default()));
+
+        let set_stmt =
+            PreparedStmtFacts::from_parse_payload(&parse_payload("s1", "SET work_mem = '16MB'"));
+        assert!(set_stmt.is_set_like());
+        assert!(set_stmt.is_write());
+        assert_eq!(
+            set_stmt.tr_bound(),
+            &super::super::ext_set::Bound::Set("SET work_mem = '16MB'".to_string())
+        );
     }
 }

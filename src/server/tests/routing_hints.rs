@@ -28,15 +28,31 @@ fn read_tier_targets_map_to_standby() {
 }
 
 #[test]
-fn any_and_vector_impose_no_constraint() {
+fn any_imposes_no_constraint_and_vector_maps_to_vector_tag() {
     assert!(matches!(
         over("/*helios:route=any*/ SELECT 1"),
         RouteOverride::None
     ));
     assert!(matches!(
         over("/*helios:route=vector*/ SELECT 1"),
-        RouteOverride::None
+        RouteOverride::Tag(RouteTag::Vector)
     ));
+}
+
+#[test]
+fn lag_and_bounded_consistency_parse_max_lag_bound() {
+    let parser = HintParser::new();
+    let hints_lag = parser.parse("/*helios:lag=200ms*/ SELECT 1");
+    assert_eq!(
+        ProxyServer::hint_max_lag(&hints_lag, Duration::from_secs(1)),
+        Some(Duration::from_millis(200))
+    );
+
+    let hints_bounded = parser.parse("/*helios:consistency=bounded*/ SELECT 1");
+    assert_eq!(
+        ProxyServer::hint_max_lag(&hints_bounded, Duration::from_millis(350)),
+        Some(Duration::from_millis(350))
+    );
 }
 
 #[test]

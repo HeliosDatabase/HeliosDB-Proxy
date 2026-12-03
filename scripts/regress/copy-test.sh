@@ -8,24 +8,35 @@
 #   BK=nano ./copy-test.sh <proxy-binary>     # HeliosDB-Nano (once it lands COPY)
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:?usage: copy-test.sh <proxy-binary>}"
 BK="${BK:-pg}"
 IMG="postgres:18.4-bookworm"
-OUT="${OUT:-/tmp/copy-test}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 
 case "$BK" in
-  pg)   CFG="$HERE/proxy-pg.toml";   BUSER=bench;    BPASS=benchpass;                       BDB=benchdb ;;
-  nano) CFG="$HERE/proxy-nano.toml"; BUSER=postgres; BPASS=OTPZ7Mxh9FJEeeKF3qqSKmW64lmT2u3; BDB=postgres ;;
+  pg)   CFG="$HERE/proxy-pg.toml";   BUSER=bench;    BPASS=benchpass; BDB=benchdb ;;
+  nano)
+    CFG="$HERE/proxy-nano.toml"
+    BUSER="${NANO_BACKEND_USER:-postgres}"
+    BPASS="${NANO_BACKEND_PASSWORD:-}"
+    BDB="${NANO_BACKEND_DB:-postgres}"
+    if [ -z "$BPASS" ]; then
+      echo "BK=nano requires NANO_BACKEND_PASSWORD" >&2
+      exit 2
+    fi
+    ;;
   *) echo "unknown BK=$BK"; exit 2 ;;
 esac
 
 "$BIN" --config "$CFG" >"$OUT/proxy.log" 2>&1 &
 PROXYPID=$!
-cleanup(){ kill "$PROXYPID" 2>/dev/null; wait "$PROXYPID" 2>/dev/null; }
-trap cleanup EXIT
+cleanup(){ kill "$PROXYPID" 2>/dev/null; wait "$PROXYPID" 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 for i in $(seq 1 30); do
   docker run --rm --network host -e PGPASSWORD="$BPASS" "$IMG" psql -h 127.0.0.1 -p 6432 -U "$BUSER" -d "$BDB" -tAc "select 1" >/dev/null 2>&1 && break
   kill -0 "$PROXYPID" 2>/dev/null || { echo "proxy died"; tail -5 "$OUT/proxy.log"; exit 1; }

@@ -883,10 +883,28 @@ impl McpMemory {
         // The request policies, in the order of the other tools.
         let policy = ctx.policy;
         policy
-            .admit_request(RequestIdentity {
+            .await_switchover(
+                if op.is_write() {
+                    "INSERT INTO mcp_memory VALUES (1)"
+                } else {
+                    "SELECT 1"
+                },
+                op.is_write(),
+                Duration::from_millis(cfg.query_timeout_ms),
+            )
+            .await
+            .map_err(|d| Refusal::new(RefuseReason::Policy, d.to_string()))?;
+        let _rate_guard = policy
+            .admit_request_guarded(RequestIdentity {
                 peer: ctx.peer,
                 user: &cfg.backend_user,
                 database: cfg.backend_database.as_deref(),
+                tenant: ctx.tenant,
+                sql: Some(if op.is_write() {
+                    "INSERT INTO mcp_memory VALUES (1)"
+                } else {
+                    "SELECT 1"
+                }),
             })
             .await
             .map_err(policy_refusal)?;
@@ -908,7 +926,6 @@ impl McpMemory {
                 ));
             }
         };
-        policy.record(&node, true, "");
         let result = self.run(&mut client, &request, ctx).await;
         // A refusal after the backend answered leaves the connection in
         // sync; a backend failure may not.
@@ -919,8 +936,14 @@ impl McpMemory {
                 ..
             })
         ) {
+            if let Some(code) = client.last_error_sqlstate() {
+                policy.record(&node, true, code);
+            } else {
+                policy.record(&node, false, "memory backend error");
+            }
             ctx.pool.discard(client);
         } else {
+            policy.record(&node, true, "");
             ctx.pool.release(&bcfg, client);
         }
         result

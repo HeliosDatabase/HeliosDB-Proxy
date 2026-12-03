@@ -8,19 +8,6 @@ use crate::tenant_slots::{QueryHold, QueryWait, TenantBudget, TenantQueryRefusal
 /// whole-word match.
 const SESSION_LOCK_STEM: &str = "advisory_lock";
 
-/// What the text of a named prepared statement says about each of its
-/// executions (`ProxyServer::named_text_facts`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct NamedTextFacts {
-    /// Its effect on the session-bound state.
-    pub(super) effect: super::session_bound::Effect,
-    /// Whether it ends every session-level advisory lock.
-    pub(super) unlocks: bool,
-    /// Whether it may create, drop or discard prepared statements
-    /// (`sql_prepared::may_change`).
-    pub(super) prepares: bool,
-}
-
 /// How the slow path of a tenant's active-query gate ended (ac858d61400b).
 pub(super) enum QueryGateWait<'g> {
     /// A permit came free (`true`: after a wait).
@@ -89,7 +76,10 @@ const STATEMENT_POOLING_TRANSACTION: &str =
 /// hooks, as it will run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CompletionStep {
-    /// After the unnamed `Parse`: its `Bind`.
+    /// After the unnamed `Parse("", _)`: an optional statement
+    /// `Describe('S', "")` or its `Bind("", "")`.
+    DescribeStmtOrBind,
+    /// After `Describe('S', "")`: its `Bind("", "")`.
     Bind,
     /// After the `Bind`: a `Describe` of the portal, or the `Execute`.
     DescribeOrExecute,
@@ -102,34 +92,55 @@ pub(super) enum CompletionStep {
 }
 
 impl CompletionStep {
-    /// The candidate a cycle's first message starts, if it starts one.
-    pub(super) fn start(msg: &Message, registry: &HashMap<String, bytes::Bytes>) -> Option<Self> {
+    /// The candidate a cycle's first message starts for `predicate`, if it
+    /// starts one. Supports unnamed `Parse`s (with optional statement
+    /// `Describe`) and `Bind`s of registered named statements.
+    pub(super) fn start_with<F>(
+        msg: &Message,
+        registry: &HashMap<String, bytes::Bytes>,
+        predicate: F,
+    ) -> Option<Self>
+    where
+        F: FnOnce(&str) -> bool,
+    {
         match msg.msg_type {
             MessageType::Parse => {
                 let (name, text) = ProxyServer::parse_name_and_text(&msg.payload)?;
                 let declared = msg.payload.get(name.len() + text.len() + 2..)?;
-                (name.is_empty() && declared == [0, 0] && Self::exempt_text(text))
-                    .then_some(Self::Bind)
+                (name.is_empty() && declared == [0, 0] && Self::exempt_bytes(text, predicate))
+                    .then_some(Self::DescribeStmtOrBind)
             }
             MessageType::Bind => {
-                // A named statement; the text of an unnamed one Parsed in an
-                // earlier cycle is not known here.
+                // A registered named statement; the text of an unnamed one
+                // Parsed in an earlier cycle is not guaranteed across pooled
+                // connections or prior partial cycles.
                 let stmt = Self::unnamed_portal_bind(&msg.payload)?;
                 let parse =
                     registry.get(std::str::from_utf8(stmt).ok().filter(|s| !s.is_empty())?)?;
-                Self::exempt_text(ProxyServer::parse_msg_sql_bytes(parse)?)
+                Self::exempt_bytes(ProxyServer::parse_msg_sql_bytes(parse)?, predicate)
                     .then_some(Self::DescribeOrExecute)
             }
             _ => None,
         }
     }
 
+    /// The candidate a cycle's first message starts for the tenant
+    /// active-query gate (`COMMIT PREPARED` / `ROLLBACK PREPARED`).
+    pub(super) fn start(msg: &Message, registry: &HashMap<String, bytes::Bytes>) -> Option<Self> {
+        Self::start_with(msg, registry, ProxyServer::tenant_gate_exempt)
+    }
+
     /// The step after `msg`, `None` when `msg` does not continue the shape.
     pub(super) fn next(self, msg: &Message) -> Option<Self> {
         match (self, &msg.msg_type) {
-            (Self::Bind, MessageType::Bind) => Self::unnamed_portal_bind(&msg.payload)
-                .filter(|stmt| stmt.is_empty())
-                .map(|_| Self::DescribeOrExecute),
+            (Self::DescribeStmtOrBind, MessageType::Describe) => {
+                (msg.payload.as_ref() == b"S\0").then_some(Self::Bind)
+            }
+            (Self::DescribeStmtOrBind | Self::Bind, MessageType::Bind) => {
+                Self::unnamed_portal_bind(&msg.payload)
+                    .filter(|stmt| stmt.is_empty())
+                    .map(|_| Self::DescribeOrExecute)
+            }
             (Self::DescribeOrExecute, MessageType::Describe) => {
                 (msg.payload.as_ref() == b"P\0").then_some(Self::Execute)
             }
@@ -141,9 +152,69 @@ impl CompletionStep {
         }
     }
 
-    fn exempt_text(text: &[u8]) -> bool {
-        std::str::from_utf8(text)
-            .is_ok_and(|sql| !sql.contains('\\') && ProxyServer::tenant_gate_exempt(sql))
+    /// Prove a raw wire batch (with optional held-aside `Parse` frame) matches
+    /// the standalone single-statement completion shape for `predicate`.
+    #[cfg(any(feature = "rate-limiting", test))]
+    pub(super) fn prove_wire<F>(
+        batch: &[u8],
+        held_parse: Option<&[u8]>,
+        registry: &HashMap<String, bytes::Bytes>,
+        predicate: F,
+    ) -> bool
+    where
+        F: FnOnce(&str) -> bool,
+    {
+        fn next_wire_msg(input: &mut &[u8]) -> Option<Message> {
+            let (&tag, rest) = input.split_first()?;
+            let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+            if len < 4 {
+                return None;
+            }
+            let (whole, left) = rest.split_at_checked(len)?;
+            *input = left;
+            let msg_type = match tag {
+                b'P' => MessageType::Parse,
+                b'B' => MessageType::Bind,
+                b'D' => MessageType::Describe,
+                b'E' => MessageType::Execute,
+                b'S' => MessageType::Sync,
+                _ => return None,
+            };
+            Some(Message::new(msg_type, BytesMut::from(&whole[4..])))
+        }
+
+        let mut rest = batch;
+        let mut step = if let Some(mut held) = held_parse {
+            let Some(first) = next_wire_msg(&mut held) else {
+                return false;
+            };
+            if !held.is_empty() {
+                return false;
+            }
+            Self::start_with(&first, registry, predicate)
+        } else {
+            let Some(first) = next_wire_msg(&mut rest) else {
+                return false;
+            };
+            Self::start_with(&first, registry, predicate)
+        };
+        while !rest.is_empty() {
+            let Some(cur) = step else {
+                return false;
+            };
+            let Some(msg) = next_wire_msg(&mut rest) else {
+                return false;
+            };
+            step = cur.next(&msg);
+        }
+        matches!(step, Some(Self::Done))
+    }
+
+    fn exempt_bytes<F>(text: &[u8], predicate: F) -> bool
+    where
+        F: FnOnce(&str) -> bool,
+    {
+        std::str::from_utf8(text).is_ok_and(|sql| !sql.contains('\\') && predicate(sql))
     }
 
     /// The statement a `Bind` binds to the unnamed portal with no parameter
@@ -190,11 +261,27 @@ impl ProxyServer {
     /// and refusing it would make query cancellation impossible exactly when
     /// the proxy is saturated — PostgreSQL likewise handles cancels in the
     /// postmaster without taking a `max_connections` slot.
+    pub(super) async fn admit_client_slot_packet(
+        state: &Arc<ServerState>,
+        first: &StartupPacket,
+    ) -> std::result::Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
+        Self::admit_client_slot_inner(state, matches!(first, StartupPacket::CancelRequest(_))).await
+    }
+
+    #[allow(dead_code)]
     pub(super) async fn admit_client_slot(
         state: &Arc<ServerState>,
         first: &StartupMessage,
     ) -> std::result::Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
-        if matches!(first, StartupMessage::CancelRequest { .. }) {
+        Self::admit_client_slot_inner(state, matches!(first, StartupMessage::CancelRequest { .. }))
+            .await
+    }
+
+    async fn admit_client_slot_inner(
+        state: &Arc<ServerState>,
+        is_cancel: bool,
+    ) -> std::result::Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
+        if is_cancel {
             return Ok(None);
         }
         let Some(sem) = state.client_slots.as_ref() else {
@@ -290,6 +377,21 @@ impl ProxyServer {
     /// process-wide capacity. Waits like [`Self::admit_client_slot`]
     /// (`[limits] client_admission_wait_secs`). `Ok(None)`: no cap applies
     /// (no capped tenant named, a `CancelRequest`, or no `multi-tenancy`).
+    pub(super) async fn admit_tenant_slot_packet(
+        state: &Arc<ServerState>,
+        first: &StartupPacket,
+    ) -> std::result::Result<
+        Option<tokio::sync::OwnedSemaphorePermit>,
+        crate::tenant_slots::TenantRefusal,
+    > {
+        let params = match first {
+            StartupPacket::Startup { params, .. } => Some(params),
+            _ => None,
+        };
+        Self::admit_tenant_slot_params(state, params).await
+    }
+
+    #[allow(dead_code)]
     pub(super) async fn admit_tenant_slot(
         state: &Arc<ServerState>,
         first: &StartupMessage,
@@ -297,7 +399,21 @@ impl ProxyServer {
         Option<tokio::sync::OwnedSemaphorePermit>,
         crate::tenant_slots::TenantRefusal,
     > {
-        let StartupMessage::Startup { params, .. } = first else {
+        let params = match first {
+            StartupMessage::Startup { params, .. } => Some(params),
+            _ => None,
+        };
+        Self::admit_tenant_slot_params(state, params).await
+    }
+
+    async fn admit_tenant_slot_params(
+        state: &Arc<ServerState>,
+        params: Option<&HashMap<String, String>>,
+    ) -> std::result::Result<
+        Option<tokio::sync::OwnedSemaphorePermit>,
+        crate::tenant_slots::TenantRefusal,
+    > {
+        let Some(params) = params else {
             return Ok(None);
         };
         if state.tenant_slots.is_empty() {
@@ -341,14 +457,32 @@ impl ProxyServer {
     /// packet names (its active-query cap, its replay-byte budget) to the
     /// session. Sessions of a tenant without one get nothing, so their
     /// request path never touches a budget.
+    pub(super) fn attach_tenant_budget_packet(
+        state: &ServerState,
+        session: &ClientSession,
+        first: &StartupPacket,
+    ) {
+        if let StartupPacket::Startup { params, .. } = first {
+            Self::attach_tenant_budget_params(state, session, params);
+        }
+    }
+
+    #[allow(dead_code)]
     pub(super) fn attach_tenant_budget(
         state: &ServerState,
         session: &ClientSession,
         first: &StartupMessage,
     ) {
-        let StartupMessage::Startup { params, .. } = first else {
-            return;
-        };
+        if let StartupMessage::Startup { params, .. } = first {
+            Self::attach_tenant_budget_params(state, session, params);
+        }
+    }
+
+    fn attach_tenant_budget_params(
+        state: &ServerState,
+        session: &ClientSession,
+        params: &HashMap<String, String>,
+    ) {
         if let Some(b) = state.tenant_slots.budget_of(params) {
             let _ = session
                 .tenant_charge
@@ -363,6 +497,18 @@ impl ProxyServer {
     /// startup connection will hold under the tenant's
     /// `pool_max_connections`. `Err`: the tenant stayed at that cap for the
     /// whole `[limits] backend_slot_wait_ms` (the caller refuses with 53300).
+    pub(super) async fn pin_tenant_packet(
+        state: &ServerState,
+        session: &ClientSession,
+        first: &StartupPacket,
+    ) -> std::result::Result<(), String> {
+        let StartupPacket::Startup { params, .. } = first else {
+            return Ok(());
+        };
+        Self::pin_tenant_params(state, session, params).await
+    }
+
+    #[allow(dead_code)]
     pub(super) async fn pin_tenant(
         state: &ServerState,
         session: &ClientSession,
@@ -371,6 +517,14 @@ impl ProxyServer {
         let StartupMessage::Startup { params, .. } = first else {
             return Ok(());
         };
+        Self::pin_tenant_params(state, session, params).await
+    }
+
+    async fn pin_tenant_params(
+        state: &ServerState,
+        session: &ClientSession,
+        params: &HashMap<String, String>,
+    ) -> std::result::Result<(), String> {
         let Some(plan) = state.tenant_slots.identify(params) else {
             return Ok(());
         };
@@ -382,6 +536,119 @@ impl ProxyServer {
         };
         *session.startup_tenant_slot.lock() = slot;
         Ok(())
+    }
+
+    /// Post-authentication tenant admission for proxy-terminated auth modes
+    /// (`scram`, `jwt`, `oauth`, `api_key`, `ldap`, `cert`). Acquires the
+    /// verified tenant's client cap (`max_clients_per_tenant`), attaches its
+    /// `TenantBudget`, and pins its W07 `TenantPlan` + `pool_max_connections`
+    /// slot. Writes FATAL `53300` and returns `false` if a cap refuses.
+    pub(super) async fn admit_post_auth_tenant(
+        client_stream: &mut ClientStream,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        params: &HashMap<String, String>,
+        claim_tenant: Option<&str>,
+        error_response_started: &mut bool,
+    ) -> bool {
+        let capped_tenant = match claim_tenant {
+            Some(id) => state
+                .tenant_slots
+                .plan_for_id(id)
+                .map(|p| p.id())
+                .or(Some(id)),
+            None => state.tenant_slots.tenant_of(params),
+        };
+        if !state.tenant_slots.is_empty() {
+            if let Some(tenant) = capped_tenant {
+                let wait = state.limits.client_admission_wait;
+                if wait.is_some() {
+                    state
+                        .metrics
+                        .admission_queue_depth
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                let acquired = state.tenant_slots.acquire(tenant, wait).await;
+                if wait.is_some() {
+                    state
+                        .metrics
+                        .admission_queue_depth
+                        .fetch_sub(1, Ordering::Relaxed);
+                }
+                match acquired {
+                    Ok((slot, waited)) => {
+                        if let Some(w) = waited {
+                            state.latency.admission_wait.record(w);
+                        }
+                        *session.tenant_client_slot.lock() = slot;
+                    }
+                    Err(refusal) => {
+                        state
+                            .metrics
+                            .connections_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            client = %session.client_addr,
+                            tenant = %refusal.tenant,
+                            limit = refusal.limit,
+                            "tenant client cap reached after auth; refusing connection"
+                        );
+                        let frame = Self::create_fatal_response("53300", &refusal.to_string());
+                        *error_response_started = true;
+                        let _ = client_stream.write_all(&frame).await;
+                        return false;
+                    }
+                }
+            }
+        }
+
+        let budget = match claim_tenant {
+            Some(id) => state.tenant_slots.budget(id).or_else(|| {
+                state
+                    .tenant_slots
+                    .plan_for_id(id)
+                    .and_then(|p| state.tenant_slots.budget(p.id()))
+            }),
+            None => state.tenant_slots.budget_of(params),
+        };
+        if let Some(b) = budget {
+            let _ = session
+                .tenant_charge
+                .set(crate::tenant_slots::TenantCharge::new(Arc::clone(b)));
+            session.invalidate_journal_identity();
+        }
+
+        let plan = match claim_tenant {
+            Some(id) => state.tenant_slots.plan_for_id(id).cloned().or_else(|| {
+                (!state.tenant_slots.has_configured_tenants())
+                    .then(|| crate::tenant_slots::TenantPlan::ad_hoc_row(id))
+            }),
+            None => state.tenant_slots.identify(params).cloned(),
+        };
+        if let Some(plan) = plan {
+            let _ = session.tenant.set(plan);
+            match Self::acquire_tenant_pool_slot(session, state).await {
+                Ok(slot) => {
+                    *session.startup_tenant_slot.lock() = slot;
+                }
+                Err(err) => {
+                    let reason = match err {
+                        ProxyError::PoolExhausted(msg) => msg,
+                        other => other.to_string(),
+                    };
+                    tracing::warn!(
+                        client = %session.client_addr,
+                        reason = %reason,
+                        "tenant pool_max_connections reached after auth; refusing connection"
+                    );
+                    let frame = Self::create_fatal_response("53300", &reason);
+                    *error_response_started = true;
+                    let _ = client_stream.write_all(&frame).await;
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// PostgreSQL `ErrorResponse` bytes for a session terminated by the
@@ -588,6 +855,11 @@ impl ProxyServer {
     /// while its bucket is at the cap.
     #[cfg(feature = "rate-limiting")]
     pub(super) fn tx_end_exempt(sql: &str) -> bool {
+        if let Some(&b) = sql.as_bytes().first() {
+            if b.is_ascii_alphabetic() && !matches!(b | 0x20, b'c' | b'e' | b'r' | b'a') {
+                return false;
+            }
+        }
         let core = sql.trim_ascii_end();
         let single = memchr::memchr(b';', core.as_bytes()).is_none_or(|i| i + 1 == core.len());
         if !single {
@@ -601,62 +873,17 @@ impl ProxyServer {
             .any(|k| Self::tr_word_is(sql, &words, 0, k))
     }
 
-    /// Exempt only a proved standalone transaction-ending execution. The
-    /// first routing Parse alone says nothing about which portal runs.
+    /// Exempt only a proved standalone transaction-ending execution (`PX-F06`),
+    /// unified with [`CompletionStep`] so unnamed, named, described, and
+    /// post-hook `COMMIT` / `END` / `ROLLBACK` / `ABORT` / `COMMIT PREPARED` /
+    /// `ROLLBACK PREPARED` cycles are all recognized consistently.
     #[cfg(feature = "rate-limiting")]
-    pub(super) fn tx_end_batch_exempt(
+    pub(super) fn tx_end_batch_exempt_with_registry(
         batch: &[u8],
         held_parse: Option<&[u8]>,
-        config: &ProxyConfig,
+        registry: &HashMap<String, bytes::Bytes>,
     ) -> bool {
-        fn frame<'a>(input: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
-            let (&tag, rest) = input.split_first()?;
-            let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
-            if len < 4 {
-                return None;
-            }
-            let (whole, left) = rest.split_at_checked(len)?;
-            *input = left;
-            Some((tag, &whole[4..]))
-        }
-        if config.query_rewrite.enabled
-            || config.plugins.enabled
-            || !config.multi_tenancy.tenant_tables.is_empty()
-        {
-            return false;
-        }
-        let mut rest = batch;
-        let first = if let Some(mut held) = held_parse {
-            let first = frame(&mut held);
-            if !held.is_empty() {
-                return false;
-            }
-            first
-        } else {
-            frame(&mut rest)
-        };
-        let Some((b'P', payload)) = first else {
-            return false;
-        };
-        let Some(sql) = payload.strip_prefix(&[0]) else {
-            return false;
-        };
-        let Some(end) = sql.iter().position(|&b| b == 0) else {
-            return false;
-        };
-        if sql[end + 1..] != [0, 0] {
-            return false;
-        }
-        let Ok(sql) = std::str::from_utf8(&sql[..end]) else {
-            return false;
-        };
-        if sql.contains('\\') || !Self::tx_end_exempt(sql) {
-            return false;
-        }
-        matches!(frame(&mut rest), Some((b'B', body)) if body == [0; 8])
-            && matches!(frame(&mut rest), Some((b'E', body)) if body == [0; 5])
-            && matches!(frame(&mut rest), Some((b'S', body)) if body.is_empty())
-            && rest.is_empty()
+        CompletionStep::prove_wire(batch, held_parse, registry, Self::tx_end_exempt)
     }
 
     /// Track session-level advisory locks under session pooling (they
@@ -796,59 +1023,6 @@ impl ProxyServer {
         partial
             || ((tr.ext_dispatched || tr.ext_copy_end.is_some())
                 && (!refused_open || cycle_node.is_none_or(|n| conns.contains_key(n))))
-    }
-
-    /// Whether the session's named statement `name` takes a session-level
-    /// advisory lock ([`Self::takes_session_lock`]),
-    /// classified from the registry's canonical `Parse` once per definition
-    /// and memoized, as `named_standby_read` is: every Bind of it then costs
-    /// a lookup, never a rescan of the stored SQL (which may be far larger
-    /// than the Bind). A memo entry is trusted only while it still describes
-    /// the very `Parse` bytes the registry holds; an unknown name takes none.
-    pub(super) fn named_takes_session_lock(
-        memo: &mut HashMap<String, (bytes::Bytes, bool)>,
-        registry: &HashMap<String, bytes::Bytes>,
-        name: &str,
-    ) -> bool {
-        let Some(parse) = registry.get(name) else {
-            return false;
-        };
-        if let Some((seen, locks)) = memo.get(name) {
-            if seen.as_ptr() == parse.as_ptr() && seen.len() == parse.len() {
-                return *locks;
-            }
-        }
-        let locks = Self::parse_msg_sql_bytes(parse).is_some_and(Self::takes_session_lock);
-        memo.insert(name.to_string(), (parse.clone(), locks));
-        locks
-    }
-
-    /// What every execution of the session's named statement `name` does to
-    /// the state only its backend has ([`super::session_bound::text_effect`])
-    /// and whether it ends every session-level advisory lock
-    /// ([`Self::releases_session_locks`]), read from the registry's canonical
-    /// `Parse` once per definition and memoized exactly as
-    /// [`Self::named_takes_session_lock`] is, so a Bind costs a lookup and
-    /// not a rescan of the stored SQL. `None` for an unknown name and for
-    /// SQL that is not UTF-8 (the backend refuses that statement).
-    pub(super) fn named_text_facts(
-        memo: &mut HashMap<String, (bytes::Bytes, Option<NamedTextFacts>)>,
-        registry: &HashMap<String, bytes::Bytes>,
-        name: &str,
-    ) -> Option<NamedTextFacts> {
-        let parse = registry.get(name)?;
-        if let Some((seen, facts)) = memo.get(name) {
-            if seen.as_ptr() == parse.as_ptr() && seen.len() == parse.len() {
-                return *facts;
-            }
-        }
-        let facts = Self::parse_msg_sql(parse).map(|sql| NamedTextFacts {
-            effect: super::session_bound::text_effect(sql),
-            unlocks: Self::releases_session_locks(sql),
-            prepares: super::sql_prepared::may_change(sql),
-        });
-        memo.insert(name.to_string(), (parse.clone(), facts));
-        facts
     }
 
     /// Park every idle backend connection of the session under
@@ -1014,11 +1188,24 @@ impl ProxyServer {
     /// are appended to `buffer` (up to `[limits] max_pending_bytes`) and
     /// decoded afterwards. The backend watch is deliberately not raced: its
     /// frame relay writes to the client and is not cancel-safe.
+    #[allow(dead_code)]
     pub(super) async fn wait_tenant_query_permit<'g>(
         gate: &'g TenantBudget,
         stream: &mut ClientStream,
         buffer: &mut BytesMut,
         waiter: Option<((u32, u32), Arc<QueryWait>)>,
+        state: &ServerState,
+    ) -> QueryGateWait<'g> {
+        let waiter = waiter
+            .map(|((pid, key), w)| (crate::protocol::CancelKeyData::from_legacy(pid, key), w));
+        Self::wait_tenant_query_permit_v32(gate, stream, buffer, waiter, state).await
+    }
+
+    pub(super) async fn wait_tenant_query_permit_v32<'g>(
+        gate: &'g TenantBudget,
+        stream: &mut ClientStream,
+        buffer: &mut BytesMut,
+        waiter: Option<(crate::protocol::CancelKeyData, Arc<QueryWait>)>,
         state: &ServerState,
     ) -> QueryGateWait<'g> {
         let mut outcome = {
@@ -1060,7 +1247,7 @@ impl ProxyServer {
             // Only this session's own entry goes; whether a cancel claimed
             // it is its own flag (another session relayed the same key keeps
             // its wait, and never cancels this one).
-            if state.tenant_slots.unregister_query_wait(*k, w)
+            if state.tenant_slots.unregister_query_wait_v32(k, w)
                 && matches!(outcome, QueryGateWait::Admitted(..))
             {
                 // A CancelRequest claimed this wait first: the permit goes
@@ -1110,12 +1297,12 @@ impl ProxyServer {
         let waiter = session
             .cancel_key
             .get()
-            .map(|k| (*k, state.tenant_slots.register_query_wait(*k)));
+            .map(|k| (k.clone(), state.tenant_slots.register_query_wait_v32(k)));
         #[cfg(feature = "pool-modes")]
         Self::park_idle_conns(conns, tr, cycle_node, session, state, config).await;
         #[cfg(not(feature = "pool-modes"))]
         let _ = (cycle_node, config);
-        let outcome = Self::wait_tenant_query_permit(gate, client, buffer, waiter, state).await;
+        let outcome = Self::wait_tenant_query_permit_v32(gate, client, buffer, waiter, state).await;
         if matches!(outcome, QueryGateWait::Admitted(_, true)) && tr.lost_backend.is_none() {
             // A request is gated only with no cycle its client is still in
             // open: such a cycle keeps the session's permit.
@@ -1329,6 +1516,9 @@ impl ProxyServer {
             startup_slot: parking_lot::Mutex::new(None),
             tenant: std::sync::OnceLock::new(),
             startup_tenant_slot: parking_lot::Mutex::new(None),
+            tenant_client_slot: parking_lot::Mutex::new(None),
+            #[cfg(feature = "auth-proxy")]
+            auth_identity: std::sync::OnceLock::new(),
             #[cfg(feature = "pool-modes")]
             stale_lease: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "pool-modes")]
@@ -1341,6 +1531,19 @@ impl ProxyServer {
             tenant_charge: std::sync::OnceLock::new(),
             cancel_key: std::sync::OnceLock::new(),
             drain_waker: parking_lot::Mutex::new(None),
+            batch_eligible: std::sync::atomic::AtomicBool::new(false),
+            required_min_lsn: std::sync::atomic::AtomicU64::new(0),
+            explicit_min_lsn: std::sync::atomic::AtomicBool::new(false),
+            query_min_lsn: std::sync::atomic::AtomicU64::new(0),
+            guc_snapshot: parking_lot::Mutex::new(Default::default()),
+            cockroach_backend: std::sync::atomic::AtomicBool::new(false),
+            startup_serializable: std::sync::atomic::AtomicBool::new(false),
+            startup_snapshot_sensitive: std::sync::atomic::AtomicBool::new(false),
+            database_switched: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+            response_error_code: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "query-analytics")]
+            response_rows: std::sync::atomic::AtomicU64::new(0),
         });
 
         // Register the session, then attach an RAII guard that deregisters it on
@@ -1400,7 +1603,7 @@ impl ProxyServer {
                     Some(msg) => Ok(Some(msg)),
                     None => match tokio::time::timeout_at(
                         handshake_deadline,
-                        Self::read_startup_message(&mut client_stream, &mut buffer),
+                        Self::read_startup_packet(&mut client_stream, &mut buffer),
                     )
                     .await
                     {
@@ -1422,7 +1625,7 @@ impl ProxyServer {
                     // what lets an in-flight statement finish.
                     Ok(Some(msg))
                         if state.draining.load(std::sync::atomic::Ordering::SeqCst)
-                            && !matches!(msg, StartupMessage::CancelRequest { .. }) =>
+                            && !matches!(msg, StartupPacket::CancelRequest(_)) =>
                     {
                         state
                             .metrics
@@ -1437,7 +1640,35 @@ impl ProxyServer {
                         .await;
                         Ok(())
                     }
-                    Ok(Some(msg)) => match Self::admit_tenant_slot(&state, &msg).await {
+                    Ok(Some(msg)) if state.is_proxy_auth_boundary() => {
+                        match Self::admit_client_slot_packet(&state, &msg).await {
+                            Ok(slot) => {
+                                _session_guard._client_slot = slot;
+                                Self::client_loop(
+                                    &mut client_stream,
+                                    Some(msg),
+                                    buffer,
+                                    &session,
+                                    &state,
+                                    &config,
+                                )
+                                .await
+                            }
+                            Err(()) => {
+                                tracing::warn!(
+                                    client = %addr,
+                                    "client connection cap reached; refusing connection"
+                                );
+                                Self::refuse_over_capacity(
+                                    &mut client_stream,
+                                    state.limits.client_write_timeout,
+                                )
+                                .await;
+                                Ok(())
+                            }
+                        }
+                    }
+                    Ok(Some(msg)) => match Self::admit_tenant_slot_packet(&state, &msg).await {
                         Err(refusal) => {
                             tracing::warn!(
                                 client = %addr,
@@ -1453,15 +1684,16 @@ impl ProxyServer {
                             .await;
                             Ok(())
                         }
-                        Ok(tenant_slot) => match Self::admit_client_slot(&state, &msg).await {
+                        Ok(tenant_slot) => match Self::admit_client_slot_packet(&state, &msg).await
+                        {
                             Ok(slot) => {
                                 _session_guard._tenant_slot = tenant_slot;
                                 _session_guard._client_slot = slot;
-                                Self::attach_tenant_budget(&state, &session, &msg);
+                                Self::attach_tenant_budget_packet(&state, &session, &msg);
                                 // W07: the session's tenant, for its life, and
                                 // the startup connection's slot under the
                                 // tenant's `pool_max_connections`.
-                                match Self::pin_tenant(&state, &session, &msg).await {
+                                match Self::pin_tenant_packet(&state, &session, &msg).await {
                                     Err(refusal) => {
                                         tracing::warn!(
                                             client = %addr,
@@ -2007,7 +2239,7 @@ impl ProxyServer {
     /// it next writes.
     pub(super) async fn client_loop(
         stream: &mut ClientStream,
-        pre: Option<StartupMessage>,
+        pre: Option<StartupPacket>,
         buffer: BytesMut,
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
@@ -2025,6 +2257,14 @@ impl ProxyServer {
         let result =
             Self::serve_client(stream, pre, buffer, session, state, config, &mut held).await;
         Self::cancel_open_cycle(&mut held, session, state).await;
+        Self::rollback_abandoned_lite_tx(
+            &mut held.conns,
+            &held.tr,
+            held.cycle_node.as_deref(),
+            session,
+            state,
+        )
+        .await;
         // `[rate_limit] max_concurrent`: the session's request ends with it.
         #[cfg(feature = "rate-limiting")]
         session.release_rate_permit();
@@ -2073,7 +2313,7 @@ impl ProxyServer {
     /// which owns `held`.
     async fn serve_client(
         stream: &mut ClientStream,
-        pre: Option<StartupMessage>,
+        pre: Option<StartupPacket>,
         mut buffer: BytesMut,
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
@@ -2136,7 +2376,7 @@ impl ProxyServer {
                 let mut bc = BackendConn::with_slot(stream_conn, slot);
                 // The BackendKeyData relayed to the client at startup is
                 // this socket's.
-                bc.backend_key = session.cancel_key.get().copied();
+                bc.backend_key = session.cancel_key.get().cloned();
                 // W07: the slot taken at admission under the tenant's
                 // `pool_max_connections`, and its `search_path` when it is
                 // set on every acquired connection.
@@ -2316,15 +2556,23 @@ impl ProxyServer {
         // `PREPARE`d statements (`[pool_mode] prepared_statement_mode =
         // "track"`, pooled modes): its effects are read once it ran.
         let mut batch_prepares = false;
-        // Which named statements take a session-level advisory lock,
-        // memoized against the registry's Parse bytes
-        // (`named_takes_session_lock`); kept only while tracking.
-        let mut stmt_locks: HashMap<String, (bytes::Bytes, bool)> = HashMap::new();
-        // What each named statement does to the session-bound state and
-        // whether it releases the session's advisory locks, memoized the
-        // same way (`named_text_facts`).
-        let mut stmt_facts: HashMap<String, (bytes::Bytes, Option<NamedTextFacts>)> =
-            HashMap::new();
+        // Memoized lexical facts per prepared statement (`Arc<PreparedStmtFacts>`),
+        // built once at `Parse` time so repeated `Bind`s never re-parse wire frames
+        // or re-scan stored SQL text (`tr_bound`, `session_bound`, advisory locks,
+        // write routing, standby-read safety).
+        let mut stmt_facts: HashMap<String, Arc<PreparedStmtFacts>> = HashMap::new();
+        let mut unnamed_facts: Option<Arc<PreparedStmtFacts>> = None;
+        let mut aborted_facts_undo: Vec<(String, Option<Arc<PreparedStmtFacts>>)> = Vec::new();
+        let mut aborted_unnamed_facts_undo: Option<Option<Arc<PreparedStmtFacts>>> = None;
+        // Session-level tracking of the last delivered unnamed `Parse` (full
+        // `Parse` frame + signature) so `TrAction::Reexecute` and write-forced
+        // standby moves can classify and re-prepare `""` across extended cycles
+        // (`PX-S01`, `PX-F11`).
+        let mut session_unnamed_parse: Option<(bytes::Bytes, bytes::Bytes)> = None;
+        let mut pending_unnamed_parse: Option<(bytes::Bytes, bytes::Bytes)> = None;
+        let mut batch_closed_unnamed = false;
+        let mut aborted_unnamed_parse_undo: Option<Option<(bytes::Bytes, bytes::Bytes)>> = None;
+        let mut cycle_route = CycleRoute::default();
         // Read offload (`[load_balancer] standby_reads`): on when reads may
         // leave the primary and a standby can serve them. Mirroring the
         // session's settings onto standby connections needs the SET tracker.
@@ -2333,17 +2581,27 @@ impl ProxyServer {
                 || config.nodes.iter().any(|n| {
                     n.enabled && matches!(n.role, NodeRole::Standby | NodeRole::ReadReplica)
                 }));
-        tr.track_gucs |= offload_on;
+        #[cfg(feature = "pool-modes")]
+        let multiplex_gucs =
+            state.backend_pool.is_some() && config.pool_mode.multiplex_session_settings;
+        #[cfg(not(feature = "pool-modes"))]
+        let multiplex_gucs = false;
+        tr.track_gucs |= offload_on || state.batcher.is_some() || multiplex_gucs;
+        let mut synced_guc_state: (u64, bool) = (
+            tr.guc_epoch,
+            tr.track_gucs && !tr.gucs_unknown && !tr.guc_cap_hit,
+        );
+        if synced_guc_state.1 {
+            session.guc_snapshot.lock().valid = true;
+        }
         let ryw = Duration::from_millis(config.load_balancer.read_your_writes_ms);
         // Extended batches under read offload: every statement the in-flight
         // batch executes is a standby-safe read; a Flush part of it was
         // already forwarded (a chain stays where it started); this batch
-        // Parsed the unnamed statement; and the standby-safety of named
-        // statements, memoized against the registry's Parse bytes.
+        // Parsed the unnamed statement.
         let mut batch_reads = true;
         let mut batch_flushed = false;
         let mut batch_parsed_unnamed = false;
-        let mut stmt_reads: HashMap<String, (bytes::Bytes, bool)> = HashMap::new();
         // The batch Binds the unnamed statement; the node holding the client's
         // unnamed statement (where its last unnamed Parse ran); the session's
         // home node (where its last non-offloaded request ran), which the idle
@@ -2899,7 +3157,14 @@ impl ProxyServer {
                     && matches!(msg.msg_type, MessageType::Parse | MessageType::Bind)
                 {
                     match ext_hooks
-                        .on_message(&msg, &batch_defines, &stmt_registry, session, state)
+                        .on_message(
+                            &msg,
+                            &batch_defines,
+                            &stmt_registry,
+                            tr.tx_aborted,
+                            session,
+                            state,
+                        )
                         .await
                     {
                         StmtGate::Pass => msg,
@@ -3043,6 +3308,9 @@ impl ProxyServer {
                                     Bound::Other
                                 };
                                 unnamed_node = None;
+                                unnamed_facts = None;
+                                session_unnamed_parse = None;
+                                ext_hooks.clear_unnamed();
                             }
                         }
                         if tr.ext_copy_end.is_some() {
@@ -3274,6 +3542,60 @@ impl ProxyServer {
                             }
                         }
 
+                        // [switchover] hold gate (W05-1): a request that may
+                        // write waits here while a hold is active, before
+                        // mirror.offer, the re-home check and the routing, so
+                        // one released after the leader moved is re-homed and
+                        // sent to the new primary (and mirror queues drain
+                        // cleanly during cutover). One atomic load while idle.
+                        if state.switchover.gate.holds_requests()
+                            && !continues_cycle
+                            && !tr.tx_aborted
+                            && fcall != Some(FunctionCallClass::Refused)
+                        {
+                            if let Some(refusal) = Self::switchover_gate(
+                                Self::gate_simple_may_write(fcall.is_some(), query_sql),
+                                session,
+                                state,
+                                config,
+                            )
+                            .await
+                            {
+                                let sent =
+                                    Self::answer_gate_refusal(stream, session, refusal, true)
+                                        .await?;
+                                state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+                                state
+                                    .metrics
+                                    .queries_processed
+                                    .fetch_add(1, Ordering::Relaxed);
+                                #[cfg(feature = "pool-modes")]
+                                if !tr.ext_dispatched && tr.ext_copy_end.is_none() {
+                                    Self::release_to_pool_if_idle(
+                                        conns,
+                                        current_node.as_deref(),
+                                        session,
+                                        state,
+                                        config,
+                                    )
+                                    .await;
+                                }
+                                Self::tenant_query_release_if_idle(
+                                    hold,
+                                    session,
+                                    Self::cycle_keeps_permit(
+                                        !pending.is_empty() || held_unnamed.is_some(),
+                                        tr,
+                                        refused_open,
+                                        cycle_node.as_deref(),
+                                        conns,
+                                    ),
+                                    Self::session_locks_held(track_session_locks, conns),
+                                );
+                                continue;
+                            }
+                        }
+
                         // Traffic mirror: offer the (final, post-rewrite)
                         // statement to the secondary backend. Non-blocking —
                         // never delays the client path.
@@ -3405,6 +3727,22 @@ impl ProxyServer {
                                     tr.bound.blocking(false, false),
                                     std::sync::atomic::Ordering::Relaxed,
                                 );
+                                // [batch] (W05-3): whether this INSERT may be
+                                // coalesced, as far as only this loop knows.
+                                if state.batcher.is_some() {
+                                    session.batch_eligible.store(
+                                        Self::batch_eligible_of(
+                                            tr,
+                                            fcall.is_none()
+                                                && !continues_cycle
+                                                && pending.is_empty()
+                                                && held_unnamed.is_none()
+                                                && status_before_request == b'I',
+                                            query_sql,
+                                        ),
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                }
                                 let fwd = ForwardCtx {
                                     client: stream,
                                     conns,
@@ -3413,7 +3751,7 @@ impl ProxyServer {
                                         offload_on,
                                         may_offload: offload_on
                                             && !tr.guc_cap_hit
-                                            && !tr.serializable_default
+                                            && !Self::standby_blocked_by_serializable(session, tr)
                                             && !session
                                                 .reads_pinned
                                                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -3559,8 +3897,17 @@ impl ProxyServer {
                                 Self::tally_reset(session);
                             }
                         } else {
+                            if reached
+                                && !tr.track_gucs
+                                && !session.last_response_error.load(Ordering::Relaxed)
+                            {
+                                if let Some(sql) = query_sql {
+                                    Self::observe_helios_min_lsn_sql(sql, session);
+                                }
+                            }
                             Self::tr_after_simple(tr, &msg, session, state).await;
                         }
+                        Self::sync_session_gucs(tr, session, &mut synced_guc_state);
                         if settled {
                             tr.ext_dispatched = false;
                             tr.ext_copy_end = None;
@@ -3597,6 +3944,24 @@ impl ProxyServer {
                                 }
                                 None => super::session_bound::Effect::default(),
                             };
+                            if (effect.sets & super::session_bound::SETTINGS) != 0
+                                && !session
+                                    .last_response_error
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                && query_sql.is_some_and(|s| {
+                                    crate::protocol::leads_with_keyword(
+                                        crate::protocol::skip_leading_comments(s).as_bytes(),
+                                        "USE",
+                                    )
+                                })
+                            {
+                                session
+                                    .database_switched
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                session
+                                    .reads_pinned
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                             tr.bound.apply(
                                 effect,
                                 status_before_request,
@@ -3726,6 +4091,9 @@ impl ProxyServer {
                                                         );
                                                         unnamed_bound = Bound::Other;
                                                         unnamed_node = None;
+                                                        unnamed_facts = None;
+                                                        session_unnamed_parse = None;
+                                                        ext_hooks.clear_unnamed();
                                                     }
                                                     cycle_refused = true;
                                                     continue;
@@ -3754,29 +4122,44 @@ impl ProxyServer {
                             MessageType::Parse => {
                                 // Register named statements so they can be
                                 // re-prepared on a different backend later, and
-                                // borrow the query (2nd cstring) for routing.
+                                // memoize lexical facts once per definition.
                                 let name = Self::parse_stmt_name(&msg.payload);
                                 let unnamed = name.is_empty();
+                                let parsed_facts =
+                                    PreparedStmtFacts::from_parse_payload(&msg.payload);
                                 if unnamed {
                                     plugin_unnamed = None;
+                                    batch_closed_unnamed = false;
+                                    batch_parsed_unnamed = true;
                                 }
                                 if tr.track_gucs {
-                                    let sql = Self::parse_payload_sql_bytes(&msg.payload);
-                                    let set_like = sql.is_some_and(Self::tr_is_set_like_bytes);
                                     let replaced = if unnamed {
                                         matches!(unnamed_bound, Bound::Set(_) | Bound::Unknown)
                                     } else {
-                                        stmt_registry
-                                            .get(name)
-                                            .and_then(|b| Self::parse_msg_sql_bytes(b))
-                                            .is_some_and(Self::tr_is_set_like_bytes)
+                                        stmt_facts.get(name).is_some_and(|f| f.is_set_like())
                                     };
-                                    ext_set.on_parse(!unnamed, set_like, replaced);
+                                    ext_set.on_parse(
+                                        !unnamed,
+                                        parsed_facts.is_set_like(),
+                                        replaced,
+                                    );
                                     if unnamed {
-                                        unnamed_bound = sql.map_or(Bound::Unknown, Self::tr_bound);
+                                        unnamed_bound = parsed_facts.tr_bound().clone();
                                     }
                                 }
-                                if !unnamed {
+                                if unnamed {
+                                    if tr.tx_aborted {
+                                        if aborted_unnamed_facts_undo.is_none() {
+                                            aborted_unnamed_facts_undo =
+                                                Some(unnamed_facts.clone());
+                                        }
+                                        if aborted_unnamed_parse_undo.is_none() {
+                                            aborted_unnamed_parse_undo =
+                                                Some(session_unnamed_parse.clone());
+                                        }
+                                    }
+                                    unnamed_facts = Some(Arc::clone(&parsed_facts));
+                                } else {
                                     let name = name.to_string();
                                     let existed = stmt_registry.contains_key(&name);
                                     // Cap distinct prepared statements per session so a
@@ -3826,14 +4209,11 @@ impl ProxyServer {
                                         return Ok(());
                                     }
                                     let previous = stmt_registry.insert(name.clone(), encoded);
-                                    // A redefinition is classified at its next
-                                    // Bind; the memo holds the old bytes no longer.
-                                    if track_session_locks {
-                                        stmt_locks.remove(&name);
-                                    }
-                                    stmt_facts.remove(&name);
+                                    let previous_facts =
+                                        stmt_facts.insert(name.clone(), Arc::clone(&parsed_facts));
                                     if tr.tx_aborted {
                                         aborted_undo.push((name.clone(), previous));
+                                        aborted_facts_undo.push((name.clone(), previous_facts));
                                     }
                                     stmt_registry_bytes = projected;
                                     Self::remember_batch_name(
@@ -3843,42 +4223,29 @@ impl ProxyServer {
                                     );
                                     Self::forget_batch_close(&mut batch_left_closed, &name);
                                 }
+                                cycle_route.observe_parse(&parsed_facts, state);
                                 // A session-level advisory lock keeps the
                                 // tenant permit (session pooling) once the
                                 // batch reaches a backend (`batch_locks`); the
                                 // extended protocol never clears it.
                                 if track_session_locks
                                     && !batch_locks
-                                    && Self::parse_payload_sql_bytes(&msg.payload)
-                                        .is_some_and(Self::takes_session_lock)
+                                    && parsed_facts.takes_advisory_lock()
                                 {
                                     batch_locks = true;
                                 }
                                 if track_session_locks
                                     && !batch_unlocks
-                                    && Self::parse_payload_sql_bytes(&msg.payload)
-                                        .and_then(|sql| std::str::from_utf8(sql).ok())
-                                        .is_some_and(Self::releases_session_locks)
+                                    && parsed_facts.releases_session_locks()
                                 {
                                     batch_unlocks = true;
                                 }
-                                if let Some(sql) = Self::parse_payload_sql_bytes(&msg.payload)
-                                    .and_then(|sql| std::str::from_utf8(sql).ok())
-                                {
-                                    batch_bound =
-                                        batch_bound.then(super::session_bound::text_effect(sql));
-                                    batch_prepares |= config.pool_mode.pooled()
-                                        && super::sql_prepared::may_change(sql);
-                                }
+                                batch_bound = batch_bound.then(parsed_facts.session_bound_effect());
+                                batch_prepares |=
+                                    config.pool_mode.pooled() && parsed_facts.prepares();
                                 if pending_route_sql.is_none() {
-                                    if let Some(end) = msg.payload.iter().position(|&b| b == 0) {
-                                        if let Some(q) =
-                                            crate::protocol::query_text(&msg.payload[end + 1..])
-                                        {
-                                            if !q.is_empty() {
-                                                pending_route_sql = Some(q.to_string());
-                                            }
-                                        }
+                                    if let Some(q) = parsed_facts.sql().filter(|q| !q.is_empty()) {
+                                        pending_route_sql = Some(q.to_string());
                                     }
                                 }
                                 // Parse can change session context before a later
@@ -3888,16 +4255,13 @@ impl ProxyServer {
                                     && !session
                                         .cache_ineligible
                                         .load(std::sync::atomic::Ordering::Relaxed)
+                                    && parsed_facts
+                                        .sql()
+                                        .is_none_or(Self::cache_context_may_change)
                                 {
-                                    let sql =
-                                        msg.payload.iter().position(|&b| b == 0).and_then(|end| {
-                                            crate::protocol::query_text(&msg.payload[end + 1..])
-                                        });
-                                    if sql.is_none_or(Self::cache_context_may_change) {
-                                        session
-                                            .cache_ineligible
-                                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                                    }
+                                    session
+                                        .cache_ineligible
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
                                 // Edge invalidation metadata: classify every
                                 // Parse'd statement ONCE (is it DML? which
@@ -3909,47 +4273,42 @@ impl ProxyServer {
                                 // them, not just simple-protocol text.
                                 #[cfg(feature = "edge-proxy")]
                                 if config.edge.enabled {
-                                    if let Some(end) = msg.payload.iter().position(|&b| b == 0) {
-                                        if let Some(q) =
-                                            crate::protocol::query_text(&msg.payload[end + 1..])
+                                    if let Some(q) = parsed_facts.sql() {
+                                        if !session
+                                            .edge_ineligible
+                                            .load(std::sync::atomic::Ordering::Relaxed)
+                                            && (Self::stmt_leaves_session_state(q)
+                                                || Self::cache_context_may_change(q))
                                         {
-                                            if !session
+                                            session
                                                 .edge_ineligible
-                                                .load(std::sync::atomic::Ordering::Relaxed)
-                                                && (Self::stmt_leaves_session_state(q)
-                                                    || Self::cache_context_may_change(q))
-                                            {
-                                                session.edge_ineligible.store(
-                                                    true,
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                );
-                                            }
-                                            let meta = if Self::is_edge_dml_sql(q) {
-                                                Some(crate::edge::fingerprint::write_tables(q))
-                                            } else if Self::is_edge_procedural_sql(q)
-                                                || Self::is_edge_txn_end_sql(q)
-                                            {
-                                                // Opaque write (EXECUTE/CALL/DO) or a
-                                                // COMMIT/END that makes in-transaction
-                                                // writes visible — memoize as the
-                                                // empty-set wildcard so the batch's
-                                                // Sync hook full-flushes.
-                                                Some(Vec::new())
+                                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                        let meta = if Self::is_edge_dml_sql(q) {
+                                            Some(crate::edge::fingerprint::write_tables(q))
+                                        } else if Self::is_edge_procedural_sql(q)
+                                            || Self::is_edge_txn_end_sql(q)
+                                        {
+                                            // Opaque write (EXECUTE/CALL/DO) or a
+                                            // COMMIT/END that makes in-transaction
+                                            // writes visible — memoize as the
+                                            // empty-set wildcard so the batch's
+                                            // Sync hook full-flushes.
+                                            Some(Vec::new())
+                                        } else {
+                                            None
+                                        };
+                                        if unnamed {
+                                            edge_unnamed_meta = meta;
+                                        } else {
+                                            let key =
+                                                Self::parse_stmt_name(&msg.payload).to_string();
+                                            if tr.tx_aborted {
+                                                let previous =
+                                                    edge_stmt_meta.insert(key.clone(), meta);
+                                                aborted_edge_undo.push((key, previous));
                                             } else {
-                                                None
-                                            };
-                                            if unnamed {
-                                                edge_unnamed_meta = meta;
-                                            } else {
-                                                let key =
-                                                    Self::parse_stmt_name(&msg.payload).to_string();
-                                                if tr.tx_aborted {
-                                                    let previous =
-                                                        edge_stmt_meta.insert(key.clone(), meta);
-                                                    aborted_edge_undo.push((key, previous));
-                                                } else {
-                                                    edge_stmt_meta.insert(key, meta);
-                                                }
+                                                edge_stmt_meta.insert(key, meta);
                                             }
                                         }
                                     }
@@ -3960,26 +4319,15 @@ impl ProxyServer {
                                 // state pins the session's reads to its home
                                 // (SET/RESET/DISCARD are decided at the Sync).
                                 if offload_on {
-                                    let sql = msg
-                                        .payload
-                                        .iter()
-                                        .position(|&b| b == 0)
-                                        .and_then(|end| {
-                                            crate::protocol::query_text(&msg.payload[end + 1..])
-                                        })
-                                        .unwrap_or("");
                                     if batch_reads
-                                        && !Self::standby_safe_read(sql, &state.tr_read_policy)
+                                        && !parsed_facts.standby_read(&state.tr_read_policy)
                                     {
                                         batch_reads = false;
                                     }
-                                    if Self::pins_reads(sql) {
+                                    if parsed_facts.sql().is_some_and(Self::pins_reads) {
                                         session
                                             .reads_pinned
                                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                                    }
-                                    if unnamed {
-                                        batch_parsed_unnamed = true;
                                     }
                                 }
                                 // Promotion: park an unnamed Parse that opens a
@@ -3994,14 +4342,22 @@ impl ProxyServer {
                                     && held_unnamed.is_none()
                                 {
                                     let sig = bytes::Bytes::copy_from_slice(&msg.payload[1..]);
-                                    held_unnamed = Some((msg.encode().freeze(), sig));
+                                    let encoded = msg.encode().freeze();
+                                    pending_unnamed_parse = Some((encoded.clone(), sig.clone()));
+                                    held_unnamed = Some((encoded, sig));
                                     add_to_pending = false;
-                                } else if let Some((held_msg, _)) = held_unnamed.take() {
-                                    let mut combined =
-                                        BytesMut::with_capacity(held_msg.len() + pending.len());
-                                    combined.extend_from_slice(&held_msg);
-                                    combined.extend_from_slice(&pending);
-                                    pending = combined;
+                                } else {
+                                    if let Some((held_msg, _)) = held_unnamed.take() {
+                                        let mut combined =
+                                            BytesMut::with_capacity(held_msg.len() + pending.len());
+                                        combined.extend_from_slice(&held_msg);
+                                        combined.extend_from_slice(&pending);
+                                        pending = combined;
+                                    }
+                                    if unnamed {
+                                        let sig = bytes::Bytes::copy_from_slice(&msg.payload[1..]);
+                                        pending_unnamed_parse = Some((msg.encode().freeze(), sig));
+                                    }
                                 }
                             }
                             MessageType::Bind => {
@@ -4009,72 +4365,53 @@ impl ProxyServer {
                                 if stmt_ref.is_none() {
                                     batch_binds_unnamed = true;
                                 }
+                                let bound_facts = match stmt_ref {
+                                    Some(name) => stmt_facts.get(name),
+                                    None => unnamed_facts.as_ref(),
+                                };
+                                cycle_route.observe_bind(bound_facts);
                                 if tr.track_gucs {
                                     let bound = match stmt_ref {
-                                        Some(name) => stmt_registry
-                                            .get(name)
-                                            .and_then(|b| Self::parse_msg_sql_bytes(b))
-                                            .map_or(Bound::Unknown, Self::tr_bound),
+                                        Some(_) => bound_facts
+                                            .map_or(Bound::Unknown, |f| f.tr_bound().clone()),
                                         None => unnamed_bound.clone(),
                                     };
                                     ext_set.on_bind(Self::leading_cstring(&msg.payload), bound);
                                 }
                                 if offload_on && batch_reads {
                                     batch_reads = match stmt_ref {
-                                        Some(name) => Self::named_standby_read(
-                                            &mut stmt_reads,
-                                            &stmt_registry,
-                                            name,
-                                            &state.tr_read_policy,
-                                        ),
+                                        Some(_) => bound_facts
+                                            .is_some_and(|f| f.standby_read(&state.tr_read_policy)),
                                         // The unnamed statement: only this
                                         // batch's own (classified) Parse.
                                         None => batch_parsed_unnamed,
                                     };
                                 }
-                                // A named statement that takes a session-level
-                                // advisory lock takes it at every execution,
-                                // not only the one it was Parsed for (a simple
-                                // unlock may have cleared the mark since, or
-                                // the batch may run on another connection).
-                                // The unnamed statement lives only on the
-                                // connection whose batch Parsed it, which that
-                                // batch marked: a simple Query (the only thing
-                                // that clears a mark) destroys it, and so does
-                                // the loss of that connection.
+                                // Session-level advisory lock acquire / release
+                                // across both named and unnamed statements (`PX-F06`).
                                 if track_session_locks
                                     && !batch_locks
-                                    && stmt_ref.is_some_and(|name| {
-                                        Self::named_takes_session_lock(
-                                            &mut stmt_locks,
-                                            &stmt_registry,
-                                            name,
-                                        )
-                                    })
+                                    && bound_facts.is_some_and(|f| f.takes_advisory_lock())
                                 {
                                     batch_locks = true;
                                 }
-                                let facts = stmt_ref.and_then(|name| {
-                                    Self::named_text_facts(&mut stmt_facts, &stmt_registry, name)
-                                });
-                                // One that releases them all. (The unnamed
-                                // statement of an earlier cycle is not read
-                                // here: its locks are taken to stay.)
                                 if track_session_locks
                                     && !batch_unlocks
-                                    && facts.is_some_and(|f| f.unlocks)
+                                    && bound_facts.is_some_and(|f| f.releases_session_locks())
                                 {
                                     batch_unlocks = true;
                                 }
-                                // A named statement of an earlier cycle runs
-                                // again: what it does counts again.
-                                if let Some(facts) = facts.filter(|_| {
-                                    stmt_ref.is_some_and(|name| {
-                                        !batch_defines.iter().any(|d| d == name)
-                                    })
-                                }) {
-                                    batch_bound = batch_bound.then(facts.effect);
-                                    batch_prepares |= config.pool_mode.pooled() && facts.prepares;
+                                // A statement of an earlier cycle runs again:
+                                // what it does counts again.
+                                let from_earlier_cycle = match stmt_ref {
+                                    Some(name) => !batch_defines.iter().any(|d| d == name),
+                                    None => !batch_parsed_unnamed,
+                                };
+                                if from_earlier_cycle {
+                                    if let Some(f) = bound_facts {
+                                        batch_bound = batch_bound.then(f.session_bound_effect());
+                                        batch_prepares |= config.pool_mode.pooled() && f.prepares();
+                                    }
                                 }
                                 // Unnamed statement: not tracked in
                                 // batch_refs, but the edge invalidation must
@@ -4112,6 +4449,8 @@ impl ProxyServer {
                                 }
                                 if msg.payload.starts_with(b"S\0") {
                                     plugin_unnamed = None;
+                                    batch_closed_unnamed = true;
+                                    pending_unnamed_parse = None;
                                 }
                                 if let Some(name) = Self::stmt_kind_name(&msg.payload) {
                                     Self::remember_batch_name(
@@ -4248,23 +4587,28 @@ impl ProxyServer {
                                         .fetch_add(resp.len() as u64, Ordering::Relaxed);
                                 }
                                 held_unnamed = None;
+                                pending_unnamed_parse = None;
+                                batch_closed_unnamed = false;
                                 // Nothing was closed on the backend: forget the
                                 // batch's Close requests without pruning.
                                 batch_closes.clear();
                                 batch_left_closed.clear();
                                 // ...and nothing was Parsed: the backend kept
                                 // the definitions the registry must keep too.
+                                if !aborted_facts_undo.is_empty() {
+                                    Self::undo_map_writes(
+                                        &mut stmt_facts,
+                                        std::mem::take(&mut aborted_facts_undo),
+                                    );
+                                }
+                                if let Some(prev) = aborted_unnamed_facts_undo.take() {
+                                    unnamed_facts = prev;
+                                }
+                                if let Some(prev) = aborted_unnamed_parse_undo.take() {
+                                    session_unnamed_parse = prev;
+                                }
+                                ext_hooks.rollback_aborted();
                                 if !aborted_undo.is_empty() {
-                                    // The memo never outlives a name the
-                                    // undo removes (nor holds bytes it drops).
-                                    if track_session_locks {
-                                        for (name, _) in &aborted_undo {
-                                            stmt_locks.remove(name);
-                                        }
-                                    }
-                                    for (name, _) in &aborted_undo {
-                                        stmt_facts.remove(name);
-                                    }
                                     Self::undo_map_writes(
                                         &mut stmt_registry,
                                         std::mem::take(&mut aborted_undo),
@@ -4280,11 +4624,16 @@ impl ProxyServer {
                             }
                         }
                         aborted_undo.clear();
+                        aborted_facts_undo.clear();
+                        aborted_unnamed_facts_undo = None;
+                        aborted_unnamed_parse_undo = None;
+                        ext_hooks.clear_aborted_undo();
                         #[cfg(feature = "edge-proxy")]
                         aborted_edge_undo.clear();
                         // The backend that held the session's open cycle failed
                         // (the recovery cleared `ext_dispatched`).
                         let mut faulted = false;
+                        let mut move_off_unnamed_home = false;
                         // A pre-query plugin's cached result answers a cycle
                         // that is one execution it can stand for (see
                         // `plugin_cycle_reply`), before any backend.
@@ -4336,8 +4685,45 @@ impl ProxyServer {
                                     && pm.has_hook(HookType::PostQuery)
                             })
                             .map(|pm| (pm, std::time::Instant::now()));
+                        // [switchover] hold gate (W05-1), as for a simple
+                        // Query: a new cycle that may write waits here, before
+                        // the re-home check and the routing.
+                        let held_refusal = if state.switchover.gate.holds_requests()
+                            && !skip_forward
+                            && hook_refusal.is_none()
+                            && !ends_refused
+                            && plugin_reply.is_none()
+                            && !continues_cycle
+                            && !copy_in
+                        {
+                            let effective_unnamed = held_unnamed
+                                .as_ref()
+                                .or(plugin_unnamed.as_ref())
+                                .or(session_unnamed_parse.as_ref())
+                                .map(|(p, _)| p.as_ref());
+                            Self::switchover_gate(
+                                Self::gate_batch_may_write(
+                                    &batch,
+                                    effective_unnamed,
+                                    &stmt_registry,
+                                ),
+                                session,
+                                state,
+                                config,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
                         let (used_node, sent) = if skip_forward {
                             (None, 0)
+                        } else if let Some(refusal) = held_refusal {
+                            // Nothing of the batch reaches a backend; a Flush
+                            // batch gets no ReadyForQuery.
+                            let sent =
+                                Self::answer_gate_refusal(stream, session, refusal, wait_ready)
+                                    .await?;
+                            (None, sent)
                         } else if let Some((refusal, _)) = hook_refusal.take() {
                             // A statement hook refused the cycle at this
                             // point: nothing of the batch reaches a backend.
@@ -4375,6 +4761,7 @@ impl ProxyServer {
                                 },
                             );
                             if let Some(parse) = parsed_unnamed {
+                                session_unnamed_parse = Some(parse.clone());
                                 plugin_unnamed = Some(parse);
                             }
                             (None, reply.len() as u64)
@@ -4429,23 +4816,46 @@ impl ProxyServer {
                                     // without Parsing it runs where that
                                     // statement lives.
                                     let unnamed_home = (offload_on
+                                        && !cycle_route.has_write
                                         && batch_binds_unnamed
                                         && !batch_parsed_unnamed)
                                         .then(|| unnamed_node.clone())
                                         .flatten();
+                                    move_off_unnamed_home = offload_on
+                                        && cycle_route.has_write
+                                        && batch_binds_unnamed
+                                        && !batch_parsed_unnamed
+                                        && unnamed_node.is_some()
+                                        && unnamed_node != home_node;
                                     // A cycle with no Parse is routed by the
                                     // first prepared statement it executes
-                                    // under read offload, or when the route
-                                    // plugin answered for its executions.
-                                    let ref_route_sql = if (offload_on || ext_hooks.routes())
+                                    // under read offload or when the route
+                                    // plugin answered; `cycle_route` separately
+                                    // carries any write/hint across the cycle
+                                    // (`PX-F11`) without allocating `String`.
+                                    let ref_route_sql: Option<&str> = if (offload_on
+                                        || ext_hooks.routes())
                                         && pending_route_sql.is_none()
                                         && !batch_parsed_unnamed
                                     {
                                         batch_refs
                                             .first()
-                                            .and_then(|n| stmt_registry.get(n))
-                                            .and_then(|b| Self::parse_msg_sql(b))
-                                            .map(str::to_string)
+                                            .and_then(|n| {
+                                                stmt_facts.get(n).and_then(|f| f.sql()).or_else(
+                                                    || {
+                                                        stmt_registry
+                                                            .get(n)
+                                                            .and_then(|b| Self::parse_msg_sql(b))
+                                                    },
+                                                )
+                                            })
+                                            .or_else(|| {
+                                                batch_binds_unnamed
+                                                    .then(|| {
+                                                        unnamed_facts.as_ref().and_then(|f| f.sql())
+                                                    })
+                                                    .flatten()
+                                            })
                                     } else {
                                         None
                                     };
@@ -4457,13 +4867,11 @@ impl ProxyServer {
                                     let (route_sql, route_from) = match unnamed_home.as_deref() {
                                         Some(node) => (None, Some(node)),
                                         None => (
-                                            pending_route_sql
-                                                .as_deref()
-                                                .or(ref_route_sql.as_deref()),
+                                            pending_route_sql.as_deref().or(ref_route_sql),
                                             current_node.as_deref(),
                                         ),
                                     };
-                                    Self::forward_extended_batch(
+                                    Self::forward_extended_batch_with_cycle(
                                         ForwardCtx {
                                             client: stream,
                                             conns,
@@ -4472,7 +4880,9 @@ impl ProxyServer {
                                                 offload_on,
                                                 may_offload: offload_on
                                                     && !tr.guc_cap_hit
-                                                    && !tr.serializable_default
+                                                    && !Self::standby_blocked_by_serializable(
+                                                        session, tr,
+                                                    )
                                                     && !session
                                                         .reads_pinned
                                                         .load(std::sync::atomic::Ordering::Relaxed),
@@ -4503,13 +4913,27 @@ impl ProxyServer {
                                             reparked: (batch_binds_unnamed
                                                 && !batch_parsed_unnamed
                                                 && held_unnamed.is_none())
-                                            .then_some(plugin_unnamed.as_ref())
+                                            .then(|| {
+                                                plugin_unnamed.as_ref().or_else(|| {
+                                                    session_unnamed_parse
+                                                        .as_ref()
+                                                        .filter(|_| move_off_unnamed_home)
+                                                })
+                                            })
                                             .flatten(),
+                                            stmt_facts: Some(&stmt_facts),
+                                            unnamed_facts: (!batch_parsed_unnamed)
+                                                .then_some(unnamed_facts.as_deref())
+                                                .flatten(),
+                                            prior_unnamed: plugin_unnamed
+                                                .as_ref()
+                                                .or(session_unnamed_parse.as_ref()),
                                         },
                                         &batch_refs,
                                         &stmt_registry,
                                         hold,
                                         &ext_hooks.route,
+                                        cycle_route.clone(),
                                     )
                                     .await
                                 }
@@ -4542,8 +4966,19 @@ impl ProxyServer {
                                                     reparked: (batch_binds_unnamed
                                                         && !batch_parsed_unnamed
                                                         && held_unnamed.is_none())
-                                                    .then_some(plugin_unnamed.as_ref())
+                                                    .then(|| {
+                                                        plugin_unnamed
+                                                            .as_ref()
+                                                            .or(session_unnamed_parse.as_ref())
+                                                    })
                                                     .flatten(),
+                                                    stmt_facts: Some(&stmt_facts),
+                                                    unnamed_facts: (!batch_parsed_unnamed)
+                                                        .then_some(unnamed_facts.as_deref())
+                                                        .flatten(),
+                                                    prior_unnamed: plugin_unnamed
+                                                        .as_ref()
+                                                        .or(session_unnamed_parse.as_ref()),
                                                 },
                                                 reprepare: &batch_refs,
                                             },
@@ -4602,6 +5037,11 @@ impl ProxyServer {
                                 Self::orphan_unnamed(conns, UnnamedStale::STATEMENT);
                                 unnamed_bound = Bound::Other;
                                 unnamed_node = None;
+                                if plugin_unnamed.is_none() {
+                                    unnamed_facts = None;
+                                    session_unnamed_parse = None;
+                                    ext_hooks.clear_unnamed();
+                                }
                             }
                             // A transaction end the emulation let through was
                             // refused with the failed-transaction status: the
@@ -4625,7 +5065,9 @@ impl ProxyServer {
                                 state,
                                 config,
                             );
-                            if batch_parsed_unnamed {
+                            if batch_parsed_unnamed
+                                || (move_off_unnamed_home && used_node.is_some() && !skip_forward)
+                            {
                                 if let Some(n) = used_node.as_ref() {
                                     unnamed_node = Some(n.clone());
                                 }
@@ -4640,16 +5082,15 @@ impl ProxyServer {
                         if let Some(n) = used_node {
                             current_node = Some(n);
                         }
-                        // The backend the cycle reached was given the unnamed
-                        // statement a plugin had answered: it holds it now.
-                        if let Some((_, sig)) = plugin_unnamed.as_ref() {
-                            if forwarded
-                                && current_node
-                                    .as_ref()
-                                    .and_then(|n| conns.get(n))
-                                    .is_some_and(|bc| bc.unnamed_sig.as_ref() == Some(sig))
-                            {
-                                plugin_unnamed = None;
+                        if delivered {
+                            if let Some(p) = pending_unnamed_parse.take() {
+                                session_unnamed_parse = Some(p);
+                                batch_closed_unnamed = false;
+                            } else if batch_closed_unnamed {
+                                session_unnamed_parse = None;
+                                unnamed_facts = None;
+                                ext_hooks.clear_unnamed();
+                                batch_closed_unnamed = false;
                             }
                         }
                         // What the batch's statements did to the session's
@@ -4677,6 +5118,30 @@ impl ProxyServer {
                         // backend has: a Flush leaves its cycle open (inside
                         // an implicit transaction), its Sync settles it.
                         if delivered {
+                            if (bound_effect.sets & super::session_bound::SETTINGS) != 0
+                                && !session
+                                    .cycle_errored
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                let executed = super::sql_prepared::executed_texts(
+                                    &batch,
+                                    held_unnamed.as_ref().map(|(parse, _)| &parse[..]),
+                                    &stmt_registry,
+                                );
+                                if executed.iter().any(|s| {
+                                    crate::protocol::leads_with_keyword(
+                                        crate::protocol::skip_leading_comments(s).as_bytes(),
+                                        "USE",
+                                    )
+                                }) {
+                                    session
+                                        .database_switched
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    session
+                                        .reads_pinned
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
                             tr.bound.apply(
                                 bound_effect,
                                 status_before,
@@ -4755,6 +5220,14 @@ impl ProxyServer {
                                     .reads_pinned
                                     .store(true, std::sync::atomic::Ordering::Relaxed);
                             }
+                        } else if delivered
+                            && wait_ready
+                            && !copying
+                            && !session.last_response_error.load(Ordering::Relaxed)
+                        {
+                            if let Some(sql) = pending_route_sql.as_deref() {
+                                Self::observe_helios_min_lsn_sql(sql, session);
+                            }
                         }
                         // The batch ended the COPY it reached in copy-in (its
                         // ReadyForQuery is in): the COPY failed and loaded
@@ -4775,8 +5248,17 @@ impl ProxyServer {
                                         reparked: (batch_binds_unnamed
                                             && !batch_parsed_unnamed
                                             && held_unnamed.is_none())
-                                        .then_some(plugin_unnamed.as_ref())
+                                        .then(|| {
+                                            plugin_unnamed.as_ref().or_else(|| {
+                                                session_unnamed_parse
+                                                    .as_ref()
+                                                    .filter(|_| faulted || move_off_unnamed_home)
+                                            })
+                                        })
                                         .flatten(),
+                                        stmt_facts: None,
+                                        unnamed_facts: None,
+                                        prior_unnamed: None,
                                     },
                                     &batch_refs,
                                     &stmt_registry,
@@ -4789,6 +5271,18 @@ impl ProxyServer {
                                 // circuit): the batch ran nothing, so it is not
                                 // recorded nor its names acknowledged.
                                 Self::tr_discard_refused(tr, session);
+                            }
+                            // The backend the cycle reached was given the unnamed
+                            // statement a plugin had answered: it holds it now.
+                            if let Some((_, sig)) = plugin_unnamed.as_ref() {
+                                if forwarded
+                                    && current_node
+                                        .as_ref()
+                                        .and_then(|n| conns.get(n))
+                                        .is_some_and(|bc| bc.unnamed_sig.as_ref() == Some(sig))
+                                {
+                                    plugin_unnamed = None;
+                                }
                             }
                             // Only a batch that reached the backend moves its
                             // cycle on there: a Flush leaves it open (on the
@@ -4859,6 +5353,7 @@ impl ProxyServer {
                         if refused_flush && !skip_forward {
                             cycle_refused = true;
                         }
+                        Self::sync_session_gucs(tr, session, &mut synced_guc_state);
                         // A `Sync` is the extended-protocol transaction/statement
                         // boundary (it yields ReadyForQuery); a `Flush` is not, so
                         // only a Sync triggers a pool release, and never while
@@ -4934,10 +5429,6 @@ impl ProxyServer {
                                     stmt_registry_bytes.saturating_sub(removed.len());
                             }
                             ext_hooks.forget(name);
-                            stmt_reads.remove(name);
-                            if track_session_locks {
-                                stmt_locks.remove(name);
-                            }
                             stmt_facts.remove(name);
                         }
                         // ...and the session's other backend connections may
@@ -4976,6 +5467,9 @@ impl ProxyServer {
                             // next Parse can re-route. Flush leaves it intact so
                             // the rest of the in-flight sequence stays put.
                             pending_route_sql = None;
+                            pending_unnamed_parse = None;
+                            batch_closed_unnamed = false;
+                            cycle_route = CycleRoute::default();
                             ext_hooks.end_cycle();
                             batch_defines.clear();
                             batch_refs.clear();
@@ -5207,6 +5701,7 @@ impl ProxyServer {
                         // session idle; an extended COPY keeps the permit
                         // until the Sync that settles it (`tr.ext_copy_end`).
                         if is_copy_end {
+                            Self::sync_session_gucs(tr, session, &mut synced_guc_state);
                             // Transaction/Statement pooling: park the
                             // connection once the session is idle (never
                             // mid-COPY, mid-transaction or with a cycle still
@@ -5287,5 +5782,200 @@ impl ProxyServer {
         Self::park_idle_conns(conns, tr, cycle_node.as_deref(), session, state, config).await;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod client_unit_tests {
+    use super::*;
+
+    fn wire(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn cstring(s: &str) -> Vec<u8> {
+        let mut out = s.as_bytes().to_vec();
+        out.push(0);
+        out
+    }
+
+    fn parse_frame(name: &str, sql: &str) -> Vec<u8> {
+        wire(b'P', &[cstring(name), cstring(sql), vec![0, 0]].concat())
+    }
+
+    fn describe_stmt_frame(name: &str) -> Vec<u8> {
+        wire(b'D', &[b"S".to_vec(), cstring(name)].concat())
+    }
+
+    fn describe_portal_frame(portal: &str) -> Vec<u8> {
+        wire(b'D', &[b"P".to_vec(), cstring(portal)].concat())
+    }
+
+    fn bind_frame(portal: &str, stmt: &str) -> Vec<u8> {
+        wire(b'B', &[cstring(portal), cstring(stmt), vec![0; 6]].concat())
+    }
+
+    fn execute_frame(portal: &str, max_rows: u32) -> Vec<u8> {
+        wire(
+            b'E',
+            &[cstring(portal), max_rows.to_be_bytes().to_vec()].concat(),
+        )
+    }
+
+    fn sync_frame() -> Vec<u8> {
+        wire(b'S', &[])
+    }
+
+    #[test]
+    fn completion_step_proves_unnamed_described_and_registered_cycles() {
+        let mut registry = HashMap::new();
+        registry.insert(
+            "cp1".to_string(),
+            bytes::Bytes::from(parse_frame("cp1", "COMMIT PREPARED 'gx1'")),
+        );
+
+        // Unnamed Parse + statement Describe + Bind + portal Describe + Execute + Sync
+        let unnamed_described = [
+            parse_frame("", "ROLLBACK PREPARED 'gx2'"),
+            describe_stmt_frame(""),
+            bind_frame("", ""),
+            describe_portal_frame(""),
+            execute_frame("", 0),
+            sync_frame(),
+        ]
+        .concat();
+        assert!(CompletionStep::prove_wire(
+            &unnamed_described,
+            None,
+            &registry,
+            ProxyServer::tenant_gate_exempt,
+        ));
+
+        // Registered named statement Bind + portal Describe + Execute + Sync
+        let bound_named = [
+            bind_frame("", "cp1"),
+            describe_portal_frame(""),
+            execute_frame("", 0),
+            sync_frame(),
+        ]
+        .concat();
+        assert!(CompletionStep::prove_wire(
+            &bound_named,
+            None,
+            &registry,
+            ProxyServer::tenant_gate_exempt,
+        ));
+
+        // Fresh named Parse definition stays gated (mutates stmt_registry)
+        let fresh_named = [
+            parse_frame("cp2", "ROLLBACK PREPARED 'gx2'"),
+            bind_frame("", "cp2"),
+            execute_frame("", 0),
+            sync_frame(),
+        ]
+        .concat();
+        assert!(!CompletionStep::prove_wire(
+            &fresh_named,
+            None,
+            &registry,
+            ProxyServer::tenant_gate_exempt,
+        ));
+
+        // Earlier-cycle unnamed statement Bind without fresh Parse stays gated
+        let bound_unnamed = [bind_frame("", ""), execute_frame("", 0), sync_frame()].concat();
+        assert!(!CompletionStep::prove_wire(
+            &bound_unnamed,
+            None,
+            &registry,
+            ProxyServer::tenant_gate_exempt,
+        ));
+
+        // Rejects mismatched Bind name or smuggled second statement
+        let mismatched = [
+            parse_frame("", "COMMIT PREPARED 'gx2'"),
+            bind_frame("", "cp1"),
+            execute_frame("", 0),
+            sync_frame(),
+        ]
+        .concat();
+        assert!(!CompletionStep::prove_wire(
+            &mismatched,
+            None,
+            &registry,
+            ProxyServer::tenant_gate_exempt,
+        ));
+
+        let multi = [
+            parse_frame("", "COMMIT PREPARED 'gx2'"),
+            parse_frame("evil", "SELECT 1"),
+            bind_frame("", ""),
+            execute_frame("", 0),
+            sync_frame(),
+        ]
+        .concat();
+        assert!(!CompletionStep::prove_wire(
+            &multi,
+            None,
+            &registry,
+            ProxyServer::tenant_gate_exempt,
+        ));
+    }
+
+    #[cfg(feature = "rate-limiting")]
+    #[test]
+    fn tx_end_batch_exempt_covers_named_described_and_promoted_cycles() {
+        let mut registry = HashMap::new();
+        registry.insert(
+            "commit_stmt".to_string(),
+            bytes::Bytes::from(parse_frame("commit_stmt", "COMMIT")),
+        );
+        registry.insert(
+            "select_stmt".to_string(),
+            bytes::Bytes::from(parse_frame("select_stmt", "SELECT 1")),
+        );
+
+        // Promoted unnamed Parse + Describe('P', "") + Execute + Sync
+        let held = parse_frame("", "ROLLBACK");
+        let promoted_tail = [
+            bind_frame("", ""),
+            describe_portal_frame(""),
+            execute_frame("", 0),
+            sync_frame(),
+        ]
+        .concat();
+        assert!(ProxyServer::tx_end_batch_exempt_with_registry(
+            &promoted_tail,
+            Some(&held),
+            &registry,
+        ));
+
+        // Named registered statement Bind + Execute + Sync
+        let reg_commit = [
+            bind_frame("", "commit_stmt"),
+            execute_frame("", 0),
+            sync_frame(),
+        ]
+        .concat();
+        assert!(ProxyServer::tx_end_batch_exempt_with_registry(
+            &reg_commit,
+            None,
+            &registry,
+        ));
+
+        // Non-tx-end named statement is NOT exempt
+        let reg_select = [
+            bind_frame("", "select_stmt"),
+            execute_frame("", 0),
+            sync_frame(),
+        ]
+        .concat();
+        assert!(!ProxyServer::tx_end_batch_exempt_with_registry(
+            &reg_select,
+            None,
+            &registry,
+        ));
     }
 }

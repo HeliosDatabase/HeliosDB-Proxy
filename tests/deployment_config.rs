@@ -1,10 +1,14 @@
 //! Deployment archive regressions exercised through the actual file loader.
+#[path = "common_tmp.rs"]
+mod common_tmp;
+
 use heliosdb_proxy::config::{NodeRole, ProxyConfig, TrMode};
 
 fn load(text: &str) -> heliosdb_proxy::Result<ProxyConfig> {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(file.path(), text).unwrap();
-    ProxyConfig::from_file(file.path().to_str().unwrap())
+    let dir = common_tmp::tempdir();
+    let path = dir.path().join("proxy.toml");
+    std::fs::write(&path, text).unwrap();
+    ProxyConfig::from_file(path.to_str().unwrap())
 }
 
 #[test]

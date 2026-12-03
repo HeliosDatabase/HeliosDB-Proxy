@@ -139,17 +139,15 @@ impl ProxyServer {
             .as_ref()
             .and_then(|af| af.password(&spec.user))
             .map(str::to_string);
+        #[cfg(feature = "auth-proxy")]
+        let credential = credential.or_else(|| {
+            state
+                .auth_gateway
+                .as_ref()
+                .and_then(|gw| gw.role_password(&spec.user))
+        });
         let opened = async {
-            let mut stream = tokio::time::timeout(
-                config.pool.acquire_timeout(),
-                TcpStream::connect(&spec.node),
-            )
-            .await
-            .map_err(|_| ProxyError::Connection(format!("Connection timeout to {}", spec.node)))?
-            .map_err(|e| {
-                ProxyError::Connection(format!("Failed to connect to {}: {e}", spec.node))
-            })?;
-            let _ = stream.set_nodelay(true);
+            let mut stream = Self::connect_backend_stream(&spec.node, config, state).await?;
             stream
                 .write_all(&spec.startup)
                 .await
@@ -167,15 +165,15 @@ impl ProxyServer {
         match opened {
             Ok((stream, frames)) => {
                 Self::note_backend_startup(state, &spec.node, &frames);
-                let conn = crate::pool::PooledConn {
+                let conn = crate::pool::PooledBackendConn {
                     stream,
                     slot,
                     tenant_slot,
-                    backend_key: Self::backend_key_data(&frames),
+                    backend_key: Self::backend_cancel_key_data(&frames),
                     settings: crate::pool::ParkedSettings::default(),
                     opened_at: std::time::Instant::now(),
                 };
-                let parked = pool.checkin_conn_capped(key, conn, spec.max_idle);
+                let parked = pool.checkin_backend_capped(key, conn, spec.max_idle);
                 if parked {
                     pool.note_topup(true);
                     if let Some(tenant_pool) = spec.tenant_pool.as_ref() {

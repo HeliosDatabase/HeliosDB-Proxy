@@ -4,7 +4,7 @@ The Admin API provides REST endpoints for monitoring, management, HA/migration c
 
 **Default address:** `127.0.0.1:9090` (loopback). Configurable via `admin_address` in `proxy.toml` or `--admin` on the command line.
 
-All responses use `Content-Type: application/json` unless otherwise noted. The two exceptions are the embedded web UI (`GET /` and `/ui`, served as `text/html`) and the edge SSE stream (`GET /api/edge/subscribe`, `text/event-stream`).
+All responses use `Content-Type: application/json` unless otherwise noted. The three exceptions are the embedded web UI (`GET /` and `/ui`, served as `text/html`), Prometheus metrics (`GET /metrics/prometheus`, served as `text/plain; version=0.0.4; charset=utf-8` by default, or `application/json` when `?format=json` is passed), and the edge SSE stream (`GET /api/edge/subscribe`, `text/event-stream`).
 
 Source of truth for everything below is the dispatch `match` in `src/admin.rs`.
 
@@ -88,19 +88,20 @@ Auth column: **token** = requires bearer token when `admin_token` is set; **open
 | `GET` | `/health/ready` | Readiness — 200 if ≥1 healthy backend, else 503 | — | token |
 | `GET` | `/readyz` | Readiness — alias of `/health/ready` | — | open |
 | `GET` | `/metrics` | Server metrics (JSON) | — | token |
-| `GET` | `/metrics/prometheus` | Server metrics (Prometheus text, wrapped in JSON `text`) | — | token |
-| `GET` | `/api/stats` | One versioned stats document for pollers such as HeliosDB-Lite (`schema_version` 1): nodes, pools, sessions, traffic, cache, tenants, rate limit, transaction replay, gateways; every section always present (`{"enabled":false,"reason":…}` when off). See [GET /api/stats](#get-apistats--schema_version-1) | — | token |
+| `GET` | `/metrics/prometheus` | Prometheus text exposition (`text/plain; version=0.0.4`, or `{"text":…}` with `?format=json`) | — | token |
+| `GET` | `/api/stats` | One versioned stats document for pollers (`schema_version` 1): `nodes`, `pools`, `sessions`, `traffic`, `cache`, `tenants`, `rate_limit`, `transaction_replay`, `gateways`, `switchover`, `batch`, `circuit_breaker`, `analytics`, `auth`, `schema_routing`; every section always present (`{"enabled":false,"reason":…}` when off). See [GET /api/stats](#get-apistats--schema_version-1) | — | token |
 | `GET` | `/version` | Proxy version | — | token |
 | `GET` | `/capabilities` | Per-subsystem compiled/enabled/wired manifest + `strict_config` flag (D-05); also at `/api/capabilities` | — | token |
 | `GET` | `/config` | Current configuration snapshot | — | token |
 | `GET` | `/topology` | Primary + healthy/unhealthy node sets in one call | — | token |
-| `GET` | `/nodes` | All backend nodes with health | — | token |
+| `GET` | `/nodes` | All backend nodes with health and WAL LSNs | — | token |
 | `GET` | `/nodes/{addr}` | Single node health (404 if unknown) | — | token |
 | `POST` | `/nodes/{addr}/enable` | Re-enable a node into routing | — | token |
 | `POST` | `/nodes/{addr}/disable` | Remove a node from routing | — | token |
 | `GET` | `/sessions` | Active client session count | — | token |
 | `GET` | `/pools` | Per-node connection pool stats | — | token |
 | `POST` | `/api/sql` | Execute SQL with transparent write routing | — | token |
+| `POST` | `/api/route/explain` | Non-executing route, hint, cache & policy explanation (`{"sql":…}`) | — | token |
 | `GET` | `/plugins` | Loaded WASM plugins (503 if manager not attached) | `wasm-plugins` | token |
 | `GET` | `/plugins/files` | Every file of the plugin directory and its state | `wasm-plugins` | token |
 | `POST` | `/plugins/reload` | Rescan the plugin directory now; report the changes | `wasm-plugins` | token |
@@ -109,15 +110,26 @@ Auth column: **token** = requires bearer token when `admin_token` is set; **open
 | `PUT` | `/admin/kv/{plugin}/{key}` | Set a plugin KV value (UTF-8 body; 413 on cap breach) | `wasm-plugins` | token |
 | `DELETE` | `/admin/kv/{plugin}/{key}` | Delete a plugin KV value (idempotent 200) | `wasm-plugins` | token |
 | `GET` | `/anomalies` | Anomaly-detector recent events (`?limit=N`) | `anomaly-detection` | token |
-| `GET` | `/analytics`, `/api/analytics` | Top queries by calls + the slow-query count (`?limit=N`) | `query-analytics` | token |
+| `GET` | `/analytics`, `/api/analytics` | Top queries (`?order_by=calls\|total_time\|avg_time\|errors\|p99\|rows&limit=N`) + slow-query count | `query-analytics` | token |
+| `GET` | `/analytics/slow`, `/api/analytics/slow` | Recent slow-query ring buffer (`?limit=N`, normalized unless `expose_query_text = true`) | `query-analytics` | token |
+| `GET` | `/analytics/patterns`, `/api/analytics/patterns` | N+1 and burst pattern alerts (`?kind=n_plus_one\|burst&limit=N`) | `query-analytics` | token |
+| `GET` | `/analytics/intents`, `/api/analytics/intents` | Query verb and intent breakdown | `query-analytics` | token |
+| `GET` | `/api/rate_limit` | Rate-limiter summary and decision totals, or one bucket (`?key=user:alice`) | `rate-limiting` | token |
+| `GET` | `/api/schema_routing`, `/api/schema_routing/tables` | Discovered/configured table workloads and routing rules (also `/api/schema-routing*`) | `schema-routing` | token |
+| `POST` | `/api/schema_routing/analyze` | Classify a SQL query's schema/vector routing decision (`{"sql":…}`) | `schema-routing` | token |
+| `POST` | `/api/schema_routing/refresh` | Trigger an immediate catalog metadata refresh | `schema-routing` | token |
 | `GET` | `/api/cache/heatmap` | Per-table query-cache heatmap + recommendations (`{"enabled":false}` while off) | `query-cache` | token |
 | `GET` | `/api/mcp/cache` | MCP tool-result cache counters, totals and per-owner (principal, tenant) usage (`{"enabled":false}` while off) | `query-cache` | token |
 | `POST` | `/api/mcp/cache/clear` | Clear the MCP tool-result cache: `{}` all, or the owners `{"principal","tenant"}` select (503 while off) | `query-cache` | token |
 | `GET` | `/api/chaos` | Read current chaos overrides | — | token |
 | `POST` | `/api/chaos` | Inject/clear a fault (`force_unhealthy`/`restore`/`reset`) | — | token |
+| `GET` | `/api/switchover` | Switchover hold-gate state, held waiters, and counters | — | token |
+| `POST` | `/api/switchover` | Begin or release a switchover hold (`{"action":"hold"\|"release","scope"?:…}`) | — | token |
+| `GET` | `/api/promotion` | Automatic standby promotion (`[auto_promote]`) state | — | token |
 | `POST` | `/api/replay` | Replay a journal window against a target backend (503 when `tr_enabled = false`) | *(default build)* | token |
 | `POST` | `/api/shadow` | Dual-execute a query and diff the results | *(default build)* | token |
-| `GET` | `/api/circuit` | Per-node circuit-breaker state | `circuit-breaker` | token |
+| `GET` | `/api/circuit` | Per-node circuit-breaker state, adaptive stats, and recent transitions | `circuit-breaker` | token |
+| `POST` | `/api/circuit` | Force a node's circuit (`{"node":…,"action":"open"\|"close"\|"reset"}`) | `circuit-breaker` | token |
 | `GET` | `/api/edge` | Edge/geo cache + registered-edge stats | `edge-proxy` | token |
 | `POST` | `/api/edge/register` | Register an edge with the home proxy | `edge-proxy` | token |
 | `POST` | `/api/edge/invalidate` | Broadcast a table-level invalidation | `edge-proxy` | token |
@@ -359,12 +371,55 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
   http://localhost:9090/api/chaos
 ```
 
-### GET /api/circuit
+### GET /api/switchover — POST /api/switchover
 
-Per-node circuit-breaker state (`closed` / `open` / `half-open`), so an operator can see which backends the breaker has tripped. **`503` unless built with `--features circuit-breaker`.**
+Inspect or control the switchover hold gate (`[switchover]` in `proxy.toml`). While a hold
+is active, incoming request-boundary writes (and reads when `[switchover] hold_reads = true`)
+wait up to `max_hold_ms` (bounded by `max_held_requests`, `53400` above it); sessions
+already inside an explicit `BEGIN ...` transaction are never held so lock holders can
+finish.
+
+```bash
+# Inspect state, held waiter count, and counters
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/api/switchover
+
+# Begin a global switchover hold (optional "scope" restricts to database / table / tenant)
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"action":"hold"}' \
+  http://localhost:9090/api/switchover
+
+# Release held requests (with anti-stampede release_jitter_ms spread)
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"action":"release"}' \
+  http://localhost:9090/api/switchover
+```
+
+### GET /api/promotion
+
+Inspect the single-proxy automatic standby promoter (`[auto_promote]`; reports
+`"enabled": false` when disabled).
+
+```bash
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/api/promotion
+```
+
+### GET /api/circuit — POST /api/circuit
+
+Inspect per-node circuit-breaker state (`closed` / `open` / `half_open`), failure and
+fast-fail counters, rolling adaptive threshold statistics (`adaptive`), and recent state
+transitions (`recent_transitions`), or manually force a node's circuit (`open`, `close`,
+or `reset`). **`503` unless built with `--features circuit-breaker` and
+`[circuit_breaker] enabled = true`.**
 
 ```bash
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/api/circuit
+
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"node":"db-standby-1.internal:5432","action":"reset"}' \
+  http://localhost:9090/api/circuit
 ```
 
 ---
@@ -410,11 +465,13 @@ never refused.
 
 ### GET /metrics/prometheus
 
-Prometheus text exposition format, wrapped in a JSON `text` field:
+Standard Prometheus text exposition format (`Content-Type: text/plain; version=0.0.4; charset=utf-8`), directly scrapable by Prometheus and OpenMetrics collectors:
 
-```json
-{ "text": "# HELP heliosdb_proxy_connections_total ...\n..." }
+```bash
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/metrics/prometheus
 ```
+
+Pass `?format=json` (`GET /metrics/prometheus?format=json`) when a JSON caller wants the legacy `{"text": "# HELP heliosdb_proxy_connections_total ...\n..."}` envelope.
 
 Besides the counters above, the body carries (P-03):
 
@@ -518,7 +575,7 @@ tier is off; `query_cache.refresh_hint` and `query_cache.refresh_ahead` (`claims
 the server counters carry `cache_excluded`, `cache_catalog_skipped`,
 `cache_time_travel_skipped` and `cache_ambiguous_skipped`.
 
-> This is not directly scrapable as raw Prometheus text — the payload is JSON with the exposition string in `text`, so a scraper must unwrap the `text` field. This endpoint is served unconditionally; there is no separate build flag that changes its format (the `observability` feature is a reserved no-op that pulls no dependency — see the feature-flags reference).
+> `GET /metrics/prometheus` returns raw `text/plain; version=0.0.4; charset=utf-8` directly scrapable by Prometheus; pass `?format=json` to receive `{"text": "..."}` as JSON. In addition to the series above, enabled subsystems export `heliosdb_proxy_rate_limit_decisions_total{decision}`, `heliosdb_proxy_rate_limit_buckets`, `heliosdb_proxy_rate_limit_overflow_requests_total`, `heliosdb_proxy_circuit_state{node}`, `heliosdb_proxy_circuit_opens_total{node}`, `heliosdb_proxy_circuit_fast_fail_total{node}`, `heliosdb_proxy_analytics_*`, `heliosdb_proxy_auth_*`, `heliosdb_proxy_switchover_*`, `heliosdb_proxy_batch_*`, `heliosdb_proxy_schema_routing_*`, `heliosdb_proxy_cache_single_flight_*`, and `heliosdb_proxy_cache_dependencies_*`. This endpoint is served unconditionally (the `observability` feature is a reserved no-op — see the feature-flags reference).
 
 ### GET /sessions
 
@@ -655,7 +712,7 @@ Example (abridged; the example fixture has every field):
 | `proxy_version` | string | The proxy's version, as `GET /version`. |
 | `generated_at` | string | When the document was built. |
 | `uptime_secs` | integer, seconds | Since the admin API started, at daemon startup. |
-| `nodes`, `pools`, `sessions`, `traffic`, `cache`, `tenants`, `rate_limit`, `transaction_replay`, `gateways` | object | The sections below, always present. |
+| `nodes`, `pools`, `sessions`, `traffic`, `cache`, `tenants`, `rate_limit`, `transaction_replay`, `gateways`, `switchover`, `batch`, `circuit_breaker`, `analytics`, `auth`, `schema_routing` | object | The 15 sections below, always present (`{"enabled": false, "reason": "..."}` when compiled out or off). |
 
 **`nodes`**: always enabled. From `/nodes`, `/topology`, `/api/circuit` and `/metrics`
 (`node_slots`, `reconnect_slots`, the server counters).
@@ -690,6 +747,8 @@ Per node:
 | `last_error` | string, nullable | Error of the last failed check. |
 | `lag_bytes` | integer, nullable, bytes | Replication lag from the WAL-position probe; `null` when unknown (a primary, or no probe has succeeded). |
 | `lag_sampled_at` | string, nullable | When `lag_bytes` was sampled. |
+| `primary_lsn` | string, nullable | Latest sampled primary WAL LSN (`X/Y`); `null` when unavailable. |
+| `replay_lsn` | string, nullable | Latest sampled standby replay WAL LSN (`X/Y`); `null` when unavailable. |
 | `override` | string, nullable | The operator override holding the node out of routing: `disabled` (`POST /nodes/{addr}/disable`) or `force_unhealthy` (`POST /api/chaos`). |
 | `circuit` | string, nullable | Circuit-breaker state: `closed`, `open` or `half_open`. `null` without the `circuit-breaker` feature or with `[circuit_breaker] enabled = false`. |
 | `backend_connections` | object, nullable | Only for a node with `[[nodes]] max_connections`: `limit`, `in_use` (backend connections held to it now, in use or parked idle), `waits_total`, `refusals_total` (53300 at the cap). `null` for an uncapped node: the proxy does not count its connections. |
@@ -757,6 +816,8 @@ counters. Disabled without the `query-cache` feature or with `[cache] enabled = 
 | `refresh_hint_total` | counter | Reads hinted `cache_refresh`. |
 | `compression_saved_bytes` | integer, bytes | Bytes L2 compression saves on the entries L2 holds now. |
 | `refresh_ahead` | object | `claims_total`, `completed_total`, `abandoned_total`; zeros while `[cache] refresh_ahead_ratio = 0`. |
+| `single_flight` | object | Cold-miss coalescing counters (`[cache] single_flight`): `collapsed_total`, `timeouts_total`, `unfilled_total`. |
+| `dependencies` | object | Catalog dependency resolver counters (`[cache] dependency_resolution`): `resolutions_total`, `unsupported_total`, `failed_total`, `map_hits_total`, `map_misses_total`, `fills_dropped_total`, `opaque_total`, `unresolvable_total`, `unsupported_reads_total`, `overflow_total`, `changes_total`, `evictions_total`. |
 | `not_cached` | object | Cacheable reads kept out of the cache: `oversize_total` (response over `max_cacheable_response_bytes`, not stored), `excluded_total` (`exclude_tables`), `catalog_total` (may name a system catalog), `time_travel_total` (an `AS OF` / `VERSIONS BETWEEN` comment), `ambiguous_text_total` (text PostgreSQL and HeliosDB-Nano/Lite may read differently). The last four are not looked up either. |
 | `heatmap` | object | Disabled while `[cache] heatmap_enabled = false`. Otherwise a summary of `GET /api/cache/heatmap` without per-table data: `window_secs`, `bucket_secs`, `max_tables`, `tables_tracked`, `tables_in_window`, `recommendations` (how many), `untracked_misses` and `invalidate_all` (in the window), `overflow_total`. |
 
@@ -782,12 +843,13 @@ Per tenant:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `key_by` | string | `[rate_limit] key_by`: `user`, `client_ip`, `database` or `global`. |
+| `key_by` | string | `[rate_limit] key_by`: `user`, `client_ip`, `database`, `tenant` or `global`. |
+| `default_qps`, `default_burst` | integer | Active default QPS and burst capacity per bucket. |
 | `max_concurrent` | integer | `[rate_limit] max_concurrent`, the in-flight cap per bucket; `0` = none. |
+| `on_limit` | string | Active exceeded action: `reject`, `queue`, or `throttle`. |
+| `cost_estimation` | boolean | Whether single-pass SQL cost estimation is enabled. |
 | `concurrency_refused_total` | counter | Requests refused with 53400 at `max_concurrent`. |
-
-Version 1 reports only the concurrency refusals: the token-bucket decisions are not
-counted in `/metrics`.
+| `tracked_keys`, `waiting`, `overflow_requests_total`, `decisions_total` | nullable | Live bucket count, queued waiters, overflow-bucket requests, and decision counters by outcome (`allowed`, `queued`, `throttled`, `warned`, `refused`, `paced`, `cancelled`); `null` when no limiter instance is attached. |
 
 **`transaction_replay`**: from `/metrics`. Disabled while `tr_enabled = false`.
 
@@ -810,9 +872,60 @@ gateway is off (`[http_gateway] enabled`; `[graphql_gateway] enabled` with the
 | `write_invalidations_total` | counter, nullable | Statements through the gateway that retired cached reads (C-02); `null` without the `query-cache` feature. |
 | `tool_cache` | object | `mcp` only: the MCP tool-result cache. Disabled without the `query-cache` feature or while `[mcp] tool_cache_enabled = false`. Otherwise `entries`, `bytes` and `owners` (now), `hits_total` and `misses_total` (all tools), `stores_total`, `stale_rejected_total`, `expired_total`, `fills_raced_total`, `evictions_total` (per-owner and global). Per-owner usage is `GET /api/mcp/cache`. |
 
+**`switchover`**: enabled when the switchover hold gate is attached (`[switchover]`).
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `state` | string | `"open"` or `"holding"`. |
+| `reason` | string, nullable | Reason for an active hold (`"manual"`, `"cutover"`, `"auto_promote"`, `"leader_loss"`), or `null` when open. |
+| `held_for_ms` | integer, nullable | Milliseconds the current hold has been active (`null` when open). |
+| `held_requests`, `max_hold_ms`, `max_held_requests` | integer | Waiters held now, and the configured bounds. |
+| `holds_total`, `held_total`, `hold_timeouts_total`, `hold_refused_total`, `forced_releases_total` | counter | Lifetime hold sessions, held requests, expired holds, cap refusals (`53400`), and forced releases. |
+
+**`batch`**: disabled while `[batch] enabled = false`.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `open_batches` | integer | Micro-batches collecting rows right now. |
+| `members_total`, `committed_total`, `coalesced_total`, `unknown_outcome_total` | counter | Single-row inserts admitted, committed batches, rows coalesced into multi-row statements, and transport-fault `08007` batches. |
+
+**`circuit_breaker`**: disabled without the `circuit-breaker` feature or while `[circuit_breaker] enabled = false`.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `failure_threshold`, `failure_window_secs`, `open_secs` | integer | Default breaker thresholds. |
+| `adaptive_threshold` | boolean | `[circuit_breaker] adaptive_enabled`. |
+| `open_nodes`, `half_open_nodes` | integer | Nodes currently `open` or `half_open`. |
+| `opens_total`, `fast_fails_total` | counter | Total circuit opens and fast-failed requests across all nodes. |
+
+**`analytics`**: disabled without the `query-analytics` feature or while `[analytics] enabled = false`.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `expose_query_text` | boolean | `[analytics] expose_query_text`. |
+| `slow_query_ms`, `fingerprints_tracked` | integer | Effective slow-query threshold (ms) and distinct fingerprints currently tracked. |
+| `queries_total`, `errors_total`, `slow_queries_total`, `dropped_total` | counter | Queries recorded, query errors, slow queries, and events shed by `queue_capacity`. |
+| `pattern_alerts_total` | object | Pattern alerts by kind (`n_plus_one`, `burst`). |
+
+**`auth`**: disabled without the `auth-proxy` feature or while `[auth] mode` is `passthrough` / `scram`.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `mode`, `tenant_binding` | string | Active identity mode (`jwt`, `oauth`, `api_key`, `ldap`, `cert`) and `[auth] tenant_binding`. |
+| `require_tls`, `allow_loopback_plaintext` | boolean | TLS enforcement flags. |
+| `attempts_total`, `successes_total`, `rejections_total`, `refused_total`, `cache_hits_total`, `provider_errors_total`, `tls_required_total`, `protocol_errors_total`, `jwks_refreshes_total`, `jwks_refresh_failures_total`, `api_key_reloads_total`, `api_key_reload_failures_total` | counter | Authentication attempts, verified logins, rejections, refusals, SHA-256 credential-cache hits, provider errors, and JWKS/API-key refresh counters. |
+
+**`schema_routing`**: disabled without the `schema-routing` feature or while `[schema_routing] enabled = false`.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `tables` | integer | Known table workload entries (discovered + static). |
+| `discovery_enabled`, `backend_unsupported` | boolean | Whether catalog discovery is enabled and whether the backend lacked PostgreSQL catalog tables. |
+| `analytics_decisions_total`, `vector_decisions_total`, `preferred_decisions_total`, `rule_decisions_total`, `ddl_signals_total`, `refreshes_ok_total`, `refreshes_failed_total`, `refreshes_unsupported_total` | counter | Routing decisions by class and catalog refresh outcomes. |
+
 ---
 
-## SQL Execution API
+## SQL Execution & Route Explain API
 
 ### POST /api/sql
 
@@ -844,6 +957,19 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
 **Write classification** — routed to the primary when the statement starts with: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `UPSERT`, `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `GRANT`, `REVOKE`, `VACUUM`, `REINDEX`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`. Everything else (chiefly `SELECT`) is a read. `node_role` is reported as `primary` / `standby` / `replica`.
 
 **Error responses** include `{"error":"No healthy primary node available"}` and `{"error":"Empty query"}`.
+
+### POST /api/route/explain
+
+Compute the proxy's full routing, hint, schema/vector classification, causal LSN, cache-eligibility, and circuit-breaker decision for a SQL statement **without opening or touching any backend connection** (the HTTP counterpart of `EXPLAIN (HELIOS) <sql>` on the PG-wire listener and `explain_route` on MCP).
+
+```bash
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"sql": "SELECT * FROM embeddings ORDER BY vec <=> $1 LIMIT 10", "tenant": "acme", "min_lsn": "0/16B3748"}' \
+  http://localhost:9090/api/route/explain
+```
+
+Optional request fields alongside `"sql"` (or `"query"`): `"tenant"`, `"user"`, `"database"`, `"in_transaction"` (bool), and `"min_lsn"` (PostgreSQL LSN string `"X/Y"` or integer).
 
 ---
 
@@ -916,12 +1042,45 @@ Recent events from the in-process anomaly detector (SQL-injection heuristics, au
 curl -H "Authorization: Bearer $ADMIN_TOKEN" "http://localhost:9090/anomalies?limit=20"
 ```
 
-### GET /analytics (alias /api/analytics)
+### GET /analytics (alias /api/analytics) and sub-views
 
-Top queries by call count (`fingerprint`, `normalized`, `calls`, `avg_ms`, `p99_ms`, `rows`, `errors`), the number of slow queries (`slow_query_count`) and `analytics_dropped_total`. The slow-query entries themselves, N+1 and intent results are not exposed (planned for a later 3.x release). Optional `?limit=N` (default 50). **`503` unless built with `--features query-analytics`.**
+Query analytics views (`--features query-analytics`, `[analytics] enabled = true`; `503` otherwise):
+
+- **`GET /api/analytics?order_by=calls|total_time|avg_time|errors|p99|rows&limit=50`** (alias `/analytics`) — top query fingerprints (`fingerprint`, `normalized`, `calls`, `total_ms`, `avg_ms`, `p99_ms`, `rows`, `errors`), `slow_query_count`, and `analytics_dropped_total`.
+- **`GET /api/analytics/slow?limit=50`** (alias `/analytics/slow`) — recent slow-query ring buffer, newest-first (`timestamp_ms`, `duration_ms`, `query`, `fingerprint`, `user`, `database`, `client_ip`, `node`, `rows`, `error`); `query` is the normalized statement unless `[analytics] expose_query_text = true`.
+- **`GET /api/analytics/patterns?kind=n_plus_one|burst&limit=100`** (alias `/analytics/patterns`) — active N+1 and query-burst pattern alerts, newest-first.
+- **`GET /api/analytics/intents`** (alias `/analytics/intents`) — statement counts grouped by verb and workload intent.
 
 ```bash
-curl -H "Authorization: Bearer $ADMIN_TOKEN" "http://localhost:9090/api/analytics?limit=50"
+curl -H "Authorization: Bearer $ADMIN_TOKEN" "http://localhost:9090/api/analytics?order_by=p99&limit=20"
+curl -H "Authorization: Bearer $ADMIN_TOKEN" "http://localhost:9090/api/analytics/slow?limit=20"
+curl -H "Authorization: Bearer $ADMIN_TOKEN" "http://localhost:9090/api/analytics/patterns"
+curl -H "Authorization: Bearer $ADMIN_TOKEN" "http://localhost:9090/api/analytics/intents"
+```
+
+### GET /api/rate_limit
+
+Inspect active rate-limiter settings, bucket count (`tracked_keys` / `max_buckets`), queued waiters, overflow requests, and decision counters (`allowed`, `queued`, `throttled`, `warned`, `refused`, `paced`, `cancelled`), or pass `?key=<scope>` (`user:<name>`, `ip:<addr>`, `db:<db>`, `tenant:<id>`, `global`) to inspect a single bucket's tokens, sliding window, in-flight requests, and decisions. **`503` unless built with `--features rate-limiting` and `[rate_limit] enabled = true`.**
+
+```bash
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/api/rate_limit
+curl -H "Authorization: Bearer $ADMIN_TOKEN" "http://localhost:9090/api/rate_limit?key=tenant:acme"
+```
+
+### GET /api/schema_routing, POST /api/schema_routing/{analyze,refresh}
+
+Inspect and exercise schema and vector routing (`--features schema-routing`, `[schema_routing] enabled = true`; hyphenated `/api/schema-routing*` aliases are also wired):
+
+- **`GET /api/schema_routing`** (alias `/api/schema_routing/tables`) — discovered and configured table workloads, vector columns/indexes, node tags, and routing rules.
+- **`POST /api/schema_routing/analyze`** (`{"sql": "SELECT ..."}`) — classify a statement's workload (`oltp`, `olap`, `vector`, …) and target node without executing it.
+- **`POST /api/schema_routing/refresh`** — run an immediate catalog discovery pass against the backend.
+
+```bash
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/api/schema_routing
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"sql":"SELECT id FROM embeddings ORDER BY vec <-> $1 LIMIT 5"}' \
+  http://localhost:9090/api/schema_routing/analyze
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/api/schema_routing/refresh
 ```
 
 ### GET /api/mcp/cache

@@ -10,7 +10,7 @@
 
 use serde::Serialize;
 
-use crate::config::{AuthMode, ProxyConfig, TopologyProviderKind};
+use crate::config::{ProxyConfig, TopologyProviderKind};
 
 /// One subsystem's build/runtime state.
 #[derive(Debug, Clone, Serialize)]
@@ -95,7 +95,7 @@ pub fn manifest(config: &ProxyConfig) -> Vec<Capability> {
         c(
             "anomaly-detection",
             cfg!(feature = "anomaly-detection"),
-            cfg!(feature = "anomaly-detection"),
+            config.anomaly.enabled && cfg!(feature = "anomaly-detection"),
             cfg!(feature = "anomaly-detection"),
             None,
         ),
@@ -109,16 +109,16 @@ pub fn manifest(config: &ProxyConfig) -> Vec<Capability> {
         c(
             "auth-proxy",
             cfg!(feature = "auth-proxy"),
-            !matches!(config.auth.mode, AuthMode::Passthrough),
+            config.auth.mode.is_identity(),
             cfg!(feature = "auth-proxy"),
-            None,
+            Some("[auth] mode = \"jwt\" | \"oauth\" | \"api_key\" | \"ldap\" | \"cert\"; SCRAM-SHA-256 ships in core ([auth] mode = \"scram\")"),
         ),
         c(
             "ldap-auth",
             cfg!(feature = "ldap-auth"),
-            false,
+            config.auth.mode == crate::config::AuthMode::Ldap,
             cfg!(feature = "ldap-auth"),
-            Some("no daemon config selector yet; library surface only"),
+            Some("[auth] mode = \"ldap\" (search-then-bind)"),
         ),
         c(
             "query-rewriting",
@@ -176,7 +176,7 @@ pub fn manifest(config: &ProxyConfig) -> Vec<Capability> {
             "heliosdb-topology",
             cfg!(feature = "heliosdb-topology"),
             false,
-            cfg!(feature = "heliosdb-topology"),
+            false,
             Some("bridge only; no daemon config selector yet"),
         ),
         c("mcp", true, config.mcp.enabled, true, None),
@@ -286,7 +286,7 @@ pub fn unavailable_enabled(config: &ProxyConfig) -> Vec<&'static str> {
         ),
         (
             "auth.mode",
-            !matches!(config.auth.mode, AuthMode::Passthrough),
+            config.auth.mode.is_identity() && config.auth.mode != crate::config::AuthMode::Ldap,
             cfg!(feature = "auth-proxy"),
         ),
         (
@@ -319,7 +319,11 @@ pub fn unavailable_enabled(config: &ProxyConfig) -> Vec<&'static str> {
             config.topology.provider != TopologyProviderKind::Static,
             cfg!(feature = "postgres-topology"),
         ),
-        ("ldap_auth", false, cfg!(feature = "ldap-auth")),
+        (
+            "auth.mode",
+            config.auth.mode == crate::config::AuthMode::Ldap,
+            cfg!(feature = "ldap-auth"),
+        ),
         ("observability", false, cfg!(feature = "observability")),
     ];
     checks
@@ -439,5 +443,123 @@ mod tests {
         assert_eq!(row(&config), (true, true, true));
         config.mcp.enabled = false;
         assert_eq!(row(&config), (true, false, true));
+    }
+
+    #[test]
+    fn capabilities_truth_for_library_only_and_core_scram_and_anomaly_toggle() {
+        use crate::config::AuthMode;
+
+        let mut config = ProxyConfig::default();
+        let m = manifest(&config);
+        let get = |name: &str| m.iter().find(|c| c.name == name).expect(name);
+
+        // Bridge-only features keep `wired = false`, while `auth-proxy` and
+        // `ldap-auth` are wired when their cargo features are compiled in.
+        assert_eq!(get("ldap-auth").wired, cfg!(feature = "ldap-auth"));
+        assert!(!get("ldap-auth").enabled);
+        assert!(!get("heliosdb-topology").wired);
+        assert!(!get("heliosdb-topology").enabled);
+        assert_eq!(get("auth-proxy").wired, cfg!(feature = "auth-proxy"));
+        assert!(!get("auth-proxy").enabled);
+
+        config.auth.mode = AuthMode::Jwt;
+        let m_jwt = manifest(&config);
+        assert!(
+            m_jwt
+                .iter()
+                .find(|c| c.name == "auth-proxy")
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(
+            unavailable_enabled(&config).contains(&"auth.mode"),
+            !cfg!(feature = "auth-proxy")
+        );
+
+        config.auth.mode = AuthMode::Ldap;
+        let m_ldap = manifest(&config);
+        assert!(
+            m_ldap
+                .iter()
+                .find(|c| c.name == "auth-proxy")
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            m_ldap
+                .iter()
+                .find(|c| c.name == "ldap-auth")
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(
+            unavailable_enabled(&config).contains(&"auth.mode"),
+            !cfg!(feature = "ldap-auth")
+        );
+
+        config.auth.mode = AuthMode::Passthrough;
+
+        // Anomaly detection defaults to enabled when compiled in, and turns
+        // off when `config.anomaly.enabled = false`. Default config never
+        // triggers `unavailable_enabled` on reduced builds.
+        assert_eq!(
+            get("anomaly-detection").enabled,
+            cfg!(feature = "anomaly-detection")
+        );
+        assert!(!unavailable_enabled(&config).contains(&"anomaly.enabled"));
+
+        config.anomaly.enabled = false;
+        let m_off = manifest(&config);
+        assert!(
+            !m_off
+                .iter()
+                .find(|c| c.name == "anomaly-detection")
+                .unwrap()
+                .enabled
+        );
+
+        // SCRAM-SHA-256 is compiled in core (`auth_scram`), so `mode = "scram"`
+        // must never report `auth-proxy` unavailable on reduced builds.
+        config.auth.mode = AuthMode::Scram;
+        config.auth.auth_file = Some("/etc/helios/users.txt".into());
+        let unavailable = unavailable_enabled(&config);
+        assert!(!unavailable.contains(&"auth.mode"));
+        assert!(!unavailable.contains(&"auth_proxy"));
+    }
+
+    #[test]
+    fn manifest_exhaustively_matches_expected_wired_truth() {
+        let m = manifest(&ProxyConfig::default());
+        assert_eq!(m.len(), 25, "expected 25 capability rows in manifest");
+        for cap in &m {
+            let expected_wired = match cap.name {
+                "pool-modes" => cfg!(feature = "pool-modes"),
+                "query-cache" => cfg!(feature = "query-cache"),
+                "routing-hints" => cfg!(feature = "routing-hints"),
+                "lag-routing" => cfg!(feature = "lag-routing"),
+                "rate-limiting" => cfg!(feature = "rate-limiting"),
+                "circuit-breaker" => cfg!(feature = "circuit-breaker"),
+                "query-analytics" => cfg!(feature = "query-analytics"),
+                "anomaly-detection" => cfg!(feature = "anomaly-detection"),
+                "multi-tenancy" => cfg!(feature = "multi-tenancy"),
+                "auth-proxy" => cfg!(feature = "auth-proxy"),
+                "ldap-auth" => cfg!(feature = "ldap-auth"),
+                "query-rewriting" => cfg!(feature = "query-rewriting"),
+                "wasm-plugins" => cfg!(feature = "wasm-plugins"),
+                "graphql-gateway" => cfg!(feature = "graphql-gateway"),
+                "schema-routing" => cfg!(feature = "schema-routing"),
+                "edge-proxy" => cfg!(feature = "edge-proxy"),
+                "postgres-topology" => cfg!(feature = "postgres-topology"),
+                "mcp-tool-cache" => cfg!(feature = "query-cache"),
+                "mcp" | "mcp-memory" | "http-gateway" | "ha-tr" => true,
+                "distribcache" | "heliosdb-topology" | "observability" => false,
+                other => panic!("unexpected capability in manifest: {other}"),
+            };
+            assert_eq!(
+                cap.wired, expected_wired,
+                "capability {:?} wired mismatch",
+                cap.name
+            );
+        }
     }
 }

@@ -1551,7 +1551,7 @@ mod tests {
     /// registered twice).
     #[test]
     fn a_rescan_loads_each_plugin_once_in_file_name_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         write_wasm(dir.path(), "20-second", "second", &["pre_query"], BLOCK_B);
         write_tar(
             dir.path(),
@@ -1578,7 +1578,7 @@ mod tests {
     /// as stale) until a good version arrives.
     #[test]
     fn a_failed_new_version_keeps_the_running_one() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let path = write_wasm(dir.path(), "guard", "guard", &["pre_query"], BLOCK_A);
         let pm = manager(dir.path(), |_| {});
         pm.rescan(true);
@@ -1618,7 +1618,7 @@ mod tests {
     /// name swaps the plugins.
     #[test]
     fn removed_and_renamed_files_unload_their_plugins() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let path = write_wasm(dir.path(), "p", "old-name", &["pre_query"], BLOCK_A);
         let pm = manager(dir.path(), |_| {});
         pm.rescan(true);
@@ -1639,7 +1639,7 @@ mod tests {
     /// module of the same name, which takes over when the artefact goes.
     #[test]
     fn an_artefact_shadows_a_bare_module_of_the_same_name() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let bare = write_wasm(dir.path(), "x", "x", &["pre_query"], BLOCK_B);
         let packed = write_tar(dir.path(), "x.tar.gz", "x", &["pre_query"], BLOCK_A, None);
         let pm = manager(dir.path(), |_| {});
@@ -1663,8 +1663,8 @@ mod tests {
     #[test]
     fn signatures_are_retried_and_a_trust_root_change_revokes() {
         use ed25519_dalek::Signer;
-        let dir = tempfile::tempdir().unwrap();
-        let trust = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
+        let trust = crate::test_tmp::tempdir();
         let k1 = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
         let k2 = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
         let publish = |key: &ed25519_dalek::SigningKey| {
@@ -1701,8 +1701,8 @@ mod tests {
     /// unloaded because of it) until it is fixed.
     #[test]
     fn a_broken_trust_root_keeps_the_loaded_plugins() {
-        let dir = tempfile::tempdir().unwrap();
-        let trust = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
+        let trust = crate::test_tmp::tempdir();
         let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
         std::fs::write(
             trust.path().join("k.pub"),
@@ -1735,7 +1735,7 @@ mod tests {
     /// created, its files load.
     #[test]
     fn a_missing_plugin_directory_is_not_an_error() {
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::test_tmp::tempdir();
         let dir = base.path().join("later");
         let pm = manager(&dir, |_| {});
         assert!(pm.rescan(true).is_quiet());
@@ -1749,7 +1749,7 @@ mod tests {
     /// slot frees, without its file changing.
     #[test]
     fn max_plugins_bounds_the_loaded_set() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let a = write_wasm(dir.path(), "a", "a", &["pre_query"], BLOCK_A);
         let b = write_wasm(dir.path(), "b", "b", &["pre_query"], BLOCK_B);
         let pm = manager(dir.path(), |c| c.max_plugins = 1);
@@ -1771,7 +1771,7 @@ mod tests {
     /// period; an explicit rescan does not wait.
     #[test]
     fn the_debounce_defers_a_change() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let path = write_wasm(dir.path(), "p", "p", &["pre_query"], BLOCK_A);
         let pm = manager(dir.path(), |c| {
             c.hot_reload_debounce = Duration::from_secs(3600)
@@ -1787,7 +1787,7 @@ mod tests {
     /// proxy never calls.
     #[test]
     fn plugins_that_would_never_run_are_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         write_wasm(dir.path(), "connect", "connect", &["on_connect"], BLOCK_A);
         write_wasm(dir.path(), "nothing", "nothing", &[], BLOCK_A);
         let pm = manager(dir.path(), |_| {});
@@ -1805,8 +1805,8 @@ mod tests {
     /// refuses one whose name another file provides.
     #[test]
     fn load_plugin_upserts_by_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
+        let other = crate::test_tmp::tempdir();
         let path = write_wasm(dir.path(), "p", "p", &["pre_query"], BLOCK_A);
         let pm = manager(dir.path(), |_| {});
         pm.load_plugin(&path).unwrap();
@@ -1829,7 +1829,7 @@ mod tests {
     /// `check_updates` reports a rescan as events.
     #[test]
     fn check_updates_reports_events() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let pm = manager(dir.path(), |_| {});
         let path = write_wasm(dir.path(), "p", "p", &["pre_query"], BLOCK_A);
         assert_eq!(

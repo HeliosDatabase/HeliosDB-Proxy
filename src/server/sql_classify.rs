@@ -53,8 +53,10 @@ impl ProxyServer {
             return true;
         }
 
-        // SET commands go to primary to maintain session state
-        if starts_with_ci(trimmed, "SET") && !starts_with_ci(trimmed, "SET TRANSACTION READ ONLY") {
+        // SET and database-switching commands go to primary / home node
+        if (starts_with_ci(trimmed, "SET") && !starts_with_ci(trimmed, "SET TRANSACTION READ ONLY"))
+            || starts_with_ci(trimmed, "USE")
+        {
             return true;
         }
 
@@ -519,6 +521,7 @@ impl ProxyServer {
     /// entry is trusted only while it still describes the very `Parse` bytes
     /// the registry holds (a redefinition or a refused-batch undo replaces
     /// them); an unknown name is not offloaded.
+    #[cfg(test)]
     pub(super) fn named_standby_read(
         memo: &mut HashMap<String, (bytes::Bytes, bool)>,
         registry: &HashMap<String, bytes::Bytes>,
@@ -562,30 +565,25 @@ impl ProxyServer {
             return true;
         }
         // Token-exact checks outside literals, comments and quoted names:
-        // `set_config(…)` and `… INTO TEMP[ORARY] …`.
+        // `set_config(…)` and `… INTO TEMP[ORARY] / pg_temp.* …`.
         let is = |w: &str, k: &str| w.eq_ignore_ascii_case(k);
         if !crate::replay_sql::all_calls_satisfy(core, |w| !is(w.text, "set_config"))
             .unwrap_or(false)
         {
             return true;
         }
-        // INTO TEMP needs the original ordered token stream; call eligibility
-        // above separately checks every possible string reading.
-        let (mut into_temp, mut after_into) = (false, false);
-        let scanned = crate::replay_sql::words(core, |w| {
-            into_temp |= !w.quoted && after_into && (is(w.text, "temp") || is(w.text, "temporary"));
-            after_into = !w.quoted && is(w.text, "into");
-            true
-        });
-        if scanned.is_err() {
+        if (kw("SELECT") || kw("WITH"))
+            && crate::protocol::contains_ci(core, "into")
+            && super::session_bound::selects_into_temporary(core)
+        {
             return true;
         }
-        if (kw("SELECT") || kw("WITH")) && into_temp {
-            return true;
-        }
-        // `CREATE [OR REPLACE] [GLOBAL | LOCAL] TEMP[ORARY] …`: leading
-        // keywords only, where no literal can occur.
+        // `CREATE [OR REPLACE] [GLOBAL | LOCAL] TEMP[ORARY] …` or `pg_temp.*`:
+        // leading keywords / temp schema check.
         if kw("CREATE") {
+            if crate::protocol::contains_ci(core, "pg_temp") {
+                return true;
+            }
             let mut rest = core.split_whitespace().skip(1).peekable();
             if rest.peek().is_some_and(|w| is(w, "or")) {
                 rest.next();

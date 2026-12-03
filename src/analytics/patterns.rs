@@ -2,12 +2,14 @@
 //!
 //! Detect problematic query patterns like N+1 queries and query bursts.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use super::config::PatternConfig;
 use super::fingerprinter::QueryFingerprint;
@@ -22,7 +24,43 @@ pub enum PatternAlert {
     Burst(QueryBurst),
 }
 
+/// The kind of a pattern alert (the `kind` label of
+/// `heliosdb_proxy_analytics_pattern_alerts_total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PatternKind {
+    /// N+1 query pattern
+    NplusOne,
+    /// Query burst
+    Burst,
+}
+
+impl PatternKind {
+    /// Every kind, in label order.
+    pub const ALL: [PatternKind; 2] = [PatternKind::NplusOne, PatternKind::Burst];
+
+    /// The label / `?kind=` value.
+    pub fn label(self) -> &'static str {
+        match self {
+            PatternKind::NplusOne => "n_plus_one",
+            PatternKind::Burst => "burst",
+        }
+    }
+
+    /// The kind a `?kind=` value names.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.label() == value)
+    }
+}
+
 impl PatternAlert {
+    /// The alert's kind.
+    pub fn kind(&self) -> PatternKind {
+        match self {
+            PatternAlert::NplusOne(_) => PatternKind::NplusOne,
+            PatternAlert::Burst(_) => PatternKind::Burst,
+        }
+    }
+
     /// Get severity level (1-5)
     pub fn severity(&self) -> u8 {
         match self {
@@ -77,7 +115,7 @@ impl PatternAlert {
 }
 
 /// N+1 query pattern
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NplusOnePattern {
     /// Session that exhibited the pattern
     pub session_id: String,
@@ -88,42 +126,49 @@ pub struct NplusOnePattern {
     /// Fingerprint hash
     pub fingerprint_hash: u64,
 
-    /// Number of repetitions
+    /// Most repetitions seen within one window
     pub repeat_count: usize,
 
     /// Time window in which repetitions occurred
     pub window: Duration,
 
-    /// First seen timestamp
+    /// When the pattern was first detected (nanos since the Unix epoch)
     pub first_seen_nanos: u64,
 
-    /// Last seen timestamp
+    /// When it was last detected (nanos since the Unix epoch)
     pub last_seen_nanos: u64,
 
     /// Tables involved
     pub tables: Vec<String>,
+
+    /// Executions that found the pattern going on (the first included)
+    pub occurrences: u64,
 }
 
 /// Query burst (many queries in short window)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct QueryBurst {
     /// Session that exhibited the burst
     pub session_id: String,
 
-    /// Number of queries in window
+    /// Most queries seen within one window
     pub query_count: usize,
 
     /// Detection window
     pub window: Duration,
 
-    /// Start timestamp
+    /// Start of the window the burst was first detected in (nanos since the
+    /// Unix epoch)
     pub start_nanos: u64,
 
-    /// End timestamp
+    /// When it was last detected (nanos since the Unix epoch)
     pub end_nanos: u64,
 
     /// Top fingerprints in burst
     pub top_fingerprints: Vec<(u64, usize)>,
+
+    /// Executions that found the burst going on (the first included)
+    pub occurrences: u64,
 }
 
 /// Session query history
@@ -222,19 +267,81 @@ impl SessionHistory {
     }
 }
 
+/// What identifies one alert: its kind, its session and (N+1) its
+/// statement shape. A pattern that goes on updates its alert.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AlertKey {
+    kind: PatternKind,
+    session_id: String,
+    fingerprint_hash: u64,
+}
+
+/// The kept alerts, each with the sequence number of its last update; the
+/// least recently updated is dropped first past `max_alerts`.
+#[derive(Default)]
+struct AlertStore {
+    by_key: HashMap<AlertKey, (u64, PatternAlert)>,
+    by_seq: BTreeMap<u64, AlertKey>,
+    next_seq: u64,
+}
+
+impl AlertStore {
+    /// Update the alert under `key` with `update`, or add `create()`.
+    /// Returns whether it was new.
+    fn upsert(
+        &mut self,
+        key: AlertKey,
+        max_alerts: usize,
+        update: impl FnOnce(&mut PatternAlert),
+        create: impl FnOnce() -> PatternAlert,
+    ) -> bool {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        if let Some((old_seq, alert)) = self.by_key.get_mut(&key) {
+            self.by_seq.remove(old_seq);
+            *old_seq = seq;
+            update(alert);
+            self.by_seq.insert(seq, key);
+            return false;
+        }
+        self.trim_to(max_alerts.max(1).saturating_sub(1));
+        self.by_seq.insert(seq, key.clone());
+        self.by_key.insert(key, (seq, create()));
+        true
+    }
+
+    fn trim_to(&mut self, cap: usize) {
+        while self.by_key.len() > cap {
+            let Some((_, oldest)) = self.by_seq.pop_first() else {
+                break;
+            };
+            self.by_key.remove(&oldest);
+        }
+    }
+
+    /// The alerts, most recently updated first.
+    fn ordered(&self) -> Vec<PatternAlert> {
+        self.by_seq
+            .iter()
+            .rev()
+            .filter_map(|(_, key)| self.by_key.get(key).map(|(_, a)| a.clone()))
+            .collect()
+    }
+}
+
 /// Pattern detector
 pub struct PatternDetector {
-    /// Configuration
-    config: PatternConfig,
+    /// Live configuration (swapped atomically on SIGHUP reload)
+    config: ArcSwap<PatternConfig>,
 
     /// Per-session history
     sessions: DashMap<String, SessionHistory>,
 
-    /// Detected alerts
-    alerts: RwLock<VecDeque<PatternAlert>>,
+    /// Detected alerts, one per pattern
+    alerts: Mutex<AlertStore>,
 
-    /// Alert counter
-    alert_count: AtomicU64,
+    /// Distinct alerts created, per kind
+    alert_counts: [AtomicU64; 2],
 
     /// Last cleanup time
     last_cleanup: RwLock<Instant>,
@@ -244,12 +351,19 @@ impl PatternDetector {
     /// Create new pattern detector
     pub fn new(config: PatternConfig) -> Self {
         Self {
-            config,
+            config: ArcSwap::from_pointee(config),
             sessions: DashMap::new(),
-            alerts: RwLock::new(VecDeque::new()),
-            alert_count: AtomicU64::new(0),
+            alerts: Mutex::new(AlertStore::default()),
+            alert_counts: Default::default(),
             last_cleanup: RwLock::new(Instant::now()),
         }
+    }
+
+    /// Reconfigure pattern thresholds, windows, and alert bounds in place.
+    pub fn update_config(&self, config: PatternConfig) {
+        let max_alerts = config.max_alerts.max(1);
+        self.config.store(Arc::new(config));
+        self.alerts.lock().trim_to(max_alerts);
     }
 
     /// Record a query execution
@@ -259,8 +373,9 @@ impl PatternDetector {
         _execution: &QueryExecution,
         fingerprint: &QueryFingerprint,
     ) {
+        let config = self.config.load();
         // Periodic cleanup
-        self.maybe_cleanup();
+        self.maybe_cleanup(&config);
 
         // Get or create session history. The `entry` API needs an owned key,
         // so going straight to it allocated a `String` copy of the session id
@@ -276,44 +391,69 @@ impl PatternDetector {
         };
 
         // Record the query
-        session.record_query(fingerprint, self.config.session_history_size);
+        session.record_query(fingerprint, config.session_history_size);
 
         // Check for N+1 pattern
-        if self.config.n_plus_one_detection {
-            self.check_n_plus_one(&session, fingerprint);
+        if config.n_plus_one_detection {
+            self.check_n_plus_one(&config, &session, fingerprint);
         }
 
         // Check for burst pattern
-        if self.config.burst_detection {
-            self.check_burst(&session);
+        if config.burst_detection {
+            self.check_burst(&config, &session);
         }
     }
 
-    /// Check for N+1 query pattern
-    fn check_n_plus_one(&self, session: &SessionHistory, fingerprint: &QueryFingerprint) {
-        let count = session.count_fingerprint_in_window(fingerprint.hash, Duration::from_secs(5));
+    /// Check for N+1 query pattern: the statement shape ran
+    /// `n_plus_one_threshold` times or more within `n_plus_one_window`.
+    fn check_n_plus_one(
+        &self,
+        config: &PatternConfig,
+        session: &SessionHistory,
+        fingerprint: &QueryFingerprint,
+    ) {
+        let window = config.n_plus_one_window;
+        let count = session.count_fingerprint_in_window(fingerprint.hash, window);
 
-        if count >= self.config.n_plus_one_threshold {
-            let pattern = NplusOnePattern {
+        if count >= config.n_plus_one_threshold {
+            let now = now_nanos();
+            let key = AlertKey {
+                kind: PatternKind::NplusOne,
                 session_id: session.session_id.clone(),
-                fingerprint: fingerprint.normalized.clone(),
                 fingerprint_hash: fingerprint.hash,
-                repeat_count: count,
-                window: Duration::from_secs(5),
-                first_seen_nanos: now_nanos(),
-                last_seen_nanos: now_nanos(),
-                tables: fingerprint.tables.clone(),
             };
-
-            self.add_alert(PatternAlert::NplusOne(pattern));
+            self.add_alert(
+                key,
+                config.max_alerts,
+                |alert| {
+                    if let PatternAlert::NplusOne(p) = alert {
+                        p.repeat_count = p.repeat_count.max(count);
+                        p.last_seen_nanos = now;
+                        p.occurrences += 1;
+                    }
+                },
+                || {
+                    PatternAlert::NplusOne(NplusOnePattern {
+                        session_id: session.session_id.clone(),
+                        fingerprint: fingerprint.normalized.clone(),
+                        fingerprint_hash: fingerprint.hash,
+                        repeat_count: count,
+                        window,
+                        first_seen_nanos: now,
+                        last_seen_nanos: now,
+                        tables: fingerprint.tables.clone(),
+                        occurrences: 1,
+                    })
+                },
+            );
         }
     }
 
     /// Check for query burst
-    fn check_burst(&self, session: &SessionHistory) {
-        let count = session.count_in_window(self.config.burst_window);
+    fn check_burst(&self, config: &PatternConfig, session: &SessionHistory) {
+        let count = session.count_in_window(config.burst_window);
 
-        if count >= self.config.burst_threshold {
+        if count >= config.burst_threshold {
             // Get top fingerprints in the burst
             let repeated = session.get_repeated_fingerprints(3);
             let top_fingerprints: Vec<_> = repeated
@@ -321,48 +461,70 @@ impl PatternDetector {
                 .take(5)
                 .map(|(hash, count, _, _)| (*hash, *count))
                 .collect();
-
-            let burst = QueryBurst {
+            let now = now_nanos();
+            let window = config.burst_window;
+            let key = AlertKey {
+                kind: PatternKind::Burst,
                 session_id: session.session_id.clone(),
-                query_count: count,
-                window: self.config.burst_window,
-                // saturating_sub avoids u64 underflow if the wall clock is
-                // near epoch / the window is enormous; 0 = "window opened at
-                // epoch 0", which retains all recent entries as intended.
-                start_nanos: now_nanos().saturating_sub(self.config.burst_window.as_nanos() as u64),
-                end_nanos: now_nanos(),
-                top_fingerprints,
+                fingerprint_hash: 0,
             };
-
-            self.add_alert(PatternAlert::Burst(burst));
+            let update_top = top_fingerprints.clone();
+            self.add_alert(
+                key,
+                config.max_alerts,
+                |alert| {
+                    if let PatternAlert::Burst(b) = alert {
+                        b.query_count = b.query_count.max(count);
+                        b.end_nanos = now;
+                        b.top_fingerprints = update_top;
+                        b.occurrences += 1;
+                    }
+                },
+                || {
+                    PatternAlert::Burst(QueryBurst {
+                        session_id: session.session_id.clone(),
+                        query_count: count,
+                        window,
+                        // saturating_sub avoids u64 underflow if the wall
+                        // clock is near epoch / the window is enormous; 0 =
+                        // "window opened at epoch 0", which retains all
+                        // recent entries as intended.
+                        start_nanos: now.saturating_sub(window.as_nanos() as u64),
+                        end_nanos: now,
+                        top_fingerprints,
+                        occurrences: 1,
+                    })
+                },
+            );
         }
     }
 
-    /// Add an alert
-    fn add_alert(&self, alert: PatternAlert) {
-        self.alert_count.fetch_add(1, Ordering::Relaxed);
-
-        let mut alerts = self.alerts.write();
-        alerts.push_back(alert);
-
-        // Keep only recent alerts (max 1000)
-        while alerts.len() > 1000 {
-            alerts.pop_front();
+    /// Update the alert of `key`, or add a new one (counted per kind).
+    fn add_alert(
+        &self,
+        key: AlertKey,
+        max_alerts: usize,
+        update: impl FnOnce(&mut PatternAlert),
+        create: impl FnOnce() -> PatternAlert,
+    ) {
+        let kind = key.kind;
+        let created = self.alerts.lock().upsert(key, max_alerts, update, create);
+        if created {
+            self.alert_counts[kind as usize].fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Get recent alerts
+    /// Get the alerts kept, one per pattern, most recently seen first.
     pub fn get_alerts(&self) -> Vec<PatternAlert> {
-        self.alerts.read().iter().cloned().collect()
+        self.alerts.lock().ordered()
     }
 
     /// Get alerts by type
     pub fn get_n_plus_one_alerts(&self) -> Vec<NplusOnePattern> {
-        self.alerts
-            .read()
-            .iter()
+        self.get_alerts()
+            .into_iter()
             .filter_map(|a| match a {
-                PatternAlert::NplusOne(p) => Some(p.clone()),
+                PatternAlert::NplusOne(p) => Some(p),
                 _ => None,
             })
             .collect()
@@ -370,45 +532,53 @@ impl PatternDetector {
 
     /// Get burst alerts
     pub fn get_burst_alerts(&self) -> Vec<QueryBurst> {
-        self.alerts
-            .read()
-            .iter()
+        self.get_alerts()
+            .into_iter()
             .filter_map(|a| match a {
-                PatternAlert::Burst(b) => Some(b.clone()),
+                PatternAlert::Burst(b) => Some(b),
                 _ => None,
             })
             .collect()
     }
 
-    /// Get alert count
+    /// Distinct alerts created since start (all kinds)
     pub fn alert_count(&self) -> u64 {
-        self.alert_count.load(Ordering::Relaxed)
+        PatternKind::ALL
+            .iter()
+            .map(|k| self.alerts_created(*k))
+            .sum()
+    }
+
+    /// Distinct alerts of `kind` created since start.
+    pub fn alerts_created(&self, kind: PatternKind) -> u64 {
+        self.alert_counts[kind as usize].load(Ordering::Relaxed)
     }
 
     /// Clear alerts
     pub fn clear_alerts(&self) {
-        self.alerts.write().clear();
+        *self.alerts.lock() = AlertStore::default();
     }
 
     /// Cleanup inactive sessions
-    fn maybe_cleanup(&self) {
+    fn maybe_cleanup(&self, config: &PatternConfig) {
         let now = Instant::now();
         let mut last_cleanup = self.last_cleanup.write();
 
-        // Cleanup every minute
-        if now.duration_since(*last_cleanup) < Duration::from_secs(60) {
+        // Sessions idle past their timeout are dropped at most once per
+        // timeout (an idle session cannot hold a pattern for longer).
+        if now.duration_since(*last_cleanup) < config.session_timeout {
             return;
         }
         *last_cleanup = now;
         drop(last_cleanup);
 
         // Remove inactive sessions
-        let timeout = self.config.session_timeout;
+        let timeout = config.session_timeout;
         self.sessions
             .retain(|_, session| now.duration_since(session.last_activity) < timeout);
 
         // Enforce max sessions
-        while self.sessions.len() > self.config.max_sessions {
+        while self.sessions.len() > config.max_sessions {
             // Remove oldest session
             let oldest = self
                 .sessions
@@ -432,8 +602,10 @@ impl PatternDetector {
     /// Reset detector
     pub fn reset(&self) {
         self.sessions.clear();
-        self.alerts.write().clear();
-        self.alert_count.store(0, Ordering::Relaxed);
+        self.clear_alerts();
+        for count in &self.alert_counts {
+            count.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -445,11 +617,7 @@ fn now_nanos() -> u64 {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() > max {
-        format!("{}...", &s[..max])
-    } else {
-        s.to_string()
-    }
+    super::slow_log::truncate_text(s, max)
 }
 
 #[cfg(test)]
@@ -531,6 +699,7 @@ mod tests {
             first_seen_nanos: 0,
             last_seen_nanos: 0,
             tables: vec!["users".to_string()],
+            occurrences: 1,
         };
 
         let alert = PatternAlert::NplusOne(pattern);
@@ -540,7 +709,7 @@ mod tests {
     #[test]
     fn test_session_cleanup() {
         let config = PatternConfig {
-            session_timeout: Duration::from_millis(100),
+            session_timeout: Duration::from_millis(25),
             ..Default::default()
         };
 
@@ -556,13 +725,11 @@ mod tests {
         assert_eq!(detector.session_count(), 1);
 
         // Wait for timeout
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(40));
 
         // Record in new session to trigger cleanup
         detector.record_query("session-2", &execution, &fingerprint);
-
-        // Old session should be cleaned up (cleanup runs every minute in production,
-        // but our test may or may not have triggered it)
+        assert_eq!(detector.session_count(), 1);
     }
 
     #[test]
@@ -593,6 +760,7 @@ mod tests {
             first_seen_nanos: 0,
             last_seen_nanos: 0,
             tables: vec!["users".to_string()],
+            occurrences: 1,
         };
 
         let alert = PatternAlert::NplusOne(pattern);
@@ -603,17 +771,95 @@ mod tests {
         assert!(desc.contains("sess-123"));
     }
 
+    /// A pattern that goes on is one alert, updated: its count and last
+    /// seen move, its first seen stays. Distinct patterns are distinct
+    /// alerts, counted per kind, and the oldest go past `max_alerts`.
+    #[test]
+    fn alerts_are_deduplicated_per_pattern() {
+        let detector = PatternDetector::new(PatternConfig {
+            n_plus_one_threshold: 3,
+            burst_detection: false,
+            max_alerts: 2,
+            ..Default::default()
+        });
+        let fp = QueryFingerprinter::new();
+        for i in 0..10 {
+            let query = format!("SELECT * FROM users WHERE id = {i}");
+            let execution = QueryExecution::new(query.clone(), Duration::from_millis(1));
+            detector.record_query("s1", &execution, &fp.fingerprint(&query));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let alerts = detector.get_n_plus_one_alerts();
+        assert_eq!(alerts.len(), 1, "one alert for one pattern");
+        let alert = &alerts[0];
+        assert_eq!(alert.repeat_count, 10);
+        assert_eq!(alert.occurrences, 8, "the 3rd to the 10th execution");
+        assert!(alert.last_seen_nanos > alert.first_seen_nanos);
+        assert_eq!(detector.alerts_created(PatternKind::NplusOne), 1);
+
+        // Two more patterns: the least recently seen alert goes.
+        for session in ["s2", "s3"] {
+            for i in 0..3 {
+                let query = format!("SELECT * FROM orders WHERE id = {i}");
+                let execution = QueryExecution::new(query.clone(), Duration::from_millis(1));
+                detector.record_query(session, &execution, &fp.fingerprint(&query));
+            }
+        }
+        let kept: Vec<String> = detector
+            .get_n_plus_one_alerts()
+            .into_iter()
+            .map(|a| a.session_id)
+            .collect();
+        assert_eq!(kept, ["s3", "s2"]);
+        assert_eq!(detector.alerts_created(PatternKind::NplusOne), 3);
+        assert_eq!(detector.alert_count(), 3);
+    }
+
+    /// The N+1 window is configurable: repeats spread wider than it are no
+    /// pattern.
+    #[test]
+    fn the_n_plus_one_window_is_configurable() {
+        let detector = PatternDetector::new(PatternConfig {
+            n_plus_one_threshold: 2,
+            n_plus_one_window: Duration::from_millis(20),
+            burst_detection: false,
+            ..Default::default()
+        });
+        let fp = QueryFingerprinter::new();
+        let fingerprint = fp.fingerprint("SELECT 1");
+        let execution = QueryExecution::new("SELECT 1", Duration::from_millis(1));
+        detector.record_query("s", &execution, &fingerprint);
+        std::thread::sleep(Duration::from_millis(40));
+        detector.record_query("s", &execution, &fingerprint);
+        assert!(detector.get_alerts().is_empty());
+        detector.record_query("s", &execution, &fingerprint);
+        assert_eq!(detector.get_alerts().len(), 1);
+        assert_eq!(detector.get_alerts()[0].kind(), PatternKind::NplusOne);
+    }
+
+    /// A description cuts a long statement at a character boundary.
+    #[test]
+    fn descriptions_truncate_at_character_boundaries() {
+        let pattern = NplusOnePattern {
+            session_id: "s".to_string(),
+            fingerprint: format!("select '{}'", "é".repeat(40)),
+            fingerprint_hash: 1,
+            repeat_count: 5,
+            window: Duration::from_secs(5),
+            first_seen_nanos: 0,
+            last_seen_nanos: 0,
+            tables: vec![],
+            occurrences: 1,
+        };
+        assert!(PatternAlert::NplusOne(pattern)
+            .description()
+            .contains("..."));
+    }
+
     #[test]
     fn window_larger_than_uptime_does_not_panic() {
-        // Regression: `Instant::now() - window` panicked on Instant underflow
-        // when the monotonic clock was younger than the window (near host
-        // boot), and `now_nanos() - burst_window` underflowed the u64 nanos.
-        // A window larger than any possible uptime forces both fixed paths:
-        // the checked_sub None branch (every entry counts as in-window) and
-        // the saturating_sub start_nanos.
         let huge = Duration::from_secs(u64::MAX);
 
-        // Direct SessionHistory helpers: None branch retains all entries.
         let fp = QueryFingerprinter::new();
         let fingerprint = fp.fingerprint("SELECT * FROM users WHERE id = 1");
         let mut history = SessionHistory::new("s".to_string());
@@ -626,8 +872,6 @@ mod tests {
             3
         );
 
-        // Full detector burst path with an enormous window still fires an
-        // alert (computing saturating_sub start_nanos) without panicking.
         let config = PatternConfig {
             burst_window: huge,
             burst_threshold: 3,

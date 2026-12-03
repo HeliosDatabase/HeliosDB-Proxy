@@ -592,13 +592,7 @@ fn verification_error(rows_matched: bool, entry: &JournalEntry) -> String {
 /// its u64 numeric representation: `(hi << 32) | lo`. Returns `None`
 /// on malformed input.
 pub(crate) fn pg_lsn_to_u64(s: &str) -> Option<u64> {
-    let (hi, lo) = s.split_once('/')?;
-    let hi = u64::from_str_radix(hi.trim(), 16).ok()?;
-    let lo = u64::from_str_radix(lo.trim(), 16).ok()?;
-    if lo > u64::from(u32::MAX) {
-        return None;
-    }
-    Some((hi << 32) | lo)
+    crate::lsn::parse_pg_lsn(s)
 }
 
 /// Replay statistics

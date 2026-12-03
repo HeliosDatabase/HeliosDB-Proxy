@@ -56,7 +56,7 @@ heliosdb-topology = []
 # opt-in L2 payload compression (`[cache] l2_compression`).
 query-cache = ["dep:lru", "dep:zstd", "dep:lz4_flex"]
 
-# Query routing hints (/*+ route=primary */)
+# Query routing hints (/*helios:route=primary*/)
 routing-hints = []
 
 # Replica lag-aware routing with read-your-writes

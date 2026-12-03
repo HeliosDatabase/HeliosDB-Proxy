@@ -6,9 +6,12 @@
 # (the deadline branch handoff-test doesn't exercise). Uses the config field —
 # the HELIOS_DRAIN_TIMEOUT_SECS env override is explicitly unset here.
 set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:-./target/release/heliosdb-proxy}"
 IMG="postgres:18.4-bookworm"
-OUT="${OUT:-/tmp/drain-timeout}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 unset HELIOS_DRAIN_TIMEOUT_SECS
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -42,7 +45,8 @@ name = "pg"
 EOF
 
 "$BIN" --config "$OUT/proxy.toml" >"$OUT/proxy.log" 2>&1 & P=$!
-trap 'kill "$P" 2>/dev/null; wait "$P" 2>/dev/null' EXIT
+cleanup(){ kill "${P:-}" 2>/dev/null; wait "${P:-}" 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 for i in $(seq 1 30); do
   docker run --rm --network host -e PGPASSWORD=benchpass "$IMG" \
     psql "host=127.0.0.1 port=6432 user=bench dbname=benchdb sslmode=disable" -tAc "select 1" >/dev/null 2>&1 && break

@@ -7,12 +7,30 @@ impl ProxyServer {
     /// cache runs, the write generations their writes move (C-02,
     /// Sprinter 6a0c6c34d27a).
     pub(super) fn gateway_policy(&self) -> crate::gateway_policy::GatewayPolicy {
-        let policy = crate::gateway_policy::GatewayPolicy::default();
+        let policy = crate::gateway_policy::GatewayPolicy::default()
+            .with_switchover(
+                self.state.switchover.gate.clone(),
+                self.state.switchover.hold_reads,
+                self.state.switchover.release_jitter_ms,
+            )
+            .with_causal_lsn(
+                self.state.latest_primary_lsn.clone(),
+                self.config.lag_routing.causal_token_secret.clone(),
+            );
         #[cfg(feature = "rate-limiting")]
         let policy = match self.state.rate_limiter.as_ref() {
-            Some(limiter) => {
-                policy.with_rate_limiter(limiter.clone(), self.config.rate_limit.key_by)
-            }
+            Some(limiter) => policy
+                .with_rate_limiter(limiter.clone(), self.config.rate_limit.key_by)
+                .with_rate_limit_settings(
+                    self.config.rate_limit.unknown_tenant_key.clone(),
+                    self.state.latency.clone(),
+                    self.state.metrics.rate_limit_concurrency_refused.clone(),
+                ),
+            None => policy,
+        };
+        #[cfg(feature = "query-analytics")]
+        let policy = match self.state.analytics.as_ref() {
+            Some(analytics) => policy.with_analytics(analytics.clone()),
             None => policy,
         };
         #[cfg(feature = "query-rewriting")]
@@ -48,20 +66,76 @@ impl ProxyServer {
             } else {
                 policy
             };
-        policy
+        #[cfg(feature = "auth-proxy")]
+        let policy = match self.state.auth_gateway.as_ref() {
+            Some(gw) => policy.with_auth_gateway(gw.clone()),
+            None => policy,
+        };
+        #[cfg(feature = "anomaly-detection")]
+        let policy = policy.with_anomaly_detector(self.state.anomaly_detector.clone());
+        let policy = policy.with_hba(self.config.hba.clone());
+        let state_for_tls = self.state.clone();
+        let policy =
+            policy.with_tls_acceptor_loader(move || state_for_tls.tls_acceptor.load_full());
+        let backend_tls_mode = self.config.backend_tls_mode();
+        let backend_tls_cfg =
+            crate::backend::tls::client_config_with_ca(self.config.backend_ca_path())
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        "gateway backend CA load failed, falling back to system roots: {e}"
+                    );
+                    crate::backend::tls::default_client_config()
+                });
+        let policy = policy
+            .with_backend_tls(backend_tls_mode, backend_tls_cfg.clone())
+            .with_route_explainer(self.state.clone());
+        if self.config.branch.enabled {
+            let mgr = crate::branch::BranchManager::new(self.config.branch.clone())
+                .with_tls(backend_tls_mode, backend_tls_cfg);
+            policy.with_branch_manager(Arc::new(mgr))
+        } else if self.config.mcp.branch_tools_enabled {
+            let fallback_db = self
+                .config
+                .mcp
+                .backend_database
+                .clone()
+                .unwrap_or_else(|| self.config.branch.base_database.clone());
+            let bcfg = crate::config::BranchConfig {
+                enabled: true,
+                backend_host: self.config.mcp.backend_host.clone(),
+                backend_port: self.config.mcp.backend_port,
+                admin_user: self.config.mcp.backend_user.clone(),
+                admin_password: self.config.mcp.backend_password.clone(),
+                admin_database: self.config.branch.admin_database.clone(),
+                base_database: fallback_db,
+                route_enabled: self.config.branch.route_enabled,
+                route_mode: self.config.branch.route_mode,
+                route_allow: self.config.branch.route_allow.clone(),
+            };
+            let mgr =
+                crate::branch::BranchManager::new(bcfg).with_tls(backend_tls_mode, backend_tls_cfg);
+            policy.with_branch_manager(Arc::new(mgr))
+        } else {
+            policy
+        }
     }
 
     /// `[multi_tenancy]` with an HTTP, GraphQL or MCP gateway that has no
-    /// `tenant_header`: that gateway has no per-request tenant identity, so
-    /// its requests are not tenant-filtered. Refused under `strict_config`; a
-    /// loud warning otherwise. A gateway with a `tenant_header` filters every
-    /// request for the tenant it names (H-06), so it is refused at startup
-    /// while a tenant uses schema, database or branch isolation (W07).
+    /// `tenant_header` (nor `use_proxy_auth = true` with `tenant_binding = "from_claim"`):
+    /// that gateway has no per-request tenant identity, so its requests are not
+    /// tenant-filtered. Refused under `strict_config`; a loud warning otherwise.
+    /// A gateway with per-request tenant attribution filters every request by row,
+    /// so it is refused at startup while a tenant uses schema, database or branch
+    /// isolation (W07).
     pub(super) fn check_gateway_tenancy(config: &ProxyConfig) -> Result<()> {
         // W07: a gateway runs every request on its own backend database and
         // search_path, so it can serve a tenant only by its row filter; one
-        // with a `tenant_header` would run a schema-, database- or
+        // with per-request tenant attribution would run a schema-, database- or
         // branch-isolated tenant's requests outside its isolation.
+        let from_claim = config.auth.tenant_binding == crate::config::TenantBinding::FromClaim;
+        let has_attribution = |tenant_header: &str, use_proxy_auth: bool| -> bool {
+            !tenant_header.is_empty() || (use_proxy_auth && from_claim)
+        };
         let isolated: Vec<&str> = config
             .multi_tenancy
             .tenant_settings
@@ -72,15 +146,24 @@ impl ProxyServer {
         let attributed: Vec<&str> = [
             (
                 "http_gateway",
-                config.http_gateway.enabled && !config.http_gateway.tenant_header.is_empty(),
+                config.http_gateway.enabled
+                    && has_attribution(
+                        &config.http_gateway.tenant_header,
+                        config.http_gateway.use_proxy_auth,
+                    ),
             ),
             (
                 "graphql_gateway",
-                config.graphql_gateway.enabled && !config.graphql_gateway.tenant_header.is_empty(),
+                config.graphql_gateway.enabled
+                    && has_attribution(
+                        &config.graphql_gateway.tenant_header,
+                        config.graphql_gateway.use_proxy_auth,
+                    ),
             ),
             (
                 "mcp",
-                config.mcp.enabled && !config.mcp.tenant_header.is_empty(),
+                config.mcp.enabled
+                    && has_attribution(&config.mcp.tenant_header, config.mcp.use_proxy_auth),
             ),
         ]
         .into_iter()
@@ -99,15 +182,24 @@ impl ProxyServer {
         let gateways: Vec<&str> = [
             (
                 "http_gateway",
-                config.http_gateway.enabled && config.http_gateway.tenant_header.is_empty(),
+                config.http_gateway.enabled
+                    && !has_attribution(
+                        &config.http_gateway.tenant_header,
+                        config.http_gateway.use_proxy_auth,
+                    ),
             ),
             (
                 "graphql_gateway",
-                config.graphql_gateway.enabled && config.graphql_gateway.tenant_header.is_empty(),
+                config.graphql_gateway.enabled
+                    && !has_attribution(
+                        &config.graphql_gateway.tenant_header,
+                        config.graphql_gateway.use_proxy_auth,
+                    ),
             ),
             (
                 "mcp",
-                config.mcp.enabled && config.mcp.tenant_header.is_empty(),
+                config.mcp.enabled
+                    && !has_attribution(&config.mcp.tenant_header, config.mcp.use_proxy_auth),
             ),
         ]
         .into_iter()

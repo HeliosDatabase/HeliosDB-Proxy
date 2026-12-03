@@ -40,7 +40,7 @@ fn served(reply: &[Vec<u8>]) -> bool {
 #[cfg(feature = "wasm-plugins")]
 #[tokio::test]
 async fn hot_reload_follows_the_plugin_directory() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::test_tmp::tempdir();
     let h = Harness::new(0, None, |c| {
         plugins_from(c, &dir);
         c.plugins.hot_reload = true;
@@ -100,7 +100,7 @@ async fn hot_reload_follows_the_plugin_directory() {
 #[cfg(feature = "wasm-plugins")]
 #[tokio::test]
 async fn without_hot_reload_a_rescan_is_explicit() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::test_tmp::tempdir();
     let h = Harness::new(0, None, |c| plugins_from(c, &dir)).await;
     assert!(h.server.spawn_plugin_watcher().is_none());
     let mut a = h.connect("acme").await;

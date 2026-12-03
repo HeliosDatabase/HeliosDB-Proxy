@@ -1,190 +1,96 @@
 ---
 name: heliosproxy-release
-description: Cut a HeliosProxy release. Bump version → CHANGELOG → commit → tag → push. The `crates-io.yml` workflow runs `cargo publish` on tag push. Use when the user says "release", "cut a version", "publish to crates.io", "tag a release", "bump version".
+description: Cut a HeliosProxy release. Bump version → CHANGELOG → release notes → quality gates → commit → tag → push. The `crates-io.yml`, `release.yml`, and `docker.yml` workflows publish on tag push. Use when the user says "release", "cut a version", "publish to crates.io", "tag a release", or "bump version".
 allowed-tools: Bash(git *), Bash(cargo *), Bash(gh *), Read, Edit
 related: [heliosproxy-overview, heliosproxy-install]
 ---
 
 # Cut a release
 
-Tag-driven publish. Pushing a `vX.Y.Z` tag whose number matches
-`Cargo.toml`'s `version` triggers
-[`.github/workflows/crates-io.yml`](../../.github/workflows/crates-io.yml),
-which runs `cargo publish --locked`. Repo secret
-`CARGO_REGISTRY_TOKEN` (set at the `HeliosDatabase` org level) provides
-the crates.io credential.
+Tag-driven publish. Pushing an annotated `vX.Y.Z` tag whose version
+matches `Cargo.toml` triggers:
+- [`.github/workflows/crates-io.yml`](../../.github/workflows/crates-io.yml) (`cargo publish --locked`),
+- [`.github/workflows/release.yml`](../../.github/workflows/release.yml) (Linux/macOS `x86_64` + `aarch64` archives built with `all-features,postgres-topology`, `.sha256` checksums, and GitHub Release notes from `docs/releases/X.Y.Z.md`), and
+- [`.github/workflows/docker.yml`](../../.github/workflows/docker.yml) (`ghcr.io/heliosdatabase/hdb-heliosdb-proxy:X.Y.Z`).
 
-🟡 Mutating, irreversible — once a version is published, it cannot
-be re-uploaded. Only yanked.
-
-## When to use
-
-- New patch release after merging a fix
-- Minor / major release with documented changes
-- Re-publishing the same tag after a transient registry failure
-  (use `workflow_dispatch`)
+🟡 Mutating, irreversible — once a version is published to crates.io, it
+cannot be overwritten (only yanked).
 
 ## Surfaces
 
 | Step | How |
 |---|---|
-| Bump version in `Cargo.toml` | `Edit` or `cargo set-version` |
-| Add CHANGELOG entry         | `Edit CHANGELOG.md` |
-| Commit                      | `git commit -am "release: X.Y.Z"` |
-| Push commit                 | `git push` |
-| Tag                         | `git tag -a vX.Y.Z -m "..."` |
-| Push tag (triggers workflow)| `git push origin vX.Y.Z` |
-| Watch run                   | `gh run watch` |
-| Verify on crates.io         | `curl https://crates.io/api/v1/crates/heliosdb-proxy` |
+| Bump version in `Cargo.toml` (+ `Cargo.lock`) | `Edit Cargo.toml` and `cargo update -p heliosdb-proxy` |
+| Update `CHANGELOG.md` + `docs/releases/X.Y.Z.md` | `Edit` |
+| Run quality gates | `scripts/ci-local.sh`, `heliosdb-proxy check`, Criterion & user-path gates |
+| Commit | `git commit -m "release: X.Y.Z"` |
+| Push commit & wait for `main` CI | `git push` |
+| Tag & push tag | `git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z` |
 
 ## Recipes
 
 ### Recipe 1: Standard release flow
 
 ```bash
-cd HeliosDB-Proxy            # your clone of HeliosDatabase/HeliosDB-Proxy
+cd HeliosDB-Proxy
 
-# 1. bump version
-# In Cargo.toml: version = "3.0.0" → "3.0.1"   (then `cargo update -p heliosdb-proxy`
-# so Cargo.lock carries the new version)
+# 1. Bump version in Cargo.toml (e.g. "3.1.0" -> "3.2.0") and refresh Cargo.lock
+cargo update -p heliosdb-proxy
 
-# 2. CHANGELOG and release notes
-# Move the "## [Unreleased]" entries into "## [3.0.1] - YYYY-MM-DD" with a
-# summary and Upgrade notes / Security / Added / Changed / Fixed sections.
-# Optionally write docs/releases/3.0.1.md: release.yml uses it as the
-# GitHub release body (followed by the generated PR list).
+# 2. Finalize CHANGELOG.md ("## [3.2.0] - YYYY-MM-DD"), docs/releases/3.2.0.md,
+#    README.md container tags, and docs/admin-api.md version examples.
 
-# 3. run the quality gates in CLAUDE.md (test matrix, clippy, fmt, MSRV,
-#    benchmarks, and the user-path gate required before every release),
-#    then confirm cargo is happy
+# 3. Run all mandatory quality gates (fmt, clippy, test matrix, MSRV 1.86,
+#    shipped config checks, Criterion bench-gate, and live user-path gate),
+#    then dry-run cargo publish:
 cargo publish --dry-run --locked
 
-# 4. commit
-git add Cargo.toml Cargo.lock CHANGELOG.md docs/releases/
-git commit -m "release: 3.0.1"
-
-# 5. push commit
+# 4. Commit and push to main first
+git add Cargo.toml Cargo.lock CHANGELOG.md README.md docs/
+git commit -m "release: 3.2.0"
 git push
 
-# 6. tag
-git tag -a v3.0.1 -m "v3.0.1"
-git push origin v3.0.1
+# 5. Once CI on main is green, create and push the annotated tag
+git tag -a v3.2.0 -m "v3.2.0"
+git push origin v3.2.0
 ```
 
-The tag push triggers three workflows: `crates-io.yml` (cargo publish),
-`release.yml` (Linux/macOS x86_64 + aarch64 binaries built with
-`all-features,postgres-topology`, `.sha256` files, GitHub release) and
-`docker.yml` (`ghcr.io/heliosdatabase/hdb-heliosdb-proxy:<version>`).
-
-### Recipe 2: Watch the publish run
+### Recipe 2: Watch workflow runs and verify crates.io
 
 ```bash
 gh run watch --workflow crates-io.yml -R HeliosDatabase/HeliosDB-Proxy
-```
 
-Or list recent runs:
-
-```bash
-gh run list --workflow crates-io.yml -R HeliosDatabase/HeliosDB-Proxy --limit 3
-# in_progress    release: 3.0.1  Publish to crates.io  v3.0.1  push
-```
-
-### Recipe 3: Verify the crate is live
-
-```bash
 curl -s https://crates.io/api/v1/crates/heliosdb-proxy | jq '{
-  default_version, num_versions, downloads, max_stable_version
+  default_version, max_stable_version, num_versions
 }'
 ```
 
-```json
-{
-  "default_version":     "3.0.1",
-  "num_versions":        3,
-  "downloads":           42,
-  "max_stable_version":  "3.0.1"
-}
-```
-
-`docs.rs` builds asynchronously after publish — typically appears
-within 5-30 minutes at <https://docs.rs/heliosdb-proxy/3.0.1>.
-
-### Recipe 4: Re-run the workflow against an existing tag
-
-If the publish failed transiently (network, registry blip), re-run
-without re-tagging:
+### Recipe 3: Verify tag ↔ `Cargo.toml` match before pushing
 
 ```bash
-gh workflow run crates-io.yml \
-  -R HeliosDatabase/HeliosDB-Proxy \
-  -f tag=v3.0.1
-```
-
-The workflow's `workflow_dispatch.inputs.tag` accepts an existing
-tag and re-runs cargo publish on it. The version still has to NOT
-exist on crates.io (you can't republish the same version, only
-recover from a failed first attempt).
-
-### Recipe 5: Quickly verify version match before tagging
-
-```bash
-TAG=v3.0.1
+TAG=v3.2.0
 CARGO=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
 [ "${TAG#v}" = "$CARGO" ] && echo "OK: tag matches Cargo.toml" \
                           || echo "MISMATCH: $TAG vs $CARGO"
 ```
 
-The workflow does this check before publishing — but better to
-catch it locally before pushing the tag.
-
-### Recipe 6: Yank a bad release (don't delete)
-
-If a published version contains a critical bug:
+### Recipe 4: Yank a defective version (never delete)
 
 ```bash
-cargo yank --vers 3.0.1 heliosdb-proxy
-```
-
-Yanked versions stay on crates.io but won't be picked up by `cargo
-add` / dep solvers as a default. Existing pinned consumers continue
-to work. Cut a fixed `3.0.2` ASAP.
-
-To un-yank:
-
-```bash
-cargo yank --vers 3.0.1 --undo heliosdb-proxy
+cargo yank --vers 3.2.0 heliosdb-proxy
 ```
 
 ## Pitfalls
 
-- **Tag and Cargo.toml MUST match.** The workflow fails loudly if
-  not. `v3.0.1` ↔ `version = "3.0.1"`. No `v` in Cargo.toml; `v`
-  in the tag.
-- **Push the commit BEFORE pushing the tag.** Otherwise the tag
-  refers to a SHA the workflow can't checkout. The workflow's
-  `actions/checkout` resolves the tag's commit; if the commit
-  isn't on origin, checkout fails.
-- **`cargo publish` is irreversible.** A typo in version number
-  burns that number forever. Triple-check before pushing the tag.
-- **Don't `--no-verify` cargo publish.** The verify step catches
-  most common errors (deps that don't exist on crates.io, bad
-  manifest fields). Skip it only if you've already verified
-  manually with `--dry-run`.
-- **`docs.rs` build can fail** even if `cargo publish` succeeded —
-  docs.rs uses `--all-features` per `[package.metadata.docs.rs]`
-  in `Cargo.toml`. A feature combination that compiles but has
-  doc-comment cycles can break docs.rs while the crate publishes
-  fine. Check <https://docs.rs/crate/heliosdb-proxy/latest/builds>.
-- **Make sure `CARGO_REGISTRY_TOKEN` is the org-scoped secret
-  with `publish-update` scope on the `heliosdb-proxy` crate.**
-  A wider-scoped token works but is risky. Generate at
-  <https://crates.io/me>.
+- **Tag and `Cargo.toml` version must match** (`v3.2.0` ↔ `version = "3.2.0"`).
+- **Push the commit to `main` and wait for CI before pushing the tag.**
+- **3.x minor releases are additive** — keep existing `proxy.toml` defaults
+  and public Rust API signatures backwards-compatible (deprecate rather
+  than removing public items).
 
 ## See also
 
-- `.github/workflows/crates-io.yml` — the workflow this skill drives
-- `heliosproxy-install` — what users get from the published artefact
-- `CHANGELOG.md` — the file you'll edit
-- crates.io: <https://crates.io/crates/heliosdb-proxy>
-- docs.rs: <https://docs.rs/heliosdb-proxy>
-- Code: [`Cargo.toml`](../../Cargo.toml) — version + metadata
+- `.github/workflows/crates-io.yml`, `.github/workflows/release.yml`, `.github/workflows/docker.yml`
+- `heliosproxy-install` — installing published releases
+- `CHANGELOG.md` and `docs/releases/`
+- Code: [`Cargo.toml`](../../Cargo.toml)

@@ -202,6 +202,11 @@ impl TenantManager {
         self.tenants.contains_key(tenant)
     }
 
+    /// True when `tenant` is registered or unknown tenants are permitted (`unknown_tenant = "allow"`).
+    pub fn accepts_tenant(&self, tenant: &TenantId) -> bool {
+        self.has_tenant(tenant) || self.config.allow_unknown_tenants
+    }
+
     /// Get all tenant IDs
     pub fn tenant_ids(&self) -> Vec<TenantId> {
         self.tenants.iter().map(|e| e.key().clone()).collect()

@@ -19,13 +19,16 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncWriteExt, BufReader};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
+#[cfg(test)]
 use tokio::net::TcpListener;
 
 use crate::agent_contract::{self, AgentContract};
 use crate::backend::client::{BoundedQueryResult, QueryResult};
 use crate::backend::types::TextValue;
-use crate::backend::{tls::default_client_config, BackendConfig, TlsMode};
+use crate::backend::BackendConfig;
 use crate::config::{McpConfig, MCP_DEFAULT_PRINCIPAL};
 use crate::gateway_policy::{GatewayPolicy, RequestIdentity};
 use crate::{ProxyError, Result};
@@ -47,15 +50,19 @@ struct Gateway<'a> {
     pool: &'a crate::gateway_pool::SharedBackendPool,
     policy: &'a GatewayPolicy,
     peer: Option<std::net::IpAddr>,
-    /// The tenant the request acts for (`[multi_tenancy]` + `tenant_header`).
+    /// The tenant the request acts for (`[multi_tenancy]` + `tenant_header` / `from_claim`).
     tenant: Option<&'a crate::gateway_policy::GatewayTenant>,
-    /// The principal the request's bearer token named ([`Principals`]).
+    /// The principal the request's bearer token or `[auth]` identity named.
     principal: &'a Arc<str>,
+    /// Optional mapped `(role, password)` when `use_proxy_auth = true`.
+    backend_auth: Option<&'a (String, String)>,
     /// The tool-result cache, when `[mcp] tool_cache_enabled`.
     #[cfg(feature = "query-cache")]
     cache: Option<&'a crate::mcp_cache::McpToolCache>,
     /// The agent memory tools, when `[mcp] memory_enabled`.
     memory: Option<&'a crate::mcp_memory::McpMemory>,
+    /// Optional causal LSN watermark from `X-Helios-Min-LSN` (`PX-S02`).
+    min_lsn: Option<u64>,
 }
 
 impl Gateway<'_> {
@@ -111,7 +118,11 @@ pub type ToolOutput = (String, Option<Value>);
 
 /// The statement `list_tables` runs.
 pub(crate) const LIST_TABLES_SQL: &str = "SELECT table_schema, table_name FROM information_schema.tables \
-                               WHERE table_schema <> 'pg_catalog' AND table_schema <> 'information_schema' \
+                               WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'citus', 'citus_internal', 'columnar', 'columnar_internal') \
+                               AND table_schema NOT LIKE 'pg!_%' ESCAPE '!' \
+                               AND table_schema NOT LIKE 'hdb!_%' ESCAPE '!' \
+                               AND table_schema NOT LIKE 'yb!_%' ESCAPE '!' \
+                               AND table_schema NOT LIKE 'aurora!_%' ESCAPE '!' \
                                ORDER BY table_schema, table_name";
 
 /// The bearer tokens the MCP gateway accepts and the principal each names:
@@ -179,6 +190,7 @@ impl Principals {
 pub(crate) struct McpShared {
     cfg: McpConfig,
     contract: Option<AgentContract>,
+    contracts: Vec<AgentContract>,
     pool: crate::gateway_pool::SharedBackendPool,
     policy: crate::gateway_policy::SharedGatewayPolicy,
     /// Admission cap (H-06 `max_concurrent_requests`): guards only
@@ -193,10 +205,19 @@ pub(crate) struct McpShared {
     memory: Option<Arc<crate::mcp_memory::McpMemory>>,
 }
 
+impl McpShared {
+    fn effective_contract(&self, principal: &str) -> Option<&AgentContract> {
+        self.contract
+            .as_ref()
+            .or_else(|| self.contracts.iter().find(|c| c.id == principal))
+    }
+}
+
 /// The MCP gateway server.
 pub struct McpServer {
     config: McpConfig,
     contract: Option<AgentContract>,
+    contracts: Vec<AgentContract>,
     pool: crate::gateway_pool::SharedBackendPool,
     policy: crate::gateway_policy::SharedGatewayPolicy,
     /// Refuse to start in read-only mode when the backend role can write
@@ -206,6 +227,8 @@ pub struct McpServer {
     /// daemon on its shared write generations.
     #[cfg(feature = "query-cache")]
     cache: Option<Arc<crate::mcp_cache::McpToolCache>>,
+    /// Optional `[branch]` sandbox manager (`D3` governed branch tools).
+    branch_manager: Option<Arc<crate::branch::BranchManager>>,
     /// The daemon's shutdown drain (stop accepting, count in-flight requests).
     drain: crate::gateway_drain::GatewayDrain,
 }
@@ -219,13 +242,29 @@ impl McpServer {
         Self {
             config,
             contract,
+            contracts: Vec::new(),
             pool,
             policy: Arc::new(GatewayPolicy::default()),
             strict_read_only_role: false,
             #[cfg(feature = "query-cache")]
             cache: None,
+            branch_manager: None,
             drain: crate::gateway_drain::GatewayDrain::new(),
         }
+    }
+
+    /// Attach the full `[[agent_contracts]]` table so authenticated principals
+    /// whose `id` matches a contract `id` automatically inherit that contract
+    /// when `[mcp] contract` is unset.
+    pub fn with_contracts(mut self, contracts: Vec<AgentContract>) -> Self {
+        self.contracts = contracts;
+        self
+    }
+
+    /// Attach a governed [`crate::branch::BranchManager`] for `branch_*` tools.
+    pub fn with_branch_manager(mut self, manager: Arc<crate::branch::BranchManager>) -> Self {
+        self.branch_manager = Some(manager);
+        self
     }
 
     /// Take part in the daemon's shutdown drain: stop accepting when it
@@ -255,7 +294,11 @@ impl McpServer {
     /// Whether the backend role can INSERT/UPDATE/DELETE/TRUNCATE any user
     /// table. Read-only mode is then only the GUC backstop plus the lexical
     /// guard, not a role-level guarantee.
-    async fn backend_role_can_write(cfg: &McpConfig) -> std::result::Result<bool, String> {
+    async fn backend_role_can_write(
+        cfg: &McpConfig,
+        policy: &GatewayPolicy,
+    ) -> std::result::Result<bool, String> {
+        let (tls_mode, tls_config) = policy.backend_tls();
         let bcfg = BackendConfig {
             host: cfg.backend_host.clone(),
             port: cfg.backend_port,
@@ -263,10 +306,10 @@ impl McpServer {
             password: cfg.backend_password.clone(),
             database: cfg.backend_database.clone(),
             application_name: Some("heliosproxy-mcp-probe".to_string()),
-            tls_mode: TlsMode::Disable,
+            tls_mode,
             connect_timeout: Duration::from_millis(cfg.query_timeout_ms),
             query_timeout: Duration::from_millis(cfg.query_timeout_ms),
-            tls_config: default_client_config(),
+            tls_config,
         };
         let mut client = crate::backend::BackendClient::connect(&bcfg)
             .await
@@ -277,7 +320,8 @@ impl McpServer {
                  'INSERT,UPDATE,DELETE,TRUNCATE')), false) \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
                  WHERE c.relkind IN ('r', 'p') \
-                 AND n.nspname NOT IN ('pg_catalog', 'information_schema')",
+                 AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'citus', 'citus_internal', 'columnar', 'columnar_internal') \
+                 AND n.nspname !~ '^(pg_|hdb_|yb_|aurora_)'",
             )
             .await
             .map_err(|e| e.to_string());
@@ -298,17 +342,17 @@ impl McpServer {
 
     /// Bind and serve the MCP HTTP endpoint until the task is dropped.
     pub async fn run(self) -> Result<()> {
-        let listener = TcpListener::bind(&self.config.listen_address)
-            .await
-            .map_err(|e| {
-                ProxyError::Network(format!("MCP bind {}: {}", self.config.listen_address, e))
-            })?;
+        let listener = crate::server::bind_reuseport(&self.config.listen_address).map_err(|e| {
+            ProxyError::Network(format!("MCP bind {}: {}", self.config.listen_address, e))
+        })?;
         tracing::info!(addr = %self.config.listen_address, read_only = self.config.read_only,
-            contract = ?self.contract.as_ref().map(|c| &c.id), "MCP agent gateway listening");
+            contract = ?self.contract.as_ref().map(|c| &c.id), "MCP agent gateway listening (SO_REUSEPORT)");
         // H-06: read-only should be a role property, not only the GUC
         // backstop + lexical guard (volatile functions can still write).
-        if self.config.read_only {
-            match Self::backend_role_can_write(&self.config).await {
+        // Under `use_proxy_auth = true` each request runs under its own
+        // mapped `[auth]` role rather than a static `backend_user`.
+        if self.config.read_only && !self.config.use_proxy_auth {
+            match Self::backend_role_can_write(&self.config, &self.policy).await {
                 Ok(true) if self.strict_read_only_role => {
                     return Err(ProxyError::Config(format!(
                         "[mcp] read_only = true but backend_user {:?} can write user tables; \
@@ -398,13 +442,42 @@ impl McpServer {
             .config
             .memory_on()
             .then(|| Arc::new(crate::mcp_memory::McpMemory::new(&self.config)));
+        let policy = if let Some(mgr) = self.branch_manager {
+            let mut p = (*self.policy).clone();
+            p = p.with_branch_manager(mgr);
+            Arc::new(p)
+        } else if self.policy.branch_manager().is_none() && self.config.branch_tools_enabled {
+            let base_db = self
+                .config
+                .backend_database
+                .clone()
+                .unwrap_or_else(|| "postgres".to_string());
+            let bcfg = crate::config::BranchConfig {
+                enabled: true,
+                backend_host: self.config.backend_host.clone(),
+                backend_port: self.config.backend_port,
+                admin_user: self.config.backend_user.clone(),
+                admin_password: self.config.backend_password.clone(),
+                admin_database: "postgres".to_string(),
+                base_database: base_db,
+                ..crate::config::BranchConfig::default()
+            };
+            let (mode, tls_cfg) = self.policy.backend_tls();
+            let mgr = crate::branch::BranchManager::new(bcfg).with_tls(mode, tls_cfg);
+            let mut p = (*self.policy).clone();
+            p = p.with_branch_manager(Arc::new(mgr));
+            Arc::new(p)
+        } else {
+            self.policy
+        };
         Arc::new(McpShared {
             admission: tokio::sync::Semaphore::new(self.config.max_concurrent_requests),
             principals: Principals::from_config(&self.config),
             cfg: self.config,
             contract: self.contract,
+            contracts: self.contracts,
             pool: self.pool,
-            policy: self.policy,
+            policy,
             #[cfg(feature = "query-cache")]
             cache: self.cache,
             memory,
@@ -412,12 +485,25 @@ impl McpServer {
     }
 
     pub(crate) async fn handle_connection(
-        mut stream: tokio::net::TcpStream,
+        stream: tokio::net::TcpStream,
         peer: std::net::SocketAddr,
         shared: Arc<McpShared>,
     ) -> Result<()> {
         use crate::http_util;
-        let (reader, mut writer) = stream.split();
+        let client_stream = match http_util::accept_gateway_stream(
+            stream,
+            shared.cfg.use_proxy_tls,
+            &shared.policy,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!(%peer, "MCP TLS handshake failed: {e}");
+                return Ok(());
+            }
+        };
+        let (reader, mut writer) = tokio::io::split(client_stream);
         let mut reader = BufReader::new(reader);
 
         // Bounded request read: overall deadline + header count/byte caps.
@@ -427,22 +513,92 @@ impl McpServer {
             Err(_) => return Ok(()), // timeout / oversized headers / early close
         };
 
-        // Bearer auth, when configured: the token selects the principal.
-        // Unlike the wire port there is no pass-through identity here — the
-        // gateway runs SQL under its own backend credentials — so an
-        // unauthenticated request must be refused. Constant-time comparison
-        // of digests against every principal (no `==` oracle, no early exit).
-        let Some(principal) = shared.principals.resolve(head.header("authorization")) else {
+        let (cfg, policy) = (&shared.cfg, &*shared.policy);
+        let (principal, backend_auth, tenant) = if cfg.use_proxy_auth {
+            match policy
+                .authenticate_http(&head.headers, Some(peer.ip()), &cfg.tenant_header)
+                .await
+            {
+                Ok((auth, resolved_tenant)) => {
+                    let principal: Arc<str> = Arc::from(auth.user_id.as_str());
+                    (principal, Some((auth.role, auth.password)), resolved_tenant)
+                }
+                Err(crate::gateway_policy::GatewayHttpAuthError::Unauthorized) => {
+                    Self::write_http(
+                        &mut writer,
+                        401,
+                        "application/json",
+                        br#"{"error":"unauthorized"}"#,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(crate::gateway_policy::GatewayHttpAuthError::Forbidden(msg)) => {
+                    let payload = json!({ "error": msg }).to_string();
+                    Self::write_http(&mut writer, 403, "application/json", payload.as_bytes())
+                        .await?;
+                    return Ok(());
+                }
+                Err(crate::gateway_policy::GatewayHttpAuthError::Unavailable(msg)) => {
+                    let payload = json!({ "error": msg }).to_string();
+                    Self::write_http(&mut writer, 503, "application/json", payload.as_bytes())
+                        .await?;
+                    return Ok(());
+                }
+            }
+        } else {
+            // Bearer auth, when configured: the token selects the principal.
+            // Constant-time comparison of digests against every principal.
+            let Some(principal) = shared.principals.resolve(head.header("authorization")) else {
+                policy.record_auth_outcome("", Some(peer.ip()), false);
+                Self::write_http(
+                    &mut writer,
+                    401,
+                    "application/json",
+                    br#"{"error":"unauthorized"}"#,
+                )
+                .await?;
+                return Ok(());
+            };
+            // H-06: the tenant this request acts for, when `tenant_header` is set.
+            let tenant = match policy.request_tenant(|name| head.header(name)) {
+                Ok(t) => t,
+                Err(denied) => {
+                    let payload = json!({ "error": denied.to_string() }).to_string();
+                    Self::write_http(
+                        &mut writer,
+                        denied.http_status(),
+                        "application/json",
+                        payload.as_bytes(),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            (principal, None, tenant)
+        };
+
+        let effective_user = if cfg.use_proxy_auth {
+            principal.as_ref()
+        } else {
+            cfg.backend_user.as_str()
+        };
+        if let Err(denied) = policy.check_hba(
+            cfg.enforce_hba,
+            Some(peer.ip()),
+            effective_user,
+            cfg.backend_database.as_deref(),
+        ) {
+            let payload = json!({ "error": denied.to_string() }).to_string();
             Self::write_http(
                 &mut writer,
-                401,
+                denied.http_status(),
                 "application/json",
-                br#"{"error":"unauthorized"}"#,
+                payload.as_bytes(),
             )
             .await?;
             return Ok(());
-        };
-        let (cfg, policy) = (&shared.cfg, &*shared.policy);
+        }
 
         // Reject an oversized declared body BEFORE allocating for it.
         if head.content_length > http_util::MAX_HTTP_BODY_BYTES {
@@ -460,18 +616,11 @@ impl McpServer {
             Err(_) => return Ok(()),
         };
 
-        // H-06: the tenant this request acts for, when `tenant_header` is set.
-        let tenant = match policy.request_tenant(|name| head.header(name)) {
-            Ok(t) => t,
-            Err(denied) => {
-                let body = json!({ "error": denied.to_string() }).to_string();
-                Self::write_http(
-                    &mut writer,
-                    denied.http_status(),
-                    "application/json",
-                    body.as_bytes(),
-                )
-                .await?;
+        let min_lsn = match policy.request_min_lsn(|name| head.header(name)) {
+            Ok(v) => v,
+            Err(err) => {
+                let body = json!({ "error": err.to_string() }).to_string();
+                Self::write_http(&mut writer, 400, "application/json", body.as_bytes()).await?;
                 return Ok(());
             }
         };
@@ -481,25 +630,33 @@ impl McpServer {
             peer: Some(peer.ip()),
             tenant: tenant.as_ref(),
             principal: &principal,
+            backend_auth: backend_auth.as_ref(),
             #[cfg(feature = "query-cache")]
             cache: shared.cache.as_deref(),
             memory: shared.memory.as_deref(),
+            min_lsn,
         };
-        let response = Self::dispatch_with(
-            &body,
-            cfg,
-            shared.contract.as_ref(),
-            &gateway,
-            &shared.admission,
-        )
-        .await;
+        let active_contract = shared.effective_contract(&principal);
+        let response =
+            Self::dispatch_with(&body, cfg, active_contract, &gateway, &shared.admission).await;
+        let extra = policy.commit_lsn_extra_header();
         match response {
             Some(v) => {
                 let payload = serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string());
-                Self::write_http(&mut writer, 200, "application/json", payload.as_bytes()).await
+                Self::write_http_with_headers(
+                    &mut writer,
+                    200,
+                    "application/json",
+                    &extra,
+                    payload.as_bytes(),
+                )
+                .await
             }
             // Notifications get a bare 202 with no JSON-RPC body.
-            None => Self::write_http(&mut writer, 202, "application/json", b"").await,
+            None => {
+                Self::write_http_with_headers(&mut writer, 202, "application/json", &extra, b"")
+                    .await
+            }
         }
     }
 
@@ -520,9 +677,11 @@ impl McpServer {
             peer: None,
             tenant: None,
             principal: &principal,
+            backend_auth: None,
             #[cfg(feature = "query-cache")]
             cache: None,
             memory: None,
+            min_lsn: None,
         };
         Self::dispatch_with(body, cfg, contract, &gateway, admission).await
     }
@@ -563,7 +722,14 @@ impl McpServer {
             "ping" => Some(rpc_ok(id, json!({}))),
             "tools/list" => Some(rpc_ok(
                 id,
-                json!({ "tools": Self::tool_defs(cfg, gateway.cache_ttls(cfg), gateway.memory.is_some()) }),
+                json!({
+                    "tools": Self::tool_defs_for(
+                        cfg,
+                        contract,
+                        gateway.cache_ttls(cfg),
+                        gateway.memory.is_some(),
+                    )
+                }),
             )),
             "tools/call" => {
                 // Admission cap (H-06 `max_concurrent_requests`): this is the
@@ -590,11 +756,24 @@ impl McpServer {
         }
     }
 
+    /// The tool catalog without an agent contract filter (tests).
+    #[cfg(test)]
+    fn tool_defs(cfg: &McpConfig, cache_ttls: Option<(Duration, Duration)>, memory: bool) -> Value {
+        Self::tool_defs_for(cfg, None, cache_ttls, memory)
+    }
+
     /// The tool catalog. With the tool cache on (`cache_ttls` = the `query`
     /// and `list_tables` TTLs), those two tools say how old a result may be
     /// and take an optional `fresh`; with `memory` the memory tools follow
-    /// the three SQL tools; with both off the catalog is unchanged.
-    fn tool_defs(cfg: &McpConfig, cache_ttls: Option<(Duration, Duration)>, memory: bool) -> Value {
+    /// the four SQL/diagnostic tools; with governed `branch_tools_enabled`
+    /// (and permitted by `contract`), the four `branch_*` sandbox tools join
+    /// and `query`/`explain` accept an optional `branch` parameter.
+    fn tool_defs_for(
+        cfg: &McpConfig,
+        contract: Option<&AgentContract>,
+        cache_ttls: Option<(Duration, Duration)>,
+        memory: bool,
+    ) -> Value {
         let query_desc = if cfg.read_only {
             "Run a read-only SQL query and return rows. Writes/DDL are refused."
         } else {
@@ -603,7 +782,17 @@ impl McpServer {
         let list_desc = "List user tables (schema.table) in the connected database.";
         let mut query_props =
             json!({ "sql": { "type": "string", "description": "SQL to execute" } });
+        let mut explain_props = json!({ "sql": { "type": "string" } });
         let mut list_props = json!({});
+        let branches_on = branch_tools_allowed(cfg, contract);
+        if branches_on {
+            let branch_prop = json!({
+                "type": "string",
+                "description": "Optional sandbox branch name ([A-Za-z0-9_-]{1,63}) to run against instead of the active/default database."
+            });
+            query_props["branch"] = branch_prop.clone();
+            explain_props["branch"] = branch_prop;
+        }
         let (query_desc, list_desc) = match cache_ttls {
             None => (query_desc.to_string(), list_desc.to_string()),
             Some((ttl, catalog_ttl)) => {
@@ -654,7 +843,18 @@ impl McpServer {
                 "description": "Return the query plan for a SQL statement (EXPLAIN).",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "sql": { "type": "string" } },
+                    "properties": explain_props,
+                    "required": ["sql"]
+                }
+            },
+            {
+                "name": "explain_route",
+                "description": "Synthesize an in-proxy Helios route, rate-limit cost, tenant-isolation, and cacheability diagnostic without touching any backend socket (EXPLAIN (HELIOS)).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sql": { "type": "string", "description": "SQL statement to diagnose" }
+                    },
                     "required": ["sql"]
                 }
             }
@@ -662,6 +862,11 @@ impl McpServer {
         if memory {
             if let Some(list) = tools.as_array_mut() {
                 list.extend(crate::mcp_memory::tool_defs(cfg));
+            }
+        }
+        if branches_on {
+            if let Some(list) = tools.as_array_mut() {
+                list.extend(branch_tool_defs());
             }
         }
         tools
@@ -687,32 +892,87 @@ impl McpServer {
                     .and_then(|s| s.as_str())
                     .unwrap_or("")
                     .trim();
+                let explicit_branch = args
+                    .get("branch")
+                    .and_then(|b| b.as_str())
+                    .filter(|s| !s.is_empty());
                 if sql.is_empty() {
                     (Err("missing 'sql'".to_string()), None)
                 } else if let Err(refused) = memory_table_guard(gateway, sql) {
                     (Err(refused), None)
                 } else {
-                    match Self::check_policy(cfg, contract, sql) {
-                        Err(hint) => (Err(hint), None),
-                        Ok(()) => {
-                            Self::run_tool(cfg, gateway, sql, read_only, CachedTool::Query, fresh)
+                    match Self::resolve_call_database(cfg, contract, gateway, explicit_branch) {
+                        Err(e) => (Err(e), None),
+                        Ok(db_target) => match Self::check_policy(cfg, contract, sql) {
+                            Err(hint) => (Err(hint), None),
+                            Ok(()) => {
+                                Self::run_tool_on_db(
+                                    cfg,
+                                    gateway,
+                                    sql,
+                                    db_target.as_ref(),
+                                    read_only,
+                                    (CachedTool::Query, fresh),
+                                )
                                 .await
-                        }
+                            }
+                        },
                     }
                 }
             }
-            "list_tables" => {
-                Self::run_tool(
-                    cfg,
-                    gateway,
-                    LIST_TABLES_SQL,
-                    read_only,
-                    CachedTool::ListTables,
-                    fresh,
-                )
-                .await
-            }
+            "list_tables" => match Self::resolve_call_database(cfg, contract, gateway, None) {
+                Err(e) => (Err(e), None),
+                Ok(db_target) => {
+                    Self::run_tool_on_db(
+                        cfg,
+                        gateway,
+                        LIST_TABLES_SQL,
+                        db_target.as_ref(),
+                        read_only,
+                        (CachedTool::ListTables, fresh),
+                    )
+                    .await
+                }
+            },
             "explain" => {
+                let sql = args
+                    .get("sql")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let explicit_branch = args
+                    .get("branch")
+                    .and_then(|b| b.as_str())
+                    .filter(|s| !s.is_empty());
+                let result = if sql.is_empty() {
+                    Err("missing 'sql'".to_string())
+                } else if let Err(refused) = memory_table_guard(gateway, sql) {
+                    Err(refused)
+                } else {
+                    match Self::resolve_call_database(cfg, contract, gateway, explicit_branch) {
+                        Err(e) => Err(e),
+                        Ok(db_target) => match Self::check_policy(cfg, contract, sql) {
+                            Err(hint) => Err(hint),
+                            // Policy is checked against the RAW sql (so `EXPLAIN a;
+                            // DROP b` is caught as multi-statement); the `EXPLAIN `
+                            // prefix is applied only for execution. Never cached:
+                            // EXPLAIN ANALYZE runs the statement, and plans follow
+                            // statistics no write generation tracks.
+                            Ok(()) => Self::run_sql_on_db(
+                                cfg,
+                                gateway,
+                                &format!("EXPLAIN {}", sql),
+                                db_target.db.as_deref(),
+                                read_only,
+                            )
+                            .await
+                            .map(render_result),
+                        },
+                    }
+                };
+                (result, None)
+            }
+            "explain_route" => {
                 let sql = args
                     .get("sql")
                     .and_then(|s| s.as_str())
@@ -723,21 +983,47 @@ impl McpServer {
                 } else if let Err(refused) = memory_table_guard(gateway, sql) {
                     Err(refused)
                 } else {
-                    match Self::check_policy(cfg, contract, sql) {
-                        Err(hint) => Err(hint),
-                        // Policy is checked against the RAW sql (so `EXPLAIN a;
-                        // DROP b` is caught as multi-statement); the `EXPLAIN `
-                        // prefix is applied only for execution. Never cached:
-                        // EXPLAIN ANALYZE runs the statement, and plans follow
-                        // statistics no write generation tracks.
-                        Ok(()) => {
-                            Self::run_sql(cfg, gateway, &format!("EXPLAIN {}", sql), read_only)
-                                .await
-                                .map(render_result)
-                        }
-                    }
+                    let inner_sql: Cow<'_, str> =
+                        match crate::server::explain_helios::parse_explain_helios(sql) {
+                            Some((_fmt, inner)) => inner,
+                            None => Cow::Borrowed(sql),
+                        };
+                    let effective_user = if cfg.use_proxy_auth {
+                        gateway.principal.as_ref()
+                    } else {
+                        cfg.backend_user.as_str()
+                    };
+                    let report = if let Some(explainer) = gateway.policy.route_explainer() {
+                        let req = crate::server::explain_helios::ExplainRequest {
+                            sql: inner_sql.as_ref(),
+                            tenant: gateway.tenant.map(|t| t.0.as_str()),
+                            user: Some(effective_user),
+                            database: cfg.backend_database.as_deref(),
+                            min_lsn: gateway.min_lsn,
+                            in_transaction: false,
+                            redact_sql: false,
+                        };
+                        explainer.explain_route(&req)
+                    } else {
+                        let node = format!("{}:{}", cfg.backend_host, cfg.backend_port);
+                        crate::server::explain_helios::explain_for_gateway(
+                            inner_sql.as_ref(),
+                            &node,
+                            gateway.tenant,
+                            gateway.policy,
+                            cfg.tool_cache_enabled,
+                            cfg.trust_backend_read_effects,
+                            false,
+                        )
+                    };
+                    let obj = report.to_json();
+                    Ok((obj.to_string(), Some(obj)))
                 };
                 (result, None)
+            }
+            "branch_create" | "branch_list" | "branch_switch" | "branch_drop" => {
+                let res = Self::handle_branch_tool(name, &args, cfg, contract, gateway).await;
+                (res, None)
             }
             other => match (
                 gateway.memory,
@@ -792,9 +1078,8 @@ impl McpServer {
         rpc_ok(id, result)
     }
 
-    /// Run a cacheable tool's statement: the request policies, then the tool
-    /// cache when it runs (keyed by owner, tool and the final statement),
-    /// else the backend. The result, and the cache's `_meta` when it ran.
+    /// Run a cacheable tool's statement on the gateway's default database (tests).
+    #[cfg(all(test, feature = "query-cache"))]
     async fn run_tool(
         cfg: &McpConfig,
         gateway: &Gateway<'_>,
@@ -803,32 +1088,208 @@ impl McpServer {
         tool: CachedTool,
         fresh: bool,
     ) -> (std::result::Result<ToolOutput, String>, Option<Value>) {
-        let final_sql = match Self::prepare_sql(cfg, gateway, sql).await {
-            Ok(text) => text,
-            Err(denied) => return (Err(denied), None),
-        };
+        Self::run_tool_on_db(
+            cfg,
+            gateway,
+            sql,
+            DbTargetRef {
+                db: cfg.backend_database.as_deref(),
+                on_branch: false,
+            },
+            read_only,
+            (tool, fresh),
+        )
+        .await
+    }
+
+    /// Run a cacheable tool's statement: the request policies, then the tool
+    /// cache when it runs on the base database (keyed by owner, tool and the
+    /// final statement), else the backend. Sandbox branch calls bypass the
+    /// shared base-database tool cache so branch mutations never collide with
+    /// base-database cached reads.
+    async fn run_tool_on_db(
+        cfg: &McpConfig,
+        gateway: &Gateway<'_>,
+        sql: &str,
+        db_target: DbTargetRef<'_>,
+        read_only: bool,
+        cache_call: (CachedTool, bool),
+    ) -> (std::result::Result<ToolOutput, String>, Option<Value>) {
+        let (tool, fresh) = cache_call;
+        let (final_sql, _rate_guard) =
+            match Self::prepare_sql_on_db(cfg, gateway, sql, db_target.db).await {
+                Ok(prepared) => prepared,
+                Err(denied) => return (Err(denied), None),
+            };
+        let fresh = fresh || gateway.min_lsn.is_some();
         #[cfg(feature = "query-cache")]
-        if let Some(cache) = gateway.cache.filter(|_| cfg.tool_cache_on()) {
-            let owner = crate::mcp_cache::Owner::new(
-                gateway.principal.clone(),
-                gateway.tenant.map(|t| t.0.as_str()),
-            );
-            let (result, outcome) = cache
-                .serve(&owner, tool, &final_sql, fresh, || async {
-                    Self::execute_sql(cfg, gateway, &final_sql, read_only)
-                        .await
-                        .map(render_result)
-                })
-                .await;
-            return (result, Some(outcome.meta()));
+        if !db_target.on_branch {
+            if let Some(cache) = gateway.cache.filter(|_| cfg.tool_cache_on()) {
+                let owner = crate::mcp_cache::Owner::new(
+                    gateway.principal.clone(),
+                    gateway.tenant.map(|t| t.0.as_str()),
+                );
+                let (result, outcome) = cache
+                    .serve(&owner, tool, &final_sql, fresh, || async {
+                        Self::execute_sql_on_db(cfg, gateway, &final_sql, db_target.db, read_only)
+                            .await
+                            .map(render_result)
+                    })
+                    .await;
+                return (result, Some(outcome.meta()));
+            }
         }
-        let _ = (tool, fresh);
+        let _ = (tool, fresh, db_target.on_branch);
         (
-            Self::execute_sql(cfg, gateway, &final_sql, read_only)
+            Self::execute_sql_on_db(cfg, gateway, &final_sql, db_target.db, read_only)
                 .await
                 .map(render_result),
             None,
         )
+    }
+
+    fn resolve_call_database(
+        cfg: &McpConfig,
+        contract: Option<&AgentContract>,
+        gateway: &Gateway<'_>,
+        explicit_branch: Option<&str>,
+    ) -> std::result::Result<DbTargetOwned, String> {
+        if let Some(branch) = explicit_branch {
+            check_branch_tools(cfg, contract)?;
+            if let Some(mgr) = gateway.policy.branch_manager() {
+                let owner = branch_owner_key(gateway);
+                let resolved =
+                    mgr.resolve_database(&owner, Some(branch), cfg.backend_database.as_deref())?;
+                return Ok(DbTargetOwned {
+                    db: resolved,
+                    on_branch: true,
+                });
+            }
+            if !crate::branch::valid_branch_name(branch) {
+                return Err(format!(
+                    "invalid branch name {branch:?} (must match [A-Za-z0-9_-]{{1,63}})"
+                ));
+            }
+            return Ok(DbTargetOwned {
+                db: Some(branch.to_string()),
+                on_branch: true,
+            });
+        }
+        if branch_tools_allowed(cfg, contract) {
+            if let Some(mgr) = gateway.policy.branch_manager() {
+                let owner = branch_owner_key(gateway);
+                let on_branch = mgr.active_branch(&owner).is_some();
+                let resolved =
+                    mgr.resolve_database(&owner, None, cfg.backend_database.as_deref())?;
+                return Ok(DbTargetOwned {
+                    db: resolved,
+                    on_branch,
+                });
+            }
+        }
+        Ok(DbTargetOwned {
+            db: cfg.backend_database.clone(),
+            on_branch: false,
+        })
+    }
+
+    async fn handle_branch_tool(
+        name: &str,
+        args: &Value,
+        cfg: &McpConfig,
+        contract: Option<&AgentContract>,
+        gateway: &Gateway<'_>,
+    ) -> std::result::Result<ToolOutput, String> {
+        check_branch_tools(cfg, contract)?;
+        let fallback_mgr;
+        let mgr: &crate::branch::BranchManager = match gateway.policy.branch_manager() {
+            Some(m) => m.as_ref(),
+            None => {
+                let base_db = cfg
+                    .backend_database
+                    .clone()
+                    .unwrap_or_else(|| "postgres".to_string());
+                let bcfg = crate::config::BranchConfig {
+                    enabled: true,
+                    backend_host: cfg.backend_host.clone(),
+                    backend_port: cfg.backend_port,
+                    admin_user: cfg.backend_user.clone(),
+                    admin_password: cfg.backend_password.clone(),
+                    admin_database: "postgres".to_string(),
+                    base_database: base_db,
+                    ..crate::config::BranchConfig::default()
+                };
+                let (mode, tls_cfg) = gateway.policy.backend_tls();
+                fallback_mgr = crate::branch::BranchManager::new(bcfg).with_tls(mode, tls_cfg);
+                &fallback_mgr
+            }
+        };
+        let owner = branch_owner_key(gateway);
+        let obj = match name {
+            "branch_create" => {
+                let branch_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if branch_name.is_empty() {
+                    return Err("missing 'name'".to_string());
+                }
+                let base = args
+                    .get("base")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target = mgr.create(branch_name, base).await?;
+                json!({
+                    "created": true,
+                    "branch": target.branch,
+                    "base_database": target.base_database,
+                    "target_database": target.target_database,
+                    "nano_target": target.nano_target,
+                })
+            }
+            "branch_list" => {
+                let branches = mgr.list().await?;
+                json!({
+                    "branches": branches,
+                    "active_branch": mgr.active_branch(&owner),
+                    "base_database": mgr.config().base_database,
+                })
+            }
+            "branch_switch" => {
+                let branch_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target = mgr.switch(&owner, branch_name, cfg.backend_database.as_deref())?;
+                json!({
+                    "switched": true,
+                    "branch": target.branch,
+                    "base_database": target.base_database,
+                    "target_database": target.target_database,
+                    "nano_target": target.nano_target,
+                })
+            }
+            "branch_drop" => {
+                let branch_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if branch_name.is_empty() {
+                    return Err("missing 'name'".to_string());
+                }
+                mgr.drop(branch_name).await?;
+                json!({
+                    "dropped": true,
+                    "branch": branch_name,
+                })
+            }
+            _ => return Err(format!("unknown branch tool: {name}")),
+        };
+        Ok((obj.to_string(), Some(obj)))
     }
 
     /// Gate a SQL statement: when an agent contract is configured, validate
@@ -900,14 +1361,15 @@ impl McpServer {
     /// volatile functions with side effects (e.g. `SELECT nextval('s')`,
     /// `setval`, superuser file/lo functions). Constrain the gateway's backend
     /// role if that matters for your deployment.
-    async fn run_sql(
+    async fn run_sql_on_db(
         cfg: &McpConfig,
         gateway: &Gateway<'_>,
         sql: &str,
+        target_db: Option<&str>,
         read_only: bool,
     ) -> std::result::Result<BoundedQueryResult, String> {
-        let sql = Self::prepare_sql(cfg, gateway, sql).await?;
-        Self::execute_sql(cfg, gateway, &sql, read_only).await
+        let (sql, _rate_guard) = Self::prepare_sql_on_db(cfg, gateway, sql, target_db).await?;
+        Self::execute_sql_on_db(cfg, gateway, &sql, target_db, read_only).await
     }
 
     /// The statement as the backend will run it. H-06: the PG-wire rate
@@ -915,17 +1377,29 @@ impl McpServer {
     /// guard saw the raw SQL), then the request tenant's row filter. Runs
     /// before the tool cache is consulted, so a hit consumes a rate-limit
     /// token too and a refused statement never reaches the cache.
-    async fn prepare_sql<'s>(
+    async fn prepare_sql_on_db<'s>(
         cfg: &McpConfig,
         gateway: &Gateway<'_>,
         sql: &'s str,
-    ) -> std::result::Result<Cow<'s, str>, String> {
+        target_db: Option<&str>,
+    ) -> std::result::Result<(Cow<'s, str>, crate::gateway_policy::GatewayGuard), String> {
         let policy = gateway.policy;
+        let effective_user = if cfg.use_proxy_auth {
+            gateway.principal.as_ref()
+        } else {
+            cfg.backend_user.as_str()
+        };
         policy
-            .admit_request(RequestIdentity {
+            .check_hba(cfg.enforce_hba, gateway.peer, effective_user, target_db)
+            .map_err(|denied| denied.to_string())?;
+        policy.observe_sql(sql, gateway.tenant);
+        let guard = policy
+            .admit_request_guarded(RequestIdentity {
                 peer: gateway.peer,
-                user: &cfg.backend_user,
-                database: cfg.backend_database.as_deref(),
+                user: effective_user,
+                database: target_db,
+                tenant: gateway.tenant,
+                sql: Some(sql),
             })
             .await
             .map_err(|denied| denied.to_string())?;
@@ -938,22 +1412,28 @@ impl McpServer {
             Cow::Borrowed(_) => None,
             Cow::Owned(text) => Some(text),
         };
-        Ok(match filtered {
+        let text = match filtered {
             Some(text) => Cow::Owned(text),
             None => rewritten,
-        })
+        };
+        Ok((text, guard))
     }
 
-    /// Run the final statement ([`Self::prepare_sql`]) on the backend: the
+    /// Run the final statement ([`Self::prepare_sql_on_db`]) on the backend: the
     /// circuit breaker (only now, so a cache hit needs no backend), the
     /// pooled connection, the read-only backstop and the bounded read.
-    async fn execute_sql(
+    async fn execute_sql_on_db(
         cfg: &McpConfig,
         gateway: &Gateway<'_>,
         sql: &str,
+        target_db: Option<&str>,
         read_only: bool,
     ) -> std::result::Result<BoundedQueryResult, String> {
         let (pool, policy) = (gateway.pool, gateway.policy);
+        policy
+            .await_switchover(sql, false, Duration::from_millis(cfg.query_timeout_ms))
+            .await
+            .map_err(|denied| denied.to_string())?;
         let node = format!("{}:{}", cfg.backend_host, cfg.backend_port);
         // Held for the call: a half-open circuit's probe slot.
         let _node_admission = policy
@@ -967,17 +1447,27 @@ impl McpServer {
             .admit_tenant_query(gateway.tenant)
             .await
             .map_err(|denied| denied.to_string())?;
+        let effective_user = if cfg.use_proxy_auth {
+            gateway.principal.as_ref()
+        } else {
+            cfg.backend_user.as_str()
+        };
+        let (buser, bpassword) = match gateway.backend_auth {
+            Some((role, pwd)) => (role.clone(), Some(pwd.clone())),
+            None => (cfg.backend_user.clone(), cfg.backend_password.clone()),
+        };
+        let (tls_mode, tls_config) = policy.backend_tls();
         let bcfg = BackendConfig {
             host: cfg.backend_host.clone(),
             port: cfg.backend_port,
-            user: cfg.backend_user.clone(),
-            password: cfg.backend_password.clone(),
-            database: cfg.backend_database.clone(),
+            user: buser,
+            password: bpassword,
+            database: target_db.map(str::to_string),
             application_name: Some("heliosproxy-mcp".to_string()),
-            tls_mode: TlsMode::Disable,
+            tls_mode,
             connect_timeout: Duration::from_secs(5),
             query_timeout: Duration::from_millis(cfg.query_timeout_ms),
-            tls_config: default_client_config(),
+            tls_config,
         };
         let mut client = match pool.acquire(&bcfg).await {
             Ok(c) => c,
@@ -986,7 +1476,6 @@ impl McpServer {
                 return Err(format!("backend connect: {}", e));
             }
         };
-        policy.record(&node, true, "");
         if read_only {
             // Re-assert on every checkout: this pool is MCP-only and every
             // connection it retains has the GUC set, but asserting again is
@@ -995,10 +1484,22 @@ impl McpServer {
                 .execute("SET default_transaction_read_only = on")
                 .await
             {
+                let backend_fault = matches!(&e, crate::backend::BackendError::Closed)
+                    || matches!(
+                        &e,
+                        crate::backend::BackendError::Io(io_err)
+                            if io_err.kind() != std::io::ErrorKind::TimedOut
+                    );
+                if backend_fault {
+                    policy.record(&node, false, &e.to_string());
+                } else {
+                    policy.record(&node, true, client.last_error_sqlstate().unwrap_or(""));
+                }
                 pool.discard(client);
                 return Err(format!("failed to enforce read-only mode: {}", e));
             }
         }
+        let started = policy.has_analytics().then(std::time::Instant::now);
         let res = client
             .simple_query_bounded(sql, cfg.max_result_rows, cfg.max_result_bytes)
             .await;
@@ -1007,8 +1508,22 @@ impl McpServer {
         policy
             .note_statement(sql, crate::gateway_policy::GatewayKind::Mcp)
             .await;
+        let db_label = target_db.unwrap_or("");
         match res {
             Ok(bounded) => {
+                policy.record(&node, true, "");
+                if let Some(started) = started {
+                    policy.record_analytics(crate::gateway_policy::GatewayAnalyticsSample {
+                        sql,
+                        node: &node,
+                        user: effective_user,
+                        database: db_label,
+                        peer: gateway.peer,
+                        duration: started.elapsed(),
+                        rows: bounded.result.rows.len() as u64,
+                        error: None,
+                    });
+                }
                 // read_only connections are retained (their only state is the
                 // GUC, re-asserted on checkout); otherwise only session-neutral
                 // statements may be pooled (H-06). A capped result leaves the
@@ -1024,37 +1539,161 @@ impl McpServer {
                 Ok(bounded)
             }
             Err(e) => {
+                let sqlstate = client.last_error_sqlstate().map(str::to_string);
+                let backend_fault = matches!(&e, crate::backend::BackendError::Closed)
+                    || matches!(
+                        &e,
+                        crate::backend::BackendError::Io(io_err)
+                            if io_err.kind() != std::io::ErrorKind::TimedOut
+                    );
+                if backend_fault {
+                    policy.record(&node, false, &e.to_string());
+                } else {
+                    policy.record(&node, true, sqlstate.as_deref().unwrap_or(""));
+                }
+                if let Some(started) = started {
+                    let err_text = sqlstate.unwrap_or_else(|| e.to_string());
+                    policy.record_analytics(crate::gateway_policy::GatewayAnalyticsSample {
+                        sql,
+                        node: &node,
+                        user: effective_user,
+                        database: db_label,
+                        peer: gateway.peer,
+                        duration: started.elapsed(),
+                        rows: 0,
+                        error: Some(&err_text),
+                    });
+                }
                 pool.discard(client);
                 Err(format!("{}", e))
             }
         }
     }
 
-    async fn write_http(
-        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+    async fn write_http<W>(
+        writer: &mut W,
         status: u16,
         content_type: &str,
         body: &[u8],
-    ) -> Result<()> {
-        let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            status,
-            if status == 200 { "OK" } else { "Accepted" },
-            content_type,
-            body.len()
-        );
-        writer
-            .write_all(head.as_bytes())
-            .await
-            .map_err(|e| ProxyError::Network(format!("MCP write: {}", e)))?;
-        if !body.is_empty() {
-            writer
-                .write_all(body)
-                .await
-                .map_err(|e| ProxyError::Network(format!("MCP write: {}", e)))?;
-        }
-        Ok(())
+    ) -> Result<()>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        Self::write_http_with_headers(writer, status, content_type, "", body).await
     }
+
+    async fn write_http_with_headers<W>(
+        writer: &mut W,
+        status: u16,
+        content_type: &str,
+        extra_headers: &str,
+        body: &[u8],
+    ) -> Result<()>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+            status,
+            crate::http_util::reason_phrase(status),
+            content_type,
+            body.len(),
+            extra_headers,
+        );
+        crate::http_util::write_response_bounded(writer, head.as_bytes(), body, "MCP write").await
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DbTargetRef<'a> {
+    db: Option<&'a str>,
+    on_branch: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DbTargetOwned {
+    db: Option<String>,
+    on_branch: bool,
+}
+
+impl DbTargetOwned {
+    fn as_ref(&self) -> DbTargetRef<'_> {
+        DbTargetRef {
+            db: self.db.as_deref(),
+            on_branch: self.on_branch,
+        }
+    }
+}
+
+fn branch_tools_allowed(cfg: &McpConfig, contract: Option<&AgentContract>) -> bool {
+    cfg.branch_tools_enabled && contract.is_none_or(|c| c.allow_branch_tools)
+}
+
+fn check_branch_tools(
+    cfg: &McpConfig,
+    contract: Option<&AgentContract>,
+) -> std::result::Result<(), String> {
+    if !cfg.branch_tools_enabled {
+        return Err("branch tools are disabled ([mcp] branch_tools_enabled = false)".to_string());
+    }
+    if contract.is_some_and(|c| !c.allow_branch_tools) {
+        return Err(
+            "branch tools refused: agent contract does not allow branch tools \
+             (allow_branch_tools = false)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn branch_owner_key(gateway: &Gateway<'_>) -> String {
+    match gateway.tenant {
+        Some(t) => format!("{}@{}", gateway.principal, t.0),
+        None => gateway.principal.to_string(),
+    }
+}
+
+fn branch_tool_defs() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "branch_create",
+            "description": "Create an isolated sandbox branch database from the base template ([A-Za-z0-9_-]{1,63}).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Branch name ([A-Za-z0-9_-]{1,63})" },
+                    "base": { "type": "string", "description": "Optional parent/template database override" }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "branch_list",
+            "description": "List available sandbox branch databases and this caller's active switched branch.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "branch_switch",
+            "description": "Switch this caller's active MCP database target to a sandbox branch (or omit/empty 'name' to reset to the base database).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Branch name to activate, or empty string to reset to base database" }
+                }
+            }
+        }),
+        json!({
+            "name": "branch_drop",
+            "description": "Drop a sandbox branch database (base and maintenance databases are protected).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Branch name ([A-Za-z0-9_-]{1,63})" }
+                },
+                "required": ["name"]
+            }
+        }),
+    ]
 }
 
 /// The `query` / `explain` guard of the memory tools: with them on, a
@@ -1703,6 +2342,7 @@ mod tests {
             require_predicate_on: vec![],
             require_limit: false,
             max_rows: None,
+            ..Default::default()
         };
         let cfg = cfg_ro(false);
         assert!(McpServer::check_policy(
@@ -1751,6 +2391,7 @@ mod tests {
             require_predicate_on: vec![],
             require_limit: false,
             max_rows: None,
+            ..Default::default()
         };
         // A read-only contract forces read-only even when the gateway is not.
         assert!(effective_read_only(&rw, Some(&ro_contract)));
@@ -1819,14 +2460,17 @@ mod tests {
                 .map(|t| t["name"].as_str().unwrap().to_string())
                 .collect()
         };
-        assert_eq!(names(&off), ["query", "list_tables", "explain"]);
+        assert_eq!(
+            names(&off),
+            ["query", "list_tables", "explain", "explain_route"]
+        );
         assert_eq!(
             off,
             McpServer::tool_defs(&McpConfig::default(), None, false)
         );
         let on_names = names(&on);
-        assert_eq!(on_names.len(), 3 + crate::mcp_memory::MemoryOp::COUNT);
-        assert_eq!(on.as_array().unwrap()[..3], off.as_array().unwrap()[..]);
+        assert_eq!(on_names.len(), 4 + crate::mcp_memory::MemoryOp::COUNT);
+        assert_eq!(on.as_array().unwrap()[..4], off.as_array().unwrap()[..]);
         for op in crate::mcp_memory::MemoryOp::ALL {
             assert!(on_names.iter().any(|n| n == op.tool()), "{}", op.tool());
         }
@@ -2021,7 +2665,76 @@ mod tests {
         let resp = exchange(shared.clone(), ping(Some("Bearer shared"))).await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         let resp = exchange(shared, ping(None)).await;
-        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+        assert!(resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn mcp_http_reason_phrases_and_reuseport_bind_are_honest() {
+        let cfg = McpConfig {
+            auth_token: Some("shared".into()),
+            read_only: false,
+            ..McpConfig::default()
+        };
+        let shared = McpServer::new(cfg.clone(), None, test_pool()).into_shared();
+
+        // 401 must carry "Unauthorized", never "Accepted".
+        let unauth = exchange(shared.clone(), ping(None)).await;
+        assert!(
+            unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "{unauth}"
+        );
+
+        // 413 must carry "Payload Too Large", never "Accepted".
+        let oversized = format!(
+            "POST / HTTP/1.1\r\nAuthorization: Bearer shared\r\nContent-Length: {}\r\n\r\n",
+            crate::http_util::MAX_HTTP_BODY_BYTES + 1
+        );
+        let too_large = exchange(shared.clone(), oversized).await;
+        assert!(
+            too_large.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+            "{too_large}"
+        );
+
+        // Notification still gets 202 Accepted.
+        let notif_body = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let notif_req = format!(
+            "POST / HTTP/1.1\r\nAuthorization: Bearer shared\r\nContent-Length: {}\r\n\r\n{notif_body}",
+            notif_body.len()
+        );
+        let accepted = exchange(shared, notif_req).await;
+        assert!(
+            accepted.starts_with("HTTP/1.1 202 Accepted\r\n"),
+            "{accepted}"
+        );
+
+        // Two MCP servers bind the same address concurrently via SO_REUSEPORT.
+        let probe = crate::server::bind_reuseport("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let run_cfg = McpConfig {
+            listen_address: addr,
+            read_only: false,
+            ..cfg
+        };
+        let drain1 = crate::gateway_drain::GatewayDrain::new();
+        let drain2 = crate::gateway_drain::GatewayDrain::new();
+        let s1 = tokio::spawn(
+            McpServer::new(run_cfg.clone(), None, test_pool())
+                .with_drain(drain1.clone())
+                .run(),
+        );
+        let s2 = tokio::spawn(
+            McpServer::new(run_cfg, None, test_pool())
+                .with_drain(drain2.clone())
+                .run(),
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!s1.is_finished());
+        assert!(!s2.is_finished());
+        drain1.close();
+        drain2.close();
+        s1.await.unwrap().unwrap();
+        s2.await.unwrap().unwrap();
     }
 
     fn bounded_fixture(
@@ -2148,6 +2861,8 @@ mod tests {
             peer: None,
             tenant: Some(&acme),
             principal: &principal,
+            backend_auth: None,
+            min_lsn: None,
             #[cfg(feature = "query-cache")]
             cache: None,
             memory: None,
@@ -2168,6 +2883,8 @@ mod tests {
             peer: None,
             tenant: Some(&globex),
             principal: &principal,
+            backend_auth: None,
+            min_lsn: None,
             #[cfg(feature = "query-cache")]
             cache: None,
             memory: None,

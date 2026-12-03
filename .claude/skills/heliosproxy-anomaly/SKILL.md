@@ -1,192 +1,109 @@
 ---
 name: heliosproxy-anomaly
-description: Read the in-process anomaly detector — SQL injection patterns, auth-burst credential stuffing, rate-spike z-score, novel-query shapes. Use when the user says "/anomalies", "anomaly", "SQL injection", "auth burst", "credential stuffing", "rate spike", or wires up an alerting hook.
+description: Read and tune the in-process anomaly detector (`[anomaly]`, `GET /anomalies`) — SQL injection heuristics, auth-burst credential stuffing, per-tenant rate-spike EWMA z-score, and novel query shapes. Use when the user says "/anomalies", "anomaly", "SQL injection", "auth burst", "credential stuffing", or "rate spike".
 allowed-tools: Bash(curl *), Bash(jq *), Bash(psql *)
-related: [heliosproxy-overview, heliosproxy-health, heliosproxy-plugin-catalog]
+related: [heliosproxy-overview, heliosproxy-health, heliosproxy-config, heliosproxy-plugin-catalog]
 ---
 
-# Anomaly detection
+# Anomaly Detection
 
-The `anomaly-detection` feature runs four families of detectors
-in-process on every request the proxy sees. Detections land in a
-ring buffer (default 5000 events) readable via `GET /anomalies`.
-No external store, no extra deps — sliding-window math in Rust.
+The `anomaly-detection` feature runs four in-process detector families on
+client SQL and authentication outcomes. Detections are stored in a
+bounded in-memory ring buffer (`event_buffer_size`, default `1024`) and
+served via `GET /anomalies`.
 
-Requires `--features anomaly-detection` at build time.
+Requires `--features anomaly-detection` at build time (`[anomaly] enabled = true` by default).
 
 ## When to use
 
-- Wiring up Slack / PagerDuty alerts on detection events
-- Investigating "why did the proxy log a sql_injection event"
-- Demoing SOC-style detection without buying a SIEM
-- Validating that a known-bad payload is caught (CI test)
+- Wiring Slack / PagerDuty / SIEM alerts to `GET /anomalies`
+- Investigating SQL injection heuristic hits or failed-login bursts
+- Tuning `[anomaly]` thresholds to match production workload churn
 
-🔵 Read-only
+🔵 Read-only (`GET /anomalies`)
 
-## Detection families
+## Detection families & `proxy.toml` keys
 
-| Kind | What it catches | Tunable in `proxy.toml` |
+| Kind | What it catches | `[anomaly]` keys & defaults |
 |---|---|---|
-| `sql_injection`     | `OR 1=1`, UNION SELECT, comment escapes (`-- …`), stacked queries (`;DROP …`), time-based blind (`pg_sleep`), `information_schema` probes | `[anomaly].sql_injection = true` |
-| `auth_burst`        | N failed auths from one user/IP within T seconds — credential stuffing | `auth_burst_threshold`, `auth_burst_window` |
-| `rate_spike`        | per-tenant query rate exceeds EWMA + z-score threshold | `rate_spike_z_score` |
-| `novel_query`       | query fingerprint never seen before (low-frequency, high-novelty) | `novel_query_threshold` |
+| `sql_injection` | `OR 1=1`, `UNION SELECT`, comment escapes, stacked DDL, `pg_sleep` blind probes, `information_schema` probes | Always active when `[anomaly] enabled = true` |
+| `auth_burst` | Failed logins per `(user, client IP)` inside a rolling window (credential stuffing, including `[auth]` modes and SCRAM/passthrough) | `auth_window_secs = 60`, `auth_warning_count = 5`, `auth_critical_count = 10`, `max_auth_windows = 10000` |
+| `rate_spike` | Per-tenant query rate exceeding EWMA mean by `z` standard deviations | `rate_window_secs = 60`, `spike_z_threshold = 3.0` |
+| `novel_query` | Previously unseen normalized SQL fingerprint | `emit_novel_queries = true`, `max_seen_fingerprints = 100000` |
 
 ## Surfaces
 
 | Endpoint | Returns |
 |---|---|
-| `GET /anomalies` | most recent N events (default 100, max 1024) |
-| `GET /anomalies?limit=50` | limited |
+| `GET /anomalies` | Newest events (default `limit = 100`, clamped to `event_buffer_size`) |
+| `GET /anomalies?limit=50` | Bounded slice of recent events |
 
 ## Recipes
 
-### Recipe 1: Trigger a known-bad payload + verify detection
-
-```bash
-# Trigger SQL injection
-psql -h localhost -p 6432 -U postgres -d demo \
-  -c "SELECT * FROM users WHERE id = 1 OR 1=1 --"
-
-# Read the detection
-curl -s "http://localhost:9090/anomalies?limit=5" | jq '.events[] | select(.kind=="sql_injection")'
-```
-
-```json
-{
-  "kind":             "sql_injection",
-  "severity":         "high",
-  "timestamp":        "2026-05-01T13:42:11Z",
-  "patterns_matched": ["classic_or", "comment_escape"],
-  "sql_excerpt":      "SELECT * FROM users WHERE id = 1 OR 1=1 --"
-}
-```
-
-The `patterns_matched` array names the specific heuristics that
-fired. Six patterns total: `classic_or`, `union_select`,
-`comment_escape`, `stacked_queries`, `time_based_blind`,
-`information_schema_probe`.
-
-### Recipe 2: Auth burst (credential stuffing)
-
-```bash
-# 12 failed logins in 30 s with default threshold of 10
-for i in $(seq 1 12); do
-  PGPASSWORD=wrong psql -h localhost -p 6432 -U attacker -d demo -c 'SELECT 1' 2>/dev/null
-done
-
-curl -s "http://localhost:9090/anomalies?limit=5" | jq '.events[] | select(.kind=="auth_burst")'
-```
-
-```json
-{
-  "kind":      "auth_burst",
-  "severity":  "high",
-  "timestamp": "2026-05-01T13:43:55Z",
-  "user":      "attacker",
-  "client_ip": "127.0.0.1",
-  "failures":  12,
-  "window_secs": 30
-}
-```
-
-Tune in `[anomaly]`:
+### Recipe 1: Configure `[anomaly]` in `proxy.toml`
 
 ```toml
 [anomaly]
-auth_burst_threshold = 5
-auth_burst_window    = "10s"
+enabled               = true
+rate_window_secs      = 60
+spike_z_threshold     = 3.0
+auth_window_secs      = 60
+auth_warning_count    = 5
+auth_critical_count   = 10
+event_buffer_size     = 2048
+emit_novel_queries    = true
+max_seen_fingerprints = 100000
+max_auth_windows      = 10000
 ```
 
-### Recipe 3: Rate spike (noisy-neighbour tenant)
+Set `emit_novel_queries = false` on ad-hoc BI / analytics workloads where
+every query shape is unique.
+
+### Recipe 2: Trigger a test SQL injection heuristic & read `/anomalies`
 
 ```bash
-# Run a high-rate workload from one tenant
-( while sleep 0.001; do
-    psql -h localhost -p 6432 -U postgres -d demo \
-      -c "SET application_name = 'tenant-a'; SELECT 1" 2>/dev/null
-  done ) &
+psql -h 127.0.0.1 -p 5432 -U postgres -d demo \
+  -c "SELECT * FROM users WHERE id = 1 OR 1=1 --"
 
-curl -s "http://localhost:9090/anomalies?limit=5" \
-  | jq '.events[] | select(.kind=="rate_spike")'
+curl -s "http://127.0.0.1:9090/anomalies?limit=5" | jq .
 ```
 
-Spike detection is z-score based: rate per tenant must exceed the
-EWMA by `rate_spike_z_score` standard deviations. Default 3.0
-(99.7th percentile); lower for more sensitivity.
-
-### Recipe 4: Continuous polling for alerting
+### Recipe 3: Test failed-authentication burst detection
 
 ```bash
-# Poll every 10 s, forward new high-severity events to a webhook
+for i in $(seq 1 12); do
+  PGPASSWORD=wrong psql -h 127.0.0.1 -p 5432 -U attacker -d demo -c 'SELECT 1' 2>/dev/null || true
+done
+
+curl -s "http://127.0.0.1:9090/anomalies?limit=10" | jq .
+```
+
+### Recipe 4: Poll `/anomalies` for high/critical alerts
+
+```bash
 LAST_TS=$(date -u +%FT%TZ)
 while true; do
-  curl -s "http://localhost:9090/anomalies?limit=200" \
+  curl -s "http://127.0.0.1:9090/anomalies?limit=200" \
     | jq -c --arg since "$LAST_TS" \
-        '.events[] | select(.timestamp > $since and .severity == "high")' \
-    | while read -r ev; do
-        echo "ALERT $ev"
-        # POST to Slack / PagerDuty here
-      done
+        '.events[]? | select(.timestamp > $since and (.severity == "high" or .severity == "critical"))'
   LAST_TS=$(date -u +%FT%TZ)
   sleep 10
 done
 ```
 
-The `/anomalies` endpoint is read-only and cheap (in-memory ring).
-Polling at 10 s is fine; you can go to 1 s if you want.
-
-### Recipe 5: Read the buffer header
-
-```bash
-curl -s "http://localhost:9090/anomalies?limit=1" | jq '{count, limit, buffer_total}'
-# {"count":1,"limit":1,"buffer_total":5000}
-```
-
-`buffer_total` is the in-process ring capacity. When the ring fills
-the oldest event drops; alert pollers must keep up or they'll miss
-events. Increase `[anomaly].buffer_size` if you can't poll often
-enough.
-
-### Recipe 6: Filter by kind, severity, time
-
-```bash
-# All sql_injection in last hour
-curl -s "http://localhost:9090/anomalies?limit=1024" | jq --arg since \
-  "$(date -u -d '1 hour ago' +%FT%TZ)" \
-  '.events[] | select(.kind=="sql_injection" and .timestamp >= $since)'
-```
-
 ## Pitfalls
 
-- **503 from `/anomalies` = feature off.** Rebuild with
-  `--features anomaly-detection`.
-- **Zero events with traffic flowing** — the detector is on but
-  not actually running on the request path. In v0.4.x the detector
-  hooks into PG-message reception for SQL traffic and into the
-  auth-handler for auth events. If you bypass via `/api/sql`, only
-  the SQL-text detectors fire (no auth-burst).
-- **`patterns_matched: []` is impossible** for `sql_injection` —
-  if you see it, file a bug. Other kinds don't have that field.
-- **Heuristic detectors have false positives.** A query like
-  `SELECT 1 WHERE 1=1` triggers `classic_or` even though it's
-  legitimate. Don't auto-block based on detections; alert and
-  triage.
-- **The buffer is in-process.** A proxy restart wipes it. For
-  durable history, ship events to an external store (Loki, BigQuery,
-  etc.) by polling.
-- **`rate_spike` needs at least N seconds of warmup** to
-  build its EWMA baseline. Right after start, no rate_spike fires.
-- **`novel_query` is noisy in dev.** Production traffic patterns
-  stabilise quickly; dev traffic is always novel. Default
-  `novel_query_threshold = 0.05` is for prod; raise it for dev.
+- **503 from `/anomalies`** means the binary was built without
+  `--features anomaly-detection` (verify via `GET /capabilities`).
+- **Detector is observational, not blocking** — use WASM guardrail
+  plugins (`llm-guardrail`, `cost-governor`), `[[agent_contracts]]`,
+  or `[rate_limit]` to actively reject traffic.
+- **Ring buffer is in-memory** — ship events to external log storage if
+  long-term retention across restarts is required.
 
 ## See also
 
-- `heliosproxy-config` — `[anomaly]` block tunables
-- `heliosproxy-plugin-catalog` — for prevention-grade plugins
-  (`llm-guardrail`, `cost-governor`)
-- Demo: [`demos/v0.4.0/01-anomaly-detection/`](../../demos/v0.4.0/01-anomaly-detection/) — runnable end-to-end
-- Code: [`src/anomaly/`](../../src/anomaly/) — detector implementations
-- Code: [`src/anomaly/sql_injection.rs`](../../src/anomaly/sql_injection.rs) — pattern definitions
-- Code: [`src/admin.rs`](../../src/admin.rs) — `/anomalies` impl
+- `heliosproxy-config` — `[anomaly]` configuration reference
+- `heliosproxy-plugin-catalog` — blocking guardrail WASM plugins
+- Demo: [`demos/v0.4.0/01-anomaly-detection/`](../../demos/v0.4.0/01-anomaly-detection/)
+- Code: [`src/anomaly/`](../../src/anomaly/), [`src/admin.rs`](../../src/admin.rs)

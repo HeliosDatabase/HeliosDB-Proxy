@@ -1,195 +1,142 @@
 ---
 name: heliosproxy-switchover
-description: Failover and switchover semantics — automatic primary detection, switchover buffer, manual triggering via chaos. What happens between "primary down" and "promoted standby is now serving". Use when the user says "failover", "switchover", "promote", "what happens during failover", "currentPrimary stuck null", "lastFailoverAt".
+description: Planned switchover hold gate (`[switchover]`, `GET/POST /api/switchover`), primary tracking (`[topology]`), opt-in single-proxy promotion (`[auto_promote]`, `GET /api/promotion`), and Transaction Replay across failover. Use when the user says "failover", "switchover", "/api/switchover", "hold writes", "promote", or "currentPrimary stuck null".
 allowed-tools: Bash(curl *), Bash(grep *), Read
-related: [heliosproxy-overview, heliosproxy-chaos, heliosproxy-topology, heliosproxy-time-travel]
+related: [heliosproxy-overview, heliosproxy-chaos, heliosproxy-topology, heliosproxy-time-travel, heliosproxy-config]
 ---
 
-# Switchover & failover
+# Switchover & Failover
 
-There is no `POST /api/switchover` endpoint in v0.4.x — switchover
-is **automatic**, driven by the primary tracker watching the topology
-provider. Manual control happens by inducing health changes
-(chaos / cordon a node) and letting the tracker react.
+HeliosProxy coordinates planned cutovers and unplanned failovers through
+four daemon subsystems:
 
-## When to use
+1. **Switchover Hold Gate (`[switchover]`, `GET/POST /api/switchover`)**:
+   pauses incoming writes (and optionally autocommit reads when
+   `hold_reads = true`) up to `max_hold_ms` (default `5000` ms) and
+   `max_held_requests` (default `10000`), releasing held sessions with
+   `0..=release_jitter_ms` anti-stampede jitter once the new leader is
+   ready. Also triggered automatically by `POST /api/migration/cutover`
+   (`hold_ms`), `[auto_promote]`, or `auto_hold_on_leader_loss = true`.
+2. **Authoritative Primary Tracking (`[topology]`)**: `provider = "static"`
+   (default) uses configured node roles; `"postgres"` polls
+   `SELECT pg_is_in_recovery()` and `"patroni"` polls Patroni's REST API
+   (`GET /cluster` + leader lock check), requiring `--features postgres-topology`.
+3. **Opt-in Single-Proxy Promotion (`[auto_promote]`, `GET /api/promotion`)**:
+   off by default (`[ha]` is rejected at startup). When enabled on a
+   single proxy with `[topology] provider = "postgres"`, fences the old
+   primary (`fence_command`, when set) and promotes the lowest-lag
+   standby within `max_lag_bytes` via `pg_promote`, `command`, or `http`.
+4. **Transaction Replay (`tr_enabled = true`, `tr_mode`)**: transparently
+   reconnects interrupted sessions within `write_timeout_secs`, restores
+   session settings and prepared statements, and replays eligible
+   in-flight reads/transactions depending on `tr_mode` (`session` default,
+   `select`, `transaction`, or `none`).
 
-- Reading what just happened during an incident (`lastFailoverAt`)
-- Running a planned maintenance switchover
-- Diagnosing "currentPrimary went null and stayed null"
-- Understanding the role of `SwitchoverBuffer` in keeping clients
-  alive during the cutover
-
-🔵 Read-only for observation; 🟠 mutating when you trigger via chaos
-
-## How it actually works
-
-1. **Topology provider** (`postgres-topology` or `heliosdb-topology`,
-   built into Cargo features) polls each node periodically.
-   `postgres-topology` runs `SELECT pg_is_in_recovery()` to identify
-   primaries. Default poll interval: `[health].check_interval_secs`.
-2. **PrimaryTracker** observes the topology provider's stream and
-   updates the proxy's `current_primary` on change.
-3. **FailoverController** (`src/failover_controller.rs`) handles
-   the transition: drains in-flight writes from the old primary,
-   waits for the standby to catch up (sync mode only), promotes
-   it, and broadcasts a `FailoverEvent` to subscribers.
-4. **SwitchoverBuffer** (`src/switchover_buffer.rs`) holds incoming
-   writes briefly during the cutover so clients see latency, not
-   errors — buffer size is `[ha].switchover_buffer_capacity`.
-5. Once promotion completes, `lastFailoverAt` is set in `/topology`
-   and traffic resumes.
-
-This whole sequence completes in <10 s on a clean cluster. With
-`ha-tr` enabled, in-flight writes that didn't make it to the old
-primary's journal are replayed onto the new primary (see
-`heliosproxy-time-travel`).
+🔵 Read-only for `GET /api/switchover`, `GET /api/promotion`, `GET /topology`
+🟠 Mutating for `POST /api/switchover`
 
 ## Surfaces
 
-| Action | How |
+| Surface | Effect |
 |---|---|
-| Trigger by inducing primary failure | `POST /api/chaos {force_unhealthy, target_node: <primary>}` |
-| Trigger by stopping the primary process | kill on the actual PG node |
-| Trigger by network partition | `iptables -A OUTPUT -d primary -j DROP` |
-| Observe transition | `GET /topology` polled every 1 s |
-| Read failover events | `journalctl -u heliosproxy \| grep -i failover` |
+| `GET /api/switchover` | Inspect hold-gate state, held waiter count, and counters |
+| `POST /api/switchover {"action": "hold"}` | Pause incoming writes (optional `"scope"` for table/database/tenant scoping) up to `max_hold_ms` |
+| `POST /api/switchover {"action": "release"}` | Release held requests immediately to the current write leader |
+| `GET /api/promotion` | Inspect `[auto_promote]` state, attempts, and last promotion outcome |
+| `GET /topology` | Observe `currentPrimary` and `lastFailoverAt` |
 
 ## Recipes
 
-### Recipe 1: Planned switchover (no DB-side downtime)
+### Recipe 1: Configure `[switchover]`, `[topology]`, and optional `[auto_promote]`
+
+```toml
+tr_enabled         = true
+tr_mode            = "session"
+write_timeout_secs = 30
+
+[switchover]
+max_hold_ms              = 5000
+max_held_requests        = 10000
+hold_reads               = false
+auto_hold_on_leader_loss = true
+release_jitter_ms        = 100
+
+[topology]
+provider           = "postgres"
+poll_interval_secs = 2
+lease_timeout_secs = 10
+user               = "helios_monitor"
+password           = "${TOPOLOGY_PASSWORD:-monitor}"
+database           = "postgres"
+
+[auto_promote]
+enabled         = false
+down_after_secs = 30
+max_lag_bytes   = 16777216
+method          = "pg_promote"
+```
+
+### Recipe 2: Planned zero-error switchover with `/api/switchover`
 
 ```bash
-# 1. snapshot starting state
-curl -s http://localhost:9090/topology | jq .
-
-# 2. mark current primary unhealthy via chaos (triggers failover)
-PRIMARY=$(curl -s http://localhost:9090/topology | jq -r .currentPrimary)
-curl -s -X POST http://localhost:9090/api/chaos \
+# 1. Hold incoming writes at the proxy gate
+curl -s -X POST http://127.0.0.1:9090/api/switchover \
   -H 'Content-Type: application/json' \
-  -d "{\"action\":\"force_unhealthy\",\"target_node\":\"$PRIMARY\"}"
+  -d '{"action":"hold"}' | jq .
 
-# 3. wait for the new primary to settle
-for i in 1 2 3 4 5 6 7 8 9 10; do
-  cur=$(curl -s http://localhost:9090/topology | jq -r .currentPrimary)
-  [ "$cur" != "$PRIMARY" ] && [ "$cur" != "null" ] && { echo "promoted: $cur"; break; }
-  sleep 1
-done
+# 2. Execute planned switchover in Patroni / PostgreSQL (demote old primary, promote standby)
+#    Wait until GET /topology reports the new currentPrimary:
+curl -s http://127.0.0.1:9090/topology | jq '{currentPrimary, lastFailoverAt}'
 
-# 4. clear the chaos override
-curl -s -X POST http://localhost:9090/api/chaos \
+# 3. Release held writes onto the new primary
+curl -s -X POST http://127.0.0.1:9090/api/switchover \
   -H 'Content-Type: application/json' \
-  -d "{\"action\":\"restore\",\"target_node\":\"$PRIMARY\"}"
+  -d '{"action":"release"}' | jq .
 ```
 
-The old primary doesn't auto-demote — it'll be reachable but
-flagged as `role: primary` (configured) while `currentPrimary` is
-the new one (live). Use `proxy.toml` to update configured roles
-on next restart, or rely on the operator (`heliosproxy-iac`) to
-do it.
-
-### Recipe 2: Observe the failover log
+### Recipe 3: Inspect switchover gate and auto-promote telemetry
 
 ```bash
-journalctl -u heliosproxy -n 200 -f | grep -E 'failover|primary|switchover'
+curl -s http://127.0.0.1:9090/api/switchover | jq .
+curl -s http://127.0.0.1:9090/api/promotion | jq .
 ```
 
-Sample log:
-
-```
-INFO  PrimaryTracker: detected pg_is_in_recovery=true on pg-primary:5432
-INFO  FailoverController: state Normal -> PrimaryFailed
-INFO  SwitchoverBuffer: buffering enabled (capacity=128)
-INFO  FailoverController: candidate pg-replica-1:5432 sync_lag=0 selected
-INFO  FailoverController: promoting pg-replica-1:5432 (pg_promote)
-INFO  FailoverController: state PrimaryFailed -> Completed in 3147ms
-INFO  PrimaryTracker: current_primary now pg-replica-1:5432
-INFO  SwitchoverBuffer: drained 7 buffered writes
-```
-
-`drained N buffered writes` is the count of client requests that
-the buffer absorbed during the cutover and replayed onto the new
-primary. If `N` is unexpectedly high (>1000), the cutover took too
-long — check standby lag.
-
-### Recipe 3: Diagnose stuck `currentPrimary: null`
+### Recipe 4: Diagnose stuck `currentPrimary: null`
 
 ```bash
-curl -s http://localhost:9090/topology | jq '{currentPrimary, nodes: [.nodes[] | {address, role, healthy}]}'
+curl -s http://127.0.0.1:9090/topology | jq '{currentPrimary, nodes: [.nodes[] | {address, role, healthy}]}'
 ```
 
-If `currentPrimary` stays `null` for more than ~30 s with at least
-one `role: primary` node listed:
-
-1. **No topology provider configured?** — `postgres-topology` or
-   `heliosdb-topology` feature compiled-in but `[ha]` block is
-   missing or `[ha].mode = "manual"`.
-2. **All primaries unhealthy** and `auto_failover = false`. Set
-   `auto_failover = true` in `[ha]`, restart, or manually edit
-   the topology by enabling/disabling nodes.
-3. **Standby lag too large** for promotion (`max_lag_bytes`
-   exceeded). Cluster is in split-brain risk; the proxy
-   intentionally refuses to promote. Investigate the standby's
-   replication state directly on the DB.
-
-### Recipe 4: Read post-failover state
-
-```bash
-curl -s http://localhost:9090/topology | jq '{
-  currentPrimary,
-  lastFailoverAt,
-  failoverDurationMs: ((.lastFailoverAt | fromdateiso8601) - (.lastFailoverPrimaryDownAt // .lastFailoverAt | fromdateiso8601)) * 1000
-}'
-```
-
-`lastFailoverAt` is null until the first failover after start.
-After it fires, every subsequent failover overwrites it. Persist
-to your alerting / audit log.
-
-### Recipe 5: Verify replication caught up before drain ended
-
-```bash
-# on the new primary
-psql -h $NEW_PRIMARY -U postgres -d postgres \
-  -c "SELECT * FROM pg_stat_replication"
-```
-
-If the failover used `[ha].prefer_sync_standby = true`, the chosen
-standby had `sync_state = 'sync'`. With async, expect a small data
-gap — that's where `ha-tr` replay kicks in.
+1. **`[topology] provider = "static"` and primary unhealthy**: static
+   topology never promotes a standby; either restore the primary or use
+   `provider = "postgres"` / `"patroni"` (`--features postgres-topology`).
+2. **Authoritative topology lease expired**: neither Patroni nor any node
+   answered `pg_is_in_recovery() = false` within `lease_timeout_secs`;
+   writes fail closed instead of routing to a stale primary.
+3. **`[auto_promote]` refused due to lag or missing `[health] user`**:
+   check `GET /api/promotion` — unknown lag refuses promotion unless
+   `allow_unknown_lag = true`, and lag exceeding `max_lag_bytes` aborts
+   to prevent data loss.
 
 ## Pitfalls
 
-- **Switchover ≠ a 1-click button.** It's a state machine. Watch
-  it with `/topology` polling and the log; don't expect
-  instantaneous results.
-- **Chaos `restore` doesn't fail back.** Once promoted, the new
-  primary stays. To return to the original primary, induce a
-  second failover by chaosing the new one.
-- **`prefer_sync_standby` requires sync replication configured at
-  the DB layer** (`synchronous_standby_names` in postgresql.conf).
-  Without it, the proxy can't tell sync from async standbys; it
-  picks lowest-lag.
-- **`max_lag_bytes` is a refusal threshold, not a delay.** If lag
-  exceeds it, no standby gets promoted and the cluster sits with
-  `currentPrimary: null` until something changes. Don't set it too
-  tight in async-replication setups.
-- **`SwitchoverBuffer` capacity is bounded.** During a multi-second
-  cutover under high write load, the buffer fills and incoming
-  writes are rejected with a 503-ish PG error. Tune
-  `[ha].switchover_buffer_capacity` for peak QPS × cutover seconds.
-- **`pg_promote()` fails on standbys not configured for promotion.**
-  In that case the failover gives up; the log will say
-  `pg_promote: cannot promote during recovery: ...`. Fix the standby
-  config and retry.
+- **`[ha]` does not exist and is rejected at startup.** Configure
+  `[topology]`, `[switchover]`, and (single-proxy only) `[auto_promote]`.
+- **Never enable `[auto_promote]` on multiple proxy instances fronting
+  the same cluster** — use Patroni (`[topology] provider = "patroni"`)
+  for multi-proxy deployments.
+- **Bounded hold gate**: `max_hold_ms` guarantees a forgotten manual hold
+  automatically releases rather than stalling writes indefinitely; excess
+  concurrent waiters beyond `max_held_requests` fail fast with SQLSTATE
+  `53400`.
+- **Synchronous standby reads**: configure `[[nodes]] synchronous = true`
+  and `[load_balancer] standby_reads = "sync"` when offloaded reads must
+  target synchronous replicas only.
 
 ## See also
 
-- `heliosproxy-chaos` — induce failover for testing
-- `heliosproxy-topology` — observe `/topology` and `/nodes` during
-- `heliosproxy-time-travel` — replay writes that lost the cutover race
-- `heliosproxy-config` — `[ha]` block tuning
-- Code: [`src/failover_controller.rs`](../../src/failover_controller.rs)
-- Code: [`src/primary_tracker.rs`](../../src/primary_tracker.rs)
-- Code: [`src/switchover_buffer.rs`](../../src/switchover_buffer.rs)
-- Demo: [`demos/v0.4.0/10-admin-rest/`](../../demos/v0.4.0/10-admin-rest/)
+- `heliosproxy-chaos` — controlled fault injection
+- `heliosproxy-topology` — `/topology` and `/nodes` inspection
+- `heliosproxy-time-travel` — `POST /api/replay` journal replay
+- `heliosproxy-config` — `proxy.toml` reference
+- Code: [`src/switchover_buffer.rs`](../../src/switchover_buffer.rs), [`src/server/switchover.rs`](../../src/server/switchover.rs), [`src/auto_promote.rs`](../../src/auto_promote.rs), [`src/primary_tracker.rs`](../../src/primary_tracker.rs)

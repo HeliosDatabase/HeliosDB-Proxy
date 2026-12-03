@@ -144,7 +144,7 @@ def stop_container(owned,name):
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('binary',type=pathlib.Path);ap.add_argument('--output',required=True,type=pathlib.Path);args=ap.parse_args()
-    binary=args.binary.resolve();out=args.output.resolve();out.mkdir(parents=True,exist_ok=False)
+    binary=args.binary.resolve();out=args.output.resolve();os.umask(0o077);out.mkdir(mode=0o700,parents=True,exist_ok=False)
     pgport=port();name='proxy-cache-2pc-'+secrets.token_hex(12);owned=None;proxy=None;reports=[];cleanup=[];proxy_cleanup=[];binary_runs=[];initial_digest=None;backend_bound=None;ownership_checks=[]
     def check(label,fn):
         try:
@@ -176,7 +176,7 @@ def main():
         backend_bound=backend_identity(owned,name,pgport)
         for tr in [False,True]:
             px,admin=port(),port();logpath=out/f'proxy-tr-{tr}.log';cfg=out/f'proxy-tr-{tr}.toml'
-            cfg.write_text(f'listen_address="127.0.0.1:{px}"\nadmin_address="127.0.0.1:{admin}"\ntr_enabled={str(tr).lower()}\n[cache]\nenabled=true\nttl_secs=3600\nextended_protocol="on"\n[[nodes]]\nhost="127.0.0.1"\nport={pgport}\nrole="primary"\n')
+            cfg.write_text(f'listen_address="127.0.0.1:{px}"\nadmin_address="127.0.0.1:{admin}"\ntr_enabled={str(tr).lower()}\n[cache]\nenabled=true\ntrust_backend_read_effects=true\nttl_secs=3600\nextended_protocol="on"\n[[nodes]]\nhost="127.0.0.1"\nport={pgport}\nrole="primary"\n')
             with logpath.open('w') as log:
                 launch_digest=binary_digest(binary)
                 assert launch_digest==initial_digest,'binary changed before launch'

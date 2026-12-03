@@ -17,11 +17,12 @@
 //! reconnect wave a failover sends to the new primary. Default 16; `0`
 //! takes no permit at all.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::ProxyConfig;
 
@@ -43,6 +44,8 @@ struct NodeSlot {
     refusals: AtomicU64,
     /// Connections opened to the node since startup.
     opened: AtomicU64,
+    /// In-flight requests currently executing on this node (`PX-P02`).
+    inflight_requests: AtomicUsize,
 }
 
 impl NodeSlot {
@@ -55,6 +58,7 @@ impl NodeSlot {
             waits: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             opened: AtomicU64::new(0),
+            inflight_requests: AtomicUsize::new(0),
         }
     }
 
@@ -131,14 +135,159 @@ impl std::fmt::Display for SlotTimeout {
     }
 }
 
+/// RAII guard counting one in-flight backend request on a node (`PX-P02`).
+pub struct InflightGuard {
+    slot: Arc<NodeSlot>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.slot.inflight_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct ReplayWaiter {
+    id: u64,
+    tx: oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct FairReplayState {
+    in_use: usize,
+    next_id: u64,
+    active_tenants: VecDeque<String>,
+    queues: HashMap<String, VecDeque<ReplayWaiter>>,
+}
+
+impl FairReplayState {
+    fn release_one(&mut self) {
+        while let Some(tenant) = self.active_tenants.pop_front() {
+            let mut granted = false;
+            let mut keep_tenant = false;
+            if let Some(queue) = self.queues.get_mut(&tenant) {
+                while let Some(waiter) = queue.pop_front() {
+                    if waiter.tx.send(()).is_ok() {
+                        granted = true;
+                        break;
+                    }
+                }
+                keep_tenant = !queue.is_empty();
+            }
+            if keep_tenant {
+                self.active_tenants.push_back(tenant);
+            } else {
+                self.queues.remove(&tenant);
+            }
+            if granted {
+                return;
+            }
+        }
+        self.in_use = self.in_use.saturating_sub(1);
+    }
+
+    fn cancel_waiter(&mut self, tenant: &str, id: u64) {
+        let mut found = false;
+        let mut empty_now = false;
+        if let Some(queue) = self.queues.get_mut(tenant) {
+            if let Some(pos) = queue.iter().position(|w| w.id == id) {
+                queue.remove(pos);
+                found = true;
+            }
+            empty_now = queue.is_empty();
+        }
+        if empty_now {
+            self.queues.remove(tenant);
+            self.active_tenants.retain(|t| t != tenant);
+        }
+        if !found {
+            // A concurrent release already popped this waiter and sent `()`
+            // into its oneshot right as the caller timed out / cancelled.
+            // Hand the slot on to the next live waiter so no slot leaks.
+            self.release_one();
+        }
+    }
+}
+
+struct FairReplayNode {
+    limit: usize,
+    state: parking_lot::Mutex<FairReplayState>,
+}
+
+impl FairReplayNode {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            state: parking_lot::Mutex::new(FairReplayState::default()),
+        }
+    }
+
+    fn in_use(&self) -> usize {
+        self.state.lock().in_use
+    }
+}
+
+/// RAII permit bounding concurrent transaction replays on a node (`PX-S03`).
+pub struct ReplayPermit {
+    node: Arc<FairReplayNode>,
+}
+
+impl Drop for ReplayPermit {
+    fn drop(&mut self) {
+        self.node.state.lock().release_one();
+    }
+}
+
+struct ReplayWaitCancel<'a> {
+    node: &'a FairReplayNode,
+    tenant: &'a str,
+    id: u64,
+    granted: bool,
+}
+
+impl Drop for ReplayWaitCancel<'_> {
+    fn drop(&mut self) {
+        if !self.granted {
+            self.node.state.lock().cancel_waiter(self.tenant, self.id);
+        }
+    }
+}
+
+/// No replay permit came free within the failover replay budget (`PX-S03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayTimeout {
+    pub node: String,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for ReplayTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "node {} already has max_concurrent_replays_per_node ({}) transaction replays in progress: {REFUSAL_MARKER} reached",
+            self.node, self.limit
+        )
+    }
+}
+
+/// What `/metrics` / unit tests inspect for the per-node replay cap (`PX-S03`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReplayLimitStats {
+    pub limit_per_node: usize,
+    pub in_progress: usize,
+    pub peak_per_node: usize,
+    pub waits: u64,
+    pub refusals: u64,
+}
+
 /// The slots of every node: the configured ones built at startup with their
-/// caps, any other added uncapped when first dialed.
+/// caps, any newly configured ones registered on SIGHUP, and any ad-hoc target
+/// added uncapped when first dialed.
 #[derive(Default)]
 pub struct NodeSlots {
     nodes: dashmap::DashMap<String, Arc<NodeSlot>>,
     /// Some configured node is capped: only then can a session wait for a
     /// slot ([`Self::has_waiters`]).
-    any_capped: bool,
+    any_capped: AtomicBool,
     /// `[limits] max_concurrent_reconnects_per_node`; 0 = unlimited.
     reconnect_limit: usize,
     /// One FIFO semaphore per node being dialed (created on first use, so a
@@ -149,6 +298,12 @@ pub struct NodeSlots {
     /// Most reconnects one node had in progress at once, as each dial got its
     /// permit.
     reconnect_peak: AtomicUsize,
+    /// `[limits] max_concurrent_replays_per_node`; 0 = unlimited (`PX-S03`).
+    replay_limit: usize,
+    replaying: dashmap::DashMap<String, Arc<FairReplayNode>>,
+    replay_waits: AtomicU64,
+    replay_refusals: AtomicU64,
+    replay_peak: AtomicUsize,
 }
 
 /// What `/metrics` reports for the reconnect limit.
@@ -194,16 +349,62 @@ impl NodeSlots {
         let any_capped = nodes.iter().any(|e| e.value().limit.is_some());
         Self {
             nodes,
-            any_capped,
+            any_capped: AtomicBool::new(any_capped),
             reconnect_limit: config.limits.max_concurrent_reconnects_per_node,
+            replay_limit: config.limits.max_concurrent_replays_per_node,
             ..Self::default()
         }
     }
 
+    /// Register any newly added `[[nodes]]` from a SIGHUP reload with their
+    /// configured connection caps (`[[nodes]] max_connections`, else `[pool]
+    /// max_connections`), and warn if an already-registered node's cap
+    /// changed on disk (existing semaphores cannot shrink while permits are
+    /// held).
+    pub fn register_configured_nodes(&self, config: &ProxyConfig) {
+        for n in &config.nodes {
+            let addr = n.address().to_string();
+            let cap = config.node_connection_cap(n);
+            let desired_limit = (cap > 0).then_some(cap);
+            if let Some(existing) = self.nodes.get(&addr) {
+                if existing.limit != desired_limit {
+                    tracing::warn!(
+                        node = %addr,
+                        old_limit = ?existing.limit,
+                        new_limit = ?desired_limit,
+                        "[[nodes]] max_connections changed on SIGHUP for an existing node — keeping the startup cap (restart to resize)"
+                    );
+                }
+                continue;
+            }
+            self.nodes
+                .entry(addr)
+                .or_insert_with(|| Arc::new(NodeSlot::new(cap)));
+            if desired_limit.is_some() {
+                self.any_capped.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Current in-flight requests executing on `node` (`PX-P02`, `O(1)`).
+    pub fn inflight(&self, node: &str) -> usize {
+        self.nodes
+            .get(node)
+            .map_or(0, |s| s.inflight_requests.load(Ordering::Relaxed))
+    }
+
+    /// Track one in-flight backend request on `node` until the returned guard
+    /// drops (`PX-P02`).
+    pub fn track_inflight(&self, node: &str) -> InflightGuard {
+        let slot = self.slot(node);
+        slot.inflight_requests.fetch_add(1, Ordering::Relaxed);
+        InflightGuard { slot }
+    }
+
     /// A session is waiting for a slot of `node` now. Without a capped node
-    /// nobody can wait, and this is one field read.
+    /// nobody can wait, and this is one atomic read.
     pub fn has_waiters(&self, node: &str) -> bool {
-        self.any_capped
+        self.any_capped.load(Ordering::Relaxed)
             && self
                 .nodes
                 .get(node)
@@ -320,6 +521,92 @@ impl NodeSlots {
             peak_per_node: self.reconnect_peak.load(Ordering::Relaxed),
             waits: self.reconnect_waits.load(Ordering::Relaxed),
             refusals: self.reconnect_refusals.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Acquire a per-node transaction-replay slot (`[limits]
+    /// max_concurrent_replays_per_node`) with per-tenant round-robin fair
+    /// queuing so one noisy tenant with hundreds of sessions cannot starve
+    /// other tenants during failover (`PX-S03`). Returns `(None, None)` at
+    /// once when `max_concurrent_replays_per_node == 0`.
+    pub async fn acquire_replay(
+        &self,
+        node: &str,
+        tenant: &str,
+        wait: Duration,
+    ) -> Result<(Option<ReplayPermit>, Option<Duration>), ReplayTimeout> {
+        if self.replay_limit == 0 {
+            return Ok((None, None));
+        }
+        let limiter = match self.replaying.get(node) {
+            Some(l) => Arc::clone(&l),
+            None => Arc::clone(
+                &self
+                    .replaying
+                    .entry(node.to_string())
+                    .or_insert_with(|| Arc::new(FairReplayNode::new(self.replay_limit))),
+            ),
+        };
+        let (rx, waiter_id) = {
+            let mut state = limiter.state.lock();
+            if state.in_use < limiter.limit && state.active_tenants.is_empty() {
+                state.in_use += 1;
+                self.replay_peak.fetch_max(state.in_use, Ordering::Relaxed);
+                drop(state);
+                return Ok((Some(ReplayPermit { node: limiter }), None));
+            }
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            let (tx, rx) = oneshot::channel();
+            let was_empty = {
+                let queue = state.queues.entry(tenant.to_string()).or_default();
+                let empty = queue.is_empty();
+                queue.push_back(ReplayWaiter { id, tx });
+                empty
+            };
+            if was_empty {
+                state.active_tenants.push_back(tenant.to_string());
+            }
+            (rx, id)
+        };
+        self.replay_waits.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let mut cancel_guard = ReplayWaitCancel {
+            node: &limiter,
+            tenant,
+            id: waiter_id,
+            granted: false,
+        };
+        match tokio::time::timeout(wait, rx).await {
+            Ok(Ok(())) => {
+                cancel_guard.granted = true;
+                drop(cancel_guard);
+                let in_use = limiter.in_use();
+                self.replay_peak.fetch_max(in_use, Ordering::Relaxed);
+                Ok((
+                    Some(ReplayPermit { node: limiter }),
+                    Some(started.elapsed()),
+                ))
+            }
+            _ => {
+                drop(cancel_guard);
+                self.replay_refusals.fetch_add(1, Ordering::Relaxed);
+                Err(ReplayTimeout {
+                    node: node.to_string(),
+                    limit: self.replay_limit,
+                })
+            }
+        }
+    }
+
+    /// The per-node failover replay limit's state; `None` when it is off (`0`).
+    pub fn replay_stats(&self) -> Option<ReplayLimitStats> {
+        (self.replay_limit > 0).then(|| ReplayLimitStats {
+            limit_per_node: self.replay_limit,
+            in_progress: self.replaying.iter().map(|e| e.value().in_use()).sum(),
+            peak_per_node: self.replay_peak.load(Ordering::Relaxed),
+            waits: self.replay_waits.load(Ordering::Relaxed),
+            refusals: self.replay_refusals.load(Ordering::Relaxed),
         })
     }
 
@@ -585,7 +872,7 @@ mod tests {
             config.add_node("db:5432", "primary").unwrap();
             config
         });
-        assert!(!uncapped.any_capped);
+        assert!(!uncapped.any_capped.load(Ordering::Relaxed));
     }
 
     /// The top-ups' slot: never waits, never frees an idle connection.
@@ -640,5 +927,113 @@ mod tests {
         releaser.await.unwrap();
         assert!(slot.is_some() && waited.is_some());
         assert_eq!(slots.stats()[0].waits, 2);
+    }
+
+    #[test]
+    fn register_configured_nodes_and_inflight_guard_track_nodes() {
+        let mut config = ProxyConfig::default();
+        config.add_node("a:5432", "primary").unwrap();
+        let slots = NodeSlots::from_config(&config);
+        assert_eq!(slots.limit("a:5432"), None);
+        assert!(!slots.any_capped.load(Ordering::Relaxed));
+
+        // Add a capped standby on SIGHUP.
+        config.add_node("b:5432", "standby").unwrap();
+        config.nodes[1].max_connections = 5;
+        slots.register_configured_nodes(&config);
+        assert_eq!(slots.limit("b:5432"), Some(5));
+        assert!(slots.any_capped.load(Ordering::Relaxed));
+
+        assert_eq!(slots.inflight("b:5432"), 0);
+        let g1 = slots.track_inflight("b:5432");
+        let g2 = slots.track_inflight("b:5432");
+        assert_eq!(slots.inflight("b:5432"), 2);
+        drop(g1);
+        assert_eq!(slots.inflight("b:5432"), 1);
+        drop(g2);
+        assert_eq!(slots.inflight("b:5432"), 0);
+    }
+
+    #[tokio::test]
+    async fn fair_replay_limiter_rotates_round_robin_across_tenants() {
+        let mut config = ProxyConfig::default();
+        config.add_node("db:5432", "primary").unwrap();
+        config.limits.max_concurrent_replays_per_node = 1;
+        let slots = Arc::new(NodeSlots::from_config(&config));
+
+        // Hold the single replay slot so incoming waiters queue up.
+        let initial = slots
+            .acquire_replay("db:5432", "seed", Duration::from_secs(1))
+            .await
+            .unwrap()
+            .0
+            .expect("replay slot");
+
+        let grant_order = Arc::new(parking_lot::Mutex::new(Vec::<&'static str>::new()));
+        let mut handles = Vec::new();
+
+        // Enqueue 4 waiters for noisy tenant BEFORE 2 waiters for quiet tenant.
+        for _ in 0..4 {
+            let slots = Arc::clone(&slots);
+            let order = Arc::clone(&grant_order);
+            handles.push(tokio::spawn(async move {
+                let (permit, _) = slots
+                    .acquire_replay("db:5432", "noisy", Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                order.lock().push("noisy");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                drop(permit);
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while slots
+            .replaying
+            .get("db:5432")
+            .and_then(|n| n.state.lock().queues.get("noisy").map(VecDeque::len))
+            != Some(4)
+        {
+            assert!(Instant::now() < deadline, "noisy waiters did not queue");
+            tokio::task::yield_now().await;
+        }
+
+        for _ in 0..2 {
+            let slots = Arc::clone(&slots);
+            let order = Arc::clone(&grant_order);
+            handles.push(tokio::spawn(async move {
+                let (permit, _) = slots
+                    .acquire_replay("db:5432", "quiet", Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                order.lock().push("quiet");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                drop(permit);
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while slots
+            .replaying
+            .get("db:5432")
+            .and_then(|n| n.state.lock().queues.get("quiet").map(VecDeque::len))
+            != Some(2)
+        {
+            assert!(Instant::now() < deadline, "quiet waiters did not queue");
+            tokio::task::yield_now().await;
+        }
+
+        // Release the seed slot: grants must alternate noisy, quiet, noisy, quiet, noisy, noisy!
+        drop(initial);
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(
+            *grant_order.lock(),
+            vec!["noisy", "quiet", "noisy", "quiet", "noisy", "noisy"]
+        );
+        let stats = slots.replay_stats().unwrap();
+        assert_eq!(stats.in_progress, 0);
+        assert_eq!(stats.peak_per_node, 1);
+        assert_eq!(stats.waits, 6);
+        assert_eq!(stats.refusals, 0);
     }
 }

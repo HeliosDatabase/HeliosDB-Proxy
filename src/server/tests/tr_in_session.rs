@@ -438,6 +438,9 @@ fn ext_batch<'a>(
         defines,
         unnamed,
         reparked: None,
+        stmt_facts: None,
+        unnamed_facts: None,
+        prior_unnamed: None,
     }
 }
 
@@ -586,6 +589,8 @@ async fn tr_stream_fault_retains_visible_rows_and_terminal_frames() {
                             response_timeout: None,
                             observation_bytes: usize::MAX,
                             hold_bytes: 0,
+                            #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+                            note_errors: false,
                         },
                         16,
                         &server.state.metrics,
@@ -2458,23 +2463,59 @@ fn pick_read_node_honors_each_strategy() {
     );
 }
 
-/// V-01: every advertised capability that the config enables must be
-/// actually wired on the running state — not merely present as a struct
-/// field. Deleting a construction hook (or gating it out) fails this test.
+/// `PX-V03`: every capability in `capabilities::manifest` must be asserted
+/// against real `ServerState` / daemon wiring (`wired == true` iff a live
+/// daemon runtime path exists; `wired == false` for library-only / reserved
+/// capabilities `distribcache`, `heliosdb-topology`, and `observability`).
 #[test]
 fn enabled_capabilities_are_actually_wired() {
-    let mut config = test_config();
-    // Unconditional mutation keeps `mut` meaningful in minimal builds.
-    config.tr_enabled = true;
+    let tmp = crate::test_tmp::tempdir();
+    let auth_file = tmp.path().join("users.txt");
+    crate::test_tmp::write_private(&auth_file, b"postgres:secret\nmcp_mem:secret\n").unwrap();
+    let api_keys_file = tmp.path().join("api_keys.txt");
+    crate::test_tmp::write_private(
+        &api_keys_file,
+        b"k1:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824:postgres:acme\n",
+    )
+    .unwrap();
+    let plugin_dir = tmp.path().join("plugins");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
 
+    let mut config = test_config();
+    config.tr_enabled = true;
+    config.http_gateway.enabled = true;
+    config.http_gateway.listen_address = "127.0.0.1:0".into();
+    config.http_gateway.tenant_header = "X-Helios-Tenant".into();
+
+    config.mcp.enabled = true;
+    config.mcp.listen_address = "127.0.0.1:0".into();
+    config.mcp.tenant_header = "X-Helios-Tenant".into();
+    config.mcp.principals = vec![crate::config::McpPrincipal {
+        id: "agent-1".into(),
+        token: "mcp-agent-secret".into(),
+    }];
+    config.mcp.memory_enabled = true;
+    config.mcp.memory_backend_user = Some("mcp_mem".into());
+
+    #[cfg(feature = "pool-modes")]
+    {
+        config.pool_mode.mode = crate::config::PoolingMode::Transaction;
+    }
     #[cfg(feature = "query-cache")]
     {
         config.cache.enabled = true;
+        config.cache.trust_backend_read_effects = true;
         config.cache.extended_protocol = crate::config::ExtendedProtocolCache::On;
+        config.mcp.tool_cache_enabled = true;
+        config.mcp.trust_backend_read_effects = true;
     }
     #[cfg(feature = "routing-hints")]
     {
         config.routing_hints.enabled = true;
+    }
+    #[cfg(feature = "lag-routing")]
+    {
+        config.lag_routing.enabled = true;
     }
     #[cfg(feature = "rate-limiting")]
     {
@@ -2488,46 +2529,299 @@ fn enabled_capabilities_are_actually_wired() {
     {
         config.analytics.enabled = true;
     }
+    #[cfg(feature = "anomaly-detection")]
+    {
+        config.anomaly.enabled = true;
+    }
+    #[cfg(feature = "multi-tenancy")]
+    {
+        config.multi_tenancy.enabled = true;
+        config.multi_tenancy.identify_by = "application_name".into();
+        config.multi_tenancy.tenant_column = "tenant_id".into();
+        config.multi_tenancy.tenants = vec!["acme".into()];
+    }
+    #[cfg(feature = "auth-proxy")]
+    {
+        config.auth.mode = crate::config::AuthMode::ApiKey;
+        config.auth.auth_file = Some(auth_file.to_string_lossy().into_owned());
+        config.auth.require_tls = false;
+        config.auth.default_role = Some("postgres".into());
+        config.auth.api_keys = Some(crate::config::AuthApiKeysToml {
+            file: api_keys_file.to_string_lossy().into_owned(),
+        });
+    }
+    #[cfg(feature = "query-rewriting")]
+    {
+        config.query_rewrite.enabled = true;
+        config.query_rewrite.rules = vec![crate::config::RewriteRuleToml {
+            match_table: Some("orders".into()),
+            match_regex: None,
+            replace_table_with: None,
+            append_where: Some("1 = 1".into()),
+            add_limit: None,
+        }];
+    }
+    #[cfg(feature = "wasm-plugins")]
+    {
+        config.plugins.enabled = true;
+        config.plugins.plugin_dir = plugin_dir.to_string_lossy().into_owned();
+    }
+    #[cfg(feature = "graphql-gateway")]
+    {
+        config.graphql_gateway.enabled = true;
+        config.graphql_gateway.listen_address = "127.0.0.1:0".into();
+        config.graphql_gateway.allow_insecure = true;
+        config.graphql_gateway.tenant_header = "X-Helios-Tenant".into();
+        config.graphql_gateway.tables = vec![crate::config::GqlTableToml {
+            name: "orders".into(),
+            columns: vec!["id".into()],
+        }];
+    }
+    #[cfg(feature = "schema-routing")]
+    {
+        config.schema_routing.enabled = true;
+    }
+    #[cfg(feature = "edge-proxy")]
+    {
+        config.edge.enabled = true;
+    }
+    #[cfg(feature = "postgres-topology")]
+    {
+        config.topology.provider = crate::config::TopologyProviderKind::Postgres;
+    }
 
     let server = ProxyServer::new(config).unwrap();
     let state = &server.state;
-    // Feature-independent: a fresh server has no sessions. Keeps the
-    // binding used in a no-default-features build too.
     assert!(state.sessions.is_empty(), "fresh server has sessions");
 
-    // The data-path pool exists exactly in the pooled modes.
-    #[cfg(feature = "pool-modes")]
-    assert_eq!(
-        state.backend_pool.is_some(),
-        state.live_config.load().pool_mode.pooled(),
-        "pool-modes compiled but its data-path pool not wired to the pool mode"
-    );
+    let manifest = crate::capabilities::manifest(&server.config);
+    assert_eq!(manifest.len(), 25, "expected all 25 manifest entries");
 
-    #[cfg(feature = "query-cache")]
-    assert!(
-        state.query_cache.is_some(),
-        "query-cache enabled but not wired"
-    );
-    #[cfg(feature = "routing-hints")]
-    assert!(
-        state.hint_parser.is_some(),
-        "routing-hints enabled but not wired"
-    );
-    #[cfg(feature = "rate-limiting")]
-    assert!(
-        state.rate_limiter.is_some(),
-        "rate-limiting enabled but not wired"
-    );
-    #[cfg(feature = "circuit-breaker")]
-    assert!(
-        state.circuit_breaker.is_some(),
-        "circuit-breaker enabled but not wired"
-    );
-    #[cfg(feature = "query-analytics")]
-    assert!(
-        state.analytics.is_some(),
-        "query-analytics enabled but not wired"
-    );
+    for cap in &manifest {
+        match cap.name {
+            "pool-modes" => {
+                assert_eq!(cap.wired, cfg!(feature = "pool-modes"));
+                #[cfg(feature = "pool-modes")]
+                {
+                    assert!(cap.enabled);
+                    assert_eq!(
+                        state.backend_pool.is_some(),
+                        state.live_config.load().pool_mode.pooled(),
+                        "pool-modes compiled but backend_pool not wired"
+                    );
+                    assert!(state.backend_pool.is_some());
+                }
+            }
+            "query-cache" => {
+                assert_eq!(cap.wired, cfg!(feature = "query-cache"));
+                #[cfg(feature = "query-cache")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.query_cache.is_some(), "query-cache not wired");
+                    assert!(state.table_generations.is_some());
+                    assert!(state.cache_deps.is_some(), "catalog cache_deps not wired");
+                }
+            }
+            "routing-hints" => {
+                assert_eq!(cap.wired, cfg!(feature = "routing-hints"));
+                #[cfg(feature = "routing-hints")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.hint_parser.is_some(), "routing-hints not wired");
+                }
+            }
+            "lag-routing" => {
+                assert_eq!(cap.wired, cfg!(feature = "lag-routing"));
+                #[cfg(feature = "lag-routing")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.live_config.load().lag_routing.enabled);
+                    assert!(std::sync::Arc::strong_count(&state.latest_primary_lsn) >= 1);
+                }
+            }
+            "rate-limiting" => {
+                assert_eq!(cap.wired, cfg!(feature = "rate-limiting"));
+                #[cfg(feature = "rate-limiting")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.rate_limiter.is_some(), "rate-limiting not wired");
+                }
+            }
+            "circuit-breaker" => {
+                assert_eq!(cap.wired, cfg!(feature = "circuit-breaker"));
+                #[cfg(feature = "circuit-breaker")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.circuit_breaker.is_some(), "circuit-breaker not wired");
+                }
+            }
+            "query-analytics" => {
+                assert_eq!(cap.wired, cfg!(feature = "query-analytics"));
+                #[cfg(feature = "query-analytics")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.analytics.is_some(), "query-analytics not wired");
+                }
+            }
+            "anomaly-detection" => {
+                assert_eq!(cap.wired, cfg!(feature = "anomaly-detection"));
+                #[cfg(feature = "anomaly-detection")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.live_config.load().anomaly.enabled);
+                    assert!(std::sync::Arc::strong_count(&state.anomaly_detector) >= 1);
+                }
+            }
+            "multi-tenancy" => {
+                assert_eq!(cap.wired, cfg!(feature = "multi-tenancy"));
+                #[cfg(feature = "multi-tenancy")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.tenant_manager.is_some(), "multi-tenancy not wired");
+                }
+            }
+            "auth-proxy" => {
+                assert_eq!(cap.wired, cfg!(feature = "auth-proxy"));
+                #[cfg(feature = "auth-proxy")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.auth_gateway.is_some(), "auth-proxy not wired");
+                }
+            }
+            "ldap-auth" => {
+                assert_eq!(cap.wired, cfg!(feature = "ldap-auth"));
+                #[cfg(feature = "ldap-auth")]
+                {
+                    let mut ldap_cfg = test_config();
+                    ldap_cfg.auth.mode = crate::config::AuthMode::Ldap;
+                    ldap_cfg.auth.auth_file = Some(auth_file.to_string_lossy().into_owned());
+                    ldap_cfg.auth.require_tls = false;
+                    ldap_cfg.auth.default_role = Some("postgres".into());
+                    ldap_cfg.auth.ldap = Some(crate::config::AuthLdapToml {
+                        server_url: "ldaps://127.0.0.1:636".into(),
+                        user_search_base: "ou=users,dc=example,dc=com".into(),
+                        ..Default::default()
+                    });
+                    let ldap_server = ProxyServer::new(ldap_cfg).unwrap();
+                    let ldap_cap = crate::capabilities::manifest(&ldap_server.config)
+                        .into_iter()
+                        .find(|c| c.name == "ldap-auth")
+                        .unwrap();
+                    assert!(ldap_cap.compiled && ldap_cap.enabled && ldap_cap.wired);
+                    assert!(
+                        ldap_server.state.auth_gateway.is_some(),
+                        "ldap-auth not wired to auth_gateway"
+                    );
+                }
+            }
+            "query-rewriting" => {
+                assert_eq!(cap.wired, cfg!(feature = "query-rewriting"));
+                #[cfg(feature = "query-rewriting")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.rewriter.is_some(), "query-rewriting not wired");
+                }
+            }
+            "wasm-plugins" => {
+                assert_eq!(cap.wired, cfg!(feature = "wasm-plugins"));
+                #[cfg(feature = "wasm-plugins")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.plugin_manager.is_some(), "wasm-plugins not wired");
+                }
+            }
+            "graphql-gateway" => {
+                assert_eq!(cap.wired, cfg!(feature = "graphql-gateway"));
+                #[cfg(feature = "graphql-gateway")]
+                {
+                    assert!(cap.enabled);
+                    assert!(server.config.graphql_gateway.enabled);
+                    assert!(state
+                        .gateway_pools
+                        .labelled()
+                        .iter()
+                        .any(|(name, _)| *name == "graphql"));
+                }
+            }
+            "schema-routing" => {
+                assert_eq!(cap.wired, cfg!(feature = "schema-routing"));
+                #[cfg(feature = "schema-routing")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.schema_analyzer.is_some(), "schema-routing not wired");
+                }
+            }
+            "edge-proxy" => {
+                assert_eq!(cap.wired, cfg!(feature = "edge-proxy"));
+                #[cfg(feature = "edge-proxy")]
+                {
+                    assert!(cap.enabled);
+                    assert!(std::sync::Arc::strong_count(&state.edge_cache) >= 1);
+                    assert!(std::sync::Arc::strong_count(&state.edge_registry) >= 1);
+                }
+            }
+            "postgres-topology" => {
+                assert_eq!(cap.wired, cfg!(feature = "postgres-topology"));
+                #[cfg(feature = "postgres-topology")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.authoritative_topology);
+                    assert!(
+                        matches!(state.topology_poller, TopologyPoller::Postgres(_)),
+                        "postgres-topology not wired to TopologyPoller"
+                    );
+                }
+            }
+            "mcp" => {
+                assert!(cap.compiled && cap.enabled && cap.wired);
+                assert!(server.config.mcp.enabled);
+                assert!(state
+                    .gateway_pools
+                    .labelled()
+                    .iter()
+                    .any(|(name, _)| *name == "mcp"));
+            }
+            "mcp-tool-cache" => {
+                assert_eq!(cap.wired, cfg!(feature = "query-cache"));
+                #[cfg(feature = "query-cache")]
+                {
+                    assert!(cap.enabled);
+                    assert!(state.mcp_tool_cache.is_some(), "mcp-tool-cache not wired");
+                }
+            }
+            "mcp-memory" => {
+                assert!(cap.compiled && cap.enabled && cap.wired);
+                assert!(server.config.mcp.memory_on());
+            }
+            "http-gateway" => {
+                assert!(cap.compiled && cap.enabled && cap.wired);
+                assert!(server.config.http_gateway.enabled);
+                assert!(state
+                    .gateway_pools
+                    .labelled()
+                    .iter()
+                    .any(|(name, _)| *name == "http"));
+            }
+            "ha-tr" => {
+                assert!(cap.enabled && cap.wired);
+                assert!(std::sync::Arc::strong_count(&state.transaction_journal) >= 1);
+                assert!(std::sync::Arc::strong_count(&state.tr_read_policy) >= 1);
+            }
+            "distribcache" | "heliosdb-topology" | "observability" => {
+                assert!(
+                    !cap.wired && !cap.enabled,
+                    "{} is library-only / reserved and must report wired=false, enabled=false",
+                    cap.name
+                );
+                assert!(
+                    cap.note.is_some(),
+                    "{} must explain why wired=false",
+                    cap.name
+                );
+            }
+            other => panic!("unhandled capability in manifest: {other}"),
+        }
+    }
 }
 
 #[test]
@@ -3775,8 +4069,9 @@ async fn passthrough_auth_relays_a_successful_startup_unchanged() {
     .expect("startup completes");
     // The key the client was given is the session's (a cancel of a tenant
     // active-query wait names it).
-    assert_eq!(session.cancel_key.get(), Some(&(7, 9)));
-    assert!(server.state.cancel_map.contains_key(&(7, 9)));
+    let expected_key = crate::protocol::CancelKeyData::from_legacy(7, 9);
+    assert_eq!(session.cancel_key.get(), Some(&expected_key));
+    assert!(server.state.cancel_map.contains_key(&expected_key));
     drop(client);
     let mut got = Vec::new();
     client_peer.read_to_end(&mut got).await.unwrap();
@@ -4929,6 +5224,68 @@ async fn tr09_held_read_publishes_nothing_before_ready_for_query() {
         assert_eq!(seen, rows);
         assert!(r.unwrap_err().terminal);
     }
+
+    // Regression: when `pg_terminate_backend` kills a held read mid-result,
+    // PostgreSQL emits `ErrorResponse(57P01)` and closes the socket without
+    // `ReadyForQuery`. The held relay tallies `cycle_errored = true` on the
+    // dead backend; a subsequent fresh relay after clearing the dead attempt's
+    // tally must accept `CommandComplete` cleanly without raising
+    // `"backend CommandComplete after ErrorResponse"`.
+    let terminated = [
+        frame(b'T', b"description"),
+        frame(b'D', b"row one"),
+        frame(b'E', b"SFATAL\0VFATAL\0C57P01\0Mterminating connection\0\0"),
+    ]
+    .concat();
+    let (mut dead_be, mut dead_peer) = pair().await;
+    let (client, mut recipient) = pair().await;
+    let mut client = ClientStream::Plain(client);
+    let session = make_test_session();
+    let mut config = test_config();
+    config.limits.tr_buffer_small_reads_bytes = 1024;
+    let server = ProxyServer::new(config).unwrap();
+    tokio::spawn(async move {
+        dead_peer.write_all(&terminated).await.unwrap();
+    });
+    let err = ProxyServer::stream_until_ready_buffered(
+        &mut client,
+        &mut dead_be,
+        &mut BytesMut::new(),
+        &session,
+        &server.state,
+        1024,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.progress.bytes, 0);
+    assert!(session.cycle_errored.load(Ordering::Relaxed));
+
+    // Mirror `TrAction::Reexecute` clearing the dead backend's partial tally.
+    session.cycle_completions.store(0, Ordering::Relaxed);
+    session.cycle_errored.store(false, Ordering::Relaxed);
+    let (mut live_be, mut live_peer) = pair().await;
+    let whole_clone = whole.clone();
+    tokio::spawn(async move {
+        live_peer.write_all(&whole_clone).await.unwrap();
+    });
+    let recv = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        recipient.read_to_end(&mut buf).await.unwrap();
+        buf
+    });
+    let sent = ProxyServer::stream_until_ready_buffered(
+        &mut client,
+        &mut live_be,
+        &mut BytesMut::new(),
+        &session,
+        &server.state,
+        1024,
+    )
+    .await
+    .expect("replacement backend CommandComplete must succeed after held 57P01");
+    drop(client);
+    assert_eq!(sent, whole.len() as u64);
+    assert_eq!(recv.await.unwrap(), whole);
 }
 
 /// Only a read the proxy may re-execute, under select/transaction, is held.
@@ -5168,6 +5525,9 @@ async fn f2_stale_statement_is_closed_before_the_batch_uses_it() {
                 defines: &case.defines,
                 unnamed: None,
                 reparked: None,
+                stmt_facts: None,
+                unnamed_facts: None,
+                prior_unnamed: None,
             },
             &case.reprepare,
             &registry,

@@ -563,7 +563,10 @@ async fn the_memory_tools_are_listed_only_when_enabled() {
         None,
     );
     let (plain_tools, plain_names) = tool_names(&plain).await;
-    assert_eq!(plain_names, ["query", "list_tables", "explain"]);
+    assert_eq!(
+        plain_names,
+        ["query", "list_tables", "explain", "explain_route"]
+    );
     assert_eq!(tool_names(&tuned_off).await.0, plain_tools);
     let resp = call(&tuned_off, "memory_get", json!({ "key": "k" })).await;
     assert!(is_error(&resp));
@@ -576,10 +579,10 @@ async fn the_memory_tools_are_listed_only_when_enabled() {
     );
     let (on_tools, on_names) = tool_names(&on).await;
     let memory: Vec<&str> = MemoryOp::ALL.iter().map(|op| op.tool()).collect();
-    assert_eq!(on_names[..3], plain_names[..]);
-    assert_eq!(on_names[3..], memory[..]);
+    assert_eq!(on_names[..4], plain_names[..]);
+    assert_eq!(on_names[4..], memory[..]);
     assert_eq!(
-        on_tools.as_array().unwrap()[..3],
+        on_tools.as_array().unwrap()[..4],
         plain_tools.as_array().unwrap()[..]
     );
     assert!(fake.seen().is_empty(), "listing ran nothing on the backend");
@@ -851,6 +854,7 @@ async fn writes_are_refused_when_the_gateway_is_read_only() {
         require_predicate_on: vec![],
         require_limit: false,
         max_rows: None,
+        ..Default::default()
     };
     let under_contract = gateway(
         memory_cfg(fake.port, |_| {}),

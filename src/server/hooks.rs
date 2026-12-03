@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(feature = "wasm-plugins")]
+pub(super) const VECTOR_NODE_ATTRIBUTE: &str = "helios.vector_node";
+
 impl ProxyServer {
     /// Run the pre-query plugin hook on a client message.
     ///
@@ -37,7 +40,7 @@ impl ProxyServer {
                 Err(_) => return (msg, PreQueryAction::Forward, false),
             };
 
-            let ctx = Self::build_query_context(&query_msg.query, session);
+            let ctx = Self::build_query_context(&query_msg.query, session, Some(state));
 
             match pm.execute_pre_query(&ctx) {
                 PreQueryResult::Continue => (msg, PreQueryAction::Forward, false),
@@ -67,7 +70,7 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         session: &Arc<ClientSession>,
     ) {
-        if msg.msg_type != MessageType::Query {
+        if msg.msg_type != MessageType::Query || !state.anomaly_detector.is_enabled() {
             return;
         }
         // Borrow the SQL straight out of the payload — the message is
@@ -86,38 +89,38 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         session: &Arc<ClientSession>,
     ) {
-        // Tenant identifier is the most-specific known per-session
-        // attribute the proxy can attribute traffic to. Multi-tenancy
-        // sets `tenant_id` in `variables`; otherwise we fall back to
-        // the client address. session.variables is a tokio RwLock but this
-        // is a sync helper — try_read avoids an await; on contention we
-        // fall back to the client IP, still a valid per-source identifier.
-        let tenant = match session.variables.try_read() {
-            Ok(vars) => vars
-                .get("tenant_id")
-                .or_else(|| vars.get("user"))
-                .cloned()
-                .unwrap_or_else(|| session.client_addr.ip().to_string()),
-            Err(_) => session.client_addr.ip().to_string(),
-        };
-        // Both the fingerprint and the SQL are *lent* to the detector:
-        // the fingerprint from a buffer sized for this call, the SQL
-        // straight from the wire frame. The detector copies only on
-        // the rare paths that retain something (first-seen
-        // fingerprint, emitted event excerpt). The fingerprint buffer
-        // is allocated per call rather than cached in a thread-local,
-        // so nothing is retained between queries — a client sending
-        // one very large statement does not leave its buffer
-        // permanently resident on the worker thread.
-        let mut fingerprint = String::with_capacity(query.len());
-        anomaly_fingerprint_into(query, &mut fingerprint);
-        let obs = crate::anomaly::QueryObservation {
-            tenant,
-            fingerprint: std::borrow::Cow::Borrowed(fingerprint.as_str()),
-            sql: std::borrow::Cow::Borrowed(query),
-            timestamp: std::time::Instant::now(),
-        };
-        for ev in state.anomaly_detector.record_query(&obs) {
+        if !state.anomaly_detector.is_enabled() {
+            return;
+        }
+        const MAX_FP_SCRATCH_BYTES: usize = 16 * 1024;
+        thread_local! {
+            static FP_SCRATCH: std::cell::RefCell<String> =
+                const { std::cell::RefCell::new(String::new()) };
+        }
+        let now = std::time::Instant::now();
+        let events = FP_SCRATCH.with(|cell| {
+            if let Ok(mut fp) = cell.try_borrow_mut() {
+                anomaly_fingerprint_into(query, &mut fp);
+                let evs = session.with_anomaly_tenant(|tenant| {
+                    state
+                        .anomaly_detector
+                        .record_query_slices(tenant, fp.as_str(), query, now)
+                });
+                if fp.capacity() > MAX_FP_SCRATCH_BYTES {
+                    *fp = String::new();
+                }
+                evs
+            } else {
+                let mut fp = String::with_capacity(query.len());
+                anomaly_fingerprint_into(query, &mut fp);
+                session.with_anomaly_tenant(|tenant| {
+                    state
+                        .anomaly_detector
+                        .record_query_slices(tenant, fp.as_str(), query, now)
+                })
+            }
+        });
+        for ev in events {
             tracing::warn!(anomaly = ?ev, "anomaly detected");
         }
     }
@@ -208,7 +211,11 @@ impl ProxyServer {
     /// `is_read_only` (from the SQL verb), and the session's `hook_context`
     /// ([`Self::plugin_session_context`]) with a request id of its own.
     #[cfg(feature = "wasm-plugins")]
-    pub(super) fn build_query_context(query: &str, session: &Arc<ClientSession>) -> QueryContext {
+    pub(super) fn build_query_context(
+        query: &str,
+        session: &Arc<ClientSession>,
+        state: Option<&Arc<ServerState>>,
+    ) -> QueryContext {
         let is_read_only = !Self::is_write_query(query);
         // The session's context (identity, database, branch, attributes)
         // with a request id of this call's own.
@@ -222,6 +229,11 @@ impl ProxyServer {
                     ..HookContext::default()
                 });
         hook_context.request_id = uuid::Uuid::new_v4().to_string();
+        if let Some(node) = state.and_then(|state| Self::plugin_vector_node(session, state)) {
+            hook_context
+                .attributes
+                .insert(VECTOR_NODE_ATTRIBUTE.to_string(), node);
+        }
         let mut tables: Vec<String> =
             crate::sql_relations::table_names(&crate::sql_relations::RELATION_PATTERN, query)
                 .map(|t| t.split_whitespace().collect::<String>())
@@ -235,6 +247,23 @@ impl ProxyServer {
             is_read_only,
             hook_context,
         }
+    }
+
+    #[cfg(feature = "wasm-plugins")]
+    pub(super) fn plugin_vector_node(
+        session: &ClientSession,
+        state: &Arc<ServerState>,
+    ) -> Option<String> {
+        let config = state.live_config.load();
+        if !config
+            .nodes
+            .iter()
+            .any(|n| n.has_tag(crate::config::VECTOR_TAG))
+        {
+            return None;
+        }
+        Self::session_tag_node(session, state, &config, RouteTag::Vector)
+            .map(|n| n.name.clone().unwrap_or_else(|| n.address().to_string()))
     }
 
     /// What a session's plugin hook calls carry in `hook_context`, from its
@@ -386,6 +415,7 @@ impl ProxyServer {
     /// password-aware plugin auth is a separate future task.
     pub(super) async fn apply_authenticate_hook(
         _params: &HashMap<String, String>,
+        _verified_user: Option<&str>,
         _session: &Arc<ClientSession>,
         _state: &Arc<ServerState>,
     ) -> Result<()> {
@@ -396,9 +426,12 @@ impl ProxyServer {
                 None => return Ok(()),
             };
 
+            let username = _verified_user
+                .map(str::to_owned)
+                .or_else(|| _params.get("user").cloned());
             let request = PluginAuthRequest {
                 headers: HashMap::new(),
-                username: _params.get("user").cloned(),
+                username,
                 password: None,
                 client_ip: _session.client_addr.ip().to_string(),
                 database: _params.get("database").cloned(),
@@ -460,7 +493,7 @@ impl ProxyServer {
                 Ok(q) => q,
                 Err(_) => return RouteOverride::None,
             };
-            let ctx = Self::build_query_context(&query_msg.query, session);
+            let ctx = Self::build_query_context(&query_msg.query, session, Some(state));
             Self::route_result_override(pm.execute_route(&ctx))
         }
         #[cfg(not(feature = "wasm-plugins"))]
@@ -506,41 +539,62 @@ impl ProxyServer {
                 | RouteTarget::SemiSync
                 | RouteTarget::Async
                 | RouteTarget::Local => RouteOverride::Standby,
-                RouteTarget::Any | RouteTarget::Vector => RouteOverride::None,
+                RouteTarget::Vector => RouteOverride::Tag(RouteTag::Vector),
+                RouteTarget::Any => RouteOverride::None,
             };
         }
-        if hints.consistency == Some(ConsistencyLevel::Strong) {
-            return RouteOverride::Primary;
+        match hints.consistency {
+            Some(ConsistencyLevel::Strong) => RouteOverride::Primary,
+            Some(ConsistencyLevel::Eventual | ConsistencyLevel::Bounded) => RouteOverride::Standby,
+            None if hints.max_lag.is_some() => RouteOverride::Standby,
+            None => RouteOverride::None,
         }
-        RouteOverride::None
     }
 
-    /// Resolve the effective routing for a simple `Query` when the
-    /// routing-hints feature is active. Returns `(override, is_write,
-    /// forward_msg)`: the write flag is recomputed on the hint-stripped SQL so
-    /// a leading hint comment never masks the verb, and `forward_msg` is a
-    /// rebuilt `Query` (hint removed) when stripping is on. An explicit
-    /// positional hint wins over a plugin route override; a plugin `Block` is
-    /// handled by the caller before this runs.
-    /// The fourth element is the hint's `branch=` request, if any.
+    #[cfg(feature = "routing-hints")]
+    pub(super) fn hint_max_lag(
+        hints: &crate::routing::ParsedHints,
+        bounded: Duration,
+    ) -> Option<Duration> {
+        use crate::routing::{ConsistencyLevel, RouteTarget};
+        if hints.node.is_some()
+            || hints.route == Some(RouteTarget::Primary)
+            || hints.consistency == Some(ConsistencyLevel::Strong)
+        {
+            return None;
+        }
+        hints
+            .max_lag
+            .or_else(|| (hints.consistency == Some(ConsistencyLevel::Bounded)).then_some(bounded))
+    }
+
     #[cfg(feature = "routing-hints")]
     pub(super) fn resolve_simple_route(
         msg: &Message,
         plugin_override: RouteOverride,
         default_is_write: bool,
         state: &Arc<ServerState>,
-    ) -> (RouteOverride, bool, Option<Message>, Option<String>) {
+        config: &ProxyConfig,
+    ) -> SimpleRoute {
+        let unhinted = |route| SimpleRoute {
+            route,
+            is_write: default_is_write,
+            forward: None,
+            branch: None,
+            max_lag: None,
+            min_lsn: None,
+        };
         let parser = match state.hint_parser.as_ref() {
             Some(p) => p,
-            None => return (plugin_override, default_is_write, None, None),
+            None => return unhinted(plugin_override),
         };
         let sql = match crate::protocol::query_text(&msg.payload) {
             Some(s) => s,
-            None => return (plugin_override, default_is_write, None, None),
+            None => return unhinted(plugin_override),
         };
         let hints = parser.parse(sql);
         if hints.is_empty() {
-            return (plugin_override, default_is_write, None, None);
+            return unhinted(plugin_override);
         }
         let stripped = parser.strip(sql);
         let is_write = Self::is_write_query(&stripped);
@@ -558,25 +612,27 @@ impl ProxyServer {
         } else {
             None
         };
-        (effective, is_write, forward, hints.branch)
+        let max_lag = Self::hint_max_lag(
+            &hints,
+            Duration::from_millis(config.routing_hints.bounded_max_lag_ms),
+        );
+        SimpleRoute {
+            route: effective,
+            is_write,
+            forward,
+            branch: hints.branch,
+            max_lag,
+            min_lsn: hints.min_lsn,
+        }
     }
 
-    /// Resolve hint-driven routing for an extended-protocol batch from the
-    /// first Parse's SQL. `Some((is_write, forced_node, standby_hint))` when
-    /// hints are present (write flag computed on the stripped SQL), else
-    /// `None` so the caller uses the route plugin's override (`plugin`) or
-    /// the verb-based defaults. A hint that names no route leaves the
-    /// plugin's override in force, as on the simple path
-    /// (`resolve_simple_route`). The hint comment is left in the forwarded
-    /// `Parse` (a no-op SQL comment); rewriting the batch buffer is
-    /// unnecessary for correctness.
-    /// The second element is the hint's `branch=` request, if any.
     #[cfg(feature = "routing-hints")]
     pub(super) fn extended_hint_route(
         state: &Arc<ServerState>,
         sql: &str,
         plugin: &RouteOverride,
-    ) -> Option<(super::ext_hooks::BatchRoute, Option<String>)> {
+        bounded: Duration,
+    ) -> Option<(StmtRoute, Option<String>, Option<u64>)> {
         let parser = state.hint_parser.as_ref()?;
         let hints = parser.parse(sql);
         if hints.is_empty() {
@@ -584,11 +640,12 @@ impl ProxyServer {
         }
         let stripped = parser.strip(sql);
         let is_write = Self::is_write_query(&stripped);
-        let route = match Self::hint_to_override(&hints) {
+        let mut route = match Self::hint_to_override(&hints) {
             RouteOverride::None => Self::route_by_override(plugin, is_write),
             hinted => Self::route_by_override(&hinted, is_write),
         };
-        Some((route, hints.branch))
+        route.max_lag = Self::hint_max_lag(&hints, bounded).filter(|_| !route.is_write);
+        Some((route, hints.branch, hints.min_lsn))
     }
 
     /// Fire post-query hooks after a message has been forwarded (or failed
@@ -631,7 +688,7 @@ impl ProxyServer {
         result: &Result<(Option<String>, u64)>,
         elapsed: Duration,
     ) {
-        let ctx = Self::build_query_context(sql, session);
+        let ctx = Self::build_query_context(sql, session, None);
         let outcome = match result {
             Ok((node, bytes)) => PostQueryOutcome {
                 success: true,

@@ -203,6 +203,9 @@ pub struct ProxyLatency {
     /// `[multi_tenancy]` cap (ac858d61400b); only requests that waited, every
     /// wait however it ended (admitted, refused, cancelled, abandoned).
     pub tenant_query_wait: LatencyHistogram,
+    /// Request waits for rate-limit capacity under `on_limit = "queue"` or
+    /// `"throttle"` (PX-W06); only requests that waited, however the wait ended.
+    pub rate_limit_wait: LatencyHistogram,
     refusals: [AtomicU64; ReplayRefusal::ALL.len()],
 }
 
@@ -216,6 +219,7 @@ impl ProxyLatency {
             operator_replay: LatencyHistogram::new(bounds_ms),
             backend_slot_wait: LatencyHistogram::new(bounds_ms),
             tenant_query_wait: LatencyHistogram::new(bounds_ms),
+            rate_limit_wait: LatencyHistogram::new(bounds_ms),
             refusals: Default::default(),
         }
     }
@@ -252,6 +256,7 @@ impl ProxyLatency {
             "operator_replay": hist(&self.operator_replay),
             "backend_slot_wait": hist(&self.backend_slot_wait),
             "tenant_query_wait": hist(&self.tenant_query_wait),
+            "rate_limit_wait": hist(&self.rate_limit_wait),
             "tr_replay_refusals": refusals,
         })
     }
@@ -294,6 +299,11 @@ impl ProxyLatency {
                 &self.tenant_query_wait,
                 "heliosdb_proxy_tenant_query_wait_seconds",
                 "Request wait for a tenant active-query permit, all tenants together, admitted or not (only requests that waited)",
+            ),
+            (
+                &self.rate_limit_wait,
+                "heliosdb_proxy_rate_limit_wait_seconds",
+                "Request wait for rate-limit capacity under on_limit = queue or throttle (only requests that waited)",
             ),
         ] {
             hist.snapshot().write_prometheus(out, name, help);
@@ -400,6 +410,7 @@ mod tests {
             "operator_replay",
             "backend_slot_wait",
             "tenant_query_wait",
+            "rate_limit_wait",
         ] {
             assert!(out.contains(&format!("# TYPE heliosdb_proxy_{name}_seconds histogram\n")));
         }

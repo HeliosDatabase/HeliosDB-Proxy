@@ -31,7 +31,7 @@ backend_password = "benchpass"
 backend_database = "benchdb"
 
 [[graphql_gateway.tables]]
-name = "gqlitem"
+name = "gqlitems"
 columns = ["id", "name"]
 
 [[nodes]]

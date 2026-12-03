@@ -127,6 +127,7 @@ impl SchemaRoutingAdmin {
 
         let table = TableSchema {
             name: request.name.clone(),
+            schema: None,
             columns,
             access_pattern,
             temperature,

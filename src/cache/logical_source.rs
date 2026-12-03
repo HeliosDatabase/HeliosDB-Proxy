@@ -228,7 +228,7 @@ fn parse_relation(body: &[u8]) -> Option<(u32, String)> {
     let oid = read_u32(body, 0)?;
     let (_namespace, next) = read_cstr(body, 4)?;
     let (relname, _) = read_cstr(body, next)?;
-    Some((oid, relname.to_lowercase()))
+    Some((oid, crate::sql_text::dependency_name(relname)))
 }
 
 /// Decode PostgreSQL's text form of `bytea` (`\x0a1b...`).

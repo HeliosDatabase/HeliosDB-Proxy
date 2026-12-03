@@ -57,6 +57,8 @@
 pub(crate) mod canonical;
 pub mod codec;
 pub mod config;
+pub mod extended;
+pub(crate) mod flight;
 pub mod generations;
 pub mod heatmap;
 pub mod hints;
@@ -153,6 +155,14 @@ pub struct QueryPrep {
     /// refusal); dropping the prep without one (an error response, an
     /// oversized capture, a standby's answer, a lost client) abandons it.
     refresh_claim: Option<Arc<refresh::RefreshClaim>>,
+    /// Distinct L1 key used for an extended-protocol read (`"\0" + hex`), or
+    /// `None` when L1 keys by raw `query` text.
+    l1_key: Option<Box<str>>,
+    /// Single-flight leader guard; woken immediately after L2 insertion (and
+    /// on `Drop` as a fail-safe).
+    flight: Option<Arc<flight::FlightLead>>,
+    /// Single-flight follower handle when another task is already fetching.
+    follow: Option<flight::FlightWait>,
 }
 
 impl QueryPrep {
@@ -166,6 +176,9 @@ impl QueryPrep {
             generation: None,
             semantic: SemanticPrep::NotConsulted,
             refresh_claim: None,
+            l1_key: None,
+            flight: None,
+            follow: None,
         }
     }
 
@@ -174,6 +187,24 @@ impl QueryPrep {
     /// capture the response at all.
     pub(crate) fn storable(&self) -> bool {
         !self.hints.skip
+    }
+
+    /// Whether the read explicitly declares table dependencies via
+    /// `/*helios:cache_tables=...*/`.
+    pub(crate) fn declares_dependencies(&self) -> bool {
+        self.hints.tables.is_some()
+    }
+
+    /// Take the follower wait handle when this miss joined an in-flight leader.
+    pub(crate) fn take_flight_wait(&mut self) -> Option<flight::FlightWait> {
+        self.follow.take()
+    }
+
+    /// End this miss's single-flight leadership immediately (waking followers).
+    pub(crate) fn end_flight(&self) {
+        if let Some(lead) = &self.flight {
+            lead.end();
+        }
     }
 
     /// The prep of a read served past L1 (L2, or its own L1 copy after the
@@ -188,6 +219,9 @@ impl QueryPrep {
             generation: None,
             semantic: SemanticPrep::NotConsulted,
             refresh_claim: None,
+            l1_key: None,
+            flight: None,
+            follow: None,
         }
     }
 }
@@ -350,9 +384,23 @@ pub struct QueryCache {
     /// refills in flight. `None` when off: the lookup then pays one branch.
     refresh_ahead: Option<Arc<refresh::RefreshAhead>>,
 
+    /// Single-flight coalescer for cold L2 misses (`[cache] single_flight`).
+    flights: Option<Arc<flight::Flights>>,
+
     /// The per-table heatmap (`[cache] heatmap_enabled`); with it off,
     /// every record below is one branch.
     heat: HeatRecorder,
+}
+
+#[derive(Clone, Copy)]
+struct LookupRead<'a> {
+    query: &'a str,
+    client_sql: Option<&'a str>,
+    l1_key: Option<&'a str>,
+    context: &'a CacheContext,
+    namespace: &'a [u8; 32],
+    repeats: bool,
+    single_flight: bool,
 }
 
 /// A job for the `cache-reclaim` thread.
@@ -480,6 +528,8 @@ impl QueryCache {
             } else {
                 None
             },
+            flights: (config.l2.enabled && !config.effective_single_flight_wait().is_zero())
+                .then(|| Arc::new(flight::Flights::default())),
             heat: HeatRecorder::new(&config.heatmap),
         }
     }
@@ -611,6 +661,16 @@ impl QueryCache {
         self.l1_caches.len()
     }
 
+    /// Whether the per-connection L1 hot cache tier is enabled.
+    pub fn l1_enabled(&self) -> bool {
+        self.config.l1.enabled
+    }
+
+    /// Single-flight follower statistics: `(collapsed, timeouts, unfilled)`.
+    pub fn single_flight_stats(&self) -> (u64, u64, u64) {
+        self.metrics.single_flight()
+    }
+
     /// Look up a query in the cache hierarchy
     pub async fn get(&self, query: &str, context: &CacheContext) -> CacheLookup {
         self.lookup(query, None, context, Instant::now).0
@@ -659,35 +719,117 @@ impl QueryCache {
         context: &CacheContext,
         clock: impl FnOnce() -> Instant,
     ) -> (CacheLookup, QueryPrep) {
-        self.lookup_scoped(query, client_sql, context, &[0; 32], clock)
+        self.lookup_scoped(
+            LookupRead {
+                query,
+                client_sql,
+                l1_key: None,
+                context,
+                namespace: &[0; 32],
+                repeats: false,
+                single_flight: false,
+            },
+            clock,
+        )
     }
 
-    /// Daemon lookup with the complete, immutable startup identity.
-    pub(crate) async fn get_scoped(
+    /// Daemon lookup with the complete, immutable startup & settings identity.
+    pub async fn get_scoped(
         &self,
         query: &str,
         client_sql: Option<&str>,
         context: &CacheContext,
         namespace: &[u8; 32],
     ) -> (CacheLookup, QueryPrep) {
-        self.lookup_scoped(query, client_sql, context, namespace, Instant::now)
+        self.lookup_scoped(
+            LookupRead {
+                query,
+                client_sql,
+                l1_key: None,
+                context,
+                namespace,
+                repeats: false,
+                single_flight: true,
+            },
+            Instant::now,
+        )
     }
 
-    /// [`Self::get_scoped`] for a statement whose text repeats from one
-    /// execution to the next (an extended-protocol read: its values are in
-    /// the `Bind`, and `namespace` separates them): the normalized form is
-    /// taken from the thread's statement memo ([`text_memo`]) instead of
-    /// being derived again.
+    /// Extended-protocol lookup supporting both per-connection L1 (`l1_key`)
+    /// and thread-local `NormalizedQuery` memoization (`repeats`).
+    pub async fn get_extended(
+        &self,
+        query: &str,
+        l1_key: Option<&str>,
+        context: &CacheContext,
+        namespace: &[u8; 32],
+        repeats: bool,
+    ) -> (CacheLookup, QueryPrep) {
+        if l1_key.is_none() && repeats {
+            return self.get_scoped_statement(query, context, namespace);
+        }
+        self.lookup_scoped(
+            LookupRead {
+                query,
+                client_sql: None,
+                l1_key,
+                context,
+                namespace,
+                repeats,
+                single_flight: true,
+            },
+            Instant::now,
+        )
+    }
+
+    /// [`Self::get_scoped`] for a repeating statement without an L1 key.
     pub(crate) fn get_scoped_statement(
         &self,
         query: &str,
         context: &CacheContext,
         namespace: &[u8; 32],
     ) -> (CacheLookup, QueryPrep) {
-        let (hit, mut prep) =
-            self.lookup_inner(query, None, context, namespace, Instant::now, true);
-        prep.namespace = *namespace;
-        (hit, prep)
+        self.lookup_scoped(
+            LookupRead {
+                query,
+                client_sql: None,
+                l1_key: None,
+                context,
+                namespace,
+                repeats: true,
+                single_flight: true,
+            },
+            Instant::now,
+        )
+    }
+
+    /// Wait on an active single-flight leader up to `effective_single_flight_wait()`,
+    /// then re-run the lookup without re-joining `Flights`.
+    pub(crate) async fn follow_flight(
+        &self,
+        wait: flight::FlightWait,
+        sql: (&str, Option<&str>, Option<&str>),
+        context: &CacheContext,
+        namespace: &[u8; 32],
+        repeats: bool,
+    ) -> (CacheLookup, QueryPrep) {
+        let (query, client_sql, l1_key) = sql;
+        let in_time = wait.wait(self.config.effective_single_flight_wait()).await;
+        let (lookup, prep) = self.lookup_scoped(
+            LookupRead {
+                query,
+                client_sql,
+                l1_key,
+                context,
+                namespace,
+                repeats,
+                single_flight: false,
+            },
+            Instant::now,
+        );
+        self.metrics
+            .record_single_flight(matches!(lookup, CacheLookup::Hit { .. }), in_time);
+        (lookup, prep)
     }
 
     /// This cache's tag in the per-thread statement memos: what a caller
@@ -716,15 +858,16 @@ impl QueryCache {
 
     fn lookup_scoped(
         &self,
-        query: &str,
-        client_sql: Option<&str>,
-        context: &CacheContext,
-        namespace: &[u8; 32],
+        read: LookupRead<'_>,
         clock: impl FnOnce() -> Instant,
     ) -> (CacheLookup, QueryPrep) {
-        let (hit, mut prep) =
-            self.lookup_inner(query, client_sql, context, namespace, clock, false);
-        prep.namespace = *namespace;
+        let l1_key = read.l1_key;
+        let namespace = *read.namespace;
+        let (hit, mut prep) = self.lookup_inner(read, clock);
+        prep.namespace = namespace;
+        if let (CacheLookup::Miss, Some(key)) = (&hit, l1_key) {
+            prep.l1_key = Some(Box::from(key));
+        }
         (hit, prep)
     }
 
@@ -767,13 +910,19 @@ impl QueryCache {
 
     fn lookup_inner(
         &self,
-        query: &str,
-        client_sql: Option<&str>,
-        context: &CacheContext,
-        namespace: &[u8; 32],
+        read: LookupRead<'_>,
         clock: impl FnOnce() -> Instant,
-        repeats: bool,
     ) -> (CacheLookup, QueryPrep) {
+        let LookupRead {
+            query,
+            client_sql,
+            l1_key,
+            context,
+            namespace,
+            repeats,
+            single_flight,
+        } = read;
+        let l1_text = l1_key.unwrap_or(query);
         // Parse cache hints
         let mut hints = parse_cache_hints(query);
         if let Some(client_sql) = client_sql {
@@ -815,6 +964,9 @@ impl QueryCache {
                     generation: None,
                     semantic: SemanticPrep::NotConsulted,
                     refresh_claim: None,
+                    l1_key: None,
+                    flight: None,
+                    follow: None,
                 },
             );
         }
@@ -860,16 +1012,16 @@ impl QueryCache {
         // have landed, or this read claims the refill and bypasses the copy).
         let mut l1_due = None;
 
-        // L1: Check hot cache (exact match)
+        // L1: Check hot cache (exact match, or extended-protocol `l1_key`)
         if self.config.l1.enabled && hints.allows_l1() {
             if let Some(conn_id) = context.connection_id {
                 let l1 = self.get_l1_cache(conn_id);
-                let hit = match l1.get(query) {
+                let hit = match l1.get(l1_text) {
                     Some(result) if self.is_current(&result) => {
                         young_enough(&result).then_some(result)
                     }
                     Some(stale) => {
-                        l1.remove(query);
+                        l1.remove(l1_text);
                         self.metrics.record_stale_rejected();
                         self.heat.record_stale_rejected(&stale.tables, start);
                         None
@@ -895,6 +1047,9 @@ impl QueryCache {
                                     generation: None,
                                     semantic: SemanticPrep::NotConsulted,
                                     refresh_claim: None,
+                                    l1_key: None,
+                                    flight: None,
+                                    follow: None,
                                 },
                             );
                         }
@@ -933,7 +1088,7 @@ impl QueryCache {
                 None => {
                     if let Some(result) = hit {
                         let prep = QueryPrep::served(hints, normalized, keyed_verbatim);
-                        return self.l2_hit(query, context, result, start, prep);
+                        return self.l2_hit(l1_text, context, result, start, prep);
                     }
                 }
                 Some(ra) => {
@@ -941,7 +1096,7 @@ impl QueryCache {
                         RefreshPick::Serve(result, level) => {
                             let prep = QueryPrep::served(hints, normalized, keyed_verbatim);
                             if level == CacheLevel::L2Warm {
-                                return self.l2_hit(query, context, result, start, prep);
+                                return self.l2_hit(l1_text, context, result, start, prep);
                             }
                             // Its own L1 copy, past the refresh point while
                             // another reader refills the entry.
@@ -1019,6 +1174,9 @@ impl QueryCache {
                                         generation: None,
                                         semantic,
                                         refresh_claim: None,
+                                        l1_key: None,
+                                        flight: None,
+                                        follow: None,
                                     },
                                 );
                             }
@@ -1035,9 +1193,25 @@ impl QueryCache {
             }
         }
 
-        self.metrics.record_miss(start.elapsed());
-        self.heat.record_miss(&normalized.tables, expired, start);
-        let prep = self.miss_prep(hints, normalized, keyed_verbatim, semantic, None);
+        let mut prep = self.miss_prep(hints, normalized, keyed_verbatim, semantic, None);
+        // Single-flight (`PX-P03`): join before recording a miss so followers
+        // served by the leader's L2 fill record 0 misses (`follow_flight`
+        // records either an L2 hit or 1 miss if the follower still fetches).
+        if let Some(flights) = self.flights.as_ref().filter(|_| single_flight) {
+            if prep.hints.allows_l2() {
+                match flights.join(cache_key.hash_value()) {
+                    flight::Join::Lead(lead) => prep.flight = Some(lead),
+                    flight::Join::Follow(wait) => {
+                        prep.follow = Some(wait);
+                        return (CacheLookup::Miss, prep);
+                    }
+                }
+            }
+        }
+        if let Some(tables) = prep.normalized.as_ref().map(|n| n.tables.as_slice()) {
+            self.metrics.record_miss(start.elapsed());
+            self.heat.record_miss(tables, expired, start);
+        }
         (CacheLookup::Miss, prep)
     }
 
@@ -1062,6 +1236,9 @@ impl QueryCache {
             generation,
             semantic,
             refresh_claim,
+            l1_key: None,
+            flight: None,
+            follow: None,
         }
     }
 
@@ -1069,7 +1246,7 @@ impl QueryCache {
     #[inline]
     fn l2_hit(
         &self,
-        query: &str,
+        l1_text: &str,
         context: &CacheContext,
         result: CachedResult,
         start: Instant,
@@ -1082,7 +1259,7 @@ impl QueryCache {
         if self.config.l1.enabled && prep.hints.allows_l1() {
             if let Some(conn_id) = context.connection_id {
                 let l1 = self.get_l1_cache(conn_id);
-                self.l1_store(&l1, query, result.clone());
+                self.l1_store(&l1, l1_text, result.clone());
             }
         }
 
@@ -1165,9 +1342,83 @@ impl QueryCache {
             generation: None,
             semantic: SemanticPrep::NotConsulted,
             refresh_claim: None,
+            l1_key: None,
+            flight: None,
+            follow: None,
         };
         self.put_prepared(query, context, &prep, data, row_count, execution_time)
             .await
+    }
+
+    /// Store a result under a scoped `namespace` (for external/Criterion callers).
+    pub async fn put_scoped(
+        &self,
+        query: &str,
+        context: &CacheContext,
+        namespace: &[u8; 32],
+        data: Bytes,
+        row_count: usize,
+        execution_time: Duration,
+    ) {
+        let prep = Self::build_unprepared(namespace, None, query);
+        self.put_prepared(query, context, &prep, data, row_count, execution_time)
+            .await;
+    }
+
+    fn build_unprepared(namespace: &[u8; 32], l1_key: Option<&str>, query: &str) -> QueryPrep {
+        QueryPrep {
+            hints: parse_cache_hints(query),
+            namespace: *namespace,
+            normalized: None,
+            keyed_verbatim: false,
+            generation: None,
+            semantic: SemanticPrep::NotConsulted,
+            refresh_claim: None,
+            l1_key: l1_key.map(Box::from),
+            flight: None,
+            follow: None,
+        }
+    }
+
+    /// Store an extended-protocol result under `namespace` and optional `l1_key`.
+    pub async fn put_extended(
+        &self,
+        query: &str,
+        l1_key: Option<&str>,
+        context: &CacheContext,
+        namespace: &[u8; 32],
+        data: Bytes,
+        row_count: usize,
+    ) {
+        let prep = Self::build_unprepared(namespace, l1_key, query);
+        self.put_prepared(query, context, &prep, data, row_count, Duration::ZERO)
+            .await
+    }
+
+    /// Merge catalog-resolved relation dependencies into `prep` prior to backend
+    /// execution and refresh the C-02 generation snapshot across the merged set.
+    pub(crate) fn add_resolved_dependencies(&self, prep: &mut QueryPrep, deps: &[String]) -> bool {
+        if deps.is_empty() {
+            return true;
+        }
+        let Some(normalized) = prep.normalized.as_mut() else {
+            return false;
+        };
+        if !self.add_dependencies(normalized, deps) {
+            return false;
+        }
+        prep.generation = Some(self.generation_of(&normalized.tables));
+        true
+    }
+
+    /// Return `true` when `prep`'s pre-fetch generation snapshot already covers
+    /// every dependency in `deps`.
+    pub(crate) fn prep_covers(&self, prep: &QueryPrep, deps: &[String]) -> bool {
+        deps.is_empty()
+            || prep
+                .normalized
+                .as_ref()
+                .is_some_and(|n| deps.iter().all(|d| n.tables.contains(d)))
     }
 
     /// Store a query result in the cache, reusing the hint parse (and, when
@@ -1326,11 +1577,11 @@ impl QueryCache {
             generation,
         };
 
-        // Store in L1 (exact match), raw
+        // Store in L1 (exact match, or extended-protocol `l1_key`), raw
         if self.config.l1.enabled && hints.allows_l1() {
             if let Some(conn_id) = context.connection_id {
                 let l1 = self.get_l1_cache(conn_id);
-                self.l1_store(&l1, query, result.clone());
+                self.l1_store(&l1, prep.l1_key.as_deref().unwrap_or(query), result.clone());
             }
         }
 
@@ -1357,6 +1608,9 @@ impl QueryCache {
                     )
                 });
             self.metrics.record_evictions(CacheLevel::L2Warm, evicted);
+            // Wake single-flight followers immediately now that L2 holds the
+            // entry, without waiting for optional L3 semantic work below!
+            prep.end_flight();
             // The entry is not registered in the invalidation index: a
             // write retires it through its tables' generations, and nothing
             // read the per-table key sets, which only a write to the table
@@ -2996,8 +3250,9 @@ mod tests {
             .await;
         assert_eq!(parses(), before);
         // With only a shorter table TTL, an unhinted read is parsed only
-        // when its text names that table (the parse then decides whether
-        // the mention is the relation it reads).
+        // when its text names a shorter-TTL table that `for_each_read_relation`
+        // did not already extract (`FROM orders, audit` extracts both `orders`
+        // and `audit` directly without needing a canonical parse).
         let mut config = CacheConfig::default();
         config.table_configs.insert(
             "audit".to_string(),
@@ -3010,7 +3265,7 @@ mod tests {
         for (sql, parsed, ttl) in [
             ("SELECT * FROM orders WHERE id = 1", 0, 300),
             ("SELECT v FROM orders WHERE note = 'audit'", 1, 300),
-            ("SELECT v FROM orders, audit", 1, 10),
+            ("SELECT v FROM orders, audit", 0, 10),
             ("SELECT v FROM audit WHERE id = 1", 0, 10),
         ] {
             let before = parses();
@@ -3918,5 +4173,170 @@ mod dependency_limit_tests {
             );
         }
         assert_eq!(cache.entry_counts().l1, 0);
+    }
+}
+
+#[cfg(test)]
+mod single_flight_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn sixteen_concurrent_misses_collapse_with_exact_miss_accounting() {
+        let cache = Arc::new(QueryCache::new(CacheConfig {
+            single_flight: true,
+            single_flight_wait: Duration::from_secs(2),
+            ..CacheConfig::default()
+        }));
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+        let sql = "SELECT id, email FROM users WHERE id = 7";
+        let ns = [9u8; 32];
+        let payload = Bytes::from_static(b"row-payload");
+
+        let mut tasks = Vec::with_capacity(16);
+        for i in 0..16u64 {
+            let cache = Arc::clone(&cache);
+            let barrier = Arc::clone(&barrier);
+            let payload = payload.clone();
+            tasks.push(tokio::spawn(async move {
+                let ctx = CacheContext {
+                    database: "app".to_string(),
+                    user: Some("alice".to_string()),
+                    branch: None,
+                    connection_id: Some(100 + i),
+                };
+                barrier.wait().await;
+                let (mut lookup, mut prep) = cache.get_scoped(sql, Some(sql), &ctx, &ns).await;
+                if let Some(wait) = prep.take_flight_wait() {
+                    (lookup, _) = cache
+                        .follow_flight(wait, (sql, Some(sql), None), &ctx, &ns, false)
+                        .await;
+                    return matches!(lookup, CacheLookup::Hit { .. });
+                }
+                assert!(matches!(lookup, CacheLookup::Miss));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cache
+                    .put_prepared(sql, &ctx, &prep, payload, 1, Duration::ZERO)
+                    .await;
+                true
+            }));
+        }
+
+        for task in tasks {
+            assert!(task.await.unwrap());
+        }
+
+        let snap = cache.stats();
+        let (collapsed, timeouts, unfilled) = cache.single_flight_stats();
+        assert_eq!(
+            snap.total_misses, 1,
+            "only the flight leader records a miss"
+        );
+        assert_eq!(snap.l2.hits, 15, "all 15 followers hit L2");
+        assert_eq!(collapsed, 15);
+        assert_eq!(timeouts, 0);
+        assert_eq!(unfilled, 0);
+        assert_eq!(snap.puts, 1);
+    }
+
+    #[tokio::test]
+    async fn end_flight_wakes_followers_before_prep_is_dropped() {
+        let cache = Arc::new(QueryCache::new(CacheConfig {
+            single_flight: true,
+            single_flight_wait: Duration::from_secs(2),
+            ..CacheConfig::default()
+        }));
+        let sql = "SELECT v FROM kv WHERE k = 'a'";
+        let ns = [3u8; 32];
+        let leader_ctx = CacheContext {
+            database: "app".to_string(),
+            user: Some("alice".to_string()),
+            branch: None,
+            connection_id: Some(1),
+        };
+        let follower_ctx = CacheContext {
+            connection_id: Some(2),
+            ..leader_ctx.clone()
+        };
+
+        let (lookup, leader_prep) = cache.get_scoped(sql, None, &leader_ctx, &ns).await;
+        assert!(matches!(lookup, CacheLookup::Miss));
+
+        let (f_lookup, mut f_prep) = cache.get_scoped(sql, None, &follower_ctx, &ns).await;
+        assert!(matches!(f_lookup, CacheLookup::Miss));
+        let wait = f_prep.take_flight_wait().expect("follower joins leader");
+
+        let cache_f = Arc::clone(&cache);
+        let follower = tokio::spawn(async move {
+            cache_f
+                .follow_flight(wait, (sql, None, None), &follower_ctx, &ns, false)
+                .await
+                .0
+        });
+
+        // Store into L2 while keeping `leader_prep` alive across the follower's await!
+        cache
+            .put_prepared(
+                sql,
+                &leader_ctx,
+                &leader_prep,
+                Bytes::from_static(b"ok"),
+                1,
+                Duration::ZERO,
+            )
+            .await;
+
+        let res = tokio::time::timeout(Duration::from_millis(100), follower)
+            .await
+            .expect("follower woke immediately after L2 put without waiting for leader_prep drop")
+            .unwrap();
+        assert!(matches!(res, CacheLookup::Hit { .. }));
+        drop(leader_prep);
+    }
+
+    #[tokio::test]
+    async fn dropped_leader_and_timed_out_follower_record_exact_metrics() {
+        let cache = QueryCache::new(CacheConfig {
+            single_flight: true,
+            single_flight_wait: Duration::from_millis(25),
+            ..CacheConfig::default()
+        });
+        let ctx = CacheContext {
+            database: "app".to_string(),
+            user: Some("alice".to_string()),
+            branch: None,
+            connection_id: None,
+        };
+        let ns = [5u8; 32];
+
+        // Case 1: leader drops without storing -> follower wakes in time, sees Miss (unfilled + 1 miss).
+        let sql_unfilled = "SELECT v FROM kv WHERE k = 'unfilled'";
+        let (_, leader_prep) = cache.get_scoped(sql_unfilled, None, &ctx, &ns).await;
+        let (_, mut f_prep) = cache.get_scoped(sql_unfilled, None, &ctx, &ns).await;
+        let wait = f_prep.take_flight_wait().unwrap();
+        drop(leader_prep);
+        let (lookup, _) = cache
+            .follow_flight(wait, (sql_unfilled, None, None), &ctx, &ns, false)
+            .await;
+        assert!(matches!(lookup, CacheLookup::Miss));
+
+        // Case 2: leader stalls past `single_flight_wait` -> follower times out (timeout + 1 miss).
+        let sql_timeout = "SELECT v FROM kv WHERE k = 'timeout'";
+        let (_, stalled_leader) = cache.get_scoped(sql_timeout, None, &ctx, &ns).await;
+        let (_, mut f_prep2) = cache.get_scoped(sql_timeout, None, &ctx, &ns).await;
+        let wait2 = f_prep2.take_flight_wait().unwrap();
+        let (lookup2, _) = cache
+            .follow_flight(wait2, (sql_timeout, None, None), &ctx, &ns, false)
+            .await;
+        assert!(matches!(lookup2, CacheLookup::Miss));
+        drop(stalled_leader);
+
+        let snap = cache.stats();
+        let (collapsed, timeouts, unfilled) = cache.single_flight_stats();
+        // 2 leaders + 2 followers that fell back to backend = 4 total misses.
+        assert_eq!(snap.total_misses, 4);
+        assert_eq!(collapsed, 0);
+        assert_eq!(unfilled, 1);
+        assert_eq!(timeouts, 1);
     }
 }

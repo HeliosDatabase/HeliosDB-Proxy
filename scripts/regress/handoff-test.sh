@@ -10,9 +10,12 @@
 #   T4  A exits once its connections drain
 #   T5  B keeps serving after A is gone
 set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:-./target/release/heliosdb-proxy}"
 IMG="postgres:18.4-bookworm"
-OUT="${OUT:-/tmp/handoff-test}"; rm -rf "$OUT"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
@@ -55,8 +58,8 @@ admin_up(){ [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$1/hea
 # Start instance A.
 HELIOS_DRAIN_TIMEOUT_SECS=20 "$BIN" --config "$OUT/a.toml" >"$OUT/a.log" 2>&1 &
 A=$!
-cleanup(){ kill "$A" 2>/dev/null; kill "$B" 2>/dev/null; wait 2>/dev/null; }
-trap cleanup EXIT
+cleanup(){ kill "${A:-}" 2>/dev/null; kill "${B:-}" 2>/dev/null; wait 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 for i in $(seq 1 30); do admin_up 9099 && break; sleep 0.3; done
 [ "$(q -tAc 'select 1' | tr -d '[:space:]')" = "1" ] && ok "A: serving" || bad "A failed to serve"
 

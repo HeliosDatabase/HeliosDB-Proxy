@@ -17,6 +17,8 @@
 # Usage:  ./slow-auth-test.sh /path/to/heliosdb-proxy
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:?usage: slow-auth-test.sh <proxy-binary>}"
 CFG="$HERE/proxy-pg.toml"
 IMG="postgres:18.4-bookworm"
@@ -25,7 +27,7 @@ RELAY_PORT=6543
 DELAY_MS=250
 BUSER=bench; BPASS=benchpass; BDB=benchdb
 
-OUT="${OUT:-/tmp/regress-slow-auth}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 LOG="$OUT/proxy.log"
 PASS=0; FAIL=0
 ok(){  PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s %s\n' "$1" "${2:-}"; }
@@ -35,8 +37,9 @@ cleanup(){
   [ -n "${RELAYPID:-}" ] && kill "$RELAYPID" 2>/dev/null
   [ -n "${PROXYPID:-}" ] && kill "$PROXYPID" 2>/dev/null
   wait 2>/dev/null
+  hdb_cleanup_tmp
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 echo "== slow-client auth  bin=$BIN =="
 RUST_LOG=warn NO_COLOR=1 "$BIN" --config "$CFG" >"$LOG" 2>&1 &

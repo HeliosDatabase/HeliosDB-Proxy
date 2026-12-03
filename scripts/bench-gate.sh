@@ -93,6 +93,9 @@ MEM="${MEM:-24G}"
 NO_LOCK="${NO_LOCK:-0}"
 CONFIRM="${CONFIRM:-1}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/temp.sh
+. "$HERE/lib/temp.sh"
+trap hdb_cleanup_tmp EXIT INT TERM
 
 die() { echo "bench-gate: $*" >&2; exit 2; }
 BASE="$(cd "$BASE" && pwd)"; CAND="$(cd "$CAND" && pwd)"
@@ -119,7 +122,7 @@ for tree in "$BASE" "$CAND"; do
     fi
   done
 done
-mkdir -p "$OUT"
+hdb_ensure_private_dir "$OUT"
 LOG="$OUT/bench-gate.log"
 BENCH_ARGS=(); for b in $BENCHES; do BENCH_ARGS+=(--bench "$b"); done
 

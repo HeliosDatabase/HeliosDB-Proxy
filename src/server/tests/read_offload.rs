@@ -755,7 +755,7 @@ async fn a_standby_refusing_a_credential_less_login_is_skipped_for_it() {
 /// with the config); a reload that fails to parse keeps them.
 #[tokio::test]
 async fn a_sighup_reload_retries_refused_standby_logins() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_tmp::tempdir();
     let path = dir.path().join("proxy.toml");
     let config_file = "[[nodes]]\nhost = \"pg-p\"\nport = 5432\nrole = \"primary\"\n";
     std::fs::write(&path, config_file).unwrap();

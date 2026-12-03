@@ -43,6 +43,35 @@ pub fn default_client_config() -> Arc<ClientConfig> {
     Arc::new(config)
 }
 
+/// Build a rustls `ClientConfig` trusting `webpki-roots` plus any PEM CA
+/// certificates in `ca_path` (when non-empty).
+pub fn client_config_with_ca(ca_path: Option<&str>) -> Result<Arc<ClientConfig>, String> {
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::CertificateDer;
+
+    let Some(path) = ca_path.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(default_client_config());
+    };
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let data = std::fs::read(path).map_err(|e| format!("reading backend CA {path}: {e}"))?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&data)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("parsing backend CA {path}: {e}"))?;
+    if certs.is_empty() {
+        return Err(format!("no CA certificates found in {path}"));
+    }
+    for cert in certs {
+        roots
+            .add(cert)
+            .map_err(|e| format!("adding backend CA from {path}: {e}"))?;
+    }
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 /// Perform the PG SSLRequest dance and (if accepted) upgrade the TCP
 /// stream to TLS.
 ///

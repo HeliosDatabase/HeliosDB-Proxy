@@ -6,8 +6,10 @@
 # <token> (401 without, 200 with); liveness probes stay open.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:-./target/release/heliosdb-proxy}"
-OUT="${OUT:-/tmp/admin-auth-test}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 TOKEN="s3cret-admin-token"
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -43,8 +45,8 @@ EOF
 
 "$BIN" --config "$OUT/proxy.toml" >"$OUT/proxy.log" 2>&1 &
 P=$!
-cleanup(){ kill "$P" 2>/dev/null; wait "$P" 2>/dev/null; }
-trap cleanup EXIT
+cleanup(){ kill "$P" 2>/dev/null; wait "$P" 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 for i in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:9099/health" && break; sleep 0.3; done
 
 code(){ curl -s -o /dev/null -w '%{http_code}' "$@"; }

@@ -17,6 +17,23 @@ stay under 3%.
   candidate's CI does not overlap the baseline CI (Criterion's own change report says
   "regressed" / "improved" / "within noise").
 
+## 2026-11-30 — Extended-protocol L1/L2 & single-flight cache cases (`PX-P06`, `PX-P03`, 5 new cases)
+
+`benches/cache.rs` `bench_extended_cache` (`cache/ext/*`): exercises the extended-protocol
+read batch planner (`cache::extended::ExtendedRead`), stack-array hex LUT L1 key derivation
+(`ExtendedRead::l1_key_bytes`), L1/L2 hits (`QueryCache::get_extended`), and rotating cold
+misses with and without `[cache] single_flight = true`. Reported as `NEW` against `v3.1.0`
+by `scripts/bench-gate.sh` (3-round medians from `rel-3.2.0-criterion-admin-20261130`, host
+`gpc001ca`, governor `performance`, `rustc 1.95.0`):
+
+| Benchmark | Metric | Value | Date | Host | Features | Commit |
+|---|---|---:|---|---|---|---|
+| `cache/ext/plan_namespace` | median ns | 293.4 | 2026-11-30 | gpc001ca | `all-features` | b8da936 + 3.2.0 |
+| `cache/ext/l1_hit_1k` | median ns | 1,026.9 | 2026-11-30 | gpc001ca | `all-features` | b8da936 + 3.2.0 |
+| `cache/ext/l2_hit_1k` | median ns | 904.6 | 2026-11-30 | gpc001ca | `all-features` | b8da936 + 3.2.0 |
+| `cache/ext/miss_store_1k` | median ns | 5,348.0 | 2026-11-30 | gpc001ca | `all-features` | b8da936 + 3.2.0 |
+| `cache/ext/miss_store_1k_single_flight` | median ns | 5,334.4 | 2026-11-30 | gpc001ca | `all-features` | b8da936 + 3.2.0 |
+
 ## 2026-11-20 — L2 store into a full tier (1 new case)
 
 `benches/cache.rs` `cache/l2/store_at_capacity_256b`: one 256-byte store into an L2 memory

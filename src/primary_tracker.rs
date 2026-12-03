@@ -114,6 +114,14 @@ pub trait TopologyProvider: Send + Sync + 'static {
     fn confirmed_at(&self) -> Option<Instant> {
         None
     }
+
+    /// All node addresses currently reported writable (`client_addr`), used when
+    /// `[topology] multi_writer = true`. Defaults to `get_primary()`.
+    fn writable_addresses(&self) -> Vec<String> {
+        self.get_primary()
+            .map(|p| vec![p.client_addr])
+            .unwrap_or_default()
+    }
 }
 
 /// Pick the primary among nodes that each report themselves writable
@@ -160,17 +168,22 @@ pub struct PostgresTopologyProvider {
     current_primary: RwLock<Option<TopologyNodeInfo>>,
     /// Polling interval
     poll_interval: Duration,
-    /// Shared rustls client config for TLS negotiation. Built once at
-    /// construction time from the Mozilla root set.
+    /// Shared rustls client config for TLS negotiation.
     tls_config: std::sync::Arc<rustls::ClientConfig>,
     /// TLS policy applied to every probe connection.
     tls_mode: crate::backend::TlsMode,
+    /// Per-node `"host:port"` -> explicit TLS SNI override map.
+    tls_sni_overrides: std::collections::HashMap<String, String>,
     /// More than one node is writable and the timelines do not decide it.
     conflict: std::sync::atomic::AtomicBool,
     /// Polls that found conflicting writable nodes (resolved or not).
     conflicts_total: AtomicU64,
     /// Start of the probe that last found the current primary writable.
     confirmed_at: RwLock<Option<Instant>>,
+    /// All writable node addresses seen in the most recent poll.
+    writable_addrs: RwLock<Vec<String>>,
+    /// Allow concurrent writable nodes without timeline split-brain fencing.
+    multi_writer: bool,
 }
 
 #[cfg(feature = "postgres-topology")]
@@ -196,10 +209,26 @@ impl PostgresTopologyProvider {
             poll_interval: Duration::from_secs(2),
             tls_config: crate::backend::tls::default_client_config(),
             tls_mode: crate::backend::TlsMode::Prefer,
+            tls_sni_overrides: std::collections::HashMap::new(),
             conflict: std::sync::atomic::AtomicBool::new(false),
             conflicts_total: AtomicU64::new(0),
             confirmed_at: RwLock::new(None),
+            writable_addrs: RwLock::new(Vec::new()),
+            multi_writer: false,
         }
+    }
+
+    /// Allow multiple nodes to report `pg_is_in_recovery() = false` concurrently
+    /// without triggering timeline fencing or split-brain conflict.
+    pub fn with_multi_writer(mut self, multi_writer: bool) -> Self {
+        self.multi_writer = multi_writer;
+        self
+    }
+
+    /// Node addresses (`host:port`) that reported writable (`pg_is_in_recovery() = false`)
+    /// during the most recent poll.
+    pub fn writable_addresses(&self) -> Vec<String> {
+        self.writable_addrs.read().clone()
     }
 
     /// Polls that found more than one writable node.
@@ -207,9 +236,21 @@ impl PostgresTopologyProvider {
         self.conflicts_total.load(Ordering::Relaxed)
     }
 
-    /// Set polling interval.
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
+        self
+    }
+
+    /// Configure outbound TLS policy and per-node SNI overrides for probe connections.
+    pub fn with_tls(
+        mut self,
+        mode: crate::backend::TlsMode,
+        config: std::sync::Arc<rustls::ClientConfig>,
+        sni_overrides: std::collections::HashMap<String, String>,
+    ) -> Self {
+        self.tls_mode = mode;
+        self.tls_config = config;
+        self.tls_sni_overrides = sni_overrides;
         self
     }
 
@@ -262,9 +303,29 @@ impl PostgresTopologyProvider {
             }
         }
 
+        let writable_strings: Vec<String> = writable
+            .iter()
+            .map(|&idx| format!("{}:{}", self.nodes[idx].host, self.nodes[idx].port))
+            .collect();
+        *self.writable_addrs.write() = writable_strings;
+
         let chosen = match writable.as_slice() {
             [] => None,
             [only] => Some(*only),
+            many if self.multi_writer => {
+                // Multi-writer clusters (CockroachDB, YugabyteDB, Citus, Aurora Limitless)
+                // intentionally have multiple nodes reporting `pg_is_in_recovery() = false`.
+                // Keep any still-writable primary sticky to avoid pointless churn, otherwise
+                // pick the first writable node without probing `pg_control_checkpoint()`.
+                let cur_id = self.current_primary.read().as_ref().map(|p| p.node_id);
+                cur_id
+                    .and_then(|id| {
+                        many.iter()
+                            .copied()
+                            .find(|&idx| self.nodes[idx].node_id == id)
+                    })
+                    .or_else(|| many.first().copied())
+            }
             many => {
                 self.conflicts_total.fetch_add(1, Ordering::Relaxed);
                 let mut candidates = Vec::with_capacity(many.len());
@@ -285,8 +346,10 @@ impl PostgresTopologyProvider {
                 pick
             }
         };
-        self.conflict
-            .store(writable.len() > 1 && chosen.is_none(), Ordering::Relaxed);
+        self.conflict.store(
+            !self.multi_writer && writable.len() > 1 && chosen.is_none(),
+            Ordering::Relaxed,
+        );
         let next_primary = chosen.map(|idx| {
             let node = &self.nodes[idx];
             TopologyNodeInfo {
@@ -313,8 +376,19 @@ impl PostgresTopologyProvider {
     /// The node's current timeline (`pg_control_checkpoint().timeline_id`).
     /// Needs a role allowed to call the function (superuser, or granted
     /// EXECUTE); when it cannot be read the conflict stays unresolved.
+    fn probe_sni(&self, node: &PostgresNode) -> Option<&str> {
+        let addr = format!("{}:{}", node.host, node.port);
+        self.tls_sni_overrides.get(&addr).map(String::as_str)
+    }
+
+    /// Ask a node for its current timeline (`pg_control_checkpoint()`) when
+    /// multiple nodes report `pg_is_in_recovery() = false`.
     async fn probe_timeline(&self, node: &PostgresNode) -> crate::backend::BackendResult<u64> {
-        let mut client = crate::backend::BackendClient::connect(&self.probe_config(node)).await?;
+        let mut client = crate::backend::BackendClient::connect_with_sni(
+            &self.probe_config(node),
+            self.probe_sni(node),
+        )
+        .await?;
         let value = client
             .query_scalar("SELECT timeline_id::bigint FROM pg_control_checkpoint()")
             .await?;
@@ -342,7 +416,11 @@ impl PostgresTopologyProvider {
     /// Returns `Ok(true)` if the node is a standby, `Ok(false)` for a
     /// primary. Errors propagate as `BackendError`.
     async fn probe_recovery(&self, node: &PostgresNode) -> crate::backend::BackendResult<bool> {
-        let mut client = crate::backend::BackendClient::connect(&self.probe_config(node)).await?;
+        let mut client = crate::backend::BackendClient::connect_with_sni(
+            &self.probe_config(node),
+            self.probe_sni(node),
+        )
+        .await?;
         let value = client.query_scalar("SELECT pg_is_in_recovery()").await?;
         client.close().await;
         Ok(value.as_bool("pg_is_in_recovery")?.unwrap_or(false))
@@ -380,6 +458,10 @@ impl TopologyProvider for PostgresTopologyProvider {
 
     fn confirmed_at(&self) -> Option<Instant> {
         *self.confirmed_at.read()
+    }
+
+    fn writable_addresses(&self) -> Vec<String> {
+        self.writable_addresses()
     }
 }
 
@@ -562,7 +644,6 @@ impl PatroniTopologyProvider {
         }
     }
 
-    /// Set polling interval.
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
         self
@@ -887,6 +968,19 @@ impl PrimaryTracker {
             lease_timeout: Duration::from_secs(10),
             last_refresh: RwLock::new(None),
         }
+    }
+
+    /// All writable node addresses currently reported by the provider (or the single
+    /// primary when standalone). Used by multi-writer topologies.
+    pub fn writable_addresses(&self) -> Vec<String> {
+        if let Some(provider) = &self.provider {
+            return provider.writable_addresses();
+        }
+        self.current_primary
+            .read()
+            .as_ref()
+            .map(|p| vec![p.address.clone()])
+            .unwrap_or_default()
     }
 
     /// Set tracking interval.

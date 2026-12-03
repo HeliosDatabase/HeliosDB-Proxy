@@ -598,7 +598,7 @@ mod tests {
 
     #[test]
     fn a_missing_directory_is_watched_not_refused() {
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::test_tmp::tempdir();
         let dir = base.path().join("later");
         let reloader = HotReloader::new(&dir).unwrap();
         assert!(reloader.check().unwrap().is_empty());
@@ -612,7 +612,7 @@ mod tests {
 
     #[test]
     fn changes_settle_before_they_are_reported() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let mut watch = DirWatch::new(dir.path(), None, Duration::from_millis(500));
         let t0 = Instant::now();
         let a = dir.path().join("a.wasm");
@@ -643,7 +643,7 @@ mod tests {
     /// two versions: the content digest tells them apart.
     #[test]
     fn a_same_size_rewrite_is_a_change() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let path = dir.path().join("a.wasm");
         fs::write(&path, b"\x00asm\x01\x00\x00\x00AAAA").unwrap();
         let mut watch = DirWatch::new(dir.path(), None, Duration::ZERO);
@@ -664,7 +664,7 @@ mod tests {
 
     #[test]
     fn only_plugin_files_are_watched() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         for name in [
             "a.wasm",
             "b.tar.gz",
@@ -690,8 +690,8 @@ mod tests {
 
     #[test]
     fn the_trust_root_is_fingerprinted() {
-        let dir = tempfile::tempdir().unwrap();
-        let trust = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
+        let trust = crate::test_tmp::tempdir();
         let spec = trust.path().to_string_lossy().into_owned();
         let mut watch = DirWatch::new(dir.path(), Some(&spec), Duration::ZERO);
         let first = watch.scan(Instant::now(), false).trust.unwrap();
@@ -704,7 +704,7 @@ mod tests {
 
     #[test]
     fn hot_reloader_reports_each_settled_change_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let mut reloader = HotReloader::new(dir.path()).unwrap();
         reloader.set_debounce(Duration::ZERO);
         reloader.set_check_interval(Duration::ZERO);
@@ -733,7 +733,7 @@ mod tests {
 
     #[test]
     fn checks_are_rate_limited() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let mut reloader = HotReloader::new(dir.path()).unwrap();
         reloader.set_debounce(Duration::ZERO);
         reloader.set_check_interval(Duration::from_secs(3600));
@@ -753,7 +753,7 @@ mod tests {
 
     #[test]
     fn the_watcher_thread_delivers_events_and_stops() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let mut reloader = HotReloader::new(dir.path()).unwrap();
         reloader.set_debounce(Duration::ZERO);
         reloader.set_check_interval(Duration::ZERO);

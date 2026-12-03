@@ -244,6 +244,21 @@ impl Default for ProtocolCodec {
     }
 }
 
+/// Maximum variable-length cancel secret accepted per PostgreSQL v3.2.
+pub const MAX_CANCEL_SECRET_LEN: usize = 256;
+/// Minimum cancel secret length (legacy 32-bit key in protocol v3.0).
+pub const MIN_CANCEL_SECRET_LEN: usize = 4;
+/// PostgreSQL protocol v3.0 version number (`3 << 16 | 0`).
+pub const PG_PROTOCOL_V3_0: u32 = 196_608;
+/// PostgreSQL protocol v3.2 version number (`3 << 16 | 2`, PG 18+).
+pub const PG_PROTOCOL_V3_2: u32 = 196_610;
+/// SSL encryption request code (`80877103`).
+pub const PG_SSL_REQUEST_CODE: u32 = 80877103;
+/// Query cancel request code (`80877102`).
+pub const PG_CANCEL_REQUEST_CODE: u32 = 80877102;
+/// GSSAPI encryption request code (`80877104`).
+pub const PG_GSSENC_REQUEST_CODE: u32 = 80877104;
+
 impl ProtocolCodec {
     /// Create a new codec
     pub fn new() -> Self {
@@ -257,8 +272,10 @@ impl ProtocolCodec {
         Self { max_message_size }
     }
 
-    /// Decode a startup message (no tag byte)
-    pub fn decode_startup(&self, src: &mut BytesMut) -> Result<Option<StartupMessage>> {
+    /// Decode a wire startup packet (`Startup`, `SSLRequest`, `GSSENCRequest`,
+    /// or fixed/variable-length `CancelRequest` including PG 18 v3.2 keys).
+    #[inline]
+    pub fn decode_startup_packet(&self, src: &mut BytesMut) -> Result<Option<StartupPacket>> {
         if src.len() < 4 {
             return Ok(None);
         }
@@ -290,43 +307,136 @@ impl ProtocolCodec {
 
         src.advance(4);
         let protocol_version = src.get_u32();
+        let remaining = len - 8;
 
         // Check for SSL request
-        if protocol_version == 80877103 {
-            return Ok(Some(StartupMessage::SSLRequest));
+        if protocol_version == PG_SSL_REQUEST_CODE {
+            if remaining > 0 {
+                src.advance(remaining);
+            }
+            return Ok(Some(StartupPacket::SSLRequest));
         }
 
-        // Check for cancel request. A well-formed CancelRequest carries pid+key
-        // after the length+version already consumed above, i.e. `len >= 16`
-        // (equivalently `src.remaining() >= 8` at this point). A client that
-        // sends only the 8-byte length+version prefix (declared `len == 8`,
-        // e.g. `00 00 00 08 04 D2 16 2E`) must not crash the unauthenticated
-        // pre-auth handler task by panicking in `get_u32`.
-        if protocol_version == 80877102 {
-            if src.remaining() < 8 {
+        // Check for GSSAPI encryption request (80877104)
+        if protocol_version == PG_GSSENC_REQUEST_CODE {
+            if remaining > 0 {
+                src.advance(remaining);
+            }
+            return Ok(Some(StartupPacket::GSSENCRequest));
+        }
+
+        // Check for cancel request. A well-formed CancelRequest carries 4-byte pid
+        // plus 4..=256-byte secret (32 bytes in PG 18 v3.2) after length+version,
+        // i.e. `len >= 16` (equivalently `remaining >= 8`). Reject truncated
+        // pre-auth packets without panicking and consume the whole frame cleanly.
+        if protocol_version == PG_CANCEL_REQUEST_CODE {
+            if remaining < 4 + MIN_CANCEL_SECRET_LEN {
+                src.advance(remaining);
                 return Err(ProxyError::Protocol(format!(
                     "CancelRequest length {} too short for pid+key (need at least 16)",
                     len
                 )));
             }
-            let pid = src.get_u32();
-            let key = src.get_u32();
-            return Ok(Some(StartupMessage::CancelRequest { pid, key }));
-        }
-
-        // Parse parameters
-        let mut params = HashMap::new();
-        let remaining = len - 8; // Already read length and version
-        let mut param_bytes = src.split_to(remaining);
-
-        while param_bytes.has_remaining() {
-            let key = read_cstring(&mut param_bytes)?;
-            if key.is_empty() {
-                break;
+            if remaining > 4 + MAX_CANCEL_SECRET_LEN {
+                src.advance(remaining);
+                return Err(ProxyError::Protocol(format!(
+                    "CancelRequest length {} exceeds maximum of {}",
+                    len,
+                    8 + 4 + MAX_CANCEL_SECRET_LEN
+                )));
             }
-            let value = read_cstring(&mut param_bytes)?;
-            params.insert(key, value);
+            let pid = u32::from_be_bytes([src[0], src[1], src[2], src[3]]);
+            let secret = CancelSecret::from_bytes(&src[4..remaining]);
+            src.advance(remaining);
+            let secret = secret.ok_or_else(|| {
+                ProxyError::Protocol("invalid CancelRequest secret length".to_string())
+            })?;
+            return Ok(Some(StartupPacket::CancelRequest(CancelKeyData {
+                pid,
+                secret,
+            })));
         }
+
+        let params_res = parse_startup_params_slice(&src[..remaining]);
+        src.advance(remaining);
+        let params = params_res?;
+
+        Ok(Some(StartupPacket::Startup {
+            protocol_version,
+            params,
+        }))
+    }
+
+    /// Decode a legacy startup message (no tag byte).
+    ///
+    /// Preserved for existing API callers; variable-length v3.2 cancel secrets
+    /// and `GSSENCRequest` should use [`Self::decode_startup_packet`].
+    #[inline]
+    pub fn decode_startup(&self, src: &mut BytesMut) -> Result<Option<StartupMessage>> {
+        if src.len() < 4 {
+            return Ok(None);
+        }
+
+        let len = u32::from_be_bytes([src[0], src[1], src[2], src[3]]) as usize;
+
+        if len > self.max_message_size {
+            return Err(ProxyError::Protocol(format!(
+                "Message too large: {} bytes",
+                len
+            )));
+        }
+
+        if len < 8 {
+            return Err(ProxyError::Protocol(format!(
+                "startup message length {} below minimum of 8",
+                len
+            )));
+        }
+
+        if src.len() < len {
+            return Ok(None);
+        }
+
+        src.advance(4);
+        let protocol_version = src.get_u32();
+        let remaining = len - 8;
+
+        if protocol_version == PG_SSL_REQUEST_CODE {
+            if remaining > 0 {
+                src.advance(remaining);
+            }
+            return Ok(Some(StartupMessage::SSLRequest));
+        }
+
+        if protocol_version == PG_CANCEL_REQUEST_CODE {
+            if remaining == 8 {
+                let pid = src.get_u32();
+                let key = src.get_u32();
+                return Ok(Some(StartupMessage::CancelRequest { pid, key }));
+            }
+            src.advance(remaining);
+            return Err(ProxyError::Protocol(if remaining < 8 {
+                format!(
+                    "CancelRequest length {} too short for pid+key (need at least 16)",
+                    len
+                )
+            } else {
+                "extended CancelRequest secret requires decode_startup_packet".to_string()
+            }));
+        }
+
+        if protocol_version == PG_GSSENC_REQUEST_CODE {
+            if remaining > 0 {
+                src.advance(remaining);
+            }
+            return Err(ProxyError::Protocol(
+                "GSSENCRequest requires decode_startup_packet".to_string(),
+            ));
+        }
+
+        let params_res = parse_startup_params_slice(&src[..remaining]);
+        src.advance(remaining);
+        let params = params_res?;
 
         Ok(Some(StartupMessage::Startup {
             protocol_version,
@@ -381,6 +491,261 @@ impl ProtocolCodec {
     }
 }
 
+/// Backend cancellation secret key (4 bytes in PG v3.0, 4..=256 bytes in PG v3.2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CancelSecret {
+    /// Legacy 32-bit secret key (protocol v3.0).
+    Legacy(u32),
+    /// Variable-length secret key (protocol v3.2, e.g. 32 bytes in PG 18).
+    Extended(Vec<u8>),
+}
+
+impl CancelSecret {
+    /// Construct from raw wire bytes (`4..=256` bytes), normalizing 4-byte secrets
+    /// to [`CancelSecret::Legacy`].
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if !(MIN_CANCEL_SECRET_LEN..=MAX_CANCEL_SECRET_LEN).contains(&bytes.len()) {
+            return None;
+        }
+        if bytes.len() == 4 {
+            Some(Self::Legacy(u32::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3],
+            ])))
+        } else {
+            Some(Self::Extended(bytes.to_vec()))
+        }
+    }
+
+    /// Construct from a legacy 32-bit key.
+    pub fn from_legacy(key: u32) -> Self {
+        Self::Legacy(key)
+    }
+
+    /// Return the 4-byte legacy key when the secret fits in 4 bytes.
+    pub fn legacy_key(&self) -> Option<u32> {
+        match self {
+            Self::Legacy(k) => Some(*k),
+            Self::Extended(b) if b.len() == 4 => Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]])),
+            Self::Extended(_) => None,
+        }
+    }
+
+    /// Secret byte length on the wire.
+    pub fn wire_len(&self) -> usize {
+        match self {
+            Self::Legacy(_) => 4,
+            Self::Extended(b) => b.len(),
+        }
+    }
+
+    /// Write raw secret bytes to `dst`.
+    pub fn write_to(&self, dst: &mut BytesMut) {
+        match self {
+            Self::Legacy(k) => dst.put_u32(*k),
+            Self::Extended(b) => dst.extend_from_slice(b),
+        }
+    }
+
+    /// Return raw secret bytes as a `Vec<u8>`.
+    pub fn to_vec(&self) -> Vec<u8> {
+        match self {
+            Self::Legacy(k) => k.to_be_bytes().to_vec(),
+            Self::Extended(b) => b.clone(),
+        }
+    }
+}
+
+/// Full PostgreSQL `BackendKeyData` / `CancelRequest` key (`pid` + variable secret).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CancelKeyData {
+    /// Backend process / session ID.
+    pub pid: u32,
+    /// Cancel secret key.
+    pub secret: CancelSecret,
+}
+
+impl CancelKeyData {
+    /// Construct from a legacy 32-bit `(pid, key)` pair.
+    pub fn from_legacy(pid: u32, key: u32) -> Self {
+        Self {
+            pid,
+            secret: CancelSecret::Legacy(key),
+        }
+    }
+
+    /// Return `(pid, key)` when the secret is 4 bytes.
+    pub fn as_legacy(&self) -> Option<(u32, u32)> {
+        self.secret.legacy_key().map(|k| (self.pid, k))
+    }
+
+    /// Parse the body of a `BackendKeyData` (`'K'`) frame (excluding tag and length).
+    pub fn parse_backend_key_data(body: &[u8]) -> Option<Self> {
+        if body.len() < 4 + MIN_CANCEL_SECRET_LEN || body.len() > 4 + MAX_CANCEL_SECRET_LEN {
+            return None;
+        }
+        let pid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        let secret = CancelSecret::from_bytes(&body[4..])?;
+        Some(Self { pid, secret })
+    }
+
+    /// Encode a complete `CancelRequest` wire packet (`len + 80877102 + pid + secret`).
+    pub fn encode_cancel_frame(&self) -> Vec<u8> {
+        let frame_len = 12usize.saturating_add(self.secret.wire_len());
+        let mut msg = BytesMut::with_capacity(frame_len);
+        msg.put_u32(frame_len as u32);
+        msg.put_u32(PG_CANCEL_REQUEST_CODE);
+        msg.put_u32(self.pid);
+        self.secret.write_to(&mut msg);
+        msg.to_vec()
+    }
+}
+
+/// Startup packet variants supporting PostgreSQL v3.0 and v3.2 wire extensions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupPacket {
+    /// Regular startup message (`StartupMessage`).
+    Startup {
+        protocol_version: u32,
+        params: HashMap<String, String>,
+    },
+    /// SSL encryption negotiation request (`80877103`).
+    SSLRequest,
+    /// GSSAPI encryption negotiation request (`80877104`).
+    GSSENCRequest,
+    /// Cancel request with fixed or variable-length secret key (`80877102`).
+    CancelRequest(CancelKeyData),
+}
+
+/// Parse a `NegotiateProtocolVersion` (`'v'`) frame body (excluding tag and 4-byte length).
+///
+/// Returns `(newest_minor_version, unrecognized_options)`.
+pub fn parse_negotiate_protocol_version(body: &[u8]) -> Option<(u32, Vec<String>)> {
+    if body.len() < 8 {
+        return None;
+    }
+    let newest_minor = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+    let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+    let mut rest = &body[8..];
+    let mut options = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        let nul = memchr::memchr(0, rest)?;
+        let opt = std::str::from_utf8(&rest[..nul]).ok()?.to_string();
+        options.push(opt);
+        rest = &rest[nul + 1..];
+    }
+    Some((newest_minor, options))
+}
+
+/// Build a `NegotiateProtocolVersion` (`'v'`) wire frame.
+pub fn build_negotiate_protocol_version_frame(
+    newest_minor: u32,
+    unsupported_options: &[&str],
+) -> Vec<u8> {
+    let mut payload = BytesMut::with_capacity(16);
+    payload.put_u32(newest_minor);
+    payload.put_u32(unsupported_options.len() as u32);
+    for opt in unsupported_options {
+        write_cstring(&mut payload, opt);
+    }
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(b'v');
+    frame.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+/// Kind of shard-routing error reported via distributed shard SQLSTATEs (`HD001`–`HD003`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShardErrorKind {
+    /// `HD001`: key/partition moved or not owned by this shard node.
+    ShardMoved,
+    /// `HD002`: shard split or relocation in progress (transient / retryable).
+    ShardRelocating,
+    /// `HD003`: distributed epoch/routing fence mismatch.
+    ShardFenced,
+}
+
+/// Parsed distributed shard-routing error details from an `ErrorResponse` (`HD001`–`HD003`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardErrorInfo {
+    /// 5-byte SQLSTATE (`b"HD001"`, `b"HD002"`, or `b"HD003"`).
+    pub sqlstate: [u8; 5],
+    /// Semantic shard error classification.
+    pub kind: ShardErrorKind,
+    /// Whether the failure is a transient / retryable shard-routing condition.
+    pub retryable: bool,
+    /// PG error message (`'M'`), if present.
+    pub message: Option<String>,
+    /// PG error detail (`'D'`), if present.
+    pub detail: Option<String>,
+    /// PG error hint (`'H'`), if present.
+    pub hint: Option<String>,
+}
+
+/// Return `true` when `code` is a distributed shard-routing SQLSTATE (`HD001`–`HD003`).
+pub fn is_shard_sqlstate(code: [u8; 5]) -> bool {
+    matches!(&code, b"HD001" | b"HD002" | b"HD003")
+}
+
+/// Parse a shard-routing `ErrorResponse` field payload (excluding tag and 4-byte length).
+///
+/// Returns `Some(ShardErrorInfo)` only for shard SQLSTATEs `HD001`, `HD002`, and `HD003`,
+/// avoiding allocations on ordinary PostgreSQL errors.
+pub fn parse_shard_error(fields: &[u8]) -> Option<ShardErrorInfo> {
+    let mut sqlstate: Option<[u8; 5]> = None;
+    let mut message: Option<&str> = None;
+    let mut detail: Option<&str> = None;
+    let mut hint: Option<&str> = None;
+
+    let mut cur = fields;
+    while let Some((&kind, rest)) = cur.split_first() {
+        if kind == 0 {
+            break;
+        }
+        let end = memchr::memchr(0, rest).unwrap_or(rest.len());
+        let val = &rest[..end];
+        match kind {
+            b'C' if val.len() == 5 => {
+                let code: [u8; 5] = val.try_into().ok()?;
+                if !is_shard_sqlstate(code) {
+                    return None;
+                }
+                sqlstate = Some(code);
+            }
+            b'C' => return None,
+            b'M' => message = std::str::from_utf8(val).ok(),
+            b'D' => detail = std::str::from_utf8(val).ok(),
+            b'H' => hint = std::str::from_utf8(val).ok(),
+            _ => {}
+        }
+        cur = rest.get(end + 1..).unwrap_or(&[]);
+    }
+
+    let sqlstate = sqlstate?;
+    let (kind, retryable) = match &sqlstate {
+        b"HD001" => (ShardErrorKind::ShardMoved, true),
+        b"HD002" => (ShardErrorKind::ShardRelocating, true),
+        b"HD003" => (ShardErrorKind::ShardFenced, false),
+        _ => return None,
+    };
+    Some(ShardErrorInfo {
+        sqlstate,
+        kind,
+        retryable,
+        message: message.map(str::to_string),
+        detail: detail.map(str::to_string),
+        hint: hint.map(str::to_string),
+    })
+}
+
+/// Convenience wrapper for [`parse_shard_error`] given a complete `'E'` frame (with 5-byte header).
+pub fn parse_shard_error_frame(frame: &[u8]) -> Option<ShardErrorInfo> {
+    if frame.first() != Some(&b'E') {
+        return None;
+    }
+    frame.get(5..).and_then(parse_shard_error)
+}
+
 /// Startup message variants
 #[derive(Debug, Clone)]
 pub enum StartupMessage {
@@ -393,6 +758,30 @@ pub enum StartupMessage {
     SSLRequest,
     /// Cancel request
     CancelRequest { pid: u32, key: u32 },
+}
+
+#[inline]
+fn read_cstring_slice<'a>(cursor: &mut &'a [u8]) -> Result<&'a str> {
+    let end = memchr::memchr(0, cursor).ok_or_else(|| {
+        ProxyError::Protocol("unterminated cstring in protocol buffer".to_string())
+    })?;
+    let s = std::str::from_utf8(&cursor[..end])
+        .map_err(|e| ProxyError::Protocol(format!("Invalid UTF-8 in cstring: {e}")))?;
+    *cursor = &cursor[end + 1..];
+    Ok(s)
+}
+
+fn parse_startup_params_slice(mut raw: &[u8]) -> Result<HashMap<String, String>> {
+    let mut params = HashMap::new();
+    while !raw.is_empty() {
+        let key = read_cstring_slice(&mut raw)?;
+        if key.is_empty() {
+            break;
+        }
+        let value = read_cstring_slice(&mut raw)?;
+        params.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(params)
 }
 
 /// Read a null-terminated string from the buffer.
@@ -818,13 +1207,11 @@ impl CommandComplete {
     }
 
     /// Get rows affected for INSERT/UPDATE/DELETE
+    #[inline]
     pub fn rows_affected(&self) -> Option<u64> {
-        let parts: Vec<&str> = self.tag.split_whitespace().collect();
-        if parts.len() >= 2 {
-            parts.last()?.parse().ok()
-        } else {
-            None
-        }
+        let mut parts = self.tag.split_whitespace();
+        let _first = parts.next()?;
+        parts.next_back()?.parse().ok()
     }
 }
 
@@ -1362,5 +1749,121 @@ mod simple_query_payload_regressions {
             query_text(b"SELECT $1\0\0\x01\0\0\0\x17"),
             Some("SELECT $1")
         );
+    }
+}
+
+#[cfg(test)]
+mod pg_v32_and_shard_error_tests {
+    use super::*;
+
+    #[test]
+    fn cancel_key_data_handles_v30_and_v32_secrets() {
+        let v30 = CancelKeyData::from_legacy(42, 0xdead_beef);
+        assert_eq!(v30.as_legacy(), Some((42, 0xdead_beef)));
+        let frame30 = v30.encode_cancel_frame();
+        assert_eq!(frame30.len(), 16);
+        assert_eq!(u32::from_be_bytes(frame30[0..4].try_into().unwrap()), 16);
+        assert_eq!(
+            u32::from_be_bytes(frame30[4..8].try_into().unwrap()),
+            PG_CANCEL_REQUEST_CODE
+        );
+
+        let mut body32 = vec![0, 0, 1, 0]; // pid = 256
+        body32.extend_from_slice(&[0xAB; 32]);
+        let parsed = CancelKeyData::parse_backend_key_data(&body32).expect("32-byte key parses");
+        assert_eq!(parsed.pid, 256);
+        assert_eq!(parsed.as_legacy(), None);
+        assert_eq!(parsed.secret.wire_len(), 32);
+
+        let frame32 = parsed.encode_cancel_frame();
+        assert_eq!(frame32.len(), 44);
+        assert_eq!(u32::from_be_bytes(frame32[0..4].try_into().unwrap()), 44);
+        assert_eq!(&frame32[12..44], &[0xAB; 32]);
+
+        // Decode back via decode_startup_packet
+        let mut buf = BytesMut::from(frame32.as_slice());
+        let decoded = ProtocolCodec::new()
+            .decode_startup_packet(&mut buf)
+            .expect("decodes v3.2 cancel request")
+            .expect("complete packet");
+        assert_eq!(decoded, StartupPacket::CancelRequest(parsed));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn decode_startup_packet_handles_gssenc_and_v32_params_and_legacy_rejection() {
+        let codec = ProtocolCodec::new();
+
+        // GSSENCRequest followed immediately by StartupMessage must leave Startup intact.
+        let mut buf = BytesMut::new();
+        buf.put_u32(8);
+        buf.put_u32(PG_GSSENC_REQUEST_CODE);
+
+        // Append PG 3.2 startup carrying a _pq_.test_opt parameter.
+        let mut startup_body = BytesMut::new();
+        startup_body.put_u32(PG_PROTOCOL_V3_2);
+        write_cstring(&mut startup_body, "user");
+        write_cstring(&mut startup_body, "alice");
+        write_cstring(&mut startup_body, "_pq_.test_opt");
+        write_cstring(&mut startup_body, "1");
+        startup_body.put_u8(0);
+        buf.put_u32((startup_body.len() + 4) as u32);
+        buf.extend_from_slice(&startup_body);
+
+        let first = codec.decode_startup_packet(&mut buf).unwrap().unwrap();
+        assert_eq!(first, StartupPacket::GSSENCRequest);
+        let second = codec.decode_startup_packet(&mut buf).unwrap().unwrap();
+        match second {
+            StartupPacket::Startup {
+                protocol_version,
+                params,
+            } => {
+                assert_eq!(protocol_version, PG_PROTOCOL_V3_2);
+                assert_eq!(params.get("user").map(String::as_str), Some("alice"));
+                assert_eq!(params.get("_pq_.test_opt").map(String::as_str), Some("1"));
+            }
+            other => panic!("expected Startup, got {other:?}"),
+        }
+        assert!(buf.is_empty());
+
+        // decode_startup rejects GSSENCRequest and 32-byte cancel without desyncing buffer.
+        let mut mixed = BytesMut::new();
+        mixed.put_u32(8);
+        mixed.put_u32(PG_GSSENC_REQUEST_CODE);
+        mixed.extend_from_slice(&CancelKeyData::from_legacy(9, 10).encode_cancel_frame());
+        assert!(codec.decode_startup(&mut mixed).is_err());
+        let ok = codec.decode_startup(&mut mixed).unwrap().unwrap();
+        assert!(matches!(
+            ok,
+            StartupMessage::CancelRequest { pid: 9, key: 10 }
+        ));
+    }
+
+    #[test]
+    fn negotiate_protocol_version_and_shard_errors_parse() {
+        let mut body = BytesMut::new();
+        body.put_u32(0x0003_0002);
+        body.put_u32(1);
+        write_cstring(&mut body, "_pq_.test_opt");
+        let (ver, opts) = parse_negotiate_protocol_version(&body).expect("parses v");
+        assert_eq!(ver, 0x0003_0002);
+        assert_eq!(opts, vec!["_pq_.test_opt".to_string()]);
+
+        let mut err = BytesMut::new();
+        err.extend_from_slice(b"SERROR\0");
+        err.extend_from_slice(b"CHD001\0");
+        err.extend_from_slice(b"Mshard moved\0");
+        err.extend_from_slice(b"Dshard_id=4\0");
+        err.extend_from_slice(b"Hretry via router\0");
+        err.put_u8(0);
+        let parsed = parse_shard_error(&err).expect("HD001 parsed");
+        assert_eq!(parsed.kind, ShardErrorKind::ShardMoved);
+        assert!(parsed.retryable);
+        assert_eq!(parsed.message.as_deref(), Some("shard moved"));
+        assert_eq!(parsed.detail.as_deref(), Some("shard_id=4"));
+        assert_eq!(parsed.hint.as_deref(), Some("retry via router"));
+
+        let pg_err = b"SERROR\0C42P01\0Mmissing table\0\0";
+        assert_eq!(parse_shard_error(pg_err), None);
     }
 }

@@ -6,7 +6,7 @@
 #   init              — initialise pgbench tables on the primary.
 #   run <secs>        — run a `pgbench` client pointed at the proxy for
 #                       `secs` seconds while logging per-transaction
-#                       outcomes. Output goes to /tmp/pgbench-chaos.log.
+#                       outcomes. Output goes to $OUT_DIR/pgbench-chaos.log.
 #   scenario <name>   — inject a fault. Scenarios:
 #                         primary-sigkill
 #                         primary-sigstop <secs>
@@ -23,7 +23,13 @@
 
 set -euo pipefail
 
-COMPOSE="docker compose -f $(dirname "$0")/cluster.yml"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../scripts/lib/temp.sh
+. "$HERE/../../scripts/lib/temp.sh"
+
+COMPOSE="docker compose -f $HERE/cluster.yml"
+OUT_DIR="${OUT_DIR:-$HDB_PRIV_TMP/it-chaos}"
+hdb_ensure_private_dir "$OUT_DIR"
 PROXY_HOST="${PROXY_HOST:-127.0.0.1}"
 PROXY_PORT="${PROXY_PORT:-5500}"
 ADMIN_URL="${ADMIN_URL:-http://127.0.0.1:9090}"
@@ -46,7 +52,7 @@ init_pgbench() {
 run_load() {
   local secs="${1:-300}"
   require_compose
-  local log="/tmp/pgbench-chaos.log"
+  local log="${CHAOS_LOG:-$OUT_DIR/pgbench-chaos.log}"
   echo "[run] $secs s of pgbench against proxy, log=$log"
   $COMPOSE exec -T pgbench-chaos \
     pgbench -h "$PROXY_HOST" -p "$PROXY_PORT" -U helios -d appdb \

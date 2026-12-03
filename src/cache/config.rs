@@ -51,6 +51,14 @@ pub struct CacheConfig {
 
     /// Per-table heatmap (`[cache] heatmap_*`); off by default.
     pub heatmap: super::heatmap::HeatmapConfig,
+
+    /// Collapse concurrent cold misses for the same scoped cache key into one
+    /// backend query (`[cache] single_flight`). Default `false`.
+    pub single_flight: bool,
+
+    /// Maximum wait duration for followers of an active single-flight miss
+    /// (`[cache] single_flight_wait_ms`). Default `250 ms`.
+    pub single_flight_wait: Duration,
 }
 
 impl Default for CacheConfig {
@@ -68,11 +76,23 @@ impl Default for CacheConfig {
             refresh_ahead_ratio: 0.0,
             refresh_ahead_claim_timeout: Duration::from_secs(5),
             heatmap: super::heatmap::HeatmapConfig::default(),
+            single_flight: false,
+            single_flight_wait: Duration::from_millis(250),
         }
     }
 }
 
 impl CacheConfig {
+    /// Effective follower wait timeout for single-flight coalescing;
+    /// `Duration::ZERO` when `single_flight` is disabled.
+    pub fn effective_single_flight_wait(&self) -> Duration {
+        if self.single_flight {
+            self.single_flight_wait
+        } else {
+            Duration::ZERO
+        }
+    }
+
     /// Create a minimal configuration (L1 only)
     pub fn minimal() -> Self {
         Self {

@@ -623,7 +623,7 @@ mod tests {
 
     #[test]
     fn discover_lists_plugin_files_sorted() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         for name in [
             "b.wasm",
             "a.tar.gz",
@@ -697,7 +697,7 @@ mod tests {
     /// exports.
     #[test]
     fn a_bare_module_without_a_manifest_takes_its_hooks_from_its_exports() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let path = dir.path().join("my-plugin.wasm");
         let wasm = wat::parse_str(
             r#"(module (memory (export "memory") 1)
@@ -732,7 +732,7 @@ mod tests {
     /// section; a sidecar takes precedence over it.
     #[test]
     fn an_embedded_manifest_section_is_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let json = br#"{"name": "embedded", "version": "2.1.0", "hooks": ["route"]}"#;
         let name = EMBEDDED_MANIFEST_SECTION.as_bytes();
         let mut body = vec![name.len() as u8];
@@ -767,7 +767,7 @@ mod tests {
     /// than being dropped.
     #[test]
     fn an_unknown_hook_name_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let path = dir.path().join("p.wasm");
         std::fs::write(&path, fake_wasm(b"")).unwrap();
         std::fs::write(
@@ -785,7 +785,7 @@ mod tests {
     /// Only `.wasm` and `.tar.gz` names are plugin files.
     #[test]
     fn other_file_names_are_not_plugins() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let path = dir.path().join("p.gz");
         std::fs::write(&path, b"x").unwrap();
         let err = PluginLoader::new().load(&path).unwrap_err();
@@ -796,8 +796,8 @@ mod tests {
     /// verifies: bare modules and schema-1.0 artefacts are refused.
     #[test]
     fn signed_manifests_can_be_required() {
-        let dir = tempfile::tempdir().unwrap();
-        let trust_dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
+        let trust_dir = crate::test_tmp::tempdir();
         let key = make_signing_key();
         write_pub_key(trust_dir.path(), "official", &key);
         let loader = || {
@@ -875,7 +875,7 @@ mod tests {
 
     #[test]
     fn test_signature_verifier_accepts_matching_signature() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let key = make_signing_key();
         write_pub_key(dir.path(), "official", &key);
 
@@ -892,7 +892,7 @@ mod tests {
 
     #[test]
     fn test_signature_verifier_rejects_tampered_bytes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let key = make_signing_key();
         write_pub_key(dir.path(), "official", &key);
         let verifier = SignatureVerifier::from_trust_root(dir.path()).unwrap();
@@ -908,7 +908,7 @@ mod tests {
 
     #[test]
     fn test_signature_verifier_rejects_unknown_signer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let trusted = make_signing_key();
         write_pub_key(dir.path(), "official", &trusted);
         let verifier = SignatureVerifier::from_trust_root(dir.path()).unwrap();
@@ -925,7 +925,7 @@ mod tests {
 
     #[test]
     fn test_signature_verifier_rejects_wrong_length_pubkey() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         // 31 bytes — invalid Ed25519 length.
         std::fs::write(
             dir.path().join("bad.pub"),
@@ -938,7 +938,7 @@ mod tests {
 
     #[test]
     fn test_signature_verifier_supports_multiple_keys() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let k1 = SigningKey::from_bytes(&[1u8; 32]);
         let k2 = SigningKey::from_bytes(&[2u8; 32]);
         write_pub_key(dir.path(), "publisher-a", &k1);
@@ -957,11 +957,11 @@ mod tests {
 
     #[test]
     fn test_loader_with_verifier_rejects_unsigned_plugin() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let wasm_path = dir.path().join("plugin.wasm");
         std::fs::write(&wasm_path, b"\x00asm\x01\x00\x00\x00body").unwrap();
 
-        let trust_dir = tempfile::tempdir().unwrap();
+        let trust_dir = crate::test_tmp::tempdir();
         let key = make_signing_key();
         write_pub_key(trust_dir.path(), "official", &key);
 
@@ -1050,7 +1050,7 @@ mod tests {
 
     #[test]
     fn test_loader_accepts_tar_gz_artefact_without_signature() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let wasm = fake_wasm(b"unsigned");
         let path = pack_tarball(dir.path(), "test-plugin", &wasm, None);
 
@@ -1066,7 +1066,7 @@ mod tests {
 
     #[test]
     fn test_loader_rejects_tar_gz_with_wrong_wasm_hash() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         // Build a tarball where manifest.wasm_sha256 doesn't match
         // the actual wasm bytes.
         let real_wasm = fake_wasm(b"real");
@@ -1110,7 +1110,7 @@ mod tests {
 
     #[test]
     fn test_loader_rejects_tar_gz_unknown_schema_major() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let wasm = fake_wasm(b"x");
         let manifest = serde_json::json!({
             "schema_version": "9.0",
@@ -1152,7 +1152,7 @@ mod tests {
 
     #[test]
     fn test_loader_tar_gz_signature_verifies_against_trust_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let key = make_signing_key();
         let wasm = fake_wasm(b"signed-body");
 
@@ -1165,7 +1165,7 @@ mod tests {
 
         let path = pack_tarball(dir.path(), "signed-plugin", &wasm, Some(&sig_b64));
 
-        let trust_dir = tempfile::tempdir().unwrap();
+        let trust_dir = crate::test_tmp::tempdir();
         write_pub_key(trust_dir.path(), "official", &key);
 
         let loader = PluginLoader::new()
@@ -1177,11 +1177,11 @@ mod tests {
 
     #[test]
     fn test_loader_tar_gz_rejects_missing_signature_when_trust_root_active() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let wasm = fake_wasm(b"unsigned");
         let path = pack_tarball(dir.path(), "p", &wasm, None);
 
-        let trust_dir = tempfile::tempdir().unwrap();
+        let trust_dir = crate::test_tmp::tempdir();
         let key = make_signing_key();
         write_pub_key(trust_dir.path(), "official", &key);
 

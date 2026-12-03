@@ -11,6 +11,8 @@
 # `lag-routing` feature).
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:?usage: ryw-test.sh <proxy-binary>}"
 CFG="$HERE/proxy-pg-ryw.toml"
 IMG="postgres:18.4-bookworm"
@@ -19,7 +21,7 @@ BUSER=bench; BPASS=benchpass; BDB=benchdb
 PRIMARY_ADDR="127.0.0.1:25433"
 STANDBY_ADDR="localhost:25433"
 
-OUT="${OUT:-/tmp/regress-ryw}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 LOG="$OUT/proxy.log"
 PASS=0; FAIL=0
 ok(){  PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s %s\n' "$1" "${2:-}"; }
@@ -28,8 +30,8 @@ bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s %s\n' "$1" "${2:-}"; }
 pP(){ docker run --rm --network host -e PGPASSWORD="$BPASS" "$IMG" \
         psql -h $PROXY_HOST -p $PROXY_PORT -U "$BUSER" -d "$BDB" "$@"; }
 
-cleanup(){ [ -n "${PROXYPID:-}" ] && kill "$PROXYPID" 2>/dev/null; wait "${PROXYPID:-}" 2>/dev/null; }
-trap cleanup EXIT
+cleanup(){ [ -n "${PROXYPID:-}" ] && kill "$PROXYPID" 2>/dev/null; wait "${PROXYPID:-}" 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 
 echo "== read-your-writes live test  bin=$BIN =="
 RUST_LOG="helios::routing=debug" NO_COLOR=1 "$BIN" --config "$CFG" >"$LOG" 2>&1 &

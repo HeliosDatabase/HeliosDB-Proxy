@@ -37,7 +37,7 @@ def error_code(reply):
 
 def run(args):
     out = args.output.resolve()
-    out.mkdir(parents=True, exist_ok=False)
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
     binary = args.binary.resolve()
     digest = h.binary_digest(binary)
     name = "proxy-tenant-2pc-" + secrets.token_hex(12)

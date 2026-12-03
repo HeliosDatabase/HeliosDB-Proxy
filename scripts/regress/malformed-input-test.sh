@@ -13,13 +13,15 @@
 # Usage:  BK=pg ./malformed-input-test.sh /path/to/heliosdb-proxy
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:?usage: malformed-input-test.sh <proxy-binary>}"
 CFG="$HERE/proxy-pg.toml"
 IMG="postgres:18.4-bookworm"
 PXHOST=127.0.0.1; PXPORT=6432; ADMIN=127.0.0.1:9099
 BUSER=bench; BPASS=benchpass; BDB=benchdb
 
-OUT="${OUT:-/tmp/regress-malformed}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 LOG="$OUT/proxy.log"
 PASS=0; FAIL=0
 ok(){  PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s %s\n' "$1" "${2:-}"; }
@@ -28,8 +30,8 @@ bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s %s\n' "$1" "${2:-}"; }
 pP(){ docker run --rm --network host -e PGPASSWORD="$BPASS" "$IMG" \
         psql -h $PXHOST -p $PXPORT -U "$BUSER" -d "$BDB" "$@"; }
 
-cleanup(){ [ -n "${PROXYPID:-}" ] && kill "$PROXYPID" 2>/dev/null; wait "${PROXYPID:-}" 2>/dev/null; }
-trap cleanup EXIT
+cleanup(){ [ -n "${PROXYPID:-}" ] && kill "$PROXYPID" 2>/dev/null; wait "${PROXYPID:-}" 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 
 echo "== malformed-input hardening  bin=$BIN =="
 RUST_LOG=warn NO_COLOR=1 "$BIN" --config "$CFG" >"$LOG" 2>&1 &

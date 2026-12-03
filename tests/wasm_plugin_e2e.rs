@@ -21,6 +21,9 @@
 
 #![cfg(feature = "wasm-plugins")]
 
+#[path = "common_tmp.rs"]
+mod common_tmp;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -287,7 +290,7 @@ fn proxy_loads_packed_tar_gz_artefact() {
     });
     let manifest_bytes = serde_json::to_vec(&manifest_json).unwrap();
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common_tmp::tempdir();
     let artefact_path = tmp.path().join("cost-governor.tar.gz");
     let f = std::fs::File::create(&artefact_path).unwrap();
     let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());

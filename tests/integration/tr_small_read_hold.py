@@ -25,7 +25,6 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -73,9 +72,8 @@ READ = ("SELECT g, repeat('x', 1000), CASE WHEN g = 100 THEN pg_sleep(4) END "
 
 def run_case(binary, hold):
     report = {"case": "held" if hold else "streamed", "hold_bytes": hold}
-    with tempfile.TemporaryDirectory(prefix="proxy-tr09-") as temp:
-        temp = pathlib.Path(temp)
-        extra = 'tr_read_functions = ["pg_sleep"]\n'
+    with wire.private_tempdir() as temp:
+        extra = 'tr_read_functions = ["pg_sleep", "repeat", "generate_series"]\n'
         proc, log, client = tr08.start_proxy(binary, temp, tr08.PG_ADDRESS[1], mode="select",
                                              top=extra, limits=f"tr_buffer_small_reads_bytes = {hold}\n")
         try:

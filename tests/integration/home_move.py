@@ -35,7 +35,6 @@ import json
 import pathlib
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
@@ -192,8 +191,7 @@ def main():
                               ("mirrored", OFFLOAD, case_mirrored)]:
             lead(authority, OLD, NEW, pg_port)
             report = {"case": case}
-            with tempfile.TemporaryDirectory(prefix="proxy-home-") as temp:
-                temp = pathlib.Path(temp)
+            with wire.private_tempdir() as temp:
                 proc, log, admin, client = start_proxy(args.binary, temp, pg_port, authority, lb)
                 time.sleep(2.5)  # both nodes pass their health check
 

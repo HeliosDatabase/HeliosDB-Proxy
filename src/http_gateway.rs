@@ -16,12 +16,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
 
 use crate::backend::client::QueryResult;
 use crate::backend::types::TextValue;
-use crate::backend::{tls::default_client_config, BackendConfig, ParamValue, TlsMode};
+use crate::backend::{BackendConfig, ParamValue};
 use crate::config::HttpGatewayConfig;
 use crate::gateway_policy::{GatewayPolicy, GatewayTenant, RequestIdentity, SharedGatewayPolicy};
 use crate::gateway_pool::{statement_is_session_neutral, SharedBackendPool};
@@ -47,38 +48,97 @@ pub(crate) struct HttpSqlCache {
     /// `[cache]` table exclusions, as the relay applies them.
     #[cfg(feature = "query-cache")]
     pub(crate) table_exclusions: Option<Arc<crate::sql_text::TableExclusions>>,
+    /// Optional pre-built [`crate::gateway_cache::GatewayResultCache`] for the
+    /// default backend role.
+    #[cfg(feature = "query-cache")]
+    pub(crate) gateway_cache: Option<crate::gateway_cache::GatewayResultCache>,
+    /// Optional `PX-F05` catalog dependency resolver (`[cache] dependency_resolution = "catalog"`).
+    #[cfg(feature = "query-cache")]
+    pub(crate) dep_resolver: Option<Arc<crate::gateway_cache::GatewayDepCache>>,
 }
 
 #[cfg(feature = "query-cache")]
 impl HttpSqlCache {
-    /// Whether the shared result cache may answer or store `sql` (the final
-    /// statement, after the rewrite rules and the tenant filter): the
-    /// relay's refusals (system catalogs, time-travel and ambiguous text,
-    /// excluded tables), a read with no volatile or unknown call that leaves
-    /// the session as it was, and either the operator's read-effects
-    /// contract or a literal scalar read.
+    pub(crate) fn rules(&self) -> crate::gateway_cache::CacheRules {
+        crate::gateway_cache::CacheRules::new(
+            self.volatile_scan.clone().unwrap_or_else(|| {
+                Arc::new(crate::sql_text::VolatileScan::new(
+                    std::iter::empty::<&str>(),
+                ))
+            }),
+            self.table_exclusions.clone(),
+            self.trust_backend_read_effects,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn may_cache(&self, sql: &str) -> bool {
-        crate::sql_text::cache_refusal(sql, self.table_exclusions.as_deref()).is_none()
-            && crate::server::ProxyServer::is_cacheable_read_sql_with(
-                sql,
-                self.volatile_scan
-                    .as_deref()
-                    .unwrap_or_else(|| crate::sql_text::VolatileScan::builtin()),
+        self.rules().verdict(sql).is_ok()
+    }
+
+    pub(crate) fn build_default(&mut self, cfg: &HttpGatewayConfig) {
+        if !cfg.cache_enabled {
+            self.gateway_cache = None;
+            return;
+        }
+        if let Some(qc) = &self.cache {
+            self.gateway_cache = Some(
+                crate::gateway_cache::GatewayResultCache::new(
+                    crate::gateway_policy::GatewayKind::Http,
+                    qc.clone(),
+                    self.rules(),
+                    (
+                        &cfg.backend_host,
+                        cfg.backend_port,
+                        &cfg.backend_user,
+                        cfg.backend_database.as_deref(),
+                    ),
+                )
+                .with_dependency_resolver(self.dep_resolver.clone()),
+            );
+        }
+    }
+
+    fn for_role(
+        &self,
+        cfg: &HttpGatewayConfig,
+        backend_role: &str,
+    ) -> Option<crate::gateway_cache::GatewayResultCache> {
+        if !cfg.cache_enabled {
+            return None;
+        }
+        if backend_role == cfg.backend_user {
+            if let Some(gc) = &self.gateway_cache {
+                return Some(gc.clone());
+            }
+        }
+        let qc = self.cache.as_ref()?;
+        Some(
+            crate::gateway_cache::GatewayResultCache::new(
+                crate::gateway_policy::GatewayKind::Http,
+                qc.clone(),
+                self.rules(),
+                (
+                    &cfg.backend_host,
+                    cfg.backend_port,
+                    backend_role,
+                    cfg.backend_database.as_deref(),
+                ),
             )
-            && matches!(
-                crate::replay_sql::all_calls_satisfy(sql, |_| false),
-                Ok(true)
-            )
-            && statement_is_session_neutral(sql)
-            && (self.trust_backend_read_effects || crate::replay_sql::literal_scalar_select(sql))
+            .with_dependency_resolver(self.dep_resolver.clone()),
+        )
     }
 }
 
 struct HttpSqlRequest<'a> {
+    peer: Option<std::net::IpAddr>,
+    user: &'a str,
+    backend_auth: Option<&'a (String, String)>,
     tenant: Option<&'a GatewayTenant>,
     sql: &'a str,
     params: &'a [ParamValue],
     array_mode: bool,
+    min_lsn: Option<u64>,
 }
 
 pub struct HttpGateway {
@@ -137,6 +197,16 @@ impl HttpGateway {
         self
     }
 
+    /// Attach `PX-F05` catalog dependency resolution (`views`, `RLS`, `partitions`).
+    #[cfg(feature = "query-cache")]
+    pub fn with_dependency_resolver(
+        mut self,
+        resolver: Option<Arc<crate::gateway_cache::GatewayDepCache>>,
+    ) -> Self {
+        self.sql_cache.dep_resolver = resolver;
+        self
+    }
+
     /// Apply the PG-wire request policies (rate limit, rewrite, circuit
     /// breaker) to this gateway's requests (H-06).
     pub fn with_policy(mut self, policy: SharedGatewayPolicy) -> Self {
@@ -145,26 +215,35 @@ impl HttpGateway {
     }
 
     pub async fn run(self) -> Result<()> {
-        let listener = TcpListener::bind(&self.config.listen_address)
-            .await
-            .map_err(|e| {
-                ProxyError::Network(format!(
-                    "HTTP gateway bind {}: {}",
-                    self.config.listen_address, e
-                ))
-            })?;
-        tracing::info!(addr = %self.config.listen_address, "HTTP SQL gateway listening");
+        let listener = crate::server::bind_reuseport(&self.config.listen_address).map_err(|e| {
+            ProxyError::Network(format!(
+                "HTTP gateway bind {}: {}",
+                self.config.listen_address, e
+            ))
+        })?;
+        tracing::info!(
+            addr = %self.config.listen_address,
+            tls = self.config.use_proxy_tls,
+            "HTTP SQL gateway listening (SO_REUSEPORT)"
+        );
         // Admission cap (H-06 `max_concurrent_requests`): the
         // `(max_concurrent_requests + 1)`-th concurrent request is rejected
         // with 503 + `Retry-After` instead of queuing forever.
         let admission = Arc::new(tokio::sync::Semaphore::new(
             self.config.max_concurrent_requests,
         ));
+        #[cfg(feature = "query-cache")]
+        let sql_cache = {
+            let mut sc = self.sql_cache;
+            sc.build_default(&self.config);
+            sc
+        };
+        #[cfg(not(feature = "query-cache"))]
+        let sql_cache = self.sql_cache;
         let drain = self.drain.clone();
         let cfg = Arc::new(self.config);
         let pool = self.pool.clone();
         let policy = self.policy.clone();
-        let sql_cache = self.sql_cache.clone();
         loop {
             let accepted = tokio::select! {
                 biased;
@@ -199,7 +278,7 @@ impl HttpGateway {
     }
 
     pub(crate) async fn handle(
-        mut stream: tokio::net::TcpStream,
+        stream: tokio::net::TcpStream,
         peer: std::net::SocketAddr,
         cfg: Arc<HttpGatewayConfig>,
         pool: SharedBackendPool,
@@ -208,7 +287,9 @@ impl HttpGateway {
         sql_cache: HttpSqlCache,
     ) -> Result<()> {
         use crate::http_util;
-        let (reader, mut writer) = stream.split();
+        let client_stream =
+            http_util::accept_gateway_stream(stream, cfg.use_proxy_tls, &policy).await?;
+        let (reader, mut writer) = tokio::io::split(client_stream);
         let mut reader = BufReader::new(reader);
 
         // Bounded request read: overall deadline + header count/byte caps.
@@ -224,29 +305,72 @@ impl HttpGateway {
         if method == "GET" && (path == "/health" || path == "/") {
             return Self::respond(&mut writer, 200, &json!({"status":"ok"})).await;
         }
-        // Constant-time Bearer check (no `==` short-circuit oracle; no per-request
-        // format! of the expected token).
-        let authorized = match cfg.auth_token.as_ref() {
-            None => true,
-            Some(tok) => head
-                .header("authorization")
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .map(|got| http_util::constant_time_eq_str(got, tok))
-                .unwrap_or(false),
-        };
-        if !authorized {
-            return Self::respond(&mut writer, 401, &json!({"error":"unauthorized"})).await;
-        }
-        // H-06: the tenant this request acts for, when `tenant_header` is set.
-        let tenant = match policy.request_tenant(|name| head.header(name)) {
-            Ok(t) => t,
-            Err(denied) => {
-                return Self::respond(
-                    &mut writer,
-                    denied.http_status(),
-                    &json!({"error": denied.to_string()}),
-                )
+        let (effective_user, backend_auth, tenant) = if cfg.use_proxy_auth {
+            match policy
+                .authenticate_http(&head.headers, Some(peer.ip()), &cfg.tenant_header)
                 .await
+            {
+                Ok((auth, resolved_tenant)) => (
+                    auth.user_id,
+                    Some((auth.role, auth.password)),
+                    resolved_tenant,
+                ),
+                Err(crate::gateway_policy::GatewayHttpAuthError::Unauthorized) => {
+                    return Self::respond(&mut writer, 401, &json!({"error":"unauthorized"})).await;
+                }
+                Err(crate::gateway_policy::GatewayHttpAuthError::Forbidden(msg)) => {
+                    return Self::respond(&mut writer, 403, &json!({"error": msg})).await;
+                }
+                Err(crate::gateway_policy::GatewayHttpAuthError::Unavailable(msg)) => {
+                    return Self::respond(&mut writer, 503, &json!({"error": msg})).await;
+                }
+            }
+        } else {
+            // Constant-time Bearer check (no `==` short-circuit oracle; no per-request
+            // format! of the expected token).
+            let authorized = match cfg.auth_token.as_ref() {
+                None => true,
+                Some(tok) => head
+                    .header("authorization")
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .map(|got| http_util::constant_time_eq_str(got, tok))
+                    .unwrap_or(false),
+            };
+            if !authorized {
+                policy.record_auth_outcome("", Some(peer.ip()), false);
+                return Self::respond(&mut writer, 401, &json!({"error":"unauthorized"})).await;
+            }
+            // H-06: the tenant this request acts for, when `tenant_header` is set.
+            let tenant = match policy.request_tenant(|name| head.header(name)) {
+                Ok(t) => t,
+                Err(denied) => {
+                    return Self::respond(
+                        &mut writer,
+                        denied.http_status(),
+                        &json!({"error": denied.to_string()}),
+                    )
+                    .await
+                }
+            };
+            (cfg.backend_user.clone(), None, tenant)
+        };
+        if let Err(denied) = policy.check_hba(
+            cfg.enforce_hba,
+            Some(peer.ip()),
+            &effective_user,
+            cfg.backend_database.as_deref(),
+        ) {
+            return Self::respond(
+                &mut writer,
+                denied.http_status(),
+                &json!({"error": denied.to_string()}),
+            )
+            .await;
+        }
+        let min_lsn = match policy.request_min_lsn(|name| head.header(name)) {
+            Ok(v) => v,
+            Err(err) => {
+                return Self::respond(&mut writer, 400, &json!({"error": err.to_string()})).await
             }
         };
         if method != "POST" {
@@ -295,19 +419,44 @@ impl HttpGateway {
             Ok(p) => p,
             Err(_) => return Self::respond_busy(&mut writer).await,
         };
+        if let Err(denied) = policy
+            .await_switchover(sql, false, Duration::from_millis(cfg.query_timeout_ms))
+            .await
+        {
+            let retry_after = format!(
+                "Retry-After: {}\r\n",
+                crate::http_util::GATEWAY_BUSY_RETRY_AFTER_SECS
+            );
+            return Self::respond_with_extra_headers(
+                &mut writer,
+                denied.http_status(),
+                &json!({"error": denied.to_string()}),
+                &retry_after,
+            )
+            .await;
+        }
         // H-06: the PG-wire rate limit and circuit breaker apply here too.
         let who = RequestIdentity {
             peer: Some(peer.ip()),
-            user: &cfg.backend_user,
+            user: &effective_user,
             database: cfg.backend_database.as_deref(),
+            tenant: tenant.as_ref(),
+            sql: Some(sql),
         };
         let node = format!("{}:{}", cfg.backend_host, cfg.backend_port);
+        let _rate_guard = match policy.admit_request_guarded(who).await {
+            Ok(guard) => guard,
+            Err(denied) => {
+                return Self::respond(
+                    &mut writer,
+                    denied.http_status(),
+                    &json!({"error": denied.to_string()}),
+                )
+                .await;
+            }
+        };
         // Held for the request: a half-open circuit's probe slot.
-        let _node_admission = match policy
-            .admit_request(who)
-            .await
-            .and_then(|()| policy.check_node(&node))
-        {
+        let _node_admission = match policy.check_node(&node) {
             Ok(admission) => admission,
             Err(denied) => {
                 return Self::respond(
@@ -332,26 +481,50 @@ impl HttpGateway {
                 .await
             }
         };
-        match Self::run_sql(
+        policy.observe_sql(sql, tenant.as_ref());
+        let (result, outcome) = Self::run_sql(
             &cfg,
             &pool,
             &policy,
             HttpSqlRequest {
+                peer: Some(peer.ip()),
+                user: &effective_user,
+                backend_auth: backend_auth.as_ref(),
                 tenant: tenant.as_ref(),
                 sql,
                 params: &params,
                 array_mode,
+                min_lsn,
             },
             &sql_cache,
         )
-        .await
-        {
-            Ok(body) => Self::respond(&mut writer, 200, &body).await,
+        .await;
+        let cache_header = outcome
+            .map(|o| format!("X-Helios-Cache: {}\r\n", o.as_str()))
+            .unwrap_or_default();
+        match result {
+            Ok(body) => {
+                let mut extra = cache_header;
+                extra.push_str(&policy.commit_lsn_extra_header());
+                Self::respond_with_extra_headers(&mut writer, 200, &body, &extra).await
+            }
             Err(SqlError::TooLarge(msg)) => {
-                Self::respond(&mut writer, 413, &json!({ "error": msg })).await
+                Self::respond_with_extra_headers(
+                    &mut writer,
+                    413,
+                    &json!({ "error": msg }),
+                    &cache_header,
+                )
+                .await
             }
             Err(SqlError::Failed(e)) => {
-                Self::respond(&mut writer, 400, &json!({ "error": e })).await
+                Self::respond_with_extra_headers(
+                    &mut writer,
+                    400,
+                    &json!({ "error": e }),
+                    &cache_header,
+                )
+                .await
             }
         }
     }
@@ -362,60 +535,128 @@ impl HttpGateway {
         policy: &GatewayPolicy,
         request: HttpSqlRequest<'_>,
         _sql_cache: &HttpSqlCache,
-    ) -> std::result::Result<Value, SqlError> {
+    ) -> (
+        std::result::Result<Value, SqlError>,
+        Option<crate::gateway_cache::CacheOutcome>,
+    ) {
         let HttpSqlRequest {
+            peer,
+            user,
+            backend_auth,
             tenant,
             sql,
             params,
             array_mode,
+            min_lsn,
         } = request;
         let rewritten = policy.rewrite(sql);
-        let filtered = policy
-            .tenant_sql(&rewritten, tenant)
-            .map_err(|denied| SqlError::Failed(denied.to_string()))?;
+        let filtered = match policy.tenant_sql(&rewritten, tenant) {
+            Ok(f) => f,
+            Err(denied) => {
+                #[cfg(feature = "query-cache")]
+                let outcome = {
+                    let backend_role = backend_auth
+                        .map(|(role, _)| role.as_str())
+                        .unwrap_or(cfg.backend_user.as_str());
+                    _sql_cache.for_role(cfg, backend_role).map(|_| {
+                        crate::gateway_cache::record(
+                            crate::gateway_policy::GatewayKind::Http,
+                            crate::gateway_cache::CacheOutcome::Bypass,
+                        );
+                        crate::gateway_cache::CacheOutcome::Bypass
+                    })
+                };
+                #[cfg(not(feature = "query-cache"))]
+                let outcome = None;
+                return (Err(SqlError::Failed(denied.to_string())), outcome);
+            }
+        };
         let sql = filtered.as_ref();
         #[cfg(feature = "query-cache")]
-        let cache_prep = if let Some(cache) = _sql_cache
-            .cache
-            .as_ref()
-            .filter(|_| _sql_cache.may_cache(sql))
-        {
-            let context = crate::cache::CacheContext {
-                database: cfg.backend_database.clone().unwrap_or_default(),
-                user: Some(cfg.backend_user.clone()),
-                branch: None,
-                connection_id: None,
-            };
-            let namespace = http_cache_namespace(cfg, tenant, params, array_mode);
-            let (lookup, prep) = cache.get_scoped(sql, None, &context, &namespace).await;
-            if let crate::cache::CacheLookup::Hit { result, .. } = lookup {
-                let body = serde_json::from_slice(&result.data).map_err(|error| {
-                    SqlError::Failed(format!("cached HTTP result is invalid JSON: {error}"))
-                })?;
-                return Ok(body);
+        let (gw_cache, mut cache_ticket, cache_outcome) = {
+            let backend_role = backend_auth
+                .map(|(role, _)| role.as_str())
+                .unwrap_or(cfg.backend_user.as_str());
+            match _sql_cache.for_role(cfg, backend_role) {
+                None => (None, None, None),
+                Some(gw_cache) if min_lsn.is_some() => {
+                    crate::gateway_cache::record(
+                        crate::gateway_policy::GatewayKind::Http,
+                        crate::gateway_cache::CacheOutcome::Bypass,
+                    );
+                    (
+                        Some(gw_cache),
+                        None,
+                        Some(crate::gateway_cache::CacheOutcome::Bypass),
+                    )
+                }
+                Some(gw_cache) => {
+                    let shape: &[u8] = if array_mode { b"array" } else { b"object" };
+                    let key = crate::gateway_cache::GatewayKey {
+                        principal: Some(user),
+                        tenant: tenant.map(|t| t.0.as_str()),
+                        params,
+                        shape,
+                    };
+                    match gw_cache.lookup(sql, &key).await {
+                        crate::gateway_cache::GatewayLookup::Hit { data, .. } => {
+                            let body = serde_json::from_slice(&data).map_err(|error| {
+                                SqlError::Failed(format!(
+                                    "cached HTTP result is invalid JSON: {error}"
+                                ))
+                            });
+                            return (body, Some(crate::gateway_cache::CacheOutcome::Hit));
+                        }
+                        crate::gateway_cache::GatewayLookup::Miss(ticket) => (
+                            Some(gw_cache),
+                            Some(ticket),
+                            Some(crate::gateway_cache::CacheOutcome::Miss),
+                        ),
+                        crate::gateway_cache::GatewayLookup::Bypass(_) => (
+                            Some(gw_cache),
+                            None,
+                            Some(crate::gateway_cache::CacheOutcome::Bypass),
+                        ),
+                    }
+                }
             }
-            Some((context, prep))
-        } else {
+        };
+        #[cfg(not(feature = "query-cache"))]
+        let cache_outcome: Option<crate::gateway_cache::CacheOutcome> = {
+            let _ = min_lsn;
             None
         };
         let node = format!("{}:{}", cfg.backend_host, cfg.backend_port);
+        let (buser, bpassword) = match backend_auth {
+            Some((role, pwd)) => (role.clone(), Some(pwd.clone())),
+            None => (cfg.backend_user.clone(), cfg.backend_password.clone()),
+        };
+        let (tls_mode, tls_config) = policy.backend_tls();
         let bcfg = BackendConfig {
             host: cfg.backend_host.clone(),
             port: cfg.backend_port,
-            user: cfg.backend_user.clone(),
-            password: cfg.backend_password.clone(),
+            user: buser,
+            password: bpassword,
             database: cfg.backend_database.clone(),
             application_name: Some("heliosproxy-http".to_string()),
-            tls_mode: TlsMode::Disable,
+            tls_mode,
             connect_timeout: Duration::from_secs(5),
             query_timeout: Duration::from_millis(cfg.query_timeout_ms),
-            tls_config: default_client_config(),
+            tls_config,
         };
         let mut client = match pool.acquire(&bcfg).await {
             Ok(c) => c,
             Err(e) => {
+                #[cfg(feature = "query-cache")]
+                if let (Some(gc), Some(mut t)) = (gw_cache.as_ref(), cache_ticket.take()) {
+                    let _ = gc;
+                    let _ = &mut t;
+                }
                 policy.record(&node, false, &e.to_string());
-                return Err(SqlError::Failed(format!("backend connect: {}", e)));
+                return (
+                    Err(SqlError::Failed(format!("backend connect: {}", e))),
+                    cache_outcome,
+                );
             }
         };
         #[cfg(feature = "query-cache")]
@@ -424,11 +665,17 @@ impl HttpGateway {
             .get("server_version")
             .is_some_and(|version| version.contains("HeliosDB"))
         {
-            if let Some(cache) = _sql_cache.cache.as_ref() {
+            if let Some(gc) = gw_cache.as_ref() {
+                gc.note_heliosdb_backend();
+            } else if let Some(cache) = _sql_cache.cache.as_ref() {
                 cache.note_heliosdb_backend();
             }
         }
-        policy.record(&node, true, "");
+        #[cfg(feature = "query-cache")]
+        if let (Some(gc), Some(ticket)) = (gw_cache.as_ref(), cache_ticket.as_mut()) {
+            gc.resolve_miss_dependencies(&mut client, ticket).await;
+        }
+        let started = policy.has_analytics().then(std::time::Instant::now);
         // Bounded reads: a result past `max_result_rows` / `max_result_bytes`
         // is drained (the connection stays in sync) and then refused.
         let res = if params.is_empty() {
@@ -447,6 +694,19 @@ impl HttpGateway {
             .await;
         match res {
             Ok(bounded) => {
+                policy.record(&node, true, "");
+                if let Some(started) = started {
+                    policy.record_analytics(crate::gateway_policy::GatewayAnalyticsSample {
+                        sql,
+                        node: &node,
+                        user,
+                        database: cfg.backend_database.as_deref().unwrap_or(""),
+                        peer,
+                        duration: started.elapsed(),
+                        rows: bounded.result.rows.len() as u64,
+                        error: None,
+                    });
+                }
                 // H-06: reuse the authenticated connection only when the
                 // statement left no session state behind.
                 if statement_is_session_neutral(sql) {
@@ -458,46 +718,67 @@ impl HttpGateway {
                     crate::gateway_policy::note_result_refused(
                         crate::gateway_policy::ResultGateway::Http,
                     );
-                    return Err(SqlError::TooLarge(
-                        crate::gateway_policy::result_cap_message(
-                            "http_gateway",
-                            bounded.truncation,
-                            cfg.max_result_rows,
-                            cfg.max_result_bytes,
-                        ),
-                    ));
+                    return (
+                        Err(SqlError::TooLarge(
+                            crate::gateway_policy::result_cap_message(
+                                "http_gateway",
+                                bounded.truncation,
+                                cfg.max_result_rows,
+                                cfg.max_result_bytes,
+                            ),
+                        )),
+                        cache_outcome,
+                    );
                 }
                 let body = neon_result(&bounded.result, array_mode);
                 #[cfg(feature = "query-cache")]
-                if let (Some(cache), Some((context, prep))) =
-                    (_sql_cache.cache.as_ref(), cache_prep)
-                {
-                    if prep.storable() {
-                        if let Ok(data) = serde_json::to_vec(&body) {
-                            cache
-                                .put_prepared(
-                                    sql,
-                                    &context,
-                                    &prep,
-                                    bytes::Bytes::from(data),
-                                    bounded.result.rows.len(),
-                                    Duration::ZERO,
-                                )
-                                .await;
-                        }
+                if let (Some(gc), Some(ticket)) = (gw_cache.as_ref(), cache_ticket) {
+                    if let Ok(data) = serde_json::to_vec(&body) {
+                        gc.store(
+                            sql,
+                            ticket,
+                            bytes::Bytes::from(data),
+                            bounded.result.rows.len(),
+                        )
+                        .await;
                     }
                 }
-                Ok(body)
+                (Ok(body), cache_outcome)
             }
             Err(e) => {
+                let sqlstate = client.last_error_sqlstate().map(str::to_string);
+                let backend_fault = matches!(&e, crate::backend::BackendError::Closed)
+                    || matches!(
+                        &e,
+                        crate::backend::BackendError::Io(io_err)
+                            if io_err.kind() != std::io::ErrorKind::TimedOut
+                    );
+                if backend_fault {
+                    policy.record(&node, false, &e.to_string());
+                } else {
+                    policy.record(&node, true, sqlstate.as_deref().unwrap_or(""));
+                }
+                if let Some(started) = started {
+                    let err_text = sqlstate.unwrap_or_else(|| e.to_string());
+                    policy.record_analytics(crate::gateway_policy::GatewayAnalyticsSample {
+                        sql,
+                        node: &node,
+                        user,
+                        database: cfg.backend_database.as_deref().unwrap_or(""),
+                        peer,
+                        duration: started.elapsed(),
+                        rows: 0,
+                        error: Some(&err_text),
+                    });
+                }
                 pool.discard(client);
-                Err(SqlError::Failed(format!("{}", e)))
+                (Err(SqlError::Failed(format!("{}", e))), cache_outcome)
             }
         }
     }
 
-    async fn respond(
-        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+    async fn respond<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
         status: u16,
         body: &Value,
     ) -> Result<()> {
@@ -507,7 +788,7 @@ impl HttpGateway {
     /// Admission-cap rejection (H-06 `max_concurrent_requests`): 503 +
     /// `Retry-After`, telling the client this is transient load-shedding,
     /// not a permanent error.
-    async fn respond_busy(writer: &mut tokio::net::tcp::WriteHalf<'_>) -> Result<()> {
+    async fn respond_busy<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W) -> Result<()> {
         let body = json!({"error":"too many concurrent /sql requests"});
         let retry_after = format!(
             "Retry-After: {}\r\n",
@@ -516,36 +797,19 @@ impl HttpGateway {
         Self::respond_with_extra_headers(writer, 503, &body, &retry_after).await
     }
 
-    async fn respond_with_extra_headers(
-        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+    async fn respond_with_extra_headers<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
         status: u16,
         body: &Value,
         extra_headers: &str,
     ) -> Result<()> {
         let payload = serde_json::to_vec(body).unwrap_or_default();
-        let status_text = match status {
-            200 => "OK",
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            405 => "Method Not Allowed",
-            413 => "Payload Too Large",
-            429 => "Too Many Requests",
-            503 => "Service Unavailable",
-            _ => "Error",
-        };
+        let status_text = crate::http_util::reason_phrase(status);
         let head = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
             status, status_text, payload.len(), extra_headers,
         );
-        writer
-            .write_all(head.as_bytes())
-            .await
-            .map_err(|e| ProxyError::Network(format!("write: {}", e)))?;
-        writer
-            .write_all(&payload)
-            .await
-            .map_err(|e| ProxyError::Network(format!("write: {}", e)))?;
-        Ok(())
+        crate::http_util::write_response_bounded(writer, head.as_bytes(), &payload, "write").await
     }
 }
 
@@ -572,9 +836,10 @@ fn parse_params(v: Option<&Value>) -> Vec<ParamValue> {
     }
 }
 
-#[cfg(feature = "query-cache")]
+#[cfg(all(test, feature = "query-cache"))]
 fn http_cache_namespace(
     cfg: &HttpGatewayConfig,
+    backend_role: &str,
     tenant: Option<&GatewayTenant>,
     params: &[ParamValue],
     array_mode: bool,
@@ -590,7 +855,7 @@ fn http_cache_namespace(
     hasher.update(b"heliosdb-proxy-http-sql-cache-v1");
     field(&mut hasher, cfg.backend_host.as_bytes());
     hasher.update(cfg.backend_port.to_be_bytes());
-    field(&mut hasher, cfg.backend_user.as_bytes());
+    field(&mut hasher, backend_role.as_bytes());
     field(
         &mut hasher,
         cfg.backend_database.as_deref().unwrap_or("").as_bytes(),
@@ -728,12 +993,28 @@ mod tests {
         let cfg = HttpGatewayConfig::default();
         let int_param = [ParamValue::Int(1)];
         let text_param = [ParamValue::Text("1".into())];
-        let base = http_cache_namespace(&cfg, None, &int_param, false);
-        assert_ne!(base, http_cache_namespace(&cfg, None, &text_param, false));
-        assert_ne!(base, http_cache_namespace(&cfg, None, &int_param, true));
+        let base = http_cache_namespace(&cfg, &cfg.backend_user, None, &int_param, false);
         assert_ne!(
             base,
-            http_cache_namespace(&cfg, Some(&GatewayTenant("acme".into())), &int_param, false)
+            http_cache_namespace(&cfg, &cfg.backend_user, None, &text_param, false)
+        );
+        assert_ne!(
+            base,
+            http_cache_namespace(&cfg, &cfg.backend_user, None, &int_param, true)
+        );
+        assert_ne!(
+            base,
+            http_cache_namespace(&cfg, "other_role", None, &int_param, false)
+        );
+        assert_ne!(
+            base,
+            http_cache_namespace(
+                &cfg,
+                &cfg.backend_user,
+                Some(&GatewayTenant("acme".into())),
+                &int_param,
+                false
+            )
         );
     }
 
@@ -1208,5 +1489,40 @@ mod tests {
             1,
             "connection reused"
         );
+    }
+
+    #[tokio::test]
+    async fn run_binds_with_so_reuseport_for_binary_handoff() {
+        let probe = crate::server::bind_reuseport("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        let cfg = HttpGatewayConfig {
+            listen_address: addr.clone(),
+            ..HttpGatewayConfig::default()
+        };
+        let pool: SharedBackendPool = Arc::new(crate::gateway_pool::BackendClientPool::new(0));
+        let drain1 = crate::gateway_drain::GatewayDrain::new();
+        let drain2 = crate::gateway_drain::GatewayDrain::new();
+        drop(probe);
+
+        let gw1 = tokio::spawn(
+            HttpGateway::new(cfg.clone(), pool.clone())
+                .with_drain(drain1.clone())
+                .run(),
+        );
+        let gw2 = tokio::spawn(HttpGateway::new(cfg, pool).with_drain(drain2.clone()).run());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !gw1.is_finished(),
+            "first HTTP gateway listener stays bound"
+        );
+        assert!(
+            !gw2.is_finished(),
+            "second HTTP gateway listener binds same port via SO_REUSEPORT"
+        );
+
+        drain1.close();
+        drain2.close();
+        gw1.await.unwrap().unwrap();
+        gw2.await.unwrap().unwrap();
     }
 }

@@ -106,7 +106,7 @@ Sources: [1] [PgBouncer features](https://www.pgbouncer.org/features.html) · [2
 
 ## Status & guarantees
 
-**Verification status (2026-11-18, 3.0.0):** the [September 2026 audit](docs/internal/audit-2026-09/README.md)
+**Verification status:** the [September 2026 audit](docs/internal/audit-2026-09/README.md)
 found reproducible Transaction Replay safety defects; all of them are fixed as of
 1.7.0, verified against live PostgreSQL, and replay now checks its own work — a
 replayed statement whose results diverge from what the client already saw is rolled
@@ -120,25 +120,34 @@ replay bytes, adds an opt-in semantic cache tier, table exclusions and per-table
 keys the caches so that statements returning different rows never share an entry. 3.0.0
 runs plugin hooks, rewrite rules and the tenant filter on the extended protocol, drains on
 SIGTERM and SIGINT, loads signed plugin artefacts with hot reload, routes sessions to branch
-databases, and caches extended-protocol reads; it changes some defaults and the library API
-(see the [3.0.0 release notes](docs/releases/3.0.0.md)). The query cache stays opt-in and
-conservative: entries are keyed by every startup parameter and by the backend's effective
-settings (`SHOW ALL`, proved per connection for `[cache] proof_ttl_ms`), a session that
-writes or runs `SET`, `SET ROLE` or another statement that may change its execution context
-stops using the cache, and without `[cache] trust_backend_read_effects = true` only literal
-scalar `SELECT`s are cached. Dependencies hidden in views, functions and row-level security
-policies are not resolved to base tables (declare them with the `cache_tables` hint); see
-[docs/configuration.md](docs/configuration.md#query-cache-cache). The audit also records
-advertised library capabilities that are not wired into the daemon. Consult it and the
-[prioritized improvement backlog](docs/internal/audit-2026-09/IMPROVEMENTS.md) when
-evaluating HA, replay, or distributed deployment guarantees.
+databases, and caches extended-protocol reads ([3.0.0 release notes](docs/releases/3.0.0.md)).
+3.1.0 wires all `[pool]` / `[pool_mode]` bounds and adds schema, database and branch tenant
+isolation with per-tenant pools ([3.1.0 release notes](docs/releases/3.1.0.md)). 3.2.0 adds
+catalog-backed cache dependency resolution (views, RLS policies, partitions), single-flight
+miss coalescing, the `[switchover]` hold gate and opt-in `[batch]` `INSERT` coalescing,
+zero-trust `[auth]` modes (`jwt`, `oauth`, `api_key`, `ldap`, `cert`) with outbound backend
+TLS, tenant/cost/priority rate limiting, adaptive circuit breakers, slow-query/N+1/intent
+analytics endpoints, catalog-driven schema and vector routing, GraphQL introspection and
+mutations, causal LSN read-your-writes, transaction-mode session-GUC multiplexing,
+`EXPLAIN (HELIOS)`, and `heliosdb-proxy check` ([3.2.0 release notes](docs/releases/3.2.0.md)).
+
+The query cache stays opt-in and conservative: entries are keyed by every startup parameter
+and by the backend's effective settings (`SHOW ALL`, proved per connection for
+`[cache] proof_ttl_ms`), a session that writes or runs `SET`, `SET ROLE` or another
+statement that may change its execution context stops using the cache, and without
+`[cache] trust_backend_read_effects = true` only literal scalar `SELECT`s are cached. With
+`trust_backend_read_effects = true`, `[cache] dependency_resolution` defaults to `"catalog"`,
+walking `pg_rewrite`, `pg_depend`, `pg_policy` and `pg_inherits` so base-table writes
+invalidate cached view, RLS and partition reads (backends that cannot run the catalog query
+bypass caching by default; function bodies and triggers still require `cache_tables` or
+`invalidation_source = "logical"`). See [docs/configuration.md](docs/configuration.md#query-cache-cache).
 
 Plainly:
 
 - **Database promotion and fencing require an external HA manager.** The daemon tracks the primary; `[ha] auto_failover` is rejected at startup. The opt-in `[auto_promote]` section (off by default) can promote a standby from a single proxy, but it is not a quorum: it does not stop a second proxy or operator from also promoting, so it is no substitute for Patroni ([docs/configuration.md](docs/configuration.md)).
 - **Transaction Replay is bounded.** Unknown `COMMIT` outcomes, snapshot-pinned (`SERIALIZABLE` / `REPEATABLE READ`) transactions, and diverging replays are never silently continued. Cursors, temp tables, `PREPARE`d statements, `LISTEN` and advisory locks are not migrated: a session holding them is ended with `08006` at a failover rather than continued without them. Details: [docs/transaction-replay.md](docs/transaction-replay.md).
 - **No zero-RPO claim.** A healthy tracked primary says nothing about asynchronous replica lag; use synchronous replication if you need that.
-- **Some modules are library-only** (for example Session Migration, Cursor Restore, Failover Controller primitives, `distribcache`, the JWT/OAuth/API-key/LDAP auth modules); the module tables below mark which. The [3.0.0 release notes](docs/releases/3.0.0.md#not-in-300-planned) list what is planned for later 3.x releases and what is longer term.
+- **Some modules are library-only** (specifically Failover Controller primitives, Session Migration, Cursor Restore, `distribcache`, `src/pipeline.rs`, `heliosdb-topology`, and `src/upgrade_orchestrator/`); the module tables below mark every one of them explicitly.
 
 ---
 
@@ -150,31 +159,28 @@ The feature modules operate at the PostgreSQL wire protocol level. They inspect,
 
 ### Supported Backends
 
-What each release is tested against, and what is only expected to work. "Tested" means
-the integration suite runs it through a live proxy against that backend on every pull
-request (`.github/workflows/ci.yml`).
+What each release is verified against via automated integration suites:
+- **PR CI (`.github/workflows/ci.yml`)** runs `cargo test --test integration --features "all-features,postgres-topology" -- --include-ignored` against live primary + standby instances of PostgreSQL 18 (blocking) and `HeliosDB-Nano 4.42.1` (non-blocking) on every pull request.
+- **Multi-engine live matrix (`tests/integration/engine_compat_matrix.py`)** verifies every capability row end-to-end against live containerized instances of all 13 targets (`PostgreSQL 14`, `15`, `16`, `17`, `18`, `HeliosDB-Nano 4.42.1`, `HeliosDB-Lite 2.0`, 3-node `CockroachDB v24.3.2`, `YugabyteDB 2024.2.1.0`, `Citus 13.0.1`, `PgBouncer` transaction pooler, `CrateDB 6.5.2`, and `QuestDB 8.2.1`).
 
-| | **PostgreSQL 18** | **HeliosDB-Nano 4.42.1** | Other PostgreSQL-wire backends |
-|---|---|---|---|
-| CI job | Blocking, primary + standby | Non-blocking, primary + standby | None |
-| Authentication, simple and extended protocol | Tested | Tested | Not tested |
-| Read/write split and standby routing | Tested | Tested | Not tested |
-| Routing hints (`/* route=primary */`) | Tested | Tested (Nano 4.42.0 or newer) | Not tested |
-| Lag-aware routing | Tested | Tested | Not tested |
-| Query cache with commit-aware invalidation | Tested | Tested (Nano 4.42.1 or newer) | Not tested |
-| Transaction journal | Tested | Tested | Not tested |
-| Committed-history replay (`/api/replay`) | Tested | Not tested: Nano does not describe array parameters | Not tested |
-| Session restore on another connection | Tested | Not available: needs SQL `PREPARE`/`EXECUTE` and `RESET ALL` as PostgreSQL answers them | Not tested |
-| Admin UI and REST | Tested | Tested | Not tested |
+| Capability | **PostgreSQL 14–18** | **HeliosDB-Nano 4.42.1** | **HeliosDB-Lite 2.0** | **CockroachDB v24.3 / YugabyteDB 2024.2 / Citus 13.0** | **PgBouncer (tx pooler)** | **CrateDB 6.5 / QuestDB 8.2** |
+|---|---|---|---|---|---|---|
+| Verification | PR CI (PG 18, blocking, primary + standby); live matrix (PG 14–18) | PR CI (primary + standby); live matrix (TLS + SNI) | Live matrix (primary + standby) | Live matrix (3-node CRDB `multi_writer`, YB `multi_writer`, Citus `coordinator`) | Live matrix (transaction pooler + PG 18) | Live matrix (primary + standby) |
+| Authentication, simple and extended protocol, pooling | Tested | Tested | Tested | Tested | Tested | Tested |
+| Read/write split and routing | Tested | Tested | Tested | Tested (`multi_writer` / `coordinator`) | Tested (single-endpoint pooler + `options` isolation) | Tested |
+| Routing hints (`/*helios:route=...*/`) and `EXPLAIN (HELIOS)` | Tested | Tested (Nano 4.42.0+) | Tested | Tested | Tested | Tested |
+| Lag-aware routing | Tested | Tested | Tested | Tested (LSN probes suppressed cleanly) | Tested | Tested (`00000`/`XX000` probe survival) |
+| Query cache with commit-aware invalidation | Tested | Tested (Nano 4.42.1+) | Tested (native fail-closed bypass: `SHOW ALL` lacks PG GUCs) | Tested (YB/Citus `pg_depend` view invalidation; CRDB view bypass by default) | Tested | Tested (native fail-closed bypass: `SHOW ALL` lacks PG GUCs) |
+| Transaction journal | Tested | Tested | Tested | Tested | Tested | Tested (autocommit writes; engines have no `BEGIN`) |
+| Committed-history replay (`/api/replay`) | Tested | Tested (scalar and `bytea`; Nano does not describe array parameters) | Tested | Tested | Tested | Tested (including CrateDB `COMMIT <n>` tags) |
+| Session restore on another connection | Tested | Not available (engine lacks SQL `PREPARE`/`EXECUTE` and `RESET ALL`) | Not available (engine lacks SQL `PREPARE`/`EXECUTE`, `set_config`, and `RESET ALL`) | Tested (backend `set_config` / `PREPARE` / `RESET ALL` primitives) | Tested (backend `set_config` / `PREPARE` / `RESET ALL` primitives) | Not available (engine lacks SQL `PREPARE`/`EXECUTE`, `set_config`, and `RESET ALL`) |
+| Admin UI, REST, HTTP `/sql`, GraphQL, and MCP | Tested | Tested (Admin, HTTP `/sql`, MCP; GraphQL requires `pg_catalog`) | Tested (Admin, HTTP `/sql`, MCP; GraphQL requires `pg_catalog`) | Tested | Tested | Tested (Admin, HTTP `/sql`, MCP; GraphQL requires `pg_catalog`) |
 
-- **PostgreSQL** 12 and newer, including Aurora, RDS and Cloud SQL, is the reference
-  backend. CI runs PostgreSQL 18 only; older majors and the managed services are expected
-  to work and are not run in CI.
-- **HeliosDB-Nano** before 4.42.1 works as a backend with the query cache bypassed: the
-  cache is used only when the backend answers `SHOW ALL` in PostgreSQL's form.
-- **CockroachDB, YugabyteDB, TimescaleDB, Citus** speak the PostgreSQL wire protocol and
-  are expected to work for pooling and routing. This project does not test them, and the
-  query cache stays bypassed on any backend whose `SHOW ALL` differs from PostgreSQL's.
+- **PostgreSQL** 14–18 (including PostgreSQL 18 Protocol v3.2 negotiation with variable 4–256-byte `CancelKeyData`, automatic v3.0 fallback on `0A000`, `GSSENCRequest` decline, `uuidv7()` / `uuidv4()` cache-volatility detection, and case-insensitive `options` canonicalization), plus managed PostgreSQL services (AWS RDS/Aurora, Aurora Limitless with `role = "router"` and `pg_last_xact_replay_timestamp()` standby lag fallback, and Cloud SQL).
+- **HeliosDB (Nano 4.42+, Lite 2.0, Full)** serves PG-wire queries natively; `hdb_*` `ParameterStatus` frames (`hdb_shard_id`, `hdb_shard_epoch`, `hdb_node_id`, …) are captured into `GET /topology` `shardNodes` and stripped from PostgreSQL client connections by default (`[pool] forward_hdb_params = false`), while `HD001`–`HD003` shard-routing notices increment observability counters without tripping node circuit breakers. `HeliosDB-Lite 2.0` is supported via `DISCARD ALL` (`XX000`) → `RESET ALL; DEALLOCATE ALL` reset fallback and automatic `ROLLBACK` cleanup before closing connections abandoned mid-transaction.
+- **CockroachDB, YugabyteDB (YSQL), and Citus / Cosmos DB for PostgreSQL** support multi-writer routing (`[topology] multi_writer = true`, `[load_balancer] write_strategy`, and `role = "multi_writer" | "coordinator"`); generalized 2–8 column `SHOW ALL` scoping (`crdb_version`), CockroachDB startup `SERIALIZABLE` / `SET CLUSTER` / `USE <db>` handling, `AS OF SYSTEM TIME` / `unique_rowid()` volatility guards, `yb_*` / `citus_*` / `crdb_internal` catalog exclusions, suppressed unsupported LSN probes, and resilient catalog discovery (`generate_subscripts`, `u64` OIDs, stats-free fallbacks).
+- **Neon and upstream poolers (`PgBouncer`, `Supavisor`)** support explicit per-node TLS SNI (`[[nodes]] tls_sni` with `[tls] backend_tls_mode`), case-insensitive `options` canonicalization and pool identity keys, and automatic `DISCARD ALL` → `RESET ALL; DEALLOCATE ALL` reset fallback when upstream engines reject `DISCARD ALL` with `0A000`, `42601`, or `XX000`.
+- **CrateDB, QuestDB, and other partial-SQL PostgreSQL-wire engines** are supported via generalized `2..=8` column `(variable, value)` / `(name, setting)` `SHOW ALL` scoping (tolerating trailing non-text metadata columns), fail-closed native query-cache bypass, `00000`/`XX000` unsupported-SQLSTATE probe survival, `COMMIT <n>` replay completion-tag handling, and partial-catalog survival during background metadata discovery.
 
 ---
 
@@ -188,53 +194,54 @@ The four core jobs above are the product; everything below is optional. HeliosPr
 
 | Module | Feature Flag | Description |
 |--------|-------------|-------------|
-| **Connection Pooling** | `pool-modes` | Session, Transaction, and Statement pooling with automatic lease management, prepared statement forwarding, and configurable reset sequences. Statement mode refuses a lone `BEGIN` (`0A000`) and ends a session that leaves a transaction block open, as PgBouncer's statement mode does. `[pool_mode].skip_clean_reset` opts into conditional connection reset (the G2c throughput win in the benchmarks below) |
-| **Load Balancer** | *(core)* | Round-robin, least-connections, and latency-based routing with automatic read/write splitting across primary and standby nodes |
-| **Health Checker** | *(core)* | Continuous node health monitoring with configurable check intervals, failure thresholds, and custom health-check queries |
+| **Connection Pooling** | `pool-modes` | Session, Transaction, and Statement pooling with automatic lease management, per-node and per-tenant caps (`[pool] max_connections`, `min_connections`, `[pool_mode] min_idle`), prepared statement forwarding (`prepared_statement_mode = "track"`), configurable reset sequences (`skip_clean_reset`), and session-GUC multiplexing (`multiplex_session_settings = true`: tracks session-level `SET`/`RESET` including custom RLS GUCs across pooled checkouts, matching 256-bit SHA-256 digests with 0 extra RTTs on hit). Statement mode refuses a lone `BEGIN` (`0A000`) and ends a session that leaves a transaction block open, as PgBouncer's statement mode does |
+| **Load Balancer** | *(core)* | Round-robin, weighted-round-robin, least-connections, power-of-two, random, and latency-based routing (`latency_threshold_ms`) with automatic read/write splitting across primary and standby nodes |
+| **Health Checker** | *(core)* | Continuous node health and WAL-position (`primary_lsn` / `replay_lsn`) monitoring with configurable check intervals, failure thresholds, and custom health-check queries |
 | **Pipeline** | *(core)* | Extended-protocol messages are relayed per cycle: everything a client sends up to its `Sync`, `Flush`-chained pipelines included, goes to the backend as one write. Several `Sync`-terminated cycles in flight on one backend connection at once are not overlapped. `src/pipeline.rs` is a library batching module the relay does not use |
-| **Batch Operations** | *(library API)* | INSERT coalescing primitives (`src/batch.rs`) that group single-row INSERTs into multi-row batches; the daemon does not coalesce client INSERTs |
+| **Batch Operations** | *(config-gated, `[batch]`)* | Opt-in tenant-safe autocommit `INSERT ... VALUES` coalescing (`[batch] enabled = true`, `tables = [...]`) that groups concurrent single-row inserts (without `RETURNING`) sharing `(node, database, user, tenant, settings_digest)` into multi-row batches bounded by `max_rows`, `max_wait_ms`, and `max_bytes` |
 
 ### High Availability
 
 | Module | Feature Flag | Description |
 |--------|-------------|-------------|
-| **Failover Controller** | *(library API)* | Candidate ranking and promotion primitives for external orchestration; the daemon tracks an externally promoted primary |
-| **Transaction Replay (TR)** | *(default build)* | `tr_mode` keeps client sessions alive across a backend failure: `session` re-homes the connection to the new primary and restores `SET` state, `select` transparently re-runs interrupted reads, and opt-in `transaction` replays the uncommitted transaction on the new primary and continues. A `COMMIT` with unknown outcome is never retried (client gets SQLSTATE 08007), a replay whose results diverge from what the client already saw is rolled back (40001), and a transaction pinned to a `SERIALIZABLE`/`REPEATABLE READ` snapshot is never replayed. Failing over onto password-protected backends requires the proxy to be the auth boundary (`[auth] mode = "scram"`). `tr_enabled = false` turns TR off (journaling, in-session recovery, `/api/replay`) |
-| **Session Migration** | *(default build; library)* | Captures a session's parameters, prepared statements and empty temporary tables and restores them on a connection the caller supplies (refusing to drop temp-table rows); advisory locks are not restored — not wired into the recovery path |
-| **Cursor Restore** | *(default build; library)* | Tracks open cursors and their positions, and recreates one at its saved row on a connection the caller supplies (`DECLARE` + `MOVE`) — not wired into the recovery path |
-| **Switchover Buffer** | *(library API)* | Buffering primitives for planned switchover (`src/switchover_buffer.rs`); the daemon does not hold client queries during a switchover, it re-homes sessions through Transaction Replay |
+| **Failover Controller** | *(library API)* | Candidate ranking and promotion primitives (`src/failover_controller.rs`) for external orchestration; the daemon tracks an externally promoted primary (or runs the separate opt-in single-proxy `[auto_promote]` loop) |
+| **Transaction Replay (TR)** | *(default build)* | `tr_mode` keeps client sessions alive across a backend failure: `session` re-homes the connection to the new primary and restores `SET` state, `select` transparently re-runs interrupted reads, and opt-in `transaction` replays the uncommitted transaction on the new primary and continues. A `COMMIT` with unknown outcome is never retried (client gets SQLSTATE 08007), a replay whose results diverge from what the client already saw is rolled back (40001), and a transaction pinned to a `SERIALIZABLE`/`REPEATABLE READ` snapshot is never replayed. Failing over onto password-protected backends requires the proxy to hold backend role credentials (`[auth] auth_file`). `tr_enabled = false` turns TR off (journaling, in-session recovery, `/api/replay`) |
+| **Session Migration** | *(default build; library)* | Captures a session's parameters, prepared statements and empty temporary tables and restores them on a connection the caller supplies (refusing to drop temp-table rows); advisory locks are not restored — library API, not wired into the daemon recovery path |
+| **Cursor Restore** | *(default build; library)* | Tracks open cursors and their positions, and recreates one at its saved row on a connection the caller supplies (`DECLARE` + `MOVE`) — library API, not wired into the daemon recovery path |
+| **Switchover Hold Gate** | *(core, `[switchover]`)* | Request-boundary hold gate (`[switchover]`, `GET/POST /api/switchover`) that briefly holds new writes (and optionally reads via `hold_reads`) during planned switchovers, `/api/migration/cutover`, `[auto_promote]`, or leader loss (`auto_hold_on_leader_loss`), releasing waiters with anti-stampede jitter (`release_jitter_ms`) or failing closed (`53400` at `max_held_requests`, `08006` at `max_hold_ms`) while open transactions continue uninterrupted |
 | **Graceful shutdown** | *(core)* | SIGTERM / SIGINT close the listeners, flip `/health/ready` to 503 and end each session with FATAL `57P01` once nothing of it is in flight, bounded by `shutdown_drain_timeout_secs` (default 60); SIGUSR2 runs the same drain for a zero-downtime binary handoff |
-| **Primary Tracker** | *(core)* | Pluggable topology discovery — the daemon tracks the current primary via `pg_is_in_recovery()` polling or Patroni's REST API (`postgres-topology`); HeliosDB topology events and manual updates are library APIs |
-| **Transaction Journal** | *(default build)* | Write-ahead journal for in-flight transactions with statement-level granularity, parameter capture, and configurable retention |
+| **Primary Tracker** | *(core)* | Pluggable topology discovery — the daemon tracks the current primary via `pg_is_in_recovery()` polling or Patroni's REST API (`postgres-topology`); HeliosDB topology events (`heliosdb-topology`) and manual updates are library APIs |
+| **Transaction Journal** | *(default build)* | Write-ahead journal for in-flight and committed transactions (`[journal]`) with statement-level granularity, bound parameter capture, optional durable CRC-checked segments, and configurable retention |
 
 ### Query Intelligence
 
 | Module | Feature Flag | Description |
 |--------|-------------|-------------|
-| **Query Cache** | `query-cache` | Result cache (L1 hot / L2 warm / opt-in L3 semantic: `[cache] semantic_enabled` + `/*helios:cache=semantic*/`) for simple and extended-protocol reads, with TTL-based expiration (per table too), commit-aware table-generation invalidation, a per-connection backend settings proof (`proof_ttl_ms`), table exclusions, tier sizes and optional L2 lz4/zstd compression, opt-in refresh-ahead and a per-table heatmap (`/api/cache/heatmap`). Caching reads other than literal scalars needs `[cache] trust_backend_read_effects = true` (see [Status & guarantees](#status--guarantees)). (`distribcache` is a separate, experimental in-tree library module for distributed cache tiers — it is not wired into this proxy cache path; see the feature-flags table) |
-| **Query Routing** | `routing-hints` | Hint-based routing via SQL comments (`/*helios:route=primary*/`, `node=` naming a configured node) and automatic classification of read vs. write queries |
+| **Query Cache** | `query-cache` | Result cache (per-connection L1 hot on both simple and extended protocols / shared L2 warm with optional lz4/zstd compression / opt-in L3 semantic via `[cache] semantic_enabled` + `/*helios:cache=semantic*/`) with TTL expiration (including per-table `[[cache.tables]]`), commit-aware invalidation (`proxy` or `logical` via `pgoutput`), catalog-backed view/RLS/partition dependency resolution (`dependency_resolution = "catalog"`), opt-in single-flight miss coalescing (`single_flight`), buffered per-connection `SHOW ALL` settings proofs (`proof_ttl_ms`), opt-in refresh-ahead, and a per-table heatmap (`/api/cache/heatmap`). Caching reads other than literal scalars requires `[cache] trust_backend_read_effects = true`. (`distribcache` is a separate, experimental library-only module — not wired into the daemon) |
+| **Query Routing & Explain** | `routing-hints` | Hint-based routing via SQL comments (`/*helios:route=primary\|standby\|vector*/`, `node=`, `min_lsn=`, `consistency=`), automatic read/write classification, in-proxy `EXPLAIN (HELIOS [, FORMAT TEXT\|JSON]) <sql>`, and `POST /api/route/explain` |
 | **Branch Routing** | *(config-gated, `[branch] route_enabled`)* | A `/*helios:branch=<name>*/` hint or a route plugin's `branch` answer moves the session to a branch database (PostgreSQL database, or `<db>@<branch>` on HeliosDB-Nano) at a request boundary |
-| **Lag-Aware Routing** | `lag-routing` | Routes reads to replicas within an acceptable replication lag threshold, with read-your-writes (RYW) session consistency guarantees |
-| **Query Rewriter** | `query-rewriting` | Rule-based SQL transformation engine — rewrite, redirect, or annotate queries before they reach the backend |
-| **Query Analytics** | `query-analytics` | Real-time query fingerprinting and execution statistics (`/analytics`, `/api/analytics`); the library's N+1, intent and slow-query results are not exposed by the daemon |
-| **Schema Routing** | `schema-routing` | Sends analytical reads to `[schema_routing] analytics_node`, statement by statement on both protocols. Table metadata, data temperature and the `vector` workload class are library features the daemon does not populate |
+| **Lag-Aware Routing** | `lag-routing` | Routes reads to replicas within `max_lag_bytes`, with timer-based (`ryw_window_ms`) and causal LSN read-your-writes (`causal_lsn = true`, `SET helios.min_lsn`, `/*helios:min_lsn=...*/`, and HMAC-authenticated `X-Helios-Commit-LSN` / `X-Helios-Min-LSN` gateway headers) |
+| **Query Rewriter** | `query-rewriting` | Rule-based SQL transformation engine (`[query_rewrite]`) — table replacement, `WHERE` predicate injection, and `LIMIT` enforcement on both wire protocols and the gateways |
+| **Query Analytics** | `query-analytics` | Real-time query fingerprinting and sortable statistics (`GET /analytics`, `/api/analytics?order_by=...`), slow-query ring buffer and optional log sink (`/api/analytics/slow`, `[analytics.slow_query]`), N+1 and burst pattern detection (`/api/analytics/patterns`, `[analytics.patterns]`), verb/intent breakdown (`/api/analytics/intents`), and `[analytics.sampling]` |
+| **Schema & Vector Routing** | `schema-routing` | Routes analytical (OLAP) and vector similarity (`<->`, `<#>`, `<=>`, `<+>`) reads using background catalog discovery (`[schema_routing] discover`), node tags (`[[nodes]] tags = ["analytics", "vector"]`), `[schema_routing] analytics_node`, `[[schema_routing.tables]]`, and `[[schema_routing.rules]]`, with runtime inspection at `/api/schema_routing` (`/tables`, `/analyze`, `/refresh`) |
 
 ### Security & Access Control
 
 | Module | Feature Flag | Description |
 |--------|-------------|-------------|
-| **Auth Proxy** | `auth-proxy` | The daemon authenticates clients by passthrough to the backend or by SCRAM against `[auth] auth_file`, plus an Authenticate plugin hook. The JWT, OAuth 2.0, API-key and LDAP modules in `src/auth/` are a library API not selectable from `proxy.toml` |
-| **Rate Limiter** | `rate-limiting` | Token bucket per user, database, client address or globally (`key_by`), enforced at the configured `default_qps`, with an opt-in sliding window (`window_max_requests`, `window_secs`) and a per-bucket in-flight cap (`max_concurrent`, `53400`); every request costs 1 (no tenant or cost keys) |
-| **Circuit Breaker** | `circuit-breaker` | Per-node circuit breaker with sliding-window failure detection and half-open recovery probes after `open_secs` (the adaptive threshold is a library option the daemon does not set) |
+| **Auth Proxy** | `auth-proxy` (`ldap-auth` for LDAP) | Authenticates clients via `passthrough`, `scram` (`auth_file`, core), `jwt` (`[auth.jwt]` JWKS/static keys), `oauth` (`[auth.oauth]` RFC 7662 introspection), `api_key` (`[auth.api_keys]` SHA-256 keys), `ldap` (`[auth.ldap]` search-then-bind), or `cert` (`[auth.cert]` mTLS leaf identity), with ordered `[[auth.role_map]]`, `tenant_claim` / `tenant_binding` (`off \| verify \| from_claim`), verified-credential SHA-256 caching, outbound backend TLS (`[tls] backend_tls_mode`), gateway `use_proxy_auth = true`, and the Authenticate plugin hook |
+| **Rate Limiter** | `rate-limiting` | Token bucket per `user`, `client_ip`, `database`, `tenant` (`unknown_tenant_key`), or `global`, optional sliding window, per-bucket `max_concurrent` (`53400`), single-pass SQL cost estimation (`cost_estimation`, `[rate_limit.costs]`, `cost_hints = "raise_only"`), session priority cost multipliers (`[rate_limit.priority]`, `priority_by_user`, `SET helios.priority`), `on_limit = "reject" \| "queue" \| "throttle"`, `[[rate_limit.overrides]]`, and `GET /api/rate_limit` |
+| **Circuit Breaker** | `circuit-breaker` | Per-node sliding-window failure detection (`failure_window_secs`), half-open recovery probes (`open_secs`, `half_open_max_probes`), configurable `trip_on_sqlstates`, rolling adaptive threshold (`adaptive_enabled`, `adaptive_sigma`), per-node `[[circuit_breaker.nodes]]`, and `GET/POST /api/circuit` (`open \| close \| reset`) |
 
 ### Multi-Tenancy & Extensibility
 
 | Module | Feature Flag | Description |
 |--------|-------------|-------------|
-| **Multi-Tenancy** | `multi-tenancy` | Tenants identified from the startup packet and pinned for the session: row isolation (injected filters), or a schema, database or branch of their own (startup parameters rewritten); per-tenant client caps, active-query, replay and journal budgets, and pool caps (`pool_max_connections`, `pool_max_idle`) |
+| **Multi-Tenancy** | `multi-tenancy` | Tenants identified from the startup packet (`identify_by`) or verified auth claims (`[auth] tenant_binding = "from_claim"`) and pinned for the session: row isolation (injected filters), or a schema, database or branch of their own (startup parameters rewritten); per-tenant client caps, active-query, replay and journal budgets, and pool caps (`pool_max_connections`, `pool_max_idle`) |
 | **WASM Plugins** | `wasm-plugins` | Sandboxed WebAssembly plugin runtime: pre-query, route, post-query and authenticate hooks on both wire protocols, hot reload of the plugin directory (`hot_reload`, SIGHUP, `POST /plugins/reload`), signed `.tar.gz` artefacts, and per-call memory, time and fuel limits |
-| **GraphQL Gateway** | `graphql-gateway` | GraphQL-to-SQL over the tables listed in `[[graphql_gateway.tables]]` (columns typed as text); no schema introspection or result cache |
-| **MCP Agent Gateway** | *(config-gated, `[mcp]`)* | JSON-RPC 2.0 over HTTP for AI agents — `query`, `list_tables`, `explain` tools, with result caps. Per-agent principals (`[[mcp.principals]]`, or the shared `[mcp].auth_token`), an opt-in per-principal tool-result cache (`tool_cache_*`, `/api/mcp/cache`) and opt-in PostgreSQL-backed agent memory tools (`memory_put`/`get`/`list`/`search`/`delete`) |
+| **GraphQL Gateway** | `graphql-gateway` | GraphQL-to-SQL over `[[graphql_gateway.tables]]` with live PostgreSQL catalog introspection (`introspect`, `__schema` / `__type`, typed scalars, PK/FK nested relations), `$variables`, fragments, aliases, opt-in parameterized `INSERT`/`UPDATE`/`DELETE` mutations (`read_only = false`), shared `[cache]` integration (`cache_enabled`), and `use_proxy_auth` |
+| **HTTP SQL Gateway** | *(config-gated, `[http_gateway]`)* | Neon-serverless-driver-compatible `POST /sql` with parameterized queries, shared `[cache]` integration (`cache_enabled`, `X-Helios-Cache`), causal LSN headers (`X-Helios-Commit-LSN` / `X-Helios-Min-LSN`), and `use_proxy_auth` |
+| **MCP Agent Gateway** | *(config-gated, `[mcp]`)* | JSON-RPC 2.0 over HTTP for AI agents — `query`, `list_tables`, `explain`, `explain_route`, per-agent principals (`[[mcp.principals]]`, `[mcp] auth_token`, or `use_proxy_auth`), opt-in per-principal tool-result cache (`tool_cache_*`, `/api/mcp/cache`), opt-in PostgreSQL-backed agent memory tools (`memory_put`/`get`/`list`/`search`/`delete`), and governed branch sandbox tools (`branch_create`/`list`/`switch`/`drop` via `branch_tools_enabled` + `[[agent_contracts]] allow_branch_tools`) |
 
 ## Platform Tier
 
@@ -271,7 +278,7 @@ A two-region edge cache in front of a **HeliosDB-Nano** origin: reads are answer
 | Module | Feature Flag | Description |
 |--------|-------------|-------------|
 | **Admin Web UI** | *(core)* | Single embedded HTML dashboard at `/` and `/ui`. Ten auto-refreshing panels: Nodes, Topology, Plugins, Anomalies, Edge Mode, Chaos Mode, Shadow Execution, Time-Travel Replay, SQL Console, and Traffic |
-| **Admin REST** | *(core)* | Endpoints surfacing platform capabilities: `/topology`, `/plugins` (+`/plugins/files`, `POST /plugins/reload`), `/admin/kv/*` (plugin runtime KV), `/anomalies`, `/api/edge*`, `/api/chaos`, `/api/shadow`, `/api/replay`, `/api/stats` (one versioned document for pollers). Operator and UI consume the same JSON |
+| **Admin REST** | *(core)* | Endpoints surfacing platform capabilities: `/topology`, `/api/switchover`, `/api/rate_limit`, `/api/circuit`, `/api/analytics/{slow,patterns,intents}`, `/api/schema_routing*`, `/api/route/explain`, `/plugins` (+`/plugins/files`, `POST /plugins/reload`), `/admin/kv/*` (plugin runtime KV), `/anomalies`, `/api/edge*`, `/api/chaos`, `/api/shadow`, `/api/replay`, raw Prometheus `/metrics/prometheus` (`?format=json`), and `/api/stats` (one versioned document for pollers). Operator and UI consume the same JSON |
 
 ### First-Party Plugins
 
@@ -322,6 +329,10 @@ together across the same family.
 ### Connect to a PostgreSQL Cluster
 
 ```bash
+# Validate proxy.toml offline before starting (exit 0 = valid, 1 = warnings under --strict, 2 = invalid)
+heliosdb-proxy check --config proxy.toml --strict
+
+# Start the proxy
 heliosdb-proxy --config proxy.toml
 ```
 
@@ -362,8 +373,8 @@ host = "pg-primary.internal"
 port = 5432
 role = "primary"
 
-# Node fields: host, port, http_port, role, weight, enabled, name. There is no
-# `sync` attribute — a standby is just role = "standby".
+# Node fields: host, port, http_port, role, weight, enabled, name,
+# max_connections, synchronous, tags (e.g. ["analytics", "vector"]).
 [[nodes]]
 host = "pg-standby-1.internal"
 port = 5432
@@ -391,27 +402,27 @@ export DATABASE_URL="postgres://myapp:password@localhost:6432/mydb"
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `pool-modes` | Yes | Session, Transaction, and Statement connection pooling |
+| `pool-modes` | Yes | Session, Transaction, and Statement connection pooling (`[pool]`, `[pool_mode]`, `multiplex_session_settings`) |
 | `ha-tr` | n/a | **Deprecated no-op.** Transaction Replay ships in the default build and is toggled by `tr_enabled` in `proxy.toml` — see the Transaction Replay row above |
-| `query-cache` | No | L1/L2/L3 multi-tier query result caching |
-| `routing-hints` | No | SQL comment-based query routing hints |
-| `lag-routing` | No | Replica lag-aware routing with read-your-writes |
-| `rate-limiting` | No | Token bucket, opt-in sliding window and per-bucket concurrency limiting |
-| `circuit-breaker` | No | Per-node circuit breaker with half-open recovery |
-| `query-analytics` | No | Query fingerprinting and execution statistics (`/analytics`) |
-| `multi-tenancy` | No | Tenant identification, row-level filter, per-tenant client/query/replay/journal budgets |
-| `auth-proxy` | No | Passthrough or SCRAM client authentication (`[auth]`) and the Authenticate plugin hook; the JWT, OAuth 2.0, API-key and LDAP modules are a library API, not selectable in `proxy.toml` |
-| `query-rewriting` | No | Rule-based SQL query transformation |
+| `query-cache` | No | L1/L2/L3 multi-tier query result caching, catalog dependency resolution (`dependency_resolution = "catalog"`), `single_flight`, and `logical` invalidation |
+| `routing-hints` | No | SQL comment-based query routing hints (`/*helios:route=primary\|standby\|vector*/`, `min_lsn=`, `consistency=`) |
+| `lag-routing` | No | Replica lag-aware routing (`max_lag_bytes`) with timer and causal-LSN read-your-writes (`causal_lsn`) |
+| `rate-limiting` | No | Token bucket (`user`/`client_ip`/`database`/`tenant`/`global`), SQL cost estimation, priority multipliers, `reject`/`queue`/`throttle`, and concurrency limiting |
+| `circuit-breaker` | No | Per-node sliding-window and rolling adaptive circuit breaker (`trip_on_sqlstates`, `GET/POST /api/circuit`) |
+| `query-analytics` | No | Query fingerprinting, slow-query log, N+1/burst pattern detection, and intent breakdown (`/api/analytics*`) |
+| `multi-tenancy` | No | Tenant identification, row/schema/database/branch isolation, and per-tenant client/query/replay/journal/pool caps |
+| `auth-proxy` | No | Zero-trust client authentication (`jwt`, `oauth`, `api_key`, `cert`), role mapping (`[[auth.role_map]]`), `tenant_binding`, gateway `use_proxy_auth`, and the Authenticate plugin hook (`scram` and `passthrough` are in core) |
+| `query-rewriting` | No | Rule-based SQL query transformation (`[query_rewrite]`) |
 | `wasm-plugins` | No | Sandboxed WASM plugin runtime with signed artefacts and hot reload |
-| `graphql-gateway` | No | GraphQL-to-SQL over the tables listed in `[[graphql_gateway.tables]]` (no schema introspection or result cache) |
-| `schema-routing` | No | Sends analytical reads to `[schema_routing] analytics_node` |
+| `graphql-gateway` | No | GraphQL-to-SQL gateway with live catalog introspection (`introspect`), `$variables`, fragments, opt-in mutations (`read_only = false`), and `[cache]` integration |
+| `schema-routing` | No | Catalog-driven OLAP and vector similarity routing (`[schema_routing]`, `[[nodes]] tags`, `/api/schema_routing*`) |
 | `distribcache` | No | Experimental in-tree library module (`src/distribcache`) for distributed cache tiers. Compiling it in only makes the module available to library consumers — it is **not** wired into the proxy request path and has no `proxy.toml` section |
 | `anomaly-detection` | No | In-process anomaly detection (rate spikes, credential stuffing, SQLi heuristics, novel queries) |
 | `edge-proxy` | No | Cache-first edge / geo proxy mode with last-write-wins TTL coherence |
-| `postgres-topology` | No | PostgreSQL primary discovery via `pg_is_in_recovery()` |
+| `postgres-topology` | No | PostgreSQL primary discovery via `pg_is_in_recovery()` or Patroni REST API (`[topology]`) |
 | `heliosdb-topology` | No | HeliosDB native topology adapter (library API, usable inside the HeliosDB-Lite workspace; not selectable by the standalone daemon) |
 | `observability` | No | Reserved no-op. It does not pull any dependency or wire any metrics/tracing; `/metrics` and `/metrics/prometheus` are always available regardless of this flag |
-| `ldap-auth` | No | LDAP directory authentication (search + bind) library module inside `auth-proxy`; pulls the `ldap3` client. Not selectable from `proxy.toml` in 3.0.0 |
+| `ldap-auth` | No | LDAP directory authentication (`[auth] mode = "ldap"`, `[auth.ldap]`, search + bind via `ldap3`; implies `auth-proxy`) |
 | `all-features` | No | Enables all proxy features (choose a topology provider separately) |
 | `msrv-features` | No | MSRV verification bundle — `all-features` minus `wasm-plugins` and `ldap-auth` so the Rust 1.86 `cargo check` step compiles in reasonable time |
 
@@ -515,8 +526,14 @@ curl http://localhost:9090/plugins
 curl http://localhost:9090/plugins/files
 curl -X POST http://localhost:9090/plugins/reload
 
-# One versioned stats document (schema_version 1) for pollers and dashboards
+# One versioned stats document (schema_version 1) and raw Prometheus exposition
 curl http://localhost:9090/api/stats
+curl http://localhost:9090/metrics/prometheus
+
+# Planned switchover hold gate and non-executing route explain
+curl -X POST http://localhost:9090/api/switchover -d '{"action":"hold"}'
+curl -X POST http://localhost:9090/api/switchover -d '{"action":"release"}'
+curl -X POST http://localhost:9090/api/route/explain -d '{"sql":"SELECT * FROM embeddings ORDER BY vec <=> $1 LIMIT 10"}'
 
 # Recent anomaly events (rate spikes, credential bursts, SQLi patterns, novel queries)
 curl http://localhost:9090/anomalies?limit=50

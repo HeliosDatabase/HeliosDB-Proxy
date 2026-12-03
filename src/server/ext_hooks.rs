@@ -91,6 +91,7 @@ pub(super) enum StmtGate {
 /// What the plugin hooks saw of one prepared statement at its `Parse`, kept
 /// to run them on the same text when a later cycle executes it.
 #[cfg(feature = "wasm-plugins")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct StmtTexts {
     /// The client's statement text: what the pre-query hook reads.
     client: Box<str>,
@@ -172,6 +173,7 @@ impl Default for PluginVerdict {
 pub(super) type PluginCycleAnswer = (Vec<u8>, Option<(bytes::Bytes, bytes::Bytes)>);
 
 /// How a batch routes: `(is_write, forced node, standby hint)`.
+#[cfg(all(test, feature = "multi-tenancy", feature = "wasm-plugins"))]
 pub(super) type BatchRoute = (bool, Option<String>, bool);
 
 /// An extended cycle a plugin's cached result answered
@@ -185,6 +187,93 @@ pub(super) struct PluginCycleReply {
     /// holds. `None` when the cycle executed a statement prepared before.
     pub(super) parsed_unnamed: Option<(bytes::Bytes, bytes::Bytes)>,
 }
+
+/// Cycle-wide routing facts accumulated across every `Parse` and `Bind`
+/// of an extended-protocol cycle (`PX-F11`).
+///
+/// Ensures a multi-statement or `Parse`-less extended cycle that contains any
+/// write (e.g. `Parse("s1", "SELECT 1") + Parse("s2", "INSERT ...")` or
+/// `Bind("p1", "read") + Bind("p2", "write")`) always routes with
+/// `is_write = true` to the primary, records read-your-writes timestamps, and
+/// honours routing hints placed on later `Parse`s or bound statements.
+#[derive(Debug, Default, Clone)]
+pub(super) struct CycleRoute {
+    pub(super) has_write: bool,
+    pub(super) hint_override: RouteOverride,
+    pub(super) hint_branch: Option<String>,
+    pub(super) hint_min_lsn: Option<u64>,
+    pub(super) hint_max_lag: Option<Duration>,
+}
+
+impl CycleRoute {
+    pub(super) fn has_hints(&self) -> bool {
+        !matches!(self.hint_override, RouteOverride::None)
+            || self.hint_branch.is_some()
+            || self.hint_min_lsn.is_some()
+            || self.hint_max_lag.is_some()
+    }
+
+    pub(super) fn observe_parse(&mut self, facts: &PreparedStmtFacts, state: &Arc<ServerState>) {
+        #[cfg(feature = "routing-hints")]
+        if let (Some(parser), Some(sql)) = (state.hint_parser.as_ref(), facts.sql()) {
+            let hints = parser.parse(sql);
+            if !hints.is_empty() {
+                let stripped = parser.strip(sql);
+                let core = crate::protocol::skip_leading_comments(&stripped);
+                let is_write = ProxyServer::is_write_query(core)
+                    || crate::protocol::leads_with_keyword(core.as_bytes(), "MERGE")
+                    || crate::protocol::leads_with_keyword(core.as_bytes(), "CALL")
+                    || crate::protocol::leads_with_keyword(core.as_bytes(), "DO");
+                self.has_write |= is_write;
+                self.fold_hint_override(ProxyServer::hint_to_override(&hints));
+                if self.hint_branch.is_none() {
+                    self.hint_branch = hints.branch.clone();
+                }
+                if let Some(lsn) = hints.min_lsn {
+                    self.hint_min_lsn = Some(self.hint_min_lsn.map_or(lsn, |cur| cur.max(lsn)));
+                }
+                if !is_write {
+                    let bounded = Duration::from_millis(
+                        state.live_config.load().routing_hints.bounded_max_lag_ms,
+                    );
+                    if let Some(lag) = ProxyServer::hint_max_lag(&hints, bounded) {
+                        self.hint_max_lag = Some(self.hint_max_lag.map_or(lag, |cur| cur.min(lag)));
+                    }
+                }
+                return;
+            }
+        }
+        let _ = state;
+        self.has_write |= facts.is_write();
+    }
+
+    pub(super) fn observe_bind(&mut self, facts: Option<&Arc<PreparedStmtFacts>>) {
+        if let Some(facts) = facts {
+            self.has_write |= facts.is_write();
+        }
+    }
+
+    #[cfg(feature = "routing-hints")]
+    fn fold_hint_override(&mut self, next: RouteOverride) {
+        use RouteOverride as R;
+        self.hint_override = match (std::mem::take(&mut self.hint_override), next) {
+            (R::None, next) => next,
+            (current, R::None) => current,
+            (R::Primary, R::Primary | R::Standby | R::Tag(_))
+            | (R::Standby | R::Tag(_), R::Primary) => R::Primary,
+            (R::Standby, R::Standby) => R::Standby,
+            (R::Tag(tag), R::Standby) | (R::Standby, R::Tag(tag)) => R::Tag(tag),
+            (R::Tag(a), R::Tag(_)) => R::Tag(a),
+            (R::Node(a), _) => R::Node(a),
+            (_, R::Node(b)) => R::Node(b),
+            #[cfg(feature = "wasm-plugins")]
+            (current, _) => current,
+        };
+    }
+}
+
+#[cfg(feature = "wasm-plugins")]
+type OriginalStmtEntry = (Box<str>, StmtTexts);
 
 /// The session's hook state between the messages of an extended cycle.
 pub(super) struct ExtHooks {
@@ -200,7 +289,13 @@ pub(super) struct ExtHooks {
     /// Named statements whose registered text is not the client's: the
     /// registered text, and what the plugin hooks saw at the `Parse`.
     #[cfg(feature = "wasm-plugins")]
-    originals: HashMap<String, (Box<str>, StmtTexts)>,
+    originals: HashMap<String, OriginalStmtEntry>,
+    /// Undo snapshot for `unnamed` while `tr.tx_aborted` is active (`PX-F10`).
+    #[cfg(feature = "wasm-plugins")]
+    unnamed_undo: Option<Option<StmtTexts>>,
+    /// Undo log for `originals` writes while `tr.tx_aborted` is active (`PX-F10`).
+    #[cfg(feature = "wasm-plugins")]
+    originals_undo: Vec<(String, Option<OriginalStmtEntry>)>,
     /// The pre-query plugin's cached result for a statement of the open
     /// cycle (at its `Parse`, or at the `Bind` executing it): what
     /// [`ProxyServer::plugin_cycle_reply`] may answer the cycle with.
@@ -217,6 +312,10 @@ impl ExtHooks {
             unnamed: None,
             #[cfg(feature = "wasm-plugins")]
             originals: HashMap::new(),
+            #[cfg(feature = "wasm-plugins")]
+            unnamed_undo: None,
+            #[cfg(feature = "wasm-plugins")]
+            originals_undo: Vec::new(),
             #[cfg(feature = "wasm-plugins")]
             cached: None,
         }
@@ -253,6 +352,41 @@ impl ExtHooks {
         let _ = name;
     }
 
+    /// The session's unnamed statement was destroyed (`Query`, `Close('S', "")`,
+    /// or a refused unnamed `Parse`).
+    pub(super) fn clear_unnamed(&mut self) {
+        #[cfg(feature = "wasm-plugins")]
+        {
+            self.unnamed = None;
+        }
+    }
+
+    /// Roll back `Parse` updates recorded during `tr.tx_aborted` when the
+    /// aborted-transaction emulation answered `25P02` without forwarding (`PX-F10`).
+    pub(super) fn rollback_aborted(&mut self) {
+        #[cfg(feature = "wasm-plugins")]
+        {
+            if let Some(prev) = self.unnamed_undo.take() {
+                self.unnamed = prev;
+            }
+            if !self.originals_undo.is_empty() {
+                ProxyServer::undo_map_writes(
+                    &mut self.originals,
+                    std::mem::take(&mut self.originals_undo),
+                );
+            }
+        }
+    }
+
+    /// Discard any pending `tr.tx_aborted` undo entries once a cycle ends or forwards.
+    pub(super) fn clear_aborted_undo(&mut self) {
+        #[cfg(feature = "wasm-plugins")]
+        {
+            self.unnamed_undo = None;
+            self.originals_undo.clear();
+        }
+    }
+
     /// Run the hooks on `msg`. `defines` and `registry` are the named
     /// statements the open cycle Parsed and the session's registered ones.
     pub(super) async fn on_message(
@@ -260,9 +394,12 @@ impl ExtHooks {
         msg: &Message,
         defines: &[String],
         registry: &HashMap<String, bytes::Bytes>,
+        record_aborted_undo: bool,
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
     ) -> StmtGate {
+        #[cfg(not(feature = "wasm-plugins"))]
+        let _ = record_aborted_undo;
         match msg.msg_type {
             MessageType::Parse => {
                 // A malformed Parse is the backend's to answer.
@@ -296,7 +433,7 @@ impl ExtHooks {
                 #[cfg(feature = "wasm-plugins")]
                 {
                     self.cached = verdict.cached.take();
-                    self.remember_texts(name, sql, &verdict, state);
+                    self.remember_texts(name, sql, &verdict, record_aborted_undo, state);
                 }
                 verdict.gate
             }
@@ -362,6 +499,12 @@ impl ExtHooks {
             (R::Node(a), R::Node(b)) if a == b => R::Node(a),
             (R::Node(node), R::Standby) | (R::Standby, R::Node(node)) => R::Node(node),
             (R::Branch(a), R::Branch(b)) if a == b => R::Branch(a),
+            #[cfg(feature = "routing-hints")]
+            (R::Primary, R::Tag(_)) | (R::Tag(_), R::Primary) => R::Primary,
+            #[cfg(feature = "routing-hints")]
+            (R::Tag(tag), R::Standby) | (R::Standby, R::Tag(tag)) => R::Tag(tag),
+            #[cfg(feature = "routing-hints")]
+            (R::Tag(a), R::Tag(b)) if a == b => R::Tag(a),
             (current, next) => {
                 tracing::info!(
                     first = ?current,
@@ -392,9 +535,13 @@ impl ExtHooks {
         name: &[u8],
         sql: &str,
         verdict: &ParseVerdict,
+        record_aborted_undo: bool,
         state: &ServerState,
     ) {
         if name.is_empty() {
+            if record_aborted_undo && self.unnamed_undo.is_none() {
+                self.unnamed_undo = Some(self.unnamed.clone());
+            }
             self.unnamed = Some(StmtTexts::new(sql, verdict.plugin_rewrite.clone()));
             return;
         }
@@ -405,18 +552,27 @@ impl ExtHooks {
                 if self.originals.len() < state.limits.max_prepared_statements
                     || self.originals.contains_key(name.as_ref())
                 {
-                    self.originals.insert(
-                        name.into_owned(),
+                    let key = name.into_owned();
+                    let previous = self.originals.insert(
+                        key.clone(),
                         (
                             registered.as_str().into(),
                             StmtTexts::new(sql, verdict.plugin_rewrite.clone()),
                         ),
                     );
+                    if record_aborted_undo {
+                        self.originals_undo.push((key, previous));
+                    }
                 }
             }
             _ => {
                 if !self.originals.is_empty() {
-                    self.originals.remove(name.as_ref());
+                    if let Some(previous) = self.originals.remove(name.as_ref()) {
+                        if record_aborted_undo {
+                            self.originals_undo
+                                .push((name.into_owned(), Some(previous)));
+                        }
+                    }
                 }
             }
         }
@@ -635,7 +791,7 @@ impl ProxyServer {
         let mut rewritten = None;
         let mut cached = None;
         if pm.has_hook(HookType::PreQuery) {
-            match pm.execute_pre_query(&Self::build_query_context(sql, session)) {
+            match pm.execute_pre_query(&Self::build_query_context(sql, session, Some(state))) {
                 PreQueryResult::Block(reason) => {
                     return Err(Self::plugin_refusal("plugin", &reason))
                 }
@@ -646,7 +802,11 @@ impl ProxyServer {
             }
         }
         let route = if pm.has_hook(HookType::Route) {
-            let ctx = Self::build_query_context(rewritten.as_deref().unwrap_or(sql), session);
+            let ctx = Self::build_query_context(
+                rewritten.as_deref().unwrap_or(sql),
+                session,
+                Some(state),
+            );
             match Self::route_result_override(pm.execute_route(&ctx)) {
                 RouteOverride::Block(reason) => {
                     return Err(Self::plugin_refusal("route plugin", &reason))
@@ -679,7 +839,11 @@ impl ProxyServer {
         let mut cached = None;
         if let Some(pm) = state.plugin_manager.as_ref() {
             if pm.has_hook(HookType::PreQuery) {
-                match pm.execute_pre_query(&Self::build_query_context(texts.client, session)) {
+                match pm.execute_pre_query(&Self::build_query_context(
+                    texts.client,
+                    session,
+                    Some(state),
+                )) {
                     PreQueryResult::Block(reason) => {
                         return Err(Self::plugin_refusal("plugin", &reason))
                     }
@@ -694,7 +858,7 @@ impl ProxyServer {
                 }
             }
             if pm.has_hook(HookType::Route) {
-                let ctx = Self::build_query_context(texts.after_plugin, session);
+                let ctx = Self::build_query_context(texts.after_plugin, session, Some(state));
                 match Self::route_result_override(pm.execute_route(&ctx)) {
                     RouteOverride::Block(reason) => {
                         return Err(Self::plugin_refusal("route plugin", &reason))
@@ -838,19 +1002,33 @@ impl ProxyServer {
     ///
     /// Also returns the batch's branch request: a `branch=` hint, else the
     /// route plugin's `branch` answer (`switch_branch`).
+    #[cfg(all(test, feature = "multi-tenancy", feature = "wasm-plugins"))]
     pub(super) fn extended_route(
         state: &Arc<ServerState>,
         sql: &str,
         plugin: &RouteOverride,
     ) -> (BatchRoute, Option<String>) {
+        let (route, branch, _) = Self::extended_route_with_lsn(state, sql, plugin, Duration::ZERO);
+        (route.triple(), branch)
+    }
+
+    pub(super) fn extended_route_with_lsn(
+        state: &Arc<ServerState>,
+        sql: &str,
+        plugin: &RouteOverride,
+        bounded: Duration,
+    ) -> (StmtRoute, Option<String>, Option<u64>) {
         #[cfg(feature = "routing-hints")]
-        if let Some((route, hinted)) = Self::extended_hint_route(state, sql, plugin) {
-            return (route, Self::branch_request(hinted, plugin));
+        if let Some((route, hinted, min_lsn)) =
+            Self::extended_hint_route(state, sql, plugin, bounded)
+        {
+            return (route, Self::branch_request(hinted, plugin), min_lsn);
         }
-        let _ = state;
+        let _ = (state, bounded);
         (
             Self::route_by_override(plugin, Self::is_write_query(sql)),
             Self::plugin_branch(plugin),
+            None,
         )
     }
 
@@ -863,28 +1041,139 @@ impl ProxyServer {
         }
     }
 
-    /// `(is_write, forced node, standby hint)` of a statement classified
-    /// `is_write` under `route`.
-    pub(super) fn route_by_override(
-        route: &RouteOverride,
-        is_write: bool,
-    ) -> (bool, Option<String>, bool) {
+    /// How a statement classified `is_write` routes under `route`.
+    pub(super) fn route_by_override(route: &RouteOverride, is_write: bool) -> StmtRoute {
+        let plain = |is_write| StmtRoute {
+            is_write,
+            ..StmtRoute::default()
+        };
         match route {
-            RouteOverride::None => (is_write, None, false),
+            RouteOverride::None => plain(is_write),
             #[cfg(any(feature = "wasm-plugins", feature = "routing-hints"))]
-            RouteOverride::Primary => (true, None, false),
-            // A standby override never moves a write or transaction control.
+            RouteOverride::Primary => plain(true),
             #[cfg(any(feature = "wasm-plugins", feature = "routing-hints"))]
-            RouteOverride::Standby => (false, None, !is_write),
+            RouteOverride::Standby => StmtRoute {
+                standby_hint: !is_write,
+                ..plain(false)
+            },
             #[cfg(any(feature = "wasm-plugins", feature = "routing-hints"))]
-            RouteOverride::Node(node) => (is_write, Some(node.clone()), false),
-            // Answered at the Parse: a blocked statement routes nowhere.
+            RouteOverride::Node(node) => StmtRoute {
+                forced: Some(node.clone()),
+                ..plain(is_write)
+            },
             #[cfg(feature = "wasm-plugins")]
-            RouteOverride::Block(_) => (is_write, None, false),
-            // The session moves to the branch; the statement routes there as
-            // any other.
+            RouteOverride::Block(_) => plain(is_write),
             #[cfg(feature = "wasm-plugins")]
-            RouteOverride::Branch(_) => (is_write, None, false),
+            RouteOverride::Branch(_) => plain(is_write),
+            #[cfg(feature = "routing-hints")]
+            RouteOverride::Tag(tag) => StmtRoute {
+                tag: (!is_write).then_some(*tag),
+                ..plain(is_write)
+            },
         }
+    }
+}
+
+#[cfg(test)]
+mod ext_hooks_unit_tests {
+    use super::*;
+
+    fn make_server(mut cfg: ProxyConfig) -> ProxyServer {
+        cfg.listen_address = "127.0.0.1:0".to_string();
+        if cfg.nodes.is_empty() {
+            cfg.add_node("127.0.0.1:5432", "primary").unwrap();
+        }
+        ProxyServer::new(cfg).unwrap()
+    }
+
+    #[test]
+    fn cycle_route_detects_writes_across_multiple_parses_and_binds() {
+        let server = make_server(ProxyConfig::default());
+        let read_facts = PreparedStmtFacts::from_sql("SELECT 1");
+        let write_facts = PreparedStmtFacts::from_sql("INSERT INTO orders VALUES ($1)");
+
+        let mut cr = CycleRoute::default();
+        cr.observe_parse(&read_facts, &server.state);
+        assert!(!cr.has_write);
+        cr.observe_parse(&write_facts, &server.state);
+        assert!(cr.has_write, "second Parse write must mark cycle as write");
+
+        let mut bind_cr = CycleRoute::default();
+        bind_cr.observe_bind(Some(&read_facts));
+        assert!(!bind_cr.has_write);
+        bind_cr.observe_bind(Some(&write_facts));
+        assert!(
+            bind_cr.has_write,
+            "Parse-less Bind write must mark cycle as write"
+        );
+        #[cfg(feature = "routing-hints")]
+        {
+            let hinted_read = PreparedStmtFacts::from_sql("/*helios:node=pg-standby*/ SELECT 1");
+            let mut hint_bind_cr = CycleRoute::default();
+            hint_bind_cr.observe_bind(Some(&hinted_read));
+            assert!(
+                !hint_bind_cr.has_write && !hint_bind_cr.has_hints(),
+                "Bind-only read must not re-apply Parse-time node comment hints"
+            );
+        }
+    }
+
+    #[cfg(feature = "routing-hints")]
+    #[test]
+    fn cycle_route_combines_hints_from_later_parses() {
+        let mut cfg = ProxyConfig::default();
+        cfg.routing_hints.enabled = true;
+        let server = make_server(cfg);
+
+        let p1 = PreparedStmtFacts::from_sql("/*helios:route=standby*/ SELECT 1");
+        let p2 = PreparedStmtFacts::from_sql("/*helios:route=primary,branch=dev*/ SELECT 2");
+        let mut cr = CycleRoute::default();
+        cr.observe_parse(&p1, &server.state);
+        assert_eq!(cr.hint_override, RouteOverride::Standby);
+        cr.observe_parse(&p2, &server.state);
+        assert_eq!(
+            cr.hint_override,
+            RouteOverride::Primary,
+            "Primary hint on later Parse must win over Standby"
+        );
+        assert_eq!(cr.hint_branch.as_deref(), Some("dev"));
+    }
+
+    #[cfg(feature = "wasm-plugins")]
+    #[test]
+    fn ext_hooks_rollback_aborted_restores_originals_and_unnamed() {
+        let server = make_server(ProxyConfig::default());
+        let mut hooks = ExtHooks::new();
+
+        let initial_verdict = ParseVerdict {
+            gate: StmtGate::Rewrite("SELECT 1 WHERE tenant = 'a'".to_string()),
+            route: RouteOverride::None,
+            plugin_rewrite: Some("SELECT 1".to_string()),
+            cached: None,
+        };
+        hooks.remember_texts(b"", "SELECT 0", &initial_verdict, false, &server.state);
+        hooks.remember_texts(b"s1", "SELECT 1", &initial_verdict, false, &server.state);
+
+        // Now inside `tx_aborted`: overwrite both "" and "s1", and add "s2".
+        let aborted_verdict = ParseVerdict {
+            gate: StmtGate::Rewrite("SELECT 2 WHERE tenant = 'a'".to_string()),
+            route: RouteOverride::None,
+            plugin_rewrite: None,
+            cached: None,
+        };
+        hooks.remember_texts(b"", "SELECT 99", &aborted_verdict, true, &server.state);
+        hooks.remember_texts(b"s1", "SELECT 2", &aborted_verdict, true, &server.state);
+        hooks.remember_texts(b"s2", "SELECT 3", &aborted_verdict, true, &server.state);
+
+        assert_eq!(hooks.unnamed.as_ref().unwrap().client.as_ref(), "SELECT 99");
+        assert!(hooks.originals.contains_key("s2"));
+
+        hooks.rollback_aborted();
+        assert_eq!(hooks.unnamed.as_ref().unwrap().client.as_ref(), "SELECT 0");
+        assert_eq!(
+            hooks.originals.get("s1").unwrap().1.client.as_ref(),
+            "SELECT 1"
+        );
+        assert!(!hooks.originals.contains_key("s2"));
     }
 }

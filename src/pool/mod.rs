@@ -42,7 +42,8 @@ pub mod transaction;
 
 // Re-exports
 pub use backend_pool::{
-    pool_key, BackendIdlePool, DialSpec, LeaseOptions, ParkedSettings, PooledConn, SettingsProof,
+    pool_key, BackendIdlePool, DialSpec, LeaseOptions, ParkedSettings, PooledBackendConn,
+    PooledConn, SettingsProof,
 };
 pub use config::PoolModeConfig;
 pub use hardening::{

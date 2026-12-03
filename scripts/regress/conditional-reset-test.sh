@@ -20,13 +20,15 @@
 # Usage:  ./conditional-reset-test.sh /path/to/heliosdb-proxy   (default features)
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:?usage: conditional-reset-test.sh <proxy-binary>}"
 IMG="postgres:18.4-bookworm"
 PXHOST=127.0.0.1; PXPORT=6432
 BHOST=127.0.0.1; BPORT=25433
 BUSER=bench; BPASS=benchpass; BDB=benchdb
 
-OUT="${OUT:-/tmp/regress-conditional-reset}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 LOG="$OUT/proxy.log"
 CFG="$OUT/proxy.toml"
 PASS=0; FAIL=0; SKIP=0
@@ -35,6 +37,8 @@ bad(){  FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s %s\n' "$1" "${2:-}"; 
 skip(){ SKIP=$((SKIP+1)); printf '  \033[33mSKIP\033[0m %s %s\n' "$1" "${2:-}"; }
 
 pP(){ docker run --rm --network host -e PGPASSWORD="$BPASS" -v "$OUT":/w "$IMG" \
+        psql -h $PXHOST -p $PXPORT -U "$BUSER" -d "$BDB" "$@"; }
+pPi(){ docker run -i --rm --network host -e PGPASSWORD="$BPASS" -v "$OUT":/w "$IMG" \
         psql -h $PXHOST -p $PXPORT -U "$BUSER" -d "$BDB" "$@"; }
 pD(){ docker run --rm --network host -e PGPASSWORD="$BPASS" "$IMG" \
         psql -h $BHOST -p $BPORT -U "$BUSER" -d "$BDB" "$@"; }
@@ -76,8 +80,8 @@ enabled = true
 name = "pg-primary"
 EOF
 
-cleanup(){ [ -n "${PROXYPID:-}" ] && kill "$PROXYPID" 2>/dev/null; wait "${PROXYPID:-}" 2>/dev/null; }
-trap cleanup EXIT
+cleanup(){ [ -n "${PROXYPID:-}" ] && kill "$PROXYPID" 2>/dev/null; wait "${PROXYPID:-}" 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 
 echo "== conditional-reset (skip_clean_reset) live test  bin=$BIN =="
 # Clear any persistent leftovers from a prior run (temp/prepared/GUC are
@@ -101,22 +105,37 @@ skipped=$(grep -c 'reset skipped' "$LOG" 2>/dev/null); skipped=${skipped:-0}
 [ "$skipped" -ge 1 ] && ok skip_engages_on_clean "(reset skipped x$skipped)" \
   || bad skip_engages_on_clean "clean SELECTs did not skip any reset (expected the optimisation to engage)"
 
-# ---- Helper: a 2-statement session (create state, then probe on the REUSED
-# connection). Statement 1 dirties (or not) the connection; at its ReadyForQuery
-# the proxy releases+reparks it; statement 2 checks it back OUT of the pool — so
-# statement 2 runs on the same physical backend connection statement 1 used,
-# after whatever reset decision was made. This deterministically exercises the
-# reset-or-skip path (the exact mechanism that prevents cross-client leakage):
-# a classifier that wrongly skipped the reset would let statement 2 observe
-# statement 1's session state. Sets REUSED=1 iff statement 2 reused a pooled
-# conn; writes the session output to $OUT/probe_out.
+# ---- Helper: cross-client 2-session probe (Client B opens and parks its
+# startup connection; Client A runs `setup`, dirtying its backend connection
+# and parking it on top of the pool's LIFO stack; Client B then checks out
+# Client A's just-parked connection and runs `probe_sql`). Under 3.1+
+# `prepared_statement_mode = "track"`, same-session SQL PREPARE is tracked by
+# design, so cross-client isolation must be probed across two distinct client
+# sessions (Client A -> Client B). Sets REUSED=1 iff Client B's probe reused a
+# pooled conn; writes Client B's probe output to $OUT/probe_out.
 REUSED=0
 probe(){
-  local setup=$1 probe_sql=$2 before after
-  printf '%s;\n%s;\n' "$setup" "$probe_sql" > "$OUT/probe.sql"
+  local setup=$1 probe_sql=$2 before after fifo="$OUT/b_in"
+  rm -f "$fifo" "$OUT/probe_raw" "$OUT/probe_out"
+  mkfifo "$fifo"
+  exec 3<>"$fifo"
+  pPi -v ON_ERROR_STOP=0 -tA <&3 > "$OUT/probe_raw" 2>&1 &
+  local bpid=$!
+  printf "SELECT '__B_READY__';\n" >&3
+  for _ in $(seq 1 60); do
+    grep -q '__B_READY__' "$OUT/probe_raw" 2>/dev/null && break
+    sleep 0.05
+  done
+  sleep 0.05
+  pP -v ON_ERROR_STOP=0 -tAc "$setup" >/dev/null 2>&1
+  sleep 0.05
   before=$(reuse_count)
-  pP -v ON_ERROR_STOP=0 -tA -f /w/probe.sql > "$OUT/probe_out" 2>&1
+  printf '%s;\n\\q\n' "$probe_sql" >&3
+  wait "$bpid" 2>/dev/null
+  exec 3>&-
   after=$(reuse_count)
+  grep -v '^__B_READY__$' "$OUT/probe_raw" > "$OUT/probe_out" 2>/dev/null || true
+  rm -f "$fifo"
   if [ "$after" -gt "$before" ]; then REUSED=1; else REUSED=0; fi
 }
 

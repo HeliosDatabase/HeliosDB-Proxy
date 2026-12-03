@@ -29,7 +29,6 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
@@ -250,8 +249,7 @@ def main():
                         and r["rows"] == [])),
         ]
         for case, run, expect in cases:
-            with tempfile.TemporaryDirectory(prefix="proxy-tr08-") as temp:
-                temp = pathlib.Path(temp)
+            with wire.private_tempdir() as temp:
                 proc, log, client = start_proxy(args.binary, temp, PG_ADDRESS[1])
                 try:
                     report = {"case": case}

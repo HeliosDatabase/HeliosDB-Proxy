@@ -17,7 +17,12 @@
 
 set -euo pipefail
 
-HERE="$(dirname "$0")"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../scripts/lib/temp.sh
+. "$HERE/../../scripts/lib/temp.sh"
+trap hdb_cleanup_tmp EXIT INT TERM
+WORK_DIR="${OUT_DIR:-$(hdb_mktemp_dir)}"
+hdb_ensure_private_dir "$WORK_DIR"
 COMPOSE="docker compose -f $HERE/upgrade-matrix.yml"
 ADMIN_URL="${ADMIN_URL:-http://127.0.0.1:59002}"
 PROXY_HOST="${PROXY_HOST:-127.0.0.1}"
@@ -64,7 +69,7 @@ run_load() {
 snapshot() {
   local v="$1"
   local tag="$2"
-  local out="/tmp/helios-upgrade-${v}-${tag}.json"
+  local out="$WORK_DIR/upgrade-${v}-${tag}.json"
   PGPASSWORD=helios psql -h 127.0.0.1 -p "550$v" -U helios -d appdb -AtX -c "
     SELECT json_build_object(
       'accounts', (SELECT json_build_object('count', COUNT(*), 'sum', COALESCE(SUM(abalance), 0)) FROM pgbench_accounts),
@@ -89,7 +94,7 @@ run_pair() {
 
   # Run load through the proxy in the background.
   echo "[load] pgbench against proxy ($DURATION s)"
-  run_load "$from" >/tmp/upgrade-pgbench.log 2>&1 &
+  run_load "$from" >"$WORK_DIR/upgrade-pgbench.log" 2>&1 &
   local LOAD=$!
 
   sleep 10

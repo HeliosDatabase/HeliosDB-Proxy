@@ -13,12 +13,14 @@
 #   ./gateway-hardening-test.sh /path/to/heliosdb-proxy
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:?usage: gateway-hardening-test.sh <proxy-binary>}"
 BHOST=127.0.0.1; BPORT=25433; BUSER=bench; BPASS=benchpass; BDB=benchdb
 HTTP_PORT=9093; MCP_PORT=9094; GQL_PORT=9095
 HTOK=http-tok; MTOK=mcp-tok; GTOK=gql-tok
 
-OUT="${OUT:-/tmp/regress-gateway-hardening}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 LOG="$OUT/proxy.log"
 PASS=0; FAIL=0
 ok(){  PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s %s\n' "$1" "${2:-}"; }
@@ -80,8 +82,8 @@ enabled = true
 name = "backend"
 EOF
 
-cleanup(){ [ -n "${P:-}" ] && kill "$P" 2>/dev/null; wait "${P:-}" 2>/dev/null; }
-trap cleanup EXIT
+cleanup(){ [ -n "${P:-}" ] && kill "$P" 2>/dev/null; wait "${P:-}" 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 
 echo "== gateway hardening test  bin=$BIN =="
 "$BIN" --config "$OUT/proxy.toml" >"$LOG" 2>&1 &

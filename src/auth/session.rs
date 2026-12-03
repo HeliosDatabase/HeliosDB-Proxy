@@ -34,7 +34,7 @@ pub enum SessionError {
 }
 
 /// Session information
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Session {
     /// Session ID
     pub id: String,
@@ -70,6 +70,24 @@ pub struct Session {
     pub active: bool,
 }
 
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id)
+            .field("token", &"<redacted>")
+            .field("identity", &self.identity)
+            .field("created_at", &self.created_at)
+            .field("last_activity", &self.last_activity)
+            .field("expires_at", &self.expires_at)
+            .field("absolute_expires_at", &self.absolute_expires_at)
+            .field("client_ip", &self.client_ip)
+            .field("user_agent", &self.user_agent)
+            .field("metadata", &self.metadata)
+            .field("active", &self.active)
+            .finish()
+    }
+}
+
 impl Session {
     /// Check if session is expired
     pub fn is_expired(&self) -> bool {
@@ -101,6 +119,11 @@ impl Session {
     }
 }
 
+fn session_token_digest(token: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes()).into()
+}
+
 /// Session manager
 pub struct SessionManager {
     /// Configuration
@@ -109,8 +132,8 @@ pub struct SessionManager {
     /// Active sessions by ID
     sessions: Arc<RwLock<HashMap<String, Session>>>,
 
-    /// Session lookup by token
-    tokens: Arc<RwLock<HashMap<String, String>>>,
+    /// Session lookup by SHA-256 digest of token (never raw token keys)
+    tokens: Arc<RwLock<HashMap<[u8; 32], String>>>,
 
     /// Sessions by user
     user_sessions: Arc<RwLock<HashMap<String, Vec<String>>>>,
@@ -156,6 +179,7 @@ impl SessionManager {
         // Generate session ID and token
         let session_id = self.generate_session_id();
         let token = self.generate_token();
+        let digest = session_token_digest(&token);
 
         let now = chrono::Utc::now();
         let expires_at = now
@@ -167,7 +191,7 @@ impl SessionManager {
 
         let session = Session {
             id: session_id.clone(),
-            token: token.clone(),
+            token,
             identity: identity.clone(),
             created_at: now,
             last_activity: now,
@@ -183,9 +207,7 @@ impl SessionManager {
         self.sessions
             .write()
             .insert(session_id.clone(), session.clone());
-        self.tokens
-            .write()
-            .insert(token.clone(), session_id.clone());
+        self.tokens.write().insert(digest, session_id.clone());
         self.user_sessions
             .write()
             .entry(identity.user_id.clone())
@@ -200,10 +222,11 @@ impl SessionManager {
 
     /// Get session by token
     pub fn get_session(&self, token: &str) -> Result<Session, SessionError> {
+        let digest = session_token_digest(token);
         let session_id = self
             .tokens
             .read()
-            .get(token)
+            .get(&digest)
             .cloned()
             .ok_or(SessionError::NotFound)?;
 
@@ -253,10 +276,11 @@ impl SessionManager {
 
     /// Refresh session (extend expiration)
     pub fn refresh_session(&self, token: &str) -> Result<Session, SessionError> {
+        let digest = session_token_digest(token);
         let session_id = self
             .tokens
             .read()
-            .get(token)
+            .get(&digest)
             .cloned()
             .ok_or(SessionError::NotFound)?;
 
@@ -288,10 +312,11 @@ impl SessionManager {
 
     /// Invalidate a session
     pub fn invalidate_session(&self, token: &str) -> Result<(), SessionError> {
+        let digest = session_token_digest(token);
         let session_id = self
             .tokens
             .read()
-            .get(token)
+            .get(&digest)
             .cloned()
             .ok_or(SessionError::NotFound)?;
 
@@ -306,7 +331,8 @@ impl SessionManager {
         session.active = false;
 
         // Remove from token lookup
-        self.tokens.write().remove(&session.token);
+        let digest = session_token_digest(&session.token);
+        self.tokens.write().remove(&digest);
 
         // Remove from user sessions
         let user_id = session.identity.user_id.clone();
@@ -356,10 +382,11 @@ impl SessionManager {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> Result<(), SessionError> {
+        let digest = session_token_digest(token);
         let session_id = self
             .tokens
             .read()
-            .get(token)
+            .get(&digest)
             .cloned()
             .ok_or(SessionError::NotFound)?;
 
@@ -418,49 +445,27 @@ impl SessionManager {
         }
     }
 
-    /// Generate a session ID
+    /// Generate a cryptographically random 128-bit session ID (`OsRng`).
     fn generate_session_id(&self) -> String {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        );
-        hasher.write_usize(std::process::id() as usize);
-
-        let hash1 = hasher.finish();
-        hasher.write_u64(hash1);
-        let hash2 = hasher.finish();
-
-        format!("sess_{:016x}{:016x}", hash1, hash2)
+        use rand::RngCore;
+        let mut bytes = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        let mut out = String::with_capacity(5 + 32);
+        out.push_str("sess_");
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
     }
 
-    /// Generate a session token
+    /// Generate a cryptographically random 256-bit session token (`OsRng`).
     fn generate_token(&self) -> String {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        );
-
-        let mut token_bytes = Vec::new();
-        for _ in 0..4 {
-            hasher.write_u64(hasher.finish());
-            token_bytes.extend_from_slice(&hasher.finish().to_le_bytes());
-        }
-
-        // Encode as URL-safe base64
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-        URL_SAFE_NO_PAD.encode(&token_bytes)
+        use rand::RngCore;
+        let mut token_bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut token_bytes);
+        URL_SAFE_NO_PAD.encode(token_bytes)
     }
 }
 

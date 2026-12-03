@@ -587,8 +587,8 @@ mod tests {
 
     #[test]
     fn install_unsigned_lands_wasm() {
-        let src = tempfile::tempdir().unwrap();
-        let dst = tempfile::tempdir().unwrap();
+        let src = crate::test_tmp::tempdir();
+        let dst = crate::test_tmp::tempdir();
         let index = make_registry(src.path(), None);
 
         let r = install(&index, "colmask", None, dst.path(), None).unwrap();
@@ -601,8 +601,8 @@ mod tests {
 
     #[test]
     fn install_rejects_sha256_mismatch() {
-        let src = tempfile::tempdir().unwrap();
-        let dst = tempfile::tempdir().unwrap();
+        let src = crate::test_tmp::tempdir();
+        let dst = crate::test_tmp::tempdir();
         // Index claims the right hash, then we corrupt the artefact on disk.
         let index = make_registry(src.path(), None);
         std::fs::write(src.path().join("colmask.wasm"), b"tampered").unwrap();
@@ -613,9 +613,9 @@ mod tests {
 
     #[test]
     fn install_verifies_signature_against_trust_root() {
-        let src = tempfile::tempdir().unwrap();
-        let dst = tempfile::tempdir().unwrap();
-        let trust = tempfile::tempdir().unwrap();
+        let src = crate::test_tmp::tempdir();
+        let dst = crate::test_tmp::tempdir();
+        let trust = crate::test_tmp::tempdir();
 
         // Trusted publisher signs the artefact.
         let key = SigningKey::from_bytes(&[7u8; 32]);
@@ -634,9 +634,9 @@ mod tests {
 
     #[test]
     fn install_rejects_untrusted_signature() {
-        let src = tempfile::tempdir().unwrap();
-        let dst = tempfile::tempdir().unwrap();
-        let trust = tempfile::tempdir().unwrap();
+        let src = crate::test_tmp::tempdir();
+        let dst = crate::test_tmp::tempdir();
+        let trust = crate::test_tmp::tempdir();
 
         // Trust root holds the official key; an attacker signs with another.
         let official = SigningKey::from_bytes(&[7u8; 32]);
@@ -655,9 +655,9 @@ mod tests {
 
     #[test]
     fn install_requires_signature_when_trust_root_set() {
-        let src = tempfile::tempdir().unwrap();
-        let dst = tempfile::tempdir().unwrap();
-        let trust = tempfile::tempdir().unwrap();
+        let src = crate::test_tmp::tempdir();
+        let dst = crate::test_tmp::tempdir();
+        let trust = crate::test_tmp::tempdir();
         let key = SigningKey::from_bytes(&[7u8; 32]);
         std::fs::write(
             trust.path().join("official.pub"),
@@ -672,14 +672,14 @@ mod tests {
 
     #[test]
     fn rejects_remote_artifact_offline() {
-        let p = resolve_artifact_path(Path::new("/tmp/index.json"), "https://example/colmask.wasm");
+        let p = resolve_artifact_path(Path::new("index.json"), "https://example/colmask.wasm");
         assert!(p.unwrap_err().contains("remote"));
     }
 
     #[test]
     fn install_rejects_https_artifact() {
-        let src = tempfile::tempdir().unwrap();
-        let dst = tempfile::tempdir().unwrap();
+        let src = crate::test_tmp::tempdir();
+        let dst = crate::test_tmp::tempdir();
         let index = src.path().join("idx.json");
         std::fs::write(
             &index,
@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn verify_digest_only_without_trust_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let wasm = dir.path().join("p.wasm");
         std::fs::write(&wasm, WASM).unwrap();
         let r = verify(&wasm, None, None).unwrap();
@@ -702,8 +702,8 @@ mod tests {
 
     #[test]
     fn verify_signature_via_sidecar() {
-        let dir = tempfile::tempdir().unwrap();
-        let trust = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
+        let trust = crate::test_tmp::tempdir();
         let key = SigningKey::from_bytes(&[7u8; 32]);
         std::fs::write(
             trust.path().join("official.pub"),
@@ -721,8 +721,8 @@ mod tests {
 
     #[test]
     fn verify_rejects_tampered_artifact() {
-        let dir = tempfile::tempdir().unwrap();
-        let trust = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
+        let trust = crate::test_tmp::tempdir();
         let key = SigningKey::from_bytes(&[7u8; 32]);
         std::fs::write(
             trust.path().join("official.pub"),
@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn scaffold_creates_skeleton() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let root = scaffold("my-plugin", dir.path()).unwrap();
         for file in ["Cargo.toml", "plugin.yaml", "src/lib.rs", "README.md"] {
             assert!(root.join(file).exists(), "{file}");
@@ -772,8 +772,8 @@ mod tests {
     /// module of the same name, and must declare the entry's name.
     #[test]
     fn install_lands_an_artefact_as_tar_gz() {
-        let src = tempfile::tempdir().unwrap();
-        let dst = tempfile::tempdir().unwrap();
+        let src = crate::test_tmp::tempdir();
+        let dst = crate::test_tmp::tempdir();
         let key = SigningKey::from_bytes(&[7u8; 32]);
         let input = crate::plugin_artefact::PackInput {
             name: "colmask".into(),
@@ -796,7 +796,7 @@ mod tests {
             std::fs::write(&path, index).unwrap();
             path
         };
-        let trust = tempfile::tempdir().unwrap();
+        let trust = crate::test_tmp::tempdir();
         std::fs::write(
             trust.path().join("official.pub"),
             b64(&key.verifying_key().to_bytes()),
@@ -828,8 +828,8 @@ mod tests {
 
     #[test]
     fn verify_checks_an_artefacts_signatures() {
-        let dir = tempfile::tempdir().unwrap();
-        let trust = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
+        let trust = crate::test_tmp::tempdir();
         let key = SigningKey::from_bytes(&[7u8; 32]);
         std::fs::write(
             trust.path().join("official.pub"),

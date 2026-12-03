@@ -6,11 +6,15 @@
 //! brings the gateways to the same posture.
 
 use crate::{ProxyError, Result};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
-use tokio::time::{timeout_at, Duration, Instant};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::time::{timeout, timeout_at, Duration, Instant};
 
 /// Overall deadline for reading one request (request line + headers + body).
 pub(crate) const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Overall deadline for writing one HTTP response (status/headers + body).
+/// Bounds slow-read / zero-window peers so an unauthenticated or wedged client
+/// cannot pin a handler task and its connection permit indefinitely.
+pub(crate) const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Max number of header lines accepted.
 pub(crate) const MAX_HTTP_HEADERS: usize = 100;
 /// Max total bytes of the header section.
@@ -22,6 +26,73 @@ pub(crate) const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// error for MCP). Not itself a config knob — it just tells the client how
 /// long to back off before retrying a transient, load-shedding rejection.
 pub(crate) const GATEWAY_BUSY_RETRY_AFTER_SECS: u64 = 1;
+
+/// Standard HTTP/1.1 reason phrase for `status`. Covers every status emitted
+/// by the admin server and the HTTP, GraphQL, and MCP gateways.
+pub(crate) fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        s if s < 400 => "OK",
+        _ => "Error",
+    }
+}
+
+/// Accept a gateway TCP connection, wrapping it in the `[tls]` server acceptor
+/// when `use_proxy_tls` is enabled.
+pub(crate) async fn accept_gateway_stream(
+    tcp: tokio::net::TcpStream,
+    use_proxy_tls: bool,
+    policy: &crate::gateway_policy::GatewayPolicy,
+) -> Result<crate::client_tls::ClientStream> {
+    if !use_proxy_tls {
+        return Ok(crate::client_tls::ClientStream::Plain(tcp));
+    }
+    let Some(acceptor) = policy.tls_acceptor() else {
+        return Err(ProxyError::Network(
+            "gateway use_proxy_tls = true, but no [tls] server acceptor is loaded".to_string(),
+        ));
+    };
+    let tls = timeout(HTTP_READ_TIMEOUT, acceptor.accept(tcp))
+        .await
+        .map_err(|_| ProxyError::Network("gateway TLS handshake timed out".to_string()))?
+        .map_err(|e| ProxyError::Network(format!("gateway TLS handshake failed: {e}")))?;
+    Ok(crate::client_tls::ClientStream::Tls(Box::new(tls)))
+}
+
+/// Write an HTTP response (`head` + optional `body`) under [`HTTP_WRITE_TIMEOUT`].
+pub(crate) async fn write_response_bounded<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    head: &[u8],
+    body: &[u8],
+    context: &str,
+) -> Result<()> {
+    let write = async {
+        writer.write_all(head).await?;
+        if !body.is_empty() {
+            writer.write_all(body).await?;
+        }
+        let _ = writer.flush().await;
+        Ok::<(), std::io::Error>(())
+    };
+    timeout(HTTP_WRITE_TIMEOUT, write)
+        .await
+        .map_err(|_| ProxyError::Network(format!("{context}: response write timeout")))?
+        .map_err(|e| ProxyError::Network(format!("{context}: {e}")))
+}
 
 /// Constant-time equality over two strings' bytes (reveals nothing beyond the
 /// length via timing). Used for Bearer-token checks so a `==` short-circuit
@@ -169,5 +240,45 @@ mod tests {
         assert_eq!(head.content_length, 7);
         assert_eq!(head.header("authorization"), Some("Bearer tok"));
         assert_eq!(head.header("x-missing"), None);
+    }
+
+    #[test]
+    fn reason_phrase_covers_admin_and_gateway_statuses() {
+        for (code, expected) in [
+            (200, "OK"),
+            (201, "Created"),
+            (202, "Accepted"),
+            (400, "Bad Request"),
+            (401, "Unauthorized"),
+            (403, "Forbidden"),
+            (404, "Not Found"),
+            (405, "Method Not Allowed"),
+            (409, "Conflict"),
+            (413, "Payload Too Large"),
+            (429, "Too Many Requests"),
+            (431, "Request Header Fields Too Large"),
+            (500, "Internal Server Error"),
+            (501, "Not Implemented"),
+            (503, "Service Unavailable"),
+        ] {
+            assert_eq!(reason_phrase(code), expected, "status {code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn write_response_bounded_frames_head_and_body() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        write_response_bounded(
+            &mut server,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n",
+            b"ok",
+            "test write",
+        )
+        .await
+        .unwrap();
+        drop(server);
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     }
 }

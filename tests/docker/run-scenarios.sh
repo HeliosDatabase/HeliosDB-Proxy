@@ -21,7 +21,12 @@
 
 set -euo pipefail
 
-HERE="$(dirname "$0")"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../scripts/lib/temp.sh
+. "$HERE/../../scripts/lib/temp.sh"
+export OUT_DIR="${OUT_DIR:-$(hdb_mktemp_dir)}"
+hdb_ensure_private_dir "$OUT_DIR"
+
 COMPOSE="docker compose -f $HERE/cluster.yml"
 CHAOS="$HERE/pgbench-chaos.sh"
 CHK="$HERE/checksum.sh"
@@ -35,6 +40,7 @@ for arg in "$@"; do
 done
 
 cleanup() {
+  hdb_cleanup_tmp
   if (( keep )); then
     echo "[cleanup] --keep specified; leaving cluster up"
     return
@@ -42,7 +48,7 @@ cleanup() {
   echo "[cleanup] tearing down cluster"
   $COMPOSE down -v >/dev/null 2>&1 || true
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 bring_up() {
   echo "[up] building + starting cluster"

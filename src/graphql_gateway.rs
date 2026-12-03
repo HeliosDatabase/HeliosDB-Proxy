@@ -1,80 +1,47 @@
 //! GraphQL-to-SQL gateway — HTTP listener.
 //!
-//! When `[graphql_gateway] enabled = true`, the proxy exposes an HTTP endpoint
-//! that accepts a GraphQL query (`POST` with `{"query": "..."}`), generates SQL
-//! from the configured schema, executes it over the backend PG-wire client, and
-//! returns a GraphQL JSON response (`{"data": {...}}`). Flat top-level
-//! selections are supported; nested-relationship shaping is a follow-on.
+//! Exposes a GraphQL endpoint (`POST` with `{"query": "...", "variables": {...}, "operationName": "..."}`
+//! plus `GET /graphql/sdl` or `?sdl`), backed by `src/catalog::discover_catalog`,
+//! `GatewayPolicy`, and `GatewayResultCache`.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
 
 use crate::backend::{tls::default_client_config, BackendConfig, TlsMode};
+use crate::catalog::{
+    discover_catalog, CatalogError, CatalogParts, CatalogScope, CatalogTable, RelationKinds,
+    UnsupportedTracker,
+};
 use crate::config::GraphqlGatewayConfig;
-use crate::graphql::introspector::{ColumnDefinition, TableDefinition};
-use crate::graphql::{GraphQLConfig, GraphQLEngine, GraphQLRequest, SchemaIntrospector};
+use crate::graphql::config::CachingConfig;
+use crate::graphql::introspector::{ColumnDefinition, ForeignKeyDefinition, TableDefinition};
+use crate::graphql::{GraphQLConfig, GraphQLEngine, GraphQLRequest};
 use crate::{ProxyError, Result};
+
+const UNSUPPORTED_TTL: Duration = Duration::from_secs(300);
 
 pub struct GraphqlGateway {
     config: Arc<GraphqlGatewayConfig>,
     engine: Arc<GraphQLEngine>,
-    /// Admission cap on in-flight requests (H-06 `max_concurrent_requests`).
-    /// A permit is held for the lifetime of one request's SQL execution; the
-    /// `(max_concurrent_requests + 1)`-th concurrent request is rejected with
-    /// `503 Service Unavailable` + `Retry-After` instead of queuing forever.
     admission: Arc<tokio::sync::Semaphore>,
-    /// H-06: the PG-wire request policies (rate limit per request; rewrite
-    /// and circuit breaker per generated statement, in the engine).
     policy: crate::gateway_policy::SharedGatewayPolicy,
-    /// The daemon's shutdown drain (stop accepting, count in-flight requests).
     drain: crate::gateway_drain::GatewayDrain,
 }
 
 impl GraphqlGateway {
     pub fn new(config: GraphqlGatewayConfig, pool: crate::gateway_pool::SharedBackendPool) -> Self {
-        // Build the GraphQL schema from the configured tables.
-        let tabledefs: Vec<TableDefinition> = config
-            .tables
-            .iter()
-            .map(|t| TableDefinition {
-                name: t.name.clone(),
-                schema: "public".to_string(),
-                columns: t
-                    .columns
-                    .iter()
-                    .map(|c| ColumnDefinition {
-                        name: c.clone(),
-                        data_type: "text".to_string(),
-                        nullable: true,
-                        is_primary_key: c == "id",
-                        has_default: false,
-                    })
-                    .collect(),
-                foreign_keys: Vec::new(),
-            })
-            .collect();
-        let schema = SchemaIntrospector::new().build_schema(&tabledefs);
-
-        let bcfg = BackendConfig {
-            host: config.backend_host.clone(),
-            port: config.backend_port,
-            user: config.backend_user.clone(),
-            password: config.backend_password.clone(),
-            database: config.backend_database.clone(),
-            application_name: Some("heliosproxy-graphql".to_string()),
-            tls_mode: TlsMode::Disable,
-            connect_timeout: Duration::from_secs(5),
-            query_timeout: Duration::from_millis(config.query_timeout_ms),
-            tls_config: default_client_config(),
-        };
-        let engine = GraphQLEngine::new(GraphQLConfig::default(), schema)
-            .with_backend(bcfg)
-            .with_pool(pool)
-            .with_result_caps(config.max_result_rows, config.max_result_bytes);
+        let tabledefs = Self::listed_tables(&config);
+        let engine = GraphQLEngine::from_tables_with_mode(
+            Self::engine_config(&config),
+            &tabledefs,
+            config.read_only,
+        )
+        .with_backend(Self::backend_config(&config, "heliosproxy-graphql", None))
+        .with_pool(pool)
+        .with_result_caps(config.max_result_rows, config.max_result_bytes);
         let admission = Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_requests));
 
         Self {
@@ -86,14 +53,254 @@ impl GraphqlGateway {
         }
     }
 
-    /// Take part in the daemon's shutdown drain: stop accepting when it
-    /// closes, and count each accepted request until it is answered.
+    /// Take part in the daemon's shutdown drain.
     pub fn with_drain(mut self, drain: crate::gateway_drain::GatewayDrain) -> Self {
         self.drain = drain;
         self
     }
 
-    /// Apply the PG-wire request policies to this gateway (H-06).
+    fn engine_config(config: &GraphqlGatewayConfig) -> GraphQLConfig {
+        GraphQLConfig {
+            caching: CachingConfig {
+                enabled: config.cache_enabled,
+                default_ttl: Duration::from_secs(config.cache_ttl_secs.max(1)),
+                cache_parsed_queries: config.parsed_query_cache_entries > 0,
+                max_cached_queries: config.parsed_query_cache_entries,
+                type_ttls: std::collections::HashMap::new(),
+            },
+            ..GraphQLConfig::default()
+        }
+    }
+
+    fn backend_config(
+        config: &GraphqlGatewayConfig,
+        application: &str,
+        policy: Option<&crate::gateway_policy::GatewayPolicy>,
+    ) -> BackendConfig {
+        let (tls_mode, tls_config) = match policy {
+            Some(p) => p.backend_tls(),
+            None => (TlsMode::Disable, default_client_config()),
+        };
+        BackendConfig {
+            host: config.backend_host.clone(),
+            port: config.backend_port,
+            user: config.backend_user.clone(),
+            password: config.backend_password.clone(),
+            database: config.backend_database.clone(),
+            application_name: Some(application.to_string()),
+            tls_mode,
+            connect_timeout: Duration::from_secs(5),
+            query_timeout: Duration::from_millis(config.query_timeout_ms),
+            tls_config,
+        }
+    }
+
+    /// Configured tables before catalog introspection (`String` columns, `id` PK).
+    pub fn listed_tables(config: &GraphqlGatewayConfig) -> Vec<TableDefinition> {
+        config
+            .tables
+            .iter()
+            .map(|t| {
+                let (schema, name) = split_table_name(&t.name);
+                TableDefinition {
+                    name: name.to_string(),
+                    schema: schema.unwrap_or_default().to_string(),
+                    columns: t.columns.iter().map(|c| text_column(c)).collect(),
+                    foreign_keys: Vec::new(),
+                }
+            })
+            .collect()
+    }
+
+    /// Build typed [`TableDefinition`]s from `catalog`, strictly exposing
+    /// configured `[[graphql_gateway.tables]]` (`expose_all_columns = false` default)
+    /// and deriving single-column FKs between exposed tables/columns.
+    pub fn tables_from_catalog(
+        config: &GraphqlGatewayConfig,
+        catalog: &[CatalogTable],
+    ) -> (Vec<TableDefinition>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let found: Vec<Option<&CatalogTable>> = config
+            .tables
+            .iter()
+            .map(|t| {
+                let (schema, name) = split_table_name(&t.name);
+                catalog
+                    .iter()
+                    .find(|c| {
+                        c.name.eq_ignore_ascii_case(name)
+                            && schema.is_none_or(|s| c.schema.eq_ignore_ascii_case(s))
+                    })
+                    .or_else(|| {
+                        let plural = plural_table_candidate(name)?;
+                        catalog.iter().find(|c| {
+                            c.name.eq_ignore_ascii_case(&plural)
+                                && schema.is_none_or(|s| c.schema.eq_ignore_ascii_case(s))
+                        })
+                    })
+            })
+            .collect();
+        let mut tables: Vec<TableDefinition> = Vec::with_capacity(config.tables.len());
+        for (listed, entry) in config.tables.iter().zip(&found) {
+            let Some(entry) = entry else {
+                warnings.push(format!(
+                    "graphql_gateway: table {:?} is not in the backend's catalog; its listed \
+                     columns stay String",
+                    listed.name
+                ));
+                let (schema, name) = split_table_name(&listed.name);
+                tables.push(TableDefinition {
+                    name: name.to_string(),
+                    schema: schema.unwrap_or_default().to_string(),
+                    columns: listed.columns.iter().map(|c| text_column(c)).collect(),
+                    foreign_keys: Vec::new(),
+                });
+                continue;
+            };
+            let typed = |c: &crate::catalog::CatalogColumn| ColumnDefinition {
+                name: c.name.clone(),
+                data_type: c.data_type.clone(),
+                nullable: !c.not_null,
+                is_primary_key: c.primary_key,
+                has_default: c.has_default,
+            };
+            let columns: Vec<ColumnDefinition> = if listed.columns.is_empty()
+                && config.expose_all_columns
+            {
+                entry.columns.iter().map(typed).collect()
+            } else {
+                listed
+                    .columns
+                    .iter()
+                    .map(|name| {
+                        let column = entry.columns.iter().find(|c| c.name == *name).or_else(|| {
+                            entry
+                                .columns
+                                .iter()
+                                .find(|c| c.name.eq_ignore_ascii_case(name))
+                        });
+                        match column {
+                            Some(c) => typed(c),
+                            None => {
+                                warnings.push(format!(
+                                    "graphql_gateway: column {name:?} of {:?} is not in the \
+                                     backend's catalog; it stays String",
+                                    listed.name
+                                ));
+                                text_column(name)
+                            }
+                        }
+                    })
+                    .collect()
+            };
+            tables.push(TableDefinition {
+                name: entry.name.clone(),
+                schema: entry.schema.clone(),
+                columns,
+                foreign_keys: Vec::new(),
+            });
+        }
+
+        for (i, entry) in found.iter().enumerate() {
+            let Some(entry) = entry else { continue };
+            for fk in &entry.foreign_keys {
+                let ([column], [ref_column]) = (fk.columns.as_slice(), fk.ref_columns.as_slice())
+                else {
+                    continue;
+                };
+                let Some(target) = found.iter().position(|t| {
+                    t.is_some_and(|t| t.schema == fk.ref_schema && t.name == fk.ref_table)
+                }) else {
+                    continue;
+                };
+                let exposed =
+                    |table: &TableDefinition, c: &str| table.columns.iter().any(|x| x.name == c);
+                if !exposed(&tables[i], column) || !exposed(&tables[target], ref_column) {
+                    continue;
+                }
+                let name = column
+                    .strip_suffix("_id")
+                    .filter(|base| !base.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{column}_ref"));
+                let taken = tables[i].columns.iter().any(|c| c.name == name)
+                    || tables[i].foreign_keys.iter().any(|f| f.name == name);
+                if taken {
+                    warnings.push(format!(
+                        "graphql_gateway: foreign key {:?} of {:?} is not a field: its name \
+                         {name:?} is taken",
+                        fk.name, entry.name
+                    ));
+                    continue;
+                }
+                let referenced = tables[target].name.clone();
+                tables[i].foreign_keys.push(ForeignKeyDefinition::new(
+                    name,
+                    column.clone(),
+                    referenced,
+                    ref_column.clone(),
+                ));
+            }
+        }
+        (tables, warnings)
+    }
+
+    /// Introspect configured tables via `src/catalog::discover_catalog`.
+    pub async fn introspect(
+        config: &GraphqlGatewayConfig,
+    ) -> std::result::Result<(Vec<TableDefinition>, Vec<String>), String> {
+        Self::introspect_catalog(config, None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn introspect_catalog(
+        config: &GraphqlGatewayConfig,
+        policy: Option<&crate::gateway_policy::GatewayPolicy>,
+    ) -> std::result::Result<(Vec<TableDefinition>, Vec<String>), CatalogError> {
+        let bcfg = Self::backend_config(config, "heliosproxy-graphql-introspect", policy);
+        let mut client = crate::backend::BackendClient::connect(&bcfg).await?;
+        let mut names: Vec<String> = Vec::with_capacity(config.tables.len() * 2);
+        for t in &config.tables {
+            names.push(t.name.clone());
+            let (schema, table) = split_table_name(&t.name);
+            if let Some(plural) = plural_table_candidate(table) {
+                let candidate = match schema {
+                    Some(s) => format!("{s}.{plural}"),
+                    None => plural,
+                };
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(&candidate)) {
+                    names.push(candidate);
+                }
+            }
+        }
+        let snapshot = discover_catalog(
+            &mut client,
+            CatalogScope::Tables(&names),
+            RelationKinds::StoredAndViews,
+            CatalogParts::ALL,
+            names.len().max(1),
+        )
+        .await;
+        client.close().await;
+        let snapshot = snapshot?;
+        Ok(Self::tables_from_catalog(config, &snapshot.tables))
+    }
+
+    /// Attach [`crate::gateway_cache::GatewayResultCache`].
+    #[cfg(feature = "query-cache")]
+    pub fn with_result_cache(
+        mut self,
+        cache: Option<crate::gateway_cache::GatewayResultCache>,
+    ) -> Self {
+        if let (Some(cache), Some(engine)) = (cache, Arc::get_mut(&mut self.engine)) {
+            engine.set_result_cache(cache);
+        }
+        self
+    }
+
+    /// Apply PG-wire request policies (`rate_limit`, `rewrite`, `circuit_breaker`,
+    /// `multi_tenancy`, `hba`, `tls`, `anomaly`).
     pub fn with_policy(mut self, policy: crate::gateway_policy::SharedGatewayPolicy) -> Self {
         if let Some(engine) = Arc::get_mut(&mut self.engine) {
             engine.set_policy(policy.clone());
@@ -102,16 +309,135 @@ impl GraphqlGateway {
         self
     }
 
+    fn spawn_introspection(&self) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.config.introspect || self.config.tables.is_empty() {
+            return None;
+        }
+        let config = self.config.clone();
+        let engine = self.engine.clone();
+        let policy = self.policy.clone();
+        let drain = self.drain.clone();
+        Some(tokio::spawn(async move {
+            let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let unsupported: UnsupportedTracker<String> =
+                UnsupportedTracker::new(UNSUPPORTED_TTL, 16);
+            let backend_key = format!("{}:{}", config.backend_host, config.backend_port);
+            #[cfg(feature = "query-cache")]
+            let mut last_gen = policy
+                .table_generations()
+                .map_or(0, |g| g.global_generation());
+            #[cfg(not(feature = "query-cache"))]
+            let last_gen = 0u64;
+
+            loop {
+                let now = Instant::now();
+                #[cfg(feature = "query-cache")]
+                let cur_epoch = policy
+                    .table_generations()
+                    .map_or(0, |g| g.global_generation());
+                #[cfg(not(feature = "query-cache"))]
+                let cur_epoch = last_gen;
+
+                if !unsupported.is_unsupported(&backend_key, cur_epoch, now) {
+                    match Self::introspect_catalog(&config, Some(&policy)).await {
+                        Ok((tables, warnings)) => {
+                            unsupported.clear_key(&backend_key);
+                            for warning in warnings {
+                                if reported.insert(warning.clone()) {
+                                    tracing::warn!("{warning}");
+                                }
+                            }
+                            engine.set_tables(&tables);
+                            tracing::info!(
+                                tables = tables.len(),
+                                generation = engine.generation(),
+                                "GraphQL gateway: schema introspected"
+                            );
+                        }
+                        Err(CatalogError::Unsupported(u)) => {
+                            if unsupported.record(
+                                backend_key.clone(),
+                                cur_epoch,
+                                Instant::now(),
+                                u.to_string(),
+                            ) {
+                                tracing::warn!(
+                                    backend = %backend_key,
+                                    reason = %u,
+                                    "GraphQL gateway: backend does not support PostgreSQL system catalogs; keeping static schema"
+                                );
+                            }
+                        }
+                        Err(reason) => {
+                            tracing::warn!(
+                                %reason,
+                                "GraphQL gateway: introspection failed; keeping current schema"
+                            );
+                        }
+                    }
+                }
+
+                #[cfg(feature = "query-cache")]
+                let gens = policy.table_generations().cloned();
+
+                if config.introspect_refresh_secs == 0 {
+                    #[cfg(feature = "query-cache")]
+                    {
+                        let Some(g) = gens else {
+                            return;
+                        };
+                        tokio::select! {
+                            next = g.global_advanced(last_gen) => {
+                                last_gen = next;
+                            }
+                            () = drain.closed() => return,
+                        }
+                        continue;
+                    }
+                    #[cfg(not(feature = "query-cache"))]
+                    return;
+                }
+
+                #[cfg(feature = "query-cache")]
+                match gens {
+                    Some(g) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(config.introspect_refresh_secs)) => {}
+                            next = g.global_advanced(last_gen) => {
+                                last_gen = next;
+                            }
+                            () = drain.closed() => return,
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(config.introspect_refresh_secs)) => {}
+                            () = drain.closed() => return,
+                        }
+                    }
+                }
+                #[cfg(not(feature = "query-cache"))]
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(config.introspect_refresh_secs)) => {}
+                    () = drain.closed() => return,
+                }
+            }
+        }))
+    }
+
     pub async fn run(self) -> Result<()> {
-        let listener = TcpListener::bind(&self.config.listen_address)
-            .await
-            .map_err(|e| {
-                ProxyError::Network(format!(
-                    "GraphQL gateway bind {}: {}",
-                    self.config.listen_address, e
-                ))
-            })?;
-        tracing::info!(addr = %self.config.listen_address, "GraphQL gateway listening");
+        let listener = crate::server::bind_reuseport(&self.config.listen_address).map_err(|e| {
+            ProxyError::Network(format!(
+                "GraphQL gateway bind {}: {}",
+                self.config.listen_address, e
+            ))
+        })?;
+        tracing::info!(
+            addr = %self.config.listen_address,
+            tls = self.config.use_proxy_tls,
+            "GraphQL gateway listening (SO_REUSEPORT)"
+        );
+        let _introspection = self.spawn_introspection();
         let config = self.config.clone();
         let engine = self.engine.clone();
         let admission = self.admission.clone();
@@ -159,6 +485,24 @@ impl GraphqlGateway {
         self.engine.execute_sql_for_test(sql).await
     }
 
+    /// [`Self::handle_with`] with this gateway's attached policy (tests).
+    #[cfg(test)]
+    pub(crate) async fn handle_for_test(
+        &self,
+        stream: tokio::net::TcpStream,
+        peer: Option<std::net::IpAddr>,
+    ) -> Result<()> {
+        Self::handle_with(
+            stream,
+            peer,
+            self.config.clone(),
+            self.engine.clone(),
+            self.admission.clone(),
+            self.policy.clone(),
+        )
+        .await
+    }
+
     /// [`Self::handle_with`] with no request policies (tests).
     #[cfg(test)]
     async fn handle(
@@ -172,7 +516,7 @@ impl GraphqlGateway {
     }
 
     async fn handle_with(
-        mut stream: tokio::net::TcpStream,
+        stream: tokio::net::TcpStream,
         peer: Option<std::net::IpAddr>,
         cfg: Arc<GraphqlGatewayConfig>,
         engine: Arc<GraphQLEngine>,
@@ -180,14 +524,15 @@ impl GraphqlGateway {
         policy: crate::gateway_policy::SharedGatewayPolicy,
     ) -> Result<()> {
         use crate::http_util;
-        let (reader, mut writer) = stream.split();
+        let client_stream =
+            http_util::accept_gateway_stream(stream, cfg.use_proxy_tls, &policy).await?;
+        let (reader, mut writer) = tokio::io::split(client_stream);
         let mut reader = BufReader::new(reader);
 
-        // Bounded request read: overall deadline + header count/byte caps.
         let deadline = tokio::time::Instant::now() + http_util::HTTP_READ_TIMEOUT;
         let head = match http_util::read_head(&mut reader, deadline).await {
             Ok(h) => h,
-            Err(_) => return Ok(()), // timeout / oversized headers / early close
+            Err(_) => return Ok(()),
         };
         let method = head.method.as_str();
         let path = head.path.as_str();
@@ -195,28 +540,84 @@ impl GraphqlGateway {
         if method == "GET" && (path == "/health" || path == "/") {
             return Self::respond(&mut writer, 200, &json!({"status":"ok"})).await;
         }
-        // Constant-time Bearer check.
-        let authorized = match cfg.auth_token.as_ref() {
-            None => true,
-            Some(tok) => head
-                .header("authorization")
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .map(|got| http_util::constant_time_eq_str(got, tok))
-                .unwrap_or(false),
+        let (effective_user, backend_auth, tenant) = if cfg.use_proxy_auth {
+            match policy
+                .authenticate_http(&head.headers, peer, &cfg.tenant_header)
+                .await
+            {
+                Ok((auth, resolved_tenant)) => (
+                    auth.user_id,
+                    Some((auth.role, auth.password)),
+                    resolved_tenant,
+                ),
+                Err(crate::gateway_policy::GatewayHttpAuthError::Unauthorized) => {
+                    return Self::respond(&mut writer, 401, &json!({"error":"unauthorized"})).await;
+                }
+                Err(crate::gateway_policy::GatewayHttpAuthError::Forbidden(msg)) => {
+                    return Self::respond(&mut writer, 403, &json!({"errors":[{"message": msg}]}))
+                        .await;
+                }
+                Err(crate::gateway_policy::GatewayHttpAuthError::Unavailable(msg)) => {
+                    return Self::respond(&mut writer, 503, &json!({"errors":[{"message": msg}]}))
+                        .await;
+                }
+            }
+        } else {
+            let authorized = match cfg.auth_token.as_ref() {
+                None => true,
+                Some(tok) => head
+                    .header("authorization")
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .map(|got| http_util::constant_time_eq_str(got, tok))
+                    .unwrap_or(false),
+            };
+            if !authorized {
+                policy.record_auth_outcome("", peer, false);
+                return Self::respond(&mut writer, 401, &json!({"error":"unauthorized"})).await;
+            }
+            let tenant = match policy.request_tenant(|name| head.header(name)) {
+                Ok(t) => t,
+                Err(denied) => {
+                    return Self::respond(
+                        &mut writer,
+                        denied.http_status(),
+                        &json!({"errors":[{"message": denied.to_string()}]}),
+                    )
+                    .await
+                }
+            };
+            (cfg.backend_user.clone(), None, tenant)
         };
-        if !authorized {
-            return Self::respond(&mut writer, 401, &json!({"error":"unauthorized"})).await;
+
+        if let Err(denied) = policy.check_hba(
+            cfg.enforce_hba,
+            peer,
+            &effective_user,
+            cfg.backend_database.as_deref(),
+        ) {
+            return Self::respond(
+                &mut writer,
+                denied.http_status(),
+                &json!({"errors":[{"message": denied.to_string()}]}),
+            )
+            .await;
         }
-        // H-06: the tenant this request acts for, when `tenant_header` is set.
-        let tenant = match policy.request_tenant(|name| head.header(name)) {
-            Ok(t) => t,
-            Err(denied) => {
+
+        // `GET /graphql/sdl`, `GET /sdl`, or `GET ...?sdl` returns SDL text.
+        if method == "GET" && is_sdl_request(path) {
+            let sdl = engine.generate_sdl();
+            return Self::respond_sdl(&mut writer, &sdl).await;
+        }
+
+        let min_lsn = match policy.request_min_lsn(|name| head.header(name)) {
+            Ok(v) => v,
+            Err(err) => {
                 return Self::respond(
                     &mut writer,
-                    denied.http_status(),
-                    &json!({"errors":[{"message": denied.to_string()}]}),
+                    400,
+                    &json!({"errors":[{"message": err.to_string()}]}),
                 )
-                .await
+                .await;
             }
         };
         if method != "POST" {
@@ -227,7 +628,6 @@ impl GraphqlGateway {
             )
             .await;
         }
-        // Reject an oversized declared body BEFORE allocating for it.
         if head.content_length > http_util::MAX_HTTP_BODY_BYTES {
             return Self::respond(&mut writer, 413, &json!({"error":"request body too large"}))
                 .await;
@@ -249,46 +649,47 @@ impl GraphqlGateway {
                 .await
             }
         };
-        let query = req
-            .get("query")
-            .and_then(|q| q.as_str())
-            .unwrap_or("")
-            .trim();
-        if query.is_empty() {
-            return Self::respond(
-                &mut writer,
-                400,
-                &json!({"errors":[{"message":"missing 'query'"}]}),
-            )
-            .await;
-        }
+        let gql_request = match GraphQLRequest::from_json_body(&req) {
+            Ok(r) => r,
+            Err(e) => {
+                return Self::respond(
+                    &mut writer,
+                    400,
+                    &json!({"errors":[{"message": e.to_string()}]}),
+                )
+                .await;
+            }
+        };
 
-        // Admission cap (H-06 `max_concurrent_requests`): only the actual
-        // backend-hitting work is gated, not the health probe / auth-failure /
-        // malformed-request paths above, so a saturated gateway still answers
-        // liveness checks. The permit is held for the rest of this request.
         let _permit = match admission.try_acquire() {
             Ok(p) => p,
             Err(_) => return Self::respond_busy(&mut writer).await,
         };
 
-        // H-06: the PG-wire rate limit applies per GraphQL request.
+        let preview_sql = policy
+            .estimates_rate_limit_cost()
+            .then(|| engine.preview_sql(&gql_request))
+            .flatten();
+
         let who = crate::gateway_policy::RequestIdentity {
             peer,
-            user: &cfg.backend_user,
+            user: &effective_user,
             database: cfg.backend_database.as_deref(),
+            tenant: tenant.as_ref(),
+            sql: preview_sql.as_deref(),
         };
-        if let Err(denied) = policy.admit_request(who).await {
-            return Self::respond(
-                &mut writer,
-                denied.http_status(),
-                &json!({"errors":[{"message": denied.to_string()}]}),
-            )
-            .await;
-        }
+        let _rate_guard = match policy.admit_request_guarded(who).await {
+            Ok(guard) => guard,
+            Err(denied) => {
+                return Self::respond(
+                    &mut writer,
+                    denied.http_status(),
+                    &json!({"errors":[{"message": denied.to_string()}]}),
+                )
+                .await;
+            }
+        };
 
-        // `[multi_tenancy]` active-query cap: the tenant's permit is held for
-        // the request and returned on every path when it drops.
         let _query_permit = match policy.admit_tenant_query(tenant.as_ref()).await {
             Ok(p) => p,
             Err(denied) => {
@@ -301,20 +702,33 @@ impl GraphqlGateway {
             }
         };
 
-        let mut context = crate::graphql::ExecutionContext::default();
+        let mut context = crate::graphql::ExecutionContext {
+            user_id: Some(effective_user),
+            ..Default::default()
+        };
+        if cfg.use_proxy_auth {
+            if let Some((ref role, _)) = backend_auth {
+                context.roles.push(role.clone());
+            }
+        }
         if let Some(t) = tenant {
             context
                 .metadata
                 .insert(crate::gateway_policy::TENANT_METADATA_KEY.to_string(), t.0);
         }
+        if let Some(lsn) = min_lsn {
+            context.metadata.insert(
+                crate::graphql::engine::MIN_LSN_METADATA_KEY.to_string(),
+                lsn.to_string(),
+            );
+        }
+
         let response = engine
-            .execute_with_context(GraphQLRequest::new(query), context)
+            .execute_gateway_request(gql_request, context, backend_auth, peer)
             .await;
         let errors = response.errors.map(|errs| {
             errs.iter()
                 .map(|e| {
-                    // A refused result carries its code (`RESULT_TOO_LARGE`) in
-                    // extensions; other errors keep the message-only shape.
                     if matches!(e.code, crate::graphql::ErrorCode::ResultTooLarge) {
                         e.to_json()
                     } else {
@@ -323,8 +737,37 @@ impl GraphqlGateway {
                 })
                 .collect::<Vec<_>>()
         });
-        let body = json!({ "data": response.data, "errors": errors });
-        Self::respond(&mut writer, 200, &body).await
+        let mut body_map = serde_json::Map::new();
+        body_map.insert("data".to_string(), response.data.unwrap_or(Value::Null));
+        body_map.insert(
+            "errors".to_string(),
+            errors.map(Value::Array).unwrap_or(Value::Null),
+        );
+        if let Some(ext) = response.extensions {
+            if let Some(cache_ext) = ext.get("cache") {
+                let mut ext_obj = serde_json::Map::new();
+                ext_obj.insert("cache".to_string(), cache_ext.clone());
+                body_map.insert("extensions".to_string(), Value::Object(ext_obj));
+            }
+        }
+        let body = Value::Object(body_map);
+        let extra = policy.commit_lsn_extra_header();
+        Self::respond_with_extra_headers(&mut writer, 200, &body, &extra).await
+    }
+
+    async fn respond_sdl<W: AsyncWriteExt + Unpin>(writer: &mut W, sdl: &str) -> Result<()> {
+        let payload = sdl.as_bytes();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        crate::http_util::write_response_bounded(
+            writer,
+            head.as_bytes(),
+            payload,
+            "GraphQL SDL write",
+        )
+        .await
     }
 
     async fn respond<W: AsyncWriteExt + Unpin>(
@@ -335,9 +778,6 @@ impl GraphqlGateway {
         Self::respond_with_extra_headers(writer, status, body, "").await
     }
 
-    /// Admission-cap rejection (H-06 `max_concurrent_requests`): 503 +
-    /// `Retry-After`, telling the client this is transient load-shedding, not
-    /// a permanent error.
     async fn respond_busy<W: AsyncWriteExt + Unpin>(writer: &mut W) -> Result<()> {
         let body = json!({"errors":[{"message":"too many concurrent GraphQL requests"}]});
         let retry_after = format!(
@@ -354,19 +794,7 @@ impl GraphqlGateway {
         extra_headers: &str,
     ) -> Result<()> {
         let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
-        let reason = match status {
-            200 => "OK",
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            404 => "Not Found",
-            405 => "Method Not Allowed",
-            413 => "Payload Too Large",
-            429 => "Too Many Requests",
-            500 => "Internal Server Error",
-            503 => "Service Unavailable",
-            s if s < 400 => "OK",
-            _ => "Error",
-        };
+        let reason = crate::http_util::reason_phrase(status);
         let head = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
             status,
@@ -374,33 +802,75 @@ impl GraphqlGateway {
             payload.len(),
             extra_headers,
         );
-        writer
-            .write_all(head.as_bytes())
-            .await
-            .map_err(|e| ProxyError::Network(format!("GraphQL gw write: {}", e)))?;
-        writer
-            .write_all(&payload)
-            .await
-            .map_err(|e| ProxyError::Network(format!("GraphQL gw write: {}", e)))?;
-        let _ = writer.flush().await;
-        Ok(())
+        crate::http_util::write_response_bounded(
+            writer,
+            head.as_bytes(),
+            &payload,
+            "GraphQL gw write",
+        )
+        .await
+    }
+}
+
+fn is_sdl_request(path: &str) -> bool {
+    let (route, query) = match path.split_once('?') {
+        Some((r, q)) => (r, Some(q)),
+        None => (path, None),
+    };
+    if route == "/sdl" || route == "/graphql/sdl" {
+        return true;
+    }
+    query.is_some_and(|q| {
+        q.split('&')
+            .any(|part| part == "sdl" || part == "sdl=1" || part == "sdl=true")
+    })
+}
+
+fn split_table_name(name: &str) -> (Option<&str>, &str) {
+    match name.rsplit_once('.') {
+        Some((schema, table)) => (Some(schema.trim()), table.trim()),
+        None => (None, name.trim()),
+    }
+}
+
+fn plural_table_candidate(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.ends_with('s') || trimmed.ends_with('S') {
+        return None;
+    }
+    if trimmed.ends_with('y') && trimmed.len() > 2 {
+        let prev = trimmed.as_bytes()[trimmed.len() - 2].to_ascii_lowercase();
+        if !matches!(prev, b'a' | b'e' | b'i' | b'o' | b'u') {
+            return Some(format!("{}ies", &trimmed[..trimmed.len() - 1]));
+        }
+    }
+    if trimmed.ends_with("sh")
+        || trimmed.ends_with("ch")
+        || trimmed.ends_with('x')
+        || trimmed.ends_with('z')
+    {
+        return Some(format!("{trimmed}es"));
+    }
+    Some(format!("{trimmed}s"))
+}
+
+fn text_column(name: &str) -> ColumnDefinition {
+    ColumnDefinition {
+        name: name.to_string(),
+        data_type: "text".to_string(),
+        nullable: true,
+        is_primary_key: name == "id",
+        has_default: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graphql::SchemaIntrospector;
     use tokio::io::AsyncReadExt;
     use tokio::net::{TcpListener, TcpStream};
 
-    /// A connected loopback TCP pair standing in for a real client/proxy
-    /// socket. `handle()` takes a concrete `tokio::net::TcpStream` (it calls
-    /// the inherent `TcpStream::split`, not a generic `AsyncRead + AsyncWrite`
-    /// split), so a `tokio::io::duplex` pair — which is what the plan asked
-    /// for — cannot be substituted for it. A loopback TCP pair is the
-    /// equivalent that satisfies the concrete type while still involving no
-    /// real backend. `respond()` below IS generic over `AsyncWriteExt`, so
-    /// that test uses a literal `tokio::io::duplex`.
     async fn tcp_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -410,10 +880,9 @@ mod tests {
     }
 
     fn offline_engine() -> Arc<GraphQLEngine> {
-        // No `.with_backend`/`.with_pool`: the engine runs in offline mode
-        // (backend: None) and never dials out, so these tests exercise only
-        // the HTTP parsing/response path in `handle()`.
-        let schema = SchemaIntrospector::new().build_schema(&[]);
+        let schema = SchemaIntrospector::new()
+            .with_mutations(false)
+            .build_schema(&[]);
         Arc::new(GraphQLEngine::new(GraphQLConfig::default(), schema))
     }
 
@@ -447,6 +916,24 @@ mod tests {
 
         assert_eq!(status_line(&resp), "HTTP/1.1 405 Method Not Allowed");
         assert!(resp.contains("use POST with a GraphQL query"));
+    }
+
+    #[tokio::test]
+    async fn handle_serves_sdl_on_graphql_sdl_and_query_param() {
+        for path in ["/graphql/sdl", "/graphql?sdl"] {
+            let (mut client, server) = tcp_pair().await;
+            let cfg = Arc::new(GraphqlGatewayConfig::default());
+            let engine = offline_engine();
+            let task = tokio::spawn(GraphqlGateway::handle(server, cfg, engine, admission(4)));
+
+            let req = format!("GET {path} HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+            client.write_all(req.as_bytes()).await.unwrap();
+            let resp = read_all(&mut client).await;
+            task.await.unwrap().unwrap();
+
+            assert_eq!(status_line(&resp), "HTTP/1.1 200 OK", "{path}: {resp}");
+            assert!(resp.contains("type Query"), "{path}: {resp}");
+        }
     }
 
     #[tokio::test]
@@ -498,9 +985,6 @@ mod tests {
         let engine = offline_engine();
         let task = tokio::spawn(GraphqlGateway::handle(server, cfg, engine, admission(4)));
 
-        // MAX_HTTP_BODY_BYTES (8 MiB) is checked against the DECLARED
-        // Content-Length before any body bytes are read, so the client need
-        // not actually send that many bytes to trigger the 413.
         let oversized = crate::http_util::MAX_HTTP_BODY_BYTES + 1;
         let req = format!(
             "POST /graphql HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
@@ -534,8 +1018,6 @@ mod tests {
 
     #[tokio::test]
     async fn handle_health_bypasses_the_admission_cap() {
-        // A liveness probe must still succeed even when every permit is
-        // exhausted — only backend-hitting requests are gated.
         let (mut client, server) = tcp_pair().await;
         let cfg = Arc::new(GraphqlGatewayConfig::default());
         let engine = offline_engine();
@@ -556,8 +1038,6 @@ mod tests {
         let (mut client, server) = tcp_pair().await;
         let cfg = Arc::new(GraphqlGatewayConfig::default());
         let engine = offline_engine();
-        // Zero permits: the first request that reaches the admission check
-        // must be rejected as busy rather than block forever.
         let task = tokio::spawn(GraphqlGateway::handle(server, cfg, engine, admission(0)));
 
         let body = br#"{"query":"{ dummy }"}"#;
@@ -582,7 +1062,7 @@ mod tests {
         GraphqlGateway::respond(&mut server, 200, &body)
             .await
             .unwrap();
-        drop(server); // close the write half so the client sees EOF
+        drop(server);
 
         let mut buf = Vec::new();
         client.read_to_end(&mut buf).await.unwrap();
@@ -616,7 +1096,6 @@ mod tests {
         }
     }
 
-    /// POST one GraphQL query as the tenant named by `header` (offline engine).
     #[cfg(feature = "multi-tenancy")]
     async fn post_query_as(
         policy: crate::gateway_policy::SharedGatewayPolicy,
@@ -644,10 +1123,6 @@ mod tests {
         resp
     }
 
-    /// `[multi_tenancy]` active-query cap on GraphQL: while a tenant's permit
-    /// is held, its request is refused with 429 and a GraphQL error; another
-    /// tenant is unaffected; once the permit is returned the tenant's requests
-    /// are served again.
     #[cfg(feature = "multi-tenancy")]
     #[tokio::test]
     async fn a_tenant_at_its_active_query_cap_is_refused_with_429() {
@@ -681,10 +1156,6 @@ mod tests {
         }
     }
 
-    /// `[graphql_gateway] max_result_rows`: a request whose generated SQL
-    /// returns past the cap gets a GraphQL error with extensions.code
-    /// RESULT_TOO_LARGE (not truncated data); at the cap it is served; the
-    /// pooled connection is reused, in sync, across both.
     #[tokio::test]
     async fn a_result_past_max_result_rows_is_refused_with_result_too_large() {
         use std::sync::atomic::Ordering;
@@ -721,7 +1192,6 @@ mod tests {
         );
     }
 
-    /// POST one GraphQL query to `gw`'s engine (no request policies).
     async fn post_graphql(
         gw: &GraphqlGateway,
         config: &GraphqlGatewayConfig,
@@ -748,9 +1218,6 @@ mod tests {
         resp
     }
 
-    /// `[graphql_gateway] max_result_bytes` with one 64 MiB cell: a
-    /// RESULT_TOO_LARGE error without the cell held, and the pooled connection
-    /// serves the next request.
     #[tokio::test]
     async fn an_oversized_cell_is_refused_and_the_connection_stays_in_sync() {
         use std::sync::atomic::Ordering;
@@ -785,5 +1252,190 @@ mod tests {
             1,
             "connection reused"
         );
+    }
+
+    #[tokio::test]
+    async fn run_binds_with_so_reuseport_for_binary_handoff() {
+        let probe = crate::server::bind_reuseport("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        let cfg = GraphqlGatewayConfig {
+            listen_address: addr,
+            ..GraphqlGatewayConfig::default()
+        };
+        let pool: crate::gateway_pool::SharedBackendPool =
+            Arc::new(crate::gateway_pool::BackendClientPool::new(0));
+        let drain1 = crate::gateway_drain::GatewayDrain::new();
+        let drain2 = crate::gateway_drain::GatewayDrain::new();
+        drop(probe);
+
+        let gw1 = tokio::spawn(
+            GraphqlGateway::new(cfg.clone(), pool.clone())
+                .with_drain(drain1.clone())
+                .run(),
+        );
+        let gw2 = tokio::spawn(
+            GraphqlGateway::new(cfg, pool)
+                .with_drain(drain2.clone())
+                .run(),
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !gw1.is_finished(),
+            "first GraphQL gateway listener stays bound"
+        );
+        assert!(
+            !gw2.is_finished(),
+            "second GraphQL gateway listener binds same port via SO_REUSEPORT"
+        );
+
+        drain1.close();
+        drain2.close();
+        gw1.await.unwrap().unwrap();
+        gw2.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn graphql_gateway_executes_mutations_fks_singular_queries_and_typed_cache() {
+        use crate::gateway_fake_pg::{FakePg, FakeResponse};
+        let fake = FakePg::spawn_scripted(|sql, _params| {
+            if sql.starts_with("INSERT INTO public.orders") {
+                FakeResponse::Rows {
+                    columns: vec![("id", 23), ("status", 25), ("user_id", 23)],
+                    rows: vec![vec![
+                        Some("7".into()),
+                        Some("paid".into()),
+                        Some("99".into()),
+                    ]],
+                    tag: "INSERT 0 1",
+                }
+            } else if sql.starts_with("UPDATE public.orders") {
+                FakeResponse::Rows {
+                    columns: vec![("id", 23), ("status", 25)],
+                    rows: vec![vec![Some("7".into()), Some("shipped".into())]],
+                    tag: "UPDATE 1",
+                }
+            } else if sql.starts_with("DELETE FROM public.orders") {
+                FakeResponse::Rows {
+                    columns: vec![("id", 23)],
+                    rows: vec![vec![Some("7".into())]],
+                    tag: "DELETE 1",
+                }
+            } else if sql.contains("FROM public.users") {
+                FakeResponse::Rows {
+                    columns: vec![("name", 25), ("id", 23)],
+                    rows: vec![vec![Some("Alice".into()), Some("99".into())]],
+                    tag: "SELECT 1",
+                }
+            } else {
+                FakeResponse::Rows {
+                    columns: vec![("id", 23), ("user_id", 23)],
+                    rows: vec![vec![Some("7".into()), Some("99".into())]],
+                    tag: "SELECT 1",
+                }
+            }
+        })
+        .await;
+
+        let cfg = GraphqlGatewayConfig {
+            backend_port: fake.port(),
+            read_only: false,
+            introspect: false,
+            cache_enabled: true,
+            tables: vec![
+                crate::config::GqlTableToml {
+                    name: "users".into(),
+                    columns: vec!["id".into(), "name".into()],
+                },
+                crate::config::GqlTableToml {
+                    name: "orders".into(),
+                    columns: vec!["id".into(), "status".into(), "user_id".into()],
+                },
+            ],
+            ..GraphqlGatewayConfig::default()
+        };
+        let pool: crate::gateway_pool::SharedBackendPool =
+            Arc::new(crate::gateway_pool::BackendClientPool::new(2));
+        let gw = GraphqlGateway::new(cfg.clone(), pool);
+        // Set typed tables with FK orders.user_id -> users.id (Int!)
+        gw.engine.set_tables(&[
+            TableDefinition::new("users")
+                .column(ColumnDefinition::new("id", "integer").primary_key())
+                .column(ColumnDefinition::new("name", "text").nullable(false)),
+            TableDefinition::new("orders")
+                .column(ColumnDefinition::new("id", "serial").primary_key())
+                .column(ColumnDefinition::new("status", "text").nullable(false))
+                .column(ColumnDefinition::new("user_id", "integer").nullable(false))
+                .foreign_key(ForeignKeyDefinition::new("user", "user_id", "users", "id")),
+        ]);
+
+        #[cfg(feature = "query-cache")]
+        let gw = {
+            let qc = Arc::new(crate::cache::QueryCache::new(
+                crate::cache::CacheConfig::default(),
+            ));
+            let rules = crate::gateway_cache::CacheRules::new(
+                Arc::new(crate::sql_text::VolatileScan::new(
+                    std::iter::empty::<&str>(),
+                )),
+                None,
+                true,
+            );
+            let gw_cache = crate::gateway_cache::GatewayResultCache::new(
+                crate::gateway_policy::GatewayKind::Graphql,
+                qc,
+                rules,
+                ("127.0.0.1", fake.port(), "postgres", None),
+            );
+            gw.with_result_cache(Some(gw_cache))
+        };
+
+        // 1. Singular PK root query returns nullable JSON Object + batched FK `user` (with Int user_id hidden column!)
+        let resp = post_graphql(&gw, &cfg, r#"{ order(id: 7) { id user { name } } }"#).await;
+        let json_body: Value =
+            serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(json_body["errors"].is_null(), "{json_body}");
+        assert!(
+            json_body["data"]["order"].is_object(),
+            "singular root field must return Object, not Array: {json_body}"
+        );
+        assert_eq!(json_body["data"]["order"]["user"]["name"], "Alice");
+
+        // 2. Second identical read hits GatewayResultCache (`extensions.cache.hits == 2`)
+        #[cfg(feature = "query-cache")]
+        {
+            let hit_resp =
+                post_graphql(&gw, &cfg, r#"{ order(id: 7) { id user { name } } }"#).await;
+            let hit_json: Value =
+                serde_json::from_str(hit_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(hit_json["extensions"]["cache"]["hits"], 2, "{hit_json}");
+        }
+
+        // 3. Create, Update, Delete parameterized mutations when read_only = false
+        let m_create = post_graphql(
+            &gw,
+            &cfg,
+            r#"mutation { createOrders(input: { status: \"paid\", userId: 99 }) { id status user { name } } }"#,
+        )
+        .await;
+        let m_json: Value =
+            serde_json::from_str(m_create.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(m_json["errors"].is_null(), "{m_json}");
+        assert_eq!(m_json["data"]["createOrders"]["status"], "paid");
+        assert_eq!(m_json["data"]["createOrders"]["user"]["name"], "Alice");
+
+        let m_update = post_graphql(
+            &gw,
+            &cfg,
+            r#"mutation { updateOrders(id: 7, input: { status: \"shipped\" }) { id status } }"#,
+        )
+        .await;
+        let mu_json: Value =
+            serde_json::from_str(m_update.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(mu_json["data"]["updateOrders"]["status"], "shipped");
+
+        let m_delete = post_graphql(&gw, &cfg, r#"mutation { deleteOrders(id: 7) { id } }"#).await;
+        let md_json: Value =
+            serde_json::from_str(m_delete.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(md_json["errors"].is_null(), "{md_json}");
     }
 }

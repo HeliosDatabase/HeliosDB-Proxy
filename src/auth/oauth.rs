@@ -1,14 +1,17 @@
 //! OAuth Token Introspection
 //!
-//! Validates OAuth access tokens using RFC 7662 token introspection.
+//! Validates OAuth 2.0 access tokens using RFC 7662 token introspection over
+//! hardened async `reqwest` (no redirects, bounded 1 MiB response body, custom
+//! CA bundle support, `https://` required off-loopback) and caches verified
+//! active responses under domain-separated SHA-256 digests clamped to `exp`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use parking_lot::RwLock;
 use thiserror::Error;
 
+use super::cache::{clamp_ttl_to_exp, credential_digest, BoundedCache};
 use super::config::{Identity, OAuthConfig};
 
 /// OAuth errors
@@ -35,27 +38,79 @@ pub enum OAuthError {
     #[error("Configuration error: {0}")]
     ConfigurationError(String),
 
-    /// The requested OAuth operation is not implemented in this release. It
-    /// fails closed instead of returning fabricated tokens or introspection
-    /// results.
+    /// Kept for SemVer compatibility with `v3.1.0` (`TokenExchange` methods).
     #[error("Not supported: {0}")]
     NotSupported(String),
 }
 
-/// OAuth client for token introspection.
-///
-/// RFC 7662 introspection over HTTP is not implemented in this release:
-/// [`OAuthClient::introspect`] and [`OAuthClient::validate_to_identity`] fail
-/// closed with [`OAuthError::NotSupported`] and never accept a token.
-pub struct OAuthClient {
-    /// Configuration
-    config: OAuthConfig,
+/// Default number of introspection responses cached in [`OAuthClient`].
+pub const DEFAULT_OAUTH_CACHE_ENTRIES: usize = 10_000;
 
-    /// Token cache
-    cache: Arc<RwLock<TokenCache>>,
+/// Default timeout for [`OAuthClient`] HTTP requests when none is specified.
+pub const DEFAULT_OAUTH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default cap on an introspection response body (1 MiB).
+pub const DEFAULT_INTROSPECTION_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// POST `token` to the RFC 7662 introspection endpoint of `cfg` with HTTP Basic
+/// client authentication and return the parsed JSON object.
+pub async fn introspect_token(
+    client: &reqwest::Client,
+    cfg: &OAuthConfig,
+    token: &str,
+    max_response_bytes: usize,
+) -> Result<serde_json::Map<String, serde_json::Value>, OAuthError> {
+    super::provider_http::validate_provider_url(&cfg.introspection_url, "introspection_url")
+        .map_err(OAuthError::ConfigurationError)?;
+    let response = client
+        .post(&cfg.introspection_url)
+        .basic_auth(&cfg.client_id, Some(&cfg.client_secret))
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&[("token", token), ("token_type_hint", "access_token")])
+        .send()
+        .await
+        .map_err(|e| OAuthError::NetworkError(format!("introspection request: {e}")))?;
+    if !response.status().is_success() {
+        return Err(OAuthError::NetworkError(format!(
+            "introspection endpoint returned HTTP {}",
+            response.status()
+        )));
+    }
+    let body = super::provider_http::read_bounded_body(response, max_response_bytes)
+        .await
+        .map_err(|e| OAuthError::InvalidResponse(format!("introspection response: {e}")))?;
+    serde_json::from_slice(&body).map_err(|e| {
+        OAuthError::InvalidResponse(format!("introspection response is not a JSON object: {e}"))
+    })
 }
 
-/// Token introspection response
+/// OAuth client for RFC 7662 token introspection.
+pub struct OAuthClient {
+    config: OAuthConfig,
+    cache: Arc<BoundedCache<IntrospectionResponse>>,
+    http: Option<(reqwest::Client, usize)>,
+}
+
+fn deserialize_aud_first_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        Single(String),
+        Multi(Vec<String>),
+    }
+    let opt = Option::<StringOrVec>::deserialize(deserializer)?;
+    Ok(match opt {
+        None => None,
+        Some(StringOrVec::Single(s)) => Some(s),
+        Some(StringOrVec::Multi(list)) => list.into_iter().next(),
+    })
+}
+
+/// Token introspection response (SemVer-compatible with `v3.1.0`).
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct IntrospectionResponse {
     /// Whether the token is active
@@ -93,8 +148,8 @@ pub struct IntrospectionResponse {
     #[serde(default)]
     pub sub: Option<String>,
 
-    /// Audience
-    #[serde(default)]
+    /// Audience (accepts string or array; full array is also preserved in `extra["aud_list"]`)
+    #[serde(default, deserialize_with = "deserialize_aud_first_string")]
     pub aud: Option<String>,
 
     /// Issuer
@@ -111,13 +166,9 @@ pub struct IntrospectionResponse {
 }
 
 impl IntrospectionResponse {
-    /// Convert to Identity
+    /// Convert to [`Identity`].
     pub fn to_identity(&self) -> Identity {
-        let roles = self
-            .scope
-            .as_ref()
-            .map(|s| s.split_whitespace().map(String::from).collect())
-            .unwrap_or_default();
+        let roles = self.scopes();
 
         Identity {
             user_id: self
@@ -153,32 +204,26 @@ impl IntrospectionResponse {
         }
     }
 
-    /// Check if token is valid
+    /// Check if token is active and within `[nbf, exp]`.
     pub fn is_valid(&self) -> bool {
         if !self.active {
             return false;
         }
-
-        // Check expiration
+        let now = chrono::Utc::now().timestamp();
         if let Some(exp) = self.exp {
-            let now = chrono::Utc::now().timestamp();
             if now > exp {
                 return false;
             }
         }
-
-        // Check not-before
         if let Some(nbf) = self.nbf {
-            let now = chrono::Utc::now().timestamp();
             if now < nbf {
                 return false;
             }
         }
-
         true
     }
 
-    /// Get scopes as a list
+    /// Get scopes as a list.
     pub fn scopes(&self) -> Vec<String> {
         self.scope
             .as_ref()
@@ -186,190 +231,140 @@ impl IntrospectionResponse {
             .unwrap_or_default()
     }
 
-    /// Check if token has a specific scope
+    /// Check if token has a specific scope.
     pub fn has_scope(&self, scope: &str) -> bool {
         self.scopes().iter().any(|s| s == scope)
     }
-}
 
-/// Token cache entry
-struct CachedToken {
-    response: IntrospectionResponse,
-    cached_at: Instant,
-}
-
-/// Token cache
-struct TokenCache {
-    entries: HashMap<String, CachedToken>,
-    max_size: usize,
-    ttl: Duration,
-}
-
-impl TokenCache {
-    fn new(max_size: usize, ttl: Duration) -> Self {
-        Self {
-            entries: HashMap::new(),
-            max_size,
-            ttl,
+    fn matches_audience(&self, expected: &str) -> bool {
+        if self.aud.as_deref() == Some(expected) {
+            return true;
         }
-    }
-
-    fn get(&self, token: &str) -> Option<&IntrospectionResponse> {
-        self.entries.get(token).and_then(|cached| {
-            if cached.cached_at.elapsed() < self.ttl {
-                Some(&cached.response)
-            } else {
-                None
-            }
-        })
-    }
-
-    fn insert(&mut self, token: String, response: IntrospectionResponse) {
-        if self.entries.len() >= self.max_size {
-            self.evict_expired();
-        }
-        self.entries.insert(
-            token,
-            CachedToken {
-                response,
-                cached_at: Instant::now(),
-            },
-        );
-    }
-
-    fn evict_expired(&mut self) {
-        self.entries
-            .retain(|_, cached| cached.cached_at.elapsed() < self.ttl);
-    }
-
-    fn invalidate(&mut self, token: &str) {
-        self.entries.remove(token);
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
+        self.extra
+            .get("aud_list")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(expected)))
     }
 }
 
 impl OAuthClient {
-    /// Create a new OAuth client
+    /// Create a new OAuth client.
     pub fn new(config: OAuthConfig) -> Self {
-        let cache_ttl = config.cache_ttl;
-
+        let http = super::provider_http::build_http_client(DEFAULT_OAUTH_TIMEOUT, None)
+            .ok()
+            .map(|client| (client, DEFAULT_INTROSPECTION_MAX_RESPONSE_BYTES));
         Self {
             config,
-            cache: Arc::new(RwLock::new(TokenCache::new(10000, cache_ttl))),
+            cache: Arc::new(BoundedCache::new(DEFAULT_OAUTH_CACHE_ENTRIES)),
+            http,
         }
     }
 
-    /// Introspect a token.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`OAuthError::NotSupported`] in this release: token
-    /// introspection over HTTP is not implemented, so no token is accepted and
-    /// nothing is added to the token cache.
+    /// Supply a custom `reqwest::Client` and response-body byte cap.
+    pub fn with_http_client(mut self, client: reqwest::Client, max_response_bytes: usize) -> Self {
+        self.http = Some((client, max_response_bytes));
+        self
+    }
+
+    fn cache_key(token: &str) -> [u8; 32] {
+        credential_digest(b"oauth-client", &[token.as_bytes()])
+    }
+
+    /// Introspect a token against the configured RFC 7662 endpoint.
     pub async fn introspect(&self, token: &str) -> Result<IntrospectionResponse, OAuthError> {
-        // Check cache first
-        if let Some(cached) = self.cache.read().get(token) {
+        let key = Self::cache_key(token);
+        if let Some(cached) = self.cache.get(&key) {
             if cached.is_valid() {
-                return Ok(cached.clone());
+                return Ok(cached);
             }
         }
 
-        // Perform introspection
         let response = self.do_introspect(token).await?;
-
-        // Validate response
         if !response.active {
             return Err(OAuthError::TokenNotActive);
         }
-
         if !response.is_valid() {
             return Err(OAuthError::TokenExpired);
         }
-
-        // Cache successful response
-        self.cache
-            .write()
-            .insert(token.to_string(), response.clone());
-
-        Ok(response)
-    }
-
-    /// Perform the introspection request against the configured endpoint.
-    async fn do_introspect(&self, _token: &str) -> Result<IntrospectionResponse, OAuthError> {
-        Err(OAuthError::NotSupported(format!(
-            "OAuth token introspection over HTTP ({}) is not supported in this release",
-            self.config.introspection_url
-        )))
-    }
-
-    /// Validate a token and return identity.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`OAuthError::NotSupported`] in this release, because
-    /// [`OAuthClient::introspect`] does.
-    pub async fn validate_to_identity(&self, token: &str) -> Result<Identity, OAuthError> {
-        let response = self.introspect(token).await?;
-
-        // Check required scopes
-        if !self.config.required_scopes.is_empty() {
-            for scope in &self.config.required_scopes {
-                if !response.has_scope(scope) {
-                    return Err(OAuthError::InvalidScope);
-                }
+        if !self.config.issuer.is_empty() && response.iss.as_deref() != Some(&self.config.issuer) {
+            return Err(OAuthError::IntrospectionFailed(
+                "the token was issued by another issuer".to_string(),
+            ));
+        }
+        if let Some(expected) = &self.config.audience {
+            if !response.matches_audience(expected) {
+                return Err(OAuthError::IntrospectionFailed(
+                    "the token is for another audience".to_string(),
+                ));
             }
         }
 
+        let ttl = clamp_ttl_to_exp(self.config.cache_ttl, response.exp);
+        self.cache.insert(key, response.clone(), ttl);
+        Ok(response)
+    }
+
+    async fn do_introspect(&self, token: &str) -> Result<IntrospectionResponse, OAuthError> {
+        let (client, max_bytes) = self.http.as_ref().ok_or_else(|| {
+            OAuthError::ConfigurationError("no HTTP client could be built".to_string())
+        })?;
+        let mut body = introspect_token(client, &self.config, token, *max_bytes).await?;
+        if let Some(aud_arr) = body.get("aud").filter(|v| v.is_array()).cloned() {
+            body.insert("aud_list".to_string(), aud_arr);
+        }
+        serde_json::from_value(serde_json::Value::Object(body))
+            .map_err(|e| OAuthError::InvalidResponse(e.to_string()))
+    }
+
+    /// Validate a token and return [`Identity`].
+    pub async fn validate_to_identity(&self, token: &str) -> Result<Identity, OAuthError> {
+        let response = self.introspect(token).await?;
+        for scope in &self.config.required_scopes {
+            if !response.has_scope(scope) {
+                return Err(OAuthError::InvalidScope);
+            }
+        }
         Ok(response.to_identity())
     }
 
-    /// Invalidate a cached token
-    pub fn invalidate_token(&self, token: &str) {
-        self.cache.write().invalidate(token);
+    /// Invalidate a cached token (clears cache).
+    pub fn invalidate_token(&self, _token: &str) {
+        self.cache.clear();
     }
 
-    /// Clear the token cache
+    /// Clear the token cache.
     pub fn clear_cache(&self) {
-        self.cache.write().clear();
+        self.cache.clear();
     }
 
-    /// Get cache statistics
+    /// Get cache statistics.
     pub fn cache_size(&self) -> usize {
-        self.cache.read().entries.len()
+        self.cache.len()
     }
 
-    /// Get introspection URL
+    /// Get introspection URL.
     pub fn introspection_url(&self) -> &str {
         &self.config.introspection_url
     }
 
-    /// Get issuer
+    /// Get issuer.
     pub fn issuer(&self) -> &str {
         &self.config.issuer
     }
 }
 
-/// OAuth token exchange
+/// OAuth token exchange (kept SemVer-compatible with `v3.1.0`).
 pub struct TokenExchange {
-    /// Configuration
     config: OAuthConfig,
 }
 
 impl TokenExchange {
-    /// Create a new token exchange
+    /// Create a new token exchange.
     pub fn new(config: OAuthConfig) -> Self {
         Self { config }
     }
 
-    /// Exchange an authorization code for tokens.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`OAuthError::NotSupported`] in this release: the OAuth
-    /// token endpoint is not called, and no token is fabricated.
+    /// Always returns [`OAuthError::NotSupported`] (proxy validates tokens, never mints them).
     pub async fn exchange_code(
         &self,
         _code: &str,
@@ -378,12 +373,7 @@ impl TokenExchange {
         Err(self.token_endpoint_unsupported("authorization code exchange"))
     }
 
-    /// Refresh an access token.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`OAuthError::NotSupported`] in this release: the OAuth
-    /// token endpoint is not called, and no token is fabricated.
+    /// Always returns [`OAuthError::NotSupported`].
     pub async fn refresh_token(&self, _refresh_token: &str) -> Result<TokenResponse, OAuthError> {
         Err(self.token_endpoint_unsupported("access token refresh"))
     }
@@ -395,21 +385,36 @@ impl TokenExchange {
         ))
     }
 
-    /// Get authorization URL
+    /// Build an OAuth 2.0 authorization URL.
     pub fn authorization_url(&self, state: &str, scopes: &[&str]) -> String {
-        let scope = scopes.join(" ");
+        let scope = percent_encode(&scopes.join(" "));
+        let state = percent_encode(state);
+        let client_id = percent_encode(&self.config.client_id);
         format!(
             "{}?response_type=code&client_id={}&state={}&scope={}",
             self.config.authorization_url.as_deref().unwrap_or(""),
-            self.config.client_id,
+            client_id,
             state,
-            urlencoding::encode(&scope),
+            scope,
         )
     }
 }
 
-/// Token response from OAuth server
-#[derive(Debug, Clone, serde::Deserialize)]
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Token response from OAuth server.
+#[derive(Clone, serde::Deserialize)]
 pub struct TokenResponse {
     /// Access token
     pub access_token: String,
@@ -430,205 +435,116 @@ pub struct TokenResponse {
     pub id_token: Option<String>,
 }
 
-/// URL encoding module
-mod urlencoding {
-    pub fn encode(s: &str) -> String {
-        let mut result = String::new();
-        for c in s.chars() {
-            match c {
-                'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '~' => {
-                    result.push(c);
-                }
-                ' ' => {
-                    result.push_str("%20");
-                }
-                _ => {
-                    for byte in c.to_string().as_bytes() {
-                        result.push_str(&format!("%{:02X}", byte));
-                    }
-                }
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("access_token", &"<redacted>")
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("scope", &self.scope)
+            .field("id_token", &self.id_token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_server {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Loopback RFC 7662 introspection mock server returning `response_json`.
+    pub(crate) async fn introspection_endpoint(
+        response_json: &'static str,
+    ) -> (
+        String,
+        Arc<AtomicUsize>,
+        Arc<parking_lot::Mutex<Vec<String>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let hits_bg = hits.clone();
+        let seen_bg = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                seen_bg
+                    .lock()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_json.len(),
+                    response_json
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
             }
-        }
-        result
+        });
+        (format!("http://{addr}/introspect"), hits, seen)
+    }
+
+    /// Loopback address with no listener (closed port) for testing `57P03` / `503`.
+    pub(crate) async fn dead_endpoint() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{addr}/introspect")
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_server::*;
     use super::*;
-    use std::time::Duration;
+    use std::sync::atomic::Ordering;
 
-    fn test_config() -> OAuthConfig {
-        OAuthConfig {
-            introspection_url: "https://auth.example.com/introspect".to_string(),
-            client_id: "test-client".to_string(),
-            client_secret: "test-secret".to_string(),
-            issuer: "https://auth.example.com".to_string(),
-            audience: Some("test-api".to_string()),
-            required_scopes: vec!["read".to_string()],
-            scopes: Vec::new(),
-            cache_ttl: Duration::from_secs(60),
-            authorization_url: Some("https://auth.example.com/authorize".to_string()),
-            token_url: Some("https://auth.example.com/token".to_string()),
-        }
-    }
+    #[tokio::test]
+    async fn oauth_client_introspects_caches_by_digest_and_checks_scopes_and_audience() {
+        let (url, hits, seen) = introspection_endpoint(
+            r#"{"active":true,"sub":"alice","scope":"db read","aud":["other","helios"],"iss":"https://idp.example"}"#,
+        )
+        .await;
+        let mut cfg = OAuthConfig::new(url, "client-1", "secret-1");
+        cfg.required_scopes = vec!["db".to_string()];
+        cfg.issuer = "https://idp.example".to_string();
+        cfg.audience = Some("helios".to_string());
+        let client = OAuthClient::new(cfg);
 
-    #[test]
-    fn test_introspection_response_validity() {
-        let response = IntrospectionResponse {
-            active: true,
-            scope: Some("read write".to_string()),
-            client_id: None,
-            username: Some("testuser".to_string()),
-            token_type: None,
-            exp: Some(chrono::Utc::now().timestamp() + 3600),
-            iat: None,
-            nbf: None,
-            sub: Some("user123".to_string()),
-            aud: None,
-            iss: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
+        let id = client.validate_to_identity("tok-abc").await.unwrap();
+        assert_eq!(id.user_id, "alice");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(seen.lock()[0].contains("token=tok-abc"));
 
-        assert!(response.is_valid());
-        assert!(response.has_scope("read"));
-        assert!(response.has_scope("write"));
-        assert!(!response.has_scope("admin"));
-    }
-
-    #[test]
-    fn test_introspection_response_expired() {
-        let response = IntrospectionResponse {
-            active: true,
-            scope: None,
-            client_id: None,
-            username: None,
-            token_type: None,
-            exp: Some(chrono::Utc::now().timestamp() - 3600), // Expired
-            iat: None,
-            nbf: None,
-            sub: None,
-            aud: None,
-            iss: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        assert!(!response.is_valid());
-    }
-
-    #[test]
-    fn test_introspection_response_inactive() {
-        let response = IntrospectionResponse {
-            active: false,
-            scope: None,
-            client_id: None,
-            username: None,
-            token_type: None,
-            exp: None,
-            iat: None,
-            nbf: None,
-            sub: None,
-            aud: None,
-            iss: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        assert!(!response.is_valid());
-    }
-
-    #[test]
-    fn test_introspection_to_identity() {
-        let mut extra = HashMap::new();
-        extra.insert("email".to_string(), serde_json::json!("test@example.com"));
-        extra.insert("tenant_id".to_string(), serde_json::json!("tenant1"));
-
-        let response = IntrospectionResponse {
-            active: true,
-            scope: Some("read write".to_string()),
-            client_id: None,
-            username: Some("testuser".to_string()),
-            token_type: None,
-            exp: None,
-            iat: None,
-            nbf: None,
-            sub: Some("user123".to_string()),
-            aud: None,
-            iss: None,
-            jti: None,
-            extra,
-        };
-
-        let identity = response.to_identity();
-        assert_eq!(identity.user_id, "user123");
-        assert_eq!(identity.name, Some("testuser".to_string()));
-        assert_eq!(identity.email, Some("test@example.com".to_string()));
-        assert_eq!(identity.tenant_id, Some("tenant1".to_string()));
-        assert!(identity.roles.contains(&"read".to_string()));
+        // Cached hit does not call endpoint again.
+        let id2 = client.validate_to_identity("tok-abc").await.unwrap();
+        assert_eq!(id2.user_id, "alice");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn introspect_fails_closed_without_caching() {
-        let client = OAuthClient::new(test_config());
-
-        for _ in 0..2 {
-            let err = client.introspect("test_token").await.unwrap_err();
-            match err {
-                OAuthError::NotSupported(msg) => {
-                    assert!(msg.contains("introspection"), "{msg}");
-                    assert!(msg.contains("https://auth.example.com/introspect"), "{msg}");
-                }
-                other => panic!("expected NotSupported, got {other:?}"),
-            }
-        }
-        assert_eq!(client.cache_size(), 0);
-    }
-
-    #[tokio::test]
-    async fn validate_to_identity_fails_closed() {
-        let client = OAuthClient::new(test_config());
+    async fn token_exchange_remains_not_supported_and_redacts_debug() {
+        let ex = TokenExchange::new(OAuthConfig::default());
         assert!(matches!(
-            client.validate_to_identity("test_token").await,
+            ex.exchange_code("c", "https://cb").await,
             Err(OAuthError::NotSupported(_))
         ));
-        assert_eq!(client.cache_size(), 0);
-    }
-
-    #[tokio::test]
-    async fn token_exchange_fails_closed() {
-        let exchange = TokenExchange::new(test_config());
-
-        match exchange.exchange_code("code", "https://app/cb").await {
-            Err(OAuthError::NotSupported(msg)) => {
-                assert!(msg.contains("authorization code exchange"), "{msg}");
-                assert!(msg.contains("https://auth.example.com/token"), "{msg}");
-            }
-            other => panic!("expected NotSupported, got {other:?}"),
-        }
-        match exchange.refresh_token("refresh").await {
-            Err(OAuthError::NotSupported(msg)) => {
-                assert!(msg.contains("access token refresh"), "{msg}");
-            }
-            other => panic!("expected NotSupported, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_authorization_url() {
-        let exchange = TokenExchange::new(test_config());
-        let url = exchange.authorization_url("state123", &["read", "write"]);
-
-        assert!(url.contains("response_type=code"));
-        assert!(url.contains("client_id=test-client"));
-        assert!(url.contains("state=state123"));
-    }
-
-    #[test]
-    fn test_url_encoding() {
-        assert_eq!(urlencoding::encode("hello world"), "hello%20world");
-        assert_eq!(urlencoding::encode("test-value"), "test-value");
-        assert_eq!(urlencoding::encode("a=b&c=d"), "a%3Db%26c%3Dd");
+        let tr = TokenResponse {
+            access_token: "super-secret-at".into(),
+            token_type: "Bearer".into(),
+            expires_in: Some(60),
+            refresh_token: Some("super-secret-rt".into()),
+            scope: None,
+            id_token: Some("super-secret-id".into()),
+        };
+        let dbg = format!("{tr:?}");
+        assert!(!dbg.contains("super-secret"));
     }
 }

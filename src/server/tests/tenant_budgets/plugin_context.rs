@@ -27,7 +27,7 @@ fn startup_with(params: &[(&str, &str)]) -> Vec<u8> {
 #[cfg(feature = "wasm-plugins")]
 #[tokio::test]
 async fn plugins_see_the_sessions_tenant_and_helios_settings() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::test_tmp::tempdir();
     write_hook_plugin(
         dir.path(),
         "tenant-gate",

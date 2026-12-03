@@ -308,19 +308,24 @@ impl ProxyServer {
             let (user, database, configured_tenant) = {
                 let vars = session.variables.read().await;
                 (
-                    vars.get("user").cloned().unwrap_or_default(),
+                    session
+                        .verified_user_id()
+                        .map(str::to_owned)
+                        .or_else(|| vars.get("user").cloned())
+                        .unwrap_or_default(),
                     vars.get("database").cloned().unwrap_or_default(),
                     vars.get("tenant_id").cloned(),
                 )
             };
             // The startup-resolved tenant is attached once to the session's
-            // shared budget. Prefer that canonical identity: database/user-based
-            // tenant configurations do not necessarily populate a `tenant_id`
-            // session variable, but journal accounting must still use the same
-            // tenant key that admitted the session.
+            // shared budget or pinned TenantPlan. Prefer that canonical identity:
+            // database/user/claim-based tenant configurations do not necessarily
+            // populate a `tenant_id` session variable, but journal accounting
+            // must still use the same tenant key that admitted the session.
             let tenant = session
                 .tenant_budget()
                 .map(|budget| budget.tenant().to_owned())
+                .or_else(|| session.tenant.get().map(|plan| plan.id().to_owned()))
                 .or(configured_tenant);
             let mut identity = session.journal_identity.lock();
             identity.client_addr = session.client_addr.to_string();
@@ -800,6 +805,13 @@ impl ProxyServer {
         Self::journal_apply(state, ops, &source, session.id, cap.active_mut());
     }
 
+    /// Error string recorded in analytics for a backend response that carried
+    /// an `ErrorResponse` frame (`note.error`), or `None` when none arrived.
+    #[cfg(feature = "query-analytics")]
+    pub(super) fn analytics_error(note: &super::policy::ResponseNote) -> Option<String> {
+        note.error.map(|code| code.as_str().to_string())
+    }
+
     /// Hand a forwarded query to the analytics engine. This only builds the
     /// `QueryExecution` and pushes it onto the engine's bounded queue — the
     /// fingerprinting, metrics, slow-query log and pattern detection all run
@@ -814,6 +826,7 @@ impl ProxyServer {
         sql: &str,
         node: &str,
         duration: Duration,
+        rows: u64,
         error: Option<String>,
     ) {
         let Some(analytics) = state.analytics.as_ref() else {
@@ -822,11 +835,16 @@ impl ProxyServer {
         let (user, database) = {
             let vars = session.variables.read().await;
             (
-                vars.get("user").cloned().unwrap_or_default(),
+                session
+                    .verified_user_id()
+                    .map(str::to_owned)
+                    .or_else(|| vars.get("user").cloned())
+                    .unwrap_or_default(),
                 vars.get("database").cloned().unwrap_or_default(),
             )
         };
         let mut exec = crate::analytics::QueryExecution::new(sql, duration);
+        exec.rows = rows as usize;
         exec.user = user;
         exec.database = database;
         // Both pre-rendered at session creation — see `ClientSession`.

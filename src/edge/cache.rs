@@ -5,7 +5,7 @@
 //! 64-bit `params_hash` collision alone can never alias two tenants'
 //! entries (mirrors the query-cache `CacheKey`).
 //!
-//! Internals: one `std::sync::Mutex` over the LRU map plus a
+//! Internals: one `parking_lot::Mutex` over the LRU map plus a
 //! `table -> keys` reverse index — `get`/`insert` are O(1), and a
 //! table-targeted `invalidate` touches only the keys registered under
 //! the written tables (O(matching entries), not O(all entries)). Only
@@ -43,10 +43,11 @@
 
 use bytes::Bytes;
 use lru::LruCache;
+use parking_lot::{Mutex, MutexGuard};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -182,6 +183,9 @@ struct EdgeCacheInner {
     max_total_bytes: usize,
     /// Count of gap flushes (C-03).
     gap_flushes: AtomicU64,
+    /// Whole-cache wildcard invalidations (empty-table `invalidate`,
+    /// `flush_all`, `flush`): part of `cache_deps` epoch stamping.
+    wildcards: AtomicU64,
 }
 
 /// Cache key. `database`/`user` are verbatim tenant identity — two
@@ -258,15 +262,15 @@ impl EdgeCache {
                 max_entry_bytes: AtomicUsize::new(max_entry_bytes),
                 max_total_bytes,
                 gap_flushes: AtomicU64::new(0),
+                wildcards: AtomicU64::new(0),
             }),
         }
     }
 
-    /// Lock the map, recovering from poisoning — the cache holds no
-    /// cross-entry invariants worth propagating a panic for (the
-    /// index is rebuilt consistently by every mutation path).
+    /// Lock the map (`parking_lot::Mutex` never poisons and avoids futex
+    /// overhead on uncontended hits).
     fn lock(&self) -> MutexGuard<'_, MapState> {
-        self.inner.map.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.map.lock()
     }
 
     /// Move the per-entry body ceiling (`[cache]
@@ -340,6 +344,7 @@ impl EdgeCache {
     /// ordering contract as `invalidate`). Returns the count dropped.
     pub fn flush_all(&self) -> usize {
         self.inner.invalidations.fetch_add(1, Ordering::Relaxed);
+        self.inner.wildcards.fetch_add(1, Ordering::Relaxed);
         let mut map = self.lock();
         let n = map.lru.len();
         map.lru.clear();
@@ -521,6 +526,9 @@ impl EdgeCache {
     /// empty-table wildcard falls back to a full scan.
     pub fn invalidate(&self, up_to_version: u64, tables: &[String]) -> usize {
         self.inner.invalidations.fetch_add(1, Ordering::Relaxed);
+        if tables.is_empty() {
+            self.inner.wildcards.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner
             .invalidated_hwm
             .fetch_max(up_to_version, Ordering::Relaxed);
@@ -560,6 +568,7 @@ impl EdgeCache {
     /// the stream was down may have been missed, so the only safe starting
     /// state is a cold cache. Returns the number of entries dropped.
     pub fn flush(&self) -> usize {
+        self.inner.wildcards.fetch_add(1, Ordering::Relaxed);
         let mut map = self.lock();
         let dropped = map.lru.len();
         map.lru.clear();
@@ -569,6 +578,12 @@ impl EdgeCache {
             self.inner.gap_flushes.fetch_add(1, Ordering::Relaxed);
         }
         dropped
+    }
+
+    /// Monotonic count of whole-cache invalidations (`invalidate` with an empty
+    /// table set, [`Self::flush_all`], [`Self::flush`]).
+    pub fn wildcard_invalidations(&self) -> u64 {
+        self.inner.wildcards.load(Ordering::Relaxed)
     }
 
     /// Aggregate retained payload bytes, including per-entry overhead (C-01).

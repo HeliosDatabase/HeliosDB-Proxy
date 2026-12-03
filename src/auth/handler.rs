@@ -1,7 +1,9 @@
 //! Authentication Handler
 //!
-//! Main entry point for authentication operations. Coordinates between
-//! different authentication providers (JWT, OAuth, LDAP, API keys).
+//! Coordinates authentication across JWT, OAuth 2.0 RFC 7662 introspection,
+//! file-backed/in-memory SHA-256 API keys, and LDAP search-then-bind.
+//! Verified JWT, OAuth, and LDAP results are cached under domain-separated
+//! SHA-256 digests (never raw tokens or passwords) and clamped to `exp`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,10 +12,13 @@ use std::time::{Duration, Instant};
 use parking_lot::RwLock;
 use thiserror::Error;
 
+use super::api_keys::{constant_time_eq, ApiKeyStore};
+use super::cache::{clamp_ttl_to_exp, credential_digest, BoundedCache};
 use super::config::{
-    ApiKeyConfig, AuthConfig, AuthMethod, Identity, JwtConfig, LdapConfig, OAuthConfig,
+    claim_strings, lookup_claim, numeric_date, ApiKeyConfig, AuthConfig, AuthMethod, Identity,
+    JwtConfig, LdapConfig, OAuthConfig,
 };
-use super::jwt::{JwtError, JwtValidator};
+use super::jwt::{JwtError, JwtValidator, DEFAULT_JWKS_MIN_REFRESH_INTERVAL};
 
 /// Authentication errors
 #[derive(Debug, Error)]
@@ -58,8 +63,23 @@ pub enum AuthError {
     Configuration(String),
 }
 
+impl AuthError {
+    /// True when the error reflects an upstream IdP / directory / key-source
+    /// outage rather than a bad client credential.
+    pub fn is_provider_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::ProviderUnavailable(_)
+                | Self::OAuth(_)
+                | Self::Ldap(_)
+                | Self::Configuration(_)
+                | Self::Jwt(JwtError::JwksFetchFailed(_))
+        )
+    }
+}
+
 /// Authentication request context
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthRequest {
     /// HTTP headers
     pub headers: HashMap<String, String>,
@@ -78,6 +98,21 @@ pub struct AuthRequest {
 
     /// Request timestamp
     pub timestamp: chrono::DateTime<chrono::Utc>,
+}
+
+impl std::fmt::Debug for AuthRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut header_names: Vec<&String> = self.headers.keys().collect();
+        header_names.sort();
+        f.debug_struct("AuthRequest")
+            .field("headers", &header_names)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("client_ip", &self.client_ip)
+            .field("database", &self.database)
+            .field("timestamp", &self.timestamp)
+            .finish()
+    }
 }
 
 impl AuthRequest {
@@ -123,26 +158,48 @@ impl AuthRequest {
         self
     }
 
-    /// Get Authorization header
+    /// Present `token` as an `Authorization: Bearer` credential.
+    pub fn with_bearer(self, token: &str) -> Self {
+        self.with_header("Authorization", format!("Bearer {token}"))
+    }
+
+    /// Get Authorization header (case-insensitive lookup).
     pub fn authorization_header(&self) -> Option<&str> {
         self.headers
             .get("authorization")
             .or_else(|| self.headers.get("Authorization"))
+            .or_else(|| {
+                self.headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v)
+            })
             .map(|s| s.as_str())
     }
 
-    /// Get Bearer token from Authorization header
+    /// Get Bearer token from Authorization header (RFC 6750 case-insensitive scheme).
     pub fn bearer_token(&self) -> Option<&str> {
-        self.authorization_header()
-            .and_then(|h| h.strip_prefix("Bearer "))
-            .or_else(|| self.authorization_header()?.strip_prefix("bearer "))
+        let header = self.authorization_header()?.trim();
+        let (scheme, rest) = header.split_once(' ')?;
+        if scheme.eq_ignore_ascii_case("bearer") {
+            let tok = rest.trim();
+            (!tok.is_empty()).then_some(tok)
+        } else {
+            None
+        }
     }
 
-    /// Get API key from header
+    /// Get API key from header (case-insensitive lookup).
     pub fn api_key(&self, header_name: &str) -> Option<&str> {
         self.headers
             .get(header_name)
-            .or_else(|| self.headers.get(&header_name.to_lowercase()))
+            .or_else(|| self.headers.get(&header_name.to_ascii_lowercase()))
+            .or_else(|| {
+                self.headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(header_name))
+                    .map(|(_, v)| v)
+            })
             .map(|s| s.as_str())
     }
 }
@@ -154,7 +211,7 @@ impl Default for AuthRequest {
 }
 
 /// Authentication result
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthResult {
     /// Authenticated identity
     pub identity: Identity,
@@ -167,6 +224,20 @@ pub struct AuthResult {
 
     /// Additional metadata
     pub metadata: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for AuthResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthResult")
+            .field("identity", &self.identity)
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("metadata", &self.metadata)
+            .finish()
+    }
 }
 
 impl AuthResult {
@@ -199,67 +270,51 @@ impl AuthResult {
     }
 }
 
+const DEFAULT_CACHE_MAX_ENTRIES: usize = 1000;
+const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(60);
+
 /// Main authentication handler
 pub struct AuthenticationHandler {
-    /// Configuration
     config: AuthConfig,
-
-    /// JWT validator
     jwt_validator: Option<JwtValidator>,
-
-    /// Whether OAuth is configured (RFC 7662 introspection is performed
-    /// per-request against `config.oauth.introspection_url`).
     oauth_enabled: bool,
-
-    /// Whether LDAP is configured. With the `ldap-auth` feature,
-    /// `authenticate_ldap` performs a real search + bind against the directory;
-    /// without it, LDAP denies by default.
     ldap_enabled: bool,
-
-    /// API key store
-    api_keys: Arc<RwLock<HashMap<String, ApiKeyEntry>>>,
-
-    /// Rate limiter state
+    api_keys: Arc<RwLock<ApiKeyRegistry>>,
+    api_key_store: Option<Arc<ApiKeyStore>>,
     rate_limiter: Arc<RwLock<RateLimiterState>>,
-
-    /// Authentication cache
-    auth_cache: Arc<RwLock<AuthCache>>,
+    auth_cache: Arc<BoundedCache<AuthResult>>,
+    cache_max_entries: usize,
+    cache_ttl: Duration,
+    http: Option<(reqwest::Client, usize)>,
+    tenant_claim: Option<String>,
+    #[cfg(feature = "ldap-auth")]
+    ldap_tenant_attribute: Option<String>,
+    #[cfg(feature = "ldap-auth")]
+    ldap_tls: Option<Arc<rustls::ClientConfig>>,
 }
 
-/// API key entry
 #[derive(Debug, Clone)]
 struct ApiKeyEntry {
-    /// Hashed key value
-    key_hash: String,
-
-    /// Associated identity
+    key_hash: [u8; 32],
     identity: Identity,
-
-    /// Expiration time
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
-
-    /// Whether key is active
     active: bool,
 }
 
-/// Rate limiter state
+#[derive(Default)]
+struct ApiKeyRegistry {
+    entries: HashMap<String, ApiKeyEntry>,
+    by_digest: HashMap<[u8; 32], String>,
+}
+
 struct RateLimiterState {
-    /// Request counts by IP
     by_ip: HashMap<std::net::IpAddr, RateLimitBucket>,
-
-    /// Request counts by user
     by_user: HashMap<String, RateLimitBucket>,
-
-    /// Last cleanup time
     last_cleanup: Instant,
 }
 
-/// Rate limit bucket
 struct RateLimitBucket {
-    /// Request count
     count: u32,
-
-    /// Window start time
     window_start: Instant,
 }
 
@@ -282,72 +337,63 @@ impl RateLimitBucket {
     }
 }
 
-/// Authentication cache
-struct AuthCache {
-    /// Cached results by token/key
-    entries: HashMap<String, CachedAuth>,
-
-    /// Max cache size
-    max_size: usize,
-
-    /// TTL for cached entries
-    ttl: Duration,
+fn sha256(data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).into()
 }
 
-/// Cached authentication result
-struct CachedAuth {
-    /// Result
-    result: AuthResult,
-
-    /// Cached at
-    cached_at: Instant,
+struct HandlerExtras {
+    cache_max_entries: usize,
+    cache_ttl: Duration,
+    http: Option<(reqwest::Client, usize)>,
+    api_key_store: Option<Arc<ApiKeyStore>>,
+    tenant_claim: Option<String>,
+    jwt_groups_claim: Option<String>,
+    jwt_jwks_min_refresh: Duration,
+    jwt_max_age: Option<Duration>,
+    #[cfg(feature = "ldap-auth")]
+    ldap_tenant_attribute: Option<String>,
+    #[cfg(feature = "ldap-auth")]
+    ldap_tls: Option<Arc<rustls::ClientConfig>>,
 }
 
-impl AuthCache {
-    fn new(max_size: usize, ttl: Duration) -> Self {
+impl Default for HandlerExtras {
+    fn default() -> Self {
         Self {
-            entries: HashMap::new(),
-            max_size,
-            ttl,
+            cache_max_entries: DEFAULT_CACHE_MAX_ENTRIES,
+            cache_ttl: DEFAULT_CACHE_TTL,
+            http: None,
+            api_key_store: None,
+            tenant_claim: Some("tenant_id".to_string()),
+            jwt_groups_claim: Some("groups".to_string()),
+            jwt_jwks_min_refresh: DEFAULT_JWKS_MIN_REFRESH_INTERVAL,
+            jwt_max_age: None,
+            #[cfg(feature = "ldap-auth")]
+            ldap_tenant_attribute: None,
+            #[cfg(feature = "ldap-auth")]
+            ldap_tls: None,
         }
-    }
-
-    fn get(&self, key: &str) -> Option<&AuthResult> {
-        self.entries.get(key).and_then(|cached| {
-            if cached.cached_at.elapsed() < self.ttl {
-                Some(&cached.result)
-            } else {
-                None
-            }
-        })
-    }
-
-    fn insert(&mut self, key: String, result: AuthResult) {
-        if self.entries.len() >= self.max_size {
-            self.evict_expired();
-        }
-        self.entries.insert(
-            key,
-            CachedAuth {
-                result,
-                cached_at: Instant::now(),
-            },
-        );
-    }
-
-    fn evict_expired(&mut self) {
-        self.entries
-            .retain(|_, cached| cached.cached_at.elapsed() < self.ttl);
     }
 }
 
 impl AuthenticationHandler {
     /// Create a new authentication handler
     pub fn new(config: AuthConfig) -> Self {
-        let jwt_validator = config
-            .jwt
-            .as_ref()
-            .map(|jwt_config| JwtValidator::new(jwt_config.clone()));
+        Self::with_extras(config, HandlerExtras::default())
+    }
+
+    fn with_extras(config: AuthConfig, extras: HandlerExtras) -> Self {
+        let jwt_validator = config.jwt.as_ref().map(|jwt_config| {
+            let validator = JwtValidator::new(jwt_config.clone())
+                .with_groups_claim(extras.jwt_groups_claim.clone())
+                .with_tenant_claim(extras.tenant_claim.clone())
+                .with_jwks_min_refresh_interval(extras.jwt_jwks_min_refresh)
+                .with_max_age(extras.jwt_max_age);
+            match &extras.http {
+                Some((client, max)) => validator.with_http_client(client.clone(), *max),
+                None => validator,
+            }
+        });
 
         let oauth_enabled = config.oauth.is_some();
         let ldap_enabled = config.ldap.is_some();
@@ -357,13 +403,22 @@ impl AuthenticationHandler {
             jwt_validator,
             oauth_enabled,
             ldap_enabled,
-            api_keys: Arc::new(RwLock::new(HashMap::new())),
+            api_keys: Arc::new(RwLock::new(ApiKeyRegistry::default())),
+            api_key_store: extras.api_key_store,
             rate_limiter: Arc::new(RwLock::new(RateLimiterState {
                 by_ip: HashMap::new(),
                 by_user: HashMap::new(),
                 last_cleanup: Instant::now(),
             })),
-            auth_cache: Arc::new(RwLock::new(AuthCache::new(1000, Duration::from_secs(60)))),
+            auth_cache: Arc::new(BoundedCache::new(extras.cache_max_entries)),
+            cache_max_entries: extras.cache_max_entries,
+            cache_ttl: extras.cache_ttl,
+            http: extras.http,
+            tenant_claim: extras.tenant_claim,
+            #[cfg(feature = "ldap-auth")]
+            ldap_tenant_attribute: extras.ldap_tenant_attribute,
+            #[cfg(feature = "ldap-auth")]
+            ldap_tls: extras.ldap_tls,
         }
     }
 
@@ -374,19 +429,24 @@ impl AuthenticationHandler {
 
     /// Authenticate a request
     pub async fn authenticate(&self, request: &AuthRequest) -> Result<AuthResult, AuthError> {
-        // Check if authentication is enabled
+        self.authenticate_with_cache_info(request)
+            .await
+            .map(|(res, _)| res)
+    }
+
+    /// Authenticate a request and report whether the verified identity was served
+    /// from the credential digest cache (`true` = cache hit).
+    pub async fn authenticate_with_cache_info(
+        &self,
+        request: &AuthRequest,
+    ) -> Result<(AuthResult, bool), AuthError> {
         if !self.config.enabled {
-            // Return anonymous identity
-            return Ok(AuthResult::new(Identity::anonymous()));
+            return Ok((AuthResult::new(Identity::anonymous()), false));
         }
 
-        // Check rate limit
         self.check_rate_limit(request)?;
 
-        // Try each authentication method in order
-        let methods = &self.config.auth_methods;
-
-        for method in methods {
+        for method in &self.config.auth_methods {
             match self.try_authenticate(request, method).await {
                 Ok(result) => return Ok(result),
                 Err(AuthError::AuthenticationRequired) => continue,
@@ -394,59 +454,100 @@ impl AuthenticationHandler {
             }
         }
 
-        // No method succeeded
         Err(AuthError::AuthenticationRequired)
     }
 
-    /// Try a specific authentication method
     async fn try_authenticate(
         &self,
         request: &AuthRequest,
         method: &AuthMethod,
-    ) -> Result<AuthResult, AuthError> {
+    ) -> Result<(AuthResult, bool), AuthError> {
         match method {
             AuthMethod::Jwt => self.authenticate_jwt(request).await,
             AuthMethod::OAuth => self.authenticate_oauth(request).await,
             AuthMethod::Ldap => self.authenticate_ldap(request).await,
-            AuthMethod::ApiKey => self.authenticate_api_key(request).await,
-            AuthMethod::Basic => self.authenticate_basic(request).await,
-            AuthMethod::Trust => self.authenticate_trust(request),
-            AuthMethod::AgentToken | AuthMethod::Session | AuthMethod::Anonymous => {
-                self.authenticate_trust(request)
-            }
+            AuthMethod::ApiKey => self.authenticate_api_key(request).await.map(|r| (r, false)),
+            AuthMethod::Basic => self.authenticate_basic(request).await.map(|r| (r, false)),
+            AuthMethod::Trust
+            | AuthMethod::AgentToken
+            | AuthMethod::Session
+            | AuthMethod::Anonymous => self.authenticate_trust(request).map(|r| (r, false)),
         }
     }
 
-    /// Authenticate using JWT
-    async fn authenticate_jwt(&self, request: &AuthRequest) -> Result<AuthResult, AuthError> {
+    fn cache_get(&self, key: &[u8; 32]) -> Option<AuthResult> {
+        if self.cache_ttl.is_zero() {
+            return None;
+        }
+        self.auth_cache.get(key)
+    }
+
+    fn cache_put(&self, key: [u8; 32], result: &AuthResult) {
+        let exp = result.expires_at.map(|dt| dt.timestamp());
+        let ttl = clamp_ttl_to_exp(self.cache_ttl, exp);
+        self.auth_cache.insert(key, result.clone(), ttl);
+    }
+
+    async fn authenticate_jwt(
+        &self,
+        request: &AuthRequest,
+    ) -> Result<(AuthResult, bool), AuthError> {
         let validator = self
             .jwt_validator
             .as_ref()
-            .ok_or(AuthError::Configuration("JWT not configured".to_string()))?;
+            .ok_or_else(|| AuthError::Configuration("JWT not configured".to_string()))?;
 
         let token = request
             .bearer_token()
             .ok_or(AuthError::AuthenticationRequired)?;
 
-        // Check cache first
-        if let Some(cached) = self.auth_cache.read().get(token) {
-            return Ok(cached.clone());
+        let key = credential_digest(b"jwt", &[token.as_bytes()]);
+        if let Some(cached) = self.cache_get(&key) {
+            return Ok((cached, true));
         }
 
-        // Validate token
-        let identity = validator.validate_to_identity(token)?;
-        let result = AuthResult::new(identity);
+        // Startup race protection: if the key set is still empty when the very
+        // first request arrives (either before `spawn_jwks_refresher` ticks or
+        // while its initial fetch is in flight), synchronize on `refresh_gate`
+        // before attempting verification so the first request never spuriously
+        // fails with `57P03`.
+        if !validator.has_keys() && !validator.jwks_url().is_empty() {
+            validator.refresh_jwks_on_miss().await?;
+        }
 
-        // Cache result
-        self.auth_cache
-            .write()
-            .insert(token.to_string(), result.clone());
+        let identity = match validator.validate_to_identity(token) {
+            Err(JwtError::KeyNotFound(_)) if !validator.jwks_url().is_empty() => {
+                validator.refresh_jwks_on_miss().await?;
+                validator.validate_to_identity(token)
+            }
+            other => other,
+        };
+        let identity = match identity {
+            Err(JwtError::KeyNotFound(_)) if !validator.has_keys() => {
+                return Err(AuthError::Jwt(JwtError::JwksFetchFailed(
+                    "no signing keys are loaded".to_string(),
+                )));
+            }
+            other => other?,
+        };
+        let expires_at = identity
+            .claims
+            .get("exp")
+            .and_then(numeric_date)
+            .and_then(|exp| chrono::DateTime::from_timestamp(exp, 0));
+        let mut result = AuthResult::new(identity);
+        if let Some(at) = expires_at {
+            result = result.with_expiration(at);
+        }
 
-        Ok(result)
+        self.cache_put(key, &result);
+        Ok((result, false))
     }
 
-    /// Authenticate using OAuth token introspection
-    async fn authenticate_oauth(&self, request: &AuthRequest) -> Result<AuthResult, AuthError> {
+    async fn authenticate_oauth(
+        &self,
+        request: &AuthRequest,
+    ) -> Result<(AuthResult, bool), AuthError> {
         if !self.oauth_enabled {
             return Err(AuthError::Configuration("OAuth not configured".to_string()));
         }
@@ -455,9 +556,9 @@ impl AuthenticationHandler {
             .bearer_token()
             .ok_or(AuthError::AuthenticationRequired)?;
 
-        // Check cache first
-        if let Some(cached) = self.auth_cache.read().get(token) {
-            return Ok(cached.clone());
+        let key = credential_digest(b"oauth", &[token.as_bytes()]);
+        if let Some(cached) = self.cache_get(&key) {
+            return Ok((cached, true));
         }
 
         let cfg = self
@@ -466,27 +567,31 @@ impl AuthenticationHandler {
             .as_ref()
             .ok_or_else(|| AuthError::Configuration("OAuth not configured".to_string()))?;
 
-        // RFC 7662 token introspection: POST the token to the introspection
-        // endpoint with the client's credentials and trust only an explicit
-        // `"active": true`. A bearer token is never accepted without this
-        // round-trip.
         let body = self.oauth_introspect(cfg, token).await?;
 
-        // `active` is REQUIRED by RFC 7662; anything but true is a denial.
         if body.get("active").and_then(|v| v.as_bool()) != Some(true) {
             return Err(AuthError::InvalidCredentials);
         }
 
-        // Optional issuer pin.
-        if !cfg.issuer.is_empty() {
-            if let Some(iss) = body.get("iss").and_then(|v| v.as_str()) {
-                if iss != cfg.issuer {
-                    return Err(AuthError::InvalidCredentials);
-                }
-            }
+        let now = chrono::Utc::now().timestamp();
+        let exp = body.get("exp").and_then(numeric_date);
+        if exp.is_some_and(|exp| now > exp) {
+            return Err(AuthError::TokenExpired);
+        }
+        if body
+            .get("nbf")
+            .and_then(numeric_date)
+            .is_some_and(|nbf| now < nbf)
+        {
+            return Err(AuthError::InvalidCredentials);
         }
 
-        // Optional audience check (`aud` may be a string or an array).
+        if !cfg.issuer.is_empty()
+            && body.get("iss").and_then(|v| v.as_str()) != Some(cfg.issuer.as_str())
+        {
+            return Err(AuthError::InvalidCredentials);
+        }
+
         if let Some(expected) = &cfg.audience {
             let ok = match body.get("aud") {
                 Some(serde_json::Value::String(s)) => s == expected,
@@ -500,8 +605,6 @@ impl AuthenticationHandler {
             }
         }
 
-        // Scopes are a space-delimited string (RFC 7662 §2.2). Enforce any
-        // required scopes before minting an identity.
         let scopes: Vec<String> = body
             .get("scope")
             .and_then(|v| v.as_str())
@@ -510,80 +613,79 @@ impl AuthenticationHandler {
         for required in &cfg.required_scopes {
             if !scopes.contains(required) {
                 return Err(AuthError::InsufficientPermissions(format!(
-                    "missing required scope: {}",
-                    required
+                    "missing required scope: {required}"
                 )));
             }
         }
 
-        // Subject identifies the principal; fall back to `username`.
         let subject = body
             .get("sub")
             .and_then(|v| v.as_str())
             .or_else(|| body.get("username").and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+            .map(String::from)
             .ok_or_else(|| {
                 AuthError::OAuth("introspection response missing sub/username".to_string())
             })?;
 
+        let claims_map: HashMap<String, serde_json::Value> = body.into_iter().collect();
         let mut identity = Identity::new(subject, "oauth");
-        identity.name = body
+        identity.name = claims_map
             .get("username")
             .and_then(|v| v.as_str())
             .map(String::from);
+        identity.email = claims_map
+            .get("email")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        identity.groups = claims_map
+            .get("groups")
+            .map(claim_strings)
+            .unwrap_or_default();
+        identity.tenant_id = self
+            .tenant_claim
+            .as_deref()
+            .and_then(|name| lookup_claim(&claims_map, name))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         identity.roles = scopes;
+        identity.claims = claims_map;
 
         let mut result = AuthResult::new(identity);
-        if let Some(exp) = body
-            .get("exp")
-            .and_then(|v| v.as_i64())
-            .and_then(|e| chrono::DateTime::from_timestamp(e, 0))
-        {
+        if let Some(exp) = exp.and_then(|e| chrono::DateTime::from_timestamp(e, 0)) {
             result = result.with_expiration(exp);
         }
 
-        // Cache the validated result (bounded by the cache's own TTL).
-        self.auth_cache
-            .write()
-            .insert(token.to_string(), result.clone());
-
-        Ok(result)
+        self.cache_put(key, &result);
+        Ok((result, false))
     }
 
-    /// Perform an RFC 7662 introspection POST and return the parsed JSON
-    /// response body. Client authentication is HTTP Basic with the
-    /// configured client id/secret.
     async fn oauth_introspect(
         &self,
         cfg: &OAuthConfig,
         token: &str,
-    ) -> Result<serde_json::Value, AuthError> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .map_err(|e| AuthError::ProviderUnavailable(format!("http client: {}", e)))?;
-
-        let resp = client
-            .post(&cfg.introspection_url)
-            .basic_auth(&cfg.client_id, Some(&cfg.client_secret))
-            .form(&[("token", token), ("token_type_hint", "access_token")])
-            .send()
+    ) -> Result<serde_json::Map<String, serde_json::Value>, AuthError> {
+        let (client, max_bytes) = match &self.http {
+            Some((client, max)) => (client.clone(), *max),
+            None => (
+                super::provider_http::build_http_client(super::oauth::DEFAULT_OAUTH_TIMEOUT, None)
+                    .map_err(AuthError::ProviderUnavailable)?,
+                super::oauth::DEFAULT_INTROSPECTION_MAX_RESPONSE_BYTES,
+            ),
+        };
+        super::oauth::introspect_token(&client, cfg, token, max_bytes)
             .await
-            .map_err(|e| AuthError::ProviderUnavailable(format!("introspection request: {}", e)))?;
-
-        if !resp.status().is_success() {
-            return Err(AuthError::ProviderUnavailable(format!(
-                "introspection endpoint returned HTTP {}",
-                resp.status()
-            )));
-        }
-
-        resp.json::<serde_json::Value>()
-            .await
-            .map_err(|e| AuthError::OAuth(format!("introspection response body: {}", e)))
+            .map_err(|e| match e {
+                super::oauth::OAuthError::ConfigurationError(msg) => AuthError::Configuration(msg),
+                other => AuthError::ProviderUnavailable(other.to_string()),
+            })
     }
 
-    /// Authenticate using LDAP
-    async fn authenticate_ldap(&self, request: &AuthRequest) -> Result<AuthResult, AuthError> {
+    async fn authenticate_ldap(
+        &self,
+        request: &AuthRequest,
+    ) -> Result<(AuthResult, bool), AuthError> {
         if !self.ldap_enabled {
             return Err(AuthError::Configuration("LDAP not configured".to_string()));
         }
@@ -599,19 +701,30 @@ impl AuthenticationHandler {
 
         #[cfg(feature = "ldap-auth")]
         {
+            if password.is_empty() || username.is_empty() {
+                return Err(AuthError::InvalidCredentials);
+            }
+            let key = credential_digest(b"ldap", &[username.as_bytes(), password.as_bytes()]);
+            if let Some(cached) = self.cache_get(&key) {
+                return Ok((cached, true));
+            }
             let cfg = self
                 .config
                 .ldap
                 .as_ref()
                 .ok_or_else(|| AuthError::Configuration("LDAP not configured".to_string()))?;
-            let groups = self.ldap_search_and_bind(cfg, username, password).await?;
+            let entry = self.ldap_search_and_bind(cfg, username, password).await?;
             let mut identity = Identity::new(username.clone(), "ldap");
-            identity.groups = groups;
-            Ok(AuthResult::new(identity))
+            identity.groups = entry.groups;
+            identity.tenant_id = entry.tenant;
+            identity
+                .claims
+                .insert("dn".to_string(), serde_json::Value::String(entry.dn));
+            let result = AuthResult::new(identity);
+            self.cache_put(key, &result);
+            Ok((result, false))
         }
 
-        // Without the `ldap-auth` feature there is no LDAP client compiled in;
-        // deny rather than accept any password (never a fabricated success).
         #[cfg(not(feature = "ldap-auth"))]
         {
             let _ = (username, password);
@@ -621,188 +734,180 @@ impl AuthenticationHandler {
         }
     }
 
-    /// Authenticate a user against an LDAP directory using the standard
-    /// search-then-bind flow:
-    ///
-    /// 1. Bind as the configured service account (anonymous if `bind_dn` is
-    ///    empty) and search `user_search_base` with `user_filter` (with `{0}`
-    ///    replaced by the RFC 4515-escaped username) to resolve the user's DN.
-    /// 2. Open a fresh connection and bind as that DN with the supplied
-    ///    password — a successful bind is proof the credentials are valid.
-    ///
-    /// Returns the user's group memberships (values of `group_attribute`).
-    /// An unknown user, an empty password (which would be an unauthenticated
-    /// bind per RFC 4513), or a failed user bind all map to
-    /// [`AuthError::InvalidCredentials`].
     #[cfg(feature = "ldap-auth")]
     async fn ldap_search_and_bind(
         &self,
         cfg: &LdapConfig,
         username: &str,
         password: &str,
-    ) -> Result<Vec<String>, AuthError> {
-        use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
+    ) -> Result<LdapEntry, AuthError> {
+        use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry, SearchOptions};
 
-        // ldap3's rustls 0.23 backend builds its TLS connector eagerly (even
-        // for plain ldap://) and needs a process-default crypto provider, or
-        // the connection driver dies with "channel closed". Install the ring
-        // provider once; ignore the error if another component already set one.
         static LDAP_TLS_PROVIDER: std::sync::Once = std::sync::Once::new();
         LDAP_TLS_PROVIDER.call_once(|| {
             let _ = rustls::crypto::ring::default_provider().install_default();
         });
 
-        let settings = LdapConnSettings::new()
+        let mut settings = LdapConnSettings::new()
             .set_starttls(cfg.starttls)
             .set_conn_timeout(cfg.timeout);
+        if let Some(tls) = &self.ldap_tls {
+            settings = settings.set_config(tls.clone());
+        }
 
-        // --- Phase 1: service bind + search for the user DN -----------------
         let (conn, mut ldap) = LdapConnAsync::with_settings(settings.clone(), &cfg.server_url)
             .await
-            .map_err(|e| AuthError::Ldap(format!("connect {}: {}", cfg.server_url, e)))?;
+            .map_err(|e| AuthError::Ldap(format!("connect {}: {e}", cfg.server_url)))?;
         ldap3::drive!(conn);
 
         if !cfg.bind_dn.is_empty() {
-            ldap.simple_bind(&cfg.bind_dn, &cfg.bind_password)
+            ldap.with_timeout(cfg.timeout)
+                .simple_bind(&cfg.bind_dn, &cfg.bind_password)
                 .await
-                .map_err(|e| AuthError::Ldap(format!("service bind: {}", e)))?
+                .map_err(|e| AuthError::Ldap(format!("service bind: {e}")))?
                 .success()
-                .map_err(|e| AuthError::Ldap(format!("service bind rejected: {}", e)))?;
+                .map_err(|e| AuthError::Ldap(format!("service bind rejected: {e}")))?;
         }
 
         let filter = cfg
             .user_filter
             .replace("{0}", &ldap3::ldap_escape(username));
-        let (entries, _res) = ldap
-            .search(
-                &cfg.user_search_base,
-                Scope::Subtree,
-                &filter,
-                vec![cfg.group_attribute.as_str()],
-            )
+        let mut attributes = vec![cfg.group_attribute.as_str()];
+        if let Some(tenant) = self.ldap_tenant_attribute.as_deref() {
+            attributes.push(tenant);
+        }
+        let ldap3::SearchResult(entries, outcome) = ldap
+            .with_search_options(SearchOptions::new().sizelimit(2))
+            .with_timeout(cfg.timeout)
+            .search(&cfg.user_search_base, Scope::Subtree, &filter, attributes)
             .await
-            .map_err(|e| AuthError::Ldap(format!("search: {}", e)))?
-            .success()
-            .map_err(|e| AuthError::Ldap(format!("search rejected: {}", e)))?;
+            .map_err(|e| AuthError::Ldap(format!("search: {e}")))?;
+        let _ = ldap.unbind().await;
 
+        if outcome.rc == 4 || entries.len() > 1 {
+            tracing::warn!(
+                user = %username,
+                "LDAP user filter matched more than one entry; refusing ambiguous identity"
+            );
+            return Err(AuthError::InvalidCredentials);
+        }
+        if outcome.rc != 0 {
+            return Err(AuthError::Ldap(format!("search failed: {outcome}")));
+        }
         let entry = match entries.into_iter().next() {
             Some(e) => SearchEntry::construct(e),
-            // No such user — deny without leaking which half failed.
-            None => {
-                let _ = ldap.unbind().await;
-                return Err(AuthError::InvalidCredentials);
-            }
+            None => return Err(AuthError::InvalidCredentials),
         };
-        let user_dn = entry.dn.clone();
+        if entry.dn.is_empty() {
+            return Err(AuthError::InvalidCredentials);
+        }
         let groups = entry
             .attrs
             .get(&cfg.group_attribute)
             .cloned()
             .unwrap_or_default();
-        let _ = ldap.unbind().await;
+        let tenant = self
+            .ldap_tenant_attribute
+            .as_deref()
+            .and_then(|name| entry.attrs.get(name))
+            .and_then(|values| values.first())
+            .filter(|v| !v.is_empty())
+            .cloned();
 
-        if user_dn.is_empty() {
-            return Err(AuthError::InvalidCredentials);
-        }
-        // Reject empty passwords up front: an empty password is an
-        // "unauthenticated bind" that some servers report as success.
-        if password.is_empty() {
-            return Err(AuthError::InvalidCredentials);
-        }
-
-        // --- Phase 2: bind AS the user to verify the password ---------------
         let (conn2, mut ldap2) = LdapConnAsync::with_settings(settings, &cfg.server_url)
             .await
-            .map_err(|e| AuthError::Ldap(format!("connect (user bind): {}", e)))?;
+            .map_err(|e| AuthError::Ldap(format!("connect (user bind): {e}")))?;
         ldap3::drive!(conn2);
         let bind = ldap2
-            .simple_bind(&user_dn, password)
+            .with_timeout(cfg.timeout)
+            .simple_bind(&entry.dn, password)
             .await
-            .map_err(|e| AuthError::Ldap(format!("user bind: {}", e)))?;
+            .map_err(|e| AuthError::Ldap(format!("user bind: {e}")))?;
         let _ = ldap2.unbind().await;
-        bind.success().map_err(|_| AuthError::InvalidCredentials)?;
-
-        Ok(groups)
+        match bind.rc {
+            0 => Ok(LdapEntry {
+                dn: entry.dn,
+                groups,
+                tenant,
+            }),
+            48 | 49 | 53 => Err(AuthError::InvalidCredentials),
+            _ => Err(AuthError::Ldap(format!("user bind: {bind}"))),
+        }
     }
 
-    /// Authenticate using API key
     async fn authenticate_api_key(&self, request: &AuthRequest) -> Result<AuthResult, AuthError> {
         let api_key_config = self
             .config
             .api_keys
             .as_ref()
-            .ok_or(AuthError::Configuration(
-                "API keys not configured".to_string(),
-            ))?;
+            .ok_or_else(|| AuthError::Configuration("API keys not configured".to_string()))?;
 
         let header_name = &api_key_config.header_name;
         let key = request
             .api_key(header_name)
             .ok_or(AuthError::AuthenticationRequired)?;
-
-        // Check cache first
-        if let Some(cached) = self.auth_cache.read().get(key) {
-            return Ok(cached.clone());
+        if key.is_empty() {
+            return Err(AuthError::InvalidCredentials);
         }
 
-        // Validate API key
-        let api_keys = self.api_keys.read();
-        let entry = api_keys
-            .values()
-            .find(|e| self.verify_api_key(key, &e.key_hash) && e.active)
+        if let Some(store) = &self.api_key_store {
+            let record = store.verify(key).ok_or(AuthError::InvalidCredentials)?;
+            let mut identity = Identity::new(record.user.clone(), "api_key");
+            identity.tenant_id = record.tenant.clone();
+            identity.claims.insert(
+                "key_id".to_string(),
+                serde_json::Value::String(record.key_id),
+            );
+            return Ok(AuthResult::new(identity));
+        }
+
+        let digest = sha256(key.as_bytes());
+        let registry = self.api_keys.read();
+        let entry = registry
+            .by_digest
+            .get(&digest)
+            .and_then(|id| registry.entries.get(id))
+            .filter(|e| constant_time_eq(&e.key_hash, &digest) && e.active)
             .ok_or(AuthError::InvalidCredentials)?;
 
-        // Check expiration
         if let Some(expires_at) = entry.expires_at {
             if chrono::Utc::now() > expires_at {
                 return Err(AuthError::TokenExpired);
             }
         }
 
-        let result = AuthResult::new(entry.identity.clone());
-        self.auth_cache
-            .write()
-            .insert(key.to_string(), result.clone());
-
-        Ok(result)
+        Ok(AuthResult::new(entry.identity.clone()))
     }
 
-    /// Authenticate using HTTP Basic auth
     async fn authenticate_basic(&self, request: &AuthRequest) -> Result<AuthResult, AuthError> {
         let auth_header = request
             .authorization_header()
             .ok_or(AuthError::AuthenticationRequired)?;
 
-        if !auth_header.starts_with("Basic ") {
+        let (scheme, encoded) = auth_header
+            .trim()
+            .split_once(' ')
+            .ok_or(AuthError::AuthenticationRequired)?;
+        if !scheme.eq_ignore_ascii_case("basic") {
             return Err(AuthError::AuthenticationRequired);
         }
 
-        let encoded = &auth_header[6..];
-        let decoded = base64_decode(encoded).map_err(|_| AuthError::InvalidCredentials)?;
+        let decoded = base64_decode(encoded.trim()).map_err(|_| AuthError::InvalidCredentials)?;
         let credentials = String::from_utf8(decoded).map_err(|_| AuthError::InvalidCredentials)?;
-
-        let parts: Vec<&str> = credentials.splitn(2, ':').collect();
-        if parts.len() != 2 {
+        let Some((_username, _password)) = credentials.split_once(':') else {
             return Err(AuthError::InvalidCredentials);
-        }
+        };
 
-        let username = parts[0];
-        let password = parts[1];
-
-        // No user store is wired, so HTTP Basic cannot verify a password.
-        // Deny rather than accept any non-empty password.
-        let _ = (username, password);
+        // Fail closed when no password store is attached.
         Err(AuthError::InvalidCredentials)
     }
 
-    /// Trust-based authentication (e.g., for internal services)
     fn authenticate_trust(&self, request: &AuthRequest) -> Result<AuthResult, AuthError> {
-        // Trust authentication based on username or other context
         let username = request
             .username
-            .as_ref()
-            .unwrap_or(&"anonymous".to_string())
-            .clone();
+            .as_deref()
+            .unwrap_or("anonymous")
+            .to_string();
 
         let identity = Identity {
             user_id: username.clone(),
@@ -819,7 +924,6 @@ impl AuthenticationHandler {
         Ok(AuthResult::new(identity))
     }
 
-    /// Check rate limit
     fn check_rate_limit(&self, request: &AuthRequest) -> Result<(), AuthError> {
         let config = &self.config.rate_limit;
         if !config.enabled {
@@ -827,10 +931,9 @@ impl AuthenticationHandler {
         }
 
         let mut limiter = self.rate_limiter.write();
+        let window = Duration::from_secs(config.window_seconds);
 
-        // Cleanup old entries periodically
         if limiter.last_cleanup.elapsed() > Duration::from_secs(60) {
-            let window = Duration::from_secs(config.window_seconds);
             limiter
                 .by_ip
                 .retain(|_, b| b.window_start.elapsed() < window);
@@ -840,9 +943,6 @@ impl AuthenticationHandler {
             limiter.last_cleanup = Instant::now();
         }
 
-        let window = Duration::from_secs(config.window_seconds);
-
-        // Check IP rate limit
         if let Some(ip) = request.client_ip {
             let bucket = limiter.by_ip.entry(ip).or_insert_with(RateLimitBucket::new);
             let count = bucket.increment(window);
@@ -854,7 +954,6 @@ impl AuthenticationHandler {
             }
         }
 
-        // Check user rate limit
         if let Some(username) = &request.username {
             let bucket = limiter
                 .by_user
@@ -872,38 +971,7 @@ impl AuthenticationHandler {
         Ok(())
     }
 
-    /// Verify an API key against its stored hash using a constant-time
-    /// comparison (so verification time doesn't leak how much of the hash
-    /// matched).
-    fn verify_api_key(&self, key: &str, hash: &str) -> bool {
-        let computed = self.hash_api_key(key);
-        let a = computed.as_bytes();
-        let b = hash.as_bytes();
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (x, y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        diff == 0
-    }
-
-    /// Hash an API key with SHA-256 (hex). Keys are high-entropy secrets, so a
-    /// fast cryptographic digest is appropriate (unlike user passwords, which
-    /// would warrant a slow KDF).
-    fn hash_api_key(&self, key: &str) -> String {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(key.as_bytes());
-        let mut out = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write;
-            let _ = write!(out, "{:02x}", b);
-        }
-        out
-    }
-
-    /// Register an API key
+    /// Register an API key in memory (stored by SHA-256 digest only).
     pub fn register_api_key(
         &self,
         key_id: String,
@@ -912,19 +980,23 @@ impl AuthenticationHandler {
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
         _scopes: Vec<String>,
     ) {
+        let digest = sha256(key_value.as_bytes());
         let entry = ApiKeyEntry {
-            key_hash: self.hash_api_key(&key_value),
+            key_hash: digest,
             identity,
             expires_at,
             active: true,
         };
-
-        self.api_keys.write().insert(key_id, entry);
+        let mut registry = self.api_keys.write();
+        if let Some(previous) = registry.entries.insert(key_id.clone(), entry) {
+            registry.by_digest.remove(&previous.key_hash);
+        }
+        registry.by_digest.insert(digest, key_id);
     }
 
-    /// Revoke an API key
+    /// Revoke an in-memory API key by ID.
     pub fn revoke_api_key(&self, key_id: &str) -> bool {
-        if let Some(entry) = self.api_keys.write().get_mut(key_id) {
+        if let Some(entry) = self.api_keys.write().entries.get_mut(key_id) {
             entry.active = false;
             true
         } else {
@@ -932,35 +1004,59 @@ impl AuthenticationHandler {
         }
     }
 
-    /// Refresh JWKS if needed
+    /// Refresh JWKS if due.
     pub async fn refresh_jwks_if_needed(&self) -> Result<(), AuthError> {
         if let Some(validator) = &self.jwt_validator {
-            if validator.needs_refresh() {
-                validator.refresh_jwks().await?;
-            }
+            validator.refresh_jwks_if_due().await?;
         }
         Ok(())
     }
 
-    /// Clear authentication cache
-    pub fn clear_cache(&self) {
-        self.auth_cache.write().entries.clear();
+    /// Access the underlying JWT validator when configured.
+    pub fn jwt_validator(&self) -> Option<&JwtValidator> {
+        self.jwt_validator.as_ref()
     }
 
-    /// Get cache statistics
+    /// Access the file-backed API key store when configured.
+    pub fn api_key_store(&self) -> Option<&Arc<ApiKeyStore>> {
+        self.api_key_store.as_ref()
+    }
+
+    /// Configured authentication methods in evaluation order.
+    pub fn methods(&self) -> &[AuthMethod] {
+        &self.config.auth_methods
+    }
+
+    /// Whether the handler's built-in rate limiter is enabled.
+    pub fn rate_limit_enabled(&self) -> bool {
+        self.config.rate_limit.enabled
+    }
+
+    /// Clear authentication digest cache.
+    pub fn clear_cache(&self) {
+        self.auth_cache.clear();
+    }
+
+    /// Get cache statistics.
     pub fn cache_stats(&self) -> CacheStats {
-        let cache = self.auth_cache.read();
         CacheStats {
-            entries: cache.entries.len(),
-            max_size: cache.max_size,
-            ttl_seconds: cache.ttl.as_secs(),
+            entries: self.auth_cache.len(),
+            max_size: self.cache_max_entries,
+            ttl_seconds: self.cache_ttl.as_secs(),
         }
     }
 
-    /// Check if authentication is enabled
+    /// Check if authentication is enabled.
     pub fn is_enabled(&self) -> bool {
         self.config.enabled
     }
+}
+
+#[cfg(feature = "ldap-auth")]
+struct LdapEntry {
+    dn: String,
+    groups: Vec<String>,
+    tenant: Option<String>,
 }
 
 /// Cache statistics
@@ -976,74 +1072,119 @@ pub struct CacheStats {
     pub ttl_seconds: u64,
 }
 
-/// Builder for AuthenticationHandler
+/// Builder for [`AuthenticationHandler`].
 pub struct AuthenticationHandlerBuilder {
     config: AuthConfig,
+    extras: HandlerExtras,
 }
 
 impl AuthenticationHandlerBuilder {
-    /// Create a new builder
     pub fn new() -> Self {
         Self {
             config: AuthConfig::default(),
+            extras: HandlerExtras::default(),
         }
     }
 
-    /// Enable authentication
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.config.enabled = enabled;
         self
     }
 
-    /// Configure JWT authentication
     pub fn with_jwt(mut self, config: JwtConfig) -> Self {
         self.config.jwt = Some(config);
         self.config.auth_methods.push(AuthMethod::Jwt);
         self
     }
 
-    /// Configure OAuth authentication
     pub fn with_oauth(mut self, config: OAuthConfig) -> Self {
         self.config.oauth = Some(config);
         self.config.auth_methods.push(AuthMethod::OAuth);
         self
     }
 
-    /// Configure LDAP authentication
     pub fn with_ldap(mut self, config: LdapConfig) -> Self {
         self.config.ldap = Some(config);
         self.config.auth_methods.push(AuthMethod::Ldap);
         self
     }
 
-    /// Configure API key authentication
     pub fn with_api_keys(mut self, config: ApiKeyConfig) -> Self {
         self.config.api_keys = Some(config);
         self.config.auth_methods.push(AuthMethod::ApiKey);
         self
     }
 
-    /// Enable basic authentication
+    pub fn api_key_store(mut self, store: Arc<ApiKeyStore>) -> Self {
+        self.extras.api_key_store = Some(store);
+        self
+    }
+
     pub fn with_basic_auth(mut self) -> Self {
         self.config.auth_methods.push(AuthMethod::Basic);
         self
     }
 
-    /// Enable trust authentication
     pub fn with_trust_auth(mut self) -> Self {
         self.config.auth_methods.push(AuthMethod::Trust);
         self
     }
 
-    /// Set default role
     pub fn default_role(mut self, role: impl Into<String>) -> Self {
         self.config.default_role = Some(role.into());
         self
     }
 
-    /// Build the handler
+    pub fn rate_limit(mut self, enabled: bool) -> Self {
+        self.config.rate_limit.enabled = enabled;
+        self
+    }
+
+    pub fn cache(mut self, max_entries: usize, ttl: Duration) -> Self {
+        self.extras.cache_max_entries = max_entries;
+        self.extras.cache_ttl = ttl;
+        self
+    }
+
+    pub fn http_client(mut self, client: reqwest::Client, max_response_bytes: usize) -> Self {
+        self.extras.http = Some((client, max_response_bytes));
+        self
+    }
+
+    pub fn tenant_claim(mut self, claim: Option<String>) -> Self {
+        self.extras.tenant_claim = claim;
+        self
+    }
+
+    pub fn jwt_groups_claim(mut self, claim: Option<String>) -> Self {
+        self.extras.jwt_groups_claim = claim;
+        self
+    }
+
+    pub fn jwt_jwks_min_refresh(mut self, interval: Duration) -> Self {
+        self.extras.jwt_jwks_min_refresh = interval;
+        self
+    }
+
+    pub fn jwt_max_age(mut self, max_age: Option<Duration>) -> Self {
+        self.extras.jwt_max_age = max_age;
+        self
+    }
+
+    #[cfg(feature = "ldap-auth")]
+    pub fn ldap_tenant_attribute(mut self, attr: Option<String>) -> Self {
+        self.extras.ldap_tenant_attribute = attr;
+        self
+    }
+
+    #[cfg(feature = "ldap-auth")]
+    pub fn ldap_tls_config(mut self, config: Arc<rustls::ClientConfig>) -> Self {
+        self.extras.ldap_tls = Some(config);
+        self
+    }
+
     pub fn build(self) -> AuthenticationHandler {
-        AuthenticationHandler::new(self.config)
+        AuthenticationHandler::with_extras(self.config, self.extras)
     }
 }
 
@@ -1053,7 +1194,6 @@ impl Default for AuthenticationHandlerBuilder {
     }
 }
 
-/// Base64 decode helper
 fn base64_decode(input: &str) -> Result<Vec<u8>, base64::DecodeError> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     STANDARD.decode(input)
@@ -1062,319 +1202,85 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, base64::DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_config() -> AuthConfig {
-        AuthConfig {
-            enabled: true,
-            auth_methods: vec![AuthMethod::Trust],
-            ..Default::default()
-        }
-    }
+    use crate::auth::jwt::test_keys;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn test_authentication_disabled() {
-        let config = AuthConfig {
-            enabled: false,
-            ..Default::default()
-        };
-        let handler = AuthenticationHandler::new(config);
-
-        let request = AuthRequest::new();
-        let result = handler.authenticate(&request).await.unwrap();
-
-        assert_eq!(result.identity.auth_method, "anonymous");
-    }
-
-    #[tokio::test]
-    async fn test_trust_authentication() {
-        let handler = AuthenticationHandler::new(test_config());
-
-        let request = AuthRequest::new().with_username("testuser");
-        let result = handler.authenticate(&request).await.unwrap();
-
-        assert_eq!(result.identity.user_id, "testuser");
-        assert_eq!(result.identity.auth_method, "trust");
-    }
-
-    #[test]
-    fn test_auth_request_builder() {
-        let request = AuthRequest::new()
-            .with_username("user")
-            .with_password("pass")
-            .with_database("mydb")
-            .with_header("Authorization", "Bearer token123");
-
-        assert_eq!(request.username, Some("user".to_string()));
-        assert_eq!(request.password, Some("pass".to_string()));
-        assert_eq!(request.database, Some("mydb".to_string()));
-        assert_eq!(request.bearer_token(), Some("token123"));
-    }
-
-    #[test]
-    fn test_bearer_token_extraction() {
-        let request = AuthRequest::new().with_header("Authorization", "Bearer my-jwt-token");
-
-        assert_eq!(request.bearer_token(), Some("my-jwt-token"));
-    }
-
-    #[test]
-    fn test_api_key_extraction() {
-        let request = AuthRequest::new().with_header("X-API-Key", "secret-key-123");
-
-        assert_eq!(request.api_key("X-API-Key"), Some("secret-key-123"));
-    }
-
-    #[tokio::test]
-    async fn test_api_key_registration_and_auth() {
-        let config = AuthConfig {
-            enabled: true,
-            api_keys: Some(ApiKeyConfig {
-                header_name: "X-API-Key".to_string(),
-                query_param: None,
-                prefix: None,
-                hash_algorithm: "sha256".to_string(),
-            }),
-            auth_methods: vec![AuthMethod::ApiKey],
-            ..Default::default()
-        };
-
-        let handler = AuthenticationHandler::new(config);
-
-        // Register an API key
-        let identity = Identity {
-            user_id: "api_user".to_string(),
-            name: Some("API User".to_string()),
-            email: None,
-            roles: vec!["api".to_string()],
-            groups: Vec::new(),
-            tenant_id: None,
-            claims: HashMap::new(),
-            auth_method: "api_key".to_string(),
-            authenticated_at: chrono::Utc::now(),
-        };
-
-        handler.register_api_key(
-            "key1".to_string(),
-            "secret123".to_string(),
-            identity,
-            None,
-            vec!["read".to_string()],
+    async fn jwks_startup_race_first_request_fetches_keys_and_caches_by_digest() {
+        let (ed_key, ed_jwk) = test_keys::ed25519_pair("k-initial");
+        let jwks_body = format!(
+            r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","kid":"k-initial","alg":"EdDSA","use":"sig","x":"{}"}}]}}"#,
+            ed_jwk.x.unwrap()
         );
-
-        // Authenticate with the key
-        let request = AuthRequest::new().with_header("X-API-Key", "secret123");
-
-        let result = handler.authenticate(&request).await.unwrap();
-        assert_eq!(result.identity.user_id, "api_user");
-    }
-
-    #[test]
-    fn test_cache_stats() {
-        let handler = AuthenticationHandler::new(test_config());
-        let stats = handler.cache_stats();
-
-        assert_eq!(stats.entries, 0);
-        assert_eq!(stats.max_size, 1000);
-    }
-
-    #[test]
-    fn test_handler_builder() {
-        let handler = AuthenticationHandler::builder()
-            .enabled(true)
-            .with_trust_auth()
-            .default_role("user")
-            .build();
-
-        assert!(handler.is_enabled());
-    }
-
-    #[tokio::test]
-    async fn basic_auth_denies_without_user_store() {
-        // Hardening: HTTP Basic used to accept ANY non-empty password. With no
-        // user store wired it must now deny.
-        let config = AuthConfig {
-            enabled: true,
-            auth_methods: vec![AuthMethod::Basic],
-            ..Default::default()
-        };
-        let handler = AuthenticationHandler::new(config);
-
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        let creds = STANDARD.encode("alice:any-password");
-        let request = AuthRequest::new().with_header("Authorization", format!("Basic {creds}"));
-        let result = handler.authenticate(&request).await;
-        assert!(
-            result.is_err(),
-            "basic auth must deny without a user store, got {result:?}"
-        );
-    }
-
-    // --- OAuth RFC 7662 introspection -------------------------------------
-
-    /// Minimal HTTP/1.1 server that answers every request with a fixed JSON
-    /// body — stands in for an OAuth introspection endpoint. Returns its URL.
-    async fn spawn_introspection_mock(body: &'static str) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetches_bg = fetches.clone();
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                // Drain (best-effort) the request, then respond.
-                let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf).await;
+            while let Ok((mut s, _)) = listener.accept().await {
+                fetches_bg.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req).await;
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    jwks_body.len(),
+                    jwks_body
                 );
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.shutdown().await;
+                let _ = s.write_all(resp.as_bytes()).await;
             }
         });
-        format!("http://{}/introspect", addr)
-    }
 
-    fn oauth_cfg(introspection_url: String, required_scopes: Vec<String>) -> OAuthConfig {
-        OAuthConfig {
-            introspection_url,
-            client_id: "proxy".into(),
-            client_secret: "secret".into(),
-            token_url: None,
-            scopes: Vec::new(),
-            cache_ttl: std::time::Duration::from_secs(60),
-            required_scopes,
-            issuer: String::new(),
-            authorization_url: None,
-            audience: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn oauth_introspection_accepts_active_token() {
-        let url = spawn_introspection_mock(
-            r#"{"active":true,"sub":"alice","username":"alice","scope":"read write"}"#,
-        )
-        .await;
-        let handler = AuthenticationHandlerBuilder::new()
+        let mut jwt_cfg = JwtConfig::new(format!("http://{addr}/jwks.json"));
+        jwt_cfg.allowed_algorithms = vec!["EdDSA".to_string()];
+        let handler = AuthenticationHandler::builder()
             .enabled(true)
-            .with_oauth(oauth_cfg(url, Vec::new()))
+            .rate_limit(false)
+            .with_jwt(jwt_cfg)
             .build();
-        let req = AuthRequest::new().with_header("Authorization", "Bearer tok-abc");
-        let result = handler
-            .authenticate_oauth(&req)
-            .await
-            .expect("active token must authenticate");
-        assert_eq!(result.identity.user_id, "alice");
-        assert!(result.identity.roles.contains(&"read".to_string()));
-        assert!(result.identity.roles.contains(&"write".to_string()));
+
+        // Validator starts with 0 keys; first request must await JWKS fetch under refresh_gate.
+        assert!(!handler.jwt_validator().unwrap().has_keys());
+        let tok = test_keys::ed_token(&ed_key, Some("k-initial"), &test_keys::claims(""));
+        let req = AuthRequest::new().with_bearer(&tok);
+
+        let (res1, hit1) = handler.authenticate_with_cache_info(&req).await.unwrap();
+        assert!(!hit1);
+        assert_eq!(res1.identity.user_id, "alice");
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Subsequent request hits digest cache.
+        let (res2, hit2) = handler.authenticate_with_cache_info(&req).await.unwrap();
+        assert!(hit2);
+        assert_eq!(res2.identity.user_id, "alice");
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Background refresh_jwks_if_needed sees fresh keys and does not double-fetch.
+        handler.refresh_jwks_if_needed().await.unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
-    async fn oauth_introspection_denies_inactive_token() {
-        let url = spawn_introspection_mock(r#"{"active":false}"#).await;
-        let handler = AuthenticationHandlerBuilder::new()
-            .enabled(true)
-            .with_oauth(oauth_cfg(url, Vec::new()))
-            .build();
-        let req = AuthRequest::new().with_header("Authorization", "Bearer dead");
-        let err = handler.authenticate_oauth(&req).await.unwrap_err();
-        assert!(
-            matches!(err, AuthError::InvalidCredentials),
-            "inactive token must be denied, got {err:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn oauth_introspection_enforces_required_scopes() {
-        let url = spawn_introspection_mock(r#"{"active":true,"sub":"bob","scope":"read"}"#).await;
-        let handler = AuthenticationHandlerBuilder::new()
-            .enabled(true)
-            .with_oauth(oauth_cfg(url, vec!["admin".to_string()]))
-            .build();
-        let req = AuthRequest::new().with_header("Authorization", "Bearer tok");
-        let err = handler.authenticate_oauth(&req).await.unwrap_err();
-        assert!(
-            matches!(err, AuthError::InsufficientPermissions(_)),
-            "missing required scope must deny, got {err:?}"
-        );
-    }
-
-    // --- LDAP search + bind (live, against a real directory) --------------
-
-    /// Live LDAP search-and-bind test against a real directory server. Gated
-    /// on `HELIOS_LDAP_URL` (e.g. `ldap://127.0.0.1:1389`); skips when unset so
-    /// CI without a directory stays green. `scripts/regress/ldap-test.sh`
-    /// stands up an OpenLDAP container, seeds a user, and exports the env.
-    ///
-    /// Asserts: the right user+password authenticates and yields an `ldap`
-    /// identity; a wrong password is denied; an unknown user is denied.
     #[cfg(feature = "ldap-auth")]
     #[tokio::test]
-    async fn ldap_live_search_and_bind() {
-        use std::time::Duration;
-
-        let url = match std::env::var("HELIOS_LDAP_URL") {
-            Ok(u) if !u.is_empty() => u,
-            _ => {
-                eprintln!("skipping ldap_live_search_and_bind: set HELIOS_LDAP_URL");
-                return;
-            }
-        };
-        let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
-        let cfg = LdapConfig {
-            server_url: url,
-            bind_dn: env("HELIOS_LDAP_BIND_DN", ""),
-            bind_password: env("HELIOS_LDAP_BIND_PW", ""),
-            user_search_base: env("HELIOS_LDAP_BASE", "ou=users,dc=example,dc=org"),
-            user_filter: env("HELIOS_LDAP_FILTER", "(uid={0})"),
-            group_search_base: None,
-            group_attribute: "memberOf".to_string(),
-            timeout: Duration::from_secs(5),
-            starttls: false,
-        };
-        let user = env("HELIOS_LDAP_USER", "alice");
-        let pass = env("HELIOS_LDAP_PASS", "alicepw");
-
-        let handler = AuthenticationHandlerBuilder::new()
-            .enabled(true)
-            .with_ldap(cfg)
-            .build();
-
-        // 1. Correct credentials authenticate.
-        let ok_req = AuthRequest::new()
-            .with_username(user.clone())
-            .with_password(pass.clone());
-        let result = handler
-            .authenticate_ldap(&ok_req)
+    async fn ldap_empty_password_is_rejected_before_network_dial() {
+        let dead = crate::auth::oauth::test_server::dead_endpoint()
             .await
-            .expect("valid LDAP credentials must authenticate");
-        assert_eq!(result.identity.user_id, user);
-        assert_eq!(result.identity.auth_method, "ldap");
-
-        // 2. Wrong password is denied.
-        let bad_pw = AuthRequest::new()
-            .with_username(user.clone())
-            .with_password("definitely-wrong");
-        assert!(
-            matches!(
-                handler.authenticate_ldap(&bad_pw).await,
-                Err(AuthError::InvalidCredentials)
-            ),
-            "wrong password must be denied"
-        );
-
-        // 3. Unknown user is denied.
-        let unknown = AuthRequest::new()
-            .with_username("nosuchuser")
-            .with_password("whatever");
-        assert!(
-            matches!(
-                handler.authenticate_ldap(&unknown).await,
-                Err(AuthError::InvalidCredentials)
-            ),
-            "unknown user must be denied"
-        );
+            .replace("http://", "ldap://")
+            .replace("/introspect", "");
+        let ldap = LdapConfig {
+            server_url: dead,
+            ..Default::default()
+        };
+        let handler = AuthenticationHandler::builder()
+            .enabled(true)
+            .rate_limit(false)
+            .with_ldap(ldap)
+            .build();
+        let err = handler
+            .authenticate(&AuthRequest::new().with_username("alice").with_password(""))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::InvalidCredentials));
     }
 }

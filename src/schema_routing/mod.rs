@@ -40,9 +40,11 @@ pub mod admin;
 pub mod analyzer;
 pub mod classifier;
 pub mod discovery;
+pub mod lexical;
 pub mod metrics;
 pub mod registry;
 pub mod router;
+pub mod service;
 
 pub use admin::{AdminError, SchemaRoutingAdmin};
 pub use analyzer::{QueryAnalysis, QueryAnalyzer, ShardKeyValue, TableRef};
@@ -61,6 +63,10 @@ pub use registry::{
 pub use router::{
     AIWorkloadType, RAGStage, RouteTarget, RoutingDecision, RoutingPreference, RoutingReason,
     SchemaAwareRouter,
+};
+pub use service::{
+    DiscoveredTable, DiscoveryLogin, DiscoveryStatus, RouteRegistry, SchemaDecision,
+    SchemaRoutingService, SchemaRoutingStatsSnapshot, SchemaRuleOverride, SchemaTarget,
 };
 
 use std::collections::HashMap;

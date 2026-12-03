@@ -334,6 +334,16 @@ impl AnalyticsMetrics {
         }
     }
 
+    /// Total recorded queries since start or last reset.
+    pub fn total_queries(&self) -> u64 {
+        self.total_queries.load(Ordering::Relaxed)
+    }
+
+    /// Total recorded query errors since start or last reset.
+    pub fn total_errors(&self) -> u64 {
+        self.total_errors.load(Ordering::Relaxed)
+    }
+
     /// Get metrics by intent
     pub fn by_intent(&self) -> HashMap<QueryIntent, super::IntentStats> {
         self.intents

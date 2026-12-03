@@ -112,7 +112,7 @@ async fn tenant_admission_caps_each_tenant_separately() {
 /// truthful), while the rest of the reload applies.
 #[tokio::test]
 async fn a_sighup_keeps_the_running_multi_tenancy_section() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_tmp::tempdir();
     let path = dir.path().join("proxy.toml");
     let boot = "[[nodes]]\nhost = \"db\"\nport = 5432\nrole = \"primary\"\n\
                 [multi_tenancy]\nenabled = true\ntenants = [\"acme\"]\n\
@@ -152,7 +152,7 @@ async fn a_sighup_keeps_the_running_multi_tenancy_section() {
 /// holders are back under it.
 #[tokio::test]
 async fn a_sighup_resizes_existing_tenant_caps() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_tmp::tempdir();
     let path = dir.path().join("proxy.toml");
     let boot = "[[nodes]]\nhost = \"db\"\nport = 5432\nrole = \"primary\"\n\
                 [multi_tenancy]\nenabled = true\ntenants = [\"acme\"]\n\
@@ -249,7 +249,7 @@ async fn a_sighup_resizes_existing_tenant_caps() {
 /// isolation needs a restart, so the whole running section is kept.
 #[tokio::test]
 async fn a_sighup_resizes_tenant_entries_but_keeps_their_isolation() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_tmp::tempdir();
     let path = dir.path().join("proxy.toml");
     let entry = |isolation: &str, clients: usize, conns: usize, idle: usize| {
         format!(

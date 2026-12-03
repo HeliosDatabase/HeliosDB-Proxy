@@ -33,7 +33,7 @@ use dashmap::DashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 pub mod ewma;
@@ -104,6 +104,8 @@ impl AnomalyEvent {
 /// threshold above 3σ, credential burst above 10 failures / 60s.
 #[derive(Debug, Clone)]
 pub struct AnomalyConfig {
+    /// Master switch for the in-process anomaly detector. Defaults to `true`.
+    pub enabled: bool,
     /// Rolling window for the per-tenant EWMA, in seconds.
     pub rate_window_secs: u64,
     /// Minimum z-score before a rate spike fires.
@@ -135,6 +137,7 @@ pub struct AnomalyConfig {
 impl Default for AnomalyConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             rate_window_secs: 60,
             spike_z_threshold: 3.0,
             auth_window_secs: 60,
@@ -154,13 +157,23 @@ impl Default for AnomalyConfig {
 #[derive(Clone)]
 pub struct AnomalyDetector {
     config: Arc<AnomalyConfig>,
-    // Per-key sliding windows live in DashMaps so concurrent sessions for
-    // different tenants/users hit different shards instead of serializing
-    // on one global writer per query.
-    rate_windows: Arc<DashMap<String, RateWindow>>,
+    // Per-key sliding windows live in DashMaps with a per-tenant Mutex so
+    // concurrent sessions on the SAME tenant use a shared DashMap shard read
+    // lock (`get`) instead of contending on an exclusive shard write lock.
+    rate_windows: Arc<DashMap<String, Mutex<RateWindow>>>,
     auth_windows: Arc<DashMap<(String, String), AuthBurstWindow>>,
+    ip_auth_windows: Arc<DashMap<String, AuthBurstWindow>>,
     seen_fingerprints: Arc<DashMap<String, ()>>,
     events: Arc<RwLock<VecDeque<AnomalyEvent>>>,
+}
+
+/// Cap on reusable per-thread scratch buffers so one oversized SQL statement
+/// never leaves a large allocation resident on a worker thread.
+const MAX_SCRATCH_BYTES: usize = 16 * 1024;
+
+thread_local! {
+    static LOWERED_SQL_SCRATCH: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Default upper bound on the novel-query fingerprint set. Without a cap the
@@ -180,52 +193,81 @@ impl AnomalyDetector {
             config: Arc::new(config),
             rate_windows: Arc::new(DashMap::new()),
             auth_windows: Arc::new(DashMap::new()),
+            ip_auth_windows: Arc::new(DashMap::new()),
             seen_fingerprints: Arc::new(DashMap::new()),
             events: Arc::new(RwLock::new(VecDeque::with_capacity(1024))),
         }
+    }
+
+    /// True when `[anomaly] enabled = true` (the default).
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.config.enabled
     }
 
     /// Record a query event. Detectors may emit zero or more events.
     /// Returns the events emitted by THIS call (the caller can also
     /// poll `recent_events` for the full ring buffer).
     pub fn record_query(&self, ctx: &QueryObservation<'_>) -> Vec<AnomalyEvent> {
+        self.record_query_slices(
+            &ctx.tenant,
+            ctx.fingerprint.as_ref(),
+            ctx.sql.as_ref(),
+            ctx.timestamp,
+        )
+    }
+
+    /// Borrowed-slice entry point for the proxy hot path: avoids allocating an
+    /// owned `String` for `tenant` or `fingerprint` on every query.
+    pub fn record_query_slices(
+        &self,
+        tenant: &str,
+        fingerprint: &str,
+        sql: &str,
+        timestamp: Instant,
+    ) -> Vec<AnomalyEvent> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
         let mut emitted = Vec::new();
 
-        // Rate-spike detector. Per-tenant shard lock only.
-        {
-            let mut window = self
-                .rate_windows
-                .entry(ctx.tenant.clone())
-                .or_insert_with(|| RateWindow::new(self.config.rate_window_secs));
-            if let Some(spike) = window.observe_and_score(ctx.timestamp) {
-                if spike.z_score >= self.config.spike_z_threshold {
-                    let severity = if spike.z_score >= self.config.spike_z_threshold * 2.0 {
-                        Severity::Critical
-                    } else {
-                        Severity::Warning
-                    };
-                    let ev = AnomalyEvent::RateSpike {
-                        tenant: ctx.tenant.clone(),
-                        rate_per_sec: spike.rate,
-                        baseline: spike.baseline,
-                        z_score: spike.z_score,
-                        severity,
-                        detected_at: chrono::Utc::now().to_rfc3339(),
-                    };
-                    drop(window); // release shard before pushing to the event ring
-                    emitted.push(ev.clone());
-                    self.push_event(ev);
-                }
+        // Rate-spike detector: fast-path `get(tenant)` takes only a shared
+        // DashMap shard read lock + per-tenant `parking_lot::Mutex` so 16/64
+        // concurrent sessions on one database never contend on an exclusive
+        // DashMap shard write lock.
+        let spike = if let Some(entry) = self.rate_windows.get(tenant) {
+            entry.value().lock().observe_and_score(timestamp)
+        } else {
+            self.rate_windows
+                .entry(tenant.to_owned())
+                .or_insert_with(|| Mutex::new(RateWindow::new(self.config.rate_window_secs)))
+                .value()
+                .lock()
+                .observe_and_score(timestamp)
+        };
+        if let Some(spike) = spike {
+            if spike.z_score >= self.config.spike_z_threshold {
+                let severity = if spike.z_score >= self.config.spike_z_threshold * 2.0 {
+                    Severity::Critical
+                } else {
+                    Severity::Warning
+                };
+                let ev = AnomalyEvent::RateSpike {
+                    tenant: tenant.to_owned(),
+                    rate_per_sec: spike.rate,
+                    baseline: spike.baseline,
+                    z_score: spike.z_score,
+                    severity,
+                    detected_at: chrono::Utc::now().to_rfc3339(),
+                };
+                emitted.push(ev.clone());
+                self.push_event(ev);
             }
         }
 
         // Novel-query detector. The common already-seen path takes only a
         // shard read; a fresh fingerprint upgrades to a shard write.
-        if self.config.emit_novel_queries
-            && !self
-                .seen_fingerprints
-                .contains_key(ctx.fingerprint.as_ref())
-        {
+        if self.config.emit_novel_queries && !self.seen_fingerprints.contains_key(fingerprint) {
             // Bound the set so unique-SQL traffic can't leak memory.
             if self.seen_fingerprints.len() >= self.config.max_seen_fingerprints {
                 self.seen_fingerprints.clear();
@@ -234,12 +276,12 @@ impl AnomalyDetector {
             // first-see this fingerprint, so emit exactly once.
             if self
                 .seen_fingerprints
-                .insert(ctx.fingerprint.as_ref().to_owned(), ())
+                .insert(fingerprint.to_owned(), ())
                 .is_none()
             {
                 let ev = AnomalyEvent::NovelQuery {
-                    fingerprint: ctx.fingerprint.as_ref().to_owned(),
-                    sql_excerpt: excerpt(&ctx.sql, 120),
+                    fingerprint: fingerprint.to_owned(),
+                    sql_excerpt: excerpt(sql, 120),
                     detected_at: chrono::Utc::now().to_rfc3339(),
                 };
                 emitted.push(ev.clone());
@@ -247,19 +289,21 @@ impl AnomalyDetector {
             }
         }
 
-        // SQL-injection detector. Pure heuristic — runs even if the
-        // upstream pre-query already passed; multiple layers is the
-        // point.
-        //
-        // The statement is lower-cased exactly once, into a buffer
-        // sized for this call; every matcher reads that single
-        // lowered view. Allocated per call (not cached across calls
-        // in a thread-local) so nothing is retained between queries —
-        // a client sending one very large statement does not leave
-        // its buffer permanently resident on the worker thread.
-        let mut lowered = String::with_capacity(ctx.sql.len());
-        sql_injection::lower_into(&ctx.sql, &mut lowered);
-        let matches = sql_injection::scan_lowered(&lowered);
+        // SQL-injection detector: lower-case into a bounded thread-local
+        // scratch buffer (shrunk if an oversized statement grew it past
+        // MAX_SCRATCH_BYTES) so normal queries allocate zero Strings.
+        let matches = LOWERED_SQL_SCRATCH.with(|cell| {
+            if let Ok(mut lowered) = cell.try_borrow_mut() {
+                sql_injection::lower_into(sql, &mut lowered);
+                let hits = sql_injection::scan_lowered(&lowered);
+                if lowered.capacity() > MAX_SCRATCH_BYTES {
+                    *lowered = String::new();
+                }
+                hits
+            } else {
+                sql_injection::scan(sql)
+            }
+        });
         if !matches.is_empty() {
             let severity = if matches.len() >= 2 {
                 Severity::Critical
@@ -267,7 +311,7 @@ impl AnomalyDetector {
                 Severity::Warning
             };
             let ev = AnomalyEvent::SqlInjection {
-                sql_excerpt: excerpt(&ctx.sql, 200),
+                sql_excerpt: excerpt(sql, 200),
                 patterns_matched: matches,
                 severity,
                 detected_at: chrono::Utc::now().to_rfc3339(),
@@ -279,8 +323,9 @@ impl AnomalyDetector {
         emitted
     }
 
-    /// Record an authentication outcome. Failed auths feed the
-    /// credential-stuffing detector.
+    /// Record an authentication outcome. Failed auths feed both the
+    /// `(user, client_ip)` brute-force detector and the per-`client_ip`
+    /// username-spraying / random-principal detector (`PX-W04`).
     pub fn record_auth(
         &self,
         user: &str,
@@ -289,11 +334,35 @@ impl AnomalyDetector {
         timestamp: Instant,
         iso_timestamp: &str,
     ) -> Option<AnomalyEvent> {
+        if !self.config.enabled {
+            return None;
+        }
         if succeeded {
-            // Successful auth resets the burst counter — common
-            // case after the operator unlocks an account.
-            self.auth_windows
-                .remove(&(user.to_string(), client_ip.to_string()));
+            if self.auth_windows.is_empty() {
+                return None;
+            }
+            // Successful auth resets that principal's burst counter — common
+            // case after the operator unlocks an account — while preserving
+            // failures from any other sprayed principals on `client_ip`.
+            if let Some((_, removed_user_win)) = self
+                .auth_windows
+                .remove(&(user.to_string(), client_ip.to_string()))
+            {
+                if !client_ip.is_empty() {
+                    let mut drop_ip_entry = false;
+                    if let Some(mut ip_win) = self.ip_auth_windows.get_mut(client_ip) {
+                        for ts in removed_user_win.failures {
+                            if let Some(pos) = ip_win.failures.iter().position(|t| *t == ts) {
+                                ip_win.failures.remove(pos);
+                            }
+                        }
+                        drop_ip_entry = ip_win.failures.is_empty();
+                    }
+                    if drop_ip_entry {
+                        self.ip_auth_windows.remove(client_ip);
+                    }
+                }
+            }
             return None;
         }
         let key = (user.to_string(), client_ip.to_string());
@@ -302,12 +371,31 @@ impl AnomalyDetector {
         {
             self.make_room_for_auth_window(timestamp);
         }
-        let count = {
+        let user_count = {
             let mut window = self
                 .auth_windows
                 .entry(key)
                 .or_insert_with(|| AuthBurstWindow::new(self.config.auth_window_secs));
             window.record_failure(timestamp)
+        };
+        let ip_count = if !client_ip.is_empty() {
+            if self.ip_auth_windows.len() >= self.config.max_auth_windows
+                && !self.ip_auth_windows.contains_key(client_ip)
+            {
+                self.make_room_for_ip_auth_window(timestamp);
+            }
+            let mut window = self
+                .ip_auth_windows
+                .entry(client_ip.to_string())
+                .or_insert_with(|| AuthBurstWindow::new(self.config.auth_window_secs));
+            window.record_failure(timestamp)
+        } else {
+            0
+        };
+        let count = if user_count >= self.config.auth_warning_count {
+            user_count
+        } else {
+            ip_count
         };
         let severity = if count >= self.config.auth_critical_count {
             Severity::Critical
@@ -342,6 +430,22 @@ impl AnomalyDetector {
             .map(|entry| entry.key().clone());
         if let Some(key) = oldest {
             self.auth_windows.remove(&key);
+        }
+    }
+
+    /// Bound per-IP spray windows by the same `max_auth_windows` cap.
+    fn make_room_for_ip_auth_window(&self, now: Instant) {
+        self.ip_auth_windows.retain(|_, w| !w.expired(now));
+        if self.ip_auth_windows.len() < self.config.max_auth_windows {
+            return;
+        }
+        let oldest = self
+            .ip_auth_windows
+            .iter()
+            .min_by_key(|entry| entry.value().failures.back().copied())
+            .map(|entry| entry.key().clone());
+        if let Some(key) = oldest {
+            self.ip_auth_windows.remove(&key);
         }
     }
 
@@ -464,6 +568,28 @@ mod tests {
             sql: sql.into(),
             timestamp: Instant::now(),
         }
+    }
+
+    #[test]
+    fn disabled_detector_is_a_noop_for_queries_and_auth() {
+        let det = AnomalyDetector::new(AnomalyConfig {
+            enabled: false,
+            ..AnomalyConfig::default()
+        });
+        assert!(!det.is_enabled());
+        assert!(det
+            .record_query_slices(
+                "acme",
+                "fp1",
+                "SELECT * FROM users WHERE id = 1 OR 1=1 --",
+                Instant::now()
+            )
+            .is_empty());
+        assert!(det
+            .record_auth("alice", "10.0.0.1", false, Instant::now(), "ts")
+            .is_none());
+        assert_eq!(det.event_count(), 0);
+        assert_eq!(det.auth_windows_tracked(), 0);
     }
 
     #[test]
@@ -837,5 +963,43 @@ mod tests {
             .record_query(&obs("acme", "fp", sql))
             .iter()
             .all(|e| !matches!(e, AnomalyEvent::NovelQuery { .. })));
+    }
+
+    #[test]
+    fn single_ip_username_spray_triggers_auth_burst_and_survives_attacker_login() {
+        let det = AnomalyDetector::new(AnomalyConfig {
+            auth_warning_count: 5,
+            auth_critical_count: 10,
+            max_auth_windows: 3,
+            ..AnomalyConfig::default()
+        });
+        let now = Instant::now();
+        for user in ["u1", "u2", "u3", "u4"] {
+            assert!(det
+                .record_auth(user, "10.0.0.99", false, now, "ts")
+                .is_none());
+        }
+        // Interleaving one valid account must NOT wipe the sprayed IP counter.
+        assert!(det
+            .record_auth("mallory", "10.0.0.99", true, now, "ts")
+            .is_none());
+        let ev = det.record_auth("u5", "10.0.0.99", false, now, "ts");
+        assert!(
+            matches!(
+                ev,
+                Some(AnomalyEvent::AuthBurst {
+                    ref client_ip,
+                    failures: 5,
+                    severity: Severity::Warning,
+                    ..
+                }) if client_ip == "10.0.0.99"
+            ),
+            "expected single-IP spray AuthBurst, got {ev:?}"
+        );
+        // Cap on ip_auth_windows is also enforced at max_auth_windows = 3.
+        for ip in ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"] {
+            let _ = det.record_auth("spray", ip, false, now + Duration::from_secs(1), "ts");
+        }
+        assert!(det.ip_auth_windows.len() <= 3);
     }
 }

@@ -37,6 +37,10 @@ use std::time::Duration;
 
 /// Longest sleep a throttle verdict imposes on one request, matching the
 /// PG-wire listener (a misconfiguration must not pin a task indefinitely).
+#[deprecated(
+    since = "3.2.0",
+    note = "use [rate_limit] max_wait_ms on RateLimitConfig instead"
+)]
 pub const RATE_LIMIT_MAX_BACKPRESSURE: Duration = Duration::from_secs(5);
 
 /// Why a gateway request is refused before it reaches the backend.
@@ -57,6 +61,8 @@ pub enum PolicyDenied {
     /// The tenant is at its `max_active_queries_per_tenant` cap and the
     /// request got no permit within `active_query_wait_ms`.
     TenantQueryLimit { message: String },
+    /// `[[hba]]` host-based admission denied the request.
+    Hba { reason: String },
 }
 
 impl PolicyDenied {
@@ -65,7 +71,9 @@ impl PolicyDenied {
         match self {
             PolicyDenied::RateLimited { .. } => 429,
             PolicyDenied::CircuitOpen { .. } => 503,
-            PolicyDenied::Tenant { .. } | PolicyDenied::TenantStatement { .. } => 403,
+            PolicyDenied::Tenant { .. }
+            | PolicyDenied::TenantStatement { .. }
+            | PolicyDenied::Hba { .. } => 403,
             PolicyDenied::TenantQueryLimit { .. } => 429,
         }
     }
@@ -90,16 +98,56 @@ impl std::fmt::Display for PolicyDenied {
             PolicyDenied::Tenant { reason } => write!(f, "tenant required: {reason}"),
             PolicyDenied::TenantStatement { reason } => write!(f, "{reason}"),
             PolicyDenied::TenantQueryLimit { message } => write!(f, "{message}"),
+            PolicyDenied::Hba { reason } => write!(f, "{reason}"),
         }
     }
 }
 
-/// Who a gateway request is, for the rate-limit key.
-#[derive(Debug, Clone, Copy)]
+/// Who a gateway request is, for the rate-limit key and SQL cost estimation.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct RequestIdentity<'a> {
     pub peer: Option<IpAddr>,
     pub user: &'a str,
     pub database: Option<&'a str>,
+    pub tenant: Option<&'a GatewayTenant>,
+    pub sql: Option<&'a str>,
+}
+
+impl<'a> RequestIdentity<'a> {
+    /// Attach the resolved gateway tenant for `key_by = "tenant"`.
+    pub fn with_tenant(mut self, tenant: Option<&'a GatewayTenant>) -> Self {
+        self.tenant = tenant;
+        self
+    }
+
+    /// Attach the SQL statement text for `[rate_limit] cost_estimation`.
+    pub fn with_sql(mut self, sql: Option<&'a str>) -> Self {
+        self.sql = sql;
+        self
+    }
+}
+
+/// Metadata for one gateway SQL execution recorded in query analytics.
+#[derive(Debug, Clone, Copy)]
+pub struct GatewayAnalyticsSample<'a> {
+    pub sql: &'a str,
+    pub node: &'a str,
+    pub user: &'a str,
+    pub database: &'a str,
+    pub peer: Option<IpAddr>,
+    pub duration: Duration,
+    pub rows: u64,
+    pub error: Option<&'a str>,
+}
+
+/// RAII guard returned by [`GatewayPolicy::admit_request_guarded`]: holds the
+/// bucket's `[rate_limit] max_concurrent` in-flight permit for the duration of
+/// the gateway request and releases it on drop.
+#[derive(Debug, Default)]
+#[must_use = "hold the guard for the length of the gateway request"]
+pub struct GatewayGuard {
+    #[cfg(feature = "rate-limiting")]
+    _permit: Option<crate::rate_limit::BucketPermit>,
 }
 
 /// The `[edge]` home's invalidation state a gateway write moves.
@@ -166,9 +214,89 @@ impl GatewayKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayTenant(pub String);
 
+/// Verified gateway identity and mapped backend role credentials produced by
+/// [`GatewayPolicy::authenticate_http`] (`use_proxy_auth = true`).
+#[derive(Clone)]
+pub struct GatewayAuthOutcome {
+    pub user_id: String,
+    pub role: String,
+    pub password: String,
+    pub tenant: Option<String>,
+}
+
+impl std::fmt::Debug for GatewayAuthOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayAuthOutcome")
+            .field("user_id", &self.user_id)
+            .field("role", &self.role)
+            .field("password", &"<redacted>")
+            .field("tenant", &self.tenant)
+            .finish()
+    }
+}
+
+/// Refusal reason returned by [`GatewayPolicy::authenticate_http`].
+#[derive(Debug, Clone)]
+pub enum GatewayHttpAuthError {
+    /// Missing or invalid credentials (`401 Unauthorized`).
+    Unauthorized,
+    /// Valid identity refused by policy / role_map / tenant_binding (`403 Forbidden`).
+    Forbidden(String),
+    /// Upstream identity provider unavailable or `auth-proxy` not attached (`503 Service Unavailable`).
+    Unavailable(String),
+}
+
 /// `ExecutionContext.metadata` key under which the GraphQL gateway hands the
 /// request's tenant to the engine.
 pub const TENANT_METADATA_KEY: &str = "helios.gateway_tenant";
+
+/// Request header carrying a cross-proxy / cross-gateway causal LSN watermark (`D1`).
+pub const MIN_LSN_HEADER: &str = "x-helios-min-lsn";
+
+/// Response header advertising the latest known primary commit LSN watermark (`D1`).
+pub const COMMIT_LSN_HEADER: &str = "X-Helios-Commit-LSN";
+
+/// Why a gateway request could not wait through a switchover hold (`PX-W05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchoverHoldDenied {
+    /// `[switchover] max_held_requests` was reached.
+    Full,
+    /// The hold did not end before the gateway's `query_timeout_ms`.
+    TimedOut,
+}
+
+impl SwitchoverHoldDenied {
+    /// HTTP status code returned when a switchover hold cannot admit or finish a request.
+    pub fn http_status(self) -> u16 {
+        503
+    }
+}
+
+impl std::fmt::Display for SwitchoverHoldDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => f.write_str(
+                "too many requests are held for a switchover ([switchover] max_held_requests); \
+                 the statement was not run",
+            ),
+            Self::TimedOut => f.write_str(
+                "a switchover hold did not end within query_timeout_ms; the statement was not run",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SwitchoverHoldDenied {}
+
+#[cfg(feature = "rate-limiting")]
+#[derive(Clone)]
+struct GatewayRateLimit {
+    limiter: Arc<crate::rate_limit::RateLimiter>,
+    key_by: crate::config::RateLimitKeyBy,
+    unknown_tenant_key: Arc<str>,
+    waits: Option<Arc<crate::metrics_hist::ProxyLatency>>,
+    concurrency_refused: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
 
 /// The policies a gateway applies; empty (everything allowed, nothing
 /// rewritten) unless the daemon attached its objects.
@@ -188,18 +316,40 @@ pub struct GatewayPolicy {
     #[cfg(feature = "multi-tenancy")]
     tenant_waits: Option<Arc<crate::metrics_hist::ProxyLatency>>,
     #[cfg(feature = "rate-limiting")]
-    rate_limiter: Option<(
-        Arc<crate::rate_limit::RateLimiter>,
-        crate::config::RateLimitKeyBy,
-    )>,
+    rate_limiter: Option<GatewayRateLimit>,
     #[cfg(feature = "query-rewriting")]
     rewriter: Option<Arc<crate::rewriter::QueryRewriter>>,
     #[cfg(feature = "circuit-breaker")]
     circuit: Option<Arc<crate::circuit_breaker::CircuitBreakerManager>>,
+    #[cfg(feature = "query-analytics")]
+    analytics: Option<Arc<crate::analytics::QueryAnalytics>>,
     /// Where a statement that may have written retires cached reads (C-02),
     /// when a cache runs.
     #[cfg(feature = "query-cache")]
     cache_writes: Option<crate::cache::GatewayWrites>,
+    /// Shared switchover hold gate (`PX-W05` Gateway Parity).
+    switchover: Option<Arc<crate::switchover_buffer::SwitchoverBuffer>>,
+    switchover_hold_reads: bool,
+    switchover_release_jitter_ms: u64,
+    /// Shared primary WAL/commit LSN watermark (`PX-S02` / `D1`).
+    primary_lsn: Option<Arc<std::sync::atomic::AtomicU64>>,
+    causal_token_secret: Option<Arc<str>>,
+    /// Shared zero-trust `[auth]` gateway (`PX-W01` `use_proxy_auth = true`).
+    #[cfg(feature = "auth-proxy")]
+    auth_gateway: Option<Arc<crate::auth::AuthGateway>>,
+    /// Shared anomaly detector (`PX-W04` gateway auth-burst & SQLi tracking).
+    #[cfg(feature = "anomaly-detection")]
+    anomaly: Option<Arc<crate::anomaly::AnomalyDetector>>,
+    /// Host-based admission rules (`[[hba]]`).
+    hba_rules: Option<Arc<[crate::config::HbaRule]>>,
+    /// Server TLS acceptor source (`use_proxy_tls = true`).
+    tls_acceptor: Option<Arc<dyn Fn() -> Option<Arc<tokio_rustls::TlsAcceptor>> + Send + Sync>>,
+    /// Backend TLS settings (`[tls] backend_tls_mode` + `backend_ca_path`).
+    backend_tls: Option<(crate::backend::TlsMode, Arc<rustls::ClientConfig>)>,
+    /// Shared `[branch]` sandbox manager (`D3` MCP governed branch tools).
+    branch_manager: Option<Arc<crate::branch::BranchManager>>,
+    /// Live daemon route explainer (`D3` MCP `explain_route` parity with PG-wire).
+    route_explainer: Option<Arc<dyn crate::server::explain_helios::RouteExplainer>>,
 }
 
 impl GatewayPolicy {
@@ -209,8 +359,116 @@ impl GatewayPolicy {
         limiter: Arc<crate::rate_limit::RateLimiter>,
         key_by: crate::config::RateLimitKeyBy,
     ) -> Self {
-        self.rate_limiter = Some((limiter, key_by));
+        self.rate_limiter = Some(GatewayRateLimit {
+            limiter,
+            key_by,
+            unknown_tenant_key: Arc::from("_unknown"),
+            waits: None,
+            concurrency_refused: None,
+        });
         self
+    }
+
+    /// Attach the rate-limiter tenant fallback key, wait-time histogram, and
+    /// concurrency-refusal counter shared with the PG-wire path.
+    #[cfg(feature = "rate-limiting")]
+    pub fn with_rate_limit_settings(
+        mut self,
+        unknown_tenant_key: impl Into<Arc<str>>,
+        waits: Arc<crate::metrics_hist::ProxyLatency>,
+        concurrency_refused: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        if let Some(rl) = self.rate_limiter.as_mut() {
+            rl.unknown_tenant_key = unknown_tenant_key.into();
+            rl.waits = Some(waits);
+            rl.concurrency_refused = Some(concurrency_refused);
+        }
+        self
+    }
+
+    /// Whether SQL cost estimation is active on the attached rate limiter.
+    pub fn estimates_rate_limit_cost(&self) -> bool {
+        #[cfg(feature = "rate-limiting")]
+        if let Some(rl) = &self.rate_limiter {
+            return rl.limiter.config().cost_estimation_enabled;
+        }
+        false
+    }
+
+    /// Estimate the `[rate_limit]` cost units of `sql` (`1` when cost estimation is off).
+    pub fn estimate_sql_cost(&self, sql: &str) -> u32 {
+        #[cfg(feature = "rate-limiting")]
+        if let Some(rl) = &self.rate_limiter {
+            return rl.limiter.statement_cost(sql);
+        }
+        let _ = sql;
+        1
+    }
+
+    /// Attach a `[branch]` sandbox manager for MCP `branch_*` tools.
+    pub fn with_branch_manager(mut self, manager: Arc<crate::branch::BranchManager>) -> Self {
+        self.branch_manager = Some(manager);
+        self
+    }
+
+    /// Attached `[branch]` sandbox manager, if enabled.
+    pub fn branch_manager(&self) -> Option<&Arc<crate::branch::BranchManager>> {
+        self.branch_manager.as_ref()
+    }
+
+    /// Attach a live [`crate::server::explain_helios::RouteExplainer`] for MCP `explain_route`.
+    pub fn with_route_explainer(
+        mut self,
+        explainer: Arc<dyn crate::server::explain_helios::RouteExplainer>,
+    ) -> Self {
+        self.route_explainer = Some(explainer);
+        self
+    }
+
+    /// Attached route explainer, if wired by the daemon.
+    pub fn route_explainer(
+        &self,
+    ) -> Option<&Arc<dyn crate::server::explain_helios::RouteExplainer>> {
+        self.route_explainer.as_ref()
+    }
+
+    /// Attach the daemon's query-analytics engine so gateway SQL executions are
+    /// recorded alongside PG-wire queries.
+    #[cfg(feature = "query-analytics")]
+    pub fn with_analytics(mut self, analytics: Arc<crate::analytics::QueryAnalytics>) -> Self {
+        self.analytics = Some(analytics);
+        self
+    }
+
+    /// Whether query analytics is active on this gateway policy.
+    #[inline]
+    pub fn has_analytics(&self) -> bool {
+        #[cfg(feature = "query-analytics")]
+        {
+            self.analytics.is_some()
+        }
+        #[cfg(not(feature = "query-analytics"))]
+        {
+            false
+        }
+    }
+
+    /// Record one completed gateway SQL execution in [`crate::analytics::QueryAnalytics`],
+    /// when attached. No-op when analytics is disabled.
+    pub fn record_analytics(&self, sample: GatewayAnalyticsSample<'_>) {
+        #[cfg(feature = "query-analytics")]
+        if let Some(analytics) = &self.analytics {
+            let mut exec = crate::analytics::QueryExecution::new(sample.sql, sample.duration);
+            exec.rows = sample.rows as usize;
+            exec.user = sample.user.to_string();
+            exec.database = sample.database.to_string();
+            exec.client_ip = sample.peer.map(|ip| ip.to_string()).unwrap_or_default();
+            exec.node = sample.node.to_string();
+            exec.error = sample.error.map(str::to_string);
+            analytics.record(exec);
+        }
+        #[cfg(not(feature = "query-analytics"))]
+        let _ = sample;
     }
 
     #[cfg(feature = "query-rewriting")]
@@ -234,6 +492,375 @@ impl GatewayPolicy {
     pub fn with_cache_writes(mut self, writes: crate::cache::GatewayWrites) -> Self {
         self.cache_writes = Some(writes);
         self
+    }
+
+    /// Share the PG-wire switchover hold gate so HTTP `/sql`, GraphQL, and MCP
+    /// pause writes (or all requests when `hold_reads` is set) cleanly during a
+    /// switchover (`PX-W05`).
+    pub fn with_switchover(
+        mut self,
+        gate: Arc<crate::switchover_buffer::SwitchoverBuffer>,
+        hold_reads: bool,
+        release_jitter_ms: u64,
+    ) -> Self {
+        self.switchover = Some(gate);
+        self.switchover_hold_reads = hold_reads;
+        self.switchover_release_jitter_ms = release_jitter_ms;
+        self
+    }
+
+    /// Attach the shared primary WAL/commit LSN watermark and optional HMAC
+    /// secret for `X-Helios-Min-LSN` / `X-Helios-Commit-LSN` (`PX-S02` / `D1`).
+    pub fn with_causal_lsn(
+        mut self,
+        primary_lsn: Arc<std::sync::atomic::AtomicU64>,
+        secret: Option<String>,
+    ) -> Self {
+        self.primary_lsn = Some(primary_lsn);
+        self.causal_token_secret = secret.filter(|s| !s.is_empty()).map(Arc::from);
+        self
+    }
+
+    /// Attach the daemon's `[auth]` identity gateway so gateways with
+    /// `use_proxy_auth = true` verify Bearer / X-API-Key / Basic credentials,
+    /// map roles, and enforce `tenant_binding`.
+    #[cfg(feature = "auth-proxy")]
+    pub fn with_auth_gateway(mut self, gateway: Arc<crate::auth::AuthGateway>) -> Self {
+        self.auth_gateway = Some(gateway);
+        self
+    }
+
+    /// Attach the daemon's `[anomaly]` detector so gateway authentication
+    /// failures feed single-IP and `(user, ip)` burst detection (`PX-W04`).
+    #[cfg(feature = "anomaly-detection")]
+    pub fn with_anomaly_detector(mut self, anomaly: Arc<crate::anomaly::AnomalyDetector>) -> Self {
+        self.anomaly = Some(anomaly);
+        self
+    }
+
+    /// Feed a gateway authentication outcome into `[anomaly]` (`PX-W04`).
+    pub fn record_auth_outcome(&self, user: &str, peer: Option<IpAddr>, succeeded: bool) {
+        #[cfg(feature = "anomaly-detection")]
+        if let Some(anomaly) = &self.anomaly {
+            if anomaly.is_enabled() {
+                let ip_str = peer.map(|ip| ip.to_string()).unwrap_or_default();
+                let now_iso = chrono::Utc::now().to_rfc3339();
+                let _ = anomaly.record_auth(
+                    user,
+                    &ip_str,
+                    succeeded,
+                    std::time::Instant::now(),
+                    &now_iso,
+                );
+            }
+        }
+        let _ = (user, peer, succeeded);
+    }
+
+    /// Observe a gateway SQL statement in `[anomaly]` (SQLi heuristics, rate
+    /// spikes, and novel query shapes).
+    pub fn observe_sql(&self, sql: &str, tenant: Option<&GatewayTenant>) {
+        #[cfg(feature = "anomaly-detection")]
+        if let Some(anomaly) = &self.anomaly {
+            if anomaly.is_enabled() {
+                let mut fp = String::with_capacity(sql.len());
+                crate::server::anomaly_fingerprint_into(sql, &mut fp);
+                let tenant_str = tenant.map(|t| t.0.as_str());
+                let events = anomaly.record_query_slices(
+                    tenant_str.unwrap_or(""),
+                    fp.as_str(),
+                    sql,
+                    std::time::Instant::now(),
+                );
+                for ev in events {
+                    tracing::warn!(anomaly = ?ev, "gateway anomaly detected");
+                }
+            }
+        }
+        let _ = (sql, tenant);
+    }
+
+    /// Attach `[[hba]]` rules enforced on gateway requests (`enforce_hba = true`).
+    pub fn with_hba(mut self, rules: Vec<crate::config::HbaRule>) -> Self {
+        if !rules.is_empty() {
+            self.hba_rules = Some(rules.into());
+        }
+        self
+    }
+
+    /// Evaluate `[[hba]]` rules against `(peer, user, database)` when `enforce_hba`
+    /// is enabled and rules are configured.
+    pub fn check_hba(
+        &self,
+        enforce_hba: bool,
+        peer: Option<IpAddr>,
+        user: &str,
+        database: Option<&str>,
+    ) -> Result<(), PolicyDenied> {
+        if !enforce_hba {
+            return Ok(());
+        }
+        let Some(rules) = &self.hba_rules else {
+            return Ok(());
+        };
+        if rules.is_empty() {
+            return Ok(());
+        }
+        let Some(ip) = peer else {
+            return Ok(());
+        };
+        let db = database.filter(|d| !d.is_empty()).unwrap_or(user);
+        if !crate::server::ProxyServer::hba_admits(rules, ip, user, db) {
+            return Err(PolicyDenied::Hba {
+                reason: format!("no hba entry allows host {ip}, user {user:?}, database {db:?}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Attach a static server `TlsAcceptor` for gateways with `use_proxy_tls = true`.
+    pub fn with_tls_acceptor(mut self, acceptor: Arc<tokio_rustls::TlsAcceptor>) -> Self {
+        self.tls_acceptor = Some(Arc::new(move || Some(acceptor.clone())));
+        self
+    }
+
+    /// Attach a dynamic server `TlsAcceptor` loader (tracking SIGHUP reloads).
+    pub fn with_tls_acceptor_loader(
+        mut self,
+        loader: impl Fn() -> Option<Arc<tokio_rustls::TlsAcceptor>> + Send + Sync + 'static,
+    ) -> Self {
+        self.tls_acceptor = Some(Arc::new(loader));
+        self
+    }
+
+    /// Current server `TlsAcceptor` when `[tls]` is active.
+    pub fn tls_acceptor(&self) -> Option<Arc<tokio_rustls::TlsAcceptor>> {
+        self.tls_acceptor.as_ref().and_then(|f| f())
+    }
+
+    /// Attach backend TLS mode and `ClientConfig` (`[tls] backend_tls_mode`).
+    pub fn with_backend_tls(
+        mut self,
+        mode: crate::backend::TlsMode,
+        config: Arc<rustls::ClientConfig>,
+    ) -> Self {
+        self.backend_tls = Some((mode, config));
+        self
+    }
+
+    /// Effective backend `(TlsMode, Arc<rustls::ClientConfig>)` for gateway dials.
+    pub fn backend_tls(&self) -> (crate::backend::TlsMode, Arc<rustls::ClientConfig>) {
+        match &self.backend_tls {
+            Some((mode, cfg)) => (*mode, cfg.clone()),
+            None => (
+                crate::backend::TlsMode::Disable,
+                crate::backend::tls::default_client_config(),
+            ),
+        }
+    }
+
+    /// Shared `TableGenerations` clock when attached (`query-cache`).
+    #[cfg(feature = "query-cache")]
+    pub fn table_generations(&self) -> Option<&Arc<crate::cache::TableGenerations>> {
+        self.cache_writes.as_ref().map(|w| w.generations())
+    }
+
+    /// Verify HTTP gateway credentials (`Bearer`, `X-API-Key`, or `Basic`)
+    /// through `[auth]`, record anomaly outcomes, and resolve the request's
+    /// [`GatewayTenant`] under `tenant_binding` and `[multi_tenancy]`.
+    pub async fn authenticate_http(
+        &self,
+        headers: &[String],
+        peer: Option<IpAddr>,
+        tenant_header_name: &str,
+    ) -> Result<(GatewayAuthOutcome, Option<GatewayTenant>), GatewayHttpAuthError> {
+        #[cfg(feature = "auth-proxy")]
+        {
+            fn header_value<'a>(headers: &'a [String], name: &str) -> Option<&'a str> {
+                if name.is_empty() {
+                    return None;
+                }
+                headers.iter().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+                })
+            }
+
+            let Some(gw) = &self.auth_gateway else {
+                return Err(GatewayHttpAuthError::Unavailable(
+                    "authentication gateway is not configured".to_string(),
+                ));
+            };
+            let effective_header_name = if !tenant_header_name.is_empty() {
+                tenant_header_name
+            } else {
+                #[cfg(feature = "multi-tenancy")]
+                {
+                    self.tenancy.as_ref().map(|(_, h)| h.as_str()).unwrap_or("")
+                }
+                #[cfg(not(feature = "multi-tenancy"))]
+                {
+                    ""
+                }
+            };
+            let raw_tenant_header =
+                header_value(headers, effective_header_name).filter(|v| !v.is_empty());
+            match gw.authenticate_http(headers, raw_tenant_header).await {
+                Ok(grant) => {
+                    self.record_auth_outcome(&grant.identity.user_id, peer, true);
+                    let resolved_tenant = if let Some(tid) = grant.tenant.as_deref() {
+                        #[cfg(feature = "multi-tenancy")]
+                        if let Some((manager, _)) = &self.tenancy {
+                            if !manager.accepts_tenant(&crate::multi_tenancy::TenantId::new(tid)) {
+                                return Err(GatewayHttpAuthError::Forbidden(format!(
+                                    "tenant required: unknown tenant {tid:?}"
+                                )));
+                            }
+                        }
+                        Some(GatewayTenant(tid.to_string()))
+                    } else {
+                        #[cfg(feature = "multi-tenancy")]
+                        {
+                            if self
+                                .tenancy
+                                .as_ref()
+                                .is_some_and(|(_, name)| !name.is_empty())
+                            {
+                                self.request_tenant(|name| header_value(headers, name))
+                                    .map_err(|d| GatewayHttpAuthError::Forbidden(d.to_string()))?
+                            } else {
+                                None
+                            }
+                        }
+                        #[cfg(not(feature = "multi-tenancy"))]
+                        {
+                            None
+                        }
+                    };
+                    Ok((
+                        GatewayAuthOutcome {
+                            user_id: grant.identity.user_id.clone(),
+                            role: grant.role,
+                            password: grant.password,
+                            tenant: grant.tenant,
+                        },
+                        resolved_tenant,
+                    ))
+                }
+                Err(failure) => match failure.refusal {
+                    crate::auth::GatewayRefusal::Rejected(_) => {
+                        self.record_auth_outcome(
+                            failure.attempted_user.as_deref().unwrap_or(""),
+                            peer,
+                            false,
+                        );
+                        Err(GatewayHttpAuthError::Unauthorized)
+                    }
+                    crate::auth::GatewayRefusal::Refused(msg) => {
+                        Err(GatewayHttpAuthError::Forbidden(msg))
+                    }
+                    crate::auth::GatewayRefusal::Unavailable(msg) => {
+                        Err(GatewayHttpAuthError::Unavailable(msg))
+                    }
+                },
+            }
+        }
+        #[cfg(not(feature = "auth-proxy"))]
+        {
+            let _ = (headers, peer, tenant_header_name);
+            Err(GatewayHttpAuthError::Unavailable(
+                "auth-proxy feature not compiled in".to_string(),
+            ))
+        }
+    }
+
+    /// Current primary LSN watermark (`None` when unknown / zero).
+    pub fn current_primary_lsn(&self) -> Option<u64> {
+        self.primary_lsn
+            .as_ref()
+            .map(|a| a.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|&v| v > 0)
+    }
+
+    /// Parse and validate an optional `X-Helios-Min-LSN` request header.
+    pub fn request_min_lsn<'h>(
+        &self,
+        header: impl FnOnce(&str) -> Option<&'h str>,
+    ) -> Result<Option<u64>, crate::lsn::CausalTokenError> {
+        let Some(raw) = header(MIN_LSN_HEADER) else {
+            return Ok(None);
+        };
+        crate::lsn::parse_and_verify_causal_header(
+            raw,
+            self.causal_token_secret.as_deref(),
+            self.current_primary_lsn(),
+        )
+        .map(Some)
+    }
+
+    /// Formatted `X-Helios-Commit-LSN` header value (`None` when primary LSN is unknown).
+    pub fn commit_lsn_header_value(&self) -> Option<String> {
+        let lsn = self.current_primary_lsn()?;
+        Some(crate::lsn::format_commit_lsn_header(
+            lsn,
+            self.causal_token_secret.as_deref(),
+        ))
+    }
+
+    /// Ready-to-splice HTTP header line `X-Helios-Commit-LSN: <val>\r\n`, or `""` when unknown.
+    pub fn commit_lsn_extra_header(&self) -> String {
+        match self.commit_lsn_header_value() {
+            Some(val) => format!("{COMMIT_LSN_HEADER}: {val}\r\n"),
+            None => String::new(),
+        }
+    }
+
+    /// Wait at the switchover gate when a hold is active and `sql` may write
+    /// (or `force_write` / `hold_reads` is set). Idle fast path is one atomic load.
+    pub async fn await_switchover(
+        &self,
+        sql: &str,
+        force_write: bool,
+        timeout: Duration,
+    ) -> Result<(), SwitchoverHoldDenied> {
+        let Some(gate) = &self.switchover else {
+            return Ok(());
+        };
+        if !gate.holds_requests() {
+            return Ok(());
+        }
+        let may_write =
+            force_write || !crate::switchover_buffer::is_pure_readonly_single_statement(sql);
+        if !(may_write || self.switchover_hold_reads) {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut permit = match gate.hold(deadline) {
+            Ok(p) => p,
+            Err(crate::switchover_buffer::HoldError::NotHolding) => return Ok(()),
+            Err(crate::switchover_buffer::HoldError::Full) => {
+                return Err(SwitchoverHoldDenied::Full);
+            }
+        };
+        match permit.wait().await {
+            crate::switchover_buffer::HoldOutcome::Released => {
+                let held_ns = permit.held_for().as_nanos() as u64;
+                drop(permit);
+                if self.switchover_release_jitter_ms > 0 {
+                    let jitter_ms = held_ns.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        % (self.switchover_release_jitter_ms + 1);
+                    if jitter_ms > 0 {
+                        tokio::time::sleep_until(
+                            (tokio::time::Instant::now() + Duration::from_millis(jitter_ms))
+                                .min(deadline),
+                        )
+                        .await;
+                    }
+                }
+                Ok(())
+            }
+            crate::switchover_buffer::HoldOutcome::TimedOut => Err(SwitchoverHoldDenied::TimedOut),
+        }
     }
 
     /// Note one statement `gateway` sent to the backend (the text as sent,
@@ -378,42 +1005,159 @@ impl GatewayPolicy {
         Ok(Cow::Borrowed(sql))
     }
 
-    /// The rate-limit check for one gateway request. A throttle verdict
-    /// waits (capped at [`RATE_LIMIT_MAX_BACKPRESSURE`]) and then allows.
-    pub async fn admit_request(&self, who: RequestIdentity<'_>) -> Result<(), PolicyDenied> {
+    /// Rate-limit admission for one gateway request, returning a [`GatewayGuard`]
+    /// that holds the bucket's `[rate_limit] max_concurrent` in-flight permit
+    /// across the request. Uses zero-allocation stack key rendering on steady-state
+    /// hits, honors async `on_limit = "queue" | "throttle"` up to `max_wait_ms`,
+    /// `priority_by_user`, and SQL `cost_estimation`.
+    pub async fn admit_request_guarded(
+        &self,
+        who: RequestIdentity<'_>,
+    ) -> Result<GatewayGuard, PolicyDenied> {
         #[cfg(feature = "rate-limiting")]
-        if let Some((limiter, key_by)) = &self.rate_limiter {
+        if let Some(rl) = &self.rate_limiter {
             use crate::config::RateLimitKeyBy;
-            use crate::rate_limit::{LimiterKey, RateLimitResult};
-            let key = match key_by {
-                RateLimitKeyBy::Global => LimiterKey::Global,
-                RateLimitKeyBy::ClientIp => match who.peer {
-                    Some(ip) => LimiterKey::ClientIp(ip),
-                    None => LimiterKey::Global,
-                },
-                RateLimitKeyBy::User => LimiterKey::User(who.user.to_string()),
-                RateLimitKeyBy::Database => {
-                    LimiterKey::Database(who.database.unwrap_or(who.user).to_string())
+            use crate::rate_limit::Admitted;
+            use std::io::Write;
+
+            let mut stack_buf = [0u8; 192];
+            let mut heap_fallback: Option<String> = None;
+            let write_prefixed = |buf: &mut [u8; 192],
+                                  heap: &mut Option<String>,
+                                  prefix: &str,
+                                  val: &str|
+             -> usize {
+                let total = prefix.len() + val.len();
+                if total <= buf.len() {
+                    buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+                    buf[prefix.len()..total].copy_from_slice(val.as_bytes());
+                    total
+                } else {
+                    let mut s = String::with_capacity(total);
+                    s.push_str(prefix);
+                    s.push_str(val);
+                    *heap = Some(s);
+                    0
                 }
             };
-            match limiter.check(&key, 1) {
-                RateLimitResult::Allowed => {}
-                RateLimitResult::Warned(msg) => {
-                    tracing::warn!(reason = %msg, "gateway rate limit warning")
-                }
-                RateLimitResult::Throttled(d) | RateLimitResult::Queued(d) => {
-                    tokio::time::sleep(d.min(RATE_LIMIT_MAX_BACKPRESSURE)).await
-                }
-                RateLimitResult::Denied(exc) => {
-                    return Err(PolicyDenied::RateLimited {
-                        message: exc.message.clone(),
-                        retry_after_ms: exc.retry_after.as_millis() as u64,
-                    })
+            let write_peer = |buf: &mut [u8; 192], peer: Option<IpAddr>| -> Option<usize> {
+                let ip = peer?;
+                let mut cursor = std::io::Cursor::new(&mut buf[..]);
+                let _ = write!(cursor, "ip:{ip}");
+                Some(cursor.position() as usize)
+            };
+
+            let stack_len: Option<usize> = match rl.key_by {
+                RateLimitKeyBy::Global => None,
+                RateLimitKeyBy::ClientIp => write_peer(&mut stack_buf, who.peer),
+                RateLimitKeyBy::User => Some(write_prefixed(
+                    &mut stack_buf,
+                    &mut heap_fallback,
+                    "user:",
+                    who.user,
+                )),
+                RateLimitKeyBy::Database => Some(write_prefixed(
+                    &mut stack_buf,
+                    &mut heap_fallback,
+                    "db:",
+                    who.database.unwrap_or(who.user),
+                )),
+                RateLimitKeyBy::Tenant => match who.tenant {
+                    Some(t) => Some(write_prefixed(
+                        &mut stack_buf,
+                        &mut heap_fallback,
+                        "tenant:",
+                        &t.0,
+                    )),
+                    None => match rl.unknown_tenant_key.as_ref() {
+                        "user" => Some(write_prefixed(
+                            &mut stack_buf,
+                            &mut heap_fallback,
+                            "user:",
+                            who.user,
+                        )),
+                        "client_ip" => write_peer(&mut stack_buf, who.peer),
+                        other => Some(write_prefixed(
+                            &mut stack_buf,
+                            &mut heap_fallback,
+                            "tenant:",
+                            other,
+                        )),
+                    },
+                },
+            };
+
+            let key_str: &str = if let Some(s) = heap_fallback.as_deref() {
+                s
+            } else if let Some(len) = stack_len {
+                std::str::from_utf8(&stack_buf[..len]).unwrap_or("global")
+            } else {
+                "global"
+            };
+
+            let mut guard = GatewayGuard::default();
+            if rl.limiter.in_flight_enforced() {
+                match rl.limiter.try_acquire_in_flight_str(key_str) {
+                    Ok(permit) => {
+                        if permit.holds_slot() {
+                            guard._permit = Some(permit);
+                        }
+                    }
+                    Err(refusal) => {
+                        if let Some(counter) = &rl.concurrency_refused {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        return Err(PolicyDenied::RateLimited {
+                            message: format!(
+                                "too many concurrent queries for {key_str} (max_concurrent {}); retry when a query completes",
+                                refusal.limit
+                            ),
+                            retry_after_ms: 100,
+                        });
+                    }
                 }
             }
+
+            let cost = |scope: &crate::rate_limit::CostScope<'_>| match who.sql {
+                Some(sql) => scope.statement_cost(sql),
+                None => scope.other_cost(),
+            };
+            match rl
+                .limiter
+                .admit_str_with(key_str, Some(who.user), None, cost)
+                .await
+            {
+                Ok(Admitted::Now) => {}
+                Ok(Admitted::Waited { waited, .. }) => {
+                    if let Some(waits) = &rl.waits {
+                        waits.rate_limit_wait.record(waited);
+                    }
+                }
+                Ok(Admitted::Warned(msg)) => {
+                    tracing::warn!(reason = %msg, "gateway rate limit warning");
+                }
+                Err(refusal) => {
+                    drop(guard);
+                    if let (Some(waited), Some(waits)) = (refusal.waited(), &rl.waits) {
+                        waits.rate_limit_wait.record(waited);
+                    }
+                    return Err(PolicyDenied::RateLimited {
+                        message: refusal.to_string(),
+                        retry_after_ms: refusal.retry_after().as_millis() as u64,
+                    });
+                }
+            }
+            return Ok(guard);
         }
         let _ = who;
-        Ok(())
+        Ok(GatewayGuard::default())
+    }
+
+    /// The rate-limit check for one gateway request (without holding an
+    /// in-flight `max_concurrent` guard across the caller's scope; gateways
+    /// that execute backend work should prefer [`Self::admit_request_guarded`]).
+    pub async fn admit_request(&self, who: RequestIdentity<'_>) -> Result<(), PolicyDenied> {
+        self.admit_request_guarded(who).await.map(|_| ())
     }
 
     /// Admit a request to `node` through its circuit breaker: fast-fail
@@ -454,20 +1198,43 @@ impl GatewayPolicy {
         Cow::Borrowed(sql)
     }
 
-    /// Record whether a gateway reached `node` (connect + query round trip).
-    /// Only reachability counts: an SQL error is the backend answering.
+    /// Record whether a gateway reached `node` (connect + query round trip),
+    /// inspecting `err` for a configured `trip_on_sqlstates` code when the
+    /// backend answered (`reached == true`).
     pub fn record(&self, node: &str, reached: bool, err: &str) {
         #[cfg(feature = "circuit-breaker")]
         if let Some(cb) = &self.circuit {
             let breaker = cb.get_breaker(node);
-            if reached {
-                breaker.record_success();
-            } else {
+            if !reached {
                 breaker.record_failure(err);
+            } else if cb.trips_on_sqlstates()
+                && !err.is_empty()
+                && extract_sqlstate(err).is_some_and(|code| breaker.trips_on(code))
+            {
+                let code = extract_sqlstate(err).unwrap_or(err);
+                breaker.record_failure(&format!("backend error SQLSTATE {code}"));
+            } else {
+                breaker.record_success();
             }
         }
         let _ = (node, reached, err);
     }
+}
+
+#[cfg(feature = "circuit-breaker")]
+fn extract_sqlstate(err: &str) -> Option<&str> {
+    let trimmed = err.trim();
+    if trimmed.len() == 5 && trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Some(trimmed);
+    }
+    if let Some((_, rest)) = trimmed.split_once("SQLSTATE ") {
+        if let Some(code) = rest.get(..5) {
+            if code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Some(code);
+            }
+        }
+    }
+    None
 }
 
 /// A gateway request's admission through a node's circuit breaker
@@ -491,14 +1258,20 @@ impl std::fmt::Debug for GatewayPolicy {
         #[cfg(feature = "rate-limiting")]
         d.field(
             "rate_limiter",
-            &self.rate_limiter.as_ref().map(|(_, key_by)| key_by),
+            &self.rate_limiter.as_ref().map(|rl| rl.key_by),
         );
         #[cfg(feature = "query-rewriting")]
         d.field("rewriter", &self.rewriter.is_some());
         #[cfg(feature = "circuit-breaker")]
         d.field("circuit_breaker", &self.circuit.is_some());
+        #[cfg(feature = "query-analytics")]
+        d.field("analytics", &self.analytics.is_some());
         #[cfg(feature = "query-cache")]
         d.field("cache_writes", &self.cache_writes.is_some());
+        #[cfg(feature = "auth-proxy")]
+        d.field("auth_gateway", &self.auth_gateway.is_some());
+        #[cfg(feature = "anomaly-detection")]
+        d.field("anomaly", &self.anomaly.is_some());
         d.finish()
     }
 }
@@ -604,6 +1377,7 @@ mod tests {
             peer: None,
             user: "u",
             database: None,
+            ..Default::default()
         };
         assert_eq!(p.admit_request(who).await, Ok(()));
         assert!(p.check_node("n:5432").is_ok());
@@ -678,6 +1452,7 @@ mod tests {
             peer: None,
             user: "gw",
             database: None,
+            ..Default::default()
         };
         let mut denied = None;
         for _ in 0..20 {
@@ -808,5 +1583,86 @@ mod tests {
         let p = GatewayPolicy::default();
         let acme = GatewayTenant("acme".into());
         assert!(p.admit_tenant_query(Some(&acme)).await.unwrap().is_none());
+    }
+
+    #[cfg(feature = "rate-limiting")]
+    #[tokio::test]
+    async fn gateway_guard_enforces_max_concurrent_and_releases_on_drop() {
+        let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let waits = Arc::new(crate::metrics_hist::ProxyLatency::new(&[1.0, 10.0]));
+        let limiter = Arc::new(crate::rate_limit::RateLimiter::new(
+            crate::rate_limit::RateLimitConfig::builder()
+                .enabled(true)
+                .default_qps(100)
+                .default_burst(100)
+                .max_in_flight(1)
+                .build(),
+        ));
+        let p = GatewayPolicy::default()
+            .with_rate_limiter(limiter.clone(), crate::config::RateLimitKeyBy::Tenant)
+            .with_rate_limit_settings("_unknown", waits, counter.clone());
+
+        let acme = GatewayTenant("acme".into());
+        let who = RequestIdentity {
+            peer: None,
+            user: "gw",
+            database: None,
+            tenant: Some(&acme),
+            sql: Some("SELECT 1"),
+        };
+        let guard = p.admit_request_guarded(who).await.expect("first admitted");
+        assert_eq!(limiter.in_flight_str("tenant:acme"), 1);
+
+        let refused = p.admit_request_guarded(who).await.unwrap_err();
+        assert_eq!(refused.http_status(), 429);
+        assert!(
+            refused.to_string().contains("max_concurrent 1"),
+            "{refused}"
+        );
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Unknown tenant maps to `tenant:_unknown` and has its own bucket.
+        let unknown = RequestIdentity {
+            tenant: None,
+            ..who
+        };
+        let guard_unknown = p
+            .admit_request_guarded(unknown)
+            .await
+            .expect("unknown admitted");
+        assert_eq!(limiter.in_flight_str("tenant:_unknown"), 1);
+        drop(guard_unknown);
+
+        drop(guard);
+        assert_eq!(limiter.in_flight_str("tenant:acme"), 0);
+        let _guard2 = p
+            .admit_request_guarded(who)
+            .await
+            .expect("admitted after drop");
+    }
+
+    #[cfg(feature = "circuit-breaker")]
+    #[test]
+    fn gateway_record_trips_on_configured_sqlstates_only() {
+        let cb = Arc::new(crate::circuit_breaker::CircuitBreakerManager::new(
+            crate::circuit_breaker::ManagerConfig::new(
+                crate::circuit_breaker::CircuitBreakerConfig::builder()
+                    .failure_threshold(2)
+                    .trip_on_sqlstate("57P03")
+                    .build(),
+            ),
+        ));
+        let p = GatewayPolicy::default().with_circuit_breaker(cb.clone());
+        // Unlisted SQLSTATE is normal application traffic: never trips.
+        for _ in 0..5 {
+            p.record("db:5432", true, "42P01");
+        }
+        assert!(p.check_node("db:5432").is_ok());
+
+        // Configured SQLSTATE trips at failure_threshold = 2.
+        p.record("db:5432", true, "57P03");
+        assert!(p.check_node("db:5432").is_ok());
+        p.record("db:5432", true, "57P03");
+        assert!(p.check_node("db:5432").is_err());
     }
 }

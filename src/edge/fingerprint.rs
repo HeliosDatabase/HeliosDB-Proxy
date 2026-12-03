@@ -70,6 +70,12 @@ static TABLE_PATTERN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(FROM|JOIN|INTO|UPDATE|TABLE|COPY|INSERT(?:\s+OR\s+[a-zA-Z_]+|\s+REPLACE)?(?:\s+OVERWRITE)?(?:\s+INTO)?(?:\s+TABLE)?)[\s(]+(?:ONLY(?:\s+|\s*\(\s*))?([a-zA-Z_][a-zA-Z0-9_]*(?:\s*\.\s*[a-zA-Z_][a-zA-Z0-9_]*){0,2})").unwrap()
 });
 
+static READ_PATTERN: Lazy<Regex> = Lazy::new(|| {
+    crate::sql_text::read_table_pattern(
+        r"FROM|JOIN|INTO|UPDATE|TABLE|COPY|INSERT(?:\s+OR\s+[a-zA-Z_]+|\s+REPLACE)?(?:\s+OVERWRITE)?(?:\s+INTO)?(?:\s+TABLE)?",
+    )
+});
+
 /// Statements whose written tables their text does not name: DDL (a view, a
 /// function, a policy or a `TRUNCATE … CASCADE` changes reads of relations
 /// it does not list), and `EXECUTE`, `CALL` and `DO`. The query cache's
@@ -210,15 +216,17 @@ pub fn analyze_with(
 /// write naming the catalog's relation name one table), first-seen order,
 /// deduped.
 fn add_tables(tables: &mut Vec<String>, sql: &str) {
-    for table in sql_text::table_names(&TABLE_PATTERN, sql) {
-        add_table(tables, table);
-    }
+    sql_text::for_each_read_relation(&READ_PATTERN, sql, |raw| {
+        push_table(tables, sql_text::relation_dependency(raw));
+    });
 }
 
-/// Add one captured `table` to `tables` as [`add_tables`] does.
 fn add_table(tables: &mut Vec<String>, table: &str) {
     let name = table.rsplit('.').next().unwrap_or(table).trim();
-    let name = crate::sql_lex::truncated_identifier(name).to_lowercase();
+    push_table(tables, sql_text::dependency_name(name));
+}
+
+fn push_table(tables: &mut Vec<String>, name: String) {
     if !tables.contains(&name) {
         tables.push(name);
     }

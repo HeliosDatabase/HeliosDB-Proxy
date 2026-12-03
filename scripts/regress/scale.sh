@@ -3,16 +3,22 @@
 # and measure simple-protocol throughput (tps) at increasing client
 # concurrency. Emits "concurrency tps" lines on stdout; logs to $OUT.
 #
-# Backend selected via env: BHOST BPORT BUSER BPASS BDB (defaults = Nano 3.57).
+# Backend selected via env: BHOST BPORT BUSER BPASS BDB.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:?usage: scale.sh <proxy-binary>}"
 IMG="postgres:18.4-bookworm"
-BHOST="${BHOST:-100.64.0.2}"; BPORT="${BPORT:-54320}"
-BUSER="${BUSER:-postgres}"; BPASS="${BPASS:-OTPZ7Mxh9FJEeeKF3qqSKmW64lmT2u3}"; BDB="${BDB:-postgres}"
+BHOST="${BHOST:-${NANO_BACKEND_HOST:-127.0.0.1}}"; BPORT="${BPORT:-${NANO_BACKEND_PORT:-54320}}"
+BUSER="${BUSER:-${NANO_BACKEND_USER:-postgres}}"; BPASS="${BPASS:-${NANO_BACKEND_PASSWORD:-}}"; BDB="${BDB:-${NANO_BACKEND_DB:-postgres}}"
 DUR="${DUR:-6}"
 LEVELS="${LEVELS:-1 8 16 32 64}"
-OUT="${OUT:-/tmp/scale}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then
+  hdb_ensure_private_dir "$OUT"
+else
+  OUT="$(hdb_mktemp_dir)"
+fi
 MAXJ=16
 
 cat > "$OUT/proxy.toml" <<EOF
@@ -44,8 +50,8 @@ EOF
 
 "$BIN" --config "$OUT/proxy.toml" >"$OUT/proxy.log" 2>&1 &
 PROXYPID=$!
-cleanup(){ kill "$PROXYPID" 2>/dev/null; wait "$PROXYPID" 2>/dev/null; }
-trap cleanup EXIT
+cleanup(){ kill "$PROXYPID" 2>/dev/null; wait "$PROXYPID" 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 
 # readiness
 ready=0

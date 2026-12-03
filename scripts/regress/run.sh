@@ -16,6 +16,8 @@
 # image over --network host so it can reach proxy + both backends.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:?usage: run.sh <proxy-binary>}"
 BK="${BK:-pg}"
 IMG="postgres:18.4-bookworm"
@@ -24,21 +26,44 @@ PROXY_PORT=6432
 ADMIN_PORT=9099
 
 case "$BK" in
-  pg)   CFG="$HERE/proxy-pg.toml";   BHOST=127.0.0.1;  BPORT=25433; BUSER=bench;    BPASS=benchpass;                          BDB=benchdb ;;
-  nano) CFG="$HERE/proxy-nano.toml"; BHOST=100.64.0.2; BPORT=54320; BUSER=postgres; BPASS=OTPZ7Mxh9FJEeeKF3qqSKmW64lmT2u3;    BDB=postgres ;;
+  pg)
+    CFG="$HERE/proxy-pg.toml"
+    BHOST="${PG_BACKEND_HOST:-127.0.0.1}"
+    BPORT="${PG_BACKEND_PORT:-25433}"
+    BUSER="${PG_BACKEND_USER:-bench}"
+    BPASS="${PG_BACKEND_PASSWORD:-benchpass}"
+    BDB="${PG_BACKEND_DB:-benchdb}"
+    ;;
+  nano)
+    CFG="$HERE/proxy-nano.toml"
+    BHOST="${NANO_BACKEND_HOST:-127.0.0.1}"
+    BPORT="${NANO_BACKEND_PORT:-54320}"
+    BUSER="${NANO_BACKEND_USER:-postgres}"
+    BPASS="${NANO_BACKEND_PASSWORD:-}"
+    BDB="${NANO_BACKEND_DB:-postgres}"
+    export NANO_BACKEND_HOST="$BHOST" NANO_BACKEND_PORT="$BPORT"
+    ;;
   *) echo "unknown BK=$BK (use pg|nano)"; exit 2 ;;
 esac
+if [ "$BK" = nano ] && [ -z "${REGRESS_BACKEND:-}" ] && [ -z "$BPASS" ]; then
+  echo "BK=nano requires NANO_BACKEND_PASSWORD or REGRESS_BACKEND=host:port:user:password:db" >&2
+  exit 2
+fi
 # Optional config override (e.g. the 2-node read/write-split config) while
 # keeping the same backend credentials.
 CFG="${CFG_OVERRIDE:-$CFG}"
 
-OUT="${OUT:-/tmp/regress-$BK}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then
+  hdb_ensure_private_dir "$OUT"
+else
+  OUT="$(hdb_mktemp_dir)"
+fi
 # A disposable backend instead of the shared one:
 # REGRESS_BACKEND=host:port:user:password:database. The config's node host and
 # port are rewritten to match (into $OUT/proxy-backend.toml).
 if [ -n "${REGRESS_BACKEND:-}" ]; then
   IFS=: read -r BHOST BPORT BUSER BPASS BDB <<<"$REGRESS_BACKEND"
-  sed -E "s/^host = \".*\"/host = \"$BHOST\"/; s/^port = [0-9]+/port = $BPORT/" "$CFG" >"$OUT/proxy-backend.toml"
+  sed -E "s|^host = \".*\"|host = \"$BHOST\"|; s|^port = .*|port = $BPORT|" "$CFG" >"$OUT/proxy-backend.toml"
   CFG="$OUT/proxy-backend.toml"
 fi
 PASS=0; FAIL=0; SKIP=0; RESULTS=()
@@ -52,8 +77,12 @@ pP(){ docker run --rm --network host -e PGPASSWORD="$BPASS" "$IMG" psql   -h $PR
 pD(){ docker run --rm --network host -e PGPASSWORD="$BPASS" "$IMG" psql   -h $BHOST      -p $BPORT      -U "$BUSER" -d "$BDB" "$@"; }
 bP(){ docker run --rm --network host -e PGPASSWORD="$BPASS" -v "$OUT":/w "$IMG" pgbench -h $PROXY_HOST -p $PROXY_PORT -U "$BUSER" -d "$BDB" "$@"; }
 
-cleanup(){ [ -n "${PROXYPID:-}" ] && kill "$PROXYPID" 2>/dev/null; wait "${PROXYPID:-}" 2>/dev/null; }
-trap cleanup EXIT
+cleanup(){
+  [ -n "${PROXYPID:-}" ] && kill "$PROXYPID" 2>/dev/null
+  wait "${PROXYPID:-}" 2>/dev/null
+  hdb_cleanup_tmp
+}
+trap cleanup EXIT INT TERM
 
 echo "== regression battery: BK=$BK  bin=$BIN =="
 "$BIN" --config "$CFG" >"$OUT/proxy.log" 2>&1 &

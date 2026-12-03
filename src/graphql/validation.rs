@@ -75,7 +75,12 @@ impl QueryValidator {
         }
 
         // Validate fields against schema
-        self.validate_fields(&document.selections, "Query", schema)?;
+        let root_type = match document.operation_type {
+            super::OperationType::Query => "Query",
+            super::OperationType::Mutation => "Mutation",
+            super::OperationType::Subscription => "Subscription",
+        };
+        self.validate_fields(&document.selections, root_type, schema)?;
 
         Ok(())
     }
@@ -186,6 +191,17 @@ impl QueryValidator {
         parent_type: &str,
         schema: &GraphQLSchema,
     ) -> Option<String> {
+        if parent_type == "Query" {
+            if let Some(q) = schema.queries.iter().find(|q| q.name == field_name) {
+                return Some(q.return_type.clone());
+            }
+        }
+        if parent_type == "Mutation" {
+            if let Some(m) = schema.mutations.iter().find(|m| m.name == field_name) {
+                return Some(m.return_type.clone());
+            }
+        }
+
         // Check direct fields
         if let Some(type_def) = schema.get_type(parent_type) {
             if let Some(field) = type_def.get_field(field_name) {

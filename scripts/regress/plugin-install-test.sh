@@ -7,8 +7,14 @@
 # untrusted signer). Ed25519 keys/signatures are produced with openssl in the
 # trust-root format the proxy loader expects (raw 32-byte pubkey / 64-byte sig).
 set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:-./target/release/helios-plugin}"
-OUT="${OUT:-/tmp/plugin-install-test}"; rm -rf "$OUT"; mkdir -p "$OUT"
+HTTPD=""
+cleanup(){ [ -n "$HTTPD" ] && { kill "$HTTPD" 2>/dev/null; wait "$HTTPD" 2>/dev/null; }; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }

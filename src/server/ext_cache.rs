@@ -1,144 +1,33 @@
-//! The query cache on the extended protocol (`[cache] extended_protocol`).
+//! The result caches on the extended protocol (`[cache] extended_protocol`, `PX-P06`):
+//! the query cache (L1 + L2 + single-flight) and the `[edge]` cache, integrated with
+//! catalog dependency resolution (`[cache] dependency_resolution`, `PX-F05`).
 //!
-//! The option says which reads are looked up: `"on"` every one a simple
-//! query's lookup would take, `"hint"` (the default) only a statement whose
-//! text asks with the cache hint `helios:cache=on`, `"off"` none.
+//! Which batches are answered, and what an entry is keyed by, is
+//! [`crate::cache::extended`]'s ([`CacheableBatch`]): one of two exact shapes
+//! ended by `Sync` outside a transaction block, keyed by everything the response
+//! bytes depend on beside the statement text and the session scope.
 //!
-//! A batch the cache may answer has one of two exact shapes, each ended by
-//! `Sync` and run outside a transaction block:
-//!
-//! - `Parse` (unnamed, the one the promotion holds ahead of the batch),
-//!   `Bind`, an optional `Describe` of the portal, `Execute`
-//! - `Bind` of a named statement the session prepared earlier, an optional
-//!   `Describe` of the portal, `Execute`
-//!
-//! with the unnamed portal throughout and no row limit on the `Execute`.
-//! Anything else (several statements before one `Sync`, a named portal, a
-//! row limit, a `Describe` of the statement, a `Close`, a `Bind` of the
-//! unnamed statement without its `Parse`) goes to the backend as before.
-//!
-//! An entry is the backend's whole response to that batch, so it is keyed by
-//! everything the bytes depend on beside the statement text and the session
-//! scope the simple protocol's entries already carry: which of the two
-//! shapes it is and whether the portal is described (the frames present),
-//! the parameter types the `Parse` declares, and the `Bind` after its two
-//! names: parameter format codes, parameter values, result format codes.
-//! Those are hashed into the entry's namespace ([`CacheableBatch::namespace`]),
-//! which every shared tier keys on; the per-connection exact-text tier (L1)
-//! keys on the text alone and is not used.
-//!
-//! A hit runs nothing on the backend, but the client was told its `Parse`
-//! succeeded: the connection the batch was routed to is given that unnamed
-//! statement first when it holds another, so a later `Bind` of it finds it.
+//! - The query cache's per-connection L1 tier is used whenever
+//!   `config.cache.l1.enabled` is `true`, keyed by a stack-formatted 65-byte
+//!   digest (`plan.l1_key_bytes(&namespace)`) binding `namespace` (which itself
+//!   binds `scope`, shape, types, formats, and parameter values) and `sql`, while
+//!   retiring the connection's L1 map whenever `scope` changes.
+//! - The `[edge]` cache keys extended reads with `__helios_effective_backend_scope`
+//!   set to the batch's `namespace` and stores under `insert_if_epoch` /
+//!   `insert_if_fresh`.
+//! - A hit runs nothing on the backend, while keeping the backend's unnamed
+//!   statement signature aligned with what the client believes succeeded.
 
 use super::*;
-use sha2::{Digest, Sha256};
 
-/// A batch the query cache may answer (see the module's shapes).
-pub(super) struct CacheableBatch<'a> {
-    /// The statement's text.
-    pub(super) sql: &'a str,
-    /// The signature of the unnamed `Parse` held ahead of the batch; `None`
-    /// when the batch binds a named statement.
-    pub(super) unnamed_sig: Option<&'a bytes::Bytes>,
-    /// Whether the portal is described.
-    described: bool,
-    /// The parameter types the `Parse` declares.
-    types: &'a [u8],
-    /// The `Bind` after its two names: parameter format codes, parameter
-    /// values, result format codes.
-    bind_tail: &'a [u8],
-}
+#[cfg(feature = "query-cache")]
+pub(super) use crate::cache::extended::ExtendedRead as CacheableBatch;
 
-use super::frames::{next_frontend_frame as frame, split_cstring as cstring};
-
-impl<'a> CacheableBatch<'a> {
-    /// The cacheable reading of `batch` (the frames up to and including the
-    /// `Sync`), `unnamed` being the unnamed `Parse` held ahead of it and its
-    /// signature, and `registry` the session's named statements (their
-    /// `Parse` messages). `None` for any other shape.
-    pub(super) fn of(
-        batch: &'a [u8],
-        unnamed: Option<&'a (bytes::Bytes, bytes::Bytes)>,
-        registry: &'a HashMap<String, bytes::Bytes>,
-    ) -> Option<Self> {
-        let mut rest = batch;
-        let (b'B', bind) = frame(&mut rest)? else {
-            return None;
-        };
-        let (portal, bind) = cstring(bind)?;
-        let (statement, bind_tail) = cstring(bind)?;
-        if !portal.is_empty() {
-            return None;
-        }
-        let parse: &[u8] = match unnamed {
-            Some((parse, _)) if statement.is_empty() => &parse[..],
-            None if !statement.is_empty() => {
-                &registry.get(std::str::from_utf8(statement).ok()?)?[..]
-            }
-            _ => return None,
-        };
-        let mut next = frame(&mut rest)?;
-        let described = next == (b'D', &b"P\0"[..]);
-        if described {
-            next = frame(&mut rest)?;
-        }
-        // The unnamed portal, no row limit.
-        if next != (b'E', &[0, 0, 0, 0, 0][..]) {
-            return None;
-        }
-        if frame(&mut rest)? != (b'S', &[][..]) || !rest.is_empty() {
-            return None;
-        }
-        // The Parse: its name, the statement text, the declared types.
-        let (_, parse_body) = cstring(parse.get(5..)?)?;
-        let (sql, types) = cstring(parse_body)?;
-        let sql = std::str::from_utf8(sql).ok()?;
-        Some(Self {
-            sql,
-            unnamed_sig: unnamed.map(|(_, sig)| sig),
-            described,
-            types,
-            bind_tail,
-        })
-    }
-
-    /// Whether the statement's text is the same at every execution, so what
-    /// it alone decides is worth remembering ([`crate::cache::text_memo`]): a
-    /// prepared statement, or an unnamed one that binds parameters. An
-    /// unnamed statement without parameters carries its values in its text.
-    pub(super) fn repeats(&self) -> bool {
-        // The Bind after its names: the format codes, then the parameters.
-        let parameters = || {
-            let formats = usize::from(u16::from_be_bytes(
-                self.bind_tail.get(..2)?.try_into().ok()?,
-            ));
-            let count = self.bind_tail.get(2 + 2 * formats..4 + 2 * formats)?;
-            Some(u16::from_be_bytes(count.try_into().ok()?))
-        };
-        self.unnamed_sig.is_none() || parameters().is_some_and(|n| n > 0)
-    }
-
-    /// The cache namespace of this batch's entry under the session scope
-    /// `scope` (the namespace a simple query of the session would use).
-    ///
-    /// Everything of the batch the response depends on beside `sql` is
-    /// hashed here, so a batch that is never looked up pays for none of it.
-    pub(super) fn namespace(&self, scope: &[u8; 32]) -> [u8; 32] {
-        let mut hash = Sha256::new();
-        hash.update(b"helios-extended-read-v1");
-        hash.update([
-            u8::from(self.unnamed_sig.is_some()),
-            u8::from(self.described),
-        ]);
-        hash.update((self.types.len() as u64).to_be_bytes());
-        hash.update(self.types);
-        hash.update((self.bind_tail.len() as u64).to_be_bytes());
-        hash.update(self.bind_tail);
-        hash.update(scope);
-        hash.finalize().into()
-    }
-}
+#[cfg(not(feature = "query-cache"))]
+#[path = "../cache/extended.rs"]
+mod extended;
+#[cfg(not(feature = "query-cache"))]
+pub(super) use extended::ExtendedRead as CacheableBatch;
 
 /// What a statement's text alone says about caching its result, under one
 /// daemon's volatile-function list and table exclusions.
@@ -166,14 +55,60 @@ impl ReadText {
     }
 }
 
+/// Whether `sql` carries an opt-in cache hint (`/*helios:cache=on*/`, etc.)
+/// without an overriding `cache=skip` (or `cache_ttl=0`).
+fn extended_hint_opts_in(sql: &str) -> bool {
+    #[cfg(feature = "query-cache")]
+    {
+        let hints = crate::cache::parse_cache_hints(sql);
+        !hints.skip && hints.opt_in
+    }
+    #[cfg(not(feature = "query-cache"))]
+    {
+        if !sql.contains("helios:") {
+            return false;
+        }
+        let mut opt_in = false;
+        let mut skip = false;
+        for body in crate::sql_text::helios_hint_bodies(sql) {
+            for piece in body.split(',') {
+                let Some((key, value)) = piece.trim().split_once('=') else {
+                    continue;
+                };
+                let key = key.trim();
+                let value = value.split_whitespace().next().unwrap_or("");
+                if key.eq_ignore_ascii_case("cache") {
+                    if matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "skip" | "bypass" | "none" | "no" | "off" | "false" | "disable"
+                    ) {
+                        skip = true;
+                    } else if matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "all" | "yes" | "on" | "true" | "enable"
+                    ) {
+                        opt_in = true;
+                    }
+                } else if (key.eq_ignore_ascii_case("cache_ttl") || key.eq_ignore_ascii_case("ttl"))
+                    && matches!(value, "0" | "0s" | "0ms")
+                {
+                    skip = true;
+                }
+            }
+        }
+        !skip && opt_in
+    }
+}
+
 /// What the cache made of a batch before it reached the backend.
 pub(super) enum ExtendedLookup {
     /// Not a read the cache answers or stores: forward it as any batch.
     Bypass,
     /// Answered from the cache; the bytes written to the client.
     Hit(u64),
-    /// The scope proof refused the request and the client was told so (the
-    /// bytes written): nothing more reaches the backend for this batch.
+    /// The scope proof or `dependency_resolution_unsupported = "refuse"` refused
+    /// the request and the client was told so (the bytes written): nothing more
+    /// reaches the backend for this batch.
     Rejected(u64),
     /// Not cached: forward the batch, capture its response and store it.
     Miss(Box<ExtendedFill>),
@@ -186,42 +121,72 @@ pub(super) struct CacheConn<'a> {
     pub(super) backend: &'a mut BackendConn,
     pub(super) session: &'a Arc<ClientSession>,
     pub(super) state: &'a Arc<ServerState>,
+    pub(super) config: &'a ProxyConfig,
     pub(super) node: &'a str,
 }
 
 /// What a missed lookup carries to the store.
 pub(super) struct ExtendedFill {
-    context: crate::cache::CacheContext,
-    prep: crate::cache::QueryPrep,
+    #[cfg(feature = "query-cache")]
+    query: Option<(crate::cache::CacheContext, crate::cache::QueryPrep)>,
+    #[cfg(feature = "edge-proxy")]
+    edge: Option<EdgeFill>,
     /// The session scope the lookup was keyed under.
     scope: [u8; 32],
+    /// The read's dependency resolution (`[cache] dependency_resolution`).
+    deps: Option<super::cache_deps::DepsLookup>,
+}
+
+/// An edge-cache miss of an extended read, mirroring the simple protocol's.
+#[cfg(feature = "edge-proxy")]
+struct EdgeFill {
+    key: crate::edge::CacheKey,
+    tables: Vec<String>,
+    read_version: u64,
+    inval_epoch: u64,
+    ttl: Duration,
+    verbatim: bool,
 }
 
 impl ProxyServer {
-    /// Whether the session may have a batch answered by the query cache at
-    /// this point, from its state alone: checked before the batch is read
-    /// ([`CacheableBatch::of`]), so the batches of a transaction block cost
-    /// nothing here.
+    /// Cheap session/config gate checked before parsing `CacheableBatch::of` so
+    /// transactional or uncached batches pay zero frame-inspection overhead.
     pub(super) fn extended_cache_open(
         session: &ClientSession,
         state: &ServerState,
         config: &ProxyConfig,
     ) -> bool {
-        state.query_cache.is_some()
-            && config.cache.extended_protocol != crate::config::ExtendedProtocolCache::Off
-            && !session.in_transaction.load(Ordering::Relaxed)
-            && !session.cache_ineligible.load(Ordering::Relaxed)
+        if config.cache.extended_protocol == crate::config::ExtendedProtocolCache::Off
+            || session.in_transaction.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        #[cfg(feature = "query-cache")]
+        let query =
+            state.query_cache.is_some() && !session.cache_ineligible.load(Ordering::Relaxed);
+        #[cfg(not(feature = "query-cache"))]
+        let query = false;
+        #[cfg(feature = "edge-proxy")]
+        let edge = {
+            let _ = state;
+            config.edge.enabled && !session.edge_ineligible.load(Ordering::Relaxed)
+        };
+        #[cfg(not(feature = "edge-proxy"))]
+        let edge = false;
+        query || edge
     }
 
-    /// Whether the query cache may look up `batch`'s statement at all: the
-    /// conditions a simple query's lookup has, none of which reads the
-    /// backend.
+    /// Whether a result cache may look up `plan`'s statement at all: statement
+    /// classification, `[cache] extended_protocol` (`"hint"` vs `"on"`), and
+    /// table/volatile exclusions, memoized per repeating statement text when
+    /// `query-cache` is active.
     pub(super) fn extended_cache_candidate(
         plan: &CacheableBatch<'_>,
         session: &ClientSession,
         state: &ServerState,
         config: &ProxyConfig,
     ) -> bool {
+        #[cfg(feature = "query-cache")]
         thread_local! {
             static MEMO: std::cell::RefCell<crate::cache::text_memo::TextMemo<ReadText>> =
                 std::cell::RefCell::default();
@@ -229,24 +194,24 @@ impl ProxyServer {
         if !Self::extended_cache_open(session, state, config) {
             return false;
         }
-        let Some(cache) = state.query_cache.as_ref() else {
-            return false;
-        };
         let sql = plan.sql;
-        // `"hint"`: only a statement that asks. (A text without the hint
-        // marker costs one substring search here.)
         if config.cache.extended_protocol == crate::config::ExtendedProtocolCache::Hint
-            && !crate::cache::parse_cache_hints(sql).opt_in
+            && !extended_hint_opts_in(sql)
         {
             return false;
         }
-        // What the text alone decides, under this daemon's volatile-function
-        // list and table exclusions (both built once at startup).
-        let text = if plan.repeats() {
-            crate::cache::text_memo::of(&MEMO, cache.memo_owner(), sql, || ReadText::of(sql, state))
-        } else {
-            ReadText::of(sql, state)
+        #[cfg(feature = "query-cache")]
+        let text = match state.query_cache.as_ref() {
+            Some(cache) if plan.repeats() => {
+                crate::cache::text_memo::of(&MEMO, cache.memo_owner(), sql, || {
+                    ReadText::of(sql, state)
+                })
+            }
+            _ => ReadText::of(sql, state),
         };
+        #[cfg(not(feature = "query-cache"))]
+        let text = ReadText::of(sql, state);
+
         if !(config.cache.trust_backend_read_effects || text.literal_scalar) || !text.read {
             return false;
         }
@@ -280,18 +245,21 @@ impl ProxyServer {
         Ok(())
     }
 
-    /// The session scope of the backend for a cached read
-    /// ([`Self::cache_backend_namespace`]), leaving the client's unnamed
-    /// statement as it found it: the proof may run a simple Query, which
-    /// destroys it, and `keep` (the signature recorded before) is then
-    /// established again.
+    /// Run [`Self::cache_backend_exchange`] (with optional pipelined dependency
+    /// resolver `resolve`) while preserving the backend's unnamed statement `keep`
+    /// if a simple `Query` destroyed it.
     async fn extended_scope(
         io: &mut CacheConn<'_>,
         keep: Option<&bytes::Bytes>,
-    ) -> Result<super::cache_scope::BackendCacheScope> {
-        let scope =
-            Self::cache_backend_namespace(io.client, io.backend, io.session, io.state, io.node)
-                .await?;
+        resolve: Option<&crate::catalog::deps::ResolverQuery>,
+    ) -> Result<(
+        super::cache_scope::BackendCacheScope,
+        Option<crate::catalog::deps::ResolverReply>,
+    )> {
+        let (scope, reply) = Self::cache_backend_exchange(
+            io.client, io.backend, io.session, io.state, io.node, resolve,
+        )
+        .await?;
         if let Some(sig) = keep {
             if io.backend.unnamed_sig.is_none()
                 && !matches!(
@@ -302,25 +270,59 @@ impl ProxyServer {
                 Self::establish_unnamed(io, sig).await?;
             }
         }
-        Ok(scope)
+        Ok((scope, reply))
     }
 
-    /// Look `plan` up before its batch reaches the backend. `registered`:
-    /// the batch and the unnamed `Parse` held ahead of it, when the journal
-    /// capture follows the session's batches. `Err` is a failure of the
-    /// backend connection before anything of the batch was delivered.
+    /// Answer `plan`'s batch with cached response `data`, keeping unnamed
+    /// statement tracking and journal capture consistent.
+    async fn extended_hit(
+        io: &mut CacheConn<'_>,
+        plan: &CacheableBatch<'_>,
+        registered: Option<(&[u8], Option<&[u8]>)>,
+        data: &[u8],
+    ) -> Result<u64> {
+        if let Some(sig) = plan.unnamed_sig {
+            if io.backend.unnamed_sig.as_ref() != Some(sig) {
+                Self::establish_unnamed(io, sig).await?;
+            }
+            io.backend.unnamed_untracked = false;
+        }
+        if let Some((batch, held)) = registered {
+            Self::journal_register_batch(io.session, batch, held, true, false);
+        }
+        io.client
+            .write_all(data)
+            .await
+            .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+        Self::tally_frames(io.session, data);
+        Self::note_ready_for_query(io.session, b'I', false);
+        Self::journal_observe_status(io.session, io.state).await;
+        Ok(data.len() as u64)
+    }
+
+    /// Write an inline refusal frame pair (e.g. scope proof rejection or
+    /// `dependency_resolution_unsupported = "refuse"`) to the client.
+    async fn extended_reject(io: &mut CacheConn<'_>, response: &[u8]) -> Result<ExtendedLookup> {
+        tokio::time::timeout(
+            io.state.limits.client_write_timeout,
+            io.client.write_all(response),
+        )
+        .await
+        .map_err(|_| ProxyError::Network("Client write timeout".to_string()))?
+        .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+        Self::tally_frames(io.session, response);
+        Self::note_ready_for_query(io.session, b'I', true);
+        Ok(ExtendedLookup::Rejected(response.len() as u64))
+    }
+
+    /// Look `plan` up before its batch reaches the backend: `[edge]` cache first,
+    /// then `QueryCache` (L1 + L2 + single-flight), then `cache_deps` lookup/refuse.
     pub(super) async fn extended_cache_lookup(
         io: &mut CacheConn<'_>,
         plan: &CacheableBatch<'_>,
         registered: Option<(&[u8], Option<&[u8]>)>,
     ) -> Result<ExtendedLookup> {
         use super::cache_scope::BackendCacheScope;
-        let Some(cache) = io.state.query_cache.as_ref() else {
-            return Ok(ExtendedLookup::Bypass);
-        };
-        // The proof may destroy the connection's unnamed statement. The
-        // batch's own unnamed Parse replaces it anyway; a batch of a named
-        // statement must leave it, which needs its signature.
         if plan.unnamed_sig.is_none() && io.backend.unnamed_untracked {
             return Ok(ExtendedLookup::Bypass);
         }
@@ -328,22 +330,11 @@ impl ProxyServer {
             Some(_) => None,
             None => io.backend.unnamed_sig.clone(),
         };
-        let scope = match Self::extended_scope(io, keep.as_ref()).await? {
+        let scope = match Self::extended_scope(io, keep.as_ref(), None).await?.0 {
             BackendCacheScope::Verified(scope) => scope,
             BackendCacheScope::Unsupported => return Ok(ExtendedLookup::Bypass),
             BackendCacheScope::Rejected(response) => {
-                // The batch never reached the backend: this is its whole
-                // answer (an error, then ReadyForQuery).
-                tokio::time::timeout(
-                    io.state.limits.client_write_timeout,
-                    io.client.write_all(&response),
-                )
-                .await
-                .map_err(|_| ProxyError::Network("Client write timeout".to_string()))?
-                .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
-                Self::tally_frames(io.session, &response);
-                Self::note_ready_for_query(io.session, b'I', true);
-                return Ok(ExtendedLookup::Rejected(response.len() as u64));
+                return Self::extended_reject(io, &response).await;
             }
             BackendCacheScope::RejectedLost(response) => {
                 let _ = tokio::time::timeout(
@@ -357,88 +348,289 @@ impl ProxyServer {
                 ));
             }
         };
-        let Some(mut context) = Self::cacheable_read_ctx(io.session, true).await else {
-            return Ok(ExtendedLookup::Bypass);
-        };
-        // The exact-text tier keys on the statement text alone.
-        context.connection_id = None;
         let namespace = plan.namespace(&scope);
-        let (lookup, prep) = if plan.repeats() {
-            cache.get_scoped_statement(plan.sql, &context, &namespace)
-        } else {
-            cache.get_scoped(plan.sql, None, &context, &namespace).await
-        };
-        let crate::cache::CacheLookup::Hit { result, level } = lookup else {
-            return Ok(if prep.storable() {
-                ExtendedLookup::Miss(Box::new(ExtendedFill {
-                    context,
-                    prep,
-                    scope,
-                }))
-            } else {
-                ExtendedLookup::Bypass
-            });
-        };
-        tracing::debug!(target: "helios::cache", level = %level, "cache hit (extended protocol)");
-        // The client's unnamed statement is now this batch's.
-        if let Some(sig) = plan.unnamed_sig {
-            if io.backend.unnamed_sig.as_ref() != Some(sig) {
-                Self::establish_unnamed(io, sig).await?;
+
+        #[cfg(feature = "edge-proxy")]
+        let mut edge = match Self::extended_edge_lookup(io, plan, &namespace).await {
+            Ok(fill) => fill,
+            Err(data) => {
+                let sent = Self::extended_hit(io, plan, registered, &data).await?;
+                return Ok(ExtendedLookup::Hit(sent));
             }
-            io.backend.unnamed_untracked = false;
+        };
+
+        #[cfg(feature = "query-cache")]
+        let mut query = None;
+        #[cfg(feature = "query-cache")]
+        if let Some(cache) = io
+            .state
+            .query_cache
+            .as_ref()
+            .filter(|_| !io.session.cache_ineligible.load(Ordering::Relaxed))
+        {
+            if let Some(mut context) = Self::cacheable_read_ctx(io.session, true).await {
+                // Retire connection L1 if `scope` changed (e.g. SET search_path / timezone),
+                // while keeping L1 across parameter variations on the same `scope`.
+                Self::cache_use_namespace(io.session, cache, scope);
+                let l1_buf;
+                let l1_key = if cache.l1_enabled() {
+                    l1_buf = plan.l1_key_bytes(&namespace);
+                    Some(std::str::from_utf8(&l1_buf).expect("ASCII hex L1 key"))
+                } else {
+                    context.connection_id = None;
+                    None
+                };
+                let repeats = plan.repeats();
+                let (mut lookup, mut prep) = cache
+                    .get_extended(plan.sql, l1_key, &context, &namespace, repeats)
+                    .await;
+                if let Some(wait) = prep.take_flight_wait() {
+                    (lookup, prep) = cache
+                        .follow_flight(
+                            wait,
+                            (plan.sql, None, l1_key),
+                            &context,
+                            &namespace,
+                            repeats,
+                        )
+                        .await;
+                }
+                match lookup {
+                    crate::cache::CacheLookup::Hit { result, level } => {
+                        tracing::debug!(
+                            target: "helios::cache",
+                            level = %level,
+                            "cache hit (extended protocol)"
+                        );
+                        let sent = Self::extended_hit(io, plan, registered, &result.data).await?;
+                        return Ok(ExtendedLookup::Hit(sent));
+                    }
+                    crate::cache::CacheLookup::Miss => {
+                        query = prep.storable().then_some((context, prep));
+                    }
+                }
+            }
         }
-        // The capture follows the session's statements and portals through
-        // the batch as if the backend had run it (a read: nothing is armed).
-        if let Some((batch, held)) = registered {
-            Self::journal_register_batch(io.session, batch, held, true, false);
+
+        // Pre-flight check for `dependency_resolution_unsupported = "refuse"` even if
+        // neither cache tier is storing (or before applying dependencies to prep/edge).
+        let mut deps = Self::cache_deps_lookup(io.state, plan.sql, &scope);
+        if deps.is_some() {
+            let refused = Self::cache_deps_preflight_refuse(
+                io.client, io.backend, io.session, io.state, io.config, io.node, &mut deps,
+            )
+            .await?;
+            if let Some(sig) = keep.as_ref() {
+                if io.backend.unnamed_sig.is_none() {
+                    Self::establish_unnamed(io, sig).await?;
+                }
+            }
+            if refused {
+                let frames = super::cache_deps::unsupported_refuse_frames();
+                return Self::extended_reject(io, &frames).await;
+            }
         }
-        io.client
-            .write_all(&result.data)
-            .await
-            .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
-        Self::tally_frames(io.session, &result.data);
-        Self::note_ready_for_query(io.session, b'I', false);
-        Self::journal_observe_status(io.session, io.state).await;
-        Ok(ExtendedLookup::Hit(result.data.len() as u64))
+
+        #[cfg(feature = "query-cache")]
+        let query_fill = query.is_some();
+        #[cfg(not(feature = "query-cache"))]
+        let query_fill = false;
+        #[cfg(feature = "edge-proxy")]
+        let edge_fill = edge.is_some();
+        #[cfg(not(feature = "edge-proxy"))]
+        let edge_fill = false;
+        if !(query_fill || edge_fill) {
+            return Ok(ExtendedLookup::Bypass);
+        }
+
+        if let Some(lookup) = deps.as_ref() {
+            #[cfg(feature = "query-cache")]
+            if let Some(cache) = io.state.query_cache.as_ref() {
+                if query
+                    .as_mut()
+                    .is_some_and(|(_, prep)| !lookup.apply_query(cache, prep))
+                {
+                    query = None;
+                }
+            }
+            #[cfg(feature = "edge-proxy")]
+            if edge
+                .as_mut()
+                .is_some_and(|fill| !lookup.apply_edge(&mut fill.tables))
+            {
+                edge = None;
+            }
+        }
+
+        #[cfg(feature = "query-cache")]
+        let query_fill = query.is_some();
+        #[cfg(feature = "edge-proxy")]
+        let edge_fill = edge.is_some();
+        if !(query_fill || edge_fill) {
+            return Ok(ExtendedLookup::Bypass);
+        }
+        Ok(ExtendedLookup::Miss(Box::new(ExtendedFill {
+            #[cfg(feature = "query-cache")]
+            query,
+            #[cfg(feature = "edge-proxy")]
+            edge,
+            scope,
+            deps,
+        })))
     }
 
-    /// Store a missed batch's response (`body`, complete and error-free)
-    /// once the backend's scope is proven unchanged since the lookup. `Err`:
-    /// the connection was lost to the proof (the client has its answer).
+    /// Edge-cache lookup for an extended read (`PX-P06`): `Err(bytes)` is a hit,
+    /// `Ok(Some(fill))` is a storable miss, `Ok(None)` skips edge caching.
+    #[cfg(feature = "edge-proxy")]
+    async fn extended_edge_lookup(
+        io: &mut CacheConn<'_>,
+        plan: &CacheableBatch<'_>,
+        namespace: &[u8; 32],
+    ) -> std::result::Result<Option<EdgeFill>, bytes::Bytes> {
+        if !io.config.edge.enabled || io.session.edge_ineligible.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let verbatim = io.state.heliosdb_backend.load(Ordering::Acquire);
+        let (database, user, mut session_vars) = {
+            let vars = io.session.variables.read().await;
+            let database = vars
+                .get("database")
+                .cloned()
+                .unwrap_or_else(|| "default".to_string());
+            let user = vars.get("user").cloned().unwrap_or_default();
+            let mut rest: Vec<(String, String)> = vars
+                .iter()
+                .filter(|(k, _)| k.as_str() != "database" && k.as_str() != "user")
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            rest.sort();
+            (database, user, rest)
+        };
+        session_vars.push((
+            "__helios_effective_backend_scope".to_string(),
+            format!("{namespace:02x?}"),
+        ));
+        let fp = crate::edge::fingerprint::analyze_with(
+            plan.sql,
+            &database,
+            &user,
+            &session_vars,
+            verbatim,
+        );
+        if fp.tables.is_empty() && !crate::replay_sql::literal_scalar_select(plan.sql) {
+            return Ok(None);
+        }
+        let key = crate::edge::CacheKey {
+            fingerprint: fp.fingerprint,
+            params_hash: fp.params_hash,
+            database,
+            user,
+        };
+        if let Some(entry) = io.state.edge_cache.get(&key) {
+            tracing::debug!(target: "helios::edge", "edge cache hit (extended protocol)");
+            return Err(entry.response_bytes.clone());
+        }
+        let (read_version, inval_epoch) = if io.config.edge.role == crate::edge::EdgeRole::Edge {
+            (
+                io.state.edge_cache.observed_home_version(),
+                io.state.edge_cache.invalidation_epoch(),
+            )
+        } else {
+            (io.state.edge_cache.next_version(), 0)
+        };
+        let default_ttl = io.config.edge.default_ttl();
+        let ttl = io
+            .state
+            .edge_table_ttls
+            .as_ref()
+            .and_then(|t| t.min_in(plan.sql))
+            .map_or(default_ttl, |t| t.min(default_ttl));
+        Ok(Some(EdgeFill {
+            key,
+            tables: fp.tables,
+            read_version,
+            inval_epoch,
+            ttl,
+            verbatim,
+        }))
+    }
+
+    /// Store a missed batch's response (`body`, complete and error-free) once
+    /// the backend's scope is proven unchanged since the lookup and catalog
+    /// dependencies (`PX-F05`, pipelined into the proof exchange) are settled.
     pub(super) async fn extended_cache_store(
         io: &mut CacheConn<'_>,
         plan: &CacheableBatch<'_>,
-        fill: &ExtendedFill,
+        fill: Box<ExtendedFill>,
         body: bytes::Bytes,
         rows: usize,
     ) -> Result<()> {
-        let Some(cache) = io.state.query_cache.as_ref() else {
-            return Ok(());
-        };
-        // The proof may destroy the unnamed statement the batch left.
+        use super::cache_scope::BackendCacheScope;
         if io.backend.unnamed_untracked {
             return Ok(());
         }
+        let ExtendedFill {
+            #[cfg(feature = "query-cache")]
+            query,
+            #[cfg(feature = "edge-proxy")]
+            edge,
+            scope,
+            deps,
+        } = *fill;
         let keep = io.backend.unnamed_sig.clone();
-        match Self::extended_scope(io, keep.as_ref()).await? {
-            super::cache_scope::BackendCacheScope::Verified(scope) if scope == fill.scope => {
-                cache
-                    .put_prepared(
-                        plan.sql,
-                        &fill.context,
-                        &fill.prep,
-                        body,
-                        rows,
-                        Duration::ZERO,
-                    )
-                    .await;
-                Ok(())
+        let resolve = deps.as_ref().and_then(|d| d.resolver());
+        let reply = match Self::extended_scope(io, keep.as_ref(), resolve).await? {
+            (BackendCacheScope::Verified(proven), reply) if proven == scope => reply,
+            (BackendCacheScope::RejectedLost(_), _) => {
+                return Err(ProxyError::Connection(
+                    "backend scope proof lost its response boundary".to_string(),
+                ))
             }
-            super::cache_scope::BackendCacheScope::RejectedLost(_) => Err(ProxyError::Connection(
-                "backend scope proof lost its response boundary".to_string(),
-            )),
-            _ => Ok(()),
+            _ => return Ok(()),
+        };
+        let store = match deps.as_ref() {
+            Some(lookup) => Self::cache_deps_settle(io.state, io.config, lookup, reply).await,
+            None => super::cache_deps::DepsStore::Store {
+                resolved: Vec::new(),
+                opaque: false,
+            },
+        };
+        #[cfg(feature = "edge-proxy")]
+        if let Some(mut fill) = edge {
+            let keyed_as_now = fill.verbatim || !io.state.heliosdb_backend.load(Ordering::Acquire);
+            if keyed_as_now && store.edge_may_store(&mut fill.tables) {
+                let entry = crate::edge::CacheEntry {
+                    version: fill.read_version,
+                    response_bytes: body.clone(),
+                    tables: fill.tables,
+                    expires_at: std::time::Instant::now() + fill.ttl,
+                };
+                let stored = if io.config.edge.role == crate::edge::EdgeRole::Edge {
+                    io.state
+                        .edge_cache
+                        .insert_if_epoch(fill.key, entry, fill.inval_epoch)
+                } else {
+                    io.state.edge_cache.insert_if_fresh(fill.key, entry)
+                };
+                if !stored {
+                    tracing::debug!(
+                        target: "helios::edge",
+                        "edge store skipped — invalidation raced the read"
+                    );
+                }
+            }
         }
+        #[cfg(feature = "query-cache")]
+        if let (Some(cache), Some((context, prep))) = (io.state.query_cache.as_ref(), query) {
+            if store.query_may_store(cache, &prep) {
+                cache
+                    .put_prepared(plan.sql, &context, &prep, body, rows, Duration::ZERO)
+                    .await;
+            }
+        }
+        #[cfg(not(feature = "query-cache"))]
+        let _ = (plan, rows);
+        Ok(())
     }
 }
 
@@ -465,8 +657,6 @@ mod tests {
         bytes::Bytes::from(wire(b'P', &p))
     }
 
-    /// A Bind of `statement` into `portal`: one parameter in `format` with
-    /// `value`, one result column in `result`.
     fn bind(portal: &str, statement: &str, format: u16, value: &[u8], result: u16) -> Vec<u8> {
         let mut p = portal.as_bytes().to_vec();
         p.push(0);
@@ -534,14 +724,11 @@ mod tests {
         }
     }
 
-    /// A prepared statement's text and an unnamed one's that binds values
-    /// repeat; an unnamed statement without parameters has them in its text.
     #[test]
     fn a_statement_with_bound_values_repeats() {
         let unnamed = held(SQL, &[23]);
         let registry = registry();
         let tail = [execute("", 0), sync()].concat();
-        // A Bind without parameters: no format codes, no values, no result codes.
         let bare = |statement: &str| {
             let mut p = vec![0];
             p.extend_from_slice(statement.as_bytes());
@@ -643,7 +830,6 @@ mod tests {
                 "{what}"
             );
         }
-        // Cut anywhere, the batch is not one.
         let whole = [b(), describe(b'P', ""), execute("", 0), sync()].concat();
         assert!(CacheableBatch::of(&whole, None, &registry).is_some());
         for cut in 0..whole.len() {
@@ -654,7 +840,6 @@ mod tests {
         }
     }
 
-    /// Everything the response bytes depend on separates two entries.
     #[test]
     fn the_namespace_separates_what_the_response_depends_on() {
         let registry = HashMap::from([
@@ -677,7 +862,6 @@ mod tests {
                 .namespace(&scope)
         };
         let base = named("s1", 0, b"7", 0, false);
-        // The statement's name is not part of the response.
         assert_eq!(base, named("same", 0, b"7", 0, false));
         let mut seen = vec![base];
         for (what, namespace) in [
@@ -696,17 +880,28 @@ mod tests {
             assert!(!seen.contains(&namespace), "{what}");
             seen.push(namespace);
         }
-        // The unnamed shape's response opens with ParseComplete.
         let batch = [bind("", "", 0, b"7", 0), tail.clone()].concat();
         let with_parse = CacheableBatch::of(&batch, Some(&unnamed), &registry)
             .expect("cacheable")
             .namespace(&scope);
         assert!(!seen.contains(&with_parse));
-        // Another session scope is another entry, and never the scope itself.
         let other = CacheableBatch::of(&batch, Some(&unnamed), &registry)
             .expect("cacheable")
             .namespace(&[8u8; 32]);
         assert_ne!(with_parse, other);
         assert_ne!(with_parse, scope);
+    }
+
+    #[test]
+    fn extended_hint_opt_in_respects_skip_overrides() {
+        assert!(!extended_hint_opts_in("SELECT 1"));
+        assert!(extended_hint_opts_in("SELECT 1 /*helios:cache=on*/"));
+        assert!(extended_hint_opts_in("SELECT 1 /*helios:cache=true*/"));
+        assert!(!extended_hint_opts_in(
+            "SELECT 1 /*helios:cache=on,cache=skip*/"
+        ));
+        assert!(!extended_hint_opts_in(
+            "SELECT 1 /*helios:cache=on,cache_ttl=0*/"
+        ));
     }
 }

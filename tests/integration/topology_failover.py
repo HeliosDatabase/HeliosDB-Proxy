@@ -17,7 +17,6 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -118,8 +117,7 @@ def scenario(binary, provider):
     process = None
     report = {"provider": provider}
     try:
-        with tempfile.TemporaryDirectory(prefix="proxy-topology-") as directory:
-            directory = pathlib.Path(directory)
+        with wire.private_tempdir() as directory:
             port, admin = wire.free_port(), wire.free_port()
             config = f'''listen_address = "127.0.0.1:{port}"
 admin_address = "127.0.0.1:{admin}"

@@ -475,11 +475,15 @@ impl UpgradeOrchestrator {
         Ok((UpgradeState::Validated, total_rows))
     }
 
-    /// Stage 4: cutover — pause client writes via the switchover
-    /// buffer, then promote the target.
+    /// Stage 4: cutover (`PX-W11`) — pause client writes via `switchover`,
+    /// probe `SELECT pg_is_in_recovery()` on `target`, and promote via
+    /// `SELECT pg_promote(true, 60)` ONLY when `target` is actually a physical
+    /// standby in recovery. When `target` is a logical subscriber (the normal
+    /// Stage 1 path, `pg_is_in_recovery() == false`), `pg_promote` is skipped
+    /// because `target` is already a writable primary.
     async fn stage_cutover(&self, job: &UpgradeJob) -> Result<UpgradeState> {
         self.switchover.start_buffering();
-        tracing::info!(job = %job.id, "stage 4: switchover_buffer engaged; promoting target");
+        tracing::info!(job = %job.id, "stage 4: switchover_buffer engaged; checking target recovery state");
 
         let target_cfg = match self.backend_for(&job.to_address) {
             Ok(c) => c,
@@ -489,54 +493,76 @@ impl UpgradeOrchestrator {
             }
         };
         let mut target = BackendClient::connect(&target_cfg).await.map_err(|e| {
-            // On connect failure here we MUST release the buffer;
-            // otherwise client traffic stalls forever.
             self.abort_buffer("upgrade cutover failed");
-            ProxyError::FailoverFailed(format!("connect target for promote: {}", e))
+            ProxyError::FailoverFailed(format!("connect target for cutover: {}", e))
         })?;
 
-        // pg_promote(wait => true, wait_seconds => 60).
-        let result = target
-            .query_scalar("SELECT pg_promote(true, 60)")
-            .await
-            .map_err(|e| ProxyError::FailoverFailed(format!("pg_promote: {}", e)));
+        let cutover_probe = async {
+            let recovery_val = target
+                .query_scalar("SELECT pg_is_in_recovery()")
+                .await
+                .map_err(|e| ProxyError::FailoverFailed(format!("pg_is_in_recovery: {}", e)))?;
+            let in_recovery = recovery_val
+                .as_bool("pg_is_in_recovery")
+                .map_err(|e| {
+                    ProxyError::FailoverFailed(format!("pg_is_in_recovery result: {}", e))
+                })?
+                .ok_or_else(|| {
+                    ProxyError::FailoverFailed("pg_is_in_recovery returned NULL".into())
+                })?;
+
+            if in_recovery {
+                let row = target
+                    .query_scalar("SELECT pg_promote(true, 60)")
+                    .await
+                    .map_err(|e| ProxyError::FailoverFailed(format!("pg_promote: {}", e)))?;
+                let promoted = row
+                    .as_bool("pg_promote")
+                    .map_err(|e| ProxyError::FailoverFailed(format!("pg_promote result: {}", e)))?
+                    .unwrap_or(false);
+                if !promoted {
+                    return Err(ProxyError::FailoverFailed(
+                        "pg_promote returned false".into(),
+                    ));
+                }
+                tracing::info!(job = %job.id, "stage 4: physical standby target promoted");
+            } else {
+                tracing::info!(
+                    job = %job.id,
+                    "stage 4: logical-subscriber target is already writable; skipping pg_promote"
+                );
+            }
+            Ok::<_, ProxyError>(())
+        }
+        .await;
         target.close().await;
 
-        let row = match result {
-            Ok(r) => r,
-            Err(e) => {
-                self.abort_buffer("upgrade cutover failed");
-                return Err(e);
-            }
-        };
-        let promoted = row
-            .as_bool("pg_promote")
-            .map_err(|e| {
-                self.abort_buffer("upgrade cutover failed");
-                ProxyError::FailoverFailed(format!("pg_promote result: {}", e))
-            })?
-            .unwrap_or(false);
-        if !promoted {
+        if let Err(e) = cutover_probe {
             self.abort_buffer("upgrade cutover failed");
-            return Err(ProxyError::FailoverFailed(
-                "pg_promote returned false".into(),
-            ));
+            return Err(e);
         }
 
-        tracing::info!(job = %job.id, "stage 4: target promoted");
         Ok(UpgradeState::Cutover)
     }
 
-    /// Stage 5: drain — writes are paused, so the source's current WAL
-    /// position is final; the target has applied everything once the
-    /// subscription's replication slot on the source has confirmed it.
-    /// Returns `Draining` when it has, `Cutover` (unchanged: tick again)
-    /// while the target lags. Any error releases the buffer, failing the
-    /// buffered writes, and fails the job.
+    /// Stage 5: drain (`PX-W11`) — writes are paused, so the source's current
+    /// WAL position is final; once the subscription's replication slot on the
+    /// source confirms `lag == 0`, synchronize all user sequences from source
+    /// to target (`pg_sequences` -> `pg_catalog.setval`) and disable the
+    /// logical subscription on target (`ALTER SUBSCRIPTION <sub_name> DISABLE`)
+    /// before cutover writes hit target. Any error aborts the switchover buffer
+    /// and fails the job closed.
     async fn stage_drain(&self, job: &UpgradeJob) -> Result<UpgradeState> {
         match self.replication_lag(job).await {
             Ok(0) => {
-                tracing::info!(job = %job.id, "stage 5: target confirmed the source's WAL");
+                if let Err(e) = self.finalize_logical_cutover(job).await {
+                    self.abort_buffer(&format!("upgrade drain finalization failed: {}", e));
+                    return Err(e);
+                }
+                tracing::info!(
+                    job = %job.id,
+                    "stage 5: target confirmed source WAL, synchronized sequences, and disabled subscription"
+                );
                 Ok(UpgradeState::Draining)
             }
             Ok(lag) => {
@@ -548,6 +574,91 @@ impl UpgradeOrchestrator {
                 Err(e)
             }
         }
+    }
+
+    /// Synchronize sequences from `source` (`pg_sequences`) onto `target`
+    /// (`pg_catalog.setval`) and run `ALTER SUBSCRIPTION <sub_name> DISABLE`
+    /// on `target` so logical replication stops cleanly before cutover writes
+    /// execute on `target`.
+    async fn finalize_logical_cutover(&self, job: &UpgradeJob) -> Result<()> {
+        let source_cfg = self.backend_for(&job.from_address)?;
+        let target_cfg = self.backend_for(&job.to_address)?;
+        let mut source = BackendClient::connect(&source_cfg).await.map_err(|e| {
+            ProxyError::FailoverFailed(format!("connect source for sequence sync: {}", e))
+        })?;
+        let seq_res = source
+            .simple_query(
+                "SELECT schemaname, sequencename, last_value, is_called FROM pg_sequences",
+            )
+            .await
+            .map_err(|e| ProxyError::FailoverFailed(format!("query pg_sequences: {}", e)));
+        source.close().await;
+        let seq_rows = seq_res?.rows;
+
+        let mut target = BackendClient::connect(&target_cfg).await.map_err(|e| {
+            ProxyError::FailoverFailed(format!("connect target for cutover finalization: {}", e))
+        })?;
+        let apply = async {
+            for row in &seq_rows {
+                if row.len() < 4 {
+                    return Err(ProxyError::FailoverFailed(format!(
+                        "pg_sequences returned {} columns (expected 4)",
+                        row.len()
+                    )));
+                }
+                let schema = row[0].as_str().ok_or_else(|| {
+                    ProxyError::FailoverFailed("pg_sequences.schemaname is NULL".into())
+                })?;
+                let seq_name = row[1].as_str().ok_or_else(|| {
+                    ProxyError::FailoverFailed("pg_sequences.sequencename is NULL".into())
+                })?;
+                // Uncalled sequences report `last_value IS NULL` in `pg_sequences`;
+                // leave them in their initial uncalled state on target.
+                let Some(last_val_str) = row[2].as_str() else {
+                    continue;
+                };
+                let last_val = last_val_str.parse::<i64>().map_err(|e| {
+                    ProxyError::FailoverFailed(format!(
+                        "sequence {}.{} invalid last_value {:?}: {}",
+                        schema, seq_name, last_val_str, e
+                    ))
+                })?;
+                let is_called = row[3]
+                    .as_bool("is_called")
+                    .map_err(|e| {
+                        ProxyError::FailoverFailed(format!(
+                            "sequence {}.{} invalid is_called: {}",
+                            schema, seq_name, e
+                        ))
+                    })?
+                    .unwrap_or(true);
+                let qualified = format!("{}.{}", quote_ident(schema), quote_ident(seq_name));
+                let sql_lit = qualified.replace('\'', "''");
+                let setval_sql = format!(
+                    "SELECT pg_catalog.setval('{}', {}, {})",
+                    sql_lit,
+                    last_val,
+                    if is_called { "true" } else { "false" }
+                );
+                target.simple_query(&setval_sql).await.map_err(|e| {
+                    ProxyError::FailoverFailed(format!(
+                        "setval on target for {}.{}: {}",
+                        schema, seq_name, e
+                    ))
+                })?;
+            }
+
+            let sub_name = publication_name(job.id);
+            let disable_sql = format!("ALTER SUBSCRIPTION {} DISABLE", quote_ident(&sub_name));
+            target
+                .execute(&disable_sql)
+                .await
+                .map_err(|e| ProxyError::FailoverFailed(format!("{}: {}", disable_sql, e)))?;
+            Ok::<_, ProxyError>(())
+        }
+        .await;
+        target.close().await;
+        apply
     }
 
     /// Bytes of source WAL the subscription has not yet confirmed.
@@ -977,6 +1088,13 @@ mod tests {
                     "0/10"
                 };
                 Reply::Rows(vec![Some(lsn.into())])
+            } else if q.contains("FROM pg_sequences") {
+                Reply::Table {
+                    columns: vec!["schemaname", "sequencename", "last_value", "is_called"],
+                    rows: vec![],
+                }
+            } else if q.starts_with("ALTER SUBSCRIPTION") {
+                Reply::Command("ALTER SUBSCRIPTION")
             } else {
                 Reply::Error(format!("unexpected: {q}"))
             }
@@ -1176,6 +1294,228 @@ mod tests {
         // No password / database in the test template.
         assert!(!s.contains("password="));
         assert!(!s.contains("dbname="));
+    }
+
+    /// `PX-W11`: Logical-subscriber cutover (Stages 4 -> 5 -> 6) skips
+    /// `pg_promote`, waits for `confirmed_flush_lsn` parity, syncs sequences,
+    /// disables the subscription BEFORE cutover writes hit target, and then
+    /// replays buffered writes + drops artefacts.
+    #[tokio::test]
+    async fn logical_subscriber_cutover_skips_pg_promote_syncs_sequences_and_disables_sub() {
+        let caught_up = Arc::new(AtomicBool::new(false));
+        let flag = caught_up.clone();
+        let source = ScriptedPg::spawn(move |q| {
+            if q.contains("pg_current_wal_lsn") {
+                Reply::Rows(vec![Some("0/5000".into())])
+            } else if q.contains("confirmed_flush_lsn") {
+                let lsn = if flag.load(Ordering::SeqCst) {
+                    "0/5000"
+                } else {
+                    "0/4F00"
+                };
+                Reply::Rows(vec![Some(lsn.into())])
+            } else if q.contains("FROM pg_sequences") {
+                Reply::Table {
+                    columns: vec!["schemaname", "sequencename", "last_value", "is_called"],
+                    rows: vec![
+                        vec![
+                            Some("public".into()),
+                            Some("orders_id_seq".into()),
+                            Some("42".into()),
+                            Some("t".into()),
+                        ],
+                        vec![
+                            Some("app".into()),
+                            Some("odd\"seq".into()),
+                            Some("1".into()),
+                            Some("f".into()),
+                        ],
+                        vec![
+                            Some("public".into()),
+                            Some("uncalled_seq".into()),
+                            None,
+                            Some("f".into()),
+                        ],
+                    ],
+                }
+            } else if q.starts_with("DROP PUBLICATION") {
+                Reply::Command("DROP PUBLICATION")
+            } else {
+                Reply::Error(format!("unexpected source query: {q}"))
+            }
+        })
+        .await;
+
+        let target = ScriptedPg::spawn(|q| {
+            if q == "SELECT pg_is_in_recovery()" {
+                Reply::Rows(vec![Some("f".into())])
+            } else if q.starts_with("SELECT pg_catalog.setval(") {
+                Reply::Rows(vec![Some("42".into())])
+            } else if q.starts_with("ALTER SUBSCRIPTION ") && q.ends_with(" DISABLE") {
+                Reply::Command("ALTER SUBSCRIPTION")
+            } else if q == "INSERT INTO public.orders VALUES (43)" {
+                Reply::Command("INSERT 0 1")
+            } else if q.starts_with("DROP SUBSCRIPTION") {
+                Reply::Command("DROP SUBSCRIPTION")
+            } else {
+                Reply::Error(format!("unexpected target query: {q}"))
+            }
+        })
+        .await;
+
+        let buffer = switchover();
+        let orch = UpgradeOrchestrator::new(buffer.clone(), template());
+        let id = job_in(
+            &orch,
+            UpgradeState::Validated,
+            &source.address(),
+            &target.address(),
+        );
+
+        // Stage 4: logical subscriber (`pg_is_in_recovery() == false`) engages
+        // buffering without calling `pg_promote`.
+        let job = orch.tick(id).await.unwrap();
+        assert_eq!(job.state, UpgradeState::Cutover, "{:?}", job.error);
+        assert!(buffer.is_buffering());
+        assert!(
+            !target.seen().iter().any(|q| q.contains("pg_promote")),
+            "logical subscriber must never call pg_promote: {:?}",
+            target.seen()
+        );
+
+        // Client write arrives during cutover pause.
+        let buffered_rx = buffer
+            .buffer_query("INSERT INTO public.orders VALUES (43)".into(), vec![], 1)
+            .unwrap();
+
+        // Stage 5 while lagging: stays in Cutover without syncing sequences yet.
+        let job = orch.tick(id).await.unwrap();
+        assert_eq!(job.state, UpgradeState::Cutover);
+        assert!(!target.seen().iter().any(|q| q.contains("setval")));
+
+        // Lag catches up: sequences sync + subscription disables, advancing to Draining.
+        caught_up.store(true, Ordering::SeqCst);
+        let job = orch.tick(id).await.unwrap();
+        assert_eq!(job.state, UpgradeState::Draining, "{:?}", job.error);
+
+        // Stage 6: buffered write replays onto target AFTER sequence sync & sub disable.
+        let job = orch.tick(id).await.unwrap();
+        assert_eq!(job.state, UpgradeState::Complete, "{:?}", job.error);
+        assert!(!buffer.is_buffering());
+        assert!(matches!(buffered_rx.await.unwrap(), BufferResult::Success));
+
+        let sub_name = publication_name(id);
+        assert_eq!(
+            target.seen(),
+            vec![
+                "SELECT pg_is_in_recovery()".to_string(),
+                "SELECT pg_catalog.setval('\"public\".\"orders_id_seq\"', 42, true)".to_string(),
+                "SELECT pg_catalog.setval('\"app\".\"odd\"\"seq\"', 1, false)".to_string(),
+                format!("ALTER SUBSCRIPTION \"{sub_name}\" DISABLE"),
+                "INSERT INTO public.orders VALUES (43)".to_string(),
+                format!("DROP SUBSCRIPTION IF EXISTS \"{sub_name}\""),
+            ]
+        );
+    }
+
+    /// `PX-W11`: Physical standby fallback (`pg_is_in_recovery() == true`)
+    /// runs `SELECT pg_promote(true, 60)` and aborts the switchover buffer on
+    /// promotion failure.
+    #[tokio::test]
+    async fn physical_standby_cutover_promotes_when_in_recovery_and_aborts_on_failure() {
+        let standby_ok = ScriptedPg::spawn(|q| {
+            if q == "SELECT pg_is_in_recovery()" || q == "SELECT pg_promote(true, 60)" {
+                Reply::Rows(vec![Some("t".into())])
+            } else {
+                Reply::Error(format!("unexpected: {q}"))
+            }
+        })
+        .await;
+        let buffer = switchover();
+        let orch = UpgradeOrchestrator::new(buffer.clone(), template());
+        let id = job_in(
+            &orch,
+            UpgradeState::Validated,
+            &standby_ok.address(),
+            &standby_ok.address(),
+        );
+        let job = orch.tick(id).await.unwrap();
+        assert_eq!(job.state, UpgradeState::Cutover);
+        assert!(buffer.is_buffering());
+        assert_eq!(
+            standby_ok.seen(),
+            vec![
+                "SELECT pg_is_in_recovery()".to_string(),
+                "SELECT pg_promote(true, 60)".to_string(),
+            ]
+        );
+
+        // If pg_promote returns false, cutover fails closed and releases buffer.
+        let standby_fail = ScriptedPg::spawn(|q| {
+            if q == "SELECT pg_is_in_recovery()" {
+                Reply::Rows(vec![Some("t".into())])
+            } else if q == "SELECT pg_promote(true, 60)" {
+                Reply::Rows(vec![Some("f".into())])
+            } else {
+                Reply::Error(format!("unexpected: {q}"))
+            }
+        })
+        .await;
+        let buffer2 = switchover();
+        let orch2 = UpgradeOrchestrator::new(buffer2.clone(), template());
+        let id2 = job_in(
+            &orch2,
+            UpgradeState::Validated,
+            &standby_fail.address(),
+            &standby_fail.address(),
+        );
+        let job2 = orch2.tick(id2).await.unwrap();
+        assert_eq!(job2.state, UpgradeState::Failed);
+        assert!(!buffer2.is_buffering());
+    }
+
+    /// `PX-W11`: Failure during sequence sync or `ALTER SUBSCRIPTION ... DISABLE`
+    /// releases `switchover` and fails buffered writes explicitly.
+    #[tokio::test]
+    async fn drain_finalization_failure_releases_switchover_and_fails_buffered_writes() {
+        let source = ScriptedPg::spawn(|q| {
+            if q.contains("pg_current_wal_lsn") || q.contains("confirmed_flush_lsn") {
+                Reply::Rows(vec![Some("0/900".into())])
+            } else if q.contains("FROM pg_sequences") {
+                Reply::Table {
+                    columns: vec!["schemaname", "sequencename", "last_value", "is_called"],
+                    rows: vec![],
+                }
+            } else {
+                Reply::Error(format!("unexpected source query: {q}"))
+            }
+        })
+        .await;
+        let target = ScriptedPg::spawn(|q| {
+            if q.starts_with("ALTER SUBSCRIPTION") {
+                Reply::Error("subscription disable refused".into())
+            } else {
+                Reply::Error(format!("unexpected target query: {q}"))
+            }
+        })
+        .await;
+
+        let buffer = switchover();
+        let orch = UpgradeOrchestrator::new(buffer.clone(), template());
+        let id = job_in(
+            &orch,
+            UpgradeState::Cutover,
+            &source.address(),
+            &target.address(),
+        );
+        buffer.start_buffering();
+        let rx = buffer
+            .buffer_query("INSERT INTO t VALUES (1)".into(), vec![], 1)
+            .unwrap();
+        let job = orch.tick(id).await.unwrap();
+        assert_eq!(job.state, UpgradeState::Failed);
+        assert!(!buffer.is_buffering());
+        assert!(matches!(rx.await.unwrap(), BufferResult::SwitchoverFailed));
     }
 
     /// Live exercise of the real stage-3 row-count parity validation

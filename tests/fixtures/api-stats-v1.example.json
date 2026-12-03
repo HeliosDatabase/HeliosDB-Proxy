@@ -35,6 +35,8 @@
         "last_error": null,
         "lag_bytes": null,
         "lag_sampled_at": null,
+        "primary_lsn": "0/16B3748",
+        "replay_lsn": null,
         "override": null,
         "circuit": "closed",
         "backend_connections": {
@@ -57,6 +59,8 @@
         "last_error": null,
         "lag_bytes": 4096,
         "lag_sampled_at": "2026-11-06T10:15:01.902Z",
+        "primary_lsn": null,
+        "replay_lsn": "0/16B2748",
         "override": null,
         "circuit": "closed",
         "backend_connections": null
@@ -153,6 +157,25 @@
       "completed_total": 0,
       "abandoned_total": 0
     },
+    "single_flight": {
+      "collapsed_total": 0,
+      "timeouts_total": 0,
+      "unfilled_total": 0
+    },
+    "dependencies": {
+      "resolutions_total": 0,
+      "unsupported_total": 0,
+      "failed_total": 0,
+      "map_hits_total": 0,
+      "map_misses_total": 0,
+      "fills_dropped_total": 0,
+      "opaque_total": 0,
+      "unresolvable_total": 0,
+      "unsupported_reads_total": 0,
+      "overflow_total": 0,
+      "changes_total": 0,
+      "evictions_total": 0
+    },
     "not_cached": {
       "oversize_total": 3,
       "excluded_total": 210,
@@ -223,8 +246,24 @@
   "rate_limit": {
     "enabled": true,
     "key_by": "user",
+    "default_qps": 1000,
+    "default_burst": 200,
     "max_concurrent": 64,
-    "concurrency_refused_total": 0
+    "on_limit": "reject",
+    "cost_estimation": false,
+    "concurrency_refused_total": 0,
+    "tracked_keys": 18,
+    "waiting": 0,
+    "overflow_requests_total": 0,
+    "decisions_total": {
+      "allowed": 892451,
+      "queued": 0,
+      "throttled": 0,
+      "warned": 0,
+      "refused": 0,
+      "paced": 0,
+      "cancelled": 0
+    }
   },
   "transaction_replay": {
     "enabled": true,
@@ -292,5 +331,81 @@
         "evictions_total": 0
       }
     }
+  },
+  "switchover": {
+    "enabled": true,
+    "state": "passthrough",
+    "reason": null,
+    "held_for_ms": null,
+    "held_requests": 0,
+    "max_hold_ms": 5000,
+    "max_held_requests": 10000,
+    "holds_total": 1,
+    "held_total": 12,
+    "hold_timeouts_total": 0,
+    "hold_refused_total": 0,
+    "forced_releases_total": 0
+  },
+  "batch": {
+    "enabled": false,
+    "reason": "[batch] enabled = false"
+  },
+  "circuit_breaker": {
+    "enabled": true,
+    "failure_threshold": 5,
+    "failure_window_secs": 30,
+    "open_secs": 15,
+    "adaptive_threshold": false,
+    "open_nodes": 0,
+    "half_open_nodes": 0,
+    "opens_total": 1,
+    "fast_fails_total": 0
+  },
+  "analytics": {
+    "enabled": true,
+    "expose_query_text": false,
+    "slow_query_ms": 100,
+    "fingerprints_tracked": 42,
+    "queries_total": 892451,
+    "errors_total": 12,
+    "slow_queries_total": 3,
+    "dropped_total": 0,
+    "pattern_alerts_total": {
+      "n_plus_one": 1,
+      "burst": 0
+    }
+  },
+  "auth": {
+    "enabled": true,
+    "mode": "jwt",
+    "tenant_binding": "from_claim",
+    "require_tls": true,
+    "allow_loopback_plaintext": false,
+    "attempts_total": 15240,
+    "successes_total": 15234,
+    "rejections_total": 6,
+    "refused_total": 0,
+    "cache_hits_total": 14900,
+    "provider_errors_total": 0,
+    "tls_required_total": 0,
+    "protocol_errors_total": 0,
+    "jwks_refreshes_total": 24,
+    "jwks_refresh_failures_total": 0,
+    "api_key_reloads_total": 0,
+    "api_key_reload_failures_total": 0
+  },
+  "schema_routing": {
+    "enabled": true,
+    "tables": 8,
+    "discovery_enabled": true,
+    "backend_unsupported": false,
+    "analytics_decisions_total": 412,
+    "vector_decisions_total": 95,
+    "preferred_decisions_total": 30,
+    "rule_decisions_total": 12,
+    "ddl_signals_total": 2,
+    "refreshes_ok_total": 14,
+    "refreshes_failed_total": 0,
+    "refreshes_unsupported_total": 0
   }
 }

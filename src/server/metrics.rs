@@ -1,17 +1,109 @@
 use super::*;
 
+/// Atomic counters for proxy-terminated identity authentication (`[auth]`),
+/// shared between PG-wire (`identity_auth`), HTTP/GraphQL/MCP gateways
+/// (`use_proxy_auth = true`), and the admin API (`/metrics`, `/metrics/prometheus`, `/api/stats`).
+#[derive(Debug, Default)]
+pub struct AuthProxyMetrics {
+    pub attempts: AtomicU64,
+    pub succeeded: AtomicU64,
+    pub rejected: AtomicU64,
+    pub refused: AtomicU64,
+    pub cache_hits: AtomicU64,
+    pub provider_unavailable: AtomicU64,
+    pub tls_required: AtomicU64,
+    pub protocol_errors: AtomicU64,
+    pub jwks_refreshes: AtomicU64,
+    pub jwks_refresh_failures: AtomicU64,
+    pub api_key_reloads: AtomicU64,
+    pub api_key_reload_failures: AtomicU64,
+}
+
+/// Point-in-time snapshot of [`AuthProxyMetrics`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct AuthProxyMetricsSnapshot {
+    pub attempts: u64,
+    pub successes: u64,
+    pub rejections: u64,
+    pub refused: u64,
+    pub cache_hits: u64,
+    pub provider_errors: u64,
+    pub tls_required: u64,
+    pub protocol_errors: u64,
+    pub jwks_refreshes: u64,
+    pub jwks_refresh_failures: u64,
+    pub api_key_reloads: u64,
+    pub api_key_reload_failures: u64,
+}
+
+impl AuthProxyMetrics {
+    pub fn snapshot(&self) -> AuthProxyMetricsSnapshot {
+        AuthProxyMetricsSnapshot {
+            attempts: self.attempts.load(Ordering::Relaxed),
+            successes: self.succeeded.load(Ordering::Relaxed),
+            rejections: self.rejected.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            provider_errors: self.provider_unavailable.load(Ordering::Relaxed),
+            tls_required: self.tls_required.load(Ordering::Relaxed),
+            protocol_errors: self.protocol_errors.load(Ordering::Relaxed),
+            jwks_refreshes: self.jwks_refreshes.load(Ordering::Relaxed),
+            jwks_refresh_failures: self.jwks_refresh_failures.load(Ordering::Relaxed),
+            api_key_reloads: self.api_key_reloads.load(Ordering::Relaxed),
+            api_key_reload_failures: self.api_key_reload_failures.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Additional daemon policy counters, attached directly to the admin API.
 /// Kept out of the public snapshot struct to preserve its construction API.
-#[derive(Default)]
 pub(crate) struct SessionPolicyCounters {
     pub(crate) copy_input_timeouts: AtomicU64,
     pub(crate) query_cache_context_bypassed: AtomicU64,
+    /// Distributed shard-routing `ErrorResponse` frames (`HD001`/`HD002`/`HD003`)
+    /// observed on backend connections. Kept off node fault / circuit-breaker counters.
+    pub(crate) shard_routing_errors: AtomicU64,
+    /// Mirror of `[pool] forward_hdb_params` (`false` by default) so the relay
+    /// strips internal `hdb_*` `ParameterStatus` frames on the client boundary.
+    pub(crate) forward_hdb_params: std::sync::atomic::AtomicBool,
+    /// Observed shard/engine identities (`server_version`, `hdb_*` `ParameterStatus`)
+    /// per configured backend node address.
+    pub(crate) shard_nodes: dashmap::DashMap<String, crate::server::ShardNodeIdentity>,
+    /// Nodes where WAL LSN functions (`pg_current_wal_lsn` / `pg_last_wal_replay_lsn`)
+    /// returned an unsupported SQLSTATE (`0A*`/`42*`/`XX000`), suppressed for a TTL.
+    pub(crate) lsn_unsupported: crate::catalog::UnsupportedTracker<String>,
+    /// Standby nodes where `pg_last_xact_replay_timestamp()` returned an unsupported
+    /// SQLSTATE, suppressed for a TTL.
+    pub(crate) replay_lag_ts_unsupported: crate::catalog::UnsupportedTracker<String>,
     /// The process stopped accepting connections and is draining (SIGTERM,
     /// SIGINT or a SIGUSR2 handoff): `/health/ready` answers 503.
     pub(crate) draining: std::sync::atomic::AtomicBool,
     /// Sessions the shutdown drain ended with `57P01` once they had nothing
     /// in flight.
     pub(crate) sessions_drained: AtomicU64,
+    /// Zero-trust `[auth]` counters shared across PG-wire and HTTP gateways.
+    pub(crate) auth: Arc<AuthProxyMetrics>,
+    /// Placed reads (node tags, preferred nodes, lag bounds): where they ran.
+    pub(crate) placement: super::routing::PlacementCounters,
+}
+
+impl Default for SessionPolicyCounters {
+    fn default() -> Self {
+        let ttl = std::time::Duration::from_secs(300);
+        Self {
+            copy_input_timeouts: AtomicU64::new(0),
+            query_cache_context_bypassed: AtomicU64::new(0),
+            shard_routing_errors: AtomicU64::new(0),
+            forward_hdb_params: std::sync::atomic::AtomicBool::new(false),
+            shard_nodes: dashmap::DashMap::new(),
+            lsn_unsupported: crate::catalog::UnsupportedTracker::new(ttl, 1024),
+            replay_lag_ts_unsupported: crate::catalog::UnsupportedTracker::new(ttl, 1024),
+            draining: std::sync::atomic::AtomicBool::new(false),
+            sessions_drained: AtomicU64::new(0),
+            auth: Arc::new(AuthProxyMetrics::default()),
+            placement: super::routing::PlacementCounters::default(),
+        }
+    }
 }
 
 /// Server metrics
@@ -59,7 +151,7 @@ pub(super) struct ServerMetrics {
     pub(super) cache_ambiguous_skipped: AtomicU64,
     /// Requests refused with 53400 because their rate-limit bucket was at
     /// `[rate_limit] max_concurrent` in-flight requests.
-    pub(super) rate_limit_concurrency_refused: AtomicU64,
+    pub(super) rate_limit_concurrency_refused: Arc<AtomicU64>,
     /// P-03: client admissions that had to wait for a permit at the
     /// `max_client_connections` cap (the bounded H-05 queue bit).
     pub(super) admission_waited: AtomicU64,

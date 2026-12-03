@@ -211,7 +211,7 @@ impl JwtConfig {
 }
 
 /// OAuth introspection configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OAuthConfig {
     /// Token introspection endpoint
     pub introspection_url: String,
@@ -242,6 +242,23 @@ pub struct OAuthConfig {
 
     /// Expected audience claim
     pub audience: Option<String>,
+}
+
+impl std::fmt::Debug for OAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthConfig")
+            .field("introspection_url", &self.introspection_url)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("token_url", &self.token_url)
+            .field("scopes", &self.scopes)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("required_scopes", &self.required_scopes)
+            .field("issuer", &self.issuer)
+            .field("authorization_url", &self.authorization_url)
+            .field("audience", &self.audience)
+            .finish()
+    }
 }
 
 impl Default for OAuthConfig {
@@ -277,7 +294,7 @@ impl OAuthConfig {
 }
 
 /// LDAP authentication configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LdapConfig {
     /// LDAP server URL
     pub server_url: String,
@@ -305,6 +322,22 @@ pub struct LdapConfig {
 
     /// Use STARTTLS
     pub starttls: bool,
+}
+
+impl std::fmt::Debug for LdapConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LdapConfig")
+            .field("server_url", &self.server_url)
+            .field("bind_dn", &self.bind_dn)
+            .field("bind_password", &"<redacted>")
+            .field("user_search_base", &self.user_search_base)
+            .field("user_filter", &self.user_filter)
+            .field("group_search_base", &self.group_search_base)
+            .field("group_attribute", &self.group_attribute)
+            .field("timeout", &self.timeout)
+            .field("starttls", &self.starttls)
+            .finish()
+    }
 }
 
 impl Default for LdapConfig {
@@ -555,7 +588,7 @@ pub enum CredentialProvider {
 }
 
 /// Database credentials
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Credentials {
     /// Username
     pub username: String,
@@ -568,6 +601,17 @@ pub struct Credentials {
 
     /// Additional connection options
     pub options: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("ttl", &self.ttl)
+            .field("options", &self.options)
+            .finish()
+    }
 }
 
 impl Credentials {
@@ -606,11 +650,25 @@ pub struct VaultConfig {
 }
 
 /// Vault authentication method
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum VaultAuthMethod {
     Token(String),
     Kubernetes { role: String },
     AppRole { role_id: String, secret_id: String },
+}
+
+impl std::fmt::Debug for VaultAuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Token(_) => f.debug_tuple("Token").field(&"<redacted>").finish(),
+            Self::Kubernetes { role } => f.debug_struct("Kubernetes").field("role", role).finish(),
+            Self::AppRole { role_id, .. } => f
+                .debug_struct("AppRole")
+                .field("role_id", role_id)
+                .field("secret_id", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 /// AWS Secrets Manager configuration
@@ -709,7 +767,7 @@ impl Default for AuthRateLimitConfig {
 }
 
 /// Authentication type in request
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AuthType {
     /// JWT bearer token
     Jwt(String),
@@ -725,6 +783,22 @@ pub enum AuthType {
 
     /// No authentication
     None,
+}
+
+impl std::fmt::Debug for AuthType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Jwt(_) => f.debug_tuple("Jwt").field(&"<redacted>").finish(),
+            Self::OAuth(_) => f.debug_tuple("OAuth").field(&"<redacted>").finish(),
+            Self::Basic { username, .. } => f
+                .debug_struct("Basic")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::ApiKey(_) => f.debug_tuple("ApiKey").field(&"<redacted>").finish(),
+            Self::None => f.write_str("None"),
+        }
+    }
 }
 
 /// Authentication method enum
@@ -872,6 +946,23 @@ impl Identity {
         self.claims.get(name)
     }
 
+    /// Look up a top-level or dot-separated nested claim (e.g. `realm_access.roles`).
+    pub fn claim(&self, path: &str) -> Option<&serde_json::Value> {
+        lookup_claim(&self.claims, path)
+    }
+
+    /// Scopes carried in `claims["scope"]` (space-delimited string or string array).
+    pub fn scopes(&self) -> Vec<String> {
+        match self.claims.get("scope") {
+            Some(serde_json::Value::String(s)) => s.split_whitespace().map(str::to_owned).collect(),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Get email domain
     pub fn email_domain(&self) -> Option<&str> {
         self.email.as_ref().and_then(|e| e.split('@').nth(1))
@@ -893,34 +984,60 @@ impl Identity {
     }
 }
 
-/// JWT claims structure
+fn deserialize_aud_opt_vec<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        Single(String),
+        Multi(Vec<String>),
+    }
+
+    let opt = Option::<StringOrVec>::deserialize(deserializer)?;
+    Ok(opt.map(|v| match v {
+        StringOrVec::Single(s) => vec![s],
+        StringOrVec::Multi(list) => list,
+    }))
+}
+
+/// JWT claims structure (SemVer-compatible with `v3.1.0`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtClaims {
     /// Subject (user ID)
+    #[serde(default)]
     pub sub: String,
 
     /// Issuer
+    #[serde(default)]
     pub iss: String,
 
-    /// Audience
+    /// Audience (accepts either a single string `"aud": "api"` or an array `"aud": ["a", "b"]`)
+    #[serde(default, deserialize_with = "deserialize_aud_opt_vec")]
     pub aud: Option<Vec<String>>,
 
     /// Expiration time
     pub exp: i64,
 
     /// Issued at
+    #[serde(default)]
     pub iat: i64,
 
     /// Not before
+    #[serde(default)]
     pub nbf: Option<i64>,
 
     /// JWT ID
+    #[serde(default)]
     pub jti: Option<String>,
 
     /// User's name
+    #[serde(default)]
     pub name: Option<String>,
 
     /// User's email
+    #[serde(default)]
     pub email: Option<String>,
 
     /// User's roles
@@ -928,11 +1045,164 @@ pub struct JwtClaims {
     pub roles: Vec<String>,
 
     /// Tenant ID
+    #[serde(default)]
     pub tenant_id: Option<String>,
 
     /// Custom claims
     #[serde(flatten)]
     pub custom: HashMap<String, serde_json::Value>,
+}
+
+impl JwtClaims {
+    /// Build [`JwtClaims`] from a verified JSON claim map, tolerating RFC 7519
+    /// integral float `NumericDate` encodings (e.g. `1700000000.0`).
+    pub fn from_claims(map: &serde_json::Map<String, serde_json::Value>) -> Result<Self, String> {
+        let exp = match map.get("exp") {
+            Some(v) => numeric_date(v).ok_or_else(|| "invalid 'exp' claim".to_string())?,
+            None => return Err("missing required 'exp' claim".to_string()),
+        };
+        let iat = match map.get("iat") {
+            Some(v) => numeric_date(v).ok_or_else(|| "invalid 'iat' claim".to_string())?,
+            None => 0,
+        };
+        let nbf = match map.get("nbf") {
+            Some(serde_json::Value::Null) | None => None,
+            Some(v) => Some(numeric_date(v).ok_or_else(|| "invalid 'nbf' claim".to_string())?),
+        };
+        let aud = match map.get("aud") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(vec![s.clone()]),
+            Some(serde_json::Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| "'aud' array elements must be strings".to_string())?;
+                    out.push(s.to_owned());
+                }
+                Some(out)
+            }
+            Some(_) => return Err("invalid 'aud' claim type".to_string()),
+        };
+        let sub = match map.get("sub") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(_) => return Err("'sub' claim must be a string".to_string()),
+        };
+        let iss = match map.get("iss") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(_) => return Err("'iss' claim must be a string".to_string()),
+        };
+        let jti = optional_string_claim(map, "jti")?;
+        let name = optional_string_claim(map, "name")?;
+        let email = optional_string_claim(map, "email")?;
+        let tenant_id = optional_string_claim(map, "tenant_id")?;
+        let roles = map.get("roles").map(claim_strings).unwrap_or_default();
+
+        let reserved = [
+            "sub",
+            "iss",
+            "aud",
+            "exp",
+            "iat",
+            "nbf",
+            "jti",
+            "name",
+            "email",
+            "roles",
+            "tenant_id",
+        ];
+        let mut custom = HashMap::new();
+        for (k, v) in map {
+            if !reserved.contains(&k.as_str()) {
+                custom.insert(k.clone(), v.clone());
+            }
+        }
+
+        Ok(Self {
+            sub,
+            iss,
+            aud,
+            exp,
+            iat,
+            nbf,
+            jti,
+            name,
+            email,
+            roles,
+            tenant_id,
+            custom,
+        })
+    }
+}
+
+fn optional_string_claim(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("'{key}' claim must be a string")),
+    }
+}
+
+/// Extract an RFC 7519 `NumericDate` as Unix seconds (`i64`), accepting
+/// integers or exact integral floats.
+pub fn numeric_date(val: &serde_json::Value) -> Option<i64> {
+    if let Some(i) = val.as_i64() {
+        return Some(i);
+    }
+    if let Some(u) = val.as_u64() {
+        return i64::try_from(u).ok();
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f < (i64::MAX as f64) {
+            return Some(f as i64);
+        }
+    }
+    None
+}
+
+/// Extract string list from a claim value (single string or array of strings).
+pub fn claim_strings(val: &serde_json::Value) -> Vec<String> {
+    match val {
+        serde_json::Value::String(s) => vec![s.clone()],
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Traverse a top-level or dot-separated nested claim path (`a.b.c`).
+pub fn lookup_claim<'a>(
+    claims: &'a HashMap<String, serde_json::Value>,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
+    if let Some(direct) = claims.get(path) {
+        return Some(direct);
+    }
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut cur = claims.get(first)?;
+    for seg in parts {
+        cur = cur.as_object()?.get(seg)?;
+    }
+    Some(cur)
+}
+
+/// Check whether `val` matches `expected` (as string, scalar JSON text, or array element).
+pub fn claim_matches(val: &serde_json::Value, expected: &str) -> bool {
+    match val {
+        serde_json::Value::String(s) => s == expected,
+        serde_json::Value::Bool(b) => expected == b.to_string(),
+        serde_json::Value::Number(n) => expected == n.to_string(),
+        serde_json::Value::Array(items) => items.iter().any(|item| claim_matches(item, expected)),
+        _ => false,
+    }
 }
 
 /// Agent-specific identity for AI workloads

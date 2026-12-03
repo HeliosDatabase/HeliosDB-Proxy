@@ -165,29 +165,34 @@ impl QueryNormalizer {
         Some(tables)
     }
 
-    /// Extract table names from a SQL query
+    /// Extract table names from a SQL query: the relations a read names
+    /// ([`sql_text::for_each_read_relation`]: quoted and non-ASCII names, and
+    /// the items of a `FROM`'s comma list, included), each keyed by
+    /// [`sql_text::dependency_name`], first seen first, each once.
     pub(crate) fn extract_tables(&self, sql: &str) -> Vec<String> {
         let mut tables = Vec::new();
-        self.add_tables(&mut tables, sql);
+        let pattern: &Regex =
+            if sql.is_ascii() && memchr::memchr2(b'"', b'$', sql.as_bytes()).is_none() {
+                &TABLE_PATTERN
+            } else {
+                &sql_text::READ_TABLE_PATTERN
+            };
+        sql_text::for_each_read_relation(pattern, sql, |raw| {
+            Self::push_table(&mut tables, sql_text::relation_dependency(raw));
+        });
         tables
     }
 
-    /// Add the table names `sql` names to `tables`, each once.
-    fn add_tables(&self, tables: &mut Vec<String>, sql: &str) {
-        for table in sql_text::table_names(&TABLE_PATTERN, sql) {
-            Self::add_table(tables, table);
-        }
+    /// Add `table` (as the write pattern captured it) to `tables`, once.
+    fn add_table(tables: &mut Vec<String>, table: &str) {
+        let table_name = table.rsplit('.').next().unwrap_or(table).trim();
+        Self::push_table(tables, sql_text::dependency_name(table_name));
     }
 
-    /// Add `table` (as the pattern captured it) to `tables`, once.
-    fn add_table(tables: &mut Vec<String>, table: &str) {
-        // Remove schema prefix if present (and the whitespace after its
-        // dot), and cut the name to the 63 bytes PostgreSQL keeps of it
-        // (the catalog's name, which writes and decoded changes use).
-        let table_name = table.rsplit('.').next().unwrap_or(table).trim();
-        let table_name = crate::sql_lex::truncated_identifier(table_name).to_lowercase();
-        if !tables.contains(&table_name) {
-            tables.push(table_name);
+    /// Add the dependency key `table` to `tables`, once.
+    fn push_table(tables: &mut Vec<String>, table: String) {
+        if !tables.contains(&table) {
+            tables.push(table);
         }
     }
 

@@ -29,17 +29,29 @@ pub enum ClientStream {
 }
 
 impl ClientStream {
+    /// True when the client stream completed a TLS handshake.
+    pub fn is_tls(&self) -> bool {
+        matches!(self, ClientStream::Tls(_))
+    }
+
     /// The peer certificate subject (DER-encoded leaf), if the client
     /// presented one during an mTLS handshake. Used for identity mapping.
     pub fn peer_cert_present(&self) -> bool {
+        self.peer_leaf_certificate().is_some()
+    }
+
+    /// The DER-encoded leaf certificate rustls verified during the mTLS
+    /// handshake (`[tls] require_client_cert = true`), or `None` on a
+    /// plaintext stream or a TLS stream without client authentication.
+    pub fn peer_leaf_certificate(&self) -> Option<&[u8]> {
         match self {
-            ClientStream::Plain(_) => false,
+            ClientStream::Plain(_) => None,
             ClientStream::Tls(s) => s
                 .get_ref()
                 .1
                 .peer_certificates()
-                .map(|c| !c.is_empty())
-                .unwrap_or(false),
+                .and_then(|certs| certs.first())
+                .map(|c| c.as_ref()),
         }
     }
 }
@@ -159,6 +171,7 @@ mod tests {
             key_path: fixture(key),
             ca_path: None,
             require_client_cert: false,
+            ..Default::default()
         }
     }
 

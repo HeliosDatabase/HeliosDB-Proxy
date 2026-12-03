@@ -7,6 +7,181 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Minor release (`3.2.0`-ready): wires the remaining 3.x data-plane subsystems end to end
+(catalog-backed cache dependency resolution, single-flight miss coalescing, switchover hold
+gate, opt-in `INSERT` batching, JWT/OAuth/API-key/LDAP/mTLS client authentication with
+outbound backend TLS, tenant/cost/priority rate limiting, adaptive circuit breakers,
+slow-query/pattern/intent analytics views, catalog-driven schema and vector routing,
+GraphQL introspection and mutations, causal LSN read-your-writes, transaction-mode
+session-GUC multiplexing, `EXPLAIN (HELIOS)`, MCP branch sandboxes, and `heliosdb-proxy
+check`). Draft release notes: [docs/releases/3.2.0.md](docs/releases/3.2.0.md).
+
+### Added
+
+- **Catalog-backed cache dependency resolution, single-flight coalescing, and
+  extended-protocol L1 (`[cache]`).** With `trust_backend_read_effects = true`,
+  `[cache] dependency_resolution` defaults to `"catalog"`, querying `pg_rewrite`,
+  `pg_depend`, `pg_policy`, and `pg_inherits` per `(node, database, search_path)` scope so
+  cached reads of views, row-level security policies, and partition/inheritance trees
+  invalidate automatically on base-table writes (`dependency_resolution_ttl_secs`,
+  `dependency_resolution_max_entries`; DDL through the proxy invalidates immediately).
+  Backends that cannot answer the catalog query follow
+  `dependency_resolution_unsupported` (`"bypass"` default, `"names"`, or `"refuse"`).
+  `[cache] single_flight = true` (`single_flight_wait_ms`) coalesces concurrent cold misses
+  for the same scoped cache key into one backend fetch. Extended-protocol reads now
+  populate and hit the per-connection L1 tier before shared L2/L3, and `SHOW ALL` settings
+  proofs use buffered wire reads.
+- **Switchover hold gate (`[switchover]`, `GET/POST /api/switchover`) and opt-in `INSERT`
+  batching (`[batch]`).** `[switchover]` holds incoming request-boundary writes (and reads
+  when `hold_reads = true`) during `POST /api/switchover` (`{"action": "hold" |
+  "release"}`), `/api/migration/cutover`, `[auto_promote]`, or optional
+  `auto_hold_on_leader_loss`, releasing waiters with anti-stampede `release_jitter_ms` or
+  failing closed (`53400` above `max_held_requests`, `08006` at `max_hold_ms`) while
+  explicit transactions already in progress continue uninterrupted. `[batch] enabled =
+  true` coalesces concurrent autocommit single-row `INSERT INTO <table> (<cols>) VALUES
+  (...)` statements (without `RETURNING`) on allowlisted `[batch] tables` within `(node,
+  database, user, tenant, settings_digest)`, bounded by `max_rows`, `max_wait_ms`, and
+  `max_bytes`.
+- **Zero-trust client authentication (`[auth]`) and outbound backend TLS (`[tls]`).**
+  `[auth] mode` adds `"jwt"` (`[auth.jwt]` JWKS and static RS256/ES256/HS256 keys),
+  `"oauth"` (`[auth.oauth]` RFC 7662 token introspection), `"api_key"` (`[auth.api_keys]`
+  SHA-256 keys, reloaded live on `SIGHUP`), `"ldap"` (`[auth.ldap]` search-then-bind,
+  `ldap-auth` feature), and `"cert"` (`[auth.cert]` mTLS client X.509 identity), alongside
+  ordered `[[auth.role_map]]`, `role_selection` (`"mapped"` / `"requested"`),
+  `default_role`, `tenant_claim`, `tenant_binding` (`"off"` / `"verify"` /
+  `"from_claim"`), and a SHA-256 verified-credential cache (`cache_ttl_secs`,
+  `cache_max_entries`). `[http_gateway]`, `[graphql_gateway]`, and `[mcp]` gain
+  `use_proxy_auth`, `use_proxy_tls`, `enforce_hba`, and `allow_insecure`. `[tls]` gains
+  `backend_tls_mode = "disable" | "prefer" | "require"` and `backend_ca_path` across
+  PG-wire, health/topology probes, and gateways.
+- **Tenant/cost/priority rate limiting (`[rate_limit]`, `GET /api/rate_limit`), adaptive
+  circuit breakers (`[circuit_breaker]`, `GET/POST /api/circuit`), and query analytics
+  sub-views (`[analytics]`, `GET /api/analytics/{slow,patterns,intents}`).** `[rate_limit]`
+  adds `key_by = "tenant"` (`unknown_tenant_key`), single-pass lexical SQL cost estimation
+  (`cost_estimation`, `[rate_limit.costs]`, `cost_hints = "raise_only"`, `max_cost`),
+  session priority cost multipliers (`[rate_limit.priority]`, `priority_by_user`,
+  `SET helios.priority`), `on_limit = "reject" | "queue" | "throttle"` (`max_wait_ms`,
+  `queue_size`, `throttle_delay_ms`), `window_sub_windows`, `max_buckets`,
+  `[[rate_limit.overrides]]`, live `SIGHUP` reload, and `GET /api/rate_limit` (`?key=...`).
+  `[circuit_breaker]` adds `failure_window_secs`, `half_open_max_probes`,
+  `trip_on_sqlstates`, rolling adaptive thresholds (`adaptive_enabled`, `adaptive_sigma`,
+  `adaptive_*`), `[[circuit_breaker.nodes]]`, live `SIGHUP` reload, and `POST /api/circuit`
+  (`open` / `close` / `reset`). `[analytics]` adds bounded non-blocking ingestion
+  (`queue_capacity`), fingerprint memoization (`fingerprint_cache_size`), sortable
+  `GET /api/analytics?order_by=calls|total_time|avg_time|errors|p99|rows`,
+  `GET /api/analytics/slow` (`[analytics.slow_query]`, `expose_query_text`),
+  `GET /api/analytics/patterns` (`[analytics.patterns]` N+1 and burst alerts),
+  `GET /api/analytics/intents`, and `[analytics.sampling]`.
+- **Catalog-driven schema & vector routing (`[schema_routing]`,
+  `GET/POST /api/schema_routing*`) and GraphQL introspection, mutations & cache
+  (`[graphql_gateway]`).** `[schema_routing]` adds background PostgreSQL catalog discovery
+  (`discover`, `olap_min_rows`, vector column and HNSW/IVFFlat index detection), node
+  capability tags (`[[nodes]] tags = ["analytics", "vector"]`), pgvector distance routing
+  (`<->`, `<#>`, `<=>`, `<+>`, `route_vector`, `/*helios:route=vector*/`,
+  `[routing_hints] vector_fallback`), `[[schema_routing.tables]]`,
+  `[[schema_routing.rules]]`, and `/api/schema_routing` (`/tables`, `POST /analyze`,
+  `POST /refresh`). `[graphql_gateway]` adds live catalog introspection (`introspect`,
+  `__schema` / `__type`, typed scalars, PK/FK relations, `expose_all_columns`),
+  `$variables`, fragments, field aliases, opt-in parameterized `INSERT`/`UPDATE`/`DELETE`
+  mutations (`read_only = false`), shared `[cache]` integration (`cache_enabled`), and
+  `parsed_query_cache_entries`.
+- **Causal LSN read-your-writes, session-GUC transaction multiplexing, `EXPLAIN (HELIOS)`,
+  MCP branch sandboxes, and `heliosdb-proxy check`.** `[lag_routing] causal_lsn = true`
+  tracks primary `primary_lsn` and standby `replay_lsn`, admitting standby reads once
+  `replay_lsn >= min_lsn` (`SET [LOCAL] helios.min_lsn`, `/*helios:min_lsn=...*/`, and
+  optional HMAC-SHA256 `X-Helios-Commit-LSN` / `X-Helios-Min-LSN` gateway headers via
+  `causal_token_secret`). `[pool_mode] multiplex_session_settings = true` matches pooled
+  backends by 256-bit SHA-256 session-GUC digests (including custom two-part RLS GUCs) with
+  0 extra round trips on a digest hit and automatic `SET` replay on mismatch. `EXPLAIN
+  (HELIOS [, FORMAT TEXT|JSON]) <sql>`, `POST /api/route/explain`, and MCP `explain_route`
+  explain routing, hint, cache, and policy decisions without backend execution. `[mcp]
+  branch_tools_enabled = true` (requiring `[[agent_contracts]] allow_branch_tools = true`)
+  exposes per-principal `branch_create`, `branch_list`, `branch_switch`, and `branch_drop`
+  tools. `heliosdb-proxy check -c <path> [--strict] [--json]` validates configurations and
+  referenced files offline.
+- **Expanded `GET /api/stats` (`schema_version` 1) and bundled skills schema gate.**
+  `/api/stats` adds top-level sections `switchover`, `batch`, `circuit_breaker`,
+  `analytics`, `auth`, and `schema_routing`, plus `nodes.items[].{primary_lsn,replay_lsn}`,
+  `cache.{single_flight,dependencies}`, and expanded `rate_limit` counters while keeping
+  `schema_version = 1` strictly additive. Embedded `.claude/skills/**` are updated for 3.2
+  and gated by an automated `ProxyConfig` TOML schema test.
+- **Universal PostgreSQL-wire & multi-engine compatibility.** Adds PG 18 Protocol v3.2
+  negotiation (`[pool] backend_protocol_version`, `NegotiateProtocolVersion` `'v'`, 4–256B
+  variable `CancelKeyData`, automatic v3.0 downgrade on `0A000`, `GSSENCRequest` `'N'`
+  decline, `uuidv7()`/`uuidv4()` cache-volatility detection, case-insensitive `options`
+  canonicalization), per-node outbound TLS SNI (`[[nodes]] tls_sni`), multi-writer routing
+  (`[topology] multi_writer`, `[load_balancer] write_strategy`,
+  `multi_writer`/`coordinator`/`router` roles, Admin `/topology` `writers`), HeliosDB
+  Nano/Lite `hdb_*` capture with client suppression (`[pool] forward_hdb_params = false`),
+  circuit-breaker-exempt `HD001`–`HD003` shard error tracking, and abandoned mid-transaction
+  `ROLLBACK` cleanup on HeliosDB-Lite, `DISCARD ALL` → `RESET ALL; DEALLOCATE ALL` reset
+  fallback on `0A000`/`42601`/`XX000`, universal 2–8 column `SHOW ALL` scoping (including
+  non-text trailing metadata columns), `COMMIT <n>` replay completion-tag recognition for
+  CrateDB, `00000` unsupported-SQLSTATE tolerance for QuestDB, CockroachDB (`SERIALIZABLE`,
+  `SET CLUSTER`, `USE <db>`, `AS OF SYSTEM TIME`, stats-free and 64-bit OID catalog
+  discovery), YugabyteDB/Citus/Aurora (`pg_last_xact_replay_timestamp()` lag fallback and LSN
+  suppression), and Neon/PgBouncer/Supavisor compatibility, verified across all 13 live
+  engines by `tests/integration/engine_compat_matrix.py`.
+
+### Changed
+
+- **`GET /metrics/prometheus` returns raw `text/plain; version=0.0.4; charset=utf-8` by
+  default.** Prometheus and OpenMetrics scrapers can now scrape `/metrics/prometheus`
+  directly; pass `?format=json` (`GET /metrics/prometheus?format=json`) for the legacy
+  `{"text": "..."}` JSON wrapper.
+- **`[cache] dependency_resolution` defaults to `"catalog"` when
+  `trust_backend_read_effects = true`** (`"off"` otherwise), with
+  `dependency_resolution_unsupported = "bypass"`.
+- **`[pool_mode] multiplex_session_settings` and `[lag_routing] causal_lsn` default to
+  `true`.**
+
+### Security
+
+- **Identity-provider and gateway guards.** Identity `[auth]` modes (`jwt`, `oauth`,
+  `api_key`, `ldap`) require client TLS by default (`require_tls = true`;
+  `allow_loopback_plaintext = false`), reject JWT `"alg": "none"`, escape LDAP user filter
+  inputs per RFC 4515, cache only positive SHA-256 credential digests bounded by token
+  `exp`, and enforce authentication on non-loopback `[http_gateway]`, `[graphql_gateway]`,
+  and `[mcp]` listeners unless `allow_insecure = true`.
+- **Query redaction, mutation guards, and signed causal tokens.** `[analytics]
+  expose_query_text` defaults to `false` (slow-query ring buffers store normalized SQL
+  fingerprints without literals), GraphQL `update_*` and `delete_*` mutations require a
+  non-empty `where` filter, and `[lag_routing] causal_token_secret` HMAC-authenticates
+  `X-Helios-Commit-LSN` / `X-Helios-Min-LSN` headers.
+
+### Fixed
+
+- Bounded `[rate_limit]` sliding windows via ring-buffer sub-windows (`window_sub_windows`)
+  and `max_buckets` overflow accounting so high-cardinality keys cannot grow memory without
+  bound.
+- Corrected default comments and removed stale keys across `config/proxy.example.toml`,
+  `config/proxy.full.toml`, and embedded `.claude/skills/**`, backed by exhaustive
+  `capabilities::manifest` and TOML schema tests.
+
+### Upgrade notes
+
+- **`GET /metrics/prometheus` content type.** Callers that parsed `/metrics/prometheus` as
+  `{"text": "..."}` JSON should switch to `/metrics/prometheus?format=json` or parse the
+  standard Prometheus exposition text directly.
+- **Catalog dependency resolution with `trust_backend_read_effects = true`.** On backends
+  that do not implement PostgreSQL's `pg_rewrite` / `pg_policy` / `pg_inherits` catalogs
+  (for example HeliosDB-Nano), relation reads now default to `dependency_resolution_unsupported
+  = "bypass"` (executing natively without caching); set `dependency_resolution = "off"` or
+  `dependency_resolution_unsupported = "names"` to keep SQL-name-only invalidation there.
+- **Non-loopback gateway listeners.** `[http_gateway]`, `[graphql_gateway]`, and `[mcp]`
+  bound to non-loopback addresses now require `auth_token`, `[[mcp.principals]]`,
+  `use_proxy_auth = true`, or an explicit `allow_insecure = true`.
+
+### Library API
+
+Additive minor-release extensions: configuration structs (`ProxyConfig`, `PoolModeConfig`,
+`SwitchoverToml`, `BatchToml`, `NodeConfig`, `TlsConfig`, `CacheToml`, `LagRoutingToml`,
+`RoutingHintsToml`, `RateLimitToml`, `CircuitBreakerToml`, `AnalyticsToml`,
+`SchemaRoutingToml`, `AuthConfig`, `HttpGatewayConfig`, `GraphqlGatewayConfig`,
+`McpConfig`, `AgentContract`) gain public fields (struct literals without
+`..Default::default()` must supply them), alongside new modules `check_cli` and
+`lsn`. `GET /api/stats` remains `schema_version = 1` with additive fields and sections.
+
 ## [3.1.0] - 2026-11-26
 
 Minor release: the `[pool]` / `[pool_mode]` keys act, and tenants get schema, database or

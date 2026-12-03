@@ -3,25 +3,31 @@
 //! Implements the token bucket algorithm for rate limiting.
 //! Allows burst traffic while enforcing sustained rate limits.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+/// Fixed-point scale of the token count: a bucket counts thousandths of a
+/// token, so a request may be charged a fraction of one (a high-priority
+/// request is charged less than a normal one).
+pub const MILLI: u64 = 1000;
+
 /// Token bucket rate limiter
 ///
 /// The token bucket allows for burst traffic up to the bucket capacity,
-/// while enforcing a sustained rate over time.
+/// while enforcing a sustained rate over time. Capacity and rate can be
+/// changed while the bucket is in use ([`TokenBucket::reconfigure`]).
 #[derive(Debug)]
 pub struct TokenBucket {
     /// Maximum tokens (burst capacity)
-    capacity: u32,
+    capacity: AtomicU32,
 
-    /// Current token count (stored as fixed-point: tokens * 1000)
+    /// Current token count (stored as fixed-point: tokens * [`MILLI`])
     tokens: AtomicU64,
 
-    /// Refill rate (tokens per second)
-    refill_rate: f64,
+    /// Refill rate (tokens per second), the bits of an `f64`.
+    refill_rate: AtomicU64,
 
     /// Last refill timestamp (nanoseconds since epoch)
     last_refill: AtomicU64,
@@ -42,9 +48,9 @@ impl TokenBucket {
     pub fn new(capacity: u32, refill_rate: f64) -> Self {
         let epoch = Instant::now();
         Self {
-            capacity,
-            tokens: AtomicU64::new((capacity as u64) * 1000), // Start full
-            refill_rate,
+            capacity: AtomicU32::new(capacity),
+            tokens: AtomicU64::new(u64::from(capacity) * MILLI), // Start full
+            refill_rate: AtomicU64::new(refill_rate.to_bits()),
             last_refill: AtomicU64::new(0),
             epoch,
             refill_lock: Mutex::new(()),
@@ -60,16 +66,20 @@ impl TokenBucket {
     ///
     /// Returns Ok(()) if tokens were acquired, Err with retry info if not.
     pub fn try_acquire(&self, tokens: u32) -> Result<(), TokenBucketExceeded> {
+        self.try_acquire_milli(u64::from(tokens) * MILLI)
+    }
+
+    /// Try to acquire `milli` thousandths of a token.
+    pub fn try_acquire_milli(&self, milli: u64) -> Result<(), TokenBucketExceeded> {
         self.refill();
 
-        let tokens_needed = (tokens as u64) * 1000;
         let mut current = self.tokens.load(Ordering::Acquire);
 
         loop {
-            if current >= tokens_needed {
+            if current >= milli {
                 match self.tokens.compare_exchange_weak(
                     current,
-                    current - tokens_needed,
+                    current - milli,
                     Ordering::Release,
                     Ordering::Relaxed,
                 ) {
@@ -78,9 +88,9 @@ impl TokenBucket {
                 }
             } else {
                 return Err(TokenBucketExceeded {
-                    retry_after: self.time_until_available(tokens),
-                    current_tokens: (current / 1000) as u32,
-                    requested_tokens: tokens,
+                    retry_after: self.time_until_available_milli(milli),
+                    current_tokens: (current / MILLI) as u32,
+                    requested_tokens: u32::try_from(milli.div_ceil(MILLI)).unwrap_or(u32::MAX),
                 });
             }
         }
@@ -112,12 +122,16 @@ impl TokenBucket {
 
     /// Return tokens to the bucket (e.g., if operation was cancelled)
     pub fn return_tokens(&self, tokens: u32) {
-        let tokens_to_add = (tokens as u64) * 1000;
-        let max = (self.capacity as u64) * 1000;
+        self.return_milli(u64::from(tokens) * MILLI);
+    }
+
+    /// Return `milli` thousandths of a token (never above the capacity).
+    pub fn return_milli(&self, milli: u64) {
+        let max = u64::from(self.capacity()) * MILLI;
 
         let mut current = self.tokens.load(Ordering::Acquire);
         loop {
-            let new_value = (current + tokens_to_add).min(max);
+            let new_value = (current + milli).min(max);
             match self.tokens.compare_exchange_weak(
                 current,
                 new_value,
@@ -130,11 +144,19 @@ impl TokenBucket {
         }
     }
 
+    fn now_nanos(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
     /// Refill tokens based on elapsed time
     fn refill(&self) {
         let _lock = self.refill_lock.lock();
+        self.refill_locked();
+    }
 
-        let now_nanos = self.epoch.elapsed().as_nanos() as u64;
+    /// [`Self::refill`] with `refill_lock` held.
+    fn refill_locked(&self) {
+        let now_nanos = self.now_nanos();
         let last = self.last_refill.load(Ordering::Acquire);
 
         if now_nanos <= last {
@@ -142,10 +164,10 @@ impl TokenBucket {
         }
 
         let elapsed_secs = (now_nanos - last) as f64 / 1_000_000_000.0;
-        let new_tokens = (elapsed_secs * self.refill_rate * 1000.0) as u64;
+        let new_tokens = (elapsed_secs * self.refill_rate() * MILLI as f64) as u64;
 
         if new_tokens > 0 {
-            let max = (self.capacity as u64) * 1000;
+            let max = u64::from(self.capacity()) * MILLI;
 
             // Add the refill with a compare-exchange loop, never a plain
             // store: `refill_lock` serializes refills against each other, but
@@ -172,32 +194,41 @@ impl TokenBucket {
         }
     }
 
-    /// Calculate time until requested tokens are available
-    fn time_until_available(&self, tokens: u32) -> Duration {
-        let current = self.tokens.load(Ordering::Relaxed) / 1000;
-        let needed = (tokens as u64).saturating_sub(current);
+    /// Calculate time until `milli` thousandths of a token are available
+    fn time_until_available_milli(&self, milli: u64) -> Duration {
+        let current = self.tokens.load(Ordering::Relaxed);
+        let needed = milli.saturating_sub(current);
 
         if needed == 0 {
-            Duration::ZERO
-        } else {
-            Duration::from_secs_f64(needed as f64 / self.refill_rate)
+            return Duration::ZERO;
         }
+        let rate = self.refill_rate();
+        if rate <= 0.0 || !rate.is_finite() {
+            return Duration::MAX;
+        }
+        Duration::from_secs_f64(needed as f64 / MILLI as f64 / rate)
     }
 
     /// Get current token count
     pub fn current_tokens(&self) -> u32 {
         self.refill();
-        (self.tokens.load(Ordering::Relaxed) / 1000) as u32
+        (self.tokens.load(Ordering::Relaxed) / MILLI) as u32
+    }
+
+    /// Current token count in thousandths of a token.
+    pub fn current_milli(&self) -> u64 {
+        self.refill();
+        self.tokens.load(Ordering::Relaxed)
     }
 
     /// Get capacity
     pub fn capacity(&self) -> u32 {
-        self.capacity
+        self.capacity.load(Ordering::Relaxed)
     }
 
     /// Get refill rate (tokens per second)
     pub fn refill_rate(&self) -> f64 {
-        self.refill_rate
+        f64::from_bits(self.refill_rate.load(Ordering::Relaxed))
     }
 
     /// Check if bucket is empty
@@ -207,45 +238,67 @@ impl TokenBucket {
 
     /// Check if bucket is full
     pub fn is_full(&self) -> bool {
-        self.current_tokens() >= self.capacity
+        self.current_milli() >= u64::from(self.capacity()) * MILLI
     }
 
     /// Get fill percentage (0.0 - 1.0)
     pub fn fill_ratio(&self) -> f64 {
-        self.current_tokens() as f64 / self.capacity as f64
+        let capacity = self.capacity();
+        if capacity == 0 {
+            return 0.0;
+        }
+        self.current_tokens() as f64 / capacity as f64
     }
 
     /// Reset bucket to full capacity
     pub fn reset(&self) {
         self.tokens
-            .store((self.capacity as u64) * 1000, Ordering::Release);
-        self.last_refill
-            .store(self.epoch.elapsed().as_nanos() as u64, Ordering::Release);
+            .store(u64::from(self.capacity()) * MILLI, Ordering::Release);
+        self.last_refill.store(self.now_nanos(), Ordering::Release);
+    }
+
+    /// Apply a new capacity and refill rate to a bucket in use. Tokens
+    /// accrued so far are credited at the old rate first; tokens above a
+    /// lowered capacity are dropped, and a raised capacity fills up at the
+    /// new rate (no tokens are handed out by the change itself).
+    pub fn reconfigure(&self, capacity: u32, refill_rate: f64) {
+        let _lock = self.refill_lock.lock();
+        self.refill_locked();
+        self.refill_rate
+            .store(refill_rate.to_bits(), Ordering::Relaxed);
+        self.capacity.store(capacity, Ordering::Relaxed);
+        let max = u64::from(capacity) * MILLI;
+        let mut current = self.tokens.load(Ordering::Acquire);
+        while current > max {
+            match self.tokens.compare_exchange_weak(
+                current,
+                max,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Update capacity (for dynamic limits)
     pub fn set_capacity(&mut self, capacity: u32) {
-        self.capacity = capacity;
-        // Cap current tokens to new capacity
-        let current = self.tokens.load(Ordering::Acquire);
-        let max = (capacity as u64) * 1000;
-        if current > max {
-            self.tokens.store(max, Ordering::Release);
-        }
+        self.reconfigure(capacity, self.refill_rate());
     }
 
     /// Update refill rate (for dynamic limits)
     pub fn set_refill_rate(&mut self, rate: f64) {
-        self.refill_rate = rate;
+        self.reconfigure(self.capacity(), rate);
     }
 }
 
 impl Clone for TokenBucket {
     fn clone(&self) -> Self {
         Self {
-            capacity: self.capacity,
+            capacity: AtomicU32::new(self.capacity()),
             tokens: AtomicU64::new(self.tokens.load(Ordering::Relaxed)),
-            refill_rate: self.refill_rate,
+            refill_rate: AtomicU64::new(self.refill_rate.load(Ordering::Relaxed)),
             last_refill: AtomicU64::new(self.last_refill.load(Ordering::Relaxed)),
             epoch: self.epoch,
             refill_lock: Mutex::new(()),
@@ -451,19 +504,6 @@ mod tests {
 
     /// Regression test for the O4 review finding: `refill` must fold new
     /// tokens in with a compare-exchange loop, not a load/store.
-    ///
-    /// `refill_lock` only serializes refills against each other; it does NOT
-    /// exclude a concurrent `try_acquire` decrement. With a plain store, a
-    /// decrement that lands between the refill's load and its store is
-    /// silently overwritten — the spent tokens are handed back and the bucket
-    /// admits more than `capacity + refill_rate * elapsed` ever allows.
-    ///
-    /// The shape below maximizes the number of decrements per refill store (a
-    /// large burst drained by many threads, refilling slowly), so the leak is
-    /// visible against a hard accounting bound: on the pre-fix load/store this
-    /// reliably grants ~5-30 tokens past the bound, while the fixed code can
-    /// never reach it (each refill adds at most `elapsed_since_last * rate`,
-    /// truncated, and is clamped to capacity).
     #[test]
     fn test_concurrent_acquire_never_exceeds_capacity_plus_refill() {
         use std::sync::Arc;
@@ -474,8 +514,6 @@ mod tests {
         const REFILL_PER_SEC: f64 = 10.0;
         let test_duration = Duration::from_millis(200);
 
-        // Started before the bucket exists, so `elapsed` below can never
-        // under-count the bucket's own epoch-relative refill window.
         let start = Instant::now();
         let bucket = Arc::new(TokenBucket::new(CAPACITY, REFILL_PER_SEC));
         let granted = Arc::new(AtomicU64::new(0));
@@ -517,5 +555,38 @@ mod tests {
         let bucket2 = bucket1.clone();
         assert_eq!(bucket2.capacity(), 100);
         assert_eq!(bucket2.current_tokens(), 50);
+    }
+
+    /// A live bucket takes a new rate and capacity: a lowered capacity
+    /// drops the tokens above it, a raised rate refills faster.
+    #[test]
+    fn reconfigure_resizes_a_bucket_in_use() {
+        let mut bucket = TokenBucket::new(100, 1.0);
+        assert!(bucket.try_acquire(10).is_ok());
+        bucket.reconfigure(20, 100.0);
+        assert_eq!(bucket.capacity(), 20);
+        assert_eq!(bucket.current_tokens(), 20, "clamped to the new capacity");
+        assert!(bucket.try_acquire(20).is_ok());
+        assert!(bucket.try_acquire(1).is_err());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(bucket.current_tokens() >= 3, "refills at the new rate");
+        bucket.set_capacity(5);
+        assert_eq!(bucket.current_tokens(), 5);
+        bucket.set_refill_rate(2.0);
+        assert_eq!(bucket.refill_rate(), 2.0);
+    }
+
+    /// Fractions of a token: four quarter-token requests spend one token.
+    #[test]
+    fn milli_tokens_charge_fractions() {
+        let bucket = TokenBucket::new(1, 0.001);
+        for _ in 0..4 {
+            assert!(bucket.try_acquire_milli(250).is_ok());
+        }
+        let refused = bucket.try_acquire_milli(250).unwrap_err();
+        assert_eq!(refused.requested_tokens, 1);
+        assert!(refused.retry_after > Duration::from_secs(1));
+        bucket.return_milli(500);
+        assert_eq!(bucket.current_milli() / 250, 2);
     }
 }

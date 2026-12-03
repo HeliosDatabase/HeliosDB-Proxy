@@ -61,7 +61,6 @@ import pathlib
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 import uuid
@@ -276,9 +275,10 @@ def psql_rr_pw(name, address, *sqls):
 
 
 def metric(admin, name):
-    """A counter from /metrics/prometheus (the exposition text is in its JSON `text` field)."""
+    """A counter from /metrics/prometheus (raw text/plain exposition or ?format=json)."""
     with urllib.request.urlopen(f"http://127.0.0.1:{admin}/metrics/prometheus", timeout=5) as resp:
-        text = json.loads(resp.read())["text"]
+        raw = resp.read().decode("utf-8", errors="replace")
+    text = json.loads(raw)["text"] if raw.lstrip().startswith("{") else raw
     for line in text.splitlines():
         if line.startswith(name + " "):
             return float(line.split()[1])
@@ -378,8 +378,7 @@ def main():
         tr08.pg_query("SELECT pg_reload_conf()")
         for case, lb, standby_extra, run in cases:
             report = {"case": case}
-            with tempfile.TemporaryDirectory(prefix="proxy-reads-") as temp:
-                temp = pathlib.Path(temp)
+            with wire.private_tempdir() as temp:
                 proc, log, address, admin = start_proxy(args.binary, temp, tr08.PG_ADDRESS[1], lb,
                                                         standby_extra)
                 try:

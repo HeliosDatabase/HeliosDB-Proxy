@@ -65,7 +65,7 @@ def main():
     parser.add_argument("--output", required=True, type=pathlib.Path)
     args = parser.parse_args()
     binary, out = args.binary.resolve(), args.output.resolve()
-    out.mkdir(parents=True, exist_ok=False)
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
     name = "proxy-copy-stall-" + secrets.token_hex(12)
     pgport, px, admin = wire.port(), wire.port(), wire.port()
     assert len({pgport, px, admin}) == 3, "port allocation collided"

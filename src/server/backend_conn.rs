@@ -89,6 +89,49 @@ impl ReadRouting<'_> {
         }
     }
 
+    /// Causal LSN-aware variant of [`Self::route`] (`D1` / `PX-S02`).
+    ///
+    /// When `[lag_routing] causal_lsn = true` and `session` carries a causal
+    /// LSN watermark (`required_min_lsn` or `query_min_lsn`) with standby LSN
+    /// telemetry available (or an explicit client watermark), offloads safe
+    /// reads immediately to standbys whose `replay_lsn >= min_lsn` even before
+    /// `read_your_writes` elapses; if no standby has caught up,
+    /// `choose_target_node` falls back to the primary. When LSNs are unknown,
+    /// preserves [`Self::route`]'s exact time-window behavior.
+    pub(super) fn route_causal(
+        &self,
+        session: &ClientSession,
+        state: &ServerState,
+        config: &ProxyConfig,
+        standby_hint: bool,
+        standby_safe: impl FnOnce() -> bool,
+    ) -> ReadRoute {
+        let (min_lsn, explicit_lsn) = ProxyServer::effective_session_min_lsn(session, config);
+        if min_lsn > 0 && (explicit_lsn || ProxyServer::any_standby_has_lsn(state, config)) {
+            if !self.offload_on
+                || session
+                    .in_transaction
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return ReadRoute::Stay;
+            }
+            if !self.may_offload {
+                return ReadRoute::Home;
+            }
+            let safe = standby_safe();
+            if !safe {
+                self.note_write(session);
+                ProxyServer::note_write_lsn(session, state, config);
+            }
+            return if standby_hint || safe {
+                ReadRoute::Offload
+            } else {
+                ReadRoute::Home
+            };
+        }
+        self.route(session, standby_hint, standby_safe)
+    }
+
     /// Note a write (or `SET`, or transaction control) the session sent, for
     /// read-your-writes. Only while reads are offloaded.
     pub(super) fn note_write(&self, session: &ClientSession) {
@@ -227,22 +270,35 @@ impl ProxyServer {
     ) -> Result<(String, bool)> {
         // After a migration cutover, every request stays on the promoted
         // target — never route back to the former primary.
-        if let Some(t) = state.cutover.load_full().as_ref() {
-            return Ok((t.addr.clone(), false));
+        if let Some(addr) = state
+            .cutover
+            .load()
+            .as_ref()
+            .as_ref()
+            .map(|t| t.addr.clone())
+        {
+            return Ok((addr, false));
         }
 
         // Read-your-writes: within the window after a write, a read is pinned to
         // the primary (overriding the reuse-of-a-standby path) so the client
-        // observes its own writes despite replica lag.
+        // observes its own writes despite replica lag — unless causal LSN
+        // tracking (`PX-S02`) has standby WAL replay telemetry, in which case
+        // standby selection filters directly by `replay_lsn >= min_lsn`.
         #[cfg(feature = "lag-routing")]
         if !is_write && forced_target.is_none() && config.lag_routing.enabled {
-            let last_write = *session.last_write_at.read().await;
-            if Self::ryw_pins_primary(last_write, config.lag_routing.ryw_window_ms) {
-                tracing::debug!(target: "helios::routing", "read-your-writes: pinning read to primary");
-                return Ok((
-                    Self::select_primary_with_timeout(session, state, config).await?,
-                    false,
-                ));
+            let (min_lsn, explicit_lsn) = Self::effective_session_min_lsn(session, config);
+            let causal_active =
+                min_lsn > 0 && (explicit_lsn || Self::any_standby_has_lsn(state, config));
+            if !causal_active {
+                let last_write = *session.last_write_at.read().await;
+                if Self::ryw_pins_primary(last_write, config.lag_routing.ryw_window_ms) {
+                    tracing::debug!(target: "helios::routing", "read-your-writes: pinning read to primary");
+                    return Ok((
+                        Self::select_primary_with_timeout(session, state, config).await?,
+                        false,
+                    ));
+                }
             }
         }
 
@@ -259,7 +315,7 @@ impl ProxyServer {
         let healthy = |addr: &str| {
             state
                 .health
-                .load_full()
+                .load()
                 .get(addr)
                 .map(|h| h.healthy)
                 .unwrap_or(false)
@@ -273,8 +329,14 @@ impl ProxyServer {
                     let login = Self::refusable_login(state, session).await;
                     let sticky = session.read_node.lock().clone();
                     if let Some(prev) = sticky {
-                        if Self::still_read_target(state, config, &prev, sync_only, login.as_ref())
-                        {
+                        if Self::keep_sticky_standby_for(
+                            session,
+                            state,
+                            config,
+                            &prev,
+                            sync_only,
+                            login.as_ref(),
+                        ) {
                             *session.current_node.write().await = Some(prev.clone());
                             return Ok((prev, true));
                         }
@@ -319,7 +381,24 @@ impl ProxyServer {
             } else if is_write {
                 !Self::is_write_target(state, config, current)
             } else {
-                false
+                let (min_lsn, explicit_lsn) = Self::effective_session_min_lsn(session, config);
+                if min_lsn > 0 && !Self::is_write_target(state, config, current) {
+                    let cluster_has_lsn = Self::any_standby_has_lsn(state, config);
+                    let replay = if state.authoritative_topology {
+                        state
+                            .routing
+                            .load()
+                            .replicas
+                            .iter()
+                            .find(|r| r.address == current)
+                            .and_then(|r| r.replay_lsn)
+                    } else {
+                        state.health.load().get(current).and_then(|h| h.replay_lsn)
+                    };
+                    !Self::standby_satisfies_min_lsn(replay, min_lsn, explicit_lsn, cluster_has_lsn)
+                } else {
+                    false
+                }
             }
         } else {
             true
@@ -466,6 +545,9 @@ impl ProxyServer {
             return None;
         }
         let home = home.filter(|h| conns.contains_key(*h))?;
+        if config.is_multi_writer() {
+            return (!ProxyServer::is_write_target(state, config, home)).then(|| home.to_string());
+        }
         let leader = Self::home_node(state, config)?;
         (leader != home).then(|| home.to_string())
     }
@@ -581,6 +663,24 @@ impl ProxyServer {
         // clean for this (same-identity) client. A retry after a stale
         // unprobed lease dials fresh instead (`fresh_dial`).
         #[cfg(feature = "pool-modes")]
+        let (wanted_digest, wanted_gucs, wanted_role, multiplex_gucs): (
+            [u8; 32],
+            Option<Arc<[String]>>,
+            bool,
+            bool,
+        ) = if config.pool_mode.multiplex_session_settings {
+            let snap = session.guc_snapshot.lock();
+            (
+                snap.guc_digest,
+                Some(snap.gucs.clone()),
+                snap.has_role,
+                snap.valid,
+            )
+        } else {
+            ([0; 32], None, false, false)
+        };
+
+        #[cfg(feature = "pool-modes")]
         if let Some(pool) = state.backend_pool.as_ref() {
             let fresh = session.fresh_dial.load(Ordering::Relaxed)
                 && session.fresh_dial.swap(false, Ordering::Relaxed);
@@ -591,7 +691,15 @@ impl ProxyServer {
                     probe,
                     max_lifetime: config.pool_max_lifetime(),
                 };
-                if let Some(conn) = pool.checkout_conn_with(&key, lease) {
+                loop {
+                    let checked_out = if multiplex_gucs {
+                        pool.checkout_backend_matching(&key, lease, wanted_digest)
+                    } else {
+                        pool.checkout_backend_with(&key, lease)
+                    };
+                    let Some(conn) = checked_out else {
+                        break;
+                    };
                     tracing::debug!(
                         target: "helios::pool",
                         node = %target,
@@ -601,13 +709,88 @@ impl ProxyServer {
                     if let Some(tenant_pool) = plan.and_then(|p| p.pool()) {
                         tenant_pool.note_checkout();
                     }
+                    let parked_digest = conn.settings.guc_digest;
+                    let parked_role = conn.settings.guc_role;
                     #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
                     let settings = conn.settings;
                     let mut bc = BackendConn::leased(conn, !probe);
                     #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
                     Self::adopt_parked_settings(&mut bc, settings, session).await;
+
+                    let exact_guc_match = parked_digest == wanted_digest
+                        && (wanted_digest == [0; 32] || multiplex_gucs);
+                    if !exact_guc_match {
+                        let (wt, rt, mf) = (
+                            state.limits.backend_write_timeout,
+                            state.limits.backend_read_timeout,
+                            state.limits.max_backend_frame_bytes,
+                        );
+                        let was_unprobed = bc.unprobed;
+                        let guc_sync = async {
+                            if parked_digest != [0; 32] {
+                                Self::tr_reset_mirrored(&mut bc.stream, parked_role, wt, rt, mf)
+                                    .await?;
+                            }
+                            if multiplex_gucs {
+                                if let Some(gucs) = wanted_gucs.as_deref().filter(|g| !g.is_empty())
+                                {
+                                    Self::tr_restore_session_state(
+                                        &mut bc.stream,
+                                        gucs,
+                                        wt,
+                                        rt,
+                                        mf,
+                                    )
+                                    .await?;
+                                }
+                            }
+                            Ok::<(), ProxyError>(())
+                        }
+                        .await;
+                        match guc_sync {
+                            Ok(()) => {
+                                bc.unnamed_destroyed();
+                                bc.unprobed = false;
+                                if multiplex_gucs {
+                                    bc.applied_guc_digest = wanted_digest;
+                                    bc.applied_guc_role = wanted_role;
+                                    #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                                    {
+                                        bc.settings_baseline = wanted_digest == [0; 32];
+                                    }
+                                } else {
+                                    bc.applied_guc_digest = [0; 32];
+                                    bc.applied_guc_role = false;
+                                }
+                            }
+                            Err(e)
+                                if was_unprobed
+                                    && matches!(
+                                        e,
+                                        ProxyError::Network(_) | ProxyError::Connection(_)
+                                    ) =>
+                            {
+                                pool.note_stale_evicted();
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+
                     if let Some(set) = plan.and_then(|p| p.set_on_acquire()) {
                         Self::apply_search_path(&mut bc, &set, state).await?;
+                        if multiplex_gucs {
+                            if let Some(gucs) = wanted_gucs.as_deref().filter(|g| !g.is_empty()) {
+                                let (wt, rt, mf) = (
+                                    state.limits.backend_write_timeout,
+                                    state.limits.backend_read_timeout,
+                                    state.limits.max_backend_frame_bytes,
+                                );
+                                Self::tr_restore_session_state(&mut bc.stream, gucs, wt, rt, mf)
+                                    .await?;
+                                bc.unnamed_destroyed();
+                            }
+                        }
                     }
                     conns.insert(target.to_string(), bc);
                     return Ok(());
@@ -652,6 +835,20 @@ impl ProxyServer {
         if let Some(set) = session.tenant.get().and_then(|p| p.set_on_acquire()) {
             Self::apply_search_path(&mut bc, &set, state).await?;
         }
+        #[cfg(feature = "pool-modes")]
+        if state.backend_pool.is_some() && multiplex_gucs {
+            if let Some(gucs) = wanted_gucs.as_deref().filter(|g| !g.is_empty()) {
+                let (wt, rt, mf) = (
+                    state.limits.backend_write_timeout,
+                    state.limits.backend_read_timeout,
+                    state.limits.max_backend_frame_bytes,
+                );
+                Self::tr_restore_session_state(&mut bc.stream, gucs, wt, rt, mf).await?;
+                bc.unnamed_destroyed();
+                bc.applied_guc_digest = wanted_digest;
+                bc.applied_guc_role = wanted_role;
+            }
+        }
         conns.insert(target.to_string(), bc);
         Ok(())
     }
@@ -684,6 +881,7 @@ impl ProxyServer {
         #[cfg(feature = "pool-modes")]
         {
             bc.dirty = true;
+            bc.non_guc_dirty = true;
         }
         Ok(())
     }
@@ -800,16 +998,7 @@ impl ProxyServer {
         let seed = session.id.as_u128() as u64;
         let mut attempt: u32 = 0;
         let (backend, hot_standby, backend_key) = loop {
-            let mut backend =
-                tokio::time::timeout(config.pool.acquire_timeout(), TcpStream::connect(target))
-                    .await
-                    .map_err(|_| {
-                        ProxyError::Connection(format!("Connection timeout to {}", target))
-                    })?
-                    .map_err(|e| {
-                        ProxyError::Connection(format!("Failed to connect to {}: {}", target, e))
-                    })?;
-            let _ = backend.set_nodelay(true);
+            let mut backend = Self::connect_backend_stream(target, config, state).await?;
             backend
                 .write_all(&startup)
                 .await
@@ -824,10 +1013,11 @@ impl ProxyServer {
             {
                 Ok(frames) => {
                     Self::note_backend_startup(state, target, &frames);
+                    Self::note_session_backend_startup(session, &frames);
                     break (
                         backend,
                         Self::reports_hot_standby(&frames),
-                        Self::backend_key_data(&frames),
+                        Self::backend_cancel_key_data(&frames),
                     );
                 }
                 Err(ProxyError::PoolExhausted(msg)) => {
@@ -904,22 +1094,28 @@ impl ProxyServer {
         false
     }
 
-    /// The BackendKeyData (process id, secret key) in a backend's startup
-    /// frames (as `complete_backend_auth` returns them), if it sent one.
-    pub(super) fn backend_key_data(frames: &[u8]) -> Option<(u32, u32)> {
+    /// The full `BackendKeyData` (`pid` + v3.0 4-byte or v3.2 variable-length secret)
+    /// in a backend's startup frames.
+    pub(super) fn backend_cancel_key_data(frames: &[u8]) -> Option<crate::protocol::CancelKeyData> {
         let mut at = 0;
         while let Some(head) = frames.get(at..at + 5) {
             let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
             let body = frames.get(at + 5..at + 1 + len)?;
-            if head[0] == b'K' && body.len() >= 8 {
-                return Some((
-                    u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
-                    u32::from_be_bytes([body[4], body[5], body[6], body[7]]),
-                ));
+            if head[0] == b'K' {
+                if let Some(parsed) = crate::protocol::CancelKeyData::parse_backend_key_data(body) {
+                    return Some(parsed);
+                }
             }
             at += 1 + len;
         }
         None
+    }
+
+    /// The legacy 4-byte BackendKeyData (process id, secret key) in a backend's
+    /// startup frames (as `complete_backend_auth` returns them), if it sent one.
+    #[allow(dead_code)]
+    pub(super) fn backend_key_data(frames: &[u8]) -> Option<(u32, u32)> {
+        Self::backend_cancel_key_data(frames).and_then(|k| k.as_legacy())
     }
 
     /// Whether the backend behind `bc` may still be running what the proxy
@@ -927,7 +1123,7 @@ impl ProxyServer {
     /// session (exited, or was killed) closed or reset the socket; one that
     /// is still executing, waiting on a lock, or unreachable without a reset
     /// looks open. Reads at most one byte, so only on a socket being dropped.
-    pub(super) fn backend_may_be_running(bc: &BackendConn) -> bool {
+    pub(super) fn backend_may_be_running(bc: &mut BackendConn) -> bool {
         let mut probe = [0u8; 1];
         match bc.stream.try_read(&mut probe) {
             Ok(0) => false,
@@ -997,50 +1193,148 @@ impl ProxyServer {
     /// fault path (failover, re-execution) or its next message never waits
     /// for a backend host that does not answer, as before the cancel existed.
     pub(super) async fn cancel_abandoned(
-        bc: BackendConn,
+        mut bc: BackendConn,
         node: &str,
         session: &ClientSession,
         state: &ServerState,
     ) {
-        let Some((pid, key)) = bc.backend_key else {
+        let Some(key) = bc.backend_key.clone() else {
             return;
         };
-        if !Self::backend_may_be_running(&bc) {
+        if !Self::backend_may_be_running(&mut bc) {
             return;
         }
         let timeout = state.limits.backend_cancel_timeout;
         if session.tenant_query_capped() {
-            Self::cancel_then_close(bc, node, (pid, key), timeout).await;
+            Self::cancel_then_close(bc, node, key, timeout).await;
         } else {
             let node = node.to_string();
             tokio::spawn(async move {
-                Self::cancel_then_close(bc, &node, (pid, key), timeout).await;
+                Self::cancel_then_close(bc, &node, key, timeout).await;
             });
         }
     }
 
-    /// Send `bc`'s backend the CancelRequest for `(pid, key)`, then close
-    /// `bc` (dropped here). The request goes to the address `bc` is open to:
-    /// the key names a process of that server alone, and `node` is resolved
-    /// afresh on every dial, so a name with several addresses, or one that
-    /// changed since `bc` connected, can lead to another server, which
-    /// ignores the key while the statement runs on. `node` is dialled only
-    /// when the socket no longer reports its peer.
-    async fn cancel_then_close(bc: BackendConn, node: &str, key: (u32, u32), timeout: Duration) {
+    async fn cancel_then_close(
+        bc: BackendConn,
+        node: &str,
+        key: crate::protocol::CancelKeyData,
+        timeout: Duration,
+    ) {
         let peer = bc.stream.peer_addr().ok();
+        let pid = key.pid;
         let sent = match peer {
-            Some(peer) => Self::send_cancel_request(peer, key.0, key.1, timeout).await,
-            None => Self::send_cancel_request(node, key.0, key.1, timeout).await,
+            Some(peer) => Self::send_cancel_request_v32(peer, &key, timeout).await,
+            None => Self::send_cancel_request_v32(node, &key, timeout).await,
         };
         if sent {
             tracing::info!(
                 node = %node,
                 peer = ?peer,
-                pid = key.0,
+                pid,
                 "sent a CancelRequest for the request abandoned on a backend connection before closing it"
             );
         }
         drop(bc);
+    }
+
+    fn is_heliosdb_lite_node(state: &ServerState, node: &str) -> bool {
+        const MARK: &[u8] = b"HeliosDB-Lite";
+        state
+            .metrics
+            .policy
+            .shard_nodes
+            .get(node)
+            .and_then(|entry| {
+                entry.server_version.as_deref().map(|v| {
+                    v.as_bytes()
+                        .windows(MARK.len())
+                        .any(|w| w.eq_ignore_ascii_case(MARK))
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Issue an explicit `ROLLBACK` before closing a backend connection that
+    /// still holds an open transaction on a `HeliosDB-Lite` node. Unlike
+    /// PostgreSQL, HeliosDB-Lite 2.0 keeps engine-wide transaction state that
+    /// is not automatically rolled back on TCP socket close.
+    pub(super) async fn rollback_abandoned_lite_tx(
+        conns: &mut ConnMap,
+        tr: &TrSession,
+        cycle_node: Option<&str>,
+        session: &ClientSession,
+        state: &ServerState,
+    ) {
+        if !session.in_transaction.load(Ordering::Relaxed)
+            || session.copy_in_progress.load(Ordering::Relaxed)
+            || conns.keys().next().is_none()
+        {
+            return;
+        }
+        let cycle_open = tr.ext_dispatched || tr.ext_copy_end.is_some();
+        let nodes: Vec<String> = conns.keys().cloned().collect();
+        let mut wire: Option<BytesMut> = None;
+        for node in nodes {
+            let Some(mut bc) = conns.remove(&node) else {
+                continue;
+            };
+            if (cycle_open && cycle_node.is_none_or(|c| c == node.as_str()))
+                || !bc.response_buf.is_empty()
+                || !Self::is_heliosdb_lite_node(state, &node)
+            {
+                continue;
+            }
+            let wire_bytes = wire.get_or_insert_with(|| {
+                crate::protocol::QueryMessage {
+                    query: "ROLLBACK".to_string(),
+                }
+                .encode()
+                .encode()
+            });
+            if tokio::time::timeout(Duration::from_secs(2), bc.stream.write_all(wire_bytes))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                let mut buf = BytesMut::with_capacity(256);
+                let drain = async {
+                    loop {
+                        let mut consumed = 0usize;
+                        let mut ready = false;
+                        while let Some(len) = backend_frame_len(
+                            &buf[consumed..],
+                            state.limits.max_backend_frame_bytes,
+                        )? {
+                            let total = len + 1;
+                            if buf.len() - consumed < total {
+                                break;
+                            }
+                            let mtype = buf[consumed];
+                            consumed += total;
+                            if mtype == b'Z' {
+                                ready = true;
+                                break;
+                            }
+                        }
+                        let _ = buf.split_to(consumed);
+                        if ready {
+                            return Ok::<(), ProxyError>(());
+                        }
+                        buf.reserve(256);
+                        if bc
+                            .stream
+                            .read_buf(&mut buf)
+                            .await
+                            .map_err(|e| ProxyError::Network(e.to_string()))?
+                            == 0
+                        {
+                            return Ok(());
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+            }
+        }
     }
 
     /// Whether a backend's startup frames (as `complete_backend_auth`
@@ -1060,10 +1354,7 @@ impl ProxyServer {
         false
     }
 
-    /// Note every `ParameterStatus` of a backend connection's startup frames
-    /// (as `complete_backend_auth` returns them):
-    /// [`Self::note_parameter_status`].
-    pub(super) fn note_backend_startup(state: &ServerState, node: &str, frames: &[u8]) {
+    fn for_each_param_frame(frames: &[u8], mut f: impl FnMut(&[u8])) {
         let mut at = 0;
         while let Some(head) = frames.get(at..at + 5) {
             let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
@@ -1071,9 +1362,47 @@ impl ProxyServer {
                 return;
             };
             if head[0] == b'S' {
-                Self::note_parameter_status(state, node, frame);
+                f(frame);
             }
             at += 1 + len;
+        }
+    }
+
+    /// Note every `ParameterStatus` of a backend connection's startup frames
+    /// (as `complete_backend_auth` returns them):
+    /// [`Self::note_parameter_status`].
+    pub(super) fn note_backend_startup(state: &ServerState, node: &str, frames: &[u8]) {
+        Self::for_each_param_frame(frames, |frame| {
+            Self::note_parameter_status(state, node, frame);
+        });
+    }
+
+    /// Capture session-scoped engine/isolation hints from startup `ParameterStatus`
+    /// frames (`crdb_version`, `default_transaction_isolation`).
+    pub(super) fn note_session_backend_startup(session: &ClientSession, frames: &[u8]) {
+        Self::for_each_param_frame(frames, |frame| {
+            Self::note_session_parameter_status(session, frame);
+        });
+    }
+
+    /// Capture session-scoped engine/isolation properties from a `ParameterStatus`
+    /// (`'S'`) frame (`crdb_version`, `default_transaction_isolation`).
+    pub(super) fn note_session_parameter_status(session: &ClientSession, frame: &[u8]) {
+        let mut parts = frame.get(5..).unwrap_or_default().split(|&b| b == 0);
+        let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        if name.eq_ignore_ascii_case(b"crdb_version") {
+            session.cockroach_backend.store(true, Ordering::Relaxed);
+        } else if name.eq_ignore_ascii_case(b"default_transaction_isolation") {
+            let is_ser = value.eq_ignore_ascii_case(b"serializable");
+            let is_rr = value.eq_ignore_ascii_case(b"repeatable read");
+            session
+                .startup_serializable
+                .store(is_ser, Ordering::Relaxed);
+            session
+                .startup_snapshot_sensitive
+                .store(is_ser || is_rr, Ordering::Relaxed);
         }
     }
 
@@ -1088,13 +1417,110 @@ impl ProxyServer {
     /// (PostgreSQL semantics) neither stores nor serves, with one warning per
     /// process naming the key and the node. Entries stored before are
     /// retired.
+    /// Return `true` when `frame` is a `ParameterStatus` (`'S'`) frame whose parameter name
+    /// starts with `hdb_` (ASCII case-insensitive).
+    #[inline]
+    pub(super) fn is_hdb_parameter_status(frame: &[u8]) -> bool {
+        frame.first() == Some(&b'S')
+            && frame
+                .get(5..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"hdb_"))
+    }
+
+    /// Filter out `hdb_*` `ParameterStatus` frames from a complete-frame buffer when
+    /// `forward_hdb_params` is `false`. Borrows zero-copy in the common case where no
+    /// filtered frame is present.
+    pub(super) fn filter_hdb_parameter_frames(
+        frames: &[u8],
+        forward_hdb_params: bool,
+    ) -> std::borrow::Cow<'_, [u8]> {
+        if forward_hdb_params {
+            return std::borrow::Cow::Borrowed(frames);
+        }
+        let mut at = 0usize;
+        let mut has_filtered = false;
+        while let Some(head) = frames.get(at..at + 5) {
+            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            let end = at + 1 + len;
+            let Some(frame) = frames.get(at..end) else {
+                return std::borrow::Cow::Borrowed(frames);
+            };
+            if Self::is_hdb_parameter_status(frame) {
+                has_filtered = true;
+                break;
+            }
+            at = end;
+        }
+        if !has_filtered {
+            return std::borrow::Cow::Borrowed(frames);
+        }
+        let mut out = Vec::with_capacity(frames.len());
+        let mut pos = 0usize;
+        while let Some(head) = frames.get(pos..pos + 5) {
+            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            let end = pos + 1 + len;
+            let Some(frame) = frames.get(pos..end) else {
+                out.extend_from_slice(&frames[pos..]);
+                break;
+            };
+            if !Self::is_hdb_parameter_status(frame) {
+                out.extend_from_slice(frame);
+            }
+            pos = end;
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
     pub(super) fn note_parameter_status(state: &ServerState, node: &str, frame: &[u8]) {
+        let mut parts = frame.get(5..).unwrap_or_default().split(|&b| b == 0);
+        let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
+            return;
+        };
+
+        // Capture `hdb_*` shard parameters and `server_version` for `/nodes` and `/topology`.
+        let is_hdb = name
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"hdb_"));
+        if is_hdb {
+            let key = String::from_utf8_lossy(name).into_owned();
+            let val = String::from_utf8_lossy(value).into_owned();
+            let mut entry = state
+                .metrics
+                .policy
+                .shard_nodes
+                .entry(node.to_string())
+                .or_default();
+            if key.eq_ignore_ascii_case("hdb_shard_id") {
+                entry.shard_id = Some(val.clone());
+            } else if key.eq_ignore_ascii_case("hdb_shard_epoch") {
+                entry.shard_epoch = Some(val.clone());
+            } else if key.eq_ignore_ascii_case("hdb_node_id") {
+                entry.node_id = Some(val.clone());
+            }
+            entry.hdb_params.insert(key, val);
+            return;
+        }
+        if name == b"server_version" {
+            let version = String::from_utf8_lossy(value).into_owned();
+            let should_update = state
+                .metrics
+                .policy
+                .shard_nodes
+                .get(node)
+                .is_none_or(|e| e.server_version.as_deref() != Some(version.as_str()));
+            if should_update {
+                state
+                    .metrics
+                    .policy
+                    .shard_nodes
+                    .entry(node.to_string())
+                    .or_default()
+                    .server_version = Some(version);
+            }
+        }
+
         #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
         {
-            let mut parts = frame.get(5..).unwrap_or_default().split(|&b| b == 0);
-            let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
-                return;
-            };
             if name != b"server_version"
                 || !value
                     .windows(HELIOSDB_VERSION_MARK.len())
@@ -1102,12 +1528,6 @@ impl ProxyServer {
             {
                 return;
             }
-            // The query cache's own flag first, for every such startup (an
-            // idempotent swap): a second HeliosDB connection that finds the
-            // server-wide flag already set, while its first setter has not
-            // reached this point yet, must not answer reads with the cache
-            // still keying the PostgreSQL way (collapsed L2 keys, a
-            // canonical semantic tier).
             #[cfg(feature = "query-cache")]
             if let Some(qc) = state.query_cache.as_ref() {
                 qc.note_heliosdb_backend();
@@ -1143,8 +1563,6 @@ impl ProxyServer {
                  their text as written (whitespace and comments included) from now on"
             );
         }
-        #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
-        let _ = (state, node, frame);
     }
 
     /// Take a slot on `node`'s `max_connections` cap (H-05) before opening a
@@ -1232,7 +1650,11 @@ impl ProxyServer {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let mut any = false;
         for k in Self::POOL_IDENTITY_PARAMS {
-            if let Some(v) = vars.get(*k) {
+            if let Some(v) = vars.get(*k).or_else(|| {
+                vars.iter()
+                    .find(|(vk, _)| vk.eq_ignore_ascii_case(k))
+                    .map(|(_, vv)| vv)
+            }) {
                 any = true;
                 k.hash(&mut h);
                 v.hash(&mut h);
@@ -1285,7 +1707,7 @@ impl ProxyServer {
                 no_credential: false,
             });
         }
-        pool.checkin_conn_capped(key, bc.into_pooled(settings), max_idle)
+        pool.checkin_backend_capped(key, bc.into_pooled(settings), max_idle)
     }
 
     /// After parking a released connection: a session may have started
@@ -1377,24 +1799,41 @@ impl ProxyServer {
                 startup: memo.startup,
                 proven_at: memo.at,
             });
+        let (guc_digest, guc_role) = if reset.is_none() {
+            (bc.applied_guc_digest, bc.applied_guc_role)
+        } else {
+            ([0; 32], false)
+        };
         crate::pool::ParkedSettings {
             baseline,
             proof,
             immutable_proof: bc.cache_scope_verified,
+            guc_digest,
+            guc_role,
         }
     }
 
-    /// Without a result cache nothing is proven about a connection's settings.
+    /// Without a result cache nothing is proven about a connection's settings,
+    /// except its multiplexed `guc_digest` (`D2`).
     #[cfg(all(
         feature = "pool-modes",
         not(any(feature = "query-cache", feature = "edge-proxy"))
     ))]
     fn parked_settings(
-        _bc: &BackendConn,
-        _reset: Option<bool>,
+        bc: &BackendConn,
+        reset: Option<bool>,
         _session: &ClientSession,
     ) -> crate::pool::ParkedSettings {
-        crate::pool::ParkedSettings::default()
+        let (guc_digest, guc_role) = if reset.is_none() {
+            (bc.applied_guc_digest, bc.applied_guc_role)
+        } else {
+            ([0; 32], false)
+        };
+        crate::pool::ParkedSettings {
+            guc_digest,
+            guc_role,
+            ..crate::pool::ParkedSettings::default()
+        }
     }
 
     /// The reset query restores every setting to the value the connection
@@ -1432,27 +1871,15 @@ impl ProxyServer {
     /// direction-agnostic (`'E'` decodes to the client-side `Execute`), so a
     /// backend `ErrorResponse` cannot be recognised via `msg_type`.
     #[cfg(feature = "pool-modes")]
-    pub(super) async fn reset_backend<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    async fn drain_reset_reply<S: AsyncReadExt + Unpin>(
         stream: &mut S,
-        reset_sql: &str,
-        backend_write_timeout: Duration,
         max_frame_bytes: usize,
-    ) -> Result<bool> {
-        let msg = crate::protocol::QueryMessage {
-            query: reset_sql.to_string(),
-        }
-        .encode();
-        tokio::time::timeout(backend_write_timeout, stream.write_all(&msg.encode()))
-            .await
-            .map_err(|_| ProxyError::Network("reset write timeout".to_string()))?
-            .map_err(|e| ProxyError::Network(format!("reset write error: {}", e)))?;
-
+    ) -> Result<(Option<[u8; 5]>, u8, bool)> {
         let mut buf = BytesMut::with_capacity(1024);
+        let mut error_sqlstate: Option<[u8; 5]> = None;
         let mut had_error = false;
         let mut reported = false;
         loop {
-            // Walk complete frames by raw tag, tracking any ErrorResponse and
-            // stopping at ReadyForQuery.
             let mut consumed = 0usize;
             let mut ready_status: Option<u8> = None;
             loop {
@@ -1467,6 +1894,16 @@ impl ProxyServer {
                 let frame_total = len + 1;
                 if mtype == b'E' {
                     had_error = true;
+                    if error_sqlstate.is_none() {
+                        if let Some(code) = rem
+                            .get(5..frame_total)
+                            .and_then(crate::catalog::error_sqlstate)
+                        {
+                            if let Ok(arr) = <[u8; 5]>::try_from(code) {
+                                error_sqlstate = Some(arr);
+                            }
+                        }
+                    }
                 }
                 reported |= mtype == b'S';
                 consumed += frame_total;
@@ -1478,13 +1915,10 @@ impl ProxyServer {
             let _ = buf.split_to(consumed);
 
             if let Some(status) = ready_status {
-                if had_error || status != b'I' {
-                    return Err(ProxyError::Connection(format!(
-                        "reset query did not cleanly succeed (error={}, status={})",
-                        had_error, status as char
-                    )));
+                if had_error && error_sqlstate.is_none() {
+                    error_sqlstate = Some(*b"?????");
                 }
-                return Ok(reported);
+                return Ok((error_sqlstate, status, reported));
             }
 
             buf.reserve(1024);
@@ -1498,6 +1932,67 @@ impl ProxyServer {
                 ));
             }
         }
+    }
+
+    #[cfg(feature = "pool-modes")]
+    pub(super) async fn reset_backend<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+        stream: &mut S,
+        reset_sql: &str,
+        backend_write_timeout: Duration,
+        max_frame_bytes: usize,
+    ) -> Result<bool> {
+        let send_reset = |sql: &str| {
+            crate::protocol::QueryMessage {
+                query: sql.to_string(),
+            }
+            .encode()
+            .encode()
+        };
+        let encoded = send_reset(reset_sql);
+        tokio::time::timeout(backend_write_timeout, stream.write_all(&encoded))
+            .await
+            .map_err(|_| ProxyError::Network("reset write timeout".to_string()))?
+            .map_err(|e| ProxyError::Network(format!("reset write error: {}", e)))?;
+
+        let (error_sqlstate, status, reported) =
+            Self::drain_reset_reply(stream, max_frame_bytes).await?;
+        if error_sqlstate.is_none() && status == b'I' {
+            return Ok(reported);
+        }
+        if status == b'I'
+            && Self::reset_restores_settings(reset_sql)
+            && matches!(
+                error_sqlstate.as_ref(),
+                Some(b"0A000") | Some(b"42601") | Some(b"XX000")
+            )
+        {
+            tracing::debug!(
+                target: "helios::pool",
+                "DISCARD ALL unsupported on backend; falling back to RESET ALL; DEALLOCATE ALL"
+            );
+            let fallback = send_reset("RESET ALL; DEALLOCATE ALL");
+            tokio::time::timeout(backend_write_timeout, stream.write_all(&fallback))
+                .await
+                .map_err(|_| ProxyError::Network("reset fallback write timeout".to_string()))?
+                .map_err(|e| ProxyError::Network(format!("reset fallback write error: {}", e)))?;
+            let (fb_err, fb_status, _fb_reported) =
+                Self::drain_reset_reply(stream, max_frame_bytes).await?;
+            if fb_err.is_none() && fb_status == b'I' {
+                // Report `true` so `parked_settings` treats `ROLE`/`SESSION AUTHORIZATION`
+                // as potentially un-restored rather than claiming a `DISCARD ALL` baseline.
+                return Ok(true);
+            }
+            return Err(ProxyError::Connection(format!(
+                "reset fallback did not cleanly succeed (error={}, status={})",
+                fb_err.is_some(),
+                fb_status as char
+            )));
+        }
+        Err(ProxyError::Connection(format!(
+            "reset query did not cleanly succeed (error={}, status={})",
+            error_sqlstate.is_some(),
+            status as char
+        )))
     }
 
     /// Transaction/Statement pooling release point: when the session is at an
@@ -1558,6 +2053,15 @@ impl ProxyServer {
             return;
         }
 
+        // A CockroachDB session that ran `USE <db>` switched databases; do not
+        // park it back under the original startup database pool key.
+        if session
+            .database_switched
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+
         // Past its max lifetime: closed now instead of being reset and
         // parked (it is idle, so nothing of the session is lost).
         if let Some(max) = config.pool_max_lifetime() {
@@ -1600,7 +2104,45 @@ impl ProxyServer {
             && bc.unnamed_sig.is_none()
             && !bc.unnamed_untracked
             && !bc.unnamed_stale.any();
-        if holds_nothing && (untouched || (config.pool_mode.skip_clean_reset && !bc.dirty)) {
+        let (wanted_digest, wanted_role, gucs_valid) =
+            if !untouched && config.pool_mode.multiplex_session_settings {
+                let snap = session.guc_snapshot.lock();
+                (snap.guc_digest, snap.has_role, snap.valid)
+            } else {
+                ([0; 32], false, false)
+            };
+        if !untouched
+            && config.pool_mode.multiplex_session_settings
+            && gucs_valid
+            && wanted_digest != [0; 32]
+            && holds_nothing
+            && !bc.non_guc_dirty
+            && !bc.session_locks
+        {
+            bc.applied_guc_digest = wanted_digest;
+            bc.applied_guc_role = wanted_role;
+            let key = Self::pool_key_for(node, session).await;
+            let mut settings = Self::parked_settings(&bc, None, session);
+            settings.baseline = false;
+            settings.guc_digest = wanted_digest;
+            settings.guc_role = wanted_role;
+            if Self::park(pool, &key, node, bc, settings, session, config).await {
+                pool.note_reset_skipped();
+                Self::hand_over_parked(state, pool, node, session);
+                tracing::debug!(
+                    target: "helios::pool",
+                    node = %node,
+                    "parked backend connection with session GUC digest intact (reset skipped)"
+                );
+            }
+            return;
+        }
+        if holds_nothing
+            && (untouched
+                || (config.pool_mode.skip_clean_reset
+                    && !bc.dirty
+                    && bc.applied_guc_digest == [0; 32]))
+        {
             let key = Self::pool_key_for(node, session).await;
             let settings = Self::parked_settings(&bc, None, session);
             if Self::park(pool, &key, node, bc, settings, session, config).await {

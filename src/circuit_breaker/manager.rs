@@ -3,6 +3,7 @@
 //! Manages circuit breakers for multiple nodes with centralized configuration
 //! and monitoring.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,32 +74,54 @@ impl ManagerConfig {
 }
 
 /// Circuit Breaker Manager
-///
-/// Manages multiple circuit breakers for different nodes, providing centralized
-/// configuration, monitoring, and node health filtering.
 pub struct CircuitBreakerManager {
-    /// Circuit breakers per node
     breakers: DashMap<String, CircuitBreaker>,
-
-    /// Configuration
     config: parking_lot::RwLock<ManagerConfig>,
-
-    /// Shared listeners for all breakers
     shared_listeners: parking_lot::RwLock<Vec<Arc<dyn CircuitBreakerListener>>>,
-
-    /// Metrics collector
     metrics: CircuitMetrics,
+    trips_on_sqlstates: AtomicBool,
 }
 
 impl CircuitBreakerManager {
     /// Create a new circuit breaker manager
     pub fn new(config: ManagerConfig) -> Self {
         Self {
+            trips_on_sqlstates: AtomicBool::new(Self::any_trip_codes(&config)),
             breakers: DashMap::new(),
             config: parking_lot::RwLock::new(config),
             shared_listeners: parking_lot::RwLock::new(Vec::new()),
             metrics: CircuitMetrics::new(),
         }
+    }
+
+    fn any_trip_codes(config: &ManagerConfig) -> bool {
+        !config.default_config.trip_on_sqlstates.is_empty()
+    }
+
+    /// Whether some node counts backend errors of some SQLSTATE as failures.
+    pub fn trips_on_sqlstates(&self) -> bool {
+        self.trips_on_sqlstates.load(Ordering::Relaxed)
+    }
+
+    /// The breaker of `node_id`, if one was made (never makes one).
+    pub fn find_breaker(&self, node_id: &str) -> Option<CircuitBreaker> {
+        self.breakers.get(node_id).map(|b| b.clone())
+    }
+
+    /// The configuration `node_id`'s breaker has (or would get).
+    pub fn node_config(&self, node_id: &str) -> CircuitBreakerConfig {
+        self.config.read().get_node_config(node_id)
+    }
+
+    /// Every breaker made so far, with its node.
+    pub fn breakers(&self) -> Vec<(String, CircuitBreaker)> {
+        let mut all: Vec<(String, CircuitBreaker)> = self
+            .breakers
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
     }
 
     /// Create with default configuration
@@ -114,7 +137,6 @@ impl CircuitBreakerManager {
 
         let config = self.config.read();
         if !config.auto_create {
-            // Return a permissive breaker if auto-create disabled
             return CircuitBreaker::new(node_id, CircuitBreakerConfig::default());
         }
 
@@ -123,7 +145,6 @@ impl CircuitBreakerManager {
 
         let breaker = CircuitBreaker::new(node_id, node_config);
 
-        // Add shared listeners
         let listeners = self.shared_listeners.read();
         for listener in listeners.iter() {
             breaker.add_listener(Arc::clone(listener));
@@ -138,7 +159,6 @@ impl CircuitBreakerManager {
         let breaker = self.get_breaker(node_id);
         let result = breaker.allow_request();
 
-        // Record metrics
         let config = self.config.read();
         if config.metrics_enabled {
             drop(config);
@@ -208,7 +228,7 @@ impl CircuitBreakerManager {
                 self.breakers
                     .get(node.node_id())
                     .map(|b| b.get_state() != CircuitState::Open)
-                    .unwrap_or(true) // Unknown nodes are considered healthy
+                    .unwrap_or(true)
             })
             .cloned()
             .collect()
@@ -274,23 +294,21 @@ impl CircuitBreakerManager {
 
     /// Add a shared listener for all circuit breakers
     pub fn add_listener(&self, listener: Arc<dyn CircuitBreakerListener>) {
-        // Add to existing breakers
         for entry in self.breakers.iter() {
             entry.value().add_listener(Arc::clone(&listener));
         }
-
-        // Store for future breakers
         self.shared_listeners.write().push(listener);
     }
 
-    /// Update global configuration
+    /// Update global configuration live (SIGHUP).
     pub fn update_config(&self, config: ManagerConfig) {
-        // Update existing breakers with new configs
         for entry in self.breakers.iter() {
             let node_config = config.get_node_config(entry.key());
             entry.value().update_config(node_config);
         }
 
+        self.trips_on_sqlstates
+            .store(Self::any_trip_codes(&config), Ordering::Relaxed);
         *self.config.write() = config;
     }
 
@@ -337,9 +355,7 @@ impl CircuitBreakerManager {
 /// Error type for wrapped requests
 #[derive(Debug)]
 pub enum WrapError<E> {
-    /// Circuit is open
     CircuitOpen(CircuitOpen),
-    /// Inner function error
     Inner(E),
 }
 
@@ -362,12 +378,10 @@ impl<E: std::error::Error + 'static> std::error::Error for WrapError<E> {
 }
 
 impl<E> WrapError<E> {
-    /// Check if this is a circuit open error
     pub fn is_circuit_open(&self) -> bool {
         matches!(self, WrapError::CircuitOpen(_))
     }
 
-    /// Get retry-after duration if circuit is open
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             WrapError::CircuitOpen(open) => Some(open.retry_after),
@@ -444,7 +458,6 @@ mod tests {
             ManagerConfig::new(CircuitBreakerConfig::builder().failure_threshold(2).build());
         let manager = CircuitBreakerManager::new(config);
 
-        // Create some nodes
         let nodes = vec![
             SimpleNode {
                 id: "node-1".to_string(),
@@ -457,11 +470,9 @@ mod tests {
             },
         ];
 
-        // Initially all healthy
         let healthy = manager.get_healthy_nodes(&nodes);
         assert_eq!(healthy.len(), 3);
 
-        // Open circuit for node-2
         manager.force_open("node-2", None);
 
         let healthy = manager.get_healthy_nodes(&nodes);
@@ -496,12 +507,52 @@ mod tests {
     }
 
     #[test]
+    fn node_overrides_and_reloads_apply_per_node() {
+        let fast = NodeOverride::new("10.0.0.2:5432")
+            .with_failure_threshold(1)
+            .with_half_open_max_probes(5)
+            .with_failure_window(Duration::from_secs(1));
+        let config = ManagerConfig::new(CircuitBreakerConfig::default()).with_node_override(fast);
+        let manager = CircuitBreakerManager::new(config.clone());
+        assert!(!manager.trips_on_sqlstates());
+        let special = manager.get_breaker("10.0.0.2:5432");
+        let normal = manager.get_breaker("10.0.0.1:5432");
+        assert_eq!(special.config().half_open_max_probes, 5);
+        assert_eq!(special.config().failure_window, Duration::from_secs(1));
+        assert_eq!(normal.config().half_open_max_probes, 2);
+        special.record_failure("down");
+        normal.record_failure("down");
+        assert_eq!(special.get_state(), CircuitState::Open);
+        assert_eq!(normal.get_state(), CircuitState::Closed);
+
+        let mut reloaded = config;
+        reloaded.default_config.failure_threshold = 1;
+        reloaded
+            .default_config
+            .trip_on_sqlstates
+            .insert("57P01".to_string());
+        manager.update_config(reloaded);
+        assert!(manager.trips_on_sqlstates());
+        assert!(normal.trips_on("57P01") && !normal.trips_on("42P01"));
+        normal.record_failure("down again");
+        assert_eq!(normal.get_state(), CircuitState::Open);
+        assert_eq!(
+            manager
+                .breakers()
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>(),
+            ["10.0.0.1:5432", "10.0.0.2:5432"]
+        );
+    }
+
+    #[test]
     fn test_manager_get_open_circuits() {
         let manager = CircuitBreakerManager::with_defaults();
 
         manager.force_open("node-1", None);
         manager.force_open("node-3", None);
-        let _ = manager.get_breaker("node-2"); // Closed
+        let _ = manager.get_breaker("node-2");
 
         let open = manager.get_open_circuits();
         assert_eq!(open.len(), 2);
@@ -515,7 +566,6 @@ mod tests {
             ManagerConfig::new(CircuitBreakerConfig::builder().failure_threshold(1).build());
         let manager = CircuitBreakerManager::new(config);
 
-        // Open some circuits
         manager.force_open("node-1", None);
         manager.force_open("node-2", None);
 

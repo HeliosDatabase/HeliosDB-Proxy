@@ -216,6 +216,11 @@ pub struct ClientSession {
     /// `pool_max_connections`, taken at admission and handed to that
     /// connection's `BackendConn` once the session starts.
     pub(crate) startup_tenant_slot: parking_lot::Mutex<crate::node_slots::Slot>,
+    /// Post-auth per-tenant client-cap permit (`max_clients_per_tenant`) held for session lifetime.
+    pub(crate) tenant_client_slot: parking_lot::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    /// Verified principal when `[auth]` is an identity mode (`jwt`, `oauth`, `api_key`, `ldap`, `cert`).
+    #[cfg(feature = "auth-proxy")]
+    pub(crate) auth_identity: std::sync::OnceLock<Arc<crate::auth::Identity>>,
     /// W02: a connection leased from the pool without its liveness probe
     /// (`[pool] test_on_acquire = false`) refused the first write of a
     /// request, which therefore reached no backend: the forward path dials
@@ -256,10 +261,99 @@ pub struct ClientSession {
     /// together with `TenantSlots::session_key_relayed`; the `SessionGuard`
     /// ends that at the session's end. It is also the startup backend
     /// connection's own (`BackendConn::backend_key`).
-    pub(crate) cancel_key: std::sync::OnceLock<(u32, u32)>,
+    pub(crate) cancel_key: std::sync::OnceLock<crate::protocol::CancelKeyData>,
     /// The waker of the task serving this session while it waits for its
     /// client at a point where a shutdown drain may end it ([`DrainSignal`]).
     pub(super) drain_waker: parking_lot::Mutex<Option<std::task::Waker>>,
+    /// `[batch]` (W05-3): whether the simple `Query` being forwarded was sent
+    /// at an idle boundary with known session settings and leads with `INSERT`.
+    /// Consumed by the relay so a re-execution after a fault is never coalesced.
+    pub(crate) batch_eligible: std::sync::atomic::AtomicBool,
+    /// `D1` (`PX-S02`): minimum causal WAL LSN / commit watermark this session
+    /// requires before reading from a standby (`0` = none).
+    pub required_min_lsn: AtomicU64,
+    /// `D1` (`PX-S02`): whether `required_min_lsn` was explicitly set by the
+    /// client (`SET helios.min_lsn` or startup parameter), requiring standbys
+    /// to prove their `replay_lsn`.
+    pub(crate) explicit_min_lsn: std::sync::atomic::AtomicBool,
+    /// `D1` (`PX-S02`): per-request causal LSN watermark parsed from a
+    /// `/*helios:min_lsn=...*/` SQL hint (`0` = none).
+    pub(crate) query_min_lsn: AtomicU64,
+    /// `D2` & `[batch]`: snapshot of committed session-level `SET`s tracked by
+    /// `TrSession` (256-bit digest, replay list, role flag, validity).
+    pub(super) guc_snapshot: parking_lot::Mutex<SessionGucSnapshot>,
+    /// True when the backend reported `crdb_version` (CockroachDB), which executes
+    /// `SERIALIZABLE` reads natively on every node without hot-standby rejection.
+    pub(crate) cockroach_backend: std::sync::atomic::AtomicBool,
+    /// True when backend startup `ParameterStatus` reported `default_transaction_isolation = 'serializable'`.
+    pub(crate) startup_serializable: std::sync::atomic::AtomicBool,
+    /// True when backend startup `ParameterStatus` reported `default_transaction_isolation`
+    /// above `READ COMMITTED` (`serializable` or `repeatable read`).
+    pub(crate) startup_snapshot_sensitive: std::sync::atomic::AtomicBool,
+    /// True after a CockroachDB `USE <db>` database switch; keeps reads pinned and
+    /// prevents returning the socket under its original startup database pool key.
+    pub(crate) database_switched: std::sync::atomic::AtomicBool,
+    /// Packed SQLSTATE of the first `ErrorResponse` relayed since
+    /// `ProxyServer::response_note_start` (`0` = none).
+    #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+    pub(super) response_error_code: std::sync::atomic::AtomicU64,
+    /// Rows reported by `CommandComplete` frames relayed since
+    /// `ProxyServer::response_note_start`.
+    #[cfg(feature = "query-analytics")]
+    pub(super) response_rows: std::sync::atomic::AtomicU64,
+}
+
+/// Snapshot of a client session's committed session-level `SET`s (`TrSession::gucs`),
+/// shared lock-free in the steady state with `[pool_mode] multiplex_session_settings`
+/// (`D2`) and `[batch]` (`PX-W05`).
+#[derive(Clone, Debug)]
+pub(super) struct SessionGucSnapshot {
+    /// Domain-separated SHA-256 digest of `gucs` (`[0; 32]` iff `gucs` is empty).
+    #[cfg(feature = "pool-modes")]
+    pub(super) guc_digest: [u8; 32],
+    /// Committed session-level `SET` SQL strings in replay order.
+    pub(super) gucs: Arc<[String]>,
+    /// Whether any entry in `gucs` changes `ROLE` or `SESSION AUTHORIZATION`.
+    #[cfg(feature = "pool-modes")]
+    pub(super) has_role: bool,
+    /// True when `tr.track_gucs && !tr.gucs_unknown && !tr.guc_cap_hit`.
+    pub(super) valid: bool,
+}
+
+impl Default for SessionGucSnapshot {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "pool-modes")]
+            guc_digest: [0; 32],
+            gucs: Arc::from(&[][..]),
+            #[cfg(feature = "pool-modes")]
+            has_role: false,
+            valid: true,
+        }
+    }
+}
+
+#[cfg(feature = "pool-modes")]
+impl SessionGucSnapshot {
+    /// Compute the domain-separated 256-bit digest of `gucs` (`[0; 32]` iff empty).
+    pub(super) fn digest_of(gucs: &[String]) -> [u8; 32] {
+        if gucs.is_empty() {
+            return [0; 32];
+        }
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"helios::d2::session_gucs::v1\0");
+        h.update((gucs.len() as u64).to_le_bytes());
+        for g in gucs {
+            h.update((g.len() as u64).to_le_bytes());
+            h.update(g.as_bytes());
+        }
+        let mut out: [u8; 32] = h.finalize().into();
+        if out == [0; 32] {
+            out[0] = 1;
+        }
+        out
+    }
 }
 
 impl ClientSession {
@@ -373,6 +467,180 @@ impl ClientSession {
         if let Some(c) = self.tenant_replay() {
             c.replay_settle(0);
         }
+    }
+
+    /// Verified principal (`user_id`) from `[auth]` identity modes, if any.
+    pub(crate) fn verified_user_id(&self) -> Option<&str> {
+        #[cfg(feature = "auth-proxy")]
+        {
+            self.auth_identity.get().map(|i| i.user_id.as_str())
+        }
+        #[cfg(not(feature = "auth-proxy"))]
+        {
+            None
+        }
+    }
+
+    /// Resolve this session's tenant/user attribution string without per-query
+    /// heap allocation or `variables` `RwLock` contention:
+    /// 1. If a `[multi_tenancy]` [`TenantPlan`](crate::tenant_slots::TenantPlan)
+    ///    was pinned at admission, borrow `plan.id()` directly.
+    /// 2. Otherwise consult a 64-entry direct-mapped thread-local cache keyed
+    ///    by `(session.id, journal_identity_generation)`.
+    /// 3. On cache miss, read `variables.try_read()` (`tenant_id` -> `user` ->
+    ///    `client_ip_str`) and memoize `Arc<str>` once `variables` are populated.
+    pub(super) fn with_anomaly_tenant<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        if let Some(plan) = self.tenant.get() {
+            return f(plan.id());
+        }
+        if let Some(verified) = self.verified_user_id() {
+            if let Ok(vars) = self.variables.try_read() {
+                if let Some(tid) = vars.get("tenant_id") {
+                    return f(tid);
+                }
+            }
+            return f(verified);
+        }
+        const SLOTS: usize = 64;
+        type Slot = (u128, u64, Option<Arc<str>>);
+        thread_local! {
+            static TENANT_MEMO: std::cell::RefCell<[Slot; SLOTS]> =
+                std::cell::RefCell::new(std::array::from_fn(|_| (0, 0, None)));
+        }
+        let sid = self.id.as_u128();
+        let gen = self
+            .journal_identity_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let idx = ((sid as usize) ^ ((sid >> 64) as usize)) & (SLOTS - 1);
+        if gen > 0 {
+            let cached = TENANT_MEMO.with(|cell| {
+                cell.try_borrow().ok().and_then(|table| {
+                    let (cached_sid, cached_gen, ref val) = table[idx];
+                    if cached_sid == sid && cached_gen == gen {
+                        val.clone()
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(t) = cached {
+                return f(&t);
+            }
+        }
+        if let Ok(vars) = self.variables.try_read() {
+            if let Some(val) = vars.get("tenant_id").or_else(|| vars.get("user")) {
+                if gen > 0 {
+                    let arc: Arc<str> = Arc::from(val.as_str());
+                    TENANT_MEMO.with(|cell| {
+                        if let Ok(mut table) = cell.try_borrow_mut() {
+                            table[idx] = (sid, gen, Some(Arc::clone(&arc)));
+                        }
+                    });
+                    return f(&arc);
+                }
+                return f(val);
+            }
+        }
+        f(&self.client_ip_str)
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test() -> Arc<Self> {
+        let id = Uuid::new_v4();
+        let client_addr: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        Arc::new(Self {
+            id,
+            client_addr,
+            client_ip_str: client_addr.ip().to_string(),
+            session_id_str: id.to_string(),
+            current_node: RwLock::new(None),
+            in_transaction: std::sync::atomic::AtomicBool::new(false),
+            copy_in_progress: std::sync::atomic::AtomicBool::new(false),
+            last_rfq_status: std::sync::atomic::AtomicU8::new(b'I'),
+            last_response_error: std::sync::atomic::AtomicBool::new(false),
+            cycle_completions: std::sync::atomic::AtomicU32::new(0),
+            cycle_errored: std::sync::atomic::AtomicBool::new(false),
+            cycle_counted: std::sync::atomic::AtomicBool::new(true),
+            last_response_digest: std::sync::atomic::AtomicU64::new(0),
+            last_response_unverifiable: std::sync::atomic::AtomicBool::new(false),
+            tr_replay_tainted: std::sync::atomic::AtomicBool::new(false),
+            backend_credential: RwLock::new(None),
+            #[cfg(feature = "query-cache")]
+            tx_cache_stage: std::sync::Mutex::new(TxCacheStage::default()),
+            #[cfg(feature = "query-cache")]
+            cache_unseen_write: std::sync::atomic::AtomicBool::new(false),
+            journal_response_prefix: std::sync::Mutex::new(None),
+            journal_response_pending: std::sync::atomic::AtomicBool::new(false),
+            journal: std::sync::Mutex::new(crate::journal_capture::SessionCapture::new(65536)),
+            journal_armed: std::sync::atomic::AtomicBool::new(false),
+            journal_open: std::sync::atomic::AtomicBool::new(false),
+            tx_state: RwLock::new(TransactionState::default()),
+            variables: RwLock::new(HashMap::new()),
+            created_at: chrono::Utc::now(),
+            tr_mode: TrMode::Session,
+            #[cfg(feature = "lag-routing")]
+            last_write_at: RwLock::new(None),
+            #[cfg(feature = "pool-modes")]
+            pool_client_id: ClientId::new(),
+            #[cfg(feature = "wasm-plugins")]
+            plugin_identity: RwLock::new(None),
+            #[cfg(feature = "wasm-plugins")]
+            plugin_context: std::sync::OnceLock::new(),
+            #[cfg(feature = "query-cache")]
+            cache_ineligible: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+            parameter_changes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+            cache_startup_namespace: std::sync::OnceLock::new(),
+            branch_blockers: std::sync::atomic::AtomicU8::new(0),
+            branch_home: std::sync::OnceLock::new(),
+            #[cfg(feature = "query-cache")]
+            cache_effective_namespace: std::sync::Mutex::new(None),
+            #[cfg(feature = "edge-proxy")]
+            edge_ineligible: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "edge-proxy")]
+            pending_edge_copy_tables: std::sync::Mutex::new(None),
+            #[cfg(feature = "rate-limiting")]
+            rate_limit_key: std::sync::OnceLock::new(),
+            #[cfg(feature = "rate-limiting")]
+            rate_permit: parking_lot::Mutex::new(None),
+            #[cfg(feature = "rate-limiting")]
+            rate_permit_held: std::sync::atomic::AtomicBool::new(false),
+            journal_identity: parking_lot::Mutex::new(Default::default()),
+            journal_identity_generation: std::sync::atomic::AtomicU64::new(1),
+            journal_identity_resolved: std::sync::atomic::AtomicU64::new(0),
+            startup_slot: parking_lot::Mutex::new(None),
+            tenant: std::sync::OnceLock::new(),
+            startup_tenant_slot: parking_lot::Mutex::new(None),
+            tenant_client_slot: parking_lot::Mutex::new(None),
+            #[cfg(feature = "auth-proxy")]
+            auth_identity: std::sync::OnceLock::new(),
+            #[cfg(feature = "pool-modes")]
+            stale_lease: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "pool-modes")]
+            fresh_dial: std::sync::atomic::AtomicBool::new(false),
+            sql_prepared: parking_lot::Mutex::new(Default::default()),
+            sql_prepared_live: std::sync::atomic::AtomicBool::new(false),
+            reads_pinned: std::sync::atomic::AtomicBool::new(false),
+            read_node: parking_lot::Mutex::new(None),
+            last_write: parking_lot::Mutex::new(None),
+            tenant_charge: std::sync::OnceLock::new(),
+            cancel_key: std::sync::OnceLock::new(),
+            drain_waker: parking_lot::Mutex::new(None),
+            batch_eligible: std::sync::atomic::AtomicBool::new(false),
+            required_min_lsn: AtomicU64::new(0),
+            explicit_min_lsn: std::sync::atomic::AtomicBool::new(false),
+            query_min_lsn: AtomicU64::new(0),
+            guc_snapshot: parking_lot::Mutex::new(SessionGucSnapshot::default()),
+            cockroach_backend: std::sync::atomic::AtomicBool::new(false),
+            startup_serializable: std::sync::atomic::AtomicBool::new(false),
+            startup_snapshot_sensitive: std::sync::atomic::AtomicBool::new(false),
+            database_switched: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+            response_error_code: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "query-analytics")]
+            response_rows: std::sync::atomic::AtomicU64::new(0),
+        })
     }
 }
 
@@ -596,7 +864,7 @@ pub(super) struct BackendConn {
     /// Explicit proof for synthetic protocol fixtures; absent from production.
     #[cfg(all(test, any(feature = "query-cache", feature = "edge-proxy")))]
     pub(super) cache_scope_test_override: Option<[u8; 32]>,
-    pub(super) stream: TcpStream,
+    pub(super) stream: crate::backend::Stream,
     /// Unpublished backend frame tail, owned by this socket across Flush,
     /// idle watch and Sync. Dropped with the socket, never moved to another node.
     pub(super) response_buf: BytesMut,
@@ -642,6 +910,19 @@ pub(super) struct BackendConn {
     /// `false` on a fresh/reused connection.
     #[cfg(feature = "pool-modes")]
     pub(super) dirty: bool,
+    /// Whether a statement ran on this socket that may have left non-GUC
+    /// session state behind (temp tables, advisory locks, cursors, `LISTEN`,
+    /// `set_config`, `SetOnAcquire`, untracked unnamed parse, etc.), requiring
+    /// `DISCARD ALL` even under `[pool_mode] multiplex_session_settings`.
+    #[cfg(feature = "pool-modes")]
+    pub(super) non_guc_dirty: bool,
+    /// The `guc_digest` (`ParkedSettings::guc_digest`) currently applied on
+    /// this socket, preserved across untouched cache-hit leases.
+    #[cfg(feature = "pool-modes")]
+    pub(super) applied_guc_digest: [u8; 32],
+    /// Whether `applied_guc_digest` changed `ROLE` or `SESSION AUTHORIZATION`.
+    #[cfg(feature = "pool-modes")]
+    pub(super) applied_guc_role: bool,
     /// The server reported `in_hot_standby = on` when this socket started
     /// (PostgreSQL 14+): it was a standby then, and writes on it fail until a
     /// promotion completes. `false` when not reported (other PG-wire
@@ -664,7 +945,7 @@ pub(super) struct BackendConn {
     /// socket is parked). The proxy cancels with it what it abandons on the
     /// socket while the backend may still be running it (`abandon_conn`).
     /// `None` when the backend sent none.
-    pub(super) backend_key: Option<(u32, u32)>,
+    pub(super) backend_key: Option<crate::protocol::CancelKeyData>,
     /// This socket's slot on its node's `max_connections` cap (H-05), which
     /// also counts the node's open connections. Held for its `Drop`:
     /// released when the socket is dropped, or moved into the idle pool with
@@ -688,12 +969,12 @@ pub(super) struct BackendConn {
 }
 
 impl BackendConn {
-    pub(super) fn new(stream: TcpStream) -> Self {
-        Self::opened(stream, std::time::Instant::now())
+    pub(super) fn new(stream: impl Into<crate::backend::Stream>) -> Self {
+        Self::opened(stream.into(), std::time::Instant::now())
     }
 
     /// A connection to a backend opened at `opened_at`.
-    fn opened(stream: TcpStream, opened_at: std::time::Instant) -> Self {
+    fn opened(stream: impl Into<crate::backend::Stream>, opened_at: std::time::Instant) -> Self {
         Self {
             #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
             cache_scope_unsupported: false,
@@ -705,7 +986,7 @@ impl BackendConn {
             settings_baseline: true,
             #[cfg(all(test, any(feature = "query-cache", feature = "edge-proxy")))]
             cache_scope_test_override: None,
-            stream,
+            stream: stream.into(),
             response_buf: BytesMut::new(),
             prepared: HashSet::new(),
             stale: HashSet::new(),
@@ -716,6 +997,12 @@ impl BackendConn {
             unnamed_stale: UnnamedStale::default(),
             #[cfg(feature = "pool-modes")]
             dirty: false,
+            #[cfg(feature = "pool-modes")]
+            non_guc_dirty: false,
+            #[cfg(feature = "pool-modes")]
+            applied_guc_digest: [0; 32],
+            #[cfg(feature = "pool-modes")]
+            applied_guc_role: false,
             hot_standby: false,
             session_locks: false,
             backend_key: None,
@@ -728,7 +1015,10 @@ impl BackendConn {
     }
 
     /// A connection that holds a node slot (H-05).
-    pub(super) fn with_slot(stream: TcpStream, slot: crate::node_slots::Slot) -> Self {
+    pub(super) fn with_slot(
+        stream: impl Into<crate::backend::Stream>,
+        slot: crate::node_slots::Slot,
+    ) -> Self {
         Self {
             _slot: slot,
             ..Self::new(stream)
@@ -739,11 +1029,13 @@ impl BackendConn {
     /// BackendKeyData and when it was opened. `unprobed`: leased without
     /// the liveness probe.
     #[cfg(feature = "pool-modes")]
-    pub(super) fn leased(conn: crate::pool::PooledConn, unprobed: bool) -> Self {
+    pub(super) fn leased(conn: crate::pool::PooledBackendConn, unprobed: bool) -> Self {
         Self {
             _slot: conn.slot,
             _tenant_slot: conn.tenant_slot,
             backend_key: conn.backend_key,
+            applied_guc_digest: conn.settings.guc_digest,
+            applied_guc_role: conn.settings.guc_role,
             unprobed,
             ..Self::opened(conn.stream, conn.opened_at)
         }
@@ -754,8 +1046,8 @@ impl BackendConn {
     pub(super) fn into_pooled(
         self,
         settings: crate::pool::ParkedSettings,
-    ) -> crate::pool::PooledConn {
-        crate::pool::PooledConn {
+    ) -> crate::pool::PooledBackendConn {
+        crate::pool::PooledBackendConn {
             stream: self.stream,
             slot: self._slot,
             tenant_slot: self._tenant_slot,
@@ -883,10 +1175,12 @@ pub(super) struct SessionGuard {
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         if let Some((_, session)) = self.state.sessions.remove(&self.session_id) {
+            // Release any post-auth per-tenant client slot immediately on teardown.
+            let _ = session.tenant_client_slot.lock().take();
             // The BackendKeyData relayed to it no longer names this session
             // for a CancelRequest that may end a tenant active-query wait.
             if let Some(key) = session.cancel_key.get() {
-                self.state.tenant_slots.session_key_ended(*key);
+                self.state.tenant_slots.session_key_ended_v32(key);
             }
         }
         self.state

@@ -175,6 +175,56 @@ impl EntryKey {
     }
 }
 
+trait KeyLookup {
+    fn key_parts(&self) -> (&Owner, CachedTool, &str);
+}
+
+impl KeyLookup for Arc<EntryKey> {
+    #[inline]
+    fn key_parts(&self) -> (&Owner, CachedTool, &str) {
+        (&self.owner, self.tool, &self.text)
+    }
+}
+
+struct BorrowedKey<'a> {
+    owner: &'a Owner,
+    tool: CachedTool,
+    text: &'a str,
+}
+
+impl KeyLookup for BorrowedKey<'_> {
+    #[inline]
+    fn key_parts(&self) -> (&Owner, CachedTool, &str) {
+        (self.owner, self.tool, self.text)
+    }
+}
+
+impl PartialEq for dyn KeyLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn KeyLookup + '_ {}
+
+impl std::hash::Hash for dyn KeyLookup + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (owner, tool, text) = self.key_parts();
+        owner.hash(state);
+        tool.hash(state);
+        text.hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn KeyLookup + 'a> for Arc<EntryKey> {
+    #[inline]
+    fn borrow(&self) -> &(dyn KeyLookup + 'a) {
+        self
+    }
+}
+
 /// One cached tool result.
 struct Entry {
     output: Arc<ToolOutput>,
@@ -241,38 +291,6 @@ impl Store {
             }
         }
         false
-    }
-
-    /// Evict `owner`'s oldest live entry. False when it has none.
-    fn evict_owner_oldest(&mut self, owner: &Owner) -> bool {
-        loop {
-            let Some((seq, key)) = self.owners.get_mut(owner).and_then(|o| o.fifo.pop_front())
-            else {
-                return false;
-            };
-            if self.live(seq, &key) {
-                self.remove(&key);
-                return true;
-            }
-        }
-    }
-
-    /// Drop the stale slots of the global FIFO, and of `owner`'s, once they
-    /// outnumber the live entries by [`FIFO_SLACK_FACTOR`].
-    fn compact(&mut self, owner: &Owner) {
-        if self.fifo.len() > FIFO_SLACK_FACTOR * self.map.len().max(1) {
-            let map = &self.map;
-            self.fifo
-                .retain(|(seq, key)| map.get(&**key).is_some_and(|e| e.seq == *seq));
-        }
-        if let Some(state) = self.owners.get_mut(owner) {
-            if state.fifo.len() > FIFO_SLACK_FACTOR * state.entries.max(1) {
-                let map = &self.map;
-                state
-                    .fifo
-                    .retain(|(seq, key)| map.get(&**key).is_some_and(|e| e.seq == *seq));
-            }
-        }
     }
 }
 
@@ -397,8 +415,7 @@ pub struct OwnerUsage {
 pub struct McpToolCache {
     settings: ToolCacheSettings,
     generations: Arc<TableGenerations>,
-    volatile: Arc<VolatileScan>,
-    exclusions: Option<Arc<TableExclusions>>,
+    rules: crate::gateway_cache::CacheRules,
     /// `[[cache.tables]]` TTLs shorter than `tool_cache_ttl_secs`.
     shorter_ttls: Option<ShorterTtls>,
     normalizer: QueryNormalizer,
@@ -423,8 +440,7 @@ impl McpToolCache {
             shorter_ttls: ShorterTtls::new(table_ttls, settings.ttl),
             settings,
             generations,
-            volatile,
-            exclusions,
+            rules: crate::gateway_cache::CacheRules::new(volatile, exclusions, true),
             normalizer: QueryNormalizer::new(),
             store: parking_lot::Mutex::new(Store::default()),
             stats: Stats::default(),
@@ -460,36 +476,9 @@ impl McpToolCache {
     /// Whether `tool`'s result for the final statement `sql` may be cached,
     /// and if so its tables and TTL.
     fn plan(&self, tool: CachedTool, sql: &str) -> Result<Plan, SkipReason> {
+        use crate::gateway_cache::Ineligible;
         if sql.len() > self.settings.max_statement_bytes {
             return Err(SkipReason::StatementTooLarge);
-        }
-        if !crate::server::ProxyServer::is_cacheable_read_sql_with(sql, &self.volatile) {
-            let select = crate::protocol::starts_with_ci(sql.trim_start(), "SELECT");
-            return Err(if select && self.volatile.refuses(sql) {
-                SkipReason::Volatile
-            } else {
-                SkipReason::Write
-            });
-        }
-        // Preserve the established ambiguity reason. Both refusal guards
-        // still run before any ordinary or catalog cache plan is eligible.
-        if crate::sql_text::uncacheable_text(sql).is_some() {
-            return Err(SkipReason::Ambiguous);
-        }
-        // A function call needs `(`. Most cached SELECTs contain none, so
-        // avoid a second full lexical walk on that common path. Keep the
-        // scanner for any possible call and for NUL, which it rejects
-        // fail-closed even though it cannot introduce a call.
-        if memchr::memchr2(b'(', 0, sql.as_bytes()).is_some()
-            && !matches!(
-                crate::replay_sql::all_calls_satisfy(sql, |_| false),
-                Ok(true)
-            )
-        {
-            return Err(SkipReason::Write);
-        }
-        if self.exclusions.as_ref().is_some_and(|x| x.matches(sql)) {
-            return Err(SkipReason::Excluded);
         }
         if tool == CachedTool::ListTables {
             if sql != crate::mcp::LIST_TABLES_SQL {
@@ -503,9 +492,20 @@ impl McpToolCache {
                 ttl: self.settings.catalog_ttl,
             });
         }
-        if crate::sql_text::names_system_catalog(sql.as_bytes()) {
-            return Err(SkipReason::Catalog);
-        }
+        self.rules.verdict(sql).map_err(|why| match why {
+            Ineligible::SystemCatalog => SkipReason::Catalog,
+            Ineligible::TimeTravel
+            | Ineligible::Ambiguous
+            | Ineligible::QuotedRelation
+            | Ineligible::UnsupportedDependencies
+            | Ineligible::UnresolvableDependencies => SkipReason::Ambiguous,
+            Ineligible::Excluded => SkipReason::Excluded,
+            Ineligible::Volatile => SkipReason::Volatile,
+            Ineligible::NotPlainRead
+            | Ineligible::Calls
+            | Ineligible::SessionState
+            | Ineligible::Untrusted => SkipReason::Write,
+        })?;
         let tables = self.normalizer.statement_tables(sql);
         if tables.is_empty() {
             return Err(SkipReason::NoTables);
@@ -534,9 +534,19 @@ impl McpToolCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<ToolOutput, String>>,
     {
+        use crate::gateway_cache::{record, CacheOutcome};
+        use crate::gateway_policy::GatewayKind;
+        if !fresh && sql.len() <= self.settings.max_statement_bytes {
+            if let Some((output, outcome)) = self.lookup_borrowed(owner, tool, sql) {
+                record(GatewayKind::Mcp, CacheOutcome::Hit);
+                bump(&self.stats.hits[tool.index()]);
+                return (Ok((*output).clone()), outcome);
+            }
+        }
         let plan = match self.plan(tool, sql) {
             Ok(plan) => plan,
             Err(reason) => {
+                record(GatewayKind::Mcp, CacheOutcome::Bypass);
                 bump(&self.stats.skipped[reason.index()]);
                 bump(&self.stats.misses[tool.index()]);
                 let result = fetch().await;
@@ -561,10 +571,10 @@ impl McpToolCache {
             text: Box::from(sql),
         };
         if fresh {
+            record(GatewayKind::Mcp, CacheOutcome::Bypass);
             bump(&self.stats.skipped[SkipReason::Fresh.index()]);
-        } else if let Some((output, outcome)) = self.lookup(&key) {
-            bump(&self.stats.hits[tool.index()]);
-            return (Ok((*output).clone()), outcome);
+        } else {
+            record(GatewayKind::Mcp, CacheOutcome::Miss);
         }
         bump(&self.stats.misses[tool.index()]);
         // C-02: the generation before the fetch; a write during it means the
@@ -600,18 +610,25 @@ impl McpToolCache {
         (result, outcome)
     }
 
-    /// A current, unexpired entry for `key`; a stale or expired one is
-    /// removed.
-    fn lookup(&self, key: &EntryKey) -> Option<(Arc<ToolOutput>, Outcome)> {
+    /// A current, unexpired entry for `(owner, tool, text)` without allocating
+    /// an [`EntryKey`]; a stale or expired one is removed.
+    fn lookup_borrowed(
+        &self,
+        owner: &Owner,
+        tool: CachedTool,
+        text: &str,
+    ) -> Option<(Arc<ToolOutput>, Outcome)> {
         let now = Instant::now();
+        let borrowed = BorrowedKey { owner, tool, text };
+        let lookup_ref: &dyn KeyLookup = &borrowed;
         let mut store = self.store.lock();
         let verdict = {
-            let entry = store.map.get(key)?;
+            let (stored_key, entry) = store.map.get_key_value(lookup_ref)?;
             let age = now.saturating_duration_since(entry.stored_at);
             if age >= entry.ttl {
-                Err(&self.stats.expired)
+                Err((Arc::clone(stored_key), &self.stats.expired))
             } else if entry.generation != self.generations.generation_of(&entry.tables) {
-                Err(&self.stats.stale_rejected)
+                Err((Arc::clone(stored_key), &self.stats.stale_rejected))
             } else {
                 Ok((
                     entry.output.clone(),
@@ -624,8 +641,8 @@ impl McpToolCache {
         };
         match verdict {
             Ok(hit) => Some(hit),
-            Err(counter) => {
-                store.remove(key);
+            Err((dead_key, counter)) => {
+                store.remove(&dead_key);
                 bump(counter);
                 None
             }
@@ -653,15 +670,16 @@ impl McpToolCache {
             return Err(Refused::TooLarge);
         }
         let now = Instant::now();
-        let mut store = self.store.lock();
+        let mut store_guard = self.store.lock();
+        let store = &mut *store_guard;
         if self.generations.generation_of(&plan.tables) != before {
             bump(&self.stats.fills_raced);
             return Err(Refused::Raced);
         }
         // Expired (and lazily deleted) entries at the front go first.
-        while let Some((seq, front)) = store.fifo.front().cloned() {
+        while let Some(&(seq, ref front)) = store.fifo.front() {
             // `Some(expired)` for the live entry, `None` for a stale slot.
-            let live = match store.map.get(&*front) {
+            let live = match store.map.get(&**front) {
                 Some(e) if e.seq == seq => {
                     Some(now.saturating_duration_since(e.stored_at) >= e.ttl)
                 }
@@ -670,8 +688,8 @@ impl McpToolCache {
             match live {
                 Some(false) => break,
                 Some(true) => {
-                    store.fifo.pop_front();
-                    store.remove(&front);
+                    let (_, dead) = store.fifo.pop_front().unwrap();
+                    store.remove(&dead);
                     bump(&self.stats.expired);
                 }
                 None => {
@@ -680,23 +698,6 @@ impl McpToolCache {
             }
         }
         store.remove(&key);
-        let owner = key.owner.clone();
-        // This owner's bounds: only its own oldest entries go.
-        loop {
-            let (entries, held) = store
-                .owners
-                .get(&owner)
-                .map_or((0, 0), |o| (o.entries, o.bytes));
-            if entries < self.settings.max_entries_per_owner
-                && held + bytes <= self.settings.max_bytes_per_owner
-            {
-                break;
-            }
-            if !store.evict_owner_oldest(&owner) {
-                break;
-            }
-            bump(&self.stats.evictions_owner);
-        }
         // The global bounds: the globally oldest entries go.
         while store.map.len() >= self.settings.max_entries
             || store.bytes + bytes > self.settings.max_bytes
@@ -706,16 +707,44 @@ impl McpToolCache {
             }
             bump(&self.stats.evictions_global);
         }
-        let seq = store.next_seq;
-        store.next_seq += 1;
+        let Store {
+            map,
+            fifo,
+            owners,
+            bytes: total_bytes,
+            next_seq,
+        } = store;
+        // This owner's bounds: only its own oldest entries go.
+        let state = if let Some(s) = owners.get_mut(&key.owner) {
+            s
+        } else {
+            owners.entry(key.owner.clone()).or_default()
+        };
+        while state.entries >= self.settings.max_entries_per_owner
+            || state.bytes + bytes > self.settings.max_bytes_per_owner
+        {
+            let Some((seq, old_key)) = state.fifo.pop_front() else {
+                break;
+            };
+            if let std::collections::hash_map::Entry::Occupied(occ) = map.entry(old_key) {
+                if occ.get().seq == seq {
+                    let removed = occ.remove();
+                    *total_bytes -= removed.bytes;
+                    state.entries -= 1;
+                    state.bytes -= removed.bytes;
+                    bump(&self.stats.evictions_owner);
+                }
+            }
+        }
+        let seq = *next_seq;
+        *next_seq += 1;
         let key = Arc::new(key);
-        store.fifo.push_back((seq, key.clone()));
-        let state = store.owners.entry(owner.clone()).or_default();
-        state.fifo.push_back((seq, key.clone()));
+        fifo.push_back((seq, Arc::clone(&key)));
+        state.fifo.push_back((seq, Arc::clone(&key)));
         state.entries += 1;
         state.bytes += bytes;
-        store.bytes += bytes;
-        store.map.insert(
+        *total_bytes += bytes;
+        map.insert(
             key,
             Entry {
                 output: Arc::new(output),
@@ -727,7 +756,16 @@ impl McpToolCache {
                 bytes,
             },
         );
-        store.compact(&owner);
+        if fifo.len() > FIFO_SLACK_FACTOR * map.len().max(1) {
+            let m = &*map;
+            fifo.retain(|(s, k)| m.get(&**k).is_some_and(|e| e.seq == *s));
+        }
+        if state.fifo.len() > FIFO_SLACK_FACTOR * state.entries.max(1) {
+            let m = &*map;
+            state
+                .fifo
+                .retain(|(s, k)| m.get(&**k).is_some_and(|e| e.seq == *s));
+        }
         bump(&self.stats.stores);
         Ok(())
     }

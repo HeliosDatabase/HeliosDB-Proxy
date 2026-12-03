@@ -196,6 +196,9 @@ impl Relay {
         config.cache.enabled = true;
         config.cache.extended_protocol = crate::config::ExtendedProtocolCache::On;
         config.cache.trust_backend_read_effects = true;
+        // Scripted backends in generic query-cache tests expect exact SQL sequences;
+        // dedicated PX-F05 tests below enable `Catalog` against `catalog_backend`.
+        config.cache.dependency_resolution = Some(crate::config::DependencyResolution::Off);
         tune(&mut config);
         let server = ProxyServer::new(config.clone()).unwrap();
         let shared = crate::cache::CacheContext {
@@ -1121,7 +1124,7 @@ async fn a_shorter_table_ttl_caps_the_edge_entry() {
 /// config.
 #[tokio::test]
 async fn a_sighup_reload_keeps_the_running_cache_section() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_tmp::tempdir();
     let path = dir.path().join("proxy.toml");
     let nodes = "[[nodes]]\nhost = \"pg-p\"\nport = 5432\nrole = \"primary\"\n";
     std::fs::write(
@@ -1846,6 +1849,9 @@ impl HotKey {
         config.cache.enabled = true;
         config.cache.extended_protocol = crate::config::ExtendedProtocolCache::On;
         config.cache.trust_backend_read_effects = true;
+        // Scripted backends in generic query-cache tests expect exact SQL sequences;
+        // dedicated PX-F05 tests below enable `Catalog` against `catalog_backend`.
+        config.cache.dependency_resolution = Some(crate::config::DependencyResolution::Off);
         tune(&mut config);
         config.validate().unwrap();
         let server = ProxyServer::new(config.clone()).unwrap();
@@ -1893,6 +1899,11 @@ impl HotKey {
     /// Every client reads [`HOT`] at once, each on its own task: per client,
     /// whether the backend answered it and the bytes it received.
     async fn wave(&mut self) -> Vec<(bool, Vec<u8>)> {
+        self.wave_of(HOT).await
+    }
+
+    /// [`Self::wave`] of `sql`.
+    async fn wave_of(&mut self, sql: &'static str) -> Vec<(bool, Vec<u8>)> {
         let tasks: Vec<_> = self
             .clients
             .drain(..)
@@ -1902,7 +1913,7 @@ impl HotKey {
                 let addr = self.addr.clone();
                 tokio::spawn(async move {
                     let msg = QueryMessage {
-                        query: HOT.to_string(),
+                        query: sql.to_string(),
                     }
                     .encode();
                     let mut fault = None;
@@ -2778,12 +2789,11 @@ mod mcp_tool_cache {
     async fn hits_consume_rate_limit_tokens() {
         let (relay, _backend) = relay_with_tool_cache(false, 0, |_| {}).await;
         let limiter = Arc::new(crate::rate_limit::RateLimiter::new(
-            crate::rate_limit::RateLimitConfig {
-                enabled: true,
-                default_qps: 1,
-                default_burst: 2,
-                ..Default::default()
-            },
+            crate::rate_limit::RateLimitConfig::builder()
+                .enabled(true)
+                .default_qps(1)
+                .default_burst(2)
+                .build(),
         ));
         let policy = relay
             .server
@@ -3943,4 +3953,608 @@ async fn a_parameter_status_retires_a_reused_settings_proof() {
     );
     drop(relay);
     assert_eq!(backend.await.unwrap().len(), 3);
+}
+
+// ---------------------------------------------------------------------------
+// PX-F05: dependency resolution (`[cache] dependency_resolution = "catalog"`)
+// & PX-P03: single-flight on cold misses
+// ---------------------------------------------------------------------------
+
+use crate::server::cache_deps::test_support as catalog_support;
+
+/// Test catalog: `Some((deps, opaque_reasons))` for an existing relation,
+/// `None` when `to_regclass(spelling)` returns `NULL` (e.g. CTE or SRF), and
+/// unmentioned names default to plain base tables.
+type CatalogEntry = Option<(Vec<String>, Vec<String>)>;
+type Catalog = Arc<std::sync::Mutex<HashMap<String, CatalogEntry>>>;
+type ResolverFault = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
+
+fn catalog(entries: &[(&str, &[&str], &[&str])]) -> Catalog {
+    Arc::new(std::sync::Mutex::new(
+        entries
+            .iter()
+            .map(|(name, deps, opaque)| {
+                (
+                    name.to_string(),
+                    Some((
+                        deps.iter().map(|d| d.to_string()).collect(),
+                        opaque.iter().map(|o| o.to_string()).collect(),
+                    )),
+                )
+            })
+            .collect(),
+    ))
+}
+
+fn catalog_reply(sql: &str, catalog: &Catalog, fault: &ResolverFault) -> Vec<u8> {
+    if let Some(error) = fault.lock().unwrap().clone() {
+        return [wire_frame(b'E', &error), wire_frame(b'Z', b"I")].concat();
+    }
+    let entries = catalog.lock().unwrap().clone();
+    catalog_support::reply(sql, b'I', |spelling| {
+        let relation = catalog_support::relation(spelling);
+        match entries.get(&relation) {
+            Some(entry) => entry.clone(),
+            None => Some((vec![relation], Vec::new())),
+        }
+    })
+}
+
+async fn catalog_backend(
+    listener: TcpListener,
+    catalog: Catalog,
+    fault: ResolverFault,
+) -> Vec<String> {
+    let (mut sock, _) = listener.accept().await.unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let mut head = [0u8; 5];
+        if sock.read_exact(&mut head).await.is_err() {
+            break;
+        }
+        assert_eq!(head[0], b'Q');
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize - 4;
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body).await.unwrap();
+        let sql = String::from_utf8_lossy(&body[..len - 1]).into_owned();
+        let reply = if sql == "SHOW ALL" {
+            effective_scope_reply("public")
+        } else if catalog_support::is_resolver(&sql) {
+            catalog_reply(&sql, &catalog, &fault)
+        } else {
+            backend_reply()
+        };
+        seen.push(sql);
+        if sock.write_all(&reply).await.is_err() {
+            break;
+        }
+    }
+    seen
+}
+
+fn no_fault() -> ResolverFault {
+    Arc::new(std::sync::Mutex::new(None))
+}
+
+async fn resolving_relay(
+    catalog: Catalog,
+    fault: ResolverFault,
+    tune: impl FnOnce(&mut ProxyConfig),
+) -> (Relay, tokio::task::JoinHandle<Vec<String>>) {
+    Relay::start_with(
+        |c| {
+            c.cache.dependency_resolution = Some(crate::config::DependencyResolution::Catalog);
+            tune(c);
+        },
+        &[],
+        move |listener| tokio::spawn(catalog_backend(listener, catalog, fault)),
+    )
+    .await
+}
+
+fn resolutions(seen: &[String]) -> usize {
+    seen.iter()
+        .filter(|q| catalog_support::is_resolver(q))
+        .count()
+}
+
+fn business(seen: &[String]) -> Vec<&str> {
+    seen.iter()
+        .filter(|q| !catalog_support::is_resolver(q))
+        .map(String::as_str)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_view_read_is_retired_by_a_write_to_its_base_table() {
+    const READ: &str = "SELECT v FROM orders_v WHERE id = 1";
+    const WRITE: &str = "UPDATE orders SET v = 2 WHERE id = 1";
+    let (mut relay, backend) = resolving_relay(
+        catalog(&[("orders_v", &["orders_v", "orders"], &[])]),
+        no_fault(),
+        |_| {},
+    )
+    .await;
+    relay.answered_by_backend(READ).await;
+    assert_eq!(relay.cache().stats().puts, 0, "the first fill is dropped");
+    relay.answered_by_backend(READ).await;
+    assert_eq!(relay.cache().stats().puts, 1, "the second is stored");
+    let (node, _) = relay.query(READ).await;
+    assert!(node.is_none(), "served from the cache");
+    relay.write_from_another_session(WRITE).await;
+    relay.answered_by_backend(READ).await;
+    drop(relay);
+    let seen = backend.await.unwrap();
+    assert_eq!(resolutions(&seen), 1, "{seen:?}");
+    assert_eq!(business(&seen), [READ, READ, WRITE, READ]);
+}
+
+#[tokio::test]
+async fn a_plain_tables_first_fill_is_stored() {
+    const READ: &str = "SELECT v FROM kv WHERE id = 1";
+    let (mut relay, backend) = resolving_relay(catalog(&[]), no_fault(), |_| {}).await;
+    relay.answered_by_backend(READ).await;
+    assert_eq!(relay.cache().stats().puts, 1);
+    assert!(relay.query(READ).await.0.is_none());
+    relay
+        .write_from_another_session("UPDATE kv SET v = 2 WHERE id = 1")
+        .await;
+    relay.answered_by_backend(READ).await;
+    drop(relay);
+    assert_eq!(resolutions(&backend.await.unwrap()), 1);
+}
+
+#[tokio::test]
+async fn an_opaque_view_is_stored_only_with_cache_tables() {
+    const READ: &str = "SELECT v FROM fn_v WHERE id = 1";
+    const HINTED: &str = "SELECT v FROM fn_v WHERE id = 1 /*helios:cache_tables=audit*/";
+    let (mut relay, backend) = resolving_relay(
+        catalog(&[("fn_v", &["fn_v", "t"], &["function f()"])]),
+        no_fault(),
+        |_| {},
+    )
+    .await;
+    for _ in 0..3 {
+        relay.answered_by_backend(READ).await;
+    }
+    assert_eq!(relay.cache().stats().puts, 0, "opaque: never stored");
+    relay.answered_by_backend(HINTED).await;
+    assert_eq!(relay.cache().stats().puts, 1, "declared: stored");
+    assert!(relay.query(HINTED).await.0.is_none());
+    relay
+        .write_from_another_session("UPDATE t SET v = 2 WHERE id = 1")
+        .await;
+    relay.answered_by_backend(HINTED).await;
+    drop(relay);
+    assert_eq!(resolutions(&backend.await.unwrap()), 1, "resolved once");
+}
+
+#[tokio::test]
+async fn srf_and_unallowlisted_outer_functions_are_blocked_while_local_ctes_cache() {
+    let cat = catalog(&[]);
+    cat.lock()
+        .unwrap()
+        .insert("active_users_srf".to_string(), None);
+    cat.lock().unwrap().insert("allowed_srf".to_string(), None);
+    cat.lock().unwrap().insert("local_cte".to_string(), None);
+
+    let (mut relay, backend) = resolving_relay(Arc::clone(&cat), no_fault(), |c| {
+        c.tr_read_functions = vec!["allowed_srf".to_string()];
+    })
+    .await;
+    let state = Arc::clone(&relay.server.state);
+    let config = relay.config.clone();
+    let scope = [7u8; 32];
+    let ctx = crate::cache::CacheContext::default();
+
+    // 1. Over the wire: SRF and unallowlisted outer functions are never stored.
+    const SRF_SQL: &str = "SELECT id FROM active_users_srf()";
+    for _ in 0..2 {
+        relay.session = make_test_session();
+        relay.answered_by_backend(SRF_SQL).await;
+    }
+    assert_eq!(relay.cache().stats().puts, 0, "SRF must not be cached");
+
+    const OUTER_FN: &str = "SELECT custom_fn(v) FROM kv WHERE id = 1";
+    for _ in 0..2 {
+        relay.session = make_test_session();
+        relay.answered_by_backend(OUTER_FN).await;
+    }
+    assert_eq!(
+        relay.cache().stats().puts,
+        0,
+        "unallowlisted outer function must not be cached"
+    );
+
+    // 2. Direct `cache_deps` resolution pipeline (exercising `DependencyMap`,
+    // `ResolverQuery`, and `ResolverParser` directly, independent of `cache_context_may_change`):
+    let qc = state.query_cache.as_deref().unwrap();
+    let settle_query = |sql: &'static str| {
+        let state = Arc::clone(&state);
+        let config = config.clone();
+        let cat = Arc::clone(&cat);
+        async move {
+            let lookup = ProxyServer::cache_deps_lookup(&state, sql, &scope).unwrap();
+            let reply = lookup.resolver().map(|q| {
+                let wire = q.wire();
+                let body = std::str::from_utf8(&wire[5..wire.len() - 1]).unwrap();
+                let raw = catalog_reply(body, &cat, &no_fault());
+                let mut parser = q.parser();
+                let mut rest = raw.as_slice();
+                while rest.len() >= 5 {
+                    let tag = rest[0];
+                    let len = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
+                    let frame_body = &rest[5..1 + len];
+                    rest = &rest[1 + len..];
+                    if tag == b'Z' {
+                        break;
+                    }
+                    parser.frame(tag, frame_body);
+                }
+                parser.finish()
+            });
+            let store = ProxyServer::cache_deps_settle(&state, &config, &lookup, reply).await;
+            (lookup, store)
+        }
+    };
+
+    // (a) SRF in `FROM`: unallowlisted SRF is blocked immediately at lookup, AND even an
+    // operator-allowlisted SRF (`allowed_srf`) returning NULL `to_regclass` settles `opaque: true`!
+    let (_, mut srf_prep) = qc.get_scoped(SRF_SQL, None, &ctx, &scope).await;
+    let srf_lookup = ProxyServer::cache_deps_lookup(&state, SRF_SQL, &scope).unwrap();
+    assert!(!srf_lookup.apply_query(qc, &mut srf_prep));
+
+    const ALLOWED_SRF_SQL: &str = "SELECT id FROM allowed_srf()";
+    let (_, mut allowed_srf_prep) = qc.get_scoped(ALLOWED_SRF_SQL, None, &ctx, &scope).await;
+    let (allowed_srf_lookup, allowed_srf_store) = settle_query(ALLOWED_SRF_SQL).await;
+    assert!(allowed_srf_lookup.apply_query(qc, &mut allowed_srf_prep));
+    assert!(
+        !allowed_srf_store.query_may_store(qc, &allowed_srf_prep),
+        "SRF returning NULL to_regclass must settle as opaque"
+    );
+
+    // (b) Unallowlisted outer function -> `apply_query` refuses without `cache_tables`,
+    // admits when `/*helios:cache_tables=kv*/` explicitly declares dependencies!
+    let (_, mut outer_prep) = qc.get_scoped(OUTER_FN, None, &ctx, &scope).await;
+    let outer_lookup = ProxyServer::cache_deps_lookup(&state, OUTER_FN, &scope).unwrap();
+    assert!(
+        !outer_lookup.apply_query(qc, &mut outer_prep),
+        "unallowlisted outer call must be blocked without cache_tables"
+    );
+    const OUTER_FN_HINTED: &str =
+        "SELECT custom_fn(v) FROM kv WHERE id = 1 /*helios:cache_tables=kv*/";
+    let (_, mut hinted_prep) = qc.get_scoped(OUTER_FN_HINTED, None, &ctx, &scope).await;
+    let (hinted_lookup, hinted_store) = settle_query(OUTER_FN_HINTED).await;
+    assert!(hinted_lookup.apply_query(qc, &mut hinted_prep));
+    assert!(
+        hinted_store.query_may_store(qc, &hinted_prep),
+        "explicit cache_tables admits outer call"
+    );
+
+    // (c) Local `WITH` CTE (`local_cte` skipped as local CTE while `kv` resolves to `kv`) -> admitted!
+    const CTE_SQL: &str =
+        "WITH local_cte AS (SELECT v FROM kv WHERE id = 1) SELECT v FROM local_cte";
+    let (_, mut cte_prep) = qc.get_scoped(CTE_SQL, None, &ctx, &scope).await;
+    let (cte_lookup, cte_store) = settle_query(CTE_SQL).await;
+    assert!(cte_lookup.apply_query(qc, &mut cte_prep));
+    assert!(
+        cte_store.query_may_store(qc, &cte_prep),
+        "local CTE with base table kv must settle non-opaque and storable"
+    );
+
+    drop(relay);
+    let _ = backend.await.unwrap();
+}
+
+#[tokio::test]
+async fn resolver_errors_bypass_names_or_refuse() {
+    use crate::config::DependencyResolutionUnsupported::{Bypass, Names, Refuse};
+    const READ: &str = "SELECT v FROM kv WHERE id = 1";
+    for (code, mode, puts, runs) in [
+        ("42P01", Bypass, 0, 1),
+        ("0A000", Bypass, 0, 1),
+        ("XX000", Bypass, 0, 1),
+        ("42P01", Names, 1, 1),
+        ("57014", Bypass, 0, 2),
+    ] {
+        let fault = Arc::new(std::sync::Mutex::new(Some(
+            format!("SERROR\0C{code}\0Mresolver\0\0").into_bytes(),
+        )));
+        let (mut relay, backend) = resolving_relay(catalog(&[]), fault, |c| {
+            c.cache.dependency_resolution_unsupported = mode;
+        })
+        .await;
+        relay.answered_by_backend(READ).await;
+        if puts == 1 {
+            assert!(relay.query(READ).await.0.is_none(), "{code} {mode:?}");
+        } else {
+            relay.answered_by_backend(READ).await;
+        }
+        assert_eq!(relay.cache().stats().puts, puts, "{code} {mode:?}");
+        drop(relay);
+        assert_eq!(
+            resolutions(&backend.await.unwrap()),
+            runs,
+            "{code} {mode:?}"
+        );
+    }
+
+    let fault = Arc::new(std::sync::Mutex::new(Some(
+        b"SERROR\0C42P01\0Mrelation pg_depend does not exist\0\0".to_vec(),
+    )));
+    let (mut relay, backend) = resolving_relay(catalog(&[]), fault, |c| {
+        c.cache.dependency_resolution_unsupported = Refuse;
+    })
+    .await;
+    for _ in 0..2 {
+        let (_, bytes) = relay.query(READ).await;
+        assert_eq!(bytes[0], b'E', "Refuse mode must return ErrorResponse");
+        assert!(
+            bytes.windows(5).any(|w| w == b"0A000"),
+            "expected SQLSTATE 0A000"
+        );
+        assert_eq!(bytes.last(), Some(&b'I'));
+    }
+    assert_eq!(relay.cache().stats().puts, 0);
+    drop(relay);
+    let seen = backend.await.unwrap();
+    assert_eq!(
+        resolutions(&seen),
+        1,
+        "unsupported scope probed once within TTL"
+    );
+    assert!(
+        business(&seen).is_empty(),
+        "business query must never reach unsupported backend under Refuse"
+    );
+}
+
+#[tokio::test]
+async fn ddl_through_the_proxy_resolves_again() {
+    const READ: &str = "SELECT x FROM v WHERE id = 1";
+    let views = catalog(&[("v", &["v", "a"], &[])]);
+    let (mut relay, backend) = resolving_relay(Arc::clone(&views), no_fault(), |_| {}).await;
+    relay.answered_by_backend(READ).await;
+    relay.answered_by_backend(READ).await;
+    assert!(relay.query(READ).await.0.is_none());
+    views
+        .lock()
+        .unwrap()
+        .insert("v".into(), Some((vec!["v".into(), "b".into()], Vec::new())));
+    relay
+        .write_from_another_session("CREATE OR REPLACE VIEW v AS SELECT x, id FROM b")
+        .await;
+    relay.answered_by_backend(READ).await;
+    let puts = relay.cache().stats().puts;
+    relay.answered_by_backend(READ).await;
+    assert_eq!(relay.cache().stats().puts, puts + 1);
+    relay
+        .write_from_another_session("UPDATE a SET x = 2 WHERE id = 1")
+        .await;
+    assert!(
+        relay.query(READ).await.0.is_none(),
+        "the old base: still served"
+    );
+    relay
+        .write_from_another_session("UPDATE b SET x = 2 WHERE id = 1")
+        .await;
+    relay.answered_by_backend(READ).await;
+    drop(relay);
+    assert_eq!(resolutions(&backend.await.unwrap()), 2);
+}
+
+#[tokio::test]
+async fn another_scope_is_resolved_apart() {
+    const READ: &str = "SELECT v FROM kv WHERE id = 1";
+    let (mut relay, backend) = resolving_relay(catalog(&[]), no_fault(), |_| {}).await;
+    relay.answered_by_backend(READ).await;
+    assert!(relay.query(READ).await.0.is_none());
+    relay
+        .conns
+        .get_mut(&relay.addr)
+        .unwrap()
+        .cache_scope_test_override = Some([9; 32]);
+    relay.answered_by_backend(READ).await;
+    assert!(relay.query(READ).await.0.is_none());
+    drop(relay);
+    assert_eq!(resolutions(&backend.await.unwrap()), 2);
+}
+
+#[tokio::test]
+async fn the_resolvers_rows_are_hidden_and_its_notices_relayed() {
+    const READ: &str = "SELECT v FROM kv WHERE id = 1";
+    let notice = wire_frame(b'N', b"SNOTICE\0Mduring the resolver\0\0");
+    let sent_notice = notice.clone();
+    let (mut relay, backend) = Relay::start_with(
+        |c| c.cache.dependency_resolution = Some(crate::config::DependencyResolution::Catalog),
+        &[],
+        move |listener| {
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let business = read_query(&mut sock).await;
+                sock.write_all(&backend_reply()).await.unwrap();
+                let resolver = read_query(&mut sock).await;
+                assert!(catalog_support::is_resolver(&resolver), "{resolver}");
+                let reply = [sent_notice, catalog_support::plain_tables(&resolver, b'I')].concat();
+                sock.write_all(&reply).await.unwrap();
+                vec![business, resolver]
+            })
+        },
+    )
+    .await;
+    let (node, got) = relay.query(READ).await;
+    assert!(node.is_some());
+    assert_eq!(got, backend_reply(), "the client's answer alone");
+    let mut relayed = vec![0u8; notice.len()];
+    tokio::time::timeout(Duration::from_secs(5), relay.peer.read_exact(&mut relayed))
+        .await
+        .expect("the notice arrives")
+        .unwrap();
+    assert_eq!(relayed, notice);
+    assert_eq!(relay.cache().stats().puts, 1);
+    assert!(relay.query(READ).await.0.is_none());
+    drop(relay);
+    assert_eq!(backend.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn the_resolver_rides_on_the_proof_or_goes_alone() {
+    const READ: &str = "SELECT v FROM kv WHERE id = 1";
+    for (immutable, proof_ttl_ms) in [(false, 0u64), (false, 60_000u64), (true, 0u64)] {
+        let reuse = immutable || proof_ttl_ms > 0;
+        let (mut relay, backend) = Relay::start_with(
+            |c| {
+                c.cache.dependency_resolution = Some(crate::config::DependencyResolution::Catalog);
+                c.cache.backend_context_immutable = immutable;
+                c.cache.proof_ttl_ms = proof_ttl_ms;
+            },
+            &[],
+            move |listener| {
+                tokio::spawn(async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut seen = vec![read_query(&mut sock).await];
+                    sock.write_all(&effective_scope_reply("public"))
+                        .await
+                        .unwrap();
+                    seen.push(read_query(&mut sock).await);
+                    sock.write_all(&backend_reply()).await.unwrap();
+                    if reuse {
+                        let resolver = read_query(&mut sock).await;
+                        let reply = catalog_support::plain_tables(&resolver, b'I');
+                        seen.push(resolver);
+                        sock.write_all(&reply).await.unwrap();
+                    } else {
+                        let proof = read_query(&mut sock).await;
+                        let resolver = read_query(&mut sock).await;
+                        let reply = [
+                            effective_scope_reply("public"),
+                            catalog_support::plain_tables(&resolver, b'I'),
+                        ]
+                        .concat();
+                        seen.extend([proof, resolver]);
+                        sock.write_all(&reply).await.unwrap();
+                        seen.push(read_query(&mut sock).await);
+                        sock.write_all(&effective_scope_reply("public"))
+                            .await
+                            .unwrap();
+                    }
+                    seen
+                })
+            },
+        )
+        .await;
+        relay
+            .conns
+            .get_mut(&relay.addr)
+            .unwrap()
+            .cache_scope_test_override = None;
+        assert!(relay.query(READ).await.0.is_some());
+        assert!(
+            relay.query(READ).await.0.is_none(),
+            "immutable={immutable}, proof_ttl_ms={proof_ttl_ms}"
+        );
+        drop(relay);
+        let seen = backend.await.unwrap();
+        let shape: Vec<&str> = seen
+            .iter()
+            .map(|q| {
+                if catalog_support::is_resolver(q) {
+                    "resolver"
+                } else {
+                    q.as_str()
+                }
+            })
+            .collect();
+        if reuse {
+            assert_eq!(shape, ["SHOW ALL", READ, "resolver"]);
+        } else {
+            assert_eq!(
+                shape,
+                ["SHOW ALL", READ, "SHOW ALL", "resolver", "SHOW ALL"]
+            );
+        }
+    }
+}
+
+#[cfg(feature = "edge-proxy")]
+#[tokio::test]
+async fn an_edge_view_read_is_invalidated_by_its_base_table() {
+    const READ: &str = "SELECT v FROM orders_v WHERE id = 1";
+    let (mut relay, backend) = resolving_relay(
+        catalog(&[("orders_v", &["orders_v", "orders"], &[])]),
+        no_fault(),
+        |c| {
+            c.cache.enabled = false;
+            c.edge.enabled = true;
+        },
+    )
+    .await;
+    relay.answered_by_backend(READ).await;
+    assert_eq!(relay.server.state.edge_cache.stats().current_entries, 1);
+    let (node, _) = relay.query(READ).await;
+    assert!(node.is_none(), "an edge hit");
+    relay
+        .answered_by_backend("UPDATE orders SET v = 2 WHERE id = 1")
+        .await;
+    assert_eq!(
+        relay.server.state.edge_cache.stats().current_entries,
+        0,
+        "invalidated by the base table's write"
+    );
+    drop(relay);
+    assert_eq!(resolutions(&backend.await.unwrap()), 1);
+}
+
+#[tokio::test]
+async fn concurrent_cold_misses_collapse_into_one_backend_read() {
+    const COLD: &str = "SELECT v FROM cold WHERE id = 1";
+    const CLIENTS: usize = 8;
+    let delay = Duration::from_millis(200);
+    let mut on = HotKey::start(
+        |c| {
+            c.cache.single_flight = true;
+            c.cache.single_flight_wait_ms = 1000;
+        },
+        CLIENTS,
+        delay,
+    )
+    .await;
+    let misses_before = on.cache().stats().total_misses;
+    let outcomes = on.wave_of(COLD).await;
+    assert_eq!(on.backend_reads(), 1, "one leader read the backend");
+    assert_eq!(outcomes.iter().filter(|(backend, _)| *backend).count(), 1);
+    assert!(outcomes.iter().all(|(_, got)| *got == backend_reply()));
+    let (collapsed, timeouts, unfilled) = on.cache().single_flight_stats();
+    assert_eq!(collapsed, (CLIENTS - 1) as u64);
+    assert_eq!((timeouts, unfilled), (0, 0));
+    assert_eq!(
+        on.cache().stats().total_misses - misses_before,
+        1,
+        "followers satisfied by single-flight must record 0 misses"
+    );
+
+    let mut off = HotKey::start(|c| c.cache.single_flight = false, CLIENTS, delay).await;
+    off.wave_of(COLD).await;
+    assert!(
+        off.backend_reads() > 1,
+        "without single flight every miss reads"
+    );
+    assert_eq!(off.cache().single_flight_stats(), (0, 0, 0));
+
+    let mut short = HotKey::start(
+        |c| {
+            c.cache.single_flight = true;
+            c.cache.single_flight_wait_ms = 20;
+        },
+        CLIENTS,
+        delay,
+    )
+    .await;
+    let outcomes = short.wave_of(COLD).await;
+    assert!(short.backend_reads() > 1);
+    assert!(outcomes.iter().all(|(_, got)| *got == backend_reply()));
+    assert!(
+        short.cache().single_flight_stats().1 >= 1,
+        "followers timed out"
+    );
 }

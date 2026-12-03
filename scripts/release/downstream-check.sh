@@ -25,6 +25,10 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=scripts/lib/temp.sh
+. "$HERE/scripts/lib/temp.sh"
+trap hdb_cleanup_tmp EXIT INT TERM
+LOG_DIR="$(hdb_mktemp_dir)"
 HDB="${HDB:-$(dirname "$HERE")}"
 CONSUMERS="${CONSUMERS:-Lite:ha-proxy}"
 LOCK="${LOCK:-${HELIOS_SPRINT:-$HOME/HDB/sprint}/coordination/build.lock}"
@@ -76,7 +80,7 @@ for spec in $CONSUMERS; do
     fi
   fi
   [ "$MODE" = dry ] && { echo "DOWNSTREAM: $name — dry run, skipping cargo"; continue; }
-  log="${TMPDIR:-/tmp}/downstream-$name.log"
+  log="$LOG_DIR/downstream-$name.log"
   echo "DOWNSTREAM: $name — cargo check --features $feature (log: $log)"
   if ! (cd "$dir" && run_bounded cargo check --locked --features "$feature") >"$log" 2>&1; then
     # --locked fails when the lockfile must change for the new graph; that is expected

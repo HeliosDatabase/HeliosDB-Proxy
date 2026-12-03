@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use dashmap::DashSet;
 
 use crate::config::LoadBalancerConfig;
 
@@ -25,11 +26,24 @@ struct GateNode {
     excluded: bool,
 }
 
-/// The gate's per-node state and the published set of held-out nodes.
+/// RAII guard ensuring at most one health probe runs per backend node at a time.
+pub(super) struct ProbeInFlightGuard {
+    set: Arc<DashSet<String>>,
+    addr: String,
+}
+
+impl Drop for ProbeInFlightGuard {
+    fn drop(&mut self) {
+        self.set.remove(&self.addr);
+    }
+}
+
+/// The gate's per-node state, in-flight probe tracker, and the published set of held-out nodes.
 #[derive(Default)]
 pub(super) struct LatencyGate {
     nodes: parking_lot::Mutex<HashMap<String, GateNode>>,
     excluded: ArcSwap<HashSet<String>>,
+    in_flight_probes: Arc<DashSet<String>>,
 }
 
 impl LatencyGate {
@@ -82,15 +96,46 @@ impl LatencyGate {
     }
 
     /// The smoothed latency of `addr`, if it was probed.
-    #[cfg(test)]
-    fn smoothed_ms(&self, addr: &str) -> Option<f64> {
+    pub(super) fn smoothed_ms(&self, addr: &str) -> Option<f64> {
         self.nodes.lock().get(addr).and_then(|n| n.smoothed)
+    }
+
+    /// Acquire a per-node in-flight probe guard, returning `None` if a probe
+    /// for `addr` is already running (`PX-P02`).
+    pub(super) fn try_acquire_probe(&self, addr: &str) -> Option<ProbeInFlightGuard> {
+        self.in_flight_probes
+            .insert(addr.to_string())
+            .then(|| ProbeInFlightGuard {
+                set: Arc::clone(&self.in_flight_probes),
+                addr: addr.to_string(),
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_in_flight_guard_prevents_overlap_and_releases_on_drop() {
+        let gate = LatencyGate::default();
+        let g1 = gate
+            .try_acquire_probe("127.0.0.1:5432")
+            .expect("first probe acquires guard");
+        assert!(
+            gate.try_acquire_probe("127.0.0.1:5432").is_none(),
+            "second overlapping probe on same node must be skipped"
+        );
+        let g2 = gate
+            .try_acquire_probe("127.0.0.1:5433")
+            .expect("peer node acquires independently");
+        drop(g1);
+        assert!(
+            gate.try_acquire_probe("127.0.0.1:5432").is_some(),
+            "guard release allows next tick to probe node again"
+        );
+        drop(g2);
+    }
 
     #[test]
     fn a_slow_node_goes_out_and_comes_back_below_the_readmit_ratio() {

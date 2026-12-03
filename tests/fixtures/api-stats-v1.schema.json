@@ -17,7 +17,13 @@
     "tenants",
     "rate_limit",
     "transaction_replay",
-    "gateways"
+    "gateways",
+    "switchover",
+    "batch",
+    "circuit_breaker",
+    "analytics",
+    "auth",
+    "schema_routing"
   ],
   "properties": {
     "schema_version": {
@@ -119,6 +125,66 @@
         },
         {
           "$ref": "#/$defs/gateways"
+        }
+      ]
+    },
+    "switchover": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/disabled"
+        },
+        {
+          "$ref": "#/$defs/switchover"
+        }
+      ]
+    },
+    "batch": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/disabled"
+        },
+        {
+          "$ref": "#/$defs/batch"
+        }
+      ]
+    },
+    "circuit_breaker": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/disabled"
+        },
+        {
+          "$ref": "#/$defs/circuit_breaker"
+        }
+      ]
+    },
+    "analytics": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/disabled"
+        },
+        {
+          "$ref": "#/$defs/analytics"
+        }
+      ]
+    },
+    "auth": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/disabled"
+        },
+        {
+          "$ref": "#/$defs/auth"
+        }
+      ]
+    },
+    "schema_routing": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/disabled"
+        },
+        {
+          "$ref": "#/$defs/schema_routing"
         }
       ]
     }
@@ -261,6 +327,8 @@
         "last_error",
         "lag_bytes",
         "lag_sampled_at",
+        "primary_lsn",
+        "replay_lsn",
         "override",
         "circuit",
         "backend_connections"
@@ -315,6 +383,12 @@
         },
         "lag_sampled_at": {
           "$ref": "#/$defs/time_or_null"
+        },
+        "primary_lsn": {
+          "$ref": "#/$defs/string_or_null"
+        },
+        "replay_lsn": {
+          "$ref": "#/$defs/string_or_null"
         },
         "override": {
           "enum": [
@@ -633,6 +707,8 @@
         "refresh_hint_total",
         "compression_saved_bytes",
         "refresh_ahead",
+        "single_flight",
+        "dependencies",
         "not_cached",
         "heatmap"
       ],
@@ -707,6 +783,80 @@
               "$ref": "#/$defs/count"
             },
             "abandoned_total": {
+              "$ref": "#/$defs/count"
+            }
+          }
+        },
+        "single_flight": {
+          "type": "object",
+          "required": [
+            "collapsed_total",
+            "timeouts_total",
+            "unfilled_total"
+          ],
+          "properties": {
+            "collapsed_total": {
+              "$ref": "#/$defs/count"
+            },
+            "timeouts_total": {
+              "$ref": "#/$defs/count"
+            },
+            "unfilled_total": {
+              "$ref": "#/$defs/count"
+            }
+          }
+        },
+        "dependencies": {
+          "type": "object",
+          "required": [
+            "resolutions_total",
+            "unsupported_total",
+            "failed_total",
+            "map_hits_total",
+            "map_misses_total",
+            "fills_dropped_total",
+            "opaque_total",
+            "unresolvable_total",
+            "unsupported_reads_total",
+            "overflow_total",
+            "changes_total",
+            "evictions_total"
+          ],
+          "properties": {
+            "resolutions_total": {
+              "$ref": "#/$defs/count"
+            },
+            "unsupported_total": {
+              "$ref": "#/$defs/count"
+            },
+            "failed_total": {
+              "$ref": "#/$defs/count"
+            },
+            "map_hits_total": {
+              "$ref": "#/$defs/count"
+            },
+            "map_misses_total": {
+              "$ref": "#/$defs/count"
+            },
+            "fills_dropped_total": {
+              "$ref": "#/$defs/count"
+            },
+            "opaque_total": {
+              "$ref": "#/$defs/count"
+            },
+            "unresolvable_total": {
+              "$ref": "#/$defs/count"
+            },
+            "unsupported_reads_total": {
+              "$ref": "#/$defs/count"
+            },
+            "overflow_total": {
+              "$ref": "#/$defs/count"
+            },
+            "changes_total": {
+              "$ref": "#/$defs/count"
+            },
+            "evictions_total": {
               "$ref": "#/$defs/count"
             }
           }
@@ -1030,8 +1180,16 @@
       "required": [
         "enabled",
         "key_by",
+        "default_qps",
+        "default_burst",
         "max_concurrent",
-        "concurrency_refused_total"
+        "on_limit",
+        "cost_estimation",
+        "concurrency_refused_total",
+        "tracked_keys",
+        "waiting",
+        "overflow_requests_total",
+        "decisions_total"
       ],
       "properties": {
         "enabled": {
@@ -1042,13 +1200,85 @@
             "user",
             "client_ip",
             "database",
+            "tenant",
             "global"
           ]
+        },
+        "default_qps": {
+          "$ref": "#/$defs/count"
+        },
+        "default_burst": {
+          "$ref": "#/$defs/count"
         },
         "max_concurrent": {
           "$ref": "#/$defs/count"
         },
+        "on_limit": {
+          "enum": [
+            "reject",
+            "queue",
+            "throttle",
+            "warn"
+          ]
+        },
+        "cost_estimation": {
+          "type": "boolean"
+        },
         "concurrency_refused_total": {
+          "$ref": "#/$defs/count"
+        },
+        "tracked_keys": {
+          "$ref": "#/$defs/count_or_null"
+        },
+        "waiting": {
+          "$ref": "#/$defs/count_or_null"
+        },
+        "overflow_requests_total": {
+          "$ref": "#/$defs/count_or_null"
+        },
+        "decisions_total": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/rate_limit_decisions"
+            }
+          ]
+        }
+      }
+    },
+    "rate_limit_decisions": {
+      "type": "object",
+      "required": [
+        "allowed",
+        "queued",
+        "throttled",
+        "warned",
+        "refused",
+        "paced",
+        "cancelled"
+      ],
+      "properties": {
+        "allowed": {
+          "$ref": "#/$defs/count"
+        },
+        "queued": {
+          "$ref": "#/$defs/count"
+        },
+        "throttled": {
+          "$ref": "#/$defs/count"
+        },
+        "warned": {
+          "$ref": "#/$defs/count"
+        },
+        "refused": {
+          "$ref": "#/$defs/count"
+        },
+        "paced": {
+          "$ref": "#/$defs/count"
+        },
+        "cancelled": {
           "$ref": "#/$defs/count"
         }
       }
@@ -1352,6 +1582,340 @@
           "$ref": "#/$defs/count"
         },
         "evictions_total": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "switchover": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "state",
+        "reason",
+        "held_for_ms",
+        "held_requests",
+        "max_hold_ms",
+        "max_held_requests",
+        "holds_total",
+        "held_total",
+        "hold_timeouts_total",
+        "hold_refused_total",
+        "forced_releases_total"
+      ],
+      "properties": {
+        "enabled": {
+          "const": true
+        },
+        "state": {
+          "enum": [
+            "passthrough",
+            "holding",
+            "draining"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "leader_lost",
+            "promotion",
+            "cutover",
+            "manual",
+            null
+          ]
+        },
+        "held_for_ms": {
+          "$ref": "#/$defs/count_or_null"
+        },
+        "held_requests": {
+          "$ref": "#/$defs/count"
+        },
+        "max_hold_ms": {
+          "$ref": "#/$defs/count"
+        },
+        "max_held_requests": {
+          "$ref": "#/$defs/count"
+        },
+        "holds_total": {
+          "$ref": "#/$defs/count"
+        },
+        "held_total": {
+          "$ref": "#/$defs/count"
+        },
+        "hold_timeouts_total": {
+          "$ref": "#/$defs/count"
+        },
+        "hold_refused_total": {
+          "$ref": "#/$defs/count"
+        },
+        "forced_releases_total": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "batch": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "open_batches",
+        "members_total",
+        "committed_total",
+        "coalesced_total",
+        "unknown_outcome_total"
+      ],
+      "properties": {
+        "enabled": {
+          "const": true
+        },
+        "open_batches": {
+          "$ref": "#/$defs/count"
+        },
+        "members_total": {
+          "$ref": "#/$defs/count"
+        },
+        "committed_total": {
+          "$ref": "#/$defs/count"
+        },
+        "coalesced_total": {
+          "$ref": "#/$defs/count"
+        },
+        "unknown_outcome_total": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "circuit_breaker": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "failure_threshold",
+        "failure_window_secs",
+        "open_secs",
+        "adaptive_threshold",
+        "open_nodes",
+        "half_open_nodes",
+        "opens_total",
+        "fast_fails_total"
+      ],
+      "properties": {
+        "enabled": {
+          "const": true
+        },
+        "failure_threshold": {
+          "$ref": "#/$defs/count"
+        },
+        "failure_window_secs": {
+          "$ref": "#/$defs/count"
+        },
+        "open_secs": {
+          "$ref": "#/$defs/count"
+        },
+        "adaptive_threshold": {
+          "type": "boolean"
+        },
+        "open_nodes": {
+          "$ref": "#/$defs/count"
+        },
+        "half_open_nodes": {
+          "$ref": "#/$defs/count"
+        },
+        "opens_total": {
+          "$ref": "#/$defs/count"
+        },
+        "fast_fails_total": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "analytics": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "expose_query_text",
+        "slow_query_ms",
+        "fingerprints_tracked",
+        "queries_total",
+        "errors_total",
+        "slow_queries_total",
+        "dropped_total",
+        "pattern_alerts_total"
+      ],
+      "properties": {
+        "enabled": {
+          "const": true
+        },
+        "expose_query_text": {
+          "type": "boolean"
+        },
+        "slow_query_ms": {
+          "$ref": "#/$defs/count"
+        },
+        "fingerprints_tracked": {
+          "$ref": "#/$defs/count"
+        },
+        "queries_total": {
+          "$ref": "#/$defs/count"
+        },
+        "errors_total": {
+          "$ref": "#/$defs/count"
+        },
+        "slow_queries_total": {
+          "$ref": "#/$defs/count"
+        },
+        "dropped_total": {
+          "$ref": "#/$defs/count"
+        },
+        "pattern_alerts_total": {
+          "type": "object",
+          "required": [
+            "n_plus_one",
+            "burst"
+          ],
+          "properties": {
+            "n_plus_one": {
+              "$ref": "#/$defs/count"
+            },
+            "burst": {
+              "$ref": "#/$defs/count"
+            }
+          }
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "mode",
+        "tenant_binding",
+        "require_tls",
+        "allow_loopback_plaintext",
+        "attempts_total",
+        "successes_total",
+        "rejections_total",
+        "refused_total",
+        "cache_hits_total",
+        "provider_errors_total",
+        "tls_required_total",
+        "protocol_errors_total",
+        "jwks_refreshes_total",
+        "jwks_refresh_failures_total",
+        "api_key_reloads_total",
+        "api_key_reload_failures_total"
+      ],
+      "properties": {
+        "enabled": {
+          "const": true
+        },
+        "mode": {
+          "enum": [
+            "jwt",
+            "oauth",
+            "api_key",
+            "ldap",
+            "cert"
+          ]
+        },
+        "tenant_binding": {
+          "enum": [
+            "off",
+            "verify",
+            "from_claim"
+          ]
+        },
+        "require_tls": {
+          "type": "boolean"
+        },
+        "allow_loopback_plaintext": {
+          "type": "boolean"
+        },
+        "attempts_total": {
+          "$ref": "#/$defs/count"
+        },
+        "successes_total": {
+          "$ref": "#/$defs/count"
+        },
+        "rejections_total": {
+          "$ref": "#/$defs/count"
+        },
+        "refused_total": {
+          "$ref": "#/$defs/count"
+        },
+        "cache_hits_total": {
+          "$ref": "#/$defs/count"
+        },
+        "provider_errors_total": {
+          "$ref": "#/$defs/count"
+        },
+        "tls_required_total": {
+          "$ref": "#/$defs/count"
+        },
+        "protocol_errors_total": {
+          "$ref": "#/$defs/count"
+        },
+        "jwks_refreshes_total": {
+          "$ref": "#/$defs/count"
+        },
+        "jwks_refresh_failures_total": {
+          "$ref": "#/$defs/count"
+        },
+        "api_key_reloads_total": {
+          "$ref": "#/$defs/count"
+        },
+        "api_key_reload_failures_total": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "schema_routing": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "tables",
+        "discovery_enabled",
+        "backend_unsupported",
+        "analytics_decisions_total",
+        "vector_decisions_total",
+        "preferred_decisions_total",
+        "rule_decisions_total",
+        "ddl_signals_total",
+        "refreshes_ok_total",
+        "refreshes_failed_total",
+        "refreshes_unsupported_total"
+      ],
+      "properties": {
+        "enabled": {
+          "const": true
+        },
+        "tables": {
+          "$ref": "#/$defs/count"
+        },
+        "discovery_enabled": {
+          "type": "boolean"
+        },
+        "backend_unsupported": {
+          "type": "boolean"
+        },
+        "analytics_decisions_total": {
+          "$ref": "#/$defs/count"
+        },
+        "vector_decisions_total": {
+          "$ref": "#/$defs/count"
+        },
+        "preferred_decisions_total": {
+          "$ref": "#/$defs/count"
+        },
+        "rule_decisions_total": {
+          "$ref": "#/$defs/count"
+        },
+        "ddl_signals_total": {
+          "$ref": "#/$defs/count"
+        },
+        "refreshes_ok_total": {
+          "$ref": "#/$defs/count"
+        },
+        "refreshes_failed_total": {
+          "$ref": "#/$defs/count"
+        },
+        "refreshes_unsupported_total": {
           "$ref": "#/$defs/count"
         }
       }

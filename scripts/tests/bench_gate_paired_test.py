@@ -29,9 +29,26 @@ def load_module(path, name):
     return mod
 
 
+def _private_mkdtemp() -> pathlib.Path:
+    os.umask(0o077)
+    for var, suffix in (("HDB_TEST_TMPDIR", None), ("XDG_RUNTIME_DIR", "t")):
+        raw = os.environ.get(var, "").strip()
+        if raw and raw not in ("/tmp", "/dev/shm") and not raw.startswith(("/tmp/", "/dev/shm/")):
+            base = pathlib.Path(raw) / suffix if suffix else pathlib.Path(raw)
+            break
+    else:
+        base = pathlib.Path.home() / ".cache" / "wt-tmp"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="w-", dir=str(base)))
+    os.chmod(tmp, 0o700)
+    return tmp
+
+
 class PairedGateDraftTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="paired-gate-test-"))
+        self.tmp = _private_mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         self.work = self.tmp / "work"
         self.out = self.tmp / "out"
         self.work.mkdir()
@@ -67,7 +84,8 @@ class PairedGateDraftTests(unittest.TestCase):
         cls.cc = shutil.which("cc")
         if not cls.cc:
             raise RuntimeError("cc is required for native process identity tests")
-        cls.root = pathlib.Path(tempfile.mkdtemp(prefix="paired-gate-cc-"))
+        cls.root = _private_mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.root, True)
         cls.draft_copy = cls.root / "bench-gate-paired-draft.py"
         shutil.copy2(DRAFT, cls.draft_copy)
         shutil.copy2(COMPARATOR, cls.root / "bench-gate-compare.py")

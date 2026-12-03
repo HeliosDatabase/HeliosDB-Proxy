@@ -49,7 +49,6 @@ import json
 import pathlib
 import subprocess
 import sys
-import tempfile
 import uuid
 
 sys.dont_write_bytecode = True
@@ -266,8 +265,7 @@ def main():
                           ("multi_copy", case_multi_copy), ("unknown", case_unknown),
                           ("autosave", case_autosave), ("pipeline", case_pipeline),
                           ("ext_copy", case_ext_copy)]:
-            with tempfile.TemporaryDirectory(prefix="proxy-trset-") as temp:
-                temp = pathlib.Path(temp)
+            with tr08.wire.private_tempdir() as temp:
                 proc, log, client = tr08.start_proxy(args.binary, temp, tr08.PG_ADDRESS[1],
                                                      mode="session")
                 report = {"case": case}

@@ -8,15 +8,56 @@ or durability. Exit 1 means a safety invariant was violated; 2 is a harness erro
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
+import os
 import pathlib
+import shutil
 import socket
 import struct
 import subprocess
 import tempfile
 import threading
 import time
+
+
+def _is_shared_tmp(raw: str) -> bool:
+    p = raw.strip()
+    return (
+        not p
+        or p in ("/tmp", "/dev/shm")
+        or p.startswith("/tmp/")
+        or p.startswith("/dev/shm/")
+    )
+
+
+def private_base_dir() -> pathlib.Path:
+    os.umask(0o077)
+    explicit = os.environ.get("HDB_TEST_TMPDIR", "")
+    if explicit and not _is_shared_tmp(explicit):
+        base = pathlib.Path(explicit)
+    else:
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+        if xdg and not _is_shared_tmp(xdg):
+            base = pathlib.Path(xdg) / "t"
+        else:
+            base = pathlib.Path.home() / ".cache" / "wt-tmp"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    return base
+
+
+@contextlib.contextmanager
+def private_tempdir(prefix: str = "w-"):
+    os.umask(0o077)
+    base = private_base_dir()
+    temp = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
+    os.chmod(temp, 0o700)
+    try:
+        yield temp
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
 
 
 def frame(tag, body=b""):
@@ -255,8 +296,7 @@ def scenario(binary, name, mode, setup, fault_sql, partial=False, cap=256, flush
     proc = None
     client = None
     try:
-        with tempfile.TemporaryDirectory(prefix="proxy-tr-boundary-") as temp:
-            temp = pathlib.Path(temp)
+        with private_tempdir() as temp:
             port, admin = free_port(), free_port()
             cfg = f'''listen_address = "127.0.0.1:{port}"
 admin_address = "127.0.0.1:{admin}"

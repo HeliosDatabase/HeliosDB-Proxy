@@ -119,6 +119,8 @@ impl Harness {
                 let sql = String::from_utf8(body).unwrap();
                 let reply = if sql == "SHOW ALL" {
                     settings()
+                } else if super::super::cache_deps::test_support::is_resolver(&sql) {
+                    super::super::cache_deps::test_support::plain_tables(&sql, b'I')
                 } else {
                     let reply = scalar(match sql.as_str() {
                         "SELECT 42" => "42",
@@ -443,7 +445,7 @@ async fn cache_effects_contract_default_edge_literals_keep_distinct_real_hits() 
 #[tokio::test]
 async fn cache_effects_contract_reload_keeps_both_running_contracts() {
     for initial in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let path = dir.path().join("proxy.toml");
         let mut config = test_config();
         config.cache.enabled = true;

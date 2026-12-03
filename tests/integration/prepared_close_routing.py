@@ -37,7 +37,6 @@ import json
 import pathlib
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
@@ -228,8 +227,7 @@ def main():
         version = start_postgres(name, tr08.PG_ADDRESS[1])
         tr08.pg_query("CREATE TABLE f2t (id int PRIMARY KEY, v int)")
         tr08.pg_query("INSERT INTO f2t VALUES (1, 0), (2, 0)")
-        with tempfile.TemporaryDirectory(prefix="proxy-f2-") as temp:
-            temp = pathlib.Path(temp)
+        with wire.private_tempdir() as temp:
             proc, log, address = start_proxy(args.binary, temp, tr08.PG_ADDRESS[1])
             try:
                 for case, run in [("replaced", case_replaced), ("closed", case_closed),

@@ -431,7 +431,7 @@ fn extended_batch_tables_union_and_wildcard() {
 /// oversize.
 #[tokio::test]
 async fn a_sighup_reload_moves_the_edge_entry_ceiling() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_tmp::tempdir();
     let path = dir.path().join("proxy.toml");
     let nodes = "[[nodes]]\nhost = \"pg-p\"\nport = 5432\nrole = \"primary\"\n";
     let config_with =

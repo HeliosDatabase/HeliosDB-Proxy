@@ -9,13 +9,16 @@
 #
 #   BACKEND_PORT=54399 ./copy-formats-test.sh <proxy-binary>   # default Nano test port
 set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:-./target/release/heliosdb-proxy}"
 IMG="postgres:18.4-bookworm"
 BPORT="${BACKEND_PORT:-54399}"
 BUSER="${BACKEND_USER:-postgres}"
 BDB="${BACKEND_DB:-postgres}"
 BPASS="${BACKEND_PASS:-}"
-OUT="${OUT:-/tmp/copy-formats}"; rm -rf "$OUT"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
@@ -49,7 +52,8 @@ EOF
 
 "$BIN" --config "$OUT/proxy.toml" >"$OUT/proxy.log" 2>&1 &
 P=$!
-trap 'kill "$P" 2>/dev/null; wait "$P" 2>/dev/null' EXIT
+cleanup(){ kill "${P:-}" 2>/dev/null; wait "${P:-}" 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 C="host=127.0.0.1 port=6432 user=$BUSER dbname=$BDB sslmode=disable"
 psqlp(){ docker run --rm -i --network host -e PGPASSWORD="$BPASS" "$IMG" psql "$C" "$@" 2>&1; }
 for i in $(seq 1 30); do psqlp -tAc "select 1" >/dev/null 2>&1 && break; sleep 0.3; done

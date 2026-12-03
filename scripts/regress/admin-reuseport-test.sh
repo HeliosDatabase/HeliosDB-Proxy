@@ -6,8 +6,11 @@
 # kill the first and confirm the admin port still answers (only the second is
 # left). Both also share the client listen address (already SO_REUSEPORT).
 set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:-./target/release/heliosdb-proxy}"
-OUT="${OUT:-/tmp/admin-reuseport}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
@@ -41,7 +44,8 @@ EOF
 
 "$BIN" --config "$OUT/proxy.toml" >"$OUT/a.log" 2>&1 & A=$!
 "$BIN" --config "$OUT/proxy.toml" >"$OUT/b.log" 2>&1 & B=$!
-trap 'kill "$A" "$B" 2>/dev/null; wait 2>/dev/null' EXIT
+cleanup(){ kill "${A:-}" "${B:-}" 2>/dev/null; wait 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 for i in $(seq 1 30); do admin_up && break; sleep 0.3; done
 
 # 1. Both processes alive (neither died on a bind collision).

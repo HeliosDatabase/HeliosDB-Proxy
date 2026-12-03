@@ -10,9 +10,9 @@
 # means writes were lost or reordered across failover.
 #
 # Usage:
-#   checksum.sh snapshot pre        # writes /tmp/helios-it-pre.json
+#   checksum.sh snapshot pre        # writes $OUT_DIR/snap-pre.json
 #   # ... run scenario, wait for pgbench to finish ...
-#   checksum.sh snapshot post       # writes /tmp/helios-it-post.json
+#   checksum.sh snapshot post       # writes $OUT_DIR/snap-post.json
 #   checksum.sh compare pre post    # prints pass/fail and per-table diff
 #
 # Assumes `docker compose -f tests/docker/cluster.yml` is up and
@@ -20,8 +20,13 @@
 
 set -euo pipefail
 
-COMPOSE="docker compose -f $(dirname "$0")/cluster.yml"
-OUT_DIR="/tmp"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../scripts/lib/temp.sh
+. "$HERE/../../scripts/lib/temp.sh"
+
+COMPOSE="docker compose -f $HERE/cluster.yml"
+OUT_DIR="${OUT_DIR:-$HDB_PRIV_TMP/it-checksum}"
+hdb_ensure_private_dir "$OUT_DIR"
 PROXY_HOST="${PROXY_HOST:-127.0.0.1}"
 PROXY_PORT="${PROXY_PORT:-5500}"
 PGDB="${PGDB:-appdb}"
@@ -34,7 +39,7 @@ TABLES=(pgbench_accounts pgbench_branches pgbench_tellers pgbench_history)
 
 snapshot() {
   local tag="$1"
-  local out="$OUT_DIR/helios-it-${tag}.json"
+  local out="$OUT_DIR/snap-${tag}.json"
   echo "[snapshot] writing $out"
   {
     echo "{"
@@ -65,8 +70,8 @@ snapshot() {
 compare() {
   local pre_tag="$1"
   local post_tag="$2"
-  local pre="$OUT_DIR/helios-it-${pre_tag}.json"
-  local post="$OUT_DIR/helios-it-${post_tag}.json"
+  local pre="$OUT_DIR/snap-${pre_tag}.json"
+  local post="$OUT_DIR/snap-${post_tag}.json"
   if [[ ! -f "$pre" || ! -f "$post" ]]; then
     echo "missing snapshot(s): $pre, $post" >&2
     exit 2
@@ -116,7 +121,7 @@ Usage: $(basename "$0") snapshot {pre|post}
        $(basename "$0") compare pre post
 
 Tables checked: ${TABLES[*]}
-Output files:   /tmp/helios-it-{pre,post}.json
+Output files:   \$OUT_DIR/snap-{pre,post}.json
 USAGE
   exit 1
 }

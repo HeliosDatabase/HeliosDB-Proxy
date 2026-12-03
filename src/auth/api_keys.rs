@@ -466,57 +466,231 @@ impl ApiKeyManager {
         state.check_and_increment(limit)
     }
 
-    /// Generate a random key value
+    /// Generate a cryptographically random 256-bit key value (`OsRng`).
     fn generate_random_key(&self) -> String {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        );
-        hasher.write_usize(std::process::id() as usize);
-
-        let hash1 = hasher.finish();
-
-        hasher.write_u64(hash1);
-        let hash2 = hasher.finish();
-
-        format!("{:016x}{:016x}", hash1, hash2)
+        use rand::RngCore;
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        hex_lower(&bytes)
     }
 
-    /// Generate a key ID
+    /// Generate a cryptographically random 128-bit key ID (`OsRng`).
     fn generate_key_id(&self) -> String {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        );
-
-        format!("key_{:016x}", hasher.finish())
+        use rand::RngCore;
+        let mut bytes = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        format!("key_{}", hex_lower(&bytes))
     }
 
-    /// Hash a key value
+    /// Hash a key value with SHA-256 (lowercase hex).
     fn hash_key(&self, key: &str) -> String {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut hasher);
-
-        // In production, use a cryptographic hash like SHA-256
-        format!("{:016x}", hasher.finish())
+        api_key_file_hash(key)
     }
 
     /// Get the key prefix
     pub fn key_prefix(&self) -> &str {
         &self.key_prefix
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Constant-time byte-slice comparison (does not early-exit when lengths match).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Compute the 64-character lowercase SHA-256 hex digest expected in an
+/// `[auth.api_keys] file` entry (`<key_id>:<sha256-hex>:<user>[:<tenant>]`).
+pub fn api_key_file_hash(raw_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest(raw_key.as_bytes()).into();
+    hex_lower(&digest)
+}
+
+/// Verified principal returned by [`ApiKeyStore::verify`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiKeyRecord {
+    pub key_id: String,
+    pub user: String,
+    pub tenant: Option<String>,
+}
+
+#[derive(Clone)]
+struct StoredKey {
+    digest: [u8; 32],
+    record: ApiKeyRecord,
+}
+
+/// File-backed SHA-256 API key verifier (`[auth.api_keys] file`).
+///
+/// Format per non-empty, non-`#` line:
+/// `<key_id>:<64-hex-sha256>:<user>` or `<key_id>:<64-hex-sha256>:<user>:<tenant>`.
+pub struct ApiKeyStore {
+    path: std::path::PathBuf,
+    keys: RwLock<Arc<Vec<StoredKey>>>,
+}
+
+impl ApiKeyStore {
+    /// Load and validate all entries from `path`. Fails fast on malformed
+    /// lines, duplicate `key_id`s, or duplicate key hashes.
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let path = path.as_ref().to_path_buf();
+        let parsed = Self::parse_file(&path)?;
+        Ok(Self {
+            path,
+            keys: RwLock::new(Arc::new(parsed)),
+        })
+    }
+
+    /// Reload the key file atomically on SIGHUP. On error the currently active
+    /// key list stays in effect.
+    pub fn reload(&self) -> Result<usize, String> {
+        let parsed = Self::parse_file(&self.path)?;
+        let count = parsed.len();
+        *self.keys.write() = Arc::new(parsed);
+        Ok(count)
+    }
+
+    /// Reload from a potentially updated path on SIGHUP.
+    pub fn reload_from(&self, path: impl AsRef<std::path::Path>) -> Result<usize, String> {
+        let parsed = Self::parse_file(path.as_ref())?;
+        let count = parsed.len();
+        *self.keys.write() = Arc::new(parsed);
+        Ok(count)
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.read().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Verify `candidate` in constant time across all loaded digests (no
+    /// early exit on match so timing does not reveal key position).
+    pub fn verify(&self, candidate: &str) -> Option<ApiKeyRecord> {
+        if candidate.is_empty() {
+            return None;
+        }
+        use sha2::{Digest, Sha256};
+        let digest: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
+        let snapshot = self.keys.read().clone();
+        let mut matched: Option<usize> = None;
+        for (idx, entry) in snapshot.iter().enumerate() {
+            if constant_time_eq(&digest, &entry.digest) {
+                matched = Some(idx);
+            }
+        }
+        matched.map(|idx| snapshot[idx].record.clone())
+    }
+
+    fn parse_file(path: &std::path::Path) -> Result<Vec<StoredKey>, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("reading api_keys file {}: {e}", path.display()))?;
+        let mut out = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_digests = std::collections::HashSet::new();
+
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split(':').collect();
+            if parts.len() != 3 && parts.len() != 4 {
+                return Err(format!(
+                    "api_keys file {} line {line_no}: expected <key_id>:<sha256-hex>:<user>[:<tenant>]",
+                    path.display()
+                ));
+            }
+            let key_id = parts[0].trim();
+            let hex_digest = parts[1].trim();
+            let user = parts[2].trim();
+            let tenant = parts.get(3).map(|t| t.trim()).filter(|t| !t.is_empty());
+            if parts.len() == 4 && tenant.is_none() {
+                return Err(format!(
+                    "api_keys file {} line {line_no}: trailing ':' has empty tenant",
+                    path.display()
+                ));
+            }
+            if key_id.is_empty() || user.is_empty() {
+                return Err(format!(
+                    "api_keys file {} line {line_no}: key_id and user must be non-empty",
+                    path.display()
+                ));
+            }
+            let digest = decode_sha256_hex(hex_digest).ok_or_else(|| {
+                format!(
+                    "api_keys file {} line {line_no}: invalid 64-char hex SHA-256 digest",
+                    path.display()
+                )
+            })?;
+            if !seen_ids.insert(key_id.to_owned()) {
+                return Err(format!(
+                    "api_keys file {} line {line_no}: duplicate key_id '{key_id}'",
+                    path.display()
+                ));
+            }
+            if !seen_digests.insert(digest) {
+                return Err(format!(
+                    "api_keys file {} line {line_no}: duplicate key digest",
+                    path.display()
+                ));
+            }
+            out.push(StoredKey {
+                digest,
+                record: ApiKeyRecord {
+                    key_id: key_id.to_owned(),
+                    user: user.to_owned(),
+                    tenant: tenant.map(str::to_owned),
+                },
+            });
+        }
+
+        if out.is_empty() {
+            return Err(format!("api_keys file {} contains no keys", path.display()));
+        }
+        Ok(out)
+    }
+}
+
+fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

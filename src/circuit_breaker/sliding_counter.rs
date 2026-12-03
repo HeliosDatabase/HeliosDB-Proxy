@@ -1,40 +1,55 @@
 //! Sliding Window Counter for Failure Tracking
 //!
 //! Implements a sliding window counter for tracking failures over a time period.
-//! Unlike the rate limiting sliding window, this one is optimized for counting
-//! discrete events rather than enforcing limits.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Events a counter keeps unless stated otherwise (a bound on its memory).
+pub const DEFAULT_MAX_EVENTS: usize = 1000;
 
 /// Sliding window counter for tracking events over time
 #[derive(Debug)]
 pub struct SlidingWindowCounter {
-    /// Event timestamps
     events: Mutex<VecDeque<Instant>>,
-    /// Window duration
-    window: Duration,
-    /// Optional maximum events to track (for memory bounding)
-    max_events: Option<usize>,
+    window_nanos: AtomicU64,
+    max_events: AtomicUsize,
 }
 
 impl SlidingWindowCounter {
-    /// Create a new sliding window counter
+    /// Create a new sliding window counter keeping at most
+    /// [`DEFAULT_MAX_EVENTS`] events.
     pub fn new(window: Duration) -> Self {
-        Self {
-            events: Mutex::new(VecDeque::new()),
-            window,
-            max_events: Some(1000), // Default cap to prevent unbounded growth
-        }
+        Self::with_max_events(window, DEFAULT_MAX_EVENTS)
     }
 
     /// Create counter with specific maximum events
     pub fn with_max_events(window: Duration, max_events: usize) -> Self {
         Self {
             events: Mutex::new(VecDeque::new()),
-            window,
-            max_events: Some(max_events),
+            window_nanos: AtomicU64::new(nanos(window)),
+            max_events: AtomicUsize::new(max_events),
+        }
+    }
+
+    fn window(&self) -> Duration {
+        Duration::from_nanos(self.window_nanos.load(Ordering::Relaxed))
+    }
+
+    /// Change the window (events older than the new one leave at the next
+    /// count) and the most events kept.
+    pub fn reconfigure(&self, window: Duration, max_events: usize) {
+        self.window_nanos.store(nanos(window), Ordering::Relaxed);
+        self.max_events.store(max_events, Ordering::Relaxed);
+    }
+
+    fn prune(&self, events: &mut VecDeque<Instant>, now: Instant) {
+        if let Some(cutoff) = now.checked_sub(self.window()) {
+            while events.front().map(|&t| t < cutoff).unwrap_or(false) {
+                events.pop_front();
+            }
         }
     }
 
@@ -43,21 +58,11 @@ impl SlidingWindowCounter {
         let now = Instant::now();
         let mut events = self.events.lock().expect("lock poisoned");
 
-        // Remove expired events. `Instant - Duration` panics on underflow,
-        // and the monotonic clock can start near zero (e.g. shortly after
-        // host boot). If the process hasn't been up for one full window
-        // yet, nothing can be expired — prune nothing this pass.
-        if let Some(cutoff) = now.checked_sub(self.window) {
-            while events.front().map(|&t| t < cutoff).unwrap_or(false) {
-                events.pop_front();
-            }
-        }
-
-        // Add new event
+        self.prune(&mut events, now);
         events.push_back(now);
 
-        // Enforce max events if set
-        if let Some(max) = self.max_events {
+        let max = self.max_events.load(Ordering::Relaxed);
+        if max > 0 {
             while events.len() > max {
                 events.pop_front();
             }
@@ -70,17 +75,7 @@ impl SlidingWindowCounter {
     pub fn count(&self) -> u32 {
         let now = Instant::now();
         let mut events = self.events.lock().expect("lock poisoned");
-
-        // Remove expired events. `Instant - Duration` panics on underflow,
-        // and the monotonic clock can start near zero (e.g. shortly after
-        // host boot). If the process hasn't been up for one full window
-        // yet, nothing can be expired — prune nothing this pass.
-        if let Some(cutoff) = now.checked_sub(self.window) {
-            while events.front().map(|&t| t < cutoff).unwrap_or(false) {
-                events.pop_front();
-            }
-        }
-
+        self.prune(&mut events, now);
         events.len() as u32
     }
 
@@ -92,7 +87,7 @@ impl SlidingWindowCounter {
 
     /// Get the window duration
     pub fn window_duration(&self) -> Duration {
-        self.window
+        self.window()
     }
 
     /// Check if there are any events in the window
@@ -110,17 +105,7 @@ impl SlidingWindowCounter {
     pub fn first_event_time(&self) -> Option<Instant> {
         let now = Instant::now();
         let mut events = self.events.lock().expect("lock poisoned");
-
-        // Remove expired events. `Instant - Duration` panics on underflow,
-        // and the monotonic clock can start near zero (e.g. shortly after
-        // host boot). If the process hasn't been up for one full window
-        // yet, nothing can be expired — prune nothing this pass.
-        if let Some(cutoff) = now.checked_sub(self.window) {
-            while events.front().map(|&t| t < cutoff).unwrap_or(false) {
-                events.pop_front();
-            }
-        }
-
+        self.prune(&mut events, now);
         events.front().copied()
     }
 
@@ -139,26 +124,20 @@ impl SlidingWindowCounter {
             }
         }
 
-        count as f64 / self.window.as_secs_f64()
+        count as f64 / self.window().as_secs_f64()
     }
 
     /// Get events for statistics (returns copy of timestamps)
     pub fn get_events(&self) -> Vec<Instant> {
         let now = Instant::now();
         let mut events = self.events.lock().expect("lock poisoned");
-
-        // Remove expired events. `Instant - Duration` panics on underflow,
-        // and the monotonic clock can start near zero (e.g. shortly after
-        // host boot). If the process hasn't been up for one full window
-        // yet, nothing can be expired — prune nothing this pass.
-        if let Some(cutoff) = now.checked_sub(self.window) {
-            while events.front().map(|&t| t < cutoff).unwrap_or(false) {
-                events.pop_front();
-            }
-        }
-
+        self.prune(&mut events, now);
         events.iter().copied().collect()
     }
+}
+
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl Clone for SlidingWindowCounter {
@@ -166,33 +145,24 @@ impl Clone for SlidingWindowCounter {
         let events = self.events.lock().expect("lock poisoned");
         Self {
             events: Mutex::new(events.clone()),
-            window: self.window,
-            max_events: self.max_events,
+            window_nanos: AtomicU64::new(self.window_nanos.load(Ordering::Relaxed)),
+            max_events: AtomicUsize::new(self.max_events.load(Ordering::Relaxed)),
         }
     }
 }
 
 /// Counter with sub-window bucketing for more efficient counting
-/// Uses a circular buffer of buckets for O(1) operations
 #[derive(Debug)]
 pub struct BucketedCounter {
-    /// Bucket counts
     buckets: Mutex<Vec<u32>>,
-    /// Bucket duration
     bucket_duration: Duration,
-    /// Number of buckets
     num_buckets: usize,
-    /// Current bucket index
     current_bucket: Mutex<usize>,
-    /// Last update time
     last_update: Mutex<Instant>,
 }
 
 impl BucketedCounter {
     /// Create a new bucketed counter
-    ///
-    /// `window` is the total time window
-    /// `num_buckets` is the number of sub-buckets (more = finer granularity)
     pub fn new(window: Duration, num_buckets: usize) -> Self {
         let num_buckets = num_buckets.max(1);
         let bucket_duration = window / num_buckets as u32;
@@ -206,13 +176,11 @@ impl BucketedCounter {
         }
     }
 
-    /// Advance time and clear old buckets
     fn advance_time(&self) {
         let now = Instant::now();
         let mut last_update = self.last_update.lock().expect("lock poisoned");
         let elapsed = now.duration_since(*last_update);
 
-        // How many bucket periods have elapsed?
         let buckets_to_clear = (elapsed.as_nanos() / self.bucket_duration.as_nanos()) as usize;
 
         if buckets_to_clear > 0 {
@@ -354,7 +322,6 @@ mod tests {
         }
 
         let rate = counter.rate();
-        // Should be approximately 100 events/sec (10 events over ~100ms)
         assert!(rate > 0.0);
     }
 
@@ -369,15 +336,27 @@ mod tests {
 
         counter.increment();
         assert_eq!(counter.count(), 3);
-        assert_eq!(cloned.count(), 2); // Clone is independent
+        assert_eq!(cloned.count(), 2);
+    }
+
+    #[test]
+    fn reconfigure_changes_window_and_bound() {
+        let counter = SlidingWindowCounter::new(Duration::from_secs(60));
+        for _ in 0..5 {
+            counter.increment();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        counter.reconfigure(Duration::from_millis(10), 2);
+        assert_eq!(counter.count(), 0);
+        for _ in 0..5 {
+            counter.increment();
+        }
+        assert_eq!(counter.count(), 2);
+        assert_eq!(counter.window_duration(), Duration::from_millis(10));
     }
 
     #[test]
     fn window_larger_than_uptime_does_not_panic() {
-        // Regression: `now - self.window` panicked on Instant underflow when
-        // the monotonic clock was younger than the window (near host boot).
-        // A window larger than any possible uptime forces the checked_sub
-        // None path: nothing is old enough to expire, so every event is kept.
         let counter = SlidingWindowCounter::new(Duration::from_secs(u64::MAX));
         assert_eq!(counter.increment(), 1);
         assert_eq!(counter.increment(), 2);

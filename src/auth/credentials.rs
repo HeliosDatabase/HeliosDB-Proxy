@@ -43,7 +43,7 @@ pub enum CredentialError {
 }
 
 /// Database credential
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DatabaseCredential {
     /// Username
     pub username: String,
@@ -68,6 +68,21 @@ pub struct DatabaseCredential {
 
     /// Source provider
     pub source: CredentialSource,
+}
+
+impl std::fmt::Debug for DatabaseCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseCredential")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("database", &self.database)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("options", &self.options)
+            .field("expires_at", &self.expires_at)
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 impl DatabaseCredential {

@@ -12,11 +12,8 @@ use parking_lot::RwLock;
 /// Rolling statistics calculator
 #[derive(Debug)]
 pub struct RollingStats {
-    /// Data points
     values: RwLock<VecDeque<(Instant, f64)>>,
-    /// Window duration
     window: Duration,
-    /// Maximum number of data points
     max_points: usize,
 }
 
@@ -44,17 +41,12 @@ impl RollingStats {
         let now = Instant::now();
         let mut values = self.values.write();
 
-        // Remove expired entries. `Instant - Duration` panics on underflow,
-        // and the monotonic clock can start near zero (e.g. shortly after
-        // host boot). If the process hasn't been up for one full window
-        // yet, nothing can be expired — prune nothing this pass.
         if let Some(cutoff) = now.checked_sub(self.window) {
             while values.front().map(|(t, _)| *t < cutoff).unwrap_or(false) {
                 values.pop_front();
             }
         }
 
-        // Enforce max points
         while values.len() >= self.max_points {
             values.pop_front();
         }
@@ -67,10 +59,6 @@ impl RollingStats {
         let now = Instant::now();
         let mut values = self.values.write();
 
-        // Remove expired entries. `Instant - Duration` panics on underflow,
-        // and the monotonic clock can start near zero (e.g. shortly after
-        // host boot). If the process hasn't been up for one full window
-        // yet, nothing can be expired — prune nothing this pass.
         if let Some(cutoff) = now.checked_sub(self.window) {
             while values.front().map(|(t, _)| *t < cutoff).unwrap_or(false) {
                 values.pop_front();
@@ -105,10 +93,6 @@ impl RollingStats {
         let now = Instant::now();
         let mut values = self.values.write();
 
-        // Remove expired entries. `Instant - Duration` panics on underflow,
-        // and the monotonic clock can start near zero (e.g. shortly after
-        // host boot). If the process hasn't been up for one full window
-        // yet, nothing can be expired — prune nothing this pass.
         if let Some(cutoff) = now.checked_sub(self.window) {
             while values.front().map(|(t, _)| *t < cutoff).unwrap_or(false) {
                 values.pop_front();
@@ -169,25 +153,12 @@ impl Clone for RollingStats {
 /// Adaptive threshold calculator
 #[derive(Debug)]
 pub struct AdaptiveThreshold {
-    /// Historical failure rates
     failure_stats: RollingStats,
-
-    /// Base threshold (starting point)
     base_threshold: AtomicU32,
-
-    /// Minimum threshold (floor)
     min_threshold: u32,
-
-    /// Maximum threshold (ceiling)
     max_threshold: u32,
-
-    /// Number of standard deviations for anomaly detection
     sigma_multiplier: f64,
-
-    /// Minimum samples needed before adapting
     min_samples: usize,
-
-    /// Last computed threshold
     cached_threshold: RwLock<Option<u32>>,
 }
 
@@ -195,11 +166,11 @@ impl AdaptiveThreshold {
     /// Create a new adaptive threshold calculator
     pub fn new(base_threshold: u32) -> Self {
         Self {
-            failure_stats: RollingStats::new(Duration::from_secs(3600)), // 1 hour window
+            failure_stats: RollingStats::new(Duration::from_secs(3600)),
             base_threshold: AtomicU32::new(base_threshold),
             min_threshold: 2,
             max_threshold: 100,
-            sigma_multiplier: 3.0, // 3 sigma rule
+            sigma_multiplier: 3.0,
             min_samples: 10,
             cached_threshold: RwLock::new(None),
         }
@@ -224,26 +195,43 @@ impl AdaptiveThreshold {
         }
     }
 
+    /// Create with every setting: the threshold learns from at most
+    /// `max_points` observations within `window`, adapts once it has
+    /// `min_samples` of them, and stays between `min_threshold` and
+    /// `max_threshold`.
+    pub fn with_settings(
+        base_threshold: u32,
+        window: Duration,
+        bounds: (u32, u32),
+        sigma_multiplier: f64,
+        min_samples: usize,
+        max_points: usize,
+    ) -> Self {
+        Self {
+            failure_stats: RollingStats::with_max_points(window, max_points.max(1)),
+            base_threshold: AtomicU32::new(base_threshold),
+            min_threshold: bounds.0,
+            max_threshold: bounds.1.max(bounds.0),
+            sigma_multiplier,
+            min_samples,
+            cached_threshold: RwLock::new(None),
+        }
+    }
+
     /// Record a failure count observation
     pub fn record_failures(&self, failure_count: u32) {
         self.failure_stats.add(failure_count as f64);
-        // Invalidate cached threshold
         *self.cached_threshold.write() = None;
     }
 
     /// Compute adaptive threshold
-    ///
-    /// Uses the formula: threshold = avg + (sigma_multiplier * std_dev)
-    /// This means the circuit opens when failures exceed normal by 3 sigma (by default)
     pub fn compute_threshold(&self) -> u32 {
-        // Return cached value if available
         if let Some(cached) = *self.cached_threshold.read() {
             return cached;
         }
 
         let base = self.base_threshold.load(Ordering::SeqCst);
 
-        // Need minimum samples for statistical validity
         if self.failure_stats.count() < self.min_samples {
             return base;
         }
@@ -252,19 +240,15 @@ impl AdaptiveThreshold {
             (Some(avg), Some(std)) => {
                 let computed = avg + (self.sigma_multiplier * std);
                 let computed = computed.round() as u32;
-
-                // Clamp to configured bounds
                 computed.clamp(self.min_threshold, self.max_threshold)
             }
             (Some(avg), None) => {
-                // Not enough variance, use average + 50%
                 let computed = (avg * 1.5).round() as u32;
                 computed.clamp(self.min_threshold, self.max_threshold)
             }
             _ => base,
         };
 
-        // Cache the result
         *self.cached_threshold.write() = Some(threshold);
 
         threshold
@@ -369,8 +353,6 @@ mod tests {
     fn test_rolling_stats_std_dev() {
         let stats = RollingStats::new(Duration::from_secs(60));
 
-        // Values: 2, 4, 4, 4, 5, 5, 7, 9
-        // Mean: 5, StdDev: ~2.14
         for v in [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0] {
             stats.add(v);
         }
@@ -398,7 +380,6 @@ mod tests {
     fn test_adaptive_threshold_basic() {
         let adaptive = AdaptiveThreshold::new(5);
 
-        // Not enough samples, should return base
         assert_eq!(adaptive.compute_threshold(), 5);
         assert!(!adaptive.is_calibrated());
     }
@@ -407,14 +388,12 @@ mod tests {
     fn test_adaptive_threshold_with_data() {
         let adaptive = AdaptiveThreshold::with_config(5, Duration::from_secs(3600), 2, 100, 3.0);
 
-        // Add consistent failure counts
         for _ in 0..20 {
             adaptive.record_failures(3);
         }
 
         assert!(adaptive.is_calibrated());
 
-        // With low variance, threshold should be close to average
         let threshold = adaptive.compute_threshold();
         assert!(threshold >= 3);
         assert!(threshold <= 10);
@@ -424,7 +403,6 @@ mod tests {
     fn test_adaptive_threshold_high_variance() {
         let adaptive = AdaptiveThreshold::with_config(5, Duration::from_secs(3600), 2, 100, 3.0);
 
-        // Add highly variable failure counts
         for i in 0..20 {
             adaptive.record_failures(i % 10);
         }
@@ -432,7 +410,6 @@ mod tests {
         let threshold = adaptive.compute_threshold();
         let stats = adaptive.get_stats();
 
-        // Higher variance should increase threshold
         assert!(threshold > stats.average_failures.unwrap_or(0.0) as u32);
     }
 
@@ -451,11 +428,30 @@ mod tests {
     }
 
     #[test]
+    fn with_settings_honours_samples_and_bounds() {
+        let adaptive =
+            AdaptiveThreshold::with_settings(5, Duration::from_secs(3600), (5, 40), 2.0, 4, 8);
+        for _ in 0..3 {
+            adaptive.record_failures(20);
+        }
+        assert!(!adaptive.is_calibrated());
+        assert_eq!(adaptive.compute_threshold(), 5, "base until calibrated");
+        adaptive.record_failures(20);
+        assert_eq!(adaptive.compute_threshold(), 20, "mean, no spread");
+        for _ in 0..8 {
+            adaptive.record_failures(0);
+        }
+        assert_eq!(adaptive.get_stats().sample_count, 8);
+        assert_eq!(adaptive.compute_threshold(), 5);
+        let high =
+            AdaptiveThreshold::with_settings(5, Duration::from_secs(3600), (5, 40), 3.0, 2, 8);
+        high.record_failures(100);
+        high.record_failures(100);
+        assert_eq!(high.compute_threshold(), 40, "clamped to the maximum");
+    }
+
+    #[test]
     fn window_larger_than_uptime_does_not_panic() {
-        // Regression: `now - self.window` panicked on Instant underflow when
-        // the monotonic clock was younger than the window (near host boot).
-        // A window larger than any possible uptime forces the checked_sub
-        // None path: nothing expires, so every data point is retained.
         let stats = RollingStats::new(Duration::from_secs(u64::MAX));
         stats.add(10.0);
         stats.add(20.0);

@@ -1446,7 +1446,7 @@ mod tests {
 
     #[test]
     fn trust_roots_load_from_a_directory_a_file_or_inline_hex() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let a = key(1).verifying_key();
         let b = key(2).verifying_key();
         std::fs::write(dir.path().join("a.pub"), public_key_base64(&a)).unwrap();
@@ -1464,7 +1464,7 @@ mod tests {
         let inline = TrustRoot::load(&hex_lower(b.as_bytes())).unwrap();
         assert_eq!(inline.verify(b"payload", &sig).unwrap(), "inline");
 
-        let empty = tempfile::tempdir().unwrap();
+        let empty = crate::test_tmp::tempdir();
         assert!(TrustRoot::load(empty.path().to_str().unwrap()).is_err());
         std::fs::write(empty.path().join("bad.pub"), "nope").unwrap();
         assert!(TrustRoot::load(empty.path().to_str().unwrap()).is_err());
@@ -1530,7 +1530,7 @@ mod tests {
 
     #[test]
     fn write_atomic_replaces_the_file_and_leaves_no_temporary() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let path = dir.path().join("p.tar.gz");
         write_atomic(&path, b"one", 0o644).unwrap();
         write_atomic(&path, b"two", 0o644).unwrap();

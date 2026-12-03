@@ -1,6 +1,6 @@
 //! HeliosDB Proxy - Main Entry Point
 //!
-//! Standalone proxy binary for HeliosDB-Lite connection routing.
+//! Standalone PostgreSQL wire-protocol proxy binary for PostgreSQL and HeliosDB.
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use heliosdb_proxy::{
@@ -11,11 +11,13 @@ use heliosdb_proxy::{
 };
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-/// HeliosDB Proxy - Connection Router and Failover Recovery
+/// HeliosProxy - PostgreSQL wire-protocol connection router and query proxy
 #[derive(Parser, Debug)]
 #[command(name = "heliosdb-proxy")]
 #[command(version = VERSION)]
-#[command(about = "HeliosDB Proxy - Intelligent connection router for HeliosDB-Lite")]
+#[command(
+    about = "HeliosProxy - PostgreSQL wire-protocol connection router for PostgreSQL and HeliosDB"
+)]
 #[command(arg_required_else_help = false)]
 struct Cli {
     /// Subcommand. When omitted, runs the proxy daemon with the
@@ -81,6 +83,23 @@ enum Command {
         #[command(subcommand)]
         what: InstallWhat,
     },
+    /// Validate a proxy.toml configuration offline (HBA, auth files, TLS PEM + expiry, WASM plugin signatures).
+    Check(CheckArgs),
+}
+
+#[derive(Args, Debug)]
+struct CheckArgs {
+    /// Configuration file path (`-c` / `--config`).
+    #[arg(short = 'c', long = "config")]
+    config: Option<String>,
+
+    /// Treat unknown config keys and uncompiled enabled features as validation errors.
+    #[arg(long)]
+    strict: bool,
+
+    /// Emit a structured JSON validation report to stdout.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -134,12 +153,22 @@ impl From<SkillTargetCli> for InstallTarget {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    if let Some(Command::Install { what }) = cli.command {
-        // Subcommands set up minimal logging and bypass the daemon path.
-        init_logging(&cli.log_level, cli.json_logs);
-        return match what {
-            InstallWhat::Skills(args) => run_install_skills(args),
-        };
+    match cli.command {
+        Some(Command::Install { what }) => {
+            // Subcommands set up minimal logging and bypass the daemon path.
+            init_logging(&cli.log_level, cli.json_logs);
+            return match what {
+                InstallWhat::Skills(args) => run_install_skills(args),
+            };
+        }
+        Some(Command::Check(args)) => {
+            let exit_code = run_check_command(args, cli.config.as_deref());
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            return Ok(());
+        }
+        None => {}
     }
 
     // Daemon mode (existing behaviour).
@@ -156,6 +185,35 @@ async fn main() -> Result<()> {
 
     tracing::info!("Proxy server stopped");
     Ok(())
+}
+
+fn run_check_command(args: CheckArgs, top_level_config: Option<&str>) -> i32 {
+    let Some(path) = args.config.as_deref().or(top_level_config) else {
+        if args.json {
+            println!(
+                r#"{{"valid":false,"errors":[{{"subsystem":"cli","message":"missing -c / --config <path>"}}]}}"#
+            );
+        } else {
+            eprintln!("error: `heliosdb-proxy check` requires `-c <path>` / `--config <path>`");
+        }
+        return 2;
+    };
+    let opts = heliosdb_proxy::check_cli::CheckOptions {
+        config_path: std::path::PathBuf::from(path),
+        strict: args.strict,
+        json: args.json,
+    };
+    let report = heliosdb_proxy::check_cli::run_check(&opts);
+    if args.json {
+        println!("{}", report.to_json_pretty());
+    } else {
+        print!("{}", report.to_human());
+    }
+    if report.valid {
+        0
+    } else {
+        1
+    }
 }
 
 fn run_install_skills(args: SkillsArgs) -> Result<()> {
@@ -428,6 +486,41 @@ mod tests {
             }
             other => panic!("expected Install{{Skills}} subcommand, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn parses_check_subcommand_flags() {
+        let cli = Cli::try_parse_from([
+            "heliosdb-proxy",
+            "check",
+            "-c",
+            "config/proxy.minimal.toml",
+            "--strict",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Check(args)) => {
+                assert_eq!(args.config.as_deref(), Some("config/proxy.minimal.toml"));
+                assert!(args.strict);
+                assert!(args.json);
+            }
+            other => panic!("expected Check subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_command_validates_shipped_minimal_config() {
+        let path = format!("{}/config/proxy.minimal.toml", env!("CARGO_MANIFEST_DIR"));
+        let code = run_check_command(
+            CheckArgs {
+                config: Some(path),
+                strict: false,
+                json: true,
+            },
+            None,
+        );
+        assert_eq!(code, 0);
     }
 
     #[test]

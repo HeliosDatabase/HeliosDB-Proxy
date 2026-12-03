@@ -7,9 +7,11 @@
 # TLS handshake. Also confirms sslmode=disable (plaintext) still works.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:-./target/release/heliosdb-proxy}"
 IMG="postgres:18.4-bookworm"
-OUT="${OUT:-/tmp/tls-test}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
@@ -54,8 +56,8 @@ EOF
 
 "$BIN" --config "$OUT/proxy-tls.toml" >"$OUT/proxy.log" 2>&1 &
 PROXYPID=$!
-cleanup(){ kill "$PROXYPID" 2>/dev/null; wait "$PROXYPID" 2>/dev/null; }
-trap cleanup EXIT
+cleanup(){ kill "$PROXYPID" 2>/dev/null; wait "$PROXYPID" 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 for i in $(seq 1 30); do
   docker run --rm --network host -e PGPASSWORD=benchpass "$IMG" psql "host=127.0.0.1 port=6432 user=bench dbname=benchdb sslmode=disable" -tAc "select 1" >/dev/null 2>&1 && break
   kill -0 "$PROXYPID" 2>/dev/null || { echo "proxy died:"; cat "$OUT/proxy.log"; exit 1; }

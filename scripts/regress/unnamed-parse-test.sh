@@ -8,9 +8,15 @@
 # re-Parse), and interleaved named (\parse) + unnamed (\bind). Runs with the
 # optimization ON (default) and OFF (kill-switch) — results must be identical.
 set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:-./target/release/heliosdb-proxy}"
 IMG="postgres:18.4-bookworm"
-OUT="${OUT:-/tmp/unnamed-parse}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
+P=""
+cleanup(){ [ -n "$P" ] && { kill "$P" 2>/dev/null; wait "$P" 2>/dev/null; }; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
@@ -101,7 +107,7 @@ for mode in on off; do
   P=$!
   for i in $(seq 1 30); do run <<<'SELECT 1' >/dev/null 2>&1 && break; sleep 0.3; done
   test_round "$mode"
-  kill "$P" 2>/dev/null; wait "$P" 2>/dev/null
+  kill "$P" 2>/dev/null; wait "$P" 2>/dev/null; P=""
 done
 
 echo "== unnamed-parse test: PASS=$PASS FAIL=$FAIL =="

@@ -31,6 +31,8 @@ pub struct NodeFacts<'a> {
     pub weight: u32,
     pub latency_ms: f64,
     pub lag_bytes: Option<u64>,
+    pub primary_lsn: Option<u64>,
+    pub replay_lsn: Option<u64>,
 }
 
 /// Who decides the write target.
@@ -55,6 +57,7 @@ pub struct ReplicaView {
     pub weight: u32,
     pub latency_ms: f64,
     pub lag_bytes: Option<u64>,
+    pub replay_lsn: Option<u64>,
 }
 
 /// The routing view at one instant.
@@ -67,11 +70,17 @@ pub struct RoutingSnapshot {
     pub authoritative: bool,
     /// The write target, if any.
     pub leader: Option<String>,
+    /// Current WAL/commit LSN observed on `leader` (`PX-S02`).
+    pub primary_lsn: Option<u64>,
     /// Provider topology: the leader stops being a write target at this
     /// instant unless a newer snapshot extends it. `None` means no expiry.
     pub leader_valid_until: Option<Instant>,
     /// Read candidates, in configuration order.
     pub replicas: Vec<ReplicaView>,
+    /// Whether this topology routes writes across multiple concurrent writers.
+    pub multi_writer: bool,
+    /// Concurrent write targets when `multi_writer` is `true`, in configuration order.
+    pub writers: Vec<ReplicaView>,
     pub taken_at: Instant,
 }
 
@@ -82,8 +91,11 @@ impl RoutingSnapshot {
             epoch: 0,
             authoritative,
             leader: None,
+            primary_lsn: None,
             leader_valid_until: None,
             replicas: Vec::new(),
+            multi_writer: false,
+            writers: Vec::new(),
             taken_at: Instant::now(),
         }
     }
@@ -123,6 +135,12 @@ impl RoutingSnapshot {
                 (true, epoch, leader, valid_until)
             }
         };
+        let primary_lsn = leader.as_deref().and_then(|l| {
+            nodes
+                .iter()
+                .find(|n| n.address == l)
+                .and_then(|n| n.primary_lsn)
+        });
         let replicas = nodes
             .iter()
             .filter(|n| n.enabled && n.healthy)
@@ -135,14 +153,102 @@ impl RoutingSnapshot {
                 weight: n.weight,
                 latency_ms: n.latency_ms,
                 lag_bytes: n.lag_bytes,
+                replay_lsn: n.replay_lsn,
             })
             .collect();
         Self {
             epoch,
             authoritative,
             leader,
+            primary_lsn,
             leader_valid_until,
             replicas,
+            multi_writer: false,
+            writers: Vec::new(),
+            taken_at: now,
+        }
+    }
+
+    /// Build a snapshot for a multi-writer cluster (CockroachDB, YugabyteDB, Citus
+    /// coordinators, Aurora Limitless routers).
+    ///
+    /// Every enabled, healthy writable node appears in `writers` (filtered by
+    /// `provider_writers` when an authoritative topology provider supplies the
+    /// writable set). `leader` stays the first writer for single-leader consumers.
+    pub fn build_multi_writer(
+        nodes: &[NodeFacts<'_>],
+        authority: Authority<'_>,
+        provider_writers: Option<&[String]>,
+        now: Instant,
+    ) -> Self {
+        let to_view = |n: &NodeFacts<'_>| ReplicaView {
+            address: n.address.to_string(),
+            weight: n.weight,
+            latency_ms: n.latency_ms,
+            lag_bytes: n.lag_bytes,
+            replay_lsn: n.replay_lsn,
+        };
+        let (authoritative, epoch, writers, leader_valid_until) = match authority {
+            Authority::Static => {
+                let writers: Vec<ReplicaView> = nodes
+                    .iter()
+                    .filter(|n| n.enabled && n.healthy && n.role == NodeRole::Primary)
+                    .map(to_view)
+                    .collect();
+                (false, 0, writers, None)
+            }
+            Authority::Provider {
+                leader,
+                epoch,
+                lease,
+            } => {
+                let writers: Vec<ReplicaView> = nodes
+                    .iter()
+                    .filter(|n| n.enabled && n.healthy)
+                    .filter(|n| match provider_writers {
+                        Some(addrs) => addrs.iter().any(|a| a == n.address),
+                        None => leader == Some(n.address),
+                    })
+                    .map(to_view)
+                    .collect();
+                let valid_until = (!writers.is_empty())
+                    .then_some(lease)
+                    .flatten()
+                    .map(|d| now + d);
+                (true, epoch, writers, valid_until)
+            }
+        };
+        let leader = writers.first().map(|w| w.address.clone());
+        let primary_lsn = leader.as_deref().and_then(|l| {
+            nodes
+                .iter()
+                .find(|n| n.address == l)
+                .and_then(|n| n.primary_lsn)
+        });
+        let configured_replica =
+            |n: &NodeFacts<'_>| matches!(n.role, NodeRole::Standby | NodeRole::ReadReplica);
+        let replicas = nodes
+            .iter()
+            .filter(|n| n.enabled && n.healthy)
+            .filter(|n| {
+                let is_writer = writers.iter().any(|w| w.address == n.address);
+                if authoritative {
+                    !is_writer
+                } else {
+                    !is_writer && configured_replica(n)
+                }
+            })
+            .map(to_view)
+            .collect();
+        Self {
+            epoch,
+            authoritative,
+            leader,
+            primary_lsn,
+            leader_valid_until,
+            replicas,
+            multi_writer: true,
+            writers,
             taken_at: now,
         }
     }
@@ -156,11 +262,50 @@ impl RoutingSnapshot {
             _ => self.leader.as_deref(),
         }
     }
+
+    /// Active write targets at `now` (`writers` when `multi_writer` is `true`,
+    /// otherwise `[leader]`), returning empty if provider authority lapsed.
+    pub fn write_targets(&self, now: Instant) -> Vec<&str> {
+        match self.leader_valid_until {
+            Some(until) if now >= until => return Vec::new(),
+            _ => {}
+        }
+        if self.multi_writer {
+            self.writers.iter().map(|w| w.address.as_str()).collect()
+        } else {
+            self.leader.as_deref().into_iter().collect()
+        }
+    }
+
+    /// Writer views active at `now` (empty if provider authority lapsed).
+    pub fn active_writers(&self, now: Instant) -> &[ReplicaView] {
+        match self.leader_valid_until {
+            Some(until) if now >= until => &[],
+            _ => &self.writers,
+        }
+    }
+}
+
+/// What one [`RoutingView::publish_outcome`] changed about the write leader.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PublishOutcome {
+    /// The previous leader, when the leader moved to a different node
+    /// (through snapshots with no leader in between included).
+    pub moved: Option<String>,
+    /// The previous snapshot named a leader and this one names none.
+    pub lost: bool,
+    /// This snapshot names a leader.
+    pub has_leader: bool,
 }
 
 /// The published [`RoutingSnapshot`] plus the counters `/topology` reports.
 pub struct RoutingView {
     current: ArcSwap<RoutingSnapshot>,
+    /// Counts publications that changed the leader or the read candidates;
+    /// bumped after the store, so a task waiting for a write target (or any
+    /// eligible node) wakes when the view changes instead of sleeping out
+    /// its whole backoff ([`Self::subscribe`]).
+    published: tokio::sync::watch::Sender<u64>,
     /// Serializes builders so a snapshot computed from older inputs can never
     /// be stored after one computed from newer inputs. Holds the last leader
     /// any published snapshot named, so a leader that is lost and later
@@ -177,6 +322,7 @@ impl RoutingView {
     pub fn new(authoritative: bool) -> Self {
         Self {
             current: ArcSwap::from_pointee(RoutingSnapshot::empty(authoritative)),
+            published: tokio::sync::watch::Sender::new(0),
             publish: parking_lot::Mutex::new(None),
             leader_changes: AtomicU64::new(0),
             last_leader_change_ms: AtomicI64::new(0),
@@ -189,6 +335,14 @@ impl RoutingView {
         self.current.load_full()
     }
 
+    /// A receiver that wakes on every publication after this call that
+    /// changes the leader or the set of read candidates (not on one that
+    /// only refreshes latencies, lag or a lease): wait on `changed()`
+    /// instead of polling the view.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.published.subscribe()
+    }
+
     /// Build and publish a snapshot. `build` runs under the publish lock, so
     /// it must not block. Returns the previous leader when the leader moved
     /// from one node to a different node, including through snapshots with
@@ -197,9 +351,23 @@ impl RoutingView {
     /// returns `None`: that can be transient, and the node may still be
     /// serving.
     pub fn publish_with(&self, build: impl FnOnce() -> RoutingSnapshot) -> Option<String> {
+        self.publish_outcome(build).moved
+    }
+
+    /// [`Self::publish_with`], also reporting whether the leader was lost
+    /// and whether one is named now.
+    pub fn publish_outcome(&self, build: impl FnOnce() -> RoutingSnapshot) -> PublishOutcome {
         let mut last_leader = self.publish.lock();
         let mut next = build();
         let prev = self.current.load();
+        let lost = prev.leader.is_some() && next.leader.is_none();
+        let has_leader = next.leader.is_some();
+        let routing_changed = prev.leader != next.leader
+            || !prev
+                .replicas
+                .iter()
+                .map(|r| &r.address)
+                .eq(next.replicas.iter().map(|r| &r.address));
         if !next.authoritative {
             next.epoch = prev.epoch + u64::from(prev.leader != next.leader);
         }
@@ -220,7 +388,14 @@ impl RoutingView {
             self.last_leader_change_ms.store(now_ms, Ordering::Relaxed);
         }
         self.current.store(Arc::new(next));
-        moved
+        if routing_changed {
+            self.published.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        PublishOutcome {
+            moved,
+            lost,
+            has_leader,
+        }
     }
 
     /// When the leader last moved from one node to another (wall clock), or
@@ -262,6 +437,8 @@ mod tests {
             weight: 1,
             latency_ms: 0.5,
             lag_bytes: None,
+            primary_lsn: None,
+            replay_lsn: None,
         }
     }
 
@@ -304,8 +481,6 @@ mod tests {
         let s = RoutingSnapshot::build(&cluster(), promoted, now);
         assert_eq!(s.epoch, 7);
         assert_eq!(s.write_leader(now), Some("b:5432"));
-        // The configured primary was demoted: it serves reads now; the
-        // promoted standby does not.
         assert_eq!(addrs(&s), ["a:5432", "c:5432"]);
     }
 
@@ -453,6 +628,49 @@ mod tests {
             "the same leader again is not a move"
         );
         assert_eq!(view.leader_changes_total(), 1);
+    }
+
+    #[tokio::test]
+    async fn publish_wakes_subscribers_and_reports_the_leader() {
+        let view = Arc::new(RoutingView::new(false));
+        let mut nodes = cluster();
+        let mut rx = view.subscribe();
+        let waiter = tokio::spawn(async move { rx.changed().await.is_ok() });
+        tokio::task::yield_now().await;
+        let first = view
+            .publish_outcome(|| RoutingSnapshot::build(&nodes, Authority::Static, Instant::now()));
+        assert!(waiter.await.unwrap(), "the publication woke the waiter");
+        assert_eq!(
+            first,
+            PublishOutcome {
+                moved: None,
+                lost: false,
+                has_leader: true
+            }
+        );
+        nodes[0].healthy = false;
+        let lost = view
+            .publish_outcome(|| RoutingSnapshot::build(&nodes, Authority::Static, Instant::now()));
+        assert!(lost.lost && !lost.has_leader && lost.moved.is_none());
+        let again = view
+            .publish_outcome(|| RoutingSnapshot::build(&nodes, Authority::Static, Instant::now()));
+        assert!(!again.lost, "a loss is reported once");
+        nodes[0].healthy = true;
+        let back = view
+            .publish_outcome(|| RoutingSnapshot::build(&nodes, Authority::Static, Instant::now()));
+        assert!(back.has_leader && !back.lost);
+        assert_eq!(
+            back.moved, None,
+            "the same leader coming back is not a move"
+        );
+        assert_eq!(*view.subscribe().borrow(), 3);
+        nodes[1].latency_ms = 9.0;
+        nodes[2].lag_bytes = Some(1 << 20);
+        view.publish_outcome(|| RoutingSnapshot::build(&nodes, Authority::Static, Instant::now()));
+        assert_eq!(*view.subscribe().borrow(), 3);
+        nodes[2].healthy = false;
+        view.publish_outcome(|| RoutingSnapshot::build(&nodes, Authority::Static, Instant::now()));
+        assert_eq!(*view.subscribe().borrow(), 4);
     }
 
     #[test]

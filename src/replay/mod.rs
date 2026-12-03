@@ -576,7 +576,7 @@ impl ReplayEngine {
                 }
             }
             match Self::bounded(budget(start), client.simple_query("COMMIT")).await {
-                Ok(r) if r.command_tag.eq_ignore_ascii_case("COMMIT") => {
+                Ok(r) if is_commit_command_tag(&r.command_tag) => {
                     summary.transactions_replayed += 1;
                     summary.last_commit_seq = tx.commit_seq.unwrap_or(0);
                 }
@@ -700,6 +700,20 @@ pub(crate) fn array_literal(items: &[JournalValue]) -> String {
     }
     out.push('}');
     out
+}
+
+/// Match PostgreSQL (`COMMIT`) and PG-wire engine (`COMMIT 0`, e.g. CrateDB)
+/// `CommandComplete` tags without accepting `ROLLBACK` or `COMMIT PREPARED`.
+fn is_commit_command_tag(tag: &str) -> bool {
+    if tag.eq_ignore_ascii_case("COMMIT") {
+        return true;
+    }
+    let Some((prefix, rest)) = tag.split_once(' ') else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case("COMMIT")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -1043,5 +1057,17 @@ mod tests {
         };
         let err = engine.replay_window(&req).await.unwrap_err();
         assert!(matches!(err, ProxyError::ReplayFailed(_)));
+    }
+
+    #[test]
+    fn commit_command_tag_accepts_pg_and_count_variants_but_rejects_rollback() {
+        assert!(is_commit_command_tag("COMMIT"));
+        assert!(is_commit_command_tag("commit"));
+        assert!(is_commit_command_tag("COMMIT 0"));
+        assert!(is_commit_command_tag("COMMIT 3"));
+        assert!(!is_commit_command_tag("ROLLBACK"));
+        assert!(!is_commit_command_tag("COMMIT PREPARED"));
+        assert!(!is_commit_command_tag("COMMIT "));
+        assert!(!is_commit_command_tag("SELECT 1"));
     }
 }

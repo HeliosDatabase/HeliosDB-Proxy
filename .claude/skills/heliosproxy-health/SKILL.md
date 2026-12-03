@@ -1,81 +1,68 @@
 ---
 name: heliosproxy-health
-description: Liveness + readiness + metrics + sessions + pools + version. Every read-only observability endpoint. Use when the user says "is the proxy up", "Prometheus", "metrics", "what to alert on", "active sessions", "pool stats", or wires up a health-check probe.
+description: Liveness, readiness, capabilities, Prometheus metrics, `/api/stats`, rate limits, circuit breakers, and query analytics (`/slow`, `/patterns`, `/intents`). Use when the user says "is the proxy up", "Prometheus", "metrics", "what to alert on", "slow queries", "N+1", "circuit breaker", "rate limit", or wires up health probes.
 allowed-tools: Bash(curl *), Read
-related: [heliosproxy-overview, heliosproxy-topology, heliosproxy-shutdown]
+related: [heliosproxy-overview, heliosproxy-topology, heliosproxy-shutdown, heliosproxy-config]
 ---
 
-# Health, metrics, sessions, pools
+# Health, Metrics, Policies & Analytics
 
-Every read-only endpoint an operator (or their alerting / load
-balancer) calls to know whether the proxy is alive, ready, and
-performing. All on the admin port (default `9090`).
+Every observability and policy-inspection endpoint on the admin HTTP
+listener (default `127.0.0.1:9090`). Probe routes (`/health*`, `/livez`,
+`/readyz`) are exempt from `admin_token`; all other routes require
+`Authorization: Bearer <admin_token>` when `admin_token` is configured.
 
 ## When to use
 
-- Liveness / readiness probe wiring (k8s, docker-compose healthcheck)
-- Prometheus scrape config
-- Capacity / pool-utilization checks
-- "Why is the proxy slow" first-pass triage
-- Confirming a build's version + features
+- Kubernetes / Docker liveness & readiness probes
+- Prometheus scraping (`/metrics/prometheus` — always compiled in, no extra feature flag required)
+- Polling unified structured telemetry (`GET /api/stats`, schema version 1)
+- Inspecting rate-limit buckets, per-node circuit breakers, cache heatmaps, slow queries, N+1 patterns, and workload intents
 
-🔵 Read-only
+🔵 Read-only (except `POST /api/circuit` operator overrides and `POST /api/mcp/cache/clear`)
 
 ## Endpoint cheatsheet
 
 | Endpoint | Code | Purpose |
 |---|---|---|
-| `GET /health`           | 200 | always returns `{"status":"ok"}` if the admin loop is running |
-| `GET /health/live`      | 200 | "alive" — same semantics as `/health`, separated for k8s style |
-| `GET /health/ready`     | 200/503 | 200 once ≥1 backend is healthy and not draining |
-| `GET /version`          | 200 | `{version, build_time}` (and `features` where built in) |
-| `GET /metrics`          | 200 | JSON metrics — connections, queries, bytes, failovers |
-| `GET /metrics/prometheus` | 200 | text/plain Prometheus exposition (via `observability` feature) |
-| `GET /sessions`         | 200 | `{active_sessions: N}` |
-| `GET /pools`            | 200 | per-node pool stats (active, idle, pending) |
+| `GET /health` (alias `/healthz`) | 200 | `{"status":"ok","ignored_config_keys":N}` |
+| `GET /health/live` (alias `/livez`) | 200 | `{"alive":true}` |
+| `GET /health/ready` (alias `/readyz`) | 200/503 | `200` when ≥1 backend is healthy and proxy is not draining; `503` otherwise |
+| `GET /version` | 200 | `{"version":"3.2.0","build_time":"3.2.0"}` |
+| `GET /capabilities` (alias `/api/capabilities`) | 200 | Per-subsystem `{name, compiled, enabled, wired, note}` + `strict_config` |
+| `GET /metrics` | 200 | JSON counters, latency histograms, auth/cache/pool/switchover/batch summaries |
+| `GET /metrics/prometheus` | 200 | Raw `text/plain; version=0.0.4` Prometheus exposition (`?format=json` wraps in `{"text":"..."}`) |
+| `GET /api/stats` | 200 | Versioned single-document snapshot (`schema_version: 1`, 15 sections) |
+| `GET /sessions` / `GET /pools` | 200 | Active client session count / per-node pool stats |
+| `GET /api/rate_limit` (`?key=tenant:acme`) | 200/503 | Rate-limiter summary or single-bucket snapshot (`rate-limiting`) |
+| `GET /api/circuit` / `POST /api/circuit` | 200/503 | Per-node circuit state, adaptive threshold stats, and `open`/`close`/`reset` actions (`circuit-breaker`) |
+| `GET /api/analytics` (`?order_by=...&limit=...`) | 200/503 | Top fingerprinted queries (`query-analytics`) |
+| `GET /api/analytics/slow`, `/patterns`, `/intents` | 200/503 | Slow-query log, N+1 & burst alerts, and OLTP/OLAP/Reporting/Batch intent breakdown |
+| `GET /api/cache/heatmap` | 200/503 | Per-table cache hit/invalidation heatmap + tuning recommendations (`query-cache`) |
 
 ## Recipes
 
-### Recipe 1: Liveness + readiness probes (k8s)
+### Recipe 1: Kubernetes liveness + readiness probes
 
 ```yaml
 livenessProbe:
   httpGet:
-    path: /health/live
+    path: /livez
     port: 9090
   initialDelaySeconds: 5
   periodSeconds: 10
 readinessProbe:
   httpGet:
-    path: /health/ready
+    path: /readyz
     port: 9090
   initialDelaySeconds: 5
   periodSeconds: 5
 ```
 
-Liveness must NOT use `/health/ready` — during a clean drain,
-ready flips to 503 but the process is still healthy. K8s would
-restart it instead of letting it drain.
+Never point `livenessProbe` at `/readyz` — during graceful drain `/readyz`
+returns `503` while in-flight transactions finish cleanly.
 
-### Recipe 2: Quick triage one-liner
-
-```bash
-curl -s http://localhost:9090/version | jq .
-curl -s http://localhost:9090/metrics | jq .
-curl -s http://localhost:9090/sessions
-curl -s http://localhost:9090/pools | jq .
-```
-
-A typical healthy snapshot:
-
-```json
-{"version":"3.0.0","build_time":"3.0.0"}
-{"connections_accepted":17234,"connections_closed":17190,"connections_active":44,"queries_processed":982041,"bytes_received":108112334,"bytes_sent":2014223891,"failovers":0}
-{"active_sessions":44}
-[{"node":"pg-primary:5432","active":12,"idle":8,"pending":0},{"node":"pg-replica-1:5432","active":31,"idle":4,"pending":0}]
-```
-
-### Recipe 3: Prometheus scrape
+### Recipe 2: Prometheus scrape (`heliosdb_proxy_*` prefix)
 
 ```yaml
 # prometheus.yml
@@ -87,89 +74,76 @@ scrape_configs:
     scrape_interval: 15s
 ```
 
-Sample exported metrics:
+`/metrics/prometheus` serves standard `text/plain; version=0.0.4; charset=utf-8`
+out of the box in every build (pass `?format=json` if a caller wants
+`{"text": "..."}`):
 
+```text
+# HELP heliosdb_proxy_connections_total Total connections accepted
+# TYPE heliosdb_proxy_connections_total counter
+heliosdb_proxy_connections_total 17234
+# HELP heliosdb_proxy_queries_total Total queries processed
+# TYPE heliosdb_proxy_queries_total counter
+heliosdb_proxy_queries_total 982041
+# HELP heliosdb_proxy_failovers_total Total failovers
+# TYPE heliosdb_proxy_failovers_total counter
+heliosdb_proxy_failovers_total 0
 ```
-# HELP heliosproxy_connections_active Active client connections
-# TYPE heliosproxy_connections_active gauge
-heliosproxy_connections_active 44
-# HELP heliosproxy_queries_total Queries processed since start
-# TYPE heliosproxy_queries_total counter
-heliosproxy_queries_total 982041
-# HELP heliosproxy_failovers_total Failovers since start
-# TYPE heliosproxy_failovers_total counter
-heliosproxy_failovers_total 0
+
+### Recipe 3: Inspect capabilities and unified `/api/stats`
+
+```bash
+curl -s http://127.0.0.1:9090/capabilities | jq .
+curl -s http://127.0.0.1:9090/api/stats | jq '{
+  schema_version,
+  nodes: .nodes.data.count,
+  switchover: .switchover,
+  circuit_breaker: .circuit_breaker,
+  rate_limit: .rate_limit
+}'
 ```
 
-The `observability` feature adds `prometheus` + `opentelemetry`
-deps — `cargo install --features observability`.
+### Recipe 4: Inspect rate limits, circuit breakers, and query analytics
 
-### Recipe 4: What to alert on
+```bash
+# Rate-limiter summary and a specific tenant bucket
+curl -s http://127.0.0.1:9090/api/rate_limit | jq .
+curl -s "http://127.0.0.1:9090/api/rate_limit?key=tenant:acme" | jq .
 
-| Symptom | Query / metric | Severity |
+# Per-node circuit breakers + force-reset a tripped node
+curl -s http://127.0.0.1:9090/api/circuit | jq .
+curl -s -X POST http://127.0.0.1:9090/api/circuit \
+  -H 'Content-Type: application/json' \
+  -d '{"node":"replica-1","action":"reset"}' | jq .
+
+# Top p99 queries, slow log, N+1 patterns, and workload intents
+curl -s "http://127.0.0.1:9090/api/analytics?order_by=p99&limit=20" | jq .
+curl -s "http://127.0.0.1:9090/api/analytics/slow?limit=20" | jq .
+curl -s "http://127.0.0.1:9090/api/analytics/patterns" | jq .
+curl -s "http://127.0.0.1:9090/api/analytics/intents" | jq .
+```
+
+### Recipe 5: Recommended alert signals
+
+| Symptom | Signal | Severity |
 |---|---|---|
-| `/health/ready` 503 for >2 min | probe failure | critical |
-| `failovers_total` increased | `rate(heliosproxy_failovers_total[5m]) > 0` | high |
-| `connections_active` near `[pool] max_connections` | gauge ratio > 0.9 | warning |
-| `pool.pending > 0` for >30 s | `/pools` poll | warning |
-| `queries_processed` rate ≈ 0 with non-zero `connections_active` | drop in ingest | high |
-| 5xx from `/metrics` itself | proxy admin loop wedged | critical |
-
-### Recipe 5: Pool utilization snapshot
-
-```bash
-curl -s http://localhost:9090/pools | jq '
-  .[] | {node, used: .active, idle, pending,
-         pct: (.active * 100 / (.active + .idle))}'
-```
-
-```
-{"node":"pg-primary:5432","used":12,"idle":8,"pending":0,"pct":60}
-{"node":"pg-replica-1:5432","used":31,"idle":4,"pending":0,"pct":89}
-```
-
-`pct: 89` on a single replica suggests adding a replica, raising
-`[pool] max_connections`, or routing more traffic to other replicas
-(weight changes — see `heliosproxy-config`).
-
-### Recipe 6: Confirm features compiled in
-
-```bash
-curl -s http://localhost:9090/version | jq .
-```
-
-`/version` reports the crate version only (`build_time` is the same
-string). For what is compiled in and enabled, read
-`GET /capabilities`: one row per subsystem (compiled / enabled /
-wired).
-
-If a feature-gated endpoint returns 503 (e.g. `/api/replay`), the
-feature is OFF in the build — see `heliosproxy-install` to rebuild
-with `--features ha-tr`.
+| `/readyz` returns `503` outside planned drain | Readiness probe | critical |
+| `heliosdb_proxy_failovers_total` increases | `increase(heliosdb_proxy_failovers_total[5m]) > 0` | high |
+| Node circuit breaker open | `heliosdb_proxy_circuit_state > 0` | high |
+| Unknown config keys ignored at startup | `/health` `ignored_config_keys > 0` | warning |
+| Rate-limit refusals spiking | `rate(heliosdb_proxy_rate_limit_decisions_total{decision="refused"}[5m]) > 0` | warning |
 
 ## Pitfalls
 
-- **`/health` always 200, even during drain.** Use `/health/ready`
-  for traffic-routing decisions; `/health` is just "the admin loop
-  is alive."
-- **`/metrics/prometheus` requires the `observability` feature.**
-  Without it, the endpoint returns 404. Use `/metrics` (JSON) or
-  rebuild.
-- **`active_sessions ≠ connections_active`.** Sessions count
-  client-facing connections; pool active counts backend-side
-  connections. They diverge under multi-statement transactions or
-  pool-mode='session' with idle clients.
-- **Pool stats need the `pool-modes` feature** (default-on). Without
-  it, `/pools` returns an empty array, not 503.
-- **Don't poll faster than `[health].check_interval_secs`.**
-  `/topology` updates only on health-check ticks; faster polling
-  burns CPU without new data.
+- **All Prometheus series use the `heliosdb_proxy_` prefix** (not `heliosproxy_`).
+- **No `observability` feature is needed for Prometheus** — `/metrics` and `/metrics/prometheus` are always served by the admin listener.
+- **Query text privacy**: `GET /api/analytics/slow` emits normalized SQL fingerprints unless `[analytics] expose_query_text = true` is explicitly configured.
+- **503 on a subsystem endpoint** — check `GET /capabilities` to see whether the subsystem is uncompiled (`compiled: false`) or disabled in `proxy.toml` (`enabled: false`).
 
 ## See also
 
-- `heliosproxy-topology` — node-level health detail
-- `heliosproxy-shutdown` — `/health/ready` flips during drain
-- `heliosproxy-anomaly` — separate `/anomalies` endpoint, not metrics
-- Code: [`src/admin.rs`](../../src/admin.rs) — endpoint impl
-- Code: [`src/server.rs`](../../src/server.rs) — metrics counters
-- Demo: [`demos/v0.4.0/09-admin-ui/`](../../demos/v0.4.0/09-admin-ui/) — dashboard polls all of the above
+- `heliosproxy-topology` — node-level health and schema-routing inspection
+- `heliosproxy-shutdown` — `/readyz` behavior during drain
+- `heliosproxy-anomaly` — `/anomalies` security & rate-spike feed
+- Docs: [`docs/admin-api.md`](../../docs/admin-api.md)
+- Code: [`src/admin.rs`](../../src/admin.rs), [`src/admin/policies.rs`](../../src/admin/policies.rs), [`src/admin/stats.rs`](../../src/admin/stats.rs)

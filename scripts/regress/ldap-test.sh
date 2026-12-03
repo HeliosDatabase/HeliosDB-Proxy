@@ -14,8 +14,12 @@
 # Usage:  ./ldap-test.sh        (builds + runs the gated test with cargo)
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 REPO="$(cd "$HERE/../.." && pwd)"
-NAME=helios-ldap-test
+NAME="ldap-dir-$$"
+WORK="$(hdb_mktemp_dir)"
+LDAP_LOG="$WORK/ldap-test-out.log"
 IMG="${LDAP_IMAGE:-osixia/openldap:1.5.0}"
 PORT=389                        # slapd's listener on the host (--network host; no published-port DNAT)
 ROOT="dc=example,dc=org"
@@ -28,9 +32,10 @@ PASS=0; FAIL=0
 ok(){  PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s %s\n' "$1" "${2:-}"; }
 bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s %s\n' "$1" "${2:-}"; }
 
-cleanup(){ docker rm -f "$NAME" >/dev/null 2>&1 || true; }
-trap cleanup EXIT
-cleanup
+stop_ldap(){ docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+cleanup(){ stop_ldap; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
+stop_ldap
 
 echo "== ldap-auth live test  image=$IMG =="
 # --network host: every other regress script avoids docker's published-port DNAT
@@ -84,10 +89,10 @@ export HELIOS_LDAP_PASS="$USER_PW"
 
 echo "-- running gated Rust test ldap_live_search_and_bind --"
 if (cd "$REPO" && cargo test --features ldap-auth --lib ldap_live_search_and_bind -- --nocapture) 2>&1 \
-     | tee /tmp/ldap-test-out.log | grep -qE 'test result: ok\. 1 passed'; then
+     | tee "$LDAP_LOG" | grep -qE 'test result: ok\. 1 passed'; then
   ok ldap_search_and_bind_authenticates
 else
-  bad ldap_search_and_bind_authenticates "see /tmp/ldap-test-out.log"; tail -20 /tmp/ldap-test-out.log
+  bad ldap_search_and_bind_authenticates "see ldap-test-out.log"; tail -20 "$LDAP_LOG"
 fi
 
 echo "== ldap-auth: PASS=$PASS FAIL=$FAIL =="

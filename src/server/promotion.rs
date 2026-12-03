@@ -100,8 +100,26 @@ impl ProxyServer {
                     old_primary = %old_primary,
                     "auto_promote: primary absent past down_after_secs, attempting promotion"
                 );
+                let hold_gen = state
+                    .switchover
+                    .gate
+                    .begin_hold(crate::switchover_buffer::HoldReason::Promotion);
                 let outcome =
                     auto_promote::attempt(ap, &config.topology, &nodes, &old_primary).await;
+                match hold_gen {
+                    Some(g) => {
+                        state.switchover.gate.release_generation(
+                            g,
+                            crate::switchover_buffer::ReleaseCause::Promotion,
+                        );
+                    }
+                    None => {
+                        state.switchover.gate.release_if_reason(
+                            crate::switchover_buffer::HoldReason::Promotion,
+                            crate::switchover_buffer::ReleaseCause::Promotion,
+                        );
+                    }
+                }
                 let mut st = state.promoter.lock();
                 match outcome {
                     Ok(p) => {

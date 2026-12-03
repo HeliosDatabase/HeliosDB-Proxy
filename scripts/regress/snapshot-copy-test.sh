@@ -8,15 +8,26 @@
 # COPY). Adversarial data (tab/newline/backslash/NULL/literal "\N") proves the
 # COPY text encoding round-trips and the COPY path == the INSERT path.
 set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:-./target/release/heliosdb-proxy}"
 IMG="postgres:18.4-bookworm"
-OUT="${OUT:-/tmp/snapshot-copy}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
+ACTIVE_PID=""
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 
 src(){ docker run --rm --network host -e PGPASSWORD=benchpass "$IMG" psql -h 127.0.0.1 -p 25433 -U bench -d benchdb  -tAc "$1" 2>&1; }
 tgt(){ docker run --rm --network host -e PGPASSWORD=benchpass "$IMG" psql -h 127.0.0.1 -p 25433 -U bench -d postgres -tAc "$1" 2>&1; }
+cleanup(){
+  [ -n "$ACTIVE_PID" ] && { kill "$ACTIVE_PID" 2>/dev/null; wait "$ACTIVE_PID" 2>/dev/null; }
+  src "DROP TABLE IF EXISTS _snapcopy" >/dev/null 2>&1
+  tgt "DROP TABLE IF EXISTS _snapcopy" >/dev/null 2>&1
+  hdb_cleanup_tmp
+}
+trap cleanup EXIT INT TERM
 
 # 1. Seed adversarial source data (never seen by the write-tail).
 src "DROP TABLE IF EXISTS _snapcopy" >/dev/null
@@ -86,14 +97,14 @@ verify_target(){ # $1 = label
 run_snapshot(){ # $1=label  $2=extra env (USE_COPY)
   tgt "DROP TABLE IF EXISTS _snapcopy" >/dev/null 2>&1
   : > "$OUT/proxy.log"
-  env $2 "$BIN" --config "$OUT/proxy.toml" >"$OUT/proxy.log" 2>&1 & local P=$!
+  env $2 "$BIN" --config "$OUT/proxy.toml" >"$OUT/proxy.log" 2>&1 & local P=$!; ACTIVE_PID="$P"
   for i in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:9099/health" && break; sleep 0.3; done
   local resp; resp=$(curl -s -X POST "http://127.0.0.1:9099/api/migration/snapshot" -d '{"tables":["_snapcopy"]}')
   echo "  [$1] resp: $resp"
   echo "$resp" | grep -q "\"rows_copied\":$srccount" && ok "$1: snapshot reports $srccount rows copied" || bad "$1: resp $resp"
   verify_target "$1"
   echo "$3"  # extra per-mode log assertion handled by caller via $OUT/proxy.log
-  kill "$P" 2>/dev/null; wait "$P" 2>/dev/null
+  kill "$P" 2>/dev/null; wait "$P" 2>/dev/null; ACTIVE_PID=""
 }
 
 # 2. COPY path (default).
@@ -105,7 +116,7 @@ run_snapshot "INSERT" "HELIOS_SNAPSHOT_USE_COPY=0" ""
 
 # 4. Idempotency fence: target now has rows (from step 3); a re-snapshot must be
 #    REFUSED with no duplication (non-destructive default).
-"$BIN" --config "$OUT/proxy.toml" >"$OUT/proxy.log" 2>&1 & FP=$!
+"$BIN" --config "$OUT/proxy.toml" >"$OUT/proxy.log" 2>&1 & FP=$!; ACTIVE_PID="$FP"
 for i in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:9099/health" && break; sleep 0.3; done
 before=$(tgt "SELECT count(*) FROM _snapcopy" | tr -d '[:space:]')
 resp=$(curl -s -X POST "http://127.0.0.1:9099/api/migration/snapshot" -d '{"tables":["_snapcopy"]}')
@@ -113,7 +124,7 @@ after=$(tgt "SELECT count(*) FROM _snapcopy" | tr -d '[:space:]')
 echo "  [fence] before=$before resp=$resp after=$after"
 { echo "$resp" | grep -qi "refusing snapshot" && echo "$resp" | grep -q '"ok":false'; } && ok "fence: re-snapshot of a non-empty target is refused" || bad "fence: not refused: $resp"
 { [ "$before" = "$after" ] && [ "$after" = "$srccount" ]; } && ok "fence: target unchanged, no duplication (still $after)" || bad "fence: rows changed $before->$after"
-kill "$FP" 2>/dev/null; wait "$FP" 2>/dev/null
+kill "$FP" 2>/dev/null; wait "$FP" 2>/dev/null; ACTIVE_PID=""
 
 # cleanup
 src "DROP TABLE IF EXISTS _snapcopy" >/dev/null 2>&1

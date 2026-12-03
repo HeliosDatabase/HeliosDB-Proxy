@@ -444,6 +444,7 @@ impl ProxyServer {
             #[cfg(feature = "pool-modes")]
             {
                 bc.dirty = true;
+                bc.non_guc_dirty = true;
             }
             let in_block = status == b'T';
             if in_block {

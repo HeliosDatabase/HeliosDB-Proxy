@@ -3,11 +3,14 @@
 //! Intelligent request routing with read/write splitting,
 //! multiple routing strategies, and latency-aware selection.
 
+// Deprecated since 3.2.0; the module uses its own deprecated types.
+#![allow(deprecated)]
+
 use super::{NodeEndpoint, NodeId, NodeRole, ProxyError, Result};
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 /// Load balancer configuration
 #[derive(Debug, Clone)]
@@ -110,6 +113,10 @@ struct NodeState {
 }
 
 /// Load Balancer
+#[deprecated(
+    since = "3.2.0",
+    note = "standalone library helper; the proxy daemon routes via routing_snapshot::RoutingView"
+)]
 pub struct LoadBalancer {
     /// Configuration
     config: LoadBalancerConfig,
@@ -145,38 +152,19 @@ impl LoadBalancer {
             failures: 0,
         };
 
-        // Use blocking lock for simplicity in sync context
-        // In production, this should be async
-        let nodes = self.nodes.clone();
-        tokio::spawn(async move {
-            nodes.write().await.insert(node_id, state);
-        });
+        self.nodes.write().insert(node_id, state);
     }
 
     /// Remove a node from the load balancer
     pub fn remove_node(&mut self, node_id: &NodeId) {
-        let id = *node_id;
-        let nodes = self.nodes.clone();
-        tokio::spawn(async move {
-            nodes.write().await.remove(&id);
-        });
+        self.nodes.write().remove(node_id);
     }
 
     /// Select a node for a read query
     pub fn select_for_read(&self) -> Result<NodeEndpoint> {
         self.total_requests.fetch_add(1, Ordering::SeqCst);
 
-        // Use blocking for sync compatibility
-        let rt = tokio::runtime::Handle::try_current();
-        let nodes_guard = match rt {
-            Ok(handle) => handle.block_on(async { self.nodes.read().await }),
-            Err(_) => {
-                // Fallback: return error if no runtime
-                return Err(ProxyError::Routing(
-                    "No async runtime available".to_string(),
-                ));
-            }
-        };
+        let nodes_guard = self.nodes.read();
 
         // First, filter for healthy or degraded nodes (can serve reads)
         let mut eligible: Vec<_> = nodes_guard
@@ -218,15 +206,7 @@ impl LoadBalancer {
     pub fn select_for_write(&self) -> Result<NodeEndpoint> {
         self.total_requests.fetch_add(1, Ordering::SeqCst);
 
-        let rt = tokio::runtime::Handle::try_current();
-        let nodes_guard = match rt {
-            Ok(handle) => handle.block_on(async { self.nodes.read().await }),
-            Err(_) => {
-                return Err(ProxyError::Routing(
-                    "No async runtime available".to_string(),
-                ));
-            }
-        };
+        let nodes_guard = self.nodes.read();
 
         // For writes, require fully healthy primary (not degraded)
         let primary = nodes_guard.values().find(|n| {
@@ -325,7 +305,7 @@ impl LoadBalancer {
     /// - Transitioning: Failover in progress
     /// - Unhealthy: Do not route traffic
     pub async fn set_node_health(&self, node_id: &NodeId, health: NodeHealth) {
-        if let Some(node) = self.nodes.write().await.get_mut(node_id) {
+        if let Some(node) = self.nodes.write().get_mut(node_id) {
             let old_health = node.health;
             node.health = health;
             tracing::debug!(
@@ -355,7 +335,7 @@ impl LoadBalancer {
 
     /// Update node latency and adjust health state accordingly
     pub async fn update_latency(&self, node_id: &NodeId, latency_ms: f64) {
-        if let Some(node) = self.nodes.write().await.get_mut(node_id) {
+        if let Some(node) = self.nodes.write().get_mut(node_id) {
             // Exponential moving average
             let alpha = 0.2;
             node.avg_latency_ms = alpha * latency_ms + (1.0 - alpha) * node.avg_latency_ms;
@@ -397,7 +377,7 @@ impl LoadBalancer {
         const DEGRADED_LAG_MS: u64 = 5000; // 5 seconds = degraded
         const UNHEALTHY_LAG_MS: u64 = 30000; // 30 seconds = unhealthy
 
-        if let Some(node) = self.nodes.write().await.get_mut(node_id) {
+        if let Some(node) = self.nodes.write().get_mut(node_id) {
             node.replication_lag_ms = lag_ms;
 
             // Only adjust health if not transitioning
@@ -435,7 +415,7 @@ impl LoadBalancer {
         replication_lag_ms: u64,
         failure_rate: f64,
     ) {
-        if let Some(node) = self.nodes.write().await.get_mut(node_id) {
+        if let Some(node) = self.nodes.write().get_mut(node_id) {
             // Update metrics
             node.avg_latency_ms = 0.2 * latency_ms + 0.8 * node.avg_latency_ms;
             node.replication_lag_ms = replication_lag_ms;
@@ -475,7 +455,7 @@ impl LoadBalancer {
 
     /// Increment connection count for a node
     pub async fn increment_connections(&self, node_id: &NodeId) {
-        if let Some(node) = self.nodes.write().await.get_mut(node_id) {
+        if let Some(node) = self.nodes.write().get_mut(node_id) {
             node.connections += 1;
             node.requests += 1;
         }
@@ -483,14 +463,14 @@ impl LoadBalancer {
 
     /// Decrement connection count for a node
     pub async fn decrement_connections(&self, node_id: &NodeId) {
-        if let Some(node) = self.nodes.write().await.get_mut(node_id) {
+        if let Some(node) = self.nodes.write().get_mut(node_id) {
             node.connections = node.connections.saturating_sub(1);
         }
     }
 
     /// Record a failure for a node
     pub async fn record_failure(&self, node_id: &NodeId) {
-        if let Some(node) = self.nodes.write().await.get_mut(node_id) {
+        if let Some(node) = self.nodes.write().get_mut(node_id) {
             node.failures += 1;
         }
     }
@@ -502,7 +482,7 @@ impl LoadBalancer {
 
     /// Get node statistics
     pub async fn node_stats(&self, node_id: &NodeId) -> Option<NodeStats> {
-        self.nodes.read().await.get(node_id).map(|n| NodeStats {
+        self.nodes.read().get(node_id).map(|n| NodeStats {
             health: n.health,
             replication_lag_ms: n.replication_lag_ms,
             connections: n.connections,
@@ -516,7 +496,6 @@ impl LoadBalancer {
     pub async fn all_stats(&self) -> HashMap<NodeId, NodeStats> {
         self.nodes
             .read()
-            .await
             .iter()
             .map(|(id, n)| {
                 (
@@ -583,7 +562,7 @@ mod tests {
 
         // Add node
         {
-            let mut nodes = lb.nodes.write().await;
+            let mut nodes = lb.nodes.write();
             nodes.insert(
                 node_id,
                 NodeState {
@@ -611,7 +590,7 @@ mod tests {
         let node_id = NodeId::new();
 
         {
-            let mut nodes = lb.nodes.write().await;
+            let mut nodes = lb.nodes.write();
             nodes.insert(
                 node_id,
                 NodeState {
@@ -641,7 +620,7 @@ mod tests {
         let node_id = NodeId::new();
 
         {
-            let mut nodes = lb.nodes.write().await;
+            let mut nodes = lb.nodes.write();
             nodes.insert(
                 node_id,
                 NodeState {
@@ -668,7 +647,7 @@ mod tests {
         let node_id = NodeId::new();
 
         {
-            let mut nodes = lb.nodes.write().await;
+            let mut nodes = lb.nodes.write();
             nodes.insert(
                 node_id,
                 NodeState {
@@ -697,7 +676,7 @@ mod tests {
         let node_id = NodeId::new();
 
         {
-            let mut nodes = lb.nodes.write().await;
+            let mut nodes = lb.nodes.write();
             nodes.insert(
                 node_id,
                 NodeState {
@@ -721,6 +700,38 @@ mod tests {
         lb.decrement_connections(&node_id).await;
         let stats = lb.node_stats(&node_id).await.unwrap();
         assert_eq!(stats.connections, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn select_for_read_and_write_work_in_multi_thread_tokio_worker() {
+        let mut lb = LoadBalancer::new(LoadBalancerConfig::default());
+        let primary = NodeEndpoint::new("10.0.0.1", 5432).with_role(NodeRole::Primary);
+        let standby = NodeEndpoint::new("10.0.0.2", 5432).with_role(NodeRole::Standby);
+        let standby_id = standby.id;
+        lb.add_node(primary.clone());
+        lb.add_node(standby);
+
+        let write_target = lb.select_for_write().expect("primary selected");
+        assert_eq!(write_target.id, primary.id);
+
+        let read_target = lb.select_for_read().expect("read node selected");
+        assert!(read_target.id == primary.id || read_target.id == standby_id);
+
+        lb.remove_node(&standby_id);
+        let remaining = lb.select_for_read().expect("primary still eligible");
+        assert_eq!(remaining.id, primary.id);
+    }
+
+    #[test]
+    fn select_for_read_and_write_work_without_tokio_runtime() {
+        let mut lb = LoadBalancer::new(LoadBalancerConfig::default());
+        let primary = NodeEndpoint::new("127.0.0.1", 5432).with_role(NodeRole::Primary);
+        let primary_id = primary.id;
+        lb.add_node(primary);
+
+        assert_eq!(lb.select_for_write().unwrap().id, primary_id);
+        assert_eq!(lb.select_for_read().unwrap().id, primary_id);
+        assert_eq!(lb.requests_routed(), 2);
     }
 
     #[test]

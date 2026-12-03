@@ -76,6 +76,9 @@ pub struct BackendClient {
     /// Per-query timeout resolved from [`BackendConfig::query_timeout`] at
     /// connect time (O-02). Zero means "unset" and falls back to 30 s.
     query_timeout: Duration,
+    /// SQLSTATE (`'C'` field, e.g. `"42P01"`) of the most recent query's
+    /// `ErrorResponse`, cleared before each query run.
+    last_error_sqlstate: Option<String>,
 }
 
 impl BackendClient {
@@ -83,7 +86,16 @@ impl BackendClient {
     /// frames through `ReadyForQuery`. On success the client is idle and
     /// ready to run SQL.
     pub async fn connect(cfg: &BackendConfig) -> BackendResult<Self> {
-        tokio::time::timeout(cfg.connect_timeout, Self::connect_inner(cfg))
+        Self::connect_with_sni(cfg, None).await
+    }
+
+    /// Connect using an explicit TLS SNI server name when `tls_sni` is `Some`
+    /// (falling back to `cfg.host` otherwise).
+    pub async fn connect_with_sni(
+        cfg: &BackendConfig,
+        tls_sni: Option<&str>,
+    ) -> BackendResult<Self> {
+        tokio::time::timeout(cfg.connect_timeout, Self::connect_inner(cfg, tls_sni))
             .await
             .map_err(|_| {
                 BackendError::Io(std::io::Error::new(
@@ -97,9 +109,10 @@ impl BackendClient {
             })?
     }
 
-    async fn connect_inner(cfg: &BackendConfig) -> BackendResult<Self> {
+    async fn connect_inner(cfg: &BackendConfig, tls_sni: Option<&str>) -> BackendResult<Self> {
         let tcp = TcpStream::connect(cfg.address()).await?;
-        let mut stream = negotiate(tcp, cfg.tls_mode, cfg.tls_config.clone(), &cfg.host).await?;
+        let sni = tls_sni.unwrap_or(&cfg.host);
+        let mut stream = negotiate(tcp, cfg.tls_mode, cfg.tls_config.clone(), sni).await?;
 
         // Send StartupMessage (protocol 3.0).
         let startup = build_startup(cfg);
@@ -138,6 +151,7 @@ impl BackendClient {
                         backend_pid,
                         backend_secret,
                         query_timeout: cfg.query_timeout,
+                        last_error_sqlstate: None,
                     });
                 }
                 MessageType::ErrorResponse => {
@@ -145,6 +159,17 @@ impl BackendClient {
                 }
                 MessageType::NoticeResponse => {
                     // Ignore warnings during startup.
+                }
+                MessageType::Unknown(b'v') => {
+                    if let Some((newest_minor, unsupported)) =
+                        crate::protocol::parse_negotiate_protocol_version(&msg.payload)
+                    {
+                        tracing::debug!(
+                            newest_minor,
+                            ?unsupported,
+                            "backend sent NegotiateProtocolVersion during startup"
+                        );
+                    }
                 }
                 other => {
                     return Err(BackendError::Protocol(format!(
@@ -519,15 +544,25 @@ impl BackendClient {
         sql: &str,
         bounds: Option<ResultBounds>,
     ) -> BackendResult<(QueryResult, Truncation)> {
+        self.last_error_sqlstate = None;
         let t = self.stream_query_timeout();
-        tokio::time::timeout(t, Self::run_query_inner(&mut self.stream, sql, bounds))
-            .await
-            .map_err(|_| {
-                BackendError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("query exceeded {:?}: {}", t, truncate(sql, 64)),
-                ))
-            })?
+        tokio::time::timeout(
+            t,
+            Self::run_query_inner(&mut self.stream, sql, bounds, &mut self.last_error_sqlstate),
+        )
+        .await
+        .map_err(|_| {
+            BackendError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("query exceeded {:?}: {}", t, truncate(sql, 64)),
+            ))
+        })?
+    }
+
+    /// SQLSTATE code (`'C'` field, e.g. `"42P01"` or `"0A000"`) reported by
+    /// the backend on the most recent failed query, if any.
+    pub fn last_error_sqlstate(&self) -> Option<&str> {
+        self.last_error_sqlstate.as_deref()
     }
 
     fn stream_query_timeout(&self) -> Duration {
@@ -549,6 +584,7 @@ impl BackendClient {
         stream: &mut Stream,
         sql: &str,
         bounds: Option<ResultBounds>,
+        last_sqlstate: &mut Option<String>,
     ) -> BackendResult<(QueryResult, Truncation)> {
         // Build and send a Query message (tag 'Q', payload = SQL + \0).
         let mut payload = BytesMut::with_capacity(sql.len() + 1);
@@ -556,7 +592,7 @@ impl BackendClient {
         payload.put_u8(0);
         let frame = Message::new(MessageType::Query, payload).encode();
         stream.write_all(&frame).await?;
-        Self::read_result(stream, bounds).await
+        Self::read_result(stream, bounds, last_sqlstate).await
     }
 
     /// Run `sql` through the extended protocol with `params` bound as text
@@ -575,6 +611,7 @@ impl BackendClient {
         max_rows: usize,
         max_bytes: usize,
     ) -> BackendResult<BoundedQueryResult> {
+        self.last_error_sqlstate = None;
         let count = u16::try_from(params.len()).map_err(|_| {
             BackendError::Protocol(format!(
                 "{} parameters exceed the protocol's 65535",
@@ -588,7 +625,14 @@ impl BackendClient {
         let t = self.stream_query_timeout();
         let (result, truncation) = tokio::time::timeout(
             t,
-            Self::bound_query_inner(&mut self.stream, sql, count, params, bounds),
+            Self::bound_query_inner(
+                &mut self.stream,
+                sql,
+                count,
+                params,
+                bounds,
+                &mut self.last_error_sqlstate,
+            ),
         )
         .await
         .map_err(|_| {
@@ -606,6 +650,7 @@ impl BackendClient {
         count: u16,
         params: &[Option<&str>],
         bounds: Option<ResultBounds>,
+        last_sqlstate: &mut Option<String>,
     ) -> BackendResult<(QueryResult, Truncation)> {
         let values: usize = params.iter().map(|v| 4 + v.map_or(0, str::len)).sum();
         let mut batch = BytesMut::with_capacity(64 + sql.len() + values);
@@ -647,7 +692,7 @@ impl BackendClient {
         Message::new(MessageType::Execute, e).encode_into(&mut batch);
         Message::empty(MessageType::Sync).encode_into(&mut batch);
         stream.write_all(&batch).await?;
-        Self::read_result(stream, bounds).await
+        Self::read_result(stream, bounds, last_sqlstate).await
     }
 
     /// Read one statement's answer up to `ReadyForQuery`: its rows (within
@@ -657,6 +702,7 @@ impl BackendClient {
     async fn read_result(
         stream: &mut Stream,
         bounds: Option<ResultBounds>,
+        last_sqlstate: &mut Option<String>,
     ) -> BackendResult<(QueryResult, Truncation)> {
         let mut buffer = BytesMut::with_capacity(8192);
         let codec = ProtocolCodec::new();
@@ -743,6 +789,11 @@ impl BackendClient {
                     command_tag = String::new();
                 }
                 MessageType::ErrorResponse => {
+                    if last_sqlstate.is_none() {
+                        *last_sqlstate = crate::catalog::error_sqlstate(&msg.payload)
+                            .and_then(|c| std::str::from_utf8(c).ok())
+                            .map(str::to_owned);
+                    }
                     last_error = Some(error_message(&msg.payload));
                 }
                 MessageType::NoticeResponse => {
@@ -807,6 +858,7 @@ impl BackendClient {
             backend_pid: None,
             backend_secret: None,
             query_timeout: Duration::ZERO,
+            last_error_sqlstate: None,
         }
     }
 }

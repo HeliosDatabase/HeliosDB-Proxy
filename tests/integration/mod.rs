@@ -14,6 +14,8 @@
 //! cargo test --test integration --features "all-features,postgres-topology" -- --include-ignored
 //! ```
 
+#[path = "../common_tmp.rs"]
+mod common_tmp;
 mod fixture;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -86,6 +88,7 @@ fn test_module_01_connection_pooling_config() {
 
 /// Module 02 — Load Balancer (round-robin, latency-based, read/write split).
 #[test]
+#[allow(deprecated)]
 fn test_module_02_load_balancer_config() {
     use heliosdb_proxy::load_balancer::{
         LoadBalancer, LoadBalancerConfig as LbCfg, RoutingStrategy,
@@ -824,10 +827,7 @@ fn test_module_16_query_rewriter_transform() {
 fn test_module_17_query_analytics_config() {
     use heliosdb_proxy::analytics::{AnalyticsConfig, QueryAnalytics};
 
-    let cfg = AnalyticsConfig {
-        enabled: true,
-        ..Default::default()
-    };
+    let cfg = AnalyticsConfig::builder().enabled(true).build();
     assert!(cfg.enabled);
     let _analytics = QueryAnalytics::new(cfg);
 }
@@ -882,12 +882,11 @@ fn test_module_19_auth_proxy_config() {
 fn test_module_20_rate_limiter_config() {
     use heliosdb_proxy::rate_limit::{RateLimitConfig, RateLimiter};
 
-    let cfg = RateLimitConfig {
-        default_qps: 1000,
-        default_burst: 200,
-        enabled: true,
-        ..Default::default()
-    };
+    let cfg = RateLimitConfig::builder()
+        .default_qps(1000)
+        .default_burst(200)
+        .enabled(true)
+        .build();
     assert!(cfg.enabled);
     let _limiter = RateLimiter::new(cfg);
 }
@@ -943,7 +942,7 @@ fn test_module_23_wasm_plugin_config() {
 
     let cfg = PluginToml {
         enabled: true,
-        plugin_dir: "/tmp/helios-plugins-test".to_string(),
+        plugin_dir: "plugins-test".to_string(),
         hot_reload: false,
         memory_limit_mb: 32,
         timeout_ms: 50,
@@ -1092,7 +1091,7 @@ fn test_module_30_oci_artefact_config() {
     // Validate the config surface exposes the required fields.
     let cfg = PluginToml {
         enabled: true,
-        plugin_dir: "/tmp/oci-plugins".to_string(),
+        plugin_dir: "oci-plugins".to_string(),
         trust_root: None,
         ..Default::default()
     };
@@ -1393,6 +1392,11 @@ async fn test_c02_commit_aware_cache_invalidation_serves_no_stale_reads() {
         // the subsequent read to hit the proxy cache. Enable the documented
         // opt-in required for trusting reads that may have backend-side effects.
         c.cache.trust_backend_read_effects = true;
+        // Keep plain-table C-02 invalidation active on backends without
+        // PostgreSQL system catalogs (e.g. `integrate-nano`), while PostgreSQL
+        // (`integrate-pg`) exercises real `pg_depend` resolution.
+        c.cache.dependency_resolution_unsupported =
+            heliosdb_proxy::config::DependencyResolutionUnsupported::Names;
     })
     .await
     else {
@@ -1572,28 +1576,48 @@ async fn tr07_connect(conn_str: &str) -> tokio_postgres::Client {
 /// The ledger as `(id, amount, tag, blob, arr)` rows, preserving SQL NULL values.
 async fn tr07_ledger(
     client: &tokio_postgres::Client,
+    has_arr: bool,
 ) -> Vec<(i32, i64, String, Option<Vec<u8>>, Option<Vec<i64>>)> {
+    let sql = if has_arr {
+        "SELECT id, amount, tag, blob, arr FROM tr07_ledger ORDER BY id"
+    } else {
+        "SELECT id, amount, tag, blob FROM tr07_ledger ORDER BY id"
+    };
     client
-        .query(
-            "SELECT id, amount, tag, blob, arr FROM tr07_ledger ORDER BY id",
-            &[],
-        )
+        .query(sql, &[])
         .await
         .expect("read ledger")
         .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .map(|r| {
+            let arr = if has_arr { r.get(4) } else { None };
+            (r.get(0), r.get(1), r.get(2), r.get(3), arr)
+        })
         .collect()
 }
 
-/// TR-07 acceptance: rollback/savepoint, failed statements, binary and array
-/// parameters, interleaved clients, an interrupted replay and a restart cannot
-/// produce partial committed ledger transfers.
+/// Optional separate target coordinates from `HELIOS_TEST_STANDBY_*` (used when
+/// Nano runs as primary + standby without per-DB namespace isolation).
+fn tr07_standby_target(b: &fixture::BackendInfo) -> Option<(String, u16, String, String, String)> {
+    let host = std::env::var("HELIOS_TEST_STANDBY_HOST").ok()?;
+    let port = std::env::var("HELIOS_TEST_STANDBY_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5434);
+    let user = std::env::var("HELIOS_TEST_STANDBY_USER").unwrap_or_else(|_| b.user.clone());
+    let pass = std::env::var("HELIOS_TEST_STANDBY_PASSWORD").unwrap_or_else(|_| b.password.clone());
+    let db = std::env::var("HELIOS_TEST_STANDBY_DB").unwrap_or_else(|_| b.dbname.clone());
+    Some((host, port, user, pass, db))
+}
+
+/// TR-07 acceptance: rollback/savepoint, failed statements, binary and (on
+/// PostgreSQL) array parameters, interleaved clients, an interrupted replay
+/// and a restart cannot produce partial committed ledger transfers.
 ///
-/// Needs `HELIOS_TEST_PG_*` and a user allowed to `CREATE DATABASE` (the replay
-/// target); otherwise the test explains and returns.
+/// Needs `HELIOS_TEST_PG_*` and (on PostgreSQL) a user allowed to `CREATE DATABASE`
+/// (`tr07_target`); otherwise the test explains and returns.
 #[tokio::test]
 async fn test_tr07_committed_history_replay_reproduces_the_ledger() {
-    let journal_dir = tempfile::tempdir().expect("tempdir");
+    let journal_dir = common_tmp::tempdir();
     let dir_str = journal_dir.path().to_string_lossy().to_string();
     let dir_for_first = dir_str.clone();
     let Some(fx) = fixture::start_proxy_with(move |c| {
@@ -1606,40 +1630,79 @@ async fn test_tr07_committed_history_replay_reproduces_the_ledger() {
     else {
         return;
     };
-    if fx.backend.kind == fixture::BackendKind::Nano {
-        // Nano (through 4.42.1) describes the bigint[] parameter with an unknown
-        // type, so the client cannot bind it (Sprinter nano ca8e186c9c49).
-        eprintln!("[tr07] skipped on Nano: array parameters are not described");
-        return;
-    }
+    let is_nano = fx.backend.kind == fixture::BackendKind::Nano;
+    let has_arr = !is_nano;
     let b = fx.backend.clone();
     let source_db = b.dbname.clone();
-    let target_db = "tr07_target";
+
+    let (target_host, target_port, target_user, target_pass, target_db) = if is_nano {
+        tr07_standby_target(&b).unwrap_or_else(|| {
+            (
+                b.host.clone(),
+                b.port,
+                b.user.clone(),
+                b.password.clone(),
+                source_db.clone(),
+            )
+        })
+    } else {
+        (
+            b.host.clone(),
+            b.port,
+            b.user.clone(),
+            b.password.clone(),
+            "tr07_target".to_string(),
+        )
+    };
 
     // Schema on both databases, set up DIRECTLY on the backend (not through the
     // proxy) so the setup itself is not part of the journaled history.
     let direct_src = tr07_connect(&tr07_conn_str(&b.host, b.port, &b, &source_db)).await;
-    match direct_src
-        .batch_execute(&format!("CREATE DATABASE {target_db}"))
-        .await
-    {
-        Ok(()) => {}
-        // `Display` of a server error is only "db error": match its code, or
-        // every run after the first against one server skips silently.
-        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::DUPLICATE_DATABASE) => {}
-        Err(e) => {
-            eprintln!(
-                "[tr07] cannot CREATE DATABASE {target_db} ({e:?}); skipping ledger acceptance"
-            );
-            return;
+    if !is_nano {
+        match direct_src
+            .batch_execute(&format!("CREATE DATABASE {target_db}"))
+            .await
+        {
+            Ok(()) => {}
+            // `Display` of a server error is only "db error": match its code, or
+            // every run after the first against one server skips silently.
+            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::DUPLICATE_DATABASE) => {}
+            Err(e) => {
+                eprintln!(
+                    "[tr07] cannot CREATE DATABASE {target_db} ({e:?}); skipping ledger acceptance"
+                );
+                return;
+            }
         }
     }
-    let ddl = "DROP TABLE IF EXISTS tr07_ledger; \
-               CREATE TABLE tr07_ledger (id int PRIMARY KEY, amount bigint NOT NULL, \
-               tag text NOT NULL, blob bytea, arr bigint[])";
+    let ddl = if has_arr {
+        "DROP TABLE IF EXISTS tr07_ledger; \
+         CREATE TABLE tr07_ledger (id int PRIMARY KEY, amount bigint NOT NULL, \
+         tag text NOT NULL, blob bytea, arr bigint[])"
+    } else {
+        "DROP TABLE IF EXISTS tr07_ledger; \
+         CREATE TABLE tr07_ledger (id int PRIMARY KEY, amount bigint NOT NULL, \
+         tag text NOT NULL, blob bytea)"
+    };
     direct_src.batch_execute(ddl).await.expect("source ddl");
-    let direct_dst = tr07_connect(&tr07_conn_str(&b.host, b.port, &b, target_db)).await;
-    direct_dst.batch_execute(ddl).await.expect("target ddl");
+    let target_info = fixture::BackendInfo {
+        host: target_host.clone(),
+        port: target_port,
+        user: target_user.clone(),
+        password: target_pass.clone(),
+        dbname: target_db.clone(),
+        kind: b.kind,
+    };
+    let direct_dst = tr07_connect(&tr07_conn_str(
+        &target_host,
+        target_port,
+        &target_info,
+        &target_db,
+    ))
+    .await;
+    if !is_nano || (target_host != b.host || target_port != b.port) {
+        direct_dst.batch_execute(ddl).await.expect("target ddl");
+    }
 
     // ---- workload through the proxy -----------------------------------
     let via = tr07_conn_str("127.0.0.1", fx.proxy_port, &b, &source_db);
@@ -1648,13 +1711,22 @@ async fn test_tr07_committed_history_replay_reproduces_the_ledger() {
     let blob: Vec<u8> = vec![0x00, 0xff, 0x27, 0x5c, 0x0a];
     let arr: Vec<i64> = vec![1, -2, 3_000_000_000];
 
-    // S1 autocommit, extended protocol with binary bytea/int8[] parameters.
-    a.execute(
-        "INSERT INTO tr07_ledger (id, amount, tag, blob, arr) VALUES ($1, $2, $3, $4, $5)",
-        &[&1i32, &10i64, &"one", &blob, &arr],
-    )
-    .await
-    .expect("S1");
+    // S1 autocommit, extended protocol with binary bytea (and int8[] on PG).
+    if has_arr {
+        a.execute(
+            "INSERT INTO tr07_ledger (id, amount, tag, blob, arr) VALUES ($1, $2, $3, $4, $5)",
+            &[&1i32, &10i64, &"one", &blob, &arr],
+        )
+        .await
+        .expect("S1");
+    } else {
+        a.execute(
+            "INSERT INTO tr07_ledger (id, amount, tag, blob) VALUES ($1, $2, $3, $4)",
+            &[&1i32, &10i64, &"one", &blob],
+        )
+        .await
+        .expect("S1");
+    }
     // S2 explicit transaction, committed.
     {
         let tx = a.transaction().await.expect("S2 begin");
@@ -1771,7 +1843,7 @@ async fn test_tr07_committed_history_replay_reproduces_the_ledger() {
         .await
         .is_err());
 
-    let expected = tr07_ledger(&direct_src).await;
+    let expected = tr07_ledger(&direct_src, has_arr).await;
     assert_eq!(
         expected.iter().map(|r| r.0).collect::<Vec<_>>(),
         vec![1, 2, 5, 7, 8, 9, 10, 11, 12],
@@ -1782,16 +1854,24 @@ async fn test_tr07_committed_history_replay_reproduces_the_ledger() {
         Some(blob.as_slice()),
         "source binary parameter bytes must remain intact"
     );
-    assert_eq!(
-        expected[0].4.as_deref(),
-        Some(arr.as_slice()),
-        "source array parameter elements must remain intact"
-    );
+    if has_arr {
+        assert_eq!(
+            expected[0].4.as_deref(),
+            Some(arr.as_slice()),
+            "source array parameter elements must remain intact"
+        );
+    }
     for row in expected.iter().skip(1) {
         assert!(
             row.3.is_none() && row.4.is_none(),
             "omitted blob/arr must remain SQL NULL, not empty values: {row:?}"
         );
+    }
+    if is_nano && target_host == b.host && target_port == b.port {
+        direct_dst
+            .batch_execute("TRUNCATE tr07_ledger")
+            .await
+            .expect("clear single-node nano target before replay");
     }
 
     // ---- committed-history replay onto the target ----------------------
@@ -1800,14 +1880,10 @@ async fn test_tr07_committed_history_replay_reproduces_the_ledger() {
     let window = |after: u64| {
         format!(
             r#"{{"from":"{}","to":"{}","mode":"committed_history","after_commit_seq":{after},
-                "target_host":"{}","target_port":{},"target_user":"{}",
-                "target_password":"{}","target_database":"{target_db}"}}"#,
+                "target_host":"{target_host}","target_port":{target_port},"target_user":"{target_user}",
+                "target_password":"{target_pass}","target_database":"{target_db}"}}"#,
             (now - chrono::Duration::minutes(10)).to_rfc3339(),
             (now + chrono::Duration::minutes(10)).to_rfc3339(),
-            b.host,
-            b.port,
-            b.user,
-            b.password
         )
     };
     let (status, resp) = tr07_admin_post(&admin, "/api/replay", &window(0)).await;
@@ -1824,7 +1900,7 @@ async fn test_tr07_committed_history_replay_reproduces_the_ledger() {
     let last_seq = resp["last_commit_seq"].as_u64().unwrap_or(0);
     assert!(last_seq >= 6, "{resp}");
     assert_eq!(
-        tr07_ledger(&direct_dst).await,
+        tr07_ledger(&direct_dst, has_arr).await,
         expected,
         "target ledger == source ledger"
     );
@@ -1844,7 +1920,7 @@ async fn test_tr07_committed_history_replay_reproduces_the_ledger() {
     let stopped_seq = resp["stopped_at"]["commit_seq"].as_u64().unwrap_or(0);
     let resume_seq = resp["last_commit_seq"].as_u64().unwrap_or(0);
     assert!(stopped_seq > resume_seq, "{resp}");
-    let after_stop = tr07_ledger(&direct_dst).await;
+    let after_stop = tr07_ledger(&direct_dst, has_arr).await;
     assert_eq!(
         after_stop.iter().map(|r| r.0).collect::<Vec<_>>(),
         vec![1, 2, 5],
@@ -1860,7 +1936,7 @@ async fn test_tr07_committed_history_replay_reproduces_the_ledger() {
     assert_eq!(resp["partial"], false, "{resp}");
     assert_eq!(resp["transactions_replayed"], 4, "{resp}");
     assert_eq!(
-        tr07_ledger(&direct_dst).await,
+        tr07_ledger(&direct_dst, has_arr).await,
         expected,
         "resumed replay completes the ledger"
     );
@@ -1902,7 +1978,7 @@ async fn test_tr07_committed_history_replay_reproduces_the_ledger() {
     );
     assert_eq!(resp["coverage"]["commit_seq_high"], last_seq, "{resp}");
     assert_eq!(
-        tr07_ledger(&direct_dst).await,
+        tr07_ledger(&direct_dst, has_arr).await,
         expected,
         "ledger reproduced after restart"
     );

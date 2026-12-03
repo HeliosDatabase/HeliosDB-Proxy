@@ -41,6 +41,9 @@ pub struct TableGenerations {
     /// Bumped by every write whose table set is unknown (DDL,
     /// `EXECUTE`/`CALL`/`DO`, `COPY`, unparsable writes): part of every sum.
     global: AtomicU64,
+    /// Wakes background catalog observers (`SchemaRoutingService`,
+    /// `GraphqlGateway`) whenever `global` advances on DDL.
+    global_notify: tokio::sync::Notify,
     /// Reads the tables of a write statement ([`Self::write_tables`]).
     normalizer: QueryNormalizer,
 }
@@ -70,6 +73,24 @@ impl TableGenerations {
     /// every cached result stops being served.
     pub fn invalidate_all(&self) {
         self.global.fetch_add(1, Ordering::Relaxed);
+        self.global_notify.notify_waiters();
+    }
+
+    /// Wait until [`Self::global_generation`] differs from `since`, returning
+    /// the new generation value.
+    pub async fn global_advanced(&self, since: u64) -> u64 {
+        loop {
+            let notified = self.global_notify.notified();
+            let cur = self.global_generation();
+            if cur != since {
+                return cur;
+            }
+            notified.await;
+            let cur = self.global_generation();
+            if cur != since {
+                return cur;
+            }
+        }
     }
 
     /// Sum of the global generation and the generations of `tables`.

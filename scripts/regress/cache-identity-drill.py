@@ -136,7 +136,7 @@ def ready(port, proc=None):
 
 def run(args):
     output = Path(args.output).resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     pg_port, proxy_port, admin_port = allocate_ports(3)
     name = "proxy-pre3-c06-" + secrets.token_hex(12)
     initial_digest = hashlib.sha256(Path(args.proxy_binary).read_bytes()).hexdigest()

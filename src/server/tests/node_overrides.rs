@@ -259,6 +259,9 @@ fn apply_node_overrides_only_touches_overridden_nodes() {
         latency_ms: 1.0,
         replication_lag_bytes: None,
         lag_sampled_at: None,
+        primary_lsn: None,
+        replay_lsn: None,
+        replay_lag_ms: None,
     };
     let mut map: HashMap<String, NodeHealth> = ["a:1", "b:1"]
         .into_iter()

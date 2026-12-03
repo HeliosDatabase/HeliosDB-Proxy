@@ -66,11 +66,14 @@ pub mod backend;
 pub mod batch;
 pub mod branch;
 pub mod capabilities;
+pub mod catalog;
+pub mod check_cli;
 pub mod client_tls;
 pub mod config;
 pub mod connection_pool;
 pub mod database_name;
 pub mod failover_controller;
+pub mod gateway_cache;
 pub mod gateway_drain;
 #[cfg(test)]
 mod gateway_fake_pg;
@@ -80,6 +83,7 @@ pub mod health_checker;
 pub mod http_gateway;
 pub(crate) mod http_util;
 pub mod load_balancer;
+pub mod lsn;
 pub mod mcp;
 #[cfg(feature = "query-cache")]
 pub mod mcp_cache;
@@ -99,6 +103,9 @@ pub mod routing_snapshot;
 pub mod server;
 pub mod switchover_buffer;
 pub mod tenant_slots;
+#[cfg(test)]
+pub(crate) mod test_tmp;
+pub mod x509_leaf;
 
 // ── Connection pooling modes (Session/Transaction/Statement) ─────────
 #[cfg(feature = "pool-modes")]
@@ -124,13 +131,8 @@ pub mod shadow_execute;
 pub mod cache;
 
 // ── Quote-aware SQL lexer shared by every SQL-text feature ─────────
-#[cfg(any(
-    feature = "query-cache",
-    feature = "edge-proxy",
-    feature = "routing-hints",
-    feature = "multi-tenancy",
-    feature = "wasm-plugins"
-))]
+// Always built: INSERT coalescing (`[batch]`, `batch`) reads statements with
+// it on every build; each feature-specific reader inside stays gated.
 pub(crate) mod sql_lex;
 
 // ── Quote-aware SQL text scanning shared by both result caches (and the
@@ -142,13 +144,8 @@ pub(crate) mod sql_lex;
 ))]
 pub mod sql_text;
 
-// ── The relations a statement names: both result caches and the plugin
-//    hooks' statement context ───────────────────────────────────────
-#[cfg(any(
-    feature = "query-cache",
-    feature = "edge-proxy",
-    feature = "wasm-plugins"
-))]
+// ── The relations a statement names: both result caches, schema routing,
+//    EXPLAIN (HELIOS), and the plugin hooks' statement context ────────
 pub(crate) mod sql_relations;
 
 // ── Query routing hints ─────────────────────────────────────────────
@@ -399,6 +396,7 @@ mod postgresql_compat_tests {
 
     /// Load balancer config works for PostgreSQL cluster with read/write splitting.
     #[test]
+    #[allow(deprecated)]
     fn test_pg_load_balancer_config() {
         use load_balancer::*;
 

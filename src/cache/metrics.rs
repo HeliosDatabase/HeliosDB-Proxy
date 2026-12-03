@@ -56,6 +56,15 @@ pub struct CacheMetrics {
     /// split into a statement the journal capture does not see.
     unseen_write_invalidations: AtomicU64,
 
+    /// Single-flight followers served from the leader's newly stored L2 entry.
+    single_flight_collapsed: AtomicU64,
+
+    /// Single-flight followers whose wait timed out before the leader finished.
+    single_flight_timeouts: AtomicU64,
+
+    /// Single-flight followers woken in time where the leader did not populate L2.
+    single_flight_unfilled: AtomicU64,
+
     /// Creation time
     created_at: Instant,
 }
@@ -174,6 +183,9 @@ impl CacheMetrics {
             stale_rejected: AtomicU64::new(0),
             fills_raced: AtomicU64::new(0),
             unseen_write_invalidations: AtomicU64::new(0),
+            single_flight_collapsed: AtomicU64::new(0),
+            single_flight_timeouts: AtomicU64::new(0),
+            single_flight_unfilled: AtomicU64::new(0),
             created_at: Instant::now(),
         }
     }
@@ -242,6 +254,26 @@ impl CacheMetrics {
     /// Whole-cache invalidations for statements the capture cannot see.
     pub fn unseen_write_invalidations(&self) -> u64 {
         self.unseen_write_invalidations.load(Ordering::Relaxed)
+    }
+
+    /// Record a single-flight follower's outcome: `hit` when served from the
+    /// leader's L2 store, else `unfilled` (`in_time == true`) or `timeouts`.
+    pub fn record_single_flight(&self, hit: bool, in_time: bool) {
+        let counter = match (hit, in_time) {
+            (true, _) => &self.single_flight_collapsed,
+            (false, true) => &self.single_flight_unfilled,
+            (false, false) => &self.single_flight_timeouts,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Single-flight follower counters: `(collapsed, timeouts, unfilled)`.
+    pub fn single_flight(&self) -> (u64, u64, u64) {
+        (
+            self.single_flight_collapsed.load(Ordering::Relaxed),
+            self.single_flight_timeouts.load(Ordering::Relaxed),
+            self.single_flight_unfilled.load(Ordering::Relaxed),
+        )
     }
 
     pub fn record_invalidation(&self, table_count: usize) {

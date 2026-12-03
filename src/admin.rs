@@ -29,6 +29,9 @@ use tokio::sync::{broadcast, RwLock};
 /// serving or asset bundling. Served at `GET /` and `GET /ui`.
 const ADMIN_UI_HTML: &str = include_str!("admin_ui.html");
 
+/// Policy endpoints (`/api/rate_limit`, `/api/circuit`, `/api/analytics/*`) and
+/// their Prometheus series.
+mod policies;
 /// `GET /api/stats` (schema_version 1) for external pollers.
 mod stats;
 
@@ -53,6 +56,20 @@ pub struct AdminServer {
     state: Arc<AdminState>,
     /// Shutdown channel
     shutdown_tx: broadcast::Sender<()>,
+    /// Shared daemon shutdown/handoff drain (`SIGUSR2`, `SIGTERM`, `SIGINT`).
+    drain: crate::gateway_drain::GatewayDrain,
+}
+
+/// Wire-level HTTP response returned by [`AdminServer::dispatch_request`].
+#[derive(Debug)]
+pub(crate) enum AdminResponse {
+    Json(u16, serde_json::Value),
+    Text {
+        status: u16,
+        content_type: &'static str,
+        body: String,
+    },
+    Html(u16, &'static str),
 }
 
 /// Shared admin state
@@ -85,10 +102,17 @@ pub struct AdminState {
     /// each node's live circuit state (closed / open / half-open).
     #[cfg(feature = "circuit-breaker")]
     pub circuit_breaker: RwLock<Option<Arc<crate::circuit_breaker::CircuitBreakerManager>>>,
+    /// Rate limiter. Attached at startup when `[rate_limit] enabled`;
+    /// `/api/rate_limit` reports live buckets, queue depth, and decisions.
+    #[cfg(feature = "rate-limiting")]
+    pub rate_limiter: RwLock<Option<Arc<crate::rate_limit::RateLimiter>>>,
     /// Time-travel replay engine. Optional so test fixtures don't have
     /// to wire a backend template; production startup attaches it via
     /// `with_replay_engine`. Endpoint returns 503 when missing.
     pub replay_engine: RwLock<Option<Arc<ReplayEngine>>>,
+    /// Concurrency cap on `POST /api/replay` so parallel operator replay calls
+    /// cannot monopolize admin worker tasks or target connections.
+    replay_semaphore: tokio::sync::Semaphore,
     /// Authoritative primary tracker (H-01). Attached at startup; when
     /// present, `/topology` reports the provider's leader and epoch instead
     /// of re-deriving a primary from configured roles.
@@ -97,6 +121,11 @@ pub struct AdminState {
     /// startup; `/topology` then reports the write leader and read set the
     /// data path routes by, from the same snapshot.
     pub routing: RwLock<Option<Arc<crate::routing_snapshot::RoutingView>>>,
+    /// The switchover hold gate (`[switchover]`), for `GET`/`POST
+    /// /api/switchover`, a cutover's `hold_ms`, `/metrics`, and `/api/stats`.
+    pub switchover: RwLock<Option<Arc<crate::switchover_buffer::SwitchoverBuffer>>>,
+    /// The INSERT coalescer (`[batch]`), for `/metrics` and `/api/stats`.
+    pub batch: RwLock<Option<Arc<crate::batch::Coalescer>>>,
     /// P-03 latency histograms and replay-refusal counters (shared with the
     /// data path). Attached at startup; `/metrics` and
     /// `/metrics/prometheus` then include them.
@@ -117,6 +146,11 @@ pub struct AdminState {
     /// tool_cache_enabled`.
     #[cfg(feature = "query-cache")]
     pub mcp_cache: RwLock<Option<Arc<crate::mcp_cache::McpToolCache>>>,
+    /// Schema routing (`[schema_routing] enabled`), for
+    /// `/api/schema_routing`, `/api/schema_routing/{tables,analyze,refresh}`
+    /// (and hyphenated aliases), `/metrics`, and `/api/stats`.
+    #[cfg(feature = "schema-routing")]
+    pub schema_routing: RwLock<Option<Arc<crate::schema_routing::SchemaRoutingService>>>,
     /// Live `[auto_promote]` status for `GET /api/promotion`.
     pub promoter: RwLock<Option<Arc<parking_lot::Mutex<crate::auto_promote::PromoterStatus>>>>,
     /// WASM plugin manager. None when the proxy started without
@@ -159,6 +193,8 @@ pub struct AdminState {
     /// Branch-database config for `/api/branch`. `Some` when `[branch]
     /// enabled`.
     pub branch: RwLock<Option<crate::config::BranchConfig>>,
+    /// Live daemon route/cache/policy explainer for `POST /api/route/explain` (`D3`).
+    pub route_explainer: RwLock<Option<Arc<dyn crate::server::explain_helios::RouteExplainer>>>,
     /// The data-path idle backend pool (`[pool_mode] mode = "transaction"`
     /// or `"statement"`), for its existing counters on `/api/stats`.
     /// Attached at startup; `None` in session mode.
@@ -235,7 +271,26 @@ impl AdminServer {
             listen_address,
             state,
             shutdown_tx,
+            drain: crate::gateway_drain::GatewayDrain::new(),
         }
+    }
+
+    /// Take part in the daemon's shutdown/handoff drain: keep serving probes
+    /// and `/metrics` throughout the drain window while terminating long-lived
+    /// `/api/edge/subscribe` SSE streams cleanly when draining begins.
+    pub fn with_drain(mut self, drain: crate::gateway_drain::GatewayDrain) -> Self {
+        self.drain = drain;
+        self
+    }
+
+    /// True if `path_only` (query string already stripped) is a liveness or
+    /// readiness health-probe endpoint.
+    #[inline]
+    fn is_probe_path(path_only: &str) -> bool {
+        matches!(
+            path_only,
+            "/health" | "/healthz" | "/livez" | "/readyz" | "/health/live" | "/health/ready"
+        )
     }
 
     /// Run the admin server
@@ -250,28 +305,50 @@ impl AdminServer {
         );
 
         let mut shutdown_rx = self.shutdown_tx.subscribe();
-        // Bound concurrent admin connections so a flood can't spawn unbounded
-        // tasks (each may buffer up to the body cap). Excess connections are
-        // dropped rather than queued.
+        // Bound concurrent general admin connections while keeping dedicated
+        // fast-lane capacity (`RESERVED_PROBE_CONNS`) exclusively for health
+        // probes (`/health`, `/healthz`, `/livez`, `/readyz`, `/health/live`,
+        // `/health/ready`) so slow `/api/replay` or SSE streams can never
+        // starve orchestrator liveness/readiness checks (PX-S03).
         let conn_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(Self::MAX_ADMIN_CONNS));
+        let probe_limit =
+            std::sync::Arc::new(tokio::sync::Semaphore::new(Self::RESERVED_PROBE_CONNS));
+        let drain = self.drain.clone();
 
         loop {
             tokio::select! {
+                biased;
+                _ = shutdown_rx.recv() => {
+                    tracing::info!("Admin server shutting down");
+                    break;
+                }
                 accept_result = listener.accept() => {
                     match accept_result {
                         Ok((stream, addr)) => {
-                            let permit = match conn_limit.clone().try_acquire_owned() {
-                                Ok(p) => p,
-                                Err(_) => {
-                                    tracing::warn!(%addr, "admin connection limit reached; dropping");
-                                    drop(stream);
-                                    continue;
-                                }
+                            let (permit, probe_only) = match conn_limit.clone().try_acquire_owned() {
+                                Ok(p) => (p, false),
+                                Err(_) => match probe_limit.clone().try_acquire_owned() {
+                                    Ok(p) => (p, true),
+                                    Err(_) => {
+                                        tracing::warn!(%addr, "admin connection and probe limits reached; dropping");
+                                        drop(stream);
+                                        continue;
+                                    }
+                                },
                             };
+                            let drain_for_conn = drain.clone();
                             let state = self.state.clone();
                             tokio::spawn(async move {
                                 let _permit = permit; // released when the connection ends
-                                if let Err(e) = Self::handle_connection(stream, addr, state).await {
+                                if let Err(e) = Self::handle_connection_inner(
+                                    stream,
+                                    addr,
+                                    state,
+                                    probe_only,
+                                    Some(drain_for_conn),
+                                )
+                                .await
+                                {
                                     tracing::error!("Admin connection error: {}", e);
                                 }
                             });
@@ -281,21 +358,22 @@ impl AdminServer {
                         }
                     }
                 }
-                _ = shutdown_rx.recv() => {
-                    tracing::info!("Admin server shutting down");
-                    break;
-                }
             }
         }
 
         Ok(())
     }
 
-    /// Overall deadline for reading one admin request (headers + body). Bounds
-    /// slow-loris clients on the default-open admin listener.
-    /// Max concurrent admin connections; excess are dropped, not queued.
+    /// Max concurrent general admin connections; excess fall back to the
+    /// probe-only fast lane (`RESERVED_PROBE_CONNS`).
     const MAX_ADMIN_CONNS: usize = 256;
+    /// Dedicated capacity reserved exclusively for health/readiness probes when
+    /// `MAX_ADMIN_CONNS` is saturated (PX-S03).
+    const RESERVED_PROBE_CONNS: usize = 64;
+    /// Overall deadline for reading one admin request (request line + headers + body).
     const ADMIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    /// Bounded deadline for writing one HTTP response on the admin port.
+    const ADMIN_WRITE_TIMEOUT: std::time::Duration = crate::http_util::HTTP_WRITE_TIMEOUT;
     /// Bound on every SSE write+flush (preamble, event frame,
     /// heartbeat), mirroring the data path's CLIENT_WRITE_TIMEOUT
     /// convention: a subscriber that stops reading must be reaped, not
@@ -312,16 +390,32 @@ impl AdminServer {
     const MAX_ADMIN_BODY_BYTES: usize = 8 * 1024 * 1024;
 
     /// Handle an admin connection
-    async fn handle_connection(
+    #[cfg(test)]
+    pub(crate) async fn handle_connection(
+        stream: TcpStream,
+        addr: SocketAddr,
+        state: Arc<AdminState>,
+    ) -> Result<()> {
+        Self::handle_connection_inner(stream, addr, state, false, None).await
+    }
+
+    async fn handle_connection_inner(
         mut stream: TcpStream,
         addr: SocketAddr,
         state: Arc<AdminState>,
+        probe_only: bool,
+        drain_ctx: Option<crate::gateway_drain::GatewayDrain>,
     ) -> Result<()> {
         tracing::debug!("Admin connection from {}", addr);
 
         let (reader, mut writer) = stream.split();
         let mut reader = BufReader::new(reader);
         let mut line = String::new();
+
+        // One single deadline bounds the entire request-read phase (request
+        // line + all headers + optional body) so slow-loris dribbling across
+        // 100 header lines cannot multiply the timeout 100x.
+        let read_deadline = tokio::time::Instant::now() + Self::ADMIN_READ_TIMEOUT;
 
         // Read HTTP request headers
         let mut headers = Vec::new();
@@ -330,18 +424,13 @@ impl AdminServer {
 
         loop {
             line.clear();
-            // Bound the whole request-read phase in time so a slow-loris client
-            // dribbling bytes cannot pin this admin task indefinitely. The admin
-            // listener is open by default, so this is unauthenticated input.
             let bytes_read =
-                match tokio::time::timeout(Self::ADMIN_READ_TIMEOUT, reader.read_line(&mut line))
-                    .await
-                {
+                match tokio::time::timeout_at(read_deadline, reader.read_line(&mut line)).await {
                     Ok(r) => r.map_err(|e| ProxyError::Network(format!("Read error: {}", e)))?,
-                    Err(_) => return Ok(()), // read timeout — drop the connection
+                    Err(_) => return Ok(()), // read deadline expired — drop the connection
                 };
 
-            if bytes_read == 0 || line == "\r\n" {
+            if bytes_read == 0 || line == "\r\n" || line == "\n" {
                 break;
             }
 
@@ -363,7 +452,7 @@ impl AdminServer {
 
             // Parse Content-Length header
             let trimmed = line.trim();
-            if trimmed.to_lowercase().starts_with("content-length:") {
+            if trimmed.to_ascii_lowercase().starts_with("content-length:") {
                 if let Some(len_str) = trimmed.split(':').nth(1) {
                     content_length = len_str.trim().parse().unwrap_or(0);
                 }
@@ -372,6 +461,33 @@ impl AdminServer {
         }
 
         if headers.is_empty() {
+            return Ok(());
+        }
+
+        // Parse request line before body checks so probe-only fast-lane
+        // rejections happen immediately.
+        let request_line = &headers[0];
+        let parts: Vec<&str> = request_line.split_whitespace().collect();
+
+        if parts.len() < 2 {
+            Self::send_response(&mut writer, 400, "Bad Request", "Invalid request line").await?;
+            return Ok(());
+        }
+
+        let method = parts[0];
+        let path = parts[1];
+        let path_only = path.split('?').next().unwrap_or(path);
+
+        // Reserved probe fast-lane: when `MAX_ADMIN_CONNS` is full, only GET
+        // health/readiness probes may use the reserved probe permits; any
+        // other route gets an immediate 503 JSON rejection.
+        if probe_only && !(method == "GET" && Self::is_probe_path(path_only)) {
+            Self::send_json_response(
+                &mut writer,
+                503,
+                &serde_json::json!({ "error": "admin connection limit reached" }),
+            )
+            .await?;
             return Ok(());
         }
 
@@ -390,40 +506,23 @@ impl AdminServer {
             return Ok(());
         }
 
-        // Parse request line
-        let request_line = &headers[0];
-        let parts: Vec<&str> = request_line.split_whitespace().collect();
-
-        if parts.len() < 2 {
-            Self::send_response(&mut writer, 400, "Bad Request", "Invalid request line").await?;
-            return Ok(());
-        }
-
-        let method = parts[0];
-        let path = parts[1];
-
-        // Bearer-token gate. Liveness probes stay open so orchestrators can
-        // health-check without the token; the static dashboard shell (`/`,
-        // `/ui`) also stays open so operators can load the UI without first
-        // knowing the token — the shell then prompts for it and injects a
-        // Bearer header into every one of its own API calls, so no protected
-        // DATA is exposed by serving the HTML. Everything else is rejected
-        // with 401 unless `Authorization: Bearer <token>` matches.
+        // Bearer-token gate. Liveness and readiness probes (`/health`,
+        // `/health/live`, `/health/ready` and their z-suffixed aliases) stay
+        // open so orchestrators can health-check without the token; the static
+        // dashboard shell (`/`, `/ui`) also stays open so operators can load
+        // the UI without first knowing the token. Everything else is rejected
+        // with 401 JSON unless `Authorization: Bearer <token>` matches.
         {
             let required = state.auth_token.read().await.clone();
             if let Some(token) = required {
-                let path_only = path.split('?').next().unwrap_or(path);
                 let is_open = method == "GET"
-                    && matches!(
-                        path_only,
-                        "/health" | "/healthz" | "/livez" | "/readyz" | "/" | "/ui" | "/ui/"
-                    );
+                    && (Self::is_probe_path(path_only)
+                        || matches!(path_only, "/" | "/ui" | "/ui/"));
                 if !is_open && !Self::admin_authorized(&headers, &token) {
-                    Self::send_response(
+                    Self::send_json_response(
                         &mut writer,
                         401,
-                        "Unauthorized",
-                        "{\"error\":\"missing or invalid admin bearer token\"}",
+                        &serde_json::json!({ "error": "missing or invalid admin bearer token" }),
                     )
                     .await?;
                     return Ok(());
@@ -432,19 +531,10 @@ impl AdminServer {
         }
 
         // Long-lived SSE subscription for edge invalidations (T3.2, H5).
-        // Intercepted here — before the one-shot `route_request` dispatch —
-        // because `send_json_response` frames with `Content-Length` +
-        // `Connection: close`, which can't hold a stream open. The admin
-        // bearer gate above has already run, so an unauthenticated
-        // subscribe gets the exact same 401 as any other protected route.
-        // ADMIN_READ_TIMEOUT bounded only the request-read phase; the held
-        // SSE response is deliberately unbounded in time, but every WRITE
-        // on it is bounded by ADMIN_SSE_WRITE_TIMEOUT — with the 15s
-        // heartbeat that caps a wedged subscriber's lifetime, so held
-        // MAX_ADMIN_CONNS permits can never exceed live subscribers
-        // (`max_edges`, far below the 256-connection cap) for long.
+        // Intercepted here — before the one-shot `dispatch_request` — because
+        // one-shot writers frame with `Content-Length` + `Connection: close`.
         #[cfg(feature = "edge-proxy")]
-        if method == "GET" && path.split('?').next().unwrap_or(path) == "/api/edge/subscribe" {
+        if method == "GET" && path_only == "/api/edge/subscribe" {
             let params = parse_query_params(path);
             let edge_id = params.get("edge_id").map(String::as_str).unwrap_or("");
             if edge_id.is_empty() {
@@ -459,6 +549,8 @@ impl AdminServer {
             let region = params.get("region").map(String::as_str).unwrap_or("");
             let base_url = params.get("base_url").map(String::as_str).unwrap_or("");
             let cursor = params.get("last_event_id").map(String::as_str);
+            // Pass the drain handle so `drain.close()` ends long-lived SSE
+            // streams cleanly on shutdown/handoff.
             return Self::handle_edge_subscribe(
                 &mut writer,
                 &state,
@@ -466,39 +558,40 @@ impl AdminServer {
                 region,
                 base_url,
                 cursor,
+                drain_ctx.as_ref(),
             )
             .await;
         }
+        #[cfg(not(feature = "edge-proxy"))]
+        let _ = &drain_ctx;
 
-        // Read request body for POST/PUT requests (size already bounded above).
+        // Read request body for POST/PUT requests under the same whole-request deadline.
         let body = if content_length > 0 && (method == "POST" || method == "PUT") {
             let mut body_buf = vec![0u8; content_length];
-            match tokio::time::timeout(Self::ADMIN_READ_TIMEOUT, reader.read_exact(&mut body_buf))
-                .await
-            {
+            match tokio::time::timeout_at(read_deadline, reader.read_exact(&mut body_buf)).await {
                 Ok(r) => {
                     r.map_err(|e| ProxyError::Network(format!("Body read error: {}", e)))?;
                 }
-                Err(_) => return Ok(()), // body read timeout — drop the connection
+                Err(_) => return Ok(()), // body read deadline expired — drop the connection
             }
             Some(String::from_utf8_lossy(&body_buf).to_string())
         } else {
             None
         };
 
-        // Static admin UI — single HTML file compiled into the binary.
-        // Served at `/` and `/ui`; all other routes remain JSON.
-        if method == "GET" && (path == "/" || path == "/ui" || path == "/ui/") {
-            Self::send_html_response(&mut writer, 200, ADMIN_UI_HTML).await?;
-            return Ok(());
-        }
-
-        // Route request
-        let response = Self::route_request(method, path, body.as_deref(), &state).await;
-
-        match response {
-            Ok((status, body)) => {
+        match Self::dispatch_request(method, path, body.as_deref(), &state).await {
+            Ok(AdminResponse::Json(status, body)) => {
                 Self::send_json_response(&mut writer, status, &body).await?;
+            }
+            Ok(AdminResponse::Text {
+                status,
+                content_type,
+                body,
+            }) => {
+                Self::send_text_response(&mut writer, status, content_type, &body).await?;
+            }
+            Ok(AdminResponse::Html(status, html)) => {
+                Self::send_html_response(&mut writer, status, html).await?;
             }
             Err(e) => {
                 let error = ErrorResponse {
@@ -532,23 +625,82 @@ impl AdminServer {
         status: u16,
         html: &str,
     ) -> Result<()> {
-        let status_text = match status {
-            200 => "OK",
-            404 => "Not Found",
-            _ => "Unknown",
-        };
-        let response = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        let status_text = crate::http_util::reason_phrase(status);
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             status,
             status_text,
             html.len(),
-            html
         );
-        writer
-            .write_all(response.as_bytes())
-            .await
-            .map_err(|e| ProxyError::Network(format!("Write error: {}", e)))?;
+        tokio::time::timeout(Self::ADMIN_WRITE_TIMEOUT, async {
+            writer.write_all(head.as_bytes()).await?;
+            writer.write_all(html.as_bytes()).await
+        })
+        .await
+        .map_err(|_| ProxyError::Network("Write timeout".to_string()))?
+        .map_err(|e| ProxyError::Network(format!("Write error: {}", e)))?;
         Ok(())
+    }
+
+    /// Serve a plain-text HTTP response with an explicit `Content-Type`
+    /// (e.g. Prometheus text exposition `text/plain; version=0.0.4; charset=utf-8`).
+    async fn send_text_response(
+        writer: &mut tokio::net::tcp::WriteHalf<'_>,
+        status: u16,
+        content_type: &str,
+        body: &str,
+    ) -> Result<()> {
+        let status_text = crate::http_util::reason_phrase(status);
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            status,
+            status_text,
+            content_type,
+            body.len(),
+        );
+        tokio::time::timeout(Self::ADMIN_WRITE_TIMEOUT, async {
+            writer.write_all(head.as_bytes()).await?;
+            writer.write_all(body.as_bytes()).await
+        })
+        .await
+        .map_err(|_| ProxyError::Network("Write timeout".to_string()))?
+        .map_err(|e| ProxyError::Network(format!("Write error: {}", e)))?;
+        Ok(())
+    }
+
+    /// Dispatch a wire-level HTTP request to its [`AdminResponse`] (Owner
+    /// Decision A2): `GET /metrics/prometheus` serves raw Prometheus text
+    /// exposition (`text/plain; version=0.0.4; charset=utf-8`) by default, and
+    /// JSON `{"text": ...}` when `?format=json` is requested.
+    pub(crate) async fn dispatch_request(
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        state: &Arc<AdminState>,
+    ) -> Result<AdminResponse> {
+        let path_only = path.split('?').next().unwrap_or(path);
+        if method == "GET" && (path_only == "/" || path_only == "/ui" || path_only == "/ui/") {
+            return Ok(AdminResponse::Html(200, ADMIN_UI_HTML));
+        }
+        if method == "GET" && path_only == "/metrics/prometheus" {
+            let prometheus = Self::build_prometheus_metrics(state).await;
+            let wants_json = parse_query_params(path)
+                .get("format")
+                .is_some_and(|fmt| fmt.eq_ignore_ascii_case("json"));
+            if wants_json {
+                return Ok(AdminResponse::Json(
+                    200,
+                    serde_json::json!({ "text": prometheus }),
+                ));
+            }
+            return Ok(AdminResponse::Text {
+                status: 200,
+                content_type: "text/plain; version=0.0.4; charset=utf-8",
+                body: prometheus,
+            });
+        }
+        let (status, json) = Self::route_request(method, path, body, state).await?;
+        Ok(AdminResponse::Json(status, json))
     }
 
     /// Route a request to the appropriate handler (crate-visible so the
@@ -627,6 +779,13 @@ impl AdminServer {
                             .into(),
                     );
                     map.insert(
+                        "shard_routing_errors".into(),
+                        policy
+                            .as_ref()
+                            .map_or(0, |p| p.shard_routing_errors.load(Ordering::Relaxed))
+                            .into(),
+                    );
+                    map.insert(
                         "sessions_drained".into(),
                         policy
                             .as_ref()
@@ -640,13 +799,43 @@ impl AdminServer {
                             .is_some_and(|p| p.draining.load(Ordering::Relaxed))
                             .into(),
                     );
+                    let auth_snap = policy
+                        .as_ref()
+                        .map(|p| p.auth.snapshot())
+                        .unwrap_or_default();
+                    map.insert(
+                        "auth".into(),
+                        serde_json::json!({
+                            "attempts": auth_snap.attempts,
+                            "successes": auth_snap.successes,
+                            "rejections": auth_snap.rejections,
+                            "refused": auth_snap.refused,
+                            "cache_hits": auth_snap.cache_hits,
+                            "provider_errors": auth_snap.provider_errors,
+                            "tls_required": auth_snap.tls_required,
+                            "protocol_errors": auth_snap.protocol_errors,
+                            "jwks_refreshes": auth_snap.jwks_refreshes,
+                            "jwks_refresh_failures": auth_snap.jwks_refresh_failures,
+                            "api_key_reloads": auth_snap.api_key_reloads,
+                            "api_key_reload_failures": auth_snap.api_key_reload_failures,
+                        }),
+                    );
                     if let Some(l) = state.latency.read().await.as_ref() {
                         map.insert("latency".into(), l.to_json());
+                    }
+                    if let Some(gate) = state.switchover.read().await.as_ref() {
+                        map.insert("switchover".into(), Self::switchover_json(gate));
+                    }
+                    if let Some(batch) = state.batch.read().await.as_ref() {
+                        map.insert("batch".into(), Self::batch_json(batch));
                     }
                     if let Some(s) = state.node_slots.read().await.as_ref() {
                         map.insert("node_slots".into(), serde_json::to_value(s.stats())?);
                         if let Some(r) = s.reconnect_stats() {
                             map.insert("reconnect_slots".into(), serde_json::to_value(r)?);
+                        }
+                        if let Some(r) = s.replay_stats() {
+                            map.insert("replay_slots".into(), serde_json::to_value(r)?);
                         }
                     }
                     #[cfg(feature = "pool-modes")]
@@ -686,15 +875,28 @@ impl AdminServer {
                             .collect();
                         map.insert("gateway_pools".into(), pools.into());
                     }
+                    map.insert("gateway_cache".into(), crate::gateway_cache::stats_json());
                     #[cfg(feature = "query-cache")]
                     if let Some(c) = state.query_cache.read().await.as_ref() {
                         map.insert("query_cache".into(), Self::query_cache_json(c));
                     }
+                    #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                    map.insert(
+                        "cache_dependencies".into(),
+                        crate::server::dependency_stats_json(),
+                    );
                     #[cfg(feature = "query-cache")]
                     if let Some(c) = state.mcp_cache.read().await.as_ref() {
                         map.insert("mcp_cache".into(), c.stats_json());
                     }
                     map.insert("mcp_memory".into(), crate::mcp_memory::stats_json());
+                    if let Some(p) = policy.as_ref() {
+                        map.insert("routing_placement".into(), p.placement.to_json());
+                    }
+                    #[cfg(feature = "schema-routing")]
+                    if let Some(s) = state.schema_routing.read().await.as_ref() {
+                        map.insert("schema_routing".into(), s.stats_json());
+                    }
                     #[cfg(feature = "edge-proxy")]
                     if let Some(e) = state.edge_cache.read().await.as_ref() {
                         let s = e.stats();
@@ -709,99 +911,8 @@ impl AdminServer {
                 }
                 Ok((200, body))
             }
-            ("GET", "/metrics/prometheus") => {
-                let metrics = state.metrics.read().await.clone();
-                let mut prometheus = Self::format_prometheus_metrics(&metrics);
-                {
-                    use std::fmt::Write as _;
-                    let policy = state.session_policy.read().await;
-                    for (name, help, value) in [
-                        (
-                            "heliosdb_proxy_copy_input_timeouts_total",
-                            "Sessions terminated because client COPY input stalled",
-                            policy
-                                .as_ref()
-                                .map_or(0, |p| p.copy_input_timeouts.load(Ordering::Relaxed)),
-                        ),
-                        (
-                            "heliosdb_proxy_query_cache_context_bypassed_total",
-                            "Read candidates bypassed after session context became unprovable",
-                            policy.as_ref().map_or(0, |p| {
-                                p.query_cache_context_bypassed.load(Ordering::Relaxed)
-                            }),
-                        ),
-                        (
-                            "heliosdb_proxy_sessions_drained_total",
-                            "Sessions ended by the shutdown drain once nothing of them was in flight",
-                            policy
-                                .as_ref()
-                                .map_or(0, |p| p.sessions_drained.load(Ordering::Relaxed)),
-                        ),
-                    ] {
-                        let _ = writeln!(
-                            prometheus,
-                            "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}"
-                        );
-                    }
-                }
-                Self::push_config_prometheus(
-                    &mut prometheus,
-                    state.config_snapshot.read().await.ignored_config_keys.len(),
-                );
-                if let Some(t) = state.primary_tracker.read().await.as_ref() {
-                    if t.has_provider() {
-                        Self::push_topology_prometheus(
-                            &mut prometheus,
-                            t.provider_conflicts_total(),
-                        );
-                    }
-                }
-                // Shed analytics samples belong next to the other counters, so
-                // an operator can alert on them without polling the JSON
-                // `/api/analytics` endpoint.
-                #[cfg(feature = "query-analytics")]
-                if let Some(a) = state.analytics.read().await.as_ref() {
-                    Self::push_analytics_prometheus(&mut prometheus, a.dropped_total());
-                }
-                if let Some(l) = state.latency.read().await.as_ref() {
-                    l.write_prometheus(&mut prometheus);
-                }
-                if let Some(p) = state.gateway_pools.read().await.as_ref() {
-                    Self::push_gateway_pool_prometheus(&mut prometheus, p);
-                }
-                Self::push_mcp_prometheus(&mut prometheus);
-                Self::push_gateway_result_refusals_prometheus(&mut prometheus);
-                if let Some(s) = state.node_slots.read().await.as_ref() {
-                    Self::push_node_slots_prometheus(&mut prometheus, &s.stats());
-                    if let Some(r) = s.reconnect_stats() {
-                        Self::push_reconnect_slots_prometheus(&mut prometheus, &r);
-                    }
-                }
-                if let Some(s) = state.tenant_slots.read().await.as_ref() {
-                    Self::push_tenant_slots_prometheus(&mut prometheus, &s.stats());
-                    Self::push_tenant_budgets_prometheus(&mut prometheus, &s.budget_stats());
-                    Self::push_tenant_pools_prometheus(&mut prometheus, &s.pool_stats());
-                }
-                #[cfg(feature = "pool-modes")]
-                if let Some(p) = state.backend_pool.read().await.as_ref() {
-                    Self::push_backend_pool_prometheus(&mut prometheus, p);
-                }
-                #[cfg(feature = "query-cache")]
-                if let Some(c) = state.query_cache.read().await.as_ref() {
-                    Self::push_query_cache_prometheus(&mut prometheus, c);
-                }
-                #[cfg(feature = "query-cache")]
-                if let Some(c) = state.mcp_cache.read().await.as_ref() {
-                    c.write_prometheus(&mut prometheus);
-                }
-                #[cfg(feature = "edge-proxy")]
-                if let Some(e) = state.edge_cache.read().await.as_ref() {
-                    Self::push_edge_cache_prometheus(
-                        &mut prometheus,
-                        e.retained_bytes() as u64,
-                        e.stats().gap_flushes,
-                    );
-                }
+            ("GET", p) if p == "/metrics/prometheus" || p.starts_with("/metrics/prometheus?") => {
+                let prometheus = Self::build_prometheus_metrics(state).await;
                 Ok((200, serde_json::json!({ "text": prometheus })))
             }
 
@@ -865,6 +976,52 @@ impl AdminServer {
                 Ok((200, serde_json::to_value(topo)?))
             }
 
+            #[cfg(feature = "schema-routing")]
+            (
+                "GET",
+                "/api/schema_routing"
+                | "/api/schema_routing/tables"
+                | "/api/schema-routing"
+                | "/api/schema-routing/tables",
+            ) => Self::handle_schema_routing(state, |s| Ok((200, s.tables_json()))).await,
+            #[cfg(feature = "schema-routing")]
+            ("POST", "/api/schema_routing/analyze" | "/api/schema-routing/analyze") => {
+                let sql = body
+                    .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+                    .and_then(|v| v.get("sql").and_then(|s| s.as_str()).map(str::to_string));
+                match sql {
+                    Some(sql) => {
+                        Self::handle_schema_routing(state, |s| Ok((200, s.analyze_json(&sql))))
+                            .await
+                    }
+                    None => Ok((
+                        400,
+                        serde_json::json!({ "error": "body must be {\"sql\": \"...\"}" }),
+                    )),
+                }
+            }
+            #[cfg(feature = "schema-routing")]
+            ("POST", "/api/schema_routing/refresh" | "/api/schema-routing/refresh") => {
+                Self::handle_schema_routing_refresh(state).await
+            }
+            #[cfg(not(feature = "schema-routing"))]
+            (
+                "GET",
+                "/api/schema_routing"
+                | "/api/schema_routing/tables"
+                | "/api/schema-routing"
+                | "/api/schema-routing/tables",
+            )
+            | ("POST", "/api/schema_routing/analyze" | "/api/schema-routing/analyze")
+            | ("POST", "/api/schema_routing/refresh" | "/api/schema-routing/refresh") => Ok((
+                503,
+                serde_json::json!({ "error": "schema-routing feature not compiled in" }),
+            )),
+
+            // Differentiator D3 — in-proxy route, cache & policy diagnostic without
+            // touching any backend socket (`POST /api/route/explain`).
+            ("POST", "/api/route/explain") => Self::handle_route_explain(state, body).await,
+
             // Time-travel replay — replays a journal window against a
             // target backend (typically a staging DB). Body shape is
             // `ReplayRequestBody` below.
@@ -877,6 +1034,17 @@ impl AdminServer {
                         }),
                     ));
                 }
+                let _replay_permit = match state.replay_semaphore.try_acquire() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return Ok((
+                            429,
+                            serde_json::json!({
+                                "error": "too many concurrent /api/replay requests"
+                            }),
+                        ));
+                    }
+                };
                 let started = std::time::Instant::now();
                 let result = Self::handle_replay_request(body, state).await;
                 if let Some(l) = state.latency.read().await.as_ref() {
@@ -917,28 +1085,43 @@ impl AdminServer {
                 serde_json::json!({ "error": "anomaly-detection feature not compiled in" }),
             )),
 
-            // Query analytics: top queries by call count + slow-query log.
+            // Query analytics: top queries, slow-query log, patterns, and intents.
             #[cfg(feature = "query-analytics")]
             ("GET", p)
                 if p == "/api/analytics"
                     || p == "/analytics"
                     || p.starts_with("/api/analytics?")
-                    || p.starts_with("/analytics?") =>
+                    || p.starts_with("/analytics?")
+                    || p.starts_with("/api/analytics/")
+                    || p.starts_with("/analytics/") =>
             {
-                Self::handle_analytics(p, state).await
+                Self::handle_analytics_route(p, state).await
             }
             #[cfg(not(feature = "query-analytics"))]
             ("GET", p)
                 if p == "/api/analytics"
                     || p == "/analytics"
                     || p.starts_with("/api/analytics?")
-                    || p.starts_with("/analytics?") =>
+                    || p.starts_with("/analytics?")
+                    || p.starts_with("/api/analytics/")
+                    || p.starts_with("/analytics/") =>
             {
                 Ok((
                     503,
                     serde_json::json!({ "error": "query-analytics feature not compiled in" }),
                 ))
             }
+
+            // Rate limiter summary and per-key snapshot (`?key=user:alice`).
+            #[cfg(feature = "rate-limiting")]
+            ("GET", p) if p == "/api/rate_limit" || p.starts_with("/api/rate_limit?") => {
+                Self::handle_rate_limit(p, state).await
+            }
+            #[cfg(not(feature = "rate-limiting"))]
+            ("GET", p) if p == "/api/rate_limit" || p.starts_with("/api/rate_limit?") => Ok((
+                503,
+                serde_json::json!({ "error": "rate-limiting feature not compiled in" }),
+            )),
 
             // MCP tool-result cache: totals and per-owner usage, and a clear
             // after writes the proxy did not see.
@@ -1008,15 +1191,21 @@ impl AdminServer {
                 Ok((200, serde_json::to_value(overrides)?))
             }
 
-            // Live per-node circuit-breaker state (closed / open / half-open)
-            // so an operator can see which backends the breaker has tripped.
+            // Live per-node circuit-breaker state and operator actions (`open` /
+            // `close` / `reset`).
             #[cfg(feature = "circuit-breaker")]
             ("GET", "/api/circuit") => Self::handle_circuit_status(state).await,
+            #[cfg(feature = "circuit-breaker")]
+            ("POST", "/api/circuit") => Self::handle_circuit_action(body, state).await,
             #[cfg(not(feature = "circuit-breaker"))]
-            ("GET", "/api/circuit") => Ok((
+            ("GET", "/api/circuit") | ("POST", "/api/circuit") => Ok((
                 503,
                 serde_json::json!({ "error": "circuit-breaker feature not enabled" }),
             )),
+
+            // Switchover hold gate (`PX-W05`): inspect status, hold, or release.
+            ("GET", "/api/switchover") => Self::handle_switchover(None, state).await,
+            ("POST", "/api/switchover") => Self::handle_switchover(Some(body), state).await,
 
             // Automatic-promotion status (`[auto_promote]`); `enabled:false`
             // when the feature is off.
@@ -1047,34 +1236,15 @@ impl AdminServer {
             }
 
             // Promote the mirror target to primary: new connections route there.
-            ("POST", "/api/migration/cutover") | ("POST", "/migration/cutover") => {
-                let info = state.migration.read().await.clone();
-                let Some(info) = info else {
-                    return Ok((
-                        503,
-                        serde_json::json!({ "error": "traffic mirroring not enabled" }),
-                    ));
-                };
-                let force = path.contains("force=true")
-                    || body.map(|b| b.contains("\"force\":true")).unwrap_or(false);
-                let st = crate::mirror::status(&info.target, info.writes_only, &info.metrics);
-                if !st.migration_ready && !force {
-                    return Ok((
-                        409,
-                        serde_json::json!({
-                            "ok": false,
-                            "error": "not migration_ready (backlog/drops/apply errors present); pass force=true to override",
-                            "status": st,
-                        }),
-                    ));
-                }
-                info.cutover
-                    .store(Arc::new(Some(Arc::new(info.cutover_target.clone()))));
-                tracing::warn!(target = %info.cutover_target.addr, "migration cutover: new connections now route to the promoted target");
-                Ok((
-                    200,
-                    serde_json::json!({ "ok": true, "promoted_to": info.cutover_target.addr }),
-                ))
+            // With `hold_ms`, writes are held at the switchover gate while the
+            // mirror catches up (capped at `[switchover] max_hold_ms`).
+            ("POST", p)
+                if matches!(
+                    p.split('?').next(),
+                    Some("/api/migration/cutover" | "/migration/cutover")
+                ) =>
+            {
+                Self::handle_cutover(p, body, state).await
             }
 
             // Roll a cutover back to the original primary.
@@ -1291,8 +1461,8 @@ impl AdminServer {
 
         // Select target node based on query type
         let target_node = if is_write {
-            // Write queries always go to primary
-            Self::select_primary_node(config, &health)?
+            // Write queries always go to primary / active writer
+            Self::select_primary_node(config, &health, state)?
         } else {
             // Read queries can go to any healthy node with load balancing
             Self::select_read_node(config, &health, state)?
@@ -1368,7 +1538,26 @@ impl AdminServer {
     fn select_primary_node<'a>(
         config: &'a ProxyConfig,
         health: &HashMap<String, NodeHealth>,
+        state: &AdminState,
     ) -> Result<&'a NodeConfig> {
+        if config.is_multi_writer() {
+            let writers: Vec<&NodeConfig> = config
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.role == NodeRole::Primary
+                        && n.enabled
+                        && health.get(n.address()).map(|h| h.healthy).unwrap_or(false)
+                })
+                .collect();
+            if writers.is_empty() {
+                return Err(ProxyError::Internal(
+                    "No healthy primary node available".to_string(),
+                ));
+            }
+            let counter = state.read_lb_counter.fetch_add(1, Ordering::Relaxed);
+            return Ok(writers[counter % writers.len()]);
+        }
         config
             .nodes
             .iter()
@@ -1515,12 +1704,221 @@ impl AdminServer {
         })
     }
 
-    /// Check if proxy is ready to accept connections
+    /// Build the full Prometheus text exposition body for `state`.
+    async fn build_prometheus_metrics(state: &Arc<AdminState>) -> String {
+        let metrics = state.metrics.read().await.clone();
+        let mut prometheus = Self::format_prometheus_metrics(&metrics);
+        {
+            use std::fmt::Write as _;
+            let policy = state.session_policy.read().await;
+            let auth_snap = policy
+                .as_ref()
+                .map(|p| p.auth.snapshot())
+                .unwrap_or_default();
+            for (name, help, value) in [
+                (
+                    "heliosdb_proxy_copy_input_timeouts_total",
+                    "Sessions terminated because client COPY input stalled",
+                    policy
+                        .as_ref()
+                        .map_or(0, |p| p.copy_input_timeouts.load(Ordering::Relaxed)),
+                ),
+                (
+                    "heliosdb_proxy_query_cache_context_bypassed_total",
+                    "Read candidates bypassed after session context became unprovable",
+                    policy.as_ref().map_or(0, |p| {
+                        p.query_cache_context_bypassed.load(Ordering::Relaxed)
+                    }),
+                ),
+                (
+                    "heliosdb_proxy_shard_routing_errors_total",
+                    "Distributed shard routing errors (HD001/HD002/HD003) relayed without marking backend down",
+                    policy
+                        .as_ref()
+                        .map_or(0, |p| p.shard_routing_errors.load(Ordering::Relaxed)),
+                ),
+                (
+                    "heliosdb_proxy_sessions_drained_total",
+                    "Sessions ended by the shutdown drain once nothing of them was in flight",
+                    policy
+                        .as_ref()
+                        .map_or(0, |p| p.sessions_drained.load(Ordering::Relaxed)),
+                ),
+                (
+                    "heliosdb_proxy_auth_attempts_total",
+                    "Authentication attempts processed by the zero-trust auth proxy",
+                    auth_snap.attempts,
+                ),
+                (
+                    "heliosdb_proxy_auth_successes_total",
+                    "Authentication attempts that verified identity and granted a backend role",
+                    auth_snap.successes,
+                ),
+                (
+                    "heliosdb_proxy_auth_rejections_total",
+                    "Authentication attempts rejected due to invalid credentials",
+                    auth_snap.rejections,
+                ),
+                (
+                    "heliosdb_proxy_auth_refused_total",
+                    "Authentication attempts refused by policy, role_map, or tenant_binding",
+                    auth_snap.refused,
+                ),
+                (
+                    "heliosdb_proxy_auth_cache_hits_total",
+                    "Authentication verifications served from the SHA-256 digest cache",
+                    auth_snap.cache_hits,
+                ),
+                (
+                    "heliosdb_proxy_auth_provider_errors_total",
+                    "Authentication attempts failed because the upstream provider was unavailable",
+                    auth_snap.provider_errors,
+                ),
+                (
+                    "heliosdb_proxy_auth_tls_required_total",
+                    "Authentication attempts refused because client TLS was required",
+                    auth_snap.tls_required,
+                ),
+                (
+                    "heliosdb_proxy_auth_protocol_errors_total",
+                    "Authentication attempts aborted due to wire protocol violations",
+                    auth_snap.protocol_errors,
+                ),
+                (
+                    "heliosdb_proxy_auth_jwks_refreshes_total",
+                    "Successful JWKS endpoint refreshes",
+                    auth_snap.jwks_refreshes,
+                ),
+                (
+                    "heliosdb_proxy_auth_jwks_refresh_failures_total",
+                    "Failed JWKS endpoint refresh attempts",
+                    auth_snap.jwks_refresh_failures,
+                ),
+                (
+                    "heliosdb_proxy_auth_api_key_reloads_total",
+                    "Successful API key store reloads",
+                    auth_snap.api_key_reloads,
+                ),
+                (
+                    "heliosdb_proxy_auth_api_key_reload_failures_total",
+                    "Failed API key store reload attempts",
+                    auth_snap.api_key_reload_failures,
+                ),
+            ] {
+                let _ = writeln!(
+                    prometheus,
+                    "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}"
+                );
+            }
+        }
+        Self::push_config_prometheus(
+            &mut prometheus,
+            state.config_snapshot.read().await.ignored_config_keys.len(),
+        );
+        if let Some(t) = state.primary_tracker.read().await.as_ref() {
+            if t.has_provider() {
+                Self::push_topology_prometheus(&mut prometheus, t.provider_conflicts_total());
+            }
+        }
+        #[cfg(feature = "rate-limiting")]
+        if let Some(limiter) = state.rate_limiter.read().await.as_ref() {
+            Self::push_rate_limit_prometheus(&mut prometheus, limiter);
+        }
+        #[cfg(feature = "circuit-breaker")]
+        if let Some(cb) = state.circuit_breaker.read().await.clone() {
+            Self::push_circuit_prometheus(&mut prometheus, state, &cb).await;
+        }
+        #[cfg(feature = "query-analytics")]
+        if let Some(a) = state.analytics.read().await.as_ref() {
+            Self::push_analytics_prometheus(&mut prometheus, a.dropped_total());
+            Self::push_analytics_series_prometheus(&mut prometheus, a);
+        }
+        if let Some(l) = state.latency.read().await.as_ref() {
+            l.write_prometheus(&mut prometheus);
+        }
+        if let Some(p) = state.gateway_pools.read().await.as_ref() {
+            Self::push_gateway_pool_prometheus(&mut prometheus, p);
+        }
+        Self::push_mcp_prometheus(&mut prometheus);
+        crate::gateway_cache::write_prometheus(&mut prometheus);
+        Self::push_gateway_result_refusals_prometheus(&mut prometheus);
+        if let Some(p) = state.session_policy.read().await.as_ref() {
+            p.placement.write_prometheus(&mut prometheus);
+        }
+        #[cfg(feature = "schema-routing")]
+        if let Some(s) = state.schema_routing.read().await.as_ref() {
+            s.write_prometheus(&mut prometheus);
+        }
+        if let Some(gate) = state.switchover.read().await.as_ref() {
+            Self::push_switchover_prometheus(&mut prometheus, gate);
+        }
+        if let Some(batch) = state.batch.read().await.as_ref() {
+            Self::push_batch_prometheus(&mut prometheus, batch);
+        }
+        if let Some(s) = state.node_slots.read().await.as_ref() {
+            Self::push_node_slots_prometheus(&mut prometheus, &s.stats());
+            if let Some(r) = s.reconnect_stats() {
+                Self::push_reconnect_slots_prometheus(&mut prometheus, &r);
+            }
+        }
+        if let Some(s) = state.tenant_slots.read().await.as_ref() {
+            Self::push_tenant_slots_prometheus(&mut prometheus, &s.stats());
+            Self::push_tenant_budgets_prometheus(&mut prometheus, &s.budget_stats());
+            Self::push_tenant_pools_prometheus(&mut prometheus, &s.pool_stats());
+        }
+        #[cfg(feature = "pool-modes")]
+        if let Some(p) = state.backend_pool.read().await.as_ref() {
+            Self::push_backend_pool_prometheus(&mut prometheus, p);
+        }
+        #[cfg(feature = "query-cache")]
+        if let Some(c) = state.query_cache.read().await.as_ref() {
+            Self::push_query_cache_prometheus(&mut prometheus, c);
+        }
+        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+        crate::server::write_dependency_prometheus(&mut prometheus);
+        #[cfg(feature = "query-cache")]
+        if let Some(c) = state.mcp_cache.read().await.as_ref() {
+            c.write_prometheus(&mut prometheus);
+        }
+        #[cfg(feature = "edge-proxy")]
+        if let Some(e) = state.edge_cache.read().await.as_ref() {
+            Self::push_edge_cache_prometheus(
+                &mut prometheus,
+                e.retained_bytes() as u64,
+                e.stats().gap_flushes,
+            );
+        }
+        prometheus
+    }
+
+    /// Check if proxy is ready to accept traffic: requires at least one
+    /// healthy writable primary consistent with `/topology`'s leader view
+    /// (never reporting `200` when only a read-only standby is healthy).
     async fn check_readiness(state: &Arc<AdminState>) -> bool {
         let health = state.node_health.read().await;
-
-        // Need at least one healthy primary
-        health.values().any(|h| h.healthy)
+        if let Some(view) = state.routing.read().await.as_ref() {
+            let snapshot = view.load();
+            return snapshot
+                .write_leader(std::time::Instant::now())
+                .is_some_and(|leader| health.get(leader).map(|h| h.healthy).unwrap_or(true));
+        }
+        if let Some(tracker) = state.primary_tracker.read().await.as_ref() {
+            if tracker.has_provider() || tracker.has_primary() {
+                return tracker.authority_valid()
+                    && tracker.get_primary().is_some_and(|info| {
+                        health
+                            .get(&info.address)
+                            .map(|h| h.healthy)
+                            .unwrap_or(false)
+                    });
+            }
+        }
+        let cfg = state.config_snapshot.read().await;
+        cfg.nodes.iter().any(|n| {
+            n.enabled
+                && n.role.eq_ignore_ascii_case("primary")
+                && health.get(&n.address).map(|h| h.healthy).unwrap_or(false)
+        })
     }
 
     /// Apply an override to `node_addr` (or clear it with `None`): through
@@ -1780,6 +2178,7 @@ impl AdminServer {
         region: &str,
         base_url: &str,
         cursor: Option<&str>,
+        drain: Option<&crate::gateway_drain::GatewayDrain>,
     ) -> Result<()> {
         let registry = match state.edge_registry.read().await.clone() {
             Some(r) => r,
@@ -1874,6 +2273,15 @@ impl AdminServer {
 
         loop {
             tokio::select! {
+                () = async {
+                    match drain {
+                        Some(d) => d.closed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    tracing::debug!(edge_id, "admin draining; closing edge SSE stream");
+                    return Ok(());
+                }
                 ev = rx.recv() => {
                     match ev {
                         Some(ev) => {
@@ -2042,52 +2450,188 @@ impl AdminServer {
         ))
     }
 
-    /// `GET /api/analytics` — top queries by call count plus the slow-query
-    /// count. Returns 503 when analytics is not attached/enabled.
-    ///
-    /// Reads the same shared state the query path writes. Since the ingest now
-    /// runs on a background consumer task, the newest few queries may not be
-    /// reflected yet — the view lags by however long it takes to drain the
-    /// `[analytics] queue_capacity` queue (microseconds in practice).
-    /// `analytics_dropped_total` counts executions discarded because that
-    /// queue was full; a persistently non-zero delta means analytics is being
-    /// shed to protect the relay, and the capacity should be raised.
-    #[cfg(feature = "query-analytics")]
-    async fn handle_analytics(
-        path: &str,
+    /// `GET /api/switchover` (`body` `None`): the hold's state. `POST` with
+    /// `{"action": "hold"}` (optionally `"scope"`) begins a hold; `{"action": "release"}`
+    /// ends the active one. Both answer the state after the action.
+    async fn handle_switchover(
+        body: Option<Option<&str>>,
         state: &Arc<AdminState>,
     ) -> Result<(u16, serde_json::Value)> {
-        use crate::analytics::OrderBy;
-        let limit = parse_limit_query(path, 50, 1024);
-        let a = match state.analytics.read().await.clone() {
-            Some(a) => a,
-            None => {
-                return Ok((503, serde_json::json!({ "error": "analytics not enabled" })));
-            }
+        let Some(gate) = state.switchover.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({ "error": "switchover gate not attached" }),
+            ));
         };
-        let top: Vec<serde_json::Value> = a
-            .top_queries(OrderBy::Calls, limit)
-            .into_iter()
-            .map(|s| {
+        let mut changed = None;
+        if let Some(body) = body {
+            let req: serde_json::Value = match serde_json::from_str(body.unwrap_or("{}")) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                    ))
+                }
+            };
+            changed = Some(match req.get("action").and_then(|a| a.as_str()) {
+                Some("hold") => {
+                    let scope = match req.get("scope") {
+                        None | Some(serde_json::Value::Null) => {
+                            crate::switchover_buffer::HoldScope::Global
+                        }
+                        Some(v) => match serde_json::from_value(v.clone()) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                return Ok((
+                                    400,
+                                    serde_json::json!({ "error": format!("invalid scope: {e}") }),
+                                ))
+                            }
+                        },
+                    };
+                    gate.begin_hold_scoped(crate::switchover_buffer::HoldReason::Manual, scope)
+                        .is_some()
+                }
+                Some("release") => gate.release(),
+                _ => {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": "action must be \"hold\" or \"release\"" }),
+                    ))
+                }
+            });
+        }
+        let mut status = Self::switchover_json(&gate);
+        if let (Some(changed), Some(map)) = (changed, status.as_object_mut()) {
+            map.insert("changed".into(), changed.into());
+        }
+        Ok((200, status))
+    }
+
+    /// The switchover gate as `GET /api/switchover` and `/metrics` report it.
+    pub(crate) fn switchover_json(
+        gate: &crate::switchover_buffer::SwitchoverBuffer,
+    ) -> serde_json::Value {
+        let hold = gate.hold_status();
+        let stats = gate.stats();
+        serde_json::json!({
+            "state": hold.state.as_str(),
+            "reason": hold.reason.map(|r| r.as_str()),
+            "scope": hold.scope,
+            "held_for_ms": hold.held_for.map(|d| d.as_millis() as u64),
+            "held_requests": hold.held_requests,
+            "max_hold_ms": gate.config().buffer_timeout.as_millis() as u64,
+            "max_held_requests": gate.config().max_buffered_queries,
+            "holds_total": stats.buffering_sessions,
+            "held_total": stats.held_total,
+            "hold_timeouts_total": stats.hold_timeouts,
+            "hold_refused_total": stats.hold_refused,
+            "forced_releases_total": stats.forced_releases,
+        })
+    }
+
+    /// `POST /api/migration/cutover[?force=true&hold_ms=N]` (or JSON body).
+    async fn handle_cutover(
+        path: &str,
+        body: Option<&str>,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let info = state.migration.read().await.clone();
+        let Some(info) = info else {
+            return Ok((
+                503,
+                serde_json::json!({ "error": "traffic mirroring not enabled" }),
+            ));
+        };
+        let params = parse_query_params(path);
+        let json: serde_json::Value = body
+            .and_then(|b| serde_json::from_str(b).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let force = params.get("force").is_some_and(|v| v == "true")
+            || json.get("force").and_then(|v| v.as_bool()) == Some(true);
+        let hold_ms = match params.get("hold_ms") {
+            Some(v) => match v.parse::<u64>() {
+                Ok(ms) => ms,
+                Err(_) => {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": "hold_ms must be a whole number of milliseconds" }),
+                    ))
+                }
+            },
+            None => match json.get("hold_ms") {
+                None | Some(serde_json::Value::Null) => 0,
+                Some(v) => match v.as_u64() {
+                    Some(ms) => ms,
+                    None => {
+                        return Ok((
+                            400,
+                            serde_json::json!({ "error": "hold_ms must be a whole number of milliseconds" }),
+                        ))
+                    }
+                },
+            },
+        };
+        let gate = state.switchover.read().await.clone();
+        let hold = match gate {
+            Some(gate) if hold_ms > 0 => {
+                let wait =
+                    std::time::Duration::from_millis(hold_ms).min(gate.config().buffer_timeout);
+                let generation = gate.begin_hold(crate::switchover_buffer::HoldReason::Cutover);
+                Some((gate, generation, wait))
+            }
+            _ => None,
+        };
+        let started = tokio::time::Instant::now();
+        let ready =
+            || crate::mirror::status(&info.target, info.writes_only, &info.metrics).migration_ready;
+        if let Some((_, _, wait)) = hold.as_ref() {
+            let deadline = started + *wait;
+            loop {
+                let progress = info.metrics.progress.notified();
+                tokio::pin!(progress);
+                progress.as_mut().enable();
+                if force || ready() || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::select! {
+                    _ = progress => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            }
+        }
+        let st = crate::mirror::status(&info.target, info.writes_only, &info.metrics);
+        let flip = st.migration_ready || force;
+        if flip {
+            info.cutover
+                .store(Arc::new(Some(Arc::new(info.cutover_target.clone()))));
+            tracing::warn!(
+                target = %info.cutover_target.addr,
+                "migration cutover: new connections now route to the promoted target"
+            );
+        }
+        let held_ms = hold.as_ref().map(|_| started.elapsed().as_millis() as u64);
+        if let Some((gate, Some(generation), _)) = hold {
+            gate.release_generation(generation, crate::switchover_buffer::ReleaseCause::Cutover);
+        }
+        if !flip {
+            return Ok((
+                409,
                 serde_json::json!({
-                    "fingerprint": s.fingerprint_hash,
-                    "normalized":  s.normalized,
-                    "calls":       s.calls,
-                    "avg_ms":      s.avg_time.as_secs_f64() * 1000.0,
-                    "p99_ms":      s.p99.as_secs_f64() * 1000.0,
-                    "rows":        s.rows,
-                    "errors":      s.errors,
-                })
-            })
-            .collect();
-        let slow_count = a.slow_queries(limit).len();
+                    "ok": false,
+                    "error": "not migration_ready (backlog/drops/apply errors present); pass force=true to override",
+                    "status": st,
+                    "held_ms": held_ms,
+                }),
+            ));
+        }
         Ok((
             200,
             serde_json::json!({
-                "limit":                     limit,
-                "top_queries":               top,
-                "slow_query_count":          slow_count,
-                "analytics_dropped_total":   a.dropped_total(),
+                "ok": true,
+                "promoted_to": info.cutover_target.addr,
+                "held_ms": held_ms,
             }),
         ))
     }
@@ -2223,34 +2767,6 @@ impl AdminServer {
     ///                                      override entry.
     ///   reset                            — restore every overridden
     ///                                      node in one call.
-    /// `GET /api/circuit` — live per-node circuit-breaker state. Reports each
-    /// configured node's breaker as `closed` / `open` / `half_open` so an
-    /// operator can see which backends the breaker has tripped out of rotation.
-    #[cfg(feature = "circuit-breaker")]
-    async fn handle_circuit_status(state: &Arc<AdminState>) -> Result<(u16, serde_json::Value)> {
-        let mgr = match state.circuit_breaker.read().await.clone() {
-            Some(m) => m,
-            None => {
-                return Ok((
-                    503,
-                    serde_json::json!({ "error": "circuit breaker not attached" }),
-                ))
-            }
-        };
-        let nodes = state.config_snapshot.read().await.nodes.clone();
-        let circuits: Vec<serde_json::Value> = nodes
-            .iter()
-            .map(|n| {
-                let st = mgr.get_breaker(&n.address).get_state();
-                serde_json::json!({
-                    "node": n.address,
-                    "state": format!("{:?}", st).to_lowercase(),
-                })
-            })
-            .collect();
-        Ok((200, serde_json::json!({ "circuits": circuits })))
-    }
-
     async fn handle_chaos_request(
         body: Option<&str>,
         state: &Arc<AdminState>,
@@ -2644,7 +3160,18 @@ impl AdminServer {
             RoutingTopology {
                 epoch: snapshot.epoch,
                 authoritative: snapshot.authoritative,
+                multi_writer: snapshot.multi_writer,
                 leader: snapshot.write_leader(now).map(str::to_string),
+                writers: snapshot
+                    .active_writers(now)
+                    .iter()
+                    .map(|w| RoutingReplica {
+                        address: w.address.clone(),
+                        weight: w.weight,
+                        latency_ms: w.latency_ms,
+                        lag_bytes: w.lag_bytes,
+                    })
+                    .collect(),
                 leader_valid_ms: snapshot
                     .leader_valid_until
                     .map(|until| until.saturating_duration_since(now).as_millis() as u64),
@@ -2689,6 +3216,17 @@ impl AdminServer {
         let healthy_nodes = health.values().filter(|h| h.healthy).count() as u32;
         let unhealthy_nodes = health.values().filter(|h| !h.healthy).count() as u32;
         let total_nodes = cfg.nodes.len() as u32;
+        let shard_nodes = state.session_policy.read().await.as_ref().and_then(|p| {
+            if p.shard_nodes.is_empty() {
+                None
+            } else {
+                let mut out = std::collections::BTreeMap::new();
+                for entry in p.shard_nodes.iter() {
+                    out.insert(entry.key().clone(), entry.value().clone());
+                }
+                Some(out)
+            }
+        });
 
         TopologyResponse {
             current_primary,
@@ -2700,6 +3238,7 @@ impl AdminServer {
             conflicting_primaries_total,
             routing,
             members,
+            shard_nodes,
         }
     }
 
@@ -2870,6 +3409,176 @@ impl AdminServer {
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
             .replace('\n', "\\n")
+    }
+
+    #[cfg(feature = "schema-routing")]
+    async fn handle_schema_routing(
+        state: &Arc<AdminState>,
+        f: impl FnOnce(&crate::schema_routing::SchemaRoutingService) -> Result<(u16, serde_json::Value)>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let guard = state.schema_routing.read().await;
+        match guard.as_ref() {
+            Some(service) => f(service),
+            None => Ok((
+                503,
+                serde_json::json!({
+                    "error": "schema routing is not enabled ([schema_routing] enabled = false)"
+                }),
+            )),
+        }
+    }
+
+    #[cfg(feature = "schema-routing")]
+    async fn handle_schema_routing_refresh(
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let Some(service) = state.schema_routing.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({
+                    "error": "schema routing is not enabled ([schema_routing] enabled = false)"
+                }),
+            ));
+        };
+        if let Some(reason) = service.discovery_disabled_reason() {
+            return Ok((
+                409,
+                serde_json::json!({
+                    "error": "schema routing discovery is disabled",
+                    "reason": reason,
+                }),
+            ));
+        }
+        let wait = service.discovery_timeout() + std::time::Duration::from_secs(2);
+        match service.refresh_and_wait(wait).await {
+            Some(status) => {
+                let code = if status.last_error.is_some() {
+                    502
+                } else {
+                    200
+                };
+                Ok((code, serde_json::to_value(status)?))
+            }
+            None => Ok((
+                504,
+                serde_json::json!({ "error": "schema routing discovery timed out" }),
+            )),
+        }
+    }
+
+    /// `POST /api/route/explain` (`D3`): synthesize an in-proxy route, rate-limit,
+    /// tenant-isolation and cacheability diagnostic without touching any backend socket.
+    async fn handle_route_explain(
+        state: &Arc<AdminState>,
+        body: Option<&str>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let parsed: serde_json::Value = match body {
+            Some(raw) if !raw.trim().is_empty() => match serde_json::from_str(raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": format!("invalid JSON body: {e}") }),
+                    ));
+                }
+            },
+            _ => {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": "body must be JSON with non-empty \"sql\"" }),
+                ));
+            }
+        };
+        let raw_sql = parsed
+            .get("sql")
+            .or_else(|| parsed.get("query"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_sql.is_empty() {
+            return Ok((
+                400,
+                serde_json::json!({ "error": "body must carry non-empty \"sql\"" }),
+            ));
+        }
+        let inner_sql: std::borrow::Cow<'_, str> =
+            match crate::server::explain_helios::parse_explain_helios(raw_sql) {
+                Some((_fmt, inner)) => inner,
+                None => std::borrow::Cow::Borrowed(raw_sql),
+            };
+        let tenant = parsed.get("tenant").and_then(|v| v.as_str());
+        let user = parsed.get("user").and_then(|v| v.as_str());
+        let database = parsed.get("database").and_then(|v| v.as_str());
+        let in_transaction = parsed
+            .get("in_transaction")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let min_lsn = match parsed.get("min_lsn") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Number(n)) => n.as_u64(),
+            Some(serde_json::Value::String(s)) => match crate::lsn::parse_pg_lsn(s) {
+                Some(v) => Some(v),
+                None => {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": format!("invalid min_lsn {s:?}") }),
+                    ));
+                }
+            },
+            _ => {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": "\"min_lsn\" must be a u64 or PG LSN string" }),
+                ));
+            }
+        };
+
+        if let Some(explainer) = state.route_explainer.read().await.clone() {
+            let redact_sql = !explainer.exposes_query_text();
+            let req = crate::server::explain_helios::ExplainRequest {
+                sql: inner_sql.as_ref(),
+                tenant,
+                user,
+                database,
+                min_lsn,
+                in_transaction,
+                redact_sql,
+            };
+            let report = explainer.explain_route(&req);
+            return Ok((200, report.to_json()));
+        }
+
+        // Fallback when AdminServer runs standalone in tests without a daemon ServerState.
+        let cfg_guard = state.proxy_config.read().await;
+        let expose_query_text = cfg_guard
+            .as_ref()
+            .is_some_and(|c| c.analytics.expose_query_text);
+        let cache_enabled = cfg_guard.as_ref().is_some_and(|c| c.cache.enabled);
+        let trust_read_effects = cfg_guard
+            .as_ref()
+            .is_some_and(|c| c.cache.trust_backend_read_effects);
+        let snap = state.config_snapshot.read().await;
+        let fallback_node = snap
+            .nodes
+            .iter()
+            .find(|n| n.enabled && n.role.eq_ignore_ascii_case("primary"))
+            .or_else(|| snap.nodes.iter().find(|n| n.enabled))
+            .map(|n| n.address.clone())
+            .unwrap_or_else(|| "127.0.0.1:5432".to_string());
+        drop(snap);
+        drop(cfg_guard);
+
+        let gw_tenant = tenant.map(|t| crate::gateway_policy::GatewayTenant(t.into()));
+        let report = crate::server::explain_helios::explain_for_gateway(
+            inner_sql.as_ref(),
+            &fallback_node,
+            gw_tenant.as_ref(),
+            &crate::gateway_policy::GatewayPolicy::default(),
+            cache_enabled,
+            trust_read_effects,
+            !expose_query_text,
+        );
+        Ok((200, report.to_json()))
     }
 
     /// The data-path pool's counters as JSON (`/metrics`).
@@ -3156,6 +3865,149 @@ impl AdminServer {
         }
     }
 
+    fn push_switchover_prometheus(
+        output: &mut String,
+        gate: &crate::switchover_buffer::SwitchoverBuffer,
+    ) {
+        use std::fmt::Write as _;
+        let hold = gate.hold_status();
+        let stats = gate.stats();
+        for (name, kind, help, value) in [
+            (
+                "heliosdb_proxy_switchover_state",
+                "gauge",
+                "Switchover hold gate: 0 open, 1 holding, 2 draining",
+                u64::from(hold.state.gauge()),
+            ),
+            (
+                "heliosdb_proxy_switchover_held",
+                "gauge",
+                "Requests waiting at the switchover hold gate",
+                hold.held_requests as u64,
+            ),
+            (
+                "heliosdb_proxy_switchover_held_total",
+                "counter",
+                "Requests held at the switchover gate since start",
+                stats.held_total,
+            ),
+            (
+                "heliosdb_proxy_switchover_hold_timeouts_total",
+                "counter",
+                "Held requests answered 57P03 because the hold outlasted write_timeout_secs",
+                stats.hold_timeouts,
+            ),
+            (
+                "heliosdb_proxy_switchover_hold_refused_total",
+                "counter",
+                "Requests refused (53400) because max_held_requests were held",
+                stats.hold_refused,
+            ),
+            (
+                "heliosdb_proxy_switchover_forced_releases_total",
+                "counter",
+                "Holds ended because they reached max_hold_ms",
+                stats.forced_releases,
+            ),
+        ] {
+            let _ = writeln!(
+                output,
+                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
+            );
+        }
+        gate.hold_histogram().write_prometheus(
+            output,
+            "heliosdb_proxy_switchover_hold_seconds",
+            "How long requests waited at the switchover hold gate",
+        );
+    }
+
+    pub(crate) fn batch_json(batch: &crate::batch::Coalescer) -> serde_json::Value {
+        use crate::batch::{FallbackReason, FlushTrigger};
+        let stats = batch.stats();
+        let flushes: serde_json::Map<String, serde_json::Value> = FlushTrigger::ALL
+            .iter()
+            .map(|t| (t.label().to_string(), stats.flushes[*t as usize].into()))
+            .collect();
+        let fallbacks: serde_json::Map<String, serde_json::Value> = FallbackReason::ALL
+            .iter()
+            .map(|r| (r.label().to_string(), stats.fallbacks[*r as usize].into()))
+            .collect();
+        serde_json::json!({
+            "open_batches": batch.open_batches(),
+            "flushes": flushes,
+            "members": stats.members,
+            "committed": stats.committed,
+            "coalesced": stats.coalesced,
+            "fallbacks": fallbacks,
+            "unknown_outcome": stats.unknown_outcome,
+        })
+    }
+
+    fn push_batch_prometheus(output: &mut String, batch: &crate::batch::Coalescer) {
+        use crate::batch::{FallbackReason, FlushTrigger};
+        use std::fmt::Write as _;
+        let stats = batch.stats();
+        let _ = writeln!(
+            output,
+            "# HELP heliosdb_proxy_batch_flushes_total INSERT batches sealed, by what sealed them\n\
+             # TYPE heliosdb_proxy_batch_flushes_total counter"
+        );
+        for t in FlushTrigger::ALL {
+            let _ = writeln!(
+                output,
+                "heliosdb_proxy_batch_flushes_total{{trigger=\"{}\"}} {}",
+                t.label(),
+                stats.flushes[t as usize]
+            );
+        }
+        for (name, help, value) in [
+            (
+                "heliosdb_proxy_batch_members_total",
+                "INSERT statements that joined a batch",
+                stats.members,
+            ),
+            (
+                "heliosdb_proxy_batch_committed_total",
+                "Combined INSERTs that committed",
+                stats.committed,
+            ),
+            (
+                "heliosdb_proxy_batch_coalesced_total",
+                "INSERT statements whose rows committed in a combined INSERT",
+                stats.coalesced,
+            ),
+            (
+                "heliosdb_proxy_batch_unknown_outcome_total",
+                "INSERT statements answered 08007: their batch's COMMIT outcome was unknown",
+                stats.unknown_outcome,
+            ),
+        ] {
+            let _ = writeln!(
+                output,
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}"
+            );
+        }
+        let _ = writeln!(
+            output,
+            "# HELP heliosdb_proxy_batch_fallbacks_total INSERT statements run alone after joining a batch, by reason\n\
+             # TYPE heliosdb_proxy_batch_fallbacks_total counter"
+        );
+        for r in FallbackReason::ALL {
+            let _ = writeln!(
+                output,
+                "heliosdb_proxy_batch_fallbacks_total{{reason=\"{}\"}} {}",
+                r.label(),
+                stats.fallbacks[r as usize]
+            );
+        }
+        batch.wait_histogram().write_prometheus(
+            output,
+            "heliosdb_proxy_batch_wait_seconds",
+            "How long INSERT statements waited for their batch to be sealed",
+        );
+    }
+
     /// Append the MCP gateway's result-cap counter (`[mcp] max_result_rows` /
     /// `max_result_bytes`) to a Prometheus body.
     fn push_mcp_prometheus(output: &mut String) {
@@ -3346,6 +4198,7 @@ impl AdminServer {
     #[cfg(feature = "query-cache")]
     fn query_cache_json(cache: &crate::cache::QueryCache) -> serde_json::Value {
         let s = cache.stats();
+        let (collapsed, timeouts, unfilled) = cache.single_flight_stats();
         serde_json::json!({
             "hits": {"l1": s.l1.hits, "l2": s.l2.hits, "l3": s.l3.hits},
             "misses": s.total_misses,
@@ -3356,6 +4209,11 @@ impl AdminServer {
             "unseen_write_invalidations": cache.unseen_write_invalidations(),
             "refresh_hint": cache.refresh_hints(),
             "refresh_ahead": cache.refresh_ahead_stats(),
+            "single_flight": {
+                "collapsed": collapsed,
+                "timeouts": timeouts,
+                "unfilled": unfilled,
+            },
             "retained_bytes": cache.retained_bytes(),
             "entries": cache.entry_counts(),
             "evictions": {"l1": s.l1.evictions, "l2": s.l2.evictions, "l3": s.l3.evictions},
@@ -3382,6 +4240,7 @@ impl AdminServer {
         let s = cache.stats();
         let retained = cache.retained_bytes();
         let refresh = cache.refresh_ahead_stats();
+        let (collapsed, flight_timeouts, unfilled) = cache.single_flight_stats();
         let _ = writeln!(
             output,
             "# HELP heliosdb_proxy_cache_hits_total Query cache hits by tier
@@ -3441,6 +4300,21 @@ impl AdminServer {
                 "heliosdb_proxy_cache_refresh_ahead_abandoned_total",
                 "Refresh-ahead claims that ended without a stored refill, or were taken over after refresh_ahead_claim_timeout_ms",
                 refresh.abandoned,
+            ),
+            (
+                "heliosdb_proxy_cache_single_flight_collapsed_total",
+                "Cold misses answered from the fill of another read of the same entry they waited for (single_flight_wait_ms)",
+                collapsed,
+            ),
+            (
+                "heliosdb_proxy_cache_single_flight_timeouts_total",
+                "Cold misses that waited single_flight_wait_ms for another read's fill in vain and went to the backend",
+                flight_timeouts,
+            ),
+            (
+                "heliosdb_proxy_cache_single_flight_unfilled_total",
+                "Cold misses whose leading read ended without a fill they could be served, sent to the backend",
+                unfilled,
             ),
         ] {
             let _ = writeln!(
@@ -3938,18 +4812,28 @@ impl AdminServer {
         status_text: &str,
         body: &str,
     ) -> Result<()> {
-        let response = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        let reason = if status_text.is_empty() {
+            crate::http_util::reason_phrase(status)
+        } else {
+            status_text
+        };
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             status,
-            status_text,
+            reason,
             body.len(),
-            body
         );
 
-        writer
-            .write_all(response.as_bytes())
-            .await
-            .map_err(|e| ProxyError::Network(format!("Write error: {}", e)))?;
+        tokio::time::timeout(Self::ADMIN_WRITE_TIMEOUT, async {
+            writer.write_all(head.as_bytes()).await?;
+            if !body.is_empty() {
+                writer.write_all(body.as_bytes()).await?;
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|_| ProxyError::Network("Write timeout".to_string()))?
+        .map_err(|e| ProxyError::Network(format!("Write error: {}", e)))?;
 
         Ok(())
     }
@@ -3963,27 +4847,22 @@ impl AdminServer {
         let json = serde_json::to_string(body)
             .map_err(|e| ProxyError::Internal(format!("JSON error: {}", e)))?;
 
-        let status_text = match status {
-            200 => "OK",
-            400 => "Bad Request",
-            404 => "Not Found",
-            500 => "Internal Server Error",
-            503 => "Service Unavailable",
-            _ => "Unknown",
-        };
+        let status_text = crate::http_util::reason_phrase(status);
 
-        let response = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             status,
             status_text,
             json.len(),
-            json
         );
 
-        writer
-            .write_all(response.as_bytes())
-            .await
-            .map_err(|e| ProxyError::Network(format!("Write error: {}", e)))?;
+        tokio::time::timeout(Self::ADMIN_WRITE_TIMEOUT, async {
+            writer.write_all(head.as_bytes()).await?;
+            writer.write_all(json.as_bytes()).await
+        })
+        .await
+        .map_err(|_| ProxyError::Network("Write timeout".to_string()))?
+        .map_err(|e| ProxyError::Network(format!("Write error: {}", e)))?;
 
         Ok(())
     }
@@ -3995,6 +4874,54 @@ impl AdminServer {
 }
 
 impl AdminState {
+    /// Max concurrent `POST /api/replay` executions allowed across the admin API.
+    pub const MAX_CONCURRENT_ADMIN_REPLAYS: usize = 4;
+
+    /// Build a [`ConfigSnapshot`] from a [`ProxyConfig`].
+    pub(crate) fn config_snapshot_from(config: &ProxyConfig) -> ConfigSnapshot {
+        ConfigSnapshot {
+            listen_address: config.listen_address.clone(),
+            admin_address: config.admin_address.clone(),
+            tr_enabled: config.tr_enabled,
+            tr_mode: format!("{:?}", config.effective_tr_mode()),
+            pool_min_connections: config.pool.min_connections,
+            pool_max_connections: config.pool.max_connections,
+            ignored_config_keys: config.ignored_keys.clone(),
+            nodes: config
+                .nodes
+                .iter()
+                .map(|n| NodeSnapshot {
+                    address: n.address().to_string(),
+                    role: format!("{:?}", n.role),
+                    weight: n.weight,
+                    enabled: n.enabled,
+                })
+                .collect(),
+        }
+    }
+
+    /// Synchronously build an [`AdminState`] pre-seeded with `config` (safe
+    /// inside both synchronous and Tokio runtime contexts).
+    pub(crate) fn from_initial_config(config: &ProxyConfig) -> Self {
+        let mut state = Self::new();
+        state.config_snapshot = RwLock::new(Self::config_snapshot_from(config));
+        state.proxy_config = RwLock::new(Some(config.clone()));
+        state.auth_token = RwLock::new(config.admin_token.clone());
+        state
+    }
+
+    /// Synchronously build an [`AdminState`] pre-seeded with `config` and
+    /// `session_policy` counters so `/metrics` and `/api/stats` immediately see
+    /// live session and auth-proxy counters even before `spawn_admin_server`.
+    pub(crate) fn from_initial_config_with_policy(
+        config: &ProxyConfig,
+        policy: Arc<crate::server::SessionPolicyCounters>,
+    ) -> Self {
+        let mut state = Self::from_initial_config(config);
+        state.session_policy = RwLock::new(Some(policy));
+        state
+    }
+
     /// Create new admin state
     #[allow(deprecated)] // `pool_manager`, kept for 3.0 compatibility
     pub fn new() -> Self {
@@ -4051,9 +4978,14 @@ impl AdminState {
             commands: RwLock::new(HashMap::new()),
             #[cfg(feature = "circuit-breaker")]
             circuit_breaker: RwLock::new(None),
+            #[cfg(feature = "rate-limiting")]
+            rate_limiter: RwLock::new(None),
             replay_engine: RwLock::new(None),
+            replay_semaphore: tokio::sync::Semaphore::new(Self::MAX_CONCURRENT_ADMIN_REPLAYS),
             primary_tracker: RwLock::new(None),
             routing: RwLock::new(None),
+            switchover: RwLock::new(None),
+            batch: RwLock::new(None),
             latency: RwLock::new(None),
             gateway_pools: RwLock::new(None),
             node_slots: RwLock::new(None),
@@ -4062,6 +4994,8 @@ impl AdminState {
             query_cache: RwLock::new(None),
             #[cfg(feature = "query-cache")]
             mcp_cache: RwLock::new(None),
+            #[cfg(feature = "schema-routing")]
+            schema_routing: RwLock::new(None),
             promoter: RwLock::new(None),
             #[cfg(feature = "wasm-plugins")]
             plugin_manager: RwLock::new(None),
@@ -4078,6 +5012,7 @@ impl AdminState {
             auth_token: RwLock::new(None),
             migration: RwLock::new(None),
             branch: RwLock::new(None),
+            route_explainer: RwLock::new(None),
             #[cfg(feature = "pool-modes")]
             backend_pool: RwLock::new(None),
             started_at: std::time::Instant::now(),
@@ -4139,6 +5074,13 @@ impl AdminState {
         *self.circuit_breaker.write().await = Some(manager);
     }
 
+    /// Attach the rate limiter so `/api/rate_limit`, `/api/stats`, and
+    /// `/metrics/prometheus` report live bucket and decision counters.
+    #[cfg(feature = "rate-limiting")]
+    pub async fn with_rate_limiter(&self, limiter: Arc<crate::rate_limit::RateLimiter>) {
+        *self.rate_limiter.write().await = Some(limiter);
+    }
+
     /// Attach an anomaly detector. Mirror of with_replay_engine /
     /// with_plugin_manager — wired by the server at startup.
     #[cfg(feature = "anomaly-detection")]
@@ -4181,6 +5123,25 @@ impl AdminState {
         *self.routing.write().await = Some(routing);
     }
 
+    /// Attach the switchover hold gate (`PX-W05`).
+    pub async fn with_switchover(&self, gate: Arc<crate::switchover_buffer::SwitchoverBuffer>) {
+        *self.switchover.write().await = Some(gate);
+    }
+
+    /// Attach the INSERT coalescer (`PX-W05`).
+    pub async fn with_batch(&self, coalescer: Arc<crate::batch::Coalescer>) {
+        *self.batch.write().await = Some(coalescer);
+    }
+
+    /// Attach schema routing (`[schema_routing] enabled`).
+    #[cfg(feature = "schema-routing")]
+    pub async fn with_schema_routing(
+        &self,
+        service: Arc<crate::schema_routing::SchemaRoutingService>,
+    ) {
+        *self.schema_routing.write().await = Some(service);
+    }
+
     pub(crate) async fn with_session_policy(
         &self,
         counters: Arc<crate::server::SessionPolicyCounters>,
@@ -4202,6 +5163,14 @@ impl AdminState {
     /// endpoints reach health and routing. Wired by the daemon at startup.
     pub async fn with_node_control(&self, control: Arc<dyn NodeControl>) {
         *self.node_control.write().await = Some(control);
+    }
+
+    /// Attach the daemon's `EXPLAIN (HELIOS)` route/cache/policy explainer (`D3`).
+    pub async fn with_route_explainer(
+        &self,
+        explainer: Arc<dyn crate::server::explain_helios::RouteExplainer>,
+    ) {
+        *self.route_explainer.write().await = Some(explainer);
     }
 
     /// Attach the per-tenant client caps (H-05) so `/metrics` reports them.
@@ -4413,6 +5382,10 @@ struct NodeHealthResponse {
     /// When the lag byte count was sampled (H-04); `None` when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     lag_sampled_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary_lsn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_lsn: Option<String>,
     /// The operator override holding the node out of routing, if any
     /// (`kind`: `disabled` | `force_unhealthy`, `since`, `note`).
     #[serde(rename = "override", skip_serializing_if = "Option::is_none")]
@@ -4437,6 +5410,8 @@ impl From<NodeHealth> for NodeHealthResponse {
             latency_ms: h.latency_ms,
             replication_lag_bytes: h.replication_lag_bytes,
             lag_sampled_at: h.lag_sampled_at.map(|t| t.to_rfc3339()),
+            primary_lsn: h.primary_lsn.map(crate::lsn::format_lsn),
+            replay_lsn: h.replay_lsn.map(crate::lsn::format_lsn),
             override_: None,
         }
     }
@@ -4498,7 +5473,6 @@ fn parse_limit_query(path: &str, default: usize, max: usize) -> usize {
 /// value feeds an identifier/URL echo, not a security decision). `+`
 /// is NOT decoded to space: subscribers send RFC 3986 percent-encoded
 /// values, not `application/x-www-form-urlencoded`.
-#[cfg(any(feature = "edge-proxy", feature = "wasm-plugins"))]
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -4520,11 +5494,8 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// Parse a URL query string (`?k=v&k2=v2`) into a map, percent-decoding
-/// the values. Keys without a `=` are ignored. Used by the edge SSE
-/// subscribe route and the `/admin/kv` list route (`?prefix=`) — the
-/// admin routes taking query params beyond the single `?limit=` that
-/// `parse_limit_query` covers.
-#[cfg(any(feature = "edge-proxy", feature = "wasm-plugins"))]
+/// the values. Keys without a `=` are ignored. Used by `/metrics/prometheus`
+/// (`?format=json`), the edge SSE subscribe route, and `/admin/kv` (`?prefix=`).
 fn parse_query_params(path: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let q = match path.find('?') {
@@ -4707,6 +5678,9 @@ struct TopologyResponse {
     /// state, lag), when the provider reports them.
     #[serde(rename = "members", skip_serializing_if = "Option::is_none")]
     members: Option<Vec<TopologyMemberJson>>,
+    /// Distributed shard / engine metadata captured from `server_version` and `hdb_*` parameters.
+    #[serde(rename = "shardNodes", skip_serializing_if = "Option::is_none")]
+    shard_nodes: Option<std::collections::BTreeMap<String, crate::server::ShardNodeIdentity>>,
 }
 
 #[derive(Serialize)]
@@ -4725,9 +5699,15 @@ struct RoutingTopology {
     /// authority epoch.
     epoch: u64,
     authoritative: bool,
+    /// True when writes route across concurrent active writers.
+    #[serde(rename = "multiWriter")]
+    multi_writer: bool,
     /// The current write target; `null` while there is none (outage, or a
     /// provider whose authority lapsed).
     leader: Option<String>,
+    /// Concurrent active writers when `multiWriter` is true.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    writers: Vec<RoutingReplica>,
     /// Milliseconds the provider leader stays a write target without a newer
     /// snapshot; absent for a static or non-expiring leader.
     #[serde(rename = "leaderValidMs", skip_serializing_if = "Option::is_none")]
@@ -5200,6 +6180,17 @@ mod tests {
     #[tokio::test]
     async fn test_readiness_check_with_healthy_node() {
         let state = Arc::new(AdminState::new());
+        state
+            .config_snapshot
+            .write()
+            .await
+            .nodes
+            .push(NodeSnapshot {
+                address: "localhost:5432".to_string(),
+                role: "Primary".to_string(),
+                weight: 100,
+                enabled: true,
+            });
 
         {
             let mut health = state.node_health.write().await;
@@ -5215,6 +6206,9 @@ mod tests {
                     replication_lag_bytes: None,
                     success_count: 0,
                     lag_sampled_at: None,
+                    primary_lsn: None,
+                    replay_lsn: None,
+                    replay_lag_ms: None,
                 },
             );
         }
@@ -5309,7 +6303,18 @@ mod tests {
         assert_eq!(alias_status, status);
         assert_eq!(body, alias_body);
 
-        // One healthy node: both report 200 with identical bodies.
+        // One healthy primary node: both report 200 with identical bodies.
+        state
+            .config_snapshot
+            .write()
+            .await
+            .nodes
+            .push(NodeSnapshot {
+                address: "localhost:5432".to_string(),
+                role: "Primary".to_string(),
+                weight: 100,
+                enabled: true,
+            });
         {
             let mut health = state.node_health.write().await;
             health.insert(
@@ -5324,6 +6329,9 @@ mod tests {
                     replication_lag_bytes: None,
                     success_count: 0,
                     lag_sampled_at: None,
+                    primary_lsn: None,
+                    replay_lsn: None,
+                    replay_lag_ms: None,
                 },
             );
         }
@@ -5603,6 +6611,9 @@ mod tests {
                         replication_lag_bytes: None,
                         success_count: 0,
                         lag_sampled_at: None,
+                        primary_lsn: None,
+                        replay_lsn: None,
+                        replay_lag_ms: None,
                     },
                 );
             }
@@ -5885,6 +6896,12 @@ mod tests {
             "heliosdb_proxy_cache_refresh_ahead_claims_total 0",
             "heliosdb_proxy_cache_refresh_ahead_completed_total 0",
             "heliosdb_proxy_cache_refresh_ahead_abandoned_total 0",
+            "heliosdb_proxy_cache_single_flight_collapsed_total 0",
+            "heliosdb_proxy_cache_single_flight_timeouts_total 0",
+            "heliosdb_proxy_cache_single_flight_unfilled_total 0",
+            "# TYPE heliosdb_proxy_cache_dependency_resolutions_total counter",
+            "# TYPE heliosdb_proxy_cache_dependency_fills_dropped_total counter",
+            "# TYPE heliosdb_proxy_cache_dependency_changes_total counter",
         ] {
             assert!(text.contains(line), "missing {line}");
         }
@@ -5911,6 +6928,18 @@ mod tests {
             assert_eq!(json["query_cache"]["evictions"][tier], 0, "{tier}");
         }
         assert_eq!(json["query_cache"]["compression_saved_bytes"], 0);
+        for field in ["collapsed", "timeouts", "unfilled"] {
+            assert_eq!(json["query_cache"]["single_flight"][field], 0, "{field}");
+        }
+        for field in [
+            "resolutions",
+            "fills_dropped",
+            "opaque",
+            "unsupported",
+            "changes",
+        ] {
+            assert!(json["cache_dependencies"][field].is_u64(), "{field}");
+        }
     }
 
     /// The eviction, entry and compression series move with the cache: an
@@ -6221,6 +7250,8 @@ mod tests {
                 weight: 100,
                 latency_ms: 1.0,
                 lag_bytes: Some(4096),
+                primary_lsn: None,
+                replay_lsn: None,
             },
             NodeFacts {
                 address: "standby.svc:5432",
@@ -6230,6 +7261,8 @@ mod tests {
                 weight: 100,
                 latency_ms: 2.0,
                 lag_bytes: None,
+                primary_lsn: None,
+                replay_lsn: None,
             },
         ];
         let view = Arc::new(RoutingView::new(true));
@@ -6749,6 +7782,9 @@ mod tests {
                 replication_lag_bytes: None,
                 success_count: 0,
                 lag_sampled_at: None,
+                primary_lsn: None,
+                replay_lsn: None,
+                replay_lag_ms: None,
             },
         );
         state
@@ -6808,6 +7844,9 @@ mod tests {
                 replication_lag_bytes: None,
                 success_count: 0,
                 lag_sampled_at: None,
+                primary_lsn: None,
+                replay_lsn: None,
+                replay_lag_ms: None,
             },
         );
         for addr in &["a:5432", "b:5432"] {
@@ -6873,6 +7912,9 @@ mod tests {
             replication_lag_bytes: None,
             success_count: 0,
             lag_sampled_at: None,
+            primary_lsn: None,
+            replay_lsn: None,
+            replay_lag_ms: None,
         }
     }
 
@@ -7568,6 +8610,17 @@ mod session_policy_counter_tests {
     #[tokio::test]
     async fn readiness_is_503_while_draining() {
         let state = Arc::new(AdminState::new());
+        state
+            .config_snapshot
+            .write()
+            .await
+            .nodes
+            .push(NodeSnapshot {
+                address: "localhost:5432".to_string(),
+                role: "Primary".to_string(),
+                weight: 100,
+                enabled: true,
+            });
         state.node_health.write().await.insert(
             "localhost:5432".to_string(),
             NodeHealth {
@@ -7580,6 +8633,9 @@ mod session_policy_counter_tests {
                 replication_lag_bytes: None,
                 success_count: 0,
                 lag_sampled_at: None,
+                primary_lsn: None,
+                replay_lsn: None,
+                replay_lag_ms: None,
             },
         );
         let counters = Arc::new(crate::server::SessionPolicyCounters::default());
@@ -7600,5 +8656,316 @@ mod session_policy_counter_tests {
             .await
             .unwrap();
         assert_eq!(json["draining"], true);
+    }
+
+    async fn admin_http_exchange(
+        state: Arc<AdminState>,
+        probe_only: bool,
+        raw_req: &str,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let _ =
+                AdminServer::handle_connection_inner(stream, peer, state, probe_only, None).await;
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        server.await.unwrap();
+        String::from_utf8(resp).unwrap()
+    }
+
+    #[tokio::test]
+    async fn prometheus_wire_serves_text_plain_by_default_and_json_when_requested() {
+        let state = Arc::new(AdminState::new());
+        state.metrics.write().await.queries_processed = 42;
+
+        let raw_text = admin_http_exchange(
+            state.clone(),
+            false,
+            "GET /metrics/prometheus HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(raw_text.starts_with("HTTP/1.1 200 OK\r\n"), "{raw_text}");
+        assert!(
+            raw_text.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"),
+            "{raw_text}"
+        );
+        let (_, body) = raw_text.split_once("\r\n\r\n").unwrap();
+        assert!(
+            !body.starts_with('{'),
+            "raw Prometheus text expected: {body}"
+        );
+        assert!(body.contains("heliosdb_proxy_queries_total 42\n"), "{body}");
+
+        let json_mode = admin_http_exchange(
+            state,
+            false,
+            "GET /metrics/prometheus?format=json HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(json_mode.starts_with("HTTP/1.1 200 OK\r\n"), "{json_mode}");
+        assert!(
+            json_mode.contains("Content-Type: application/json\r\n"),
+            "{json_mode}"
+        );
+        let (_, json_body) = json_mode.split_once("\r\n\r\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(json_body).unwrap();
+        assert!(
+            parsed["text"]
+                .as_str()
+                .unwrap()
+                .contains("heliosdb_proxy_queries_total 42\n"),
+            "{parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_live_and_ready_are_token_exempt_and_401_is_json() {
+        let state = Arc::new(AdminState::new());
+        state.with_auth_token(Some("s3cret".to_string())).await;
+        state
+            .config_snapshot
+            .write()
+            .await
+            .nodes
+            .push(NodeSnapshot {
+                address: "127.0.0.1:5432".to_string(),
+                role: "Primary".to_string(),
+                weight: 100,
+                enabled: true,
+            });
+        state.node_health.write().await.insert(
+            "127.0.0.1:5432".to_string(),
+            NodeHealth {
+                address: "127.0.0.1:5432".to_string(),
+                healthy: true,
+                last_check: chrono::Utc::now(),
+                failure_count: 0,
+                last_error: None,
+                latency_ms: 1.0,
+                replication_lag_bytes: None,
+                success_count: 1,
+                lag_sampled_at: None,
+                primary_lsn: None,
+                replay_lsn: None,
+                replay_lag_ms: None,
+            },
+        );
+
+        for path in [
+            "/health",
+            "/healthz",
+            "/livez",
+            "/readyz",
+            "/health/live",
+            "/health/ready",
+        ] {
+            let resp = admin_http_exchange(
+                state.clone(),
+                false,
+                &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK\r\n"),
+                "probe {path} must be token-exempt, got: {resp}"
+            );
+        }
+
+        let unauth = admin_http_exchange(
+            state,
+            false,
+            "GET /config HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(
+            unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "{unauth}"
+        );
+        assert!(
+            unauth.contains("Content-Type: application/json\r\n"),
+            "{unauth}"
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_requires_a_healthy_writable_primary() {
+        let state = Arc::new(AdminState::new());
+        state.config_snapshot.write().await.nodes = vec![
+            NodeSnapshot {
+                address: "primary:5432".to_string(),
+                role: "Primary".to_string(),
+                weight: 100,
+                enabled: true,
+            },
+            NodeSnapshot {
+                address: "standby:5432".to_string(),
+                role: "Standby".to_string(),
+                weight: 100,
+                enabled: true,
+            },
+        ];
+        {
+            let mut health = state.node_health.write().await;
+            health.insert(
+                "primary:5432".to_string(),
+                NodeHealth {
+                    address: "primary:5432".to_string(),
+                    healthy: false,
+                    last_check: chrono::Utc::now(),
+                    failure_count: 3,
+                    last_error: Some("down".into()),
+                    latency_ms: 0.0,
+                    replication_lag_bytes: None,
+                    success_count: 0,
+                    lag_sampled_at: None,
+                    primary_lsn: None,
+                    replay_lsn: None,
+                    replay_lag_ms: None,
+                },
+            );
+            health.insert(
+                "standby:5432".to_string(),
+                NodeHealth {
+                    address: "standby:5432".to_string(),
+                    healthy: true,
+                    last_check: chrono::Utc::now(),
+                    failure_count: 0,
+                    last_error: None,
+                    latency_ms: 1.0,
+                    replication_lag_bytes: Some(0),
+                    success_count: 1,
+                    lag_sampled_at: None,
+                    primary_lsn: None,
+                    replay_lsn: None,
+                    replay_lag_ms: None,
+                },
+            );
+        }
+
+        for path in ["/readyz", "/health/ready"] {
+            let (status, body) = AdminServer::route_request("GET", path, None, &state)
+                .await
+                .unwrap();
+            assert_eq!(
+                status, 503,
+                "standby-only must not report ready on {path}: {body}"
+            );
+            assert_eq!(body["ready"], false);
+        }
+
+        state
+            .node_health
+            .write()
+            .await
+            .get_mut("primary:5432")
+            .unwrap()
+            .healthy = true;
+        for path in ["/readyz", "/health/ready"] {
+            let (status, body) = AdminServer::route_request("GET", path, None, &state)
+                .await
+                .unwrap();
+            assert_eq!(status, 200, "{path}: {body}");
+            assert_eq!(body["ready"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_fast_lane_serves_health_probes_and_rejects_general_routes() {
+        let state = Arc::new(AdminState::new());
+        let live = admin_http_exchange(
+            state.clone(),
+            true,
+            "GET /health/live HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(live.starts_with("HTTP/1.1 200 OK\r\n"), "{live}");
+
+        let denied = admin_http_exchange(
+            state,
+            true,
+            "GET /config HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(
+            denied.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{denied}"
+        );
+        assert!(
+            denied.contains("admin connection limit reached"),
+            "{denied}"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_endpoint_enforces_concurrency_cap_with_429() {
+        let state = Arc::new(AdminState::new());
+        state.config_snapshot.write().await.tr_enabled = true;
+        let mut held = Vec::new();
+        for _ in 0..AdminState::MAX_CONCURRENT_ADMIN_REPLAYS {
+            held.push(state.replay_semaphore.try_acquire().unwrap());
+        }
+        let body = r#"{"from":"2026-09-01T00:00:00Z","to":"2026-09-02T00:00:00Z","target_host":"127.0.0.1","target_port":5432}"#;
+        let req = format!(
+            "POST /api/replay HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = admin_http_exchange(state.clone(), false, &req).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "{resp}"
+        );
+        assert!(
+            resp.contains("too many concurrent /api/replay requests"),
+            "{resp}"
+        );
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn admin_server_serves_probes_during_drain_and_stops_on_shutdown() {
+        let probe = crate::server::bind_reuseport("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let state = Arc::new(AdminState::new());
+        let drain = crate::gateway_drain::GatewayDrain::new();
+        let server = Arc::new(AdminServer::new(addr.clone(), state).with_drain(drain.clone()));
+        let server_run = server.clone();
+        let task = tokio::spawn(async move { server_run.run().await });
+
+        let mut client = loop {
+            match tokio::net::TcpStream::connect(&addr).await {
+                Ok(s) => break s,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        };
+        client
+            .write_all(b"GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200 OK\r\n"));
+
+        drain.close();
+        let mut drain_probe = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        drain_probe
+            .write_all(b"GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut drain_out = Vec::new();
+        drain_probe.read_to_end(&mut drain_out).await.unwrap();
+        assert!(String::from_utf8_lossy(&drain_out).starts_with("HTTP/1.1 200 OK\r\n"));
+
+        server.shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("AdminServer::run returns on shutdown()")
+            .unwrap()
+            .unwrap();
     }
 }

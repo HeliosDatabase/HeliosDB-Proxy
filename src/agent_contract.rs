@@ -54,6 +54,27 @@ pub struct AgentContract {
     /// `require_limit`).
     #[serde(default)]
     pub max_rows: Option<u64>,
+    /// Permit `[mcp]` branch sandbox tools (`branch_create`, `branch_list`,
+    /// `branch_switch`, `branch_drop`) when `[mcp] branch_tools_enabled = true`.
+    /// Default `false`.
+    #[serde(default)]
+    pub allow_branch_tools: bool,
+}
+
+impl Default for AgentContract {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            read_only: true,
+            allowed_verbs: None,
+            allowed_tables: None,
+            denied_tables: Vec::new(),
+            require_predicate_on: Vec::new(),
+            require_limit: false,
+            max_rows: None,
+            allow_branch_tools: false,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -315,6 +336,7 @@ mod tests {
             }],
             require_limit: true,
             max_rows: Some(1000),
+            allow_branch_tools: false,
         }
     }
 

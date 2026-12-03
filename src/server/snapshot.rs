@@ -26,14 +26,22 @@ impl ProxyServer {
                     weight: n.weight,
                     latency_ms: h.map(|h| h.latency_ms).unwrap_or(0.0),
                     lag_bytes: h.and_then(|h| h.replication_lag_bytes),
+                    primary_lsn: h.and_then(|h| h.primary_lsn),
+                    replay_lsn: h.and_then(|h| h.replay_lsn),
                 }
             })
             .collect();
+        let multi_writer = config.is_multi_writer();
         if !state.authoritative_topology {
-            return RoutingSnapshot::build(&facts, Authority::Static, now);
+            return if multi_writer {
+                RoutingSnapshot::build_multi_writer(&facts, Authority::Static, None, now)
+            } else {
+                RoutingSnapshot::build(&facts, Authority::Static, now)
+            };
         }
         let tracker = &state.primary_tracker;
-        let leader = if tracker.authority_valid() {
+        let valid = tracker.authority_valid();
+        let leader = if valid {
             tracker.get_primary_address()
         } else {
             None
@@ -50,7 +58,16 @@ impl ProxyServer {
             epoch: tracker.get_epoch(),
             lease,
         };
-        RoutingSnapshot::build(&facts, authority, now)
+        if multi_writer {
+            let writers = if valid {
+                Some(tracker.writable_addresses())
+            } else {
+                Some(Vec::new())
+            };
+            RoutingSnapshot::build_multi_writer(&facts, authority, writers.as_deref(), now)
+        } else {
+            RoutingSnapshot::build(&facts, authority, now)
+        }
     }
 
     /// Publish a fresh routing snapshot. When the leader moved to another
@@ -58,18 +75,25 @@ impl ProxyServer {
     /// server is typically restarted by its HA manager, so they are likely
     /// dead, and none of them may be handed out for a write.
     pub(super) fn publish_routing(state: &ServerState) {
-        let moved = state
+        let outcome = state
             .routing
-            .publish_with(|| Self::take_routing_snapshot(state, std::time::Instant::now()));
-        if let Some(old) = moved {
-            let evicted = Self::evict_idle_backends(state, &old);
-            state.routing.record_evicted(evicted);
-            tracing::info!(
-                old_leader = %old,
-                new_leader = ?state.routing.load().leader,
-                evicted,
-                "routing: leader moved; closed idle pooled connections to the old leader"
-            );
+            .publish_outcome(|| Self::take_routing_snapshot(state, std::time::Instant::now()));
+        let snapshot = state.routing.load();
+        if let Some(lsn) = snapshot.primary_lsn {
+            state.latest_primary_lsn.fetch_max(lsn, Ordering::AcqRel);
+        }
+        Self::switchover_on_publish(state, &outcome);
+        if !snapshot.multi_writer {
+            if let Some(old) = outcome.moved {
+                let evicted = Self::evict_idle_backends(state, &old);
+                state.routing.record_evicted(evicted);
+                tracing::info!(
+                    old_leader = %old,
+                    new_leader = ?snapshot.leader,
+                    evicted,
+                    "routing: leader moved; closed idle pooled connections to the old leader"
+                );
+            }
         }
     }
 

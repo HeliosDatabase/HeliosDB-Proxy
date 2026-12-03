@@ -737,13 +737,39 @@ impl MmapStorage {
         let file = match &mut self.file {
             Some(f) => f,
             None => {
-                self.file = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(&self.path)
-                    .ok();
+                if let Some(parent) = self.path.parent() {
+                    if !parent.as_os_str().is_empty() && !parent.exists() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::DirBuilderExt;
+                            let mut builder = std::fs::DirBuilder::new();
+                            builder.recursive(true).mode(0o700);
+                            if builder.create(parent).is_err() {
+                                return;
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            if std::fs::create_dir_all(parent).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                let mut opts = OpenOptions::new();
+                opts.create(true).truncate(true).read(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let opened = opts.open(&self.path).ok();
+                #[cfg(unix)]
+                if let Some(ref f) = opened {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
+                self.file = opened;
                 match &mut self.file {
                     Some(f) => f,
                     None => return,
@@ -796,6 +822,14 @@ impl MmapStorage {
 
     fn entry_count(&self) -> usize {
         self.index.len()
+    }
+}
+
+impl Drop for MmapStorage {
+    fn drop(&mut self) {
+        if self.file.take().is_some() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -929,7 +963,7 @@ mod tests {
 
     #[test]
     fn mmap_ttl_read_keeps_original_age_and_deadline() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let mut storage = MmapStorage::new(dir.path().join("cache"));
         let mut result = create_result("aged rows");
         result.cached_at = Instant::now() - Duration::from_secs(45);
@@ -947,7 +981,7 @@ mod tests {
 
     #[test]
     fn mmap_ttl_read_preserves_subsecond_precision() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let mut storage = MmapStorage::new(dir.path().join("cache"));
         let mut result = create_result("fractional ttl");
         result.ttl = Duration::new(60, 123_456_789);
@@ -957,7 +991,7 @@ mod tests {
 
     #[test]
     fn mmap_ttl_expired_result_is_not_revived_on_demotion() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let mut storage = MmapStorage::new(dir.path().join("cache"));
         let mut result = create_result("expired rows");
         result.cached_at = Instant::now() - Duration::from_secs(120);
@@ -970,7 +1004,7 @@ mod tests {
     async fn mmap_ttl_promotion_keeps_age_and_l1_cap() {
         use crate::cache::{config::L1Config, l1_hot::L1HotCache};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let cache = L2WarmCache::new(L2Config {
             storage: StorageBackend::Mmap,
             mmap_path: Some(dir.path().join("cache")),
@@ -1057,7 +1091,7 @@ mod tests {
 
     #[test]
     fn mmap_ttl_less_than_one_second_is_not_truncated_to_zero() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let mut storage = MmapStorage::new(dir.path().join("cache"));
         let mut result = create_result("subsecond rows");
         result.ttl = Duration::from_millis(950);
@@ -1070,7 +1104,7 @@ mod tests {
 
     #[test]
     fn mmap_ttl_zero_future_and_huge_lifetimes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let mut storage = MmapStorage::new(dir.path().join("cache"));
         let mut result = create_result("rows");
         result.ttl = Duration::ZERO;
@@ -1088,7 +1122,7 @@ mod tests {
 
     #[tokio::test]
     async fn mmap_ttl_expired_memory_then_disk_remain_misses() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let cache = L2WarmCache::new(L2Config {
             storage: StorageBackend::Mmap,
             mmap_path: Some(dir.path().join("cache")),
@@ -1786,7 +1820,7 @@ mod tests {
     /// back byte-identical, compressed again in memory.
     #[tokio::test]
     async fn a_compressed_entry_spills_raw_and_comes_back_identical() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let cache = L2WarmCache::new(L2Config {
             storage: StorageBackend::Mmap,
             mmap_path: Some(dir.path().join("cache")),
@@ -1804,5 +1838,30 @@ mod tests {
         assert_eq!(back.data, result.data, "from the file");
         assert!(cache.compression_saved_bytes() > 0, "promoted compressed");
         assert_eq!(cache.get(&key).await.unwrap().data, result.data);
+    }
+
+    #[test]
+    fn mmap_backing_file_uses_private_modes_and_unlinks_on_drop() {
+        let dir = crate::test_tmp::tempdir();
+        let nested_parent = dir.path().join("spill_dir");
+        let backing = nested_parent.join("l2_cache.bin");
+        {
+            let mut storage = MmapStorage::new(backing.clone());
+            storage.put(1, &create_result("ephemeral spill"));
+            assert!(backing.exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let parent_mode = std::fs::metadata(&nested_parent)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(parent_mode, 0o700);
+                let file_mode = std::fs::metadata(&backing).unwrap().permissions().mode() & 0o777;
+                assert_eq!(file_mode, 0o600);
+            }
+        }
+        assert!(!backing.exists(), "ephemeral spill file unlinked on drop");
     }
 }

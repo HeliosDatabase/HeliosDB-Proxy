@@ -26,6 +26,8 @@
 # Needs: PG 18.4 at 127.0.0.1:25433 (bench/benchpass/benchdb), python3 + psycopg2.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:?usage: tr-failover-test.sh <proxy-binary>}"
 PGHOST=${PGHOST:-127.0.0.1}; PGPORT=${PGPORT:-25433}
 BUSER=${BUSER:-bench}; BPASS=${BPASS:-benchpass}; BDB=${BDB:-benchdb}
@@ -34,7 +36,7 @@ ADMIN_PORT=${ADMIN_PORT:-9199}
 RELAY_PORT=${RELAY_PORT:-25441}
 MODES=${MODES:-"none session select transaction"}
 
-OUT="${OUT:-/tmp/regress-tr-failover}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 PASS=0; FAIL=0
 ok(){  PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s %s\n' "$1" "${2:-}"; }
 bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s %s\n' "$1" "${2:-}"; }
@@ -43,8 +45,9 @@ PROXYPID=""; RELAYPID=""
 cleanup(){
   [ -n "$PROXYPID" ] && kill "$PROXYPID" 2>/dev/null; wait "$PROXYPID" 2>/dev/null
   [ -n "$RELAYPID" ] && kill "$RELAYPID" 2>/dev/null; wait "$RELAYPID" 2>/dev/null
+  hdb_cleanup_tmp
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 python3 -c "import psycopg2" 2>/dev/null || { echo "python3 psycopg2 required"; exit 1; }
 for p in "$PROXY_PORT" "$ADMIN_PORT" "$RELAY_PORT"; do

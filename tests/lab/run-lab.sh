@@ -69,6 +69,8 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../scripts/lib/temp.sh
+. "$HERE/../../scripts/lib/temp.sh"
 BIN="$(realpath "${1:?usage: run-lab.sh PROXY_BINARY SCENARIO [OUTDIR]}")"
 SCENARIO="${2:?usage: run-lab.sh PROXY_BINARY SCENARIO [OUTDIR]}"
 OUT="${3:-${HELIOS_SPRINT:-$HOME/HDB/sprint}/baselines/proxy/ha-lab-$(date -u +%Y%m%dT%H%M%SZ)-$SCENARIO}"
@@ -81,15 +83,16 @@ case "$SCENARIO" in
   promote-under-load | stop-old-primary | chaos-force-leader | drain-restart) ;;
   stale-sighup)
     # proxy-a reads a copy the driver can rewrite between SIGHUPs.
-    mkdir -p "$OUT"
+    hdb_ensure_private_dir "$OUT"
     cp "$HERE/proxy-a.toml" "$OUT/proxy-a-live.toml"
     export LAB_PROXY_A_CONFIG="$OUT/proxy-a-live.toml" ;;
   tls-rotation)
-    mkdir -p "$OUT/tls"
+    hdb_ensure_private_dir "$OUT/tls"
     (umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=lab-proxy-a \
        -keyout "$OUT/tls/server.key" -out "$OUT/tls/server.crt" >/dev/null 2>&1) \
       || { echo "openssl could not create the lab certificate" >&2; exit 2; }
-    chmod 644 "$OUT/tls/server.key" "$OUT/tls/server.crt"
+    chmod 600 "$OUT/tls/server.key"
+    chmod 644 "$OUT/tls/server.crt"
     export LAB_PROXY_A_CONFIG=./proxy-a-tls.toml LAB_TLS_DIR="$OUT/tls" ;;
   edge-resume)
     export LAB_PROXY_A_CONFIG=./proxy-home.toml LAB_PROXY_B_CONFIG=./proxy-edge.toml ;;
@@ -119,7 +122,7 @@ fi
 export HELIOS_PROXY_BIN="$BIN"
 PROJECT=helios-lab
 COMPOSE=(docker compose -p "$PROJECT" -f "$HERE/lab.yml")
-mkdir -p "$OUT"
+hdb_ensure_private_dir "$OUT"
 LAB_PORTS="27701 27702 27703 27710 27711 27790 27791 27792"
 port_of() {
   case "$1" in
@@ -165,6 +168,7 @@ cleanup() {
   else
     log "no helios-lab containers, networks or volumes left"
   fi
+  hdb_cleanup_tmp
 }
 
 if [ -n "$(lab_objects)" ]; then
@@ -425,7 +429,8 @@ tls-rotation)
   log "proxy-a presents $before; writing a new certificate over the old files, then SIGHUP"
   (umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=lab-proxy-a-rotated \
      -keyout "$OUT/tls/server.key" -out "$OUT/tls/server.crt" >/dev/null 2>&1)
-  chmod 644 "$OUT/tls/server.key" "$OUT/tls/server.crt"
+  chmod 600 "$OUT/tls/server.key"
+  chmod 644 "$OUT/tls/server.crt"
   file="$(openssl x509 -in "$OUT/tls/server.crt" -noout -fingerprint -sha256 | sed 's/^.*=//')"
   date +%s%3N >"$OUT/rotated_ms"
   "${COMPOSE[@]}" kill -s HUP proxy-a >>"$OUT/driver.log" 2>&1

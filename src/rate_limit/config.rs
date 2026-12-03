@@ -5,9 +5,10 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use super::cost_estimator::{CostHints, CostWeights};
 use super::limiter::LimiterKey;
 
-/// Priority levels for queries
+/// Priority levels for queries (library `check_with_priority` API).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum PriorityLevel {
     /// Low priority - accept more throttling
@@ -42,6 +43,125 @@ impl std::str::FromStr for PriorityLevel {
             "high" => Ok(PriorityLevel::High),
             "critical" | "urgent" => Ok(PriorityLevel::Critical),
             _ => Err(format!("Unknown priority level: {}", s)),
+        }
+    }
+}
+
+/// Five-level session priority for `[rate_limit] priority_by_user` and client
+/// `helios.priority` hints (`Background < Low < Normal < High < Critical`).
+///
+/// Ordered so `requested.min(configured)` strictly restricts client hints to
+/// lowering a session's priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum SessionPriority {
+    /// Background batch work (`2.0x` cost by default).
+    Background = 0,
+    /// Low priority (`1.5x` cost by default).
+    Low = 1,
+    /// Normal priority (`1.0x` cost by default).
+    #[default]
+    Normal = 2,
+    /// High priority (`0.75x` cost by default).
+    High = 3,
+    /// Critical priority (`0.5x` cost by default).
+    Critical = 4,
+}
+
+impl SessionPriority {
+    /// Parse a priority name (`background`, `low`, `normal`, `high`, `critical`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "background" => Some(Self::Background),
+            "low" => Some(Self::Low),
+            "normal" | "default" => Some(Self::Normal),
+            "high" => Some(Self::High),
+            "critical" | "urgent" => Some(Self::Critical),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub(crate) fn from_index(idx: u64) -> Self {
+        match idx {
+            0 => Self::Background,
+            1 => Self::Low,
+            3 => Self::High,
+            4 => Self::Critical,
+            _ => Self::Normal,
+        }
+    }
+}
+
+impl From<PriorityLevel> for SessionPriority {
+    fn from(level: PriorityLevel) -> Self {
+        match level {
+            PriorityLevel::Low => Self::Low,
+            PriorityLevel::Normal => Self::Normal,
+            PriorityLevel::High => Self::High,
+            PriorityLevel::Critical => Self::Critical,
+        }
+    }
+}
+
+impl std::fmt::Display for SessionPriority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SessionPriority {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("Unknown session priority: {s}"))
+    }
+}
+
+/// Cost scaling factors per [`SessionPriority`] (`[rate_limit.priority]`).
+///
+/// A query with estimated cost `C` charges `C * factor` tokens (tracked in
+/// milli-tokens): `Critical = 0.5x`, `High = 0.75x`, `Normal = 1.0x`,
+/// `Low = 1.5x`, `Background = 2.0x`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PriorityCostMultipliers {
+    pub critical: f32,
+    pub high: f32,
+    pub normal: f32,
+    pub low: f32,
+    pub background: f32,
+}
+
+impl Default for PriorityCostMultipliers {
+    fn default() -> Self {
+        Self {
+            critical: 0.5,
+            high: 0.75,
+            normal: 1.0,
+            low: 1.5,
+            background: 2.0,
+        }
+    }
+}
+
+impl PriorityCostMultipliers {
+    /// Cost multiplier for `level`.
+    pub fn factor(&self, level: SessionPriority) -> f32 {
+        match level {
+            SessionPriority::Critical => self.critical,
+            SessionPriority::High => self.high,
+            SessionPriority::Normal => self.normal,
+            SessionPriority::Low => self.low,
+            SessionPriority::Background => self.background,
         }
     }
 }
@@ -84,7 +204,6 @@ impl std::str::FromStr for ExceededAction {
         } else if lower == "warn" {
             Ok(ExceededAction::Warn)
         } else if lower.starts_with("queue") {
-            // Parse queue(5s) or queue format
             let ms = parse_duration_from_str(&lower).unwrap_or(5000);
             Ok(ExceededAction::Queue {
                 max_wait: Duration::from_millis(ms),
@@ -101,7 +220,6 @@ impl std::str::FromStr for ExceededAction {
 }
 
 fn parse_duration_from_str(s: &str) -> Option<u64> {
-    // Extract number from strings like "queue(5s)" or "throttle(100ms)"
     let start = s.find('(')?;
     let end = s.find(')')?;
     let duration_str = &s[start + 1..end];
@@ -196,6 +314,21 @@ impl Default for LimitOverride {
     }
 }
 
+/// Keys with a state of their own unless stated otherwise. Mirrors the
+/// `[rate_limit] max_buckets` default in `proxy.toml`.
+pub const DEFAULT_MAX_BUCKETS: usize = 100_000;
+
+/// The default library `PriorityLevel` QPS multipliers: low 0.5, normal 1,
+/// high 2, critical 10.
+pub fn default_priority_multipliers() -> HashMap<PriorityLevel, f32> {
+    let mut priority_multipliers = HashMap::new();
+    priority_multipliers.insert(PriorityLevel::Low, 0.5);
+    priority_multipliers.insert(PriorityLevel::Normal, 1.0);
+    priority_multipliers.insert(PriorityLevel::High, 2.0);
+    priority_multipliers.insert(PriorityLevel::Critical, 10.0);
+    priority_multipliers
+}
+
 /// Main rate limit configuration
 #[derive(Debug, Clone)]
 pub struct RateLimitConfig {
@@ -208,40 +341,67 @@ pub struct RateLimitConfig {
     /// Default burst capacity
     pub default_burst: u32,
 
-    /// Default max concurrent queries
+    /// Default max concurrent queries of the library concurrency limiter
+    /// ([`super::RateLimiter::check_concurrency`]).
     pub default_concurrency: u32,
 
     /// Requests a rate-limit bucket may have in flight at once (`[rate_limit]
     /// max_concurrent`). A request over the cap is refused (53400) instead of
-    /// queued. `0` = not enforced.
+    /// queued. `0` = not enforced. A key's override may set its own.
     pub max_in_flight: u32,
 
     /// Action when limit exceeded
     pub exceeded_action: ExceededAction,
 
-    /// Whether to include Retry-After header
+    /// Whether to include Retry-After header (legacy; HTTP gateways always
+    /// emit `Retry-After` on 429 responses).
+    #[deprecated(
+        since = "3.2.0",
+        note = "HTTP gateways always include Retry-After on 429 responses"
+    )]
     pub retry_after: bool,
 
     /// Per-key overrides
     pub overrides: HashMap<LimiterKey, LimitOverride>,
 
-    /// Enable per-user limits
+    /// Enable per-user limits (superseded by `[rate_limit] key_by = \"user\"`).
+    #[deprecated(
+        since = "3.2.0",
+        note = "Bucket keying is controlled by `[rate_limit] key_by`"
+    )]
     pub user_limits_enabled: bool,
 
-    /// Enable per-database limits
+    /// Enable per-database limits (superseded by `[rate_limit] key_by = \"database\"`).
+    #[deprecated(
+        since = "3.2.0",
+        note = "Bucket keying is controlled by `[rate_limit] key_by`"
+    )]
     pub database_limits_enabled: bool,
 
-    /// Enable per-client-IP limits
+    /// Enable per-client-IP limits (superseded by `[rate_limit] key_by = \"client_ip\"`).
+    #[deprecated(
+        since = "3.2.0",
+        note = "Bucket keying is controlled by `[rate_limit] key_by`"
+    )]
     pub client_ip_limits_enabled: bool,
 
-    /// Enable per-query-pattern limits
+    /// Enable per-query-pattern limits.
+    #[deprecated(
+        since = "3.2.0",
+        note = "Use `[rate_limit] cost_estimation = true` and `[rate_limit.costs]` instead"
+    )]
     pub pattern_limits_enabled: bool,
 
-    /// Queue configuration
+    /// Longest a request waits for a token (`on_limit = "queue" | "throttle"`).
     pub queue_max_wait: Duration,
+    /// Requests of one bucket that may wait for a token at once.
     pub queue_size: u32,
 
-    /// Replication throttle threshold (lag duration)
+    /// Replication throttle threshold (superseded by `[lag_routing]`).
+    #[deprecated(
+        since = "3.2.0",
+        note = "Configure replica lag routing under `[lag_routing]` instead"
+    )]
     pub replication_throttle_threshold: Option<Duration>,
 
     /// Cleanup interval for expired entries, and for evicting the state of
@@ -253,22 +413,44 @@ pub struct RateLimitConfig {
     /// `0` = no window (the token bucket alone enforces `default_qps`).
     pub window_size: Duration,
     pub window_max_requests: u32,
+    /// Sub-window counters the window is kept in (its precision is
+    /// `window_size / window_sub_windows`).
+    pub window_sub_windows: u32,
 
-    /// Priority multipliers (higher priority = higher effective limit)
+    /// Most keys with a state of their own; requests of other keys share one
+    /// overflow bucket (default limits) until idle keys are evicted.
+    /// `0` = no bound.
+    pub max_buckets: usize,
+
+    /// Priority QPS multipliers used by `effective_qps` / `check_with_priority`.
     pub priority_multipliers: HashMap<PriorityLevel, f32>,
 
-    /// Cost estimation enabled
+    /// Per-user session priority (`[rate_limit] priority_by_user`); clients
+    /// may only lower their own via `helios.priority`.
+    pub priority_by_user: HashMap<String, SessionPriority>,
+
+    /// Cost multipliers per [`SessionPriority`] (`Critical=0.5x`, `High=0.75x`,
+    /// `Normal=1.0x`, `Low=1.5x`, `Background=2.0x`).
+    pub priority_cost_multipliers: PriorityCostMultipliers,
+
+    /// Cost estimation enabled: a request is charged its estimated cost
+    /// instead of one token.
     pub cost_estimation_enabled: bool,
+
+    /// What a `/*cost=N*/` or `/*helios:cost=N*/` comment does to an estimate.
+    pub cost_hints: CostHints,
+
+    /// Most tokens one request is charged (`0` = the bucket's burst). The
+    /// charge never exceeds the burst, so a full bucket admits any request.
+    pub max_cost: u32,
+
+    /// The weights of the cost estimate.
+    pub cost_weights: CostWeights,
 }
 
 impl Default for RateLimitConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
-        let mut priority_multipliers = HashMap::new();
-        priority_multipliers.insert(PriorityLevel::Low, 0.5);
-        priority_multipliers.insert(PriorityLevel::Normal, 1.0);
-        priority_multipliers.insert(PriorityLevel::High, 2.0);
-        priority_multipliers.insert(PriorityLevel::Critical, 10.0);
-
         Self {
             enabled: true,
             default_qps: 1000,
@@ -288,8 +470,15 @@ impl Default for RateLimitConfig {
             cleanup_interval: Duration::from_secs(60),
             window_size: Duration::from_secs(60),
             window_max_requests: 0,
-            priority_multipliers,
-            cost_estimation_enabled: true,
+            window_sub_windows: super::sliding_window::DEFAULT_SUB_WINDOWS,
+            max_buckets: DEFAULT_MAX_BUCKETS,
+            priority_multipliers: default_priority_multipliers(),
+            priority_by_user: HashMap::new(),
+            priority_cost_multipliers: PriorityCostMultipliers::default(),
+            cost_estimation_enabled: false,
+            cost_hints: CostHints::Ignore,
+            max_cost: 0,
+            cost_weights: CostWeights::default(),
         }
     }
 }
@@ -354,6 +543,46 @@ impl RateLimitConfig {
             .unwrap_or(1.0);
 
         (base as f32 * multiplier) as u32
+    }
+
+    /// The sustained rate of `key`'s bucket: its override's, else
+    /// `default_qps`.
+    pub fn bucket_qps(&self, key: &LimiterKey) -> u32 {
+        self.overrides
+            .get(key)
+            .and_then(|o| o.qps)
+            .unwrap_or(self.default_qps)
+    }
+
+    /// The burst capacity of `key`'s bucket: its override's, else
+    /// `default_burst`.
+    pub fn bucket_burst(&self, key: &LimiterKey) -> u32 {
+        self.overrides
+            .get(key)
+            .and_then(|o| o.burst)
+            .unwrap_or(self.default_burst)
+    }
+
+    /// The in-flight cap of `key`'s bucket (`0` = none): its override's
+    /// `max_concurrent`, else `max_in_flight`.
+    pub fn in_flight_cap(&self, key: &LimiterKey) -> u32 {
+        self.overrides
+            .get(key)
+            .and_then(|o| o.max_concurrent)
+            .unwrap_or(self.max_in_flight)
+    }
+
+    /// Whether any bucket has an in-flight cap.
+    pub fn in_flight_enforced(&self) -> bool {
+        self.max_in_flight > 0 || self.overrides.values().any(|o| o.max_concurrent.is_some())
+    }
+
+    /// The QPS multiplier of `level` (1 when it has none).
+    pub fn priority_multiplier(&self, level: PriorityLevel) -> f32 {
+        self.priority_multipliers
+            .get(&level)
+            .copied()
+            .unwrap_or(1.0)
     }
 
     /// Get action for a key
@@ -423,28 +652,63 @@ impl RateLimitConfigBuilder {
         self
     }
 
+    #[deprecated(
+        since = "3.2.0",
+        note = "HTTP gateways always include Retry-After on 429 responses"
+    )]
+    #[allow(deprecated)]
     pub fn retry_after(mut self, enabled: bool) -> Self {
         self.config.retry_after = enabled;
         self
     }
 
+    #[deprecated(
+        since = "3.2.0",
+        note = "Bucket keying is controlled by `[rate_limit] key_by`"
+    )]
+    #[allow(deprecated)]
     pub fn user_limits(mut self, enabled: bool) -> Self {
         self.config.user_limits_enabled = enabled;
         self
     }
 
+    #[deprecated(
+        since = "3.2.0",
+        note = "Bucket keying is controlled by `[rate_limit] key_by`"
+    )]
+    #[allow(deprecated)]
     pub fn database_limits(mut self, enabled: bool) -> Self {
         self.config.database_limits_enabled = enabled;
         self
     }
 
+    #[deprecated(
+        since = "3.2.0",
+        note = "Bucket keying is controlled by `[rate_limit] key_by`"
+    )]
+    #[allow(deprecated)]
     pub fn client_ip_limits(mut self, enabled: bool) -> Self {
         self.config.client_ip_limits_enabled = enabled;
         self
     }
 
+    #[deprecated(
+        since = "3.2.0",
+        note = "Use cost_estimation(true) and cost_weights(...) instead"
+    )]
+    #[allow(deprecated)]
     pub fn pattern_limits(mut self, enabled: bool) -> Self {
         self.config.pattern_limits_enabled = enabled;
+        self
+    }
+
+    #[deprecated(
+        since = "3.2.0",
+        note = "Configure replica lag routing under `[lag_routing]` instead"
+    )]
+    #[allow(deprecated)]
+    pub fn replication_throttle_threshold(mut self, threshold: Option<Duration>) -> Self {
+        self.config.replication_throttle_threshold = threshold;
         self
     }
 
@@ -458,13 +722,49 @@ impl RateLimitConfigBuilder {
         self
     }
 
-    pub fn replication_throttle_threshold(mut self, threshold: Option<Duration>) -> Self {
-        self.config.replication_throttle_threshold = threshold;
+    pub fn cost_estimation(mut self, enabled: bool) -> Self {
+        self.config.cost_estimation_enabled = enabled;
         self
     }
 
-    pub fn cost_estimation(mut self, enabled: bool) -> Self {
-        self.config.cost_estimation_enabled = enabled;
+    pub fn cost_hints(mut self, hints: CostHints) -> Self {
+        self.config.cost_hints = hints;
+        self
+    }
+
+    pub fn max_cost(mut self, max: u32) -> Self {
+        self.config.max_cost = max;
+        self
+    }
+
+    pub fn cost_weights(mut self, weights: CostWeights) -> Self {
+        self.config.cost_weights = weights;
+        self
+    }
+
+    pub fn max_buckets(mut self, max: usize) -> Self {
+        self.config.max_buckets = max;
+        self
+    }
+
+    pub fn window(mut self, size: Duration, max_requests: u32) -> Self {
+        self.config.window_size = size;
+        self.config.window_max_requests = max_requests;
+        self
+    }
+
+    pub fn window_sub_windows(mut self, sub_windows: u32) -> Self {
+        self.config.window_sub_windows = sub_windows;
+        self
+    }
+
+    pub fn priority_for_user(mut self, user: impl Into<String>, level: SessionPriority) -> Self {
+        self.config.priority_by_user.insert(user.into(), level);
+        self
+    }
+
+    pub fn priority_cost_multipliers(mut self, multipliers: PriorityCostMultipliers) -> Self {
+        self.config.priority_cost_multipliers = multipliers;
         self
     }
 
@@ -504,6 +804,15 @@ mod tests {
             PriorityLevel::Critical
         );
         assert!("invalid".parse::<PriorityLevel>().is_err());
+
+        assert_eq!(
+            SessionPriority::parse("background"),
+            Some(SessionPriority::Background)
+        );
+        assert!(SessionPriority::Background < SessionPriority::Low);
+        assert!(SessionPriority::Low < SessionPriority::Normal);
+        assert!(SessionPriority::Normal < SessionPriority::High);
+        assert!(SessionPriority::High < SessionPriority::Critical);
     }
 
     #[test]
@@ -550,20 +859,14 @@ mod tests {
 
         let key = LimiterKey::User("test".to_string());
 
-        // Low priority gets 50% (0.5 multiplier)
         assert_eq!(config.effective_qps(&key, PriorityLevel::Low), 50);
-
-        // Normal gets 100%
         assert_eq!(config.effective_qps(&key, PriorityLevel::Normal), 100);
-
-        // High gets 200%
         assert_eq!(config.effective_qps(&key, PriorityLevel::High), 200);
-
-        // Critical gets 1000%
         assert_eq!(config.effective_qps(&key, PriorityLevel::Critical), 1000);
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_config_builder() {
         let config = RateLimitConfig::builder()
             .enabled(true)
@@ -572,6 +875,7 @@ mod tests {
             .default_concurrency(50)
             .exceeded_action(ExceededAction::Warn)
             .user_limits(false)
+            .max_buckets(7)
             .build();
 
         assert!(config.enabled);
@@ -580,6 +884,7 @@ mod tests {
         assert_eq!(config.default_concurrency, 50);
         assert_eq!(config.exceeded_action, ExceededAction::Warn);
         assert!(!config.user_limits_enabled);
+        assert_eq!(config.max_buckets, 7);
     }
 
     #[test]

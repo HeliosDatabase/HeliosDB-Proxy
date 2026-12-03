@@ -61,7 +61,11 @@ impl<T> Section<T> {
 #[cfg(any(
     not(feature = "pool-modes"),
     not(feature = "query-cache"),
-    not(feature = "rate-limiting")
+    not(feature = "rate-limiting"),
+    not(feature = "circuit-breaker"),
+    not(feature = "query-analytics"),
+    not(feature = "auth-proxy"),
+    not(feature = "schema-routing")
 ))]
 #[derive(Serialize)]
 enum Never {}
@@ -82,6 +86,22 @@ type ToolCacheData = Never;
 type RateLimitData = RateLimit;
 #[cfg(not(feature = "rate-limiting"))]
 type RateLimitData = Never;
+#[cfg(feature = "circuit-breaker")]
+type CircuitBreakerData = CircuitBreakerSummary;
+#[cfg(not(feature = "circuit-breaker"))]
+type CircuitBreakerData = Never;
+#[cfg(feature = "query-analytics")]
+type AnalyticsData = AnalyticsSummary;
+#[cfg(not(feature = "query-analytics"))]
+type AnalyticsData = Never;
+#[cfg(feature = "auth-proxy")]
+type AuthData = AuthSummary;
+#[cfg(not(feature = "auth-proxy"))]
+type AuthData = Never;
+#[cfg(feature = "schema-routing")]
+type SchemaRoutingData = SchemaRoutingSummary;
+#[cfg(not(feature = "schema-routing"))]
+type SchemaRoutingData = Never;
 
 /// The `GET /api/stats` document.
 #[derive(Serialize)]
@@ -99,11 +119,17 @@ pub(super) struct ProxyStats {
     rate_limit: Section<RateLimitData>,
     transaction_replay: Section<TransactionReplay>,
     gateways: Section<Gateways>,
+    switchover: Section<Switchover>,
+    batch: Section<Batch>,
+    circuit_breaker: Section<CircuitBreakerData>,
+    analytics: Section<AnalyticsData>,
+    auth: Section<AuthData>,
+    schema_routing: Section<SchemaRoutingData>,
 }
 
 /// The document's top-level sections, in order.
 #[cfg(test)]
-const SECTIONS: [&str; 9] = [
+const SECTIONS: [&str; 15] = [
     "nodes",
     "pools",
     "sessions",
@@ -113,6 +139,12 @@ const SECTIONS: [&str; 9] = [
     "rate_limit",
     "transaction_replay",
     "gateways",
+    "switchover",
+    "batch",
+    "circuit_breaker",
+    "analytics",
+    "auth",
+    "schema_routing",
 ];
 
 /// Build the document from `state`. Configuration values come from the
@@ -133,9 +165,15 @@ pub(super) async fn build(state: &Arc<AdminState>) -> ProxyStats {
         traffic: Section::on(Traffic::from(&metrics)),
         cache: cache(state, &metrics).await,
         tenants: tenants(state, &config, max_items).await,
-        rate_limit: rate_limit(&config, &metrics),
+        rate_limit: rate_limit(state, &config, &metrics).await,
         transaction_replay: transaction_replay(state, &config, &metrics).await,
         gateways: Section::on(gateways(state, &config).await),
+        switchover: switchover(state).await,
+        batch: batch(state).await,
+        circuit_breaker: circuit_breaker(state).await,
+        analytics: analytics(state).await,
+        auth: auth(state, &config).await,
+        schema_routing: schema_routing(state, &config).await,
     }
 }
 
@@ -187,6 +225,8 @@ struct NodeStats {
     last_error: Option<String>,
     lag_bytes: Option<u64>,
     lag_sampled_at: Option<String>,
+    primary_lsn: Option<String>,
+    replay_lsn: Option<String>,
     #[serde(rename = "override")]
     override_: Option<crate::node_overrides::OverrideKind>,
     circuit: Option<&'static str>,
@@ -268,6 +308,8 @@ async fn nodes(
                 last_error: h.and_then(|h| h.last_error.clone()),
                 lag_bytes: h.and_then(|h| h.replication_lag_bytes),
                 lag_sampled_at: h.and_then(|h| h.lag_sampled_at.map(rfc3339)),
+                primary_lsn: h.and_then(|h| h.primary_lsn).map(crate::lsn::format_lsn),
+                replay_lsn: h.and_then(|h| h.replay_lsn).map(crate::lsn::format_lsn),
                 override_: overrides.get(address).map(|o| o.kind),
                 // A node without a breaker yet has had no request: closed.
                 circuit: circuits
@@ -489,8 +531,35 @@ struct Cache {
     refresh_hint_total: u64,
     compression_saved_bytes: u64,
     refresh_ahead: RefreshAhead,
+    single_flight: SingleFlight,
+    dependencies: DependencyStats,
     not_cached: NotCached,
     heatmap: Section<HeatmapSummary>,
+}
+
+#[cfg(feature = "query-cache")]
+#[derive(Serialize)]
+struct SingleFlight {
+    collapsed_total: u64,
+    timeouts_total: u64,
+    unfilled_total: u64,
+}
+
+#[cfg(feature = "query-cache")]
+#[derive(Serialize)]
+struct DependencyStats {
+    resolutions_total: u64,
+    unsupported_total: u64,
+    failed_total: u64,
+    map_hits_total: u64,
+    map_misses_total: u64,
+    fills_dropped_total: u64,
+    opaque_total: u64,
+    unresolvable_total: u64,
+    unsupported_reads_total: u64,
+    overflow_total: u64,
+    changes_total: u64,
+    evictions_total: u64,
 }
 
 #[cfg(feature = "query-cache")]
@@ -552,6 +621,8 @@ async fn cache(state: &Arc<AdminState>, m: &ServerMetricsSnapshot) -> Section<Ca
     let entries = cache.entry_counts();
     let bytes = cache.retained_bytes();
     let refresh = cache.refresh_ahead_stats();
+    let (sf_collapsed, sf_timeouts, sf_unfilled) = cache.single_flight_stats();
+    let deps = crate::server::dependency_metrics_snapshot();
     let tier =
         |entries: u64, bytes: u64, level: &crate::cache::CacheStatsLevelSnapshot| CacheTier {
             entries,
@@ -594,6 +665,25 @@ async fn cache(state: &Arc<AdminState>, m: &ServerMetricsSnapshot) -> Section<Ca
             claims_total: refresh.claims,
             completed_total: refresh.completed,
             abandoned_total: refresh.abandoned,
+        },
+        single_flight: SingleFlight {
+            collapsed_total: sf_collapsed,
+            timeouts_total: sf_timeouts,
+            unfilled_total: sf_unfilled,
+        },
+        dependencies: DependencyStats {
+            resolutions_total: deps.resolutions,
+            unsupported_total: deps.unsupported,
+            failed_total: deps.failed,
+            map_hits_total: deps.map_hits,
+            map_misses_total: deps.map_misses,
+            fills_dropped_total: deps.fills_dropped,
+            opaque_total: deps.opaque,
+            unresolvable_total: deps.unresolvable,
+            unsupported_reads_total: deps.unsupported_reads,
+            overflow_total: deps.overflow,
+            changes_total: deps.changes,
+            evictions_total: deps.evictions,
         },
         not_cached: NotCached {
             oversize_total: m.cache_capture_oversize,
@@ -765,25 +855,72 @@ fn tenant_entry<'m>(
 #[derive(Serialize)]
 struct RateLimit {
     key_by: crate::config::RateLimitKeyBy,
+    default_qps: u32,
+    default_burst: u32,
     max_concurrent: u32,
+    on_limit: String,
+    cost_estimation: bool,
     concurrency_refused_total: u64,
+    tracked_keys: Option<usize>,
+    waiting: Option<u64>,
+    overflow_requests_total: Option<u64>,
+    decisions_total: Option<BTreeMap<&'static str, u64>>,
 }
 
 #[cfg(feature = "rate-limiting")]
-fn rate_limit(config: &ProxyConfig, m: &ServerMetricsSnapshot) -> Section<RateLimitData> {
+async fn rate_limit(
+    state: &Arc<AdminState>,
+    config: &ProxyConfig,
+    m: &ServerMetricsSnapshot,
+) -> Section<RateLimitData> {
     let rl = &config.rate_limit;
-    if !rl.enabled {
+    let limiter = state.rate_limiter.read().await.clone();
+    if !rl.enabled && limiter.is_none() {
         return Section::off("[rate_limit] enabled = false");
     }
-    Section::on(RateLimit {
-        key_by: rl.key_by,
-        max_concurrent: rl.max_concurrent,
-        concurrency_refused_total: m.rate_limit_concurrency_refused,
-    })
+    if let Some(limiter) = limiter {
+        let live = limiter.config();
+        let sum = limiter.summary();
+        Section::on(RateLimit {
+            key_by: rl.key_by,
+            default_qps: live.default_qps,
+            default_burst: live.default_burst,
+            max_concurrent: live.max_in_flight,
+            on_limit: live.exceeded_action.to_string(),
+            cost_estimation: live.cost_estimation_enabled,
+            concurrency_refused_total: m.rate_limit_concurrency_refused,
+            tracked_keys: Some(sum.tracked_keys),
+            waiting: Some(sum.waiting),
+            overflow_requests_total: Some(sum.overflow_requests),
+            decisions_total: Some(sum.decisions.into_iter().collect()),
+        })
+    } else {
+        let on_limit = serde_json::to_value(rl.on_limit)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "reject".to_string());
+        Section::on(RateLimit {
+            key_by: rl.key_by,
+            default_qps: rl.default_qps,
+            default_burst: rl.default_burst,
+            max_concurrent: rl.max_concurrent,
+            on_limit,
+            cost_estimation: rl.cost_estimation,
+            concurrency_refused_total: m.rate_limit_concurrency_refused,
+            tracked_keys: None,
+            waiting: None,
+            overflow_requests_total: None,
+            decisions_total: None,
+        })
+    }
 }
 
 #[cfg(not(feature = "rate-limiting"))]
-fn rate_limit(_config: &ProxyConfig, _m: &ServerMetricsSnapshot) -> Section<RateLimitData> {
+async fn rate_limit(
+    _state: &Arc<AdminState>,
+    _config: &ProxyConfig,
+    _m: &ServerMetricsSnapshot,
+) -> Section<RateLimitData> {
     Section::off("rate-limiting feature not compiled in")
 }
 
@@ -990,6 +1127,273 @@ async fn tool_cache(state: &Arc<AdminState>) -> Section<ToolCacheData> {
 #[cfg(not(feature = "query-cache"))]
 async fn tool_cache(_state: &Arc<AdminState>) -> Section<ToolCacheData> {
     Section::off("query-cache feature not compiled in")
+}
+
+// ---------------------------------------------------------------------------
+// switchover & batch
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct Switchover {
+    state: &'static str,
+    reason: Option<&'static str>,
+    held_for_ms: Option<u64>,
+    held_requests: usize,
+    max_hold_ms: u64,
+    max_held_requests: usize,
+    holds_total: u64,
+    held_total: u64,
+    hold_timeouts_total: u64,
+    hold_refused_total: u64,
+    forced_releases_total: u64,
+}
+
+async fn switchover(state: &Arc<AdminState>) -> Section<Switchover> {
+    let Some(gate) = state.switchover.read().await.clone() else {
+        return Section::off("switchover gate not attached");
+    };
+    let hold = gate.hold_status();
+    let stats = gate.stats();
+    Section::on(Switchover {
+        state: hold.state.as_str(),
+        reason: hold.reason.map(|r| r.as_str()),
+        held_for_ms: hold.held_for.map(|d| d.as_millis() as u64),
+        held_requests: hold.held_requests,
+        max_hold_ms: gate.config().buffer_timeout.as_millis() as u64,
+        max_held_requests: gate.config().max_buffered_queries,
+        holds_total: stats.buffering_sessions,
+        held_total: stats.held_total,
+        hold_timeouts_total: stats.hold_timeouts,
+        hold_refused_total: stats.hold_refused,
+        forced_releases_total: stats.forced_releases,
+    })
+}
+
+#[derive(Serialize)]
+struct Batch {
+    open_batches: usize,
+    members_total: u64,
+    committed_total: u64,
+    coalesced_total: u64,
+    unknown_outcome_total: u64,
+}
+
+async fn batch(state: &Arc<AdminState>) -> Section<Batch> {
+    let Some(coalescer) = state.batch.read().await.clone() else {
+        return Section::off("[batch] enabled = false");
+    };
+    let stats = coalescer.stats();
+    Section::on(Batch {
+        open_batches: coalescer.open_batches(),
+        members_total: stats.members,
+        committed_total: stats.committed,
+        coalesced_total: stats.coalesced,
+        unknown_outcome_total: stats.unknown_outcome,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// circuit_breaker & analytics
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "circuit-breaker")]
+#[derive(Serialize)]
+struct CircuitBreakerSummary {
+    failure_threshold: u32,
+    failure_window_secs: u64,
+    open_secs: u64,
+    adaptive_threshold: bool,
+    open_nodes: usize,
+    half_open_nodes: usize,
+    opens_total: u64,
+    fast_fails_total: u64,
+}
+
+#[cfg(feature = "circuit-breaker")]
+async fn circuit_breaker(state: &Arc<AdminState>) -> Section<CircuitBreakerData> {
+    use crate::circuit_breaker::CircuitState;
+    let Some(manager) = state.circuit_breaker.read().await.clone() else {
+        return Section::off("[circuit_breaker] enabled = false");
+    };
+    let default_cfg = manager.config().default_config;
+    let mut open_nodes = 0usize;
+    let mut half_open_nodes = 0usize;
+    let mut opens_total = 0u64;
+    let mut fast_fails_total = 0u64;
+    for (_, breaker) in manager.breakers() {
+        match breaker.get_state() {
+            CircuitState::Open => open_nodes += 1,
+            CircuitState::HalfOpen => half_open_nodes += 1,
+            CircuitState::Closed => {}
+        }
+        opens_total = opens_total.saturating_add(breaker.open_count());
+        fast_fails_total = fast_fails_total.saturating_add(breaker.fast_fail_count());
+    }
+    Section::on(CircuitBreakerSummary {
+        failure_threshold: default_cfg.failure_threshold,
+        failure_window_secs: default_cfg.failure_window.as_secs(),
+        open_secs: default_cfg.cooldown.as_secs(),
+        adaptive_threshold: default_cfg.adaptive_enabled,
+        open_nodes,
+        half_open_nodes,
+        opens_total,
+        fast_fails_total,
+    })
+}
+
+#[cfg(not(feature = "circuit-breaker"))]
+async fn circuit_breaker(_state: &Arc<AdminState>) -> Section<CircuitBreakerData> {
+    Section::off("circuit-breaker feature not compiled in")
+}
+
+#[cfg(feature = "query-analytics")]
+#[derive(Serialize)]
+struct AnalyticsSummary {
+    expose_query_text: bool,
+    slow_query_ms: u64,
+    fingerprints_tracked: usize,
+    queries_total: u64,
+    errors_total: u64,
+    slow_queries_total: u64,
+    dropped_total: u64,
+    pattern_alerts_total: BTreeMap<&'static str, u64>,
+}
+
+#[cfg(feature = "query-analytics")]
+async fn analytics(state: &Arc<AdminState>) -> Section<AnalyticsData> {
+    use crate::analytics::PatternKind;
+    let Some(engine) = state.analytics.read().await.clone() else {
+        return Section::off("[analytics] enabled = false");
+    };
+    let cfg = engine.config();
+    let pattern_alerts_total = PatternKind::ALL
+        .iter()
+        .map(|k| (k.label(), engine.pattern_alerts_total(*k)))
+        .collect();
+    Section::on(AnalyticsSummary {
+        expose_query_text: cfg.expose_query_text,
+        slow_query_ms: cfg.slow_query.threshold.as_millis() as u64,
+        fingerprints_tracked: engine.fingerprint_count(),
+        queries_total: engine.queries_total(),
+        errors_total: engine.errors_total(),
+        slow_queries_total: engine.slow_query_total(),
+        dropped_total: engine.dropped_total(),
+        pattern_alerts_total,
+    })
+}
+
+#[cfg(not(feature = "query-analytics"))]
+async fn analytics(_state: &Arc<AdminState>) -> Section<AnalyticsData> {
+    Section::off("query-analytics feature not compiled in")
+}
+
+#[cfg(feature = "auth-proxy")]
+#[derive(Serialize)]
+struct AuthSummary {
+    mode: crate::config::AuthMode,
+    tenant_binding: crate::config::TenantBinding,
+    require_tls: bool,
+    allow_loopback_plaintext: bool,
+    attempts_total: u64,
+    successes_total: u64,
+    rejections_total: u64,
+    refused_total: u64,
+    cache_hits_total: u64,
+    provider_errors_total: u64,
+    tls_required_total: u64,
+    protocol_errors_total: u64,
+    jwks_refreshes_total: u64,
+    jwks_refresh_failures_total: u64,
+    api_key_reloads_total: u64,
+    api_key_reload_failures_total: u64,
+}
+
+#[cfg(feature = "auth-proxy")]
+async fn auth(state: &Arc<AdminState>, config: &ProxyConfig) -> Section<AuthData> {
+    if !config.auth.mode.is_identity() {
+        return Section::off("[auth] identity proxy mode is off");
+    }
+    let snap = state
+        .session_policy
+        .read()
+        .await
+        .as_ref()
+        .map(|p| p.auth.snapshot())
+        .unwrap_or_default();
+    Section::on(AuthSummary {
+        mode: config.auth.mode,
+        tenant_binding: config.auth.tenant_binding,
+        require_tls: config.auth.require_tls,
+        allow_loopback_plaintext: config.auth.allow_loopback_plaintext,
+        attempts_total: snap.attempts,
+        successes_total: snap.successes,
+        rejections_total: snap.rejections,
+        refused_total: snap.refused,
+        cache_hits_total: snap.cache_hits,
+        provider_errors_total: snap.provider_errors,
+        tls_required_total: snap.tls_required,
+        protocol_errors_total: snap.protocol_errors,
+        jwks_refreshes_total: snap.jwks_refreshes,
+        jwks_refresh_failures_total: snap.jwks_refresh_failures,
+        api_key_reloads_total: snap.api_key_reloads,
+        api_key_reload_failures_total: snap.api_key_reload_failures,
+    })
+}
+
+#[cfg(not(feature = "auth-proxy"))]
+async fn auth(_state: &Arc<AdminState>, _config: &ProxyConfig) -> Section<AuthData> {
+    Section::off("auth-proxy feature not compiled in")
+}
+
+#[cfg(feature = "schema-routing")]
+#[derive(Serialize)]
+struct SchemaRoutingSummary {
+    tables: u64,
+    discovery_enabled: bool,
+    backend_unsupported: bool,
+    analytics_decisions_total: u64,
+    vector_decisions_total: u64,
+    preferred_decisions_total: u64,
+    rule_decisions_total: u64,
+    ddl_signals_total: u64,
+    refreshes_ok_total: u64,
+    refreshes_failed_total: u64,
+    refreshes_unsupported_total: u64,
+}
+
+#[cfg(feature = "schema-routing")]
+async fn schema_routing(
+    state: &Arc<AdminState>,
+    config: &ProxyConfig,
+) -> Section<SchemaRoutingData> {
+    let Some(svc) = state.schema_routing.read().await.clone() else {
+        if config.schema_routing.enabled {
+            return Section::off("schema routing service is not attached");
+        }
+        return Section::off("[schema_routing] enabled = false");
+    };
+    let snap = svc.stats_snapshot();
+    Section::on(SchemaRoutingSummary {
+        tables: snap.tables,
+        discovery_enabled: snap.discovery_enabled,
+        backend_unsupported: snap.backend_unsupported,
+        analytics_decisions_total: snap.analytics_decisions,
+        vector_decisions_total: snap.vector_decisions,
+        preferred_decisions_total: snap.preferred_decisions,
+        rule_decisions_total: snap.rule_decisions,
+        ddl_signals_total: snap.ddl_signals,
+        refreshes_ok_total: snap.refreshes_ok,
+        refreshes_failed_total: snap.refreshes_failed,
+        refreshes_unsupported_total: snap.refreshes_unsupported,
+    })
+}
+
+#[cfg(not(feature = "schema-routing"))]
+async fn schema_routing(
+    _state: &Arc<AdminState>,
+    _config: &ProxyConfig,
+) -> Section<SchemaRoutingData> {
+    Section::off("schema-routing feature not compiled in")
 }
 
 #[cfg(test)]

@@ -24,11 +24,34 @@ pub(super) enum TenantStatement {
     Refused(std::borrow::Cow<'static, str>),
 }
 
-/// The longest a rate-limit backpressure sleep lasts (a `Throttled` or
-/// `Queued` verdict, or the pacing of a message that continues an open cycle),
-/// so a misconfiguration can't pin a connection task indefinitely.
-#[cfg(feature = "rate-limiting")]
-const RATE_LIMIT_MAX_SLEEP: Duration = Duration::from_secs(5);
+/// What the forward path noted about one response: the SQLSTATE of its
+/// first `ErrorResponse`, and the rows its `CommandComplete` tags reported
+/// (counted with analytics on).
+#[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct ResponseNote {
+    pub(super) error: Option<ErrorCode>,
+    #[cfg(feature = "query-analytics")]
+    pub(super) rows: u64,
+}
+
+/// A SQLSTATE as an `ErrorResponse` carried it (`?????` when it had none).
+#[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ErrorCode([u8; 5]);
+
+#[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+impl ErrorCode {
+    /// The SQLSTATE's text.
+    pub(super) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("?????")
+    }
+}
+
+/// Packing of an [`ErrorCode`] into the session's atomic: the five bytes
+/// with this bit set, so a noted code is never 0 ("none").
+#[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+const NOTED_ERROR: u64 = 1 << 40;
 
 impl ProxyServer {
     /// Derive the rate-limit bucket key for a session per the configured
@@ -36,50 +59,84 @@ impl ProxyServer {
     ///
     /// Every input is fixed for the life of a connection: `key_by` comes from
     /// the config snapshot this connection was accepted under, the client
-    /// address never changes, and `user`/`database` are set once from the
-    /// startup packet. So the key (and its rendered metrics string) is built
-    /// once and every later query borrows it — no `LimiterKey` allocation, no
-    /// `variables` read lock, and no `format!` on the per-query gate.
+    /// address never changes, and `user`/`database` (and the tenant they name)
+    /// are set once from the startup packet. So the key (and its rendered
+    /// metrics string) is built once and every later query borrows it — no
+    /// `LimiterKey` allocation, no `variables` read lock, and no `format!` on
+    /// the per-query gate.
     ///
-    /// The one case that is *not* memoized is a key derived from a startup
-    /// parameter that is not present yet: that would freeze a placeholder for
-    /// the rest of the session, so it is recomputed (exactly as before) until
-    /// the parameter appears.
+    /// `key_by = "tenant"` resolves the pre-rewrite tenant pinned at session
+    /// admission (`session.tenant`) first (zero lock, preserving schema/database/
+    /// branch-isolated W07 tenant IDs even after startup parameter rewrites),
+    /// falling back to `state.tenant_slots.configured_tenant_of(&vars)` only
+    /// when `session.tenant` is unset, and then to `unknown_tenant_key`
+    /// (`"_unknown"` -> `tenant:_unknown`, or `"user"` / `"client_ip"`).
+    ///
+    /// The key also carries where its requests' priority comes from: the
+    /// session's user (`priority_by_user`) and its own `helios.priority`
+    /// startup setting, which may only lower it.
     #[cfg(feature = "rate-limiting")]
     pub(super) async fn rate_limit_key<'a>(
         session: &'a Arc<ClientSession>,
+        state: &ServerState,
         config: &ProxyConfig,
     ) -> std::borrow::Cow<'a, crate::rate_limit::CachedLimiterKey> {
-        use crate::config::RateLimitKeyBy;
-        use crate::rate_limit::{CachedLimiterKey, LimiterKey};
+        use crate::config::{RateLimitKeyBy, RateLimitPriority};
+        use crate::rate_limit::{CachedLimiterKey, LimiterKey, SessionPriority};
         use std::borrow::Cow;
 
         if let Some(cached) = session.rate_limit_key.get() {
             return Cow::Borrowed(cached);
         }
 
+        let rl = &config.rate_limit;
+        let vars = session.variables.read().await;
+        let user = vars.get("user").map(String::as_str);
+        let by_user = |user: Option<&str>| match user {
+            Some(user) => (LimiterKey::User(user.to_string()), true),
+            None => (LimiterKey::User(String::new()), false),
+        };
         // `stable` is false only when the key had to fall back to a default
         // because the startup parameter it keys on is not populated yet.
-        let (key, stable) = match config.rate_limit.key_by {
+        let (key, stable) = match rl.key_by {
             RateLimitKeyBy::Global => (LimiterKey::Global, true),
             RateLimitKeyBy::ClientIp => (LimiterKey::ClientIp(session.client_addr.ip()), true),
-            RateLimitKeyBy::Database => {
-                let vars = session.variables.read().await;
-                match vars.get("database") {
-                    Some(db) => (LimiterKey::Database(db.clone()), true),
-                    None => (LimiterKey::Database(String::new()), false),
-                }
-            }
-            RateLimitKeyBy::User => {
-                let vars = session.variables.read().await;
-                match vars.get("user") {
-                    Some(user) => (LimiterKey::User(user.clone()), true),
-                    None => (LimiterKey::User(String::new()), false),
+            RateLimitKeyBy::Database => match vars.get("database") {
+                Some(db) => (LimiterKey::Database(db.clone()), true),
+                None => (LimiterKey::Database(String::new()), false),
+            },
+            RateLimitKeyBy::User => by_user(user),
+            RateLimitKeyBy::Tenant => {
+                if let Some(plan) = session.tenant.get() {
+                    (LimiterKey::Tenant(plan.id().to_string()), true)
+                } else if let Some(tenant) = state.tenant_slots.configured_tenant_of(&vars) {
+                    (LimiterKey::Tenant(tenant.to_string()), true)
+                } else {
+                    let ready = !vars.is_empty() || !config.multi_tenancy.enabled;
+                    match rl.unknown_tenant_key.as_str() {
+                        "client_ip" => (LimiterKey::ClientIp(session.client_addr.ip()), ready),
+                        "user" => {
+                            let (k, u_ok) = by_user(user);
+                            (k, ready && u_ok)
+                        }
+                        other => (LimiterKey::Tenant(other.to_string()), ready),
+                    }
                 }
             }
         };
-
-        let resolved = CachedLimiterKey::new(key);
+        // The priority needs the user once `priority_by_user` names any.
+        let stable = stable && (user.is_some() || rl.priority_by_user.is_empty());
+        let hint = Self::startup_setting(&vars, "helios.priority").and_then(|v| {
+            RateLimitPriority::parse(&v).map(|p| match p {
+                RateLimitPriority::Background => SessionPriority::Background,
+                RateLimitPriority::Low => SessionPriority::Low,
+                RateLimitPriority::Normal => SessionPriority::Normal,
+                RateLimitPriority::High => SessionPriority::High,
+                RateLimitPriority::Critical => SessionPriority::Critical,
+            })
+        });
+        let resolved = CachedLimiterKey::new(key).with_priority_source(user, hint);
+        drop(vars);
         if !stable {
             return Cow::Owned(resolved);
         }
@@ -89,35 +146,86 @@ impl ProxyServer {
         Cow::Borrowed(session.rate_limit_key.get_or_init(|| resolved))
     }
 
-    /// Check rate limits before a query is forwarded. Returns `Some(bytes)` —
-    /// a PG `ErrorResponse` WITHOUT a trailing `ReadyForQuery` (the caller
-    /// appends one as the protocol requires) — when the query is denied; `None`
-    /// when it may proceed. A throttle/queue verdict is honored by sleeping for
-    /// the engine-supplied delay (real backpressure, capped) and then allowing.
+    /// A session setting from its startup packet: the parameter `name`, or
+    /// `-c name=value` / `-cname=value` / `--name=value` in `options` (words
+    /// separated by unescaped whitespace, a backslash escaping the next
+    /// character), as PostgreSQL reads them; the last one given wins.
+    #[cfg(feature = "rate-limiting")]
+    pub(super) fn startup_setting(vars: &HashMap<String, String>, name: &str) -> Option<String> {
+        let mut found = vars.get(name).cloned();
+        let Some(options) = vars.get("options") else {
+            return found;
+        };
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut chars = options.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                    }
+                }
+                c => word.push(c),
+            }
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+        let mut iter = words.into_iter();
+        while let Some(w) = iter.next() {
+            let setting = if w == "-c" {
+                iter.next()
+            } else if let Some(rest) = w.strip_prefix("--") {
+                Some(rest.to_string())
+            } else {
+                w.strip_prefix("-c").map(str::to_string)
+            };
+            if let Some((key, value)) = setting.as_deref().and_then(|s| s.split_once('=')) {
+                if key == name {
+                    found = Some(value.to_string());
+                }
+            }
+        }
+        found
+    }
+
+    /// Check rate limits before a request is forwarded. Returns `Some(bytes)`
+    /// — a PG `ErrorResponse` (SQLSTATE 53400, or 57014 when cancelled) WITHOUT
+    /// a trailing `ReadyForQuery` (the caller appends one as the protocol
+    /// requires) — when it is refused; `None` when it may proceed.
     ///
-    /// This is the request boundary, so it also takes the request's in-flight
-    /// slot of its bucket when `[rate_limit] max_concurrent` is set (see
-    /// [`ClientSession::rate_permit`]). `exempt` names the statements that run
-    /// past the cap (transaction ends); it is only evaluated when the cap is
-    /// enforced. A request over the cap is refused before its QPS token is
-    /// spent, with the same 53400 refusal as the QPS denial.
+    /// Transaction-ending statements (`exempt`: standalone `COMMIT` / `ROLLBACK`
+    /// / `END` / `ABORT`) are never blocked or refused by `max_concurrent` or
+    /// `on_limit` so a session holding backend locks can always release them.
     #[cfg(feature = "rate-limiting")]
     pub(super) async fn rate_limit_check(
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
         config: &ProxyConfig,
         exempt: impl FnOnce() -> bool,
+        cost: impl FnOnce(&crate::rate_limit::CostScope<'_>) -> u32,
     ) -> Option<Vec<u8>> {
-        use crate::rate_limit::RateLimitResult;
+        use crate::rate_limit::{Admission, Admitted, RateLimitRefusal};
         let limiter = state.rate_limiter.as_ref()?;
-        let key = Self::rate_limit_key(session, config).await;
+        if exempt() {
+            return None;
+        }
+        let key = Self::rate_limit_key(session, state, config).await;
         let key = key.as_ref();
         let mut took_slot = false;
-        if limiter.in_flight_enforced() && !session.holds_rate_permit() && !exempt() {
+        if limiter.in_flight_enforced() && !session.holds_rate_permit() {
             match limiter.try_acquire_in_flight(key) {
                 Ok(permit) => {
                     took_slot = permit.holds_slot();
-                    session.hold_rate_permit(permit);
+                    if took_slot {
+                        session.hold_rate_permit(permit);
+                    }
                 }
                 Err(refusal) => {
                     state
@@ -135,70 +243,272 @@ impl ProxyServer {
                 }
             }
         }
-        match limiter.check_cached(key, 1) {
-            RateLimitResult::Allowed => None,
-            RateLimitResult::Warned(msg) => {
+        let admission = match limiter.try_admit_with(key, cost) {
+            Admission::Decided(result) => result,
+            // Boxed: the wait (its timers, the bucket queue's lock, the
+            // cancellation) is the rare path, and would otherwise enlarge
+            // the state machine of every forward.
+            Admission::Pending(pending) => {
+                Box::pin(Self::rate_limit_wait(session, state, pending)).await
+            }
+        };
+        match admission {
+            Ok(Admitted::Now) => None,
+            Ok(Admitted::Waited { waited, kind }) => {
+                state.latency.rate_limit_wait.record(waited);
+                tracing::debug!(key = %key, waited_ms = waited.as_millis() as u64, how = kind.label(), "rate limit: admitted after waiting for a token");
+                None
+            }
+            Ok(Admitted::Warned(msg)) => {
                 tracing::warn!(key = %key, reason = %msg, "rate limit warning");
                 None
             }
-            RateLimitResult::Throttled(d) | RateLimitResult::Queued(d) => {
-                tokio::time::sleep(d.min(RATE_LIMIT_MAX_SLEEP)).await;
-                None
-            }
-            RateLimitResult::Denied(exc) => {
+            Err(refusal) => {
                 if took_slot {
                     session.release_rate_permit();
                 }
-                tracing::info!(key = %key, "rate limit exceeded");
+                if let Some(waited) = refusal.waited() {
+                    state.latency.rate_limit_wait.record(waited);
+                }
+                if let RateLimitRefusal::Cancelled { .. } = &refusal {
+                    tracing::info!(key = %key, reason = %refusal, "rate limit wait cancelled");
+                    return Some(Self::create_error_response(
+                        "57014",
+                        "canceling statement due to user request",
+                    ));
+                }
+                tracing::info!(key = %key, reason = %refusal, "rate limit exceeded");
                 let msg = format!(
                     "rate limit exceeded: {} (retry after {}ms)",
-                    exc.message,
-                    exc.retry_after.as_millis()
+                    refusal,
+                    refusal.retry_after().as_millis()
                 );
                 Some(Self::create_error_response("53400", &msg))
             }
         }
     }
 
+    /// Wait for a token as `pending` says, until a CancelRequest naming the
+    /// session ends the wait (registered under its BackendKeyData with the
+    /// session's other cancellable waits).
+    #[cfg(feature = "rate-limiting")]
+    async fn rate_limit_wait(
+        session: &ClientSession,
+        state: &ServerState,
+        pending: crate::rate_limit::PendingAdmission<'_>,
+    ) -> std::result::Result<crate::rate_limit::Admitted, crate::rate_limit::RateLimitRefusal> {
+        let Some(cancel_key) = session.cancel_key.get() else {
+            return pending.wait(std::future::pending(), || false).await;
+        };
+        let wait = state.tenant_slots.register_query_wait_v32(cancel_key);
+        let result = pending
+            .wait(wait.cancelled(), || {
+                state
+                    .tenant_slots
+                    .unregister_query_wait_v32(cancel_key, &wait)
+            })
+            .await;
+        state
+            .tenant_slots
+            .unregister_query_wait_v32(cancel_key, &wait);
+        result
+    }
+
     /// Charge a message that continues a cycle a backend connection holds
     /// open and runs statements of its own (`OpenCycle::runs`: an `Execute`
-    /// after a `Flush`, a `Query`). It belongs to a request admitted already,
-    /// so it is never refused: an error there would leave the cycle open on
-    /// the backend, to be committed by the next `Sync` behind the client's
-    /// back. It still takes its token like any request: with the bucket empty
-    /// it waits until one refills (the limiter's `retry_after`, at most
-    /// `RATE_LIMIT_MAX_SLEEP`), takes it unless another request of the bucket
-    /// took it first, and runs. A client that pipelines `Execute`s behind
-    /// `Flush`es and never sends a `Sync` runs at the bucket's rate.
+    /// after a `Flush`, a `Query`).
     #[cfg(feature = "rate-limiting")]
     pub(super) async fn rate_limit_pace(
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
         config: &ProxyConfig,
+        cost: impl FnOnce(&crate::rate_limit::CostScope<'_>) -> u32,
     ) {
-        use crate::rate_limit::RateLimitResult;
         let Some(limiter) = state.rate_limiter.as_ref() else {
             return;
         };
-        let key = Self::rate_limit_key(session, config).await;
+        let key = Self::rate_limit_key(session, state, config).await;
         let key = key.as_ref();
-        match limiter.check_cached(key, 1) {
-            RateLimitResult::Allowed => {}
-            RateLimitResult::Warned(msg) => {
-                tracing::warn!(key = %key, reason = %msg, "rate limit warning");
+        let Some(pending) = limiter.try_pace(key, cost) else {
+            return;
+        };
+        let waited = Box::pin(pending.wait()).await;
+        state.latency.rate_limit_wait.record(waited);
+        tracing::debug!(
+            key = %key,
+            waited_ms = waited.as_millis() as u64,
+            "rate limit exceeded by a message continuing an open cycle; paced it"
+        );
+    }
+
+    /// Estimate the total token cost of an extended-protocol batch across every
+    /// `Parse` and every `Bind`/`Execute` in the cycle, resolving Parse-less
+    /// `Bind`s against `stmt_facts` / `registry` (named) and `unnamed_facts` /
+    /// `prior_unnamed` (unnamed) so re-executing prepared statements charges
+    /// their actual SQL cost rather than `other_cost = 1`.
+    #[cfg(feature = "rate-limiting")]
+    pub(super) fn batch_cost(
+        scope: &crate::rate_limit::CostScope<'_>,
+        ext: &ExtBatch<'_>,
+        registry: &HashMap<String, bytes::Bytes>,
+    ) -> u32 {
+        if !scope.estimates() {
+            return 1;
+        }
+        let ExtBatch {
+            batch,
+            defines,
+            unnamed,
+            reparked,
+            stmt_facts,
+            unnamed_facts,
+            prior_unnamed,
+            ..
+        } = *ext;
+
+        let (mut active_unnamed_sql, mut unexecuted_unnamed_parse) = match unnamed {
+            Some((parse, _)) => {
+                let sql = unnamed_facts
+                    .and_then(|f| f.sql())
+                    .or_else(|| Self::parse_msg_sql(parse));
+                (sql, sql)
             }
-            RateLimitResult::Throttled(d) | RateLimitResult::Queued(d) => {
-                tokio::time::sleep(d.min(RATE_LIMIT_MAX_SLEEP)).await;
+            None => {
+                let sql = unnamed_facts.and_then(|f| f.sql()).or_else(|| {
+                    reparked
+                        .or(prior_unnamed)
+                        .and_then(|(parse, _)| Self::parse_msg_sql(parse))
+                });
+                (sql, None)
             }
-            RateLimitResult::Denied(exc) => {
-                tracing::debug!(
-                    key = %key,
-                    "rate limit exceeded by a message continuing an open cycle; pacing it"
-                );
-                tokio::time::sleep(exc.retry_after.min(RATE_LIMIT_MAX_SLEEP)).await;
-                let _ = limiter.check_cached(key, 1);
+        };
+
+        let mut parsed_named: Vec<(&str, &str, bool)> = Vec::new();
+        let mut unnamed_portal: Option<(Option<&str>, Option<usize>, bool)> = None;
+        let mut named_portals: Vec<(&str, Option<&str>, Option<usize>, bool)> = Vec::new();
+        let mut total: u32 = 0;
+        let mut executes: u32 = 0;
+        let mut unexecuted_bind_sql: Option<&str> = None;
+
+        let mut rest = &batch[..];
+        while let Some((&tag, tail)) = rest.split_first() {
+            let Some(len) = tail
+                .first_chunk::<4>()
+                .map(|b| u32::from_be_bytes(*b) as usize)
+            else {
+                break;
+            };
+            let Some(payload) = len.checked_sub(4).and_then(|n| tail.get(4..4 + n)) else {
+                break;
+            };
+            rest = &tail[4 + payload.len()..];
+            match tag {
+                b'P' => {
+                    if let Some((name_bytes, sql_bytes)) = Self::parse_name_and_text(payload) {
+                        let name = std::str::from_utf8(name_bytes).unwrap_or("");
+                        let sql = std::str::from_utf8(sql_bytes).ok();
+                        if name.is_empty() {
+                            if let Some(prev_sql) = unexecuted_unnamed_parse.take() {
+                                total = total.saturating_add(scope.statement_cost(prev_sql));
+                            }
+                            active_unnamed_sql = sql;
+                            unexecuted_unnamed_parse = sql;
+                        } else if let Some(sql) = sql {
+                            parsed_named.push((name, sql, false));
+                        }
+                    }
+                }
+                b'B' => {
+                    if let Some(portal_end) = payload.iter().position(|&b| b == 0) {
+                        let portal = std::str::from_utf8(&payload[..portal_end]).unwrap_or("");
+                        let after_portal = &payload[portal_end + 1..];
+                        if let Some(stmt_end) = after_portal.iter().position(|&b| b == 0) {
+                            let stmt = std::str::from_utf8(&after_portal[..stmt_end]).unwrap_or("");
+                            let (resolved_sql, parse_idx, is_unnamed) = if stmt.is_empty() {
+                                (active_unnamed_sql, None, true)
+                            } else if let Some(idx) =
+                                parsed_named.iter().rposition(|(n, _, _)| *n == stmt)
+                            {
+                                (Some(parsed_named[idx].1), Some(idx), false)
+                            } else {
+                                let sql = stmt_facts
+                                    .filter(|_| !defines.iter().any(|d| d == stmt))
+                                    .and_then(|m| m.get(stmt))
+                                    .and_then(|f| f.sql())
+                                    .or_else(|| {
+                                        registry.get(stmt).and_then(|b| Self::parse_msg_sql(b))
+                                    });
+                                (sql, None, false)
+                            };
+                            if unexecuted_bind_sql.is_none() {
+                                unexecuted_bind_sql = resolved_sql;
+                            }
+                            if portal.is_empty() {
+                                unnamed_portal = Some((resolved_sql, parse_idx, is_unnamed));
+                            } else if let Some(pos) =
+                                named_portals.iter().position(|(p, _, _, _)| *p == portal)
+                            {
+                                named_portals[pos] = (portal, resolved_sql, parse_idx, is_unnamed);
+                            } else {
+                                named_portals.push((portal, resolved_sql, parse_idx, is_unnamed));
+                            }
+                        }
+                    }
+                }
+                b'E' => {
+                    executes = executes.saturating_add(1);
+                    let portal_end = payload
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(payload.len());
+                    let portal = std::str::from_utf8(&payload[..portal_end]).unwrap_or("");
+                    let bound = if portal.is_empty() {
+                        unnamed_portal
+                    } else {
+                        named_portals
+                            .iter()
+                            .copied()
+                            .find(|(p, _, _, _)| *p == portal)
+                            .map(|(_, sql, idx, is_un)| (sql, idx, is_un))
+                    };
+                    match bound {
+                        Some((sql_opt, parse_idx, is_unnamed)) => {
+                            if is_unnamed {
+                                unexecuted_unnamed_parse = None;
+                            }
+                            if let Some(idx) = parse_idx {
+                                parsed_named[idx].2 = true;
+                            }
+                            let c = match sql_opt {
+                                Some(sql) => scope.statement_cost(sql),
+                                None => scope.other_cost(),
+                            };
+                            total = total.saturating_add(c);
+                        }
+                        None => {
+                            total = total.saturating_add(scope.other_cost());
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+
+        if let Some(sql) = unexecuted_unnamed_parse {
+            total = total.saturating_add(scope.statement_cost(sql));
+        }
+        for (_, sql, ran) in parsed_named {
+            if !ran {
+                total = total.saturating_add(scope.statement_cost(sql));
+            }
+        }
+        if total == 0 && executes == 0 {
+            total = match unexecuted_bind_sql {
+                Some(sql) => scope.statement_cost(sql),
+                None => scope.other_cost(),
+            };
+        }
+        total.max(1)
     }
 
     /// In-band failure feedback. When a query fails against a backend, demote
@@ -294,6 +604,137 @@ impl ProxyServer {
             .as_ref()
             .map(|cb| !cb.get_breaker(node).admits_now())
             .unwrap_or(false)
+    }
+
+    /// Record a forward to `node` that the backend answered: a success,
+    /// unless its response carried an `ErrorResponse` whose SQLSTATE the
+    /// node trips on (`[circuit_breaker] trip_on_sqlstates`).
+    #[cfg(feature = "circuit-breaker")]
+    pub(super) fn circuit_record_response(
+        state: &Arc<ServerState>,
+        node: &str,
+        note: &ResponseNote,
+    ) {
+        let Some(cb) = state.circuit_breaker.as_ref() else {
+            return;
+        };
+        let breaker = cb.get_breaker(node);
+        match note.error {
+            Some(code)
+                if <[u8; 5]>::try_from(code.as_str().as_bytes())
+                    .is_ok_and(crate::protocol::is_shard_sqlstate) =>
+            {
+                breaker.record_success();
+            }
+            Some(code) if cb.trips_on_sqlstates() && breaker.trips_on(code.as_str()) => {
+                breaker.record_failure(&format!("backend error SQLSTATE {}", code.as_str()));
+            }
+            _ => breaker.record_success(),
+        }
+    }
+
+    /// Whether this forward's response is noted ([`ResponseNote`]):
+    /// analytics is on, or some node trips on SQLSTATEs.
+    #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+    pub(super) fn notes_responses(state: &ServerState) -> bool {
+        #[cfg(feature = "query-analytics")]
+        if state.analytics.is_some() {
+            return true;
+        }
+        #[cfg(feature = "circuit-breaker")]
+        if state
+            .circuit_breaker
+            .as_ref()
+            .is_some_and(|cb| cb.trips_on_sqlstates())
+        {
+            return true;
+        }
+        let _ = state;
+        false
+    }
+
+    /// Start noting a forward's response: forget what was noted outside a
+    /// forward (a COPY drain, Flush output relayed between requests).
+    #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+    pub(super) fn response_note_start(session: &ClientSession) {
+        session
+            .response_error_code
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "query-analytics")]
+        session
+            .response_rows
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// What was noted since [`Self::response_note_start`], cleared.
+    #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+    pub(super) fn response_note_take(session: &ClientSession) -> ResponseNote {
+        let packed = session
+            .response_error_code
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let error = (packed != 0).then(|| {
+            let b = packed.to_be_bytes();
+            ErrorCode([b[3], b[4], b[5], b[6], b[7]])
+        });
+        ResponseNote {
+            error,
+            #[cfg(feature = "query-analytics")]
+            rows: session
+                .response_rows
+                .swap(0, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// Tally a distributed shard-routing `ErrorResponse` (`HD001`/`HD002`/`HD003`)
+    /// frame without counting it as a node failure or circuit-breaker fault.
+    pub(super) fn note_shard_routing_error(policy: &SessionPolicyCounters, frame: &[u8]) {
+        if crate::protocol::parse_shard_error_frame(frame).is_some() {
+            policy.shard_routing_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Note the SQLSTATE of a relayed `ErrorResponse` frame (header
+    /// included): the first of a forward's response is kept.
+    #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+    pub(super) fn note_error_frame(session: &ClientSession, frame: &[u8]) {
+        let mut code = *b"?????";
+        let mut fields = frame.get(5..).unwrap_or(&[]);
+        while let Some((&kind, rest)) = fields.split_first() {
+            if kind == 0 {
+                break;
+            }
+            let end = memchr::memchr(0, rest).unwrap_or(rest.len());
+            if kind == b'C' && end == 5 && rest[..5].iter().all(u8::is_ascii_alphanumeric) {
+                code.copy_from_slice(&rest[..5]);
+                break;
+            }
+            fields = rest.get(end + 1..).unwrap_or(&[]);
+        }
+        let mut packed = [0u8; 8];
+        packed[3..].copy_from_slice(&code);
+        let packed = u64::from_be_bytes(packed) | NOTED_ERROR;
+        let _ = session.response_error_code.compare_exchange(
+            0,
+            packed,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// The rows a `CommandComplete` frame (header included) reports: the
+    /// number ending its tag (`SELECT 5`, `INSERT 0 3`, `UPDATE 2`, `COPY
+    /// 7`), 0 for a tag without one (`CREATE TABLE`). No allocation.
+    #[cfg(feature = "query-analytics")]
+    pub(super) fn command_complete_rows(frame: &[u8]) -> u64 {
+        let tag = frame.get(5..).unwrap_or(&[]);
+        let tag = &tag[..memchr::memchr(0, tag).unwrap_or(tag.len())];
+        let digits = tag.iter().rev().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 || digits == tag.len() || tag[tag.len() - digits - 1] != b' ' {
+            return 0;
+        }
+        tag[tag.len() - digits..].iter().fold(0u64, |n, d| {
+            n.saturating_mul(10).saturating_add(u64::from(d - b'0'))
+        })
     }
 
     /// Record the outcome of a forward to `node` on its circuit breaker.

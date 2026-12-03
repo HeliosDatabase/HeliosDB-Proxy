@@ -101,7 +101,12 @@ def exchange(client, wire):
 def cache_counters(admin):
     with urllib.request.urlopen(f"http://127.0.0.1:{admin}/metrics", timeout=5) as response:
         cache = json.load(response)["query_cache"]
-    return {"hits": cache["hits"]["l2"] + cache["hits"]["l3"], "misses": cache["misses"], "puts": cache["puts"]}
+    hits = cache["hits"]
+    return {
+        "hits": hits.get("l1", 0) + hits["l2"] + hits["l3"],
+        "misses": cache["misses"],
+        "puts": cache["puts"],
+    }
 
 
 def start_proxy(binary, out, label, pg, extra):
@@ -270,7 +275,7 @@ def extended_cache(px, admin):
 
 def run(args):
     out = args.output.resolve()
-    out.mkdir(parents=True, exist_ok=False)
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
     binary = args.binary.resolve()
     digest = h.binary_digest(binary)
     name = "proxy-fastpath-cache-" + secrets.token_hex(12)

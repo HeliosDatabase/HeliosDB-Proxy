@@ -3,16 +3,28 @@
 #   BK=pg|nano  ./http-gw-test.sh <proxy-binary>
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:-./target/release/heliosdb-proxy}"
 BK="${BK:-pg}"
-OUT="${OUT:-/tmp/http-gw-test}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad(){ FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 
 case "$BK" in
   pg)   BHOST=127.0.0.1; BPORT=25433; BUSER=bench;    BPASS=benchpass; BDB=benchdb ;;
-  nano) BHOST="${NANO_HOST:-100.64.0.2}"; BPORT="${NANO_PORT:-54320}"; BUSER="${NANO_USER:-postgres}"; BPASS="${NANO_PASS:-OTPZ7Mxh9FJEeeKF3qqSKmW64lmT2u3}"; BDB="${NANO_DB:-postgres}" ;;
+  nano)
+    BHOST="${NANO_HOST:-${NANO_BACKEND_HOST:-127.0.0.1}}"
+    BPORT="${NANO_PORT:-${NANO_BACKEND_PORT:-54320}}"
+    BUSER="${NANO_USER:-${NANO_BACKEND_USER:-postgres}}"
+    BPASS="${NANO_PASS:-${NANO_BACKEND_PASSWORD:-}}"
+    BDB="${NANO_DB:-${NANO_BACKEND_DB:-postgres}}"
+    if [ -z "$BPASS" ]; then
+      echo "BK=nano requires NANO_PASS or NANO_BACKEND_PASSWORD" >&2
+      exit 2
+    fi
+    ;;
   *) echo "unknown BK=$BK"; exit 2 ;;
 esac
 TOKEN="gw-token-xyz"
@@ -55,8 +67,8 @@ EOF
 
 "$BIN" --config "$OUT/proxy.toml" >"$OUT/proxy.log" 2>&1 &
 P=$!
-cleanup(){ kill "$P" 2>/dev/null; wait "$P" 2>/dev/null; }
-trap cleanup EXIT
+cleanup(){ kill "$P" 2>/dev/null; wait "$P" 2>/dev/null; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 for i in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:9093/health" && break; sleep 0.3; done
 
 G="http://127.0.0.1:9093/sql"

@@ -5,8 +5,8 @@
 
 /// The relations a statement names after `FROM`, `JOIN`, `INTO`, `UPDATE`,
 /// `TABLE`, `COPY` or an `INSERT` form (schema-qualified names whole), for
-/// [`table_names`]: what the plugin hooks' statement context lists.
-#[cfg(feature = "wasm-plugins")]
+/// [`table_names`]: what the plugin hooks' statement context and schema
+/// routing list.
 pub(crate) static RELATION_PATTERN: once_cell::sync::Lazy<regex::Regex> =
     once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r"(?i)(FROM|JOIN|INTO|UPDATE|TABLE|COPY|INSERT(?:\s+OR\s+[a-zA-Z_]+|\s+REPLACE)?(?:\s+OVERWRITE)?(?:\s+INTO)?(?:\s+TABLE)?)[\s(]+(?:ONLY(?:\s+|\s*\(\s*))?([a-zA-Z_][a-zA-Z0-9_]*(?:\s*\.\s*[a-zA-Z_][a-zA-Z0-9_]*){0,2})")
@@ -60,9 +60,6 @@ pub(crate) fn table_matches<'a>(
         let ends_identifier = char_before(text.as_bytes(), keyword.start())
             .is_some_and(|c| c.is_alphabetic() || c == '_');
         if ends_identifier {
-            // Not a keyword: search on from inside it, so a keyword of
-            // several words (`INSERT INTO`) cannot hide the one it holds
-            // (`last_insert INTO t`). It starts with an ASCII letter.
             at = keyword.start() + 1;
             continue;
         }
@@ -80,10 +77,43 @@ pub(crate) fn table_matches<'a>(
     })
 }
 
+/// [`table_matches`] yielding byte ranges `(keyword_span, table_span)` in `text`.
+#[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+pub(crate) fn table_match_spans<'a>(
+    pattern: &'a regex::Regex,
+    text: &'a str,
+) -> impl Iterator<Item = (std::ops::Range<usize>, std::ops::Range<usize>)> + 'a {
+    let mut at = 0;
+    std::iter::from_fn(move || loop {
+        let caps = pattern.captures_at(text, at)?;
+        let keyword = caps.get(1)?;
+        let ends_identifier = char_before(text.as_bytes(), keyword.start())
+            .is_some_and(|c| c.is_alphabetic() || c == '_');
+        if ends_identifier {
+            // Not a keyword: search on from inside it, so a keyword of
+            // several words (`INSERT INTO`) cannot hide the one it holds
+            // (`last_insert INTO t`). It starts with an ASCII letter.
+            at = keyword.start() + 1;
+            continue;
+        }
+        at = keyword.end();
+        if let Some(table) = caps.get(2) {
+            let parenthesized = text[keyword.end()..table.start()].contains('(');
+            let subquery = parenthesized
+                && SUBQUERY_WORDS
+                    .iter()
+                    .any(|w| table.as_str().eq_ignore_ascii_case(w));
+            if !subquery {
+                return Some((keyword.range(), table.range()));
+            }
+        }
+    })
+}
+
 /// Words that start a parenthesized subquery or `VALUES` list after `FROM (`
 /// or `JOIN (` (all reserved or, for `VALUES`, unusable there as a table
 /// name): [`table_names`] never takes one for a table.
-const SUBQUERY_WORDS: &[&str] = &["select", "values", "with", "table"];
+pub(crate) const SUBQUERY_WORDS: &[&str] = &["select", "values", "with", "table"];
 
 /// The character that ends right before byte `at` of `text`: `None` at its
 /// start, or when the bytes there are not a whole UTF-8 character.

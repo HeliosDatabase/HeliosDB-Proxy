@@ -64,6 +64,9 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/temp.sh
+. "$HERE/lib/temp.sh"
+trap hdb_cleanup_tmp EXIT INT TERM
 BASE_BIN="${1:?usage: perf-gate-userpath.sh <base-binary> <cand-binary> <label>}"
 CAND_BIN="${2:?usage: perf-gate-userpath.sh <base-binary> <cand-binary> <label>}"
 LABEL="${3:?usage: perf-gate-userpath.sh <base-binary> <cand-binary> <label>}"
@@ -97,7 +100,7 @@ if [ "$NO_LOCK" != 1 ]; then
   command -v systemd-run >/dev/null || { echo "FATAL: systemd-run is required (bounded benchmark invocation; or set NO_LOCK=1)" >&2; exit 2; }
 fi
 
-mkdir -p "$OUT"
+hdb_ensure_private_dir "$OUT"
 # The settings this run measured, archived next to its results.
 {
   echo "label=$LABEL"

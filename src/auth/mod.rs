@@ -93,13 +93,17 @@
 //! ```
 
 pub mod api_keys;
+pub mod cache;
 pub mod config;
 pub mod credentials;
+pub mod gateway;
 pub mod handler;
 pub mod jwt;
 pub mod oauth;
+pub mod provider_http;
 pub mod role_mapper;
 pub mod session;
+pub mod x509_leaf;
 
 // Re-export main types
 pub use config::{
@@ -108,7 +112,7 @@ pub use config::{
     RoleMappingCondition, RoleMappingRule, SessionConfig,
 };
 
-pub use jwt::{Jwk, Jwks, JwtError, JwtHeader, JwtValidator, TokenCache};
+pub use jwt::{Jwk, Jwks, JwtAlgorithm, JwtError, JwtHeader, JwtValidator, TokenCache};
 
 pub use handler::{
     AuthError, AuthRequest, AuthResult, AuthenticationHandler, AuthenticationHandlerBuilder,
@@ -117,7 +121,15 @@ pub use handler::{
 
 pub use oauth::{IntrospectionResponse, OAuthClient, OAuthError, TokenExchange, TokenResponse};
 
-pub use api_keys::{ApiKey, ApiKeyBuilder, ApiKeyError, ApiKeyManager, ApiKeyStats};
+pub use api_keys::{
+    api_key_file_hash, ApiKey, ApiKeyBuilder, ApiKeyError, ApiKeyManager, ApiKeyRecord,
+    ApiKeyStats, ApiKeyStore,
+};
+
+pub use gateway::{
+    certificate_identity, AuthGateway, AuthReloadOutcome, GatewayRefusal, HttpAuthFailure,
+    HttpAuthGrant, RoleMatcher,
+};
 
 pub use role_mapper::{
     AuthorizationContext, Operation, PermissionSet, RoleMapper, RoleMapperBuilder,

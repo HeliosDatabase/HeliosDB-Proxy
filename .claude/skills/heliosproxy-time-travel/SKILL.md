@@ -2,36 +2,33 @@
 name: heliosproxy-time-travel
 description: Replay a window of the transaction journal onto a target backend via `POST /api/replay`. Validate failover, hydrate staging from prod, debug "what happened yesterday at 14:32". Use when the user says "replay", "time-travel", "/api/replay", "hydrate staging", "rerun the last hour against staging".
 allowed-tools: Bash(curl *), Bash(date *), Bash(jq *)
-related: [heliosproxy-overview, heliosproxy-shadow-execute, heliosproxy-switchover]
+related: [heliosproxy-overview, heliosproxy-shadow-execute, heliosproxy-switchover, heliosproxy-config]
 ---
 
 # Time-Travel Replay
 
-Replay any window of the proxy's transaction journal against a target
-backend. Use it to hydrate a staging database from prod, validate
-that failover replay worked, or reproduce an incident that landed
-between two timestamps.
+Replay any retained window of the proxy's transaction journal against a
+target backend. Use it to hydrate a staging database, reproduce an
+incident window, or validate a PostgreSQL upgrade candidate.
 
-Requires the `ha-tr` feature compiled in. The journal is enabled
-when `[ha]` is configured (see `heliosproxy-config`).
+Ships in the default build (no extra Cargo feature flag required).
+Journaling is active whenever top-level `tr_enabled = true` (the default);
+memory caps and optional durable segment storage (`dir`) are configured
+under `[journal]` in `proxy.toml`.
 
 ## When to use
 
-- Hydrating staging with the last N hours of prod writes
-- Re-applying writes that were buffered during a failover but not
-  delivered (rare — the failover machinery normally handles this)
-- "What did the system do between 14:30 and 14:35 yesterday?"
-- Validating a PG-version migration end-to-end (replay last week of
-  writes onto a new-version standby)
+- Hydrating a staging or branch database with a captured write window
+- Reproducing what landed between two RFC 3339 timestamps
+- Validating a new database version end-to-end against real write traffic
 
-🟠 Mutating against the **target** — production-safe only against
-a target you control (typically staging).
+🟠 Mutating against the **target** — run against staging / scratch databases, not the live primary.
 
 ## Surfaces
 
-| Endpoint | Method | Purpose |
-|---|---|---|
-| `POST /api/replay` | trigger replay of `[from, to]` window onto a target |
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/replay` | Replay `[from, to]` committed journal entries onto `target_host:target_port` |
 
 ## Request shape
 
@@ -47,16 +44,28 @@ a target you control (typically staging).
 }
 ```
 
-Timestamps are RFC 3339, UTC recommended. The window is inclusive
-on both ends. Target credentials default to the proxy's startup
-credentials if omitted (rarely useful).
-
 ## Recipes
 
-### Recipe 1: Replay the last hour onto staging
+### Recipe 1: Configure `[journal]` retention & optional disk durability
+
+```toml
+tr_enabled = true
+
+[journal]
+max_active_transactions    = 50000
+max_committed_transactions = 50000
+max_committed_bytes        = 268435456
+dir                        = "/var/lib/heliosproxy/journal"
+segment_bytes              = 67108864
+retain_bytes               = 1073741824
+fsync                      = "interval"
+fsync_interval_ms          = 100
+```
+
+### Recipe 2: Replay the last hour onto staging
 
 ```bash
-curl -s -X POST http://localhost:9090/api/replay \
+curl -s -X POST http://127.0.0.1:9090/api/replay \
   -H 'Content-Type: application/json' \
   -d "{
     \"from\":            \"$(date -u -d '1 hour ago' +%FT%TZ)\",
@@ -69,27 +78,10 @@ curl -s -X POST http://localhost:9090/api/replay \
   }" | jq .
 ```
 
-```json
-{
-  "window":           {"from":"2026-05-01T13:00:00Z","to":"2026-05-01T14:00:00Z"},
-  "target":           "staging-pg.internal:5432/demo",
-  "statements_total": 14237,
-  "statements_ok":    14237,
-  "statements_error": 0,
-  "duration_ms":      28411,
-  "first_xid":        "0/A1F4001",
-  "last_xid":         "0/A23FE08"
-}
-```
-
-`statements_error > 0` indicates the target schema diverged from
-the source's at some point in the window — you'll need to run the
-relevant DDL on the target first.
-
-### Recipe 2: Replay a precisely-bounded incident
+### Recipe 3: Replay a precisely bounded incident window
 
 ```bash
-curl -s -X POST http://localhost:9090/api/replay \
+curl -s -X POST http://127.0.0.1:9090/api/replay \
   -H 'Content-Type: application/json' \
   -d '{
     "from":            "2026-05-01T14:32:00Z",
@@ -98,83 +90,27 @@ curl -s -X POST http://localhost:9090/api/replay \
     "target_port":     5432,
     "target_user":     "postgres",
     "target_password": "scratch",
-    "target_database":"reproduce_incident"
-  }'
-```
-
-Common pattern: `pg_dump` prod at the timestamp matching `from`,
-restore into a scratch DB, then replay onto it. The replay fast-
-forwards the scratch DB to exactly `to`'s state.
-
-### Recipe 3: Replay a longer window in chunks
-
-For windows exceeding the journal retention or memory budget, break
-into chunks:
-
-```bash
-START=2026-05-01T00:00:00Z
-END=2026-05-01T06:00:00Z
-HOURS=6
-
-for h in $(seq 0 $((HOURS-1))); do
-  from=$(date -u -d "$START +${h}hours" +%FT%TZ)
-  to=$(date -u   -d "$START +$((h+1))hours" +%FT%TZ)
-  echo "replay [$from, $to]"
-  curl -s -X POST http://localhost:9090/api/replay \
-    -H 'Content-Type: application/json' \
-    -d "{\"from\":\"$from\",\"to\":\"$to\",\"target_host\":\"staging\",
-         \"target_port\":5432,\"target_user\":\"pg\",\"target_password\":\"x\",
-         \"target_database\":\"demo\"}" \
-    | jq '{window, statements_total, statements_error, duration_ms}'
-done
-```
-
-Replays are sequential at the proxy — they don't share threads.
-Run chunks serially.
-
-### Recipe 4: Validate a PG-version migration
-
-```bash
-# 1. stand up a new-version standby
-# 2. snapshot the source DB at the journal's start LSN
-# 3. replay last N hours onto the new-version standby
-curl -s -X POST http://localhost:9090/api/replay \
-  -H 'Content-Type: application/json' \
-  -d "{...target_host = pg17-standby...}"
-# 4. for ongoing diff validation, see heliosproxy-shadow-execute
+    "target_database": "reproduce_incident"
+  }' | jq .
 ```
 
 ## Pitfalls
 
-- **Replay is NOT idempotent.** Running the same window twice on
-  the same target will apply each INSERT/UPDATE/DELETE twice (the
-  journal stores statement-level entries, not idempotent CRDTs).
-  If a replay fails partway, snapshot-restore the target before
-  retrying.
-- **Schema must match the source's state at `from`.** If the
-  source ran a DDL inside the window, that DDL is in the journal
-  and replay applies it. If the source ran DDL **before** `from`
-  that the target is missing, the replay errors out on the first
-  affected statement.
-- **`target_password` is sent in the JSON body in cleartext.**
-  Always TLS-terminate the admin port, or run replay only over a
-  trusted network. Don't log the request body.
-- **Replay window must fit in journal retention.** Default
-  `[ha].journal_retention = "24h"`. Older windows return 404 with
-  "journal window evicted." Increase retention or rely on an
-  external WAL archive.
-- **503 means the feature is off.** `ha-tr` not compiled in =
-  `/api/replay` unavailable. Rebuild with `--features ha-tr`.
-- **Replay against the live primary is supported but rarely what
-  you want.** It re-applies writes — almost always against staging
-  / scratch is correct.
+- **Replay is not idempotent** — running the same window twice applies
+  each `INSERT` / `UPDATE` / `DELETE` twice. Restore the target snapshot
+  before retrying a partial run.
+- **Target schema at `from` must match the source** — restore a base
+  backup / `pg_dump` corresponding to `from` first.
+- **Retention bounds** — without `[journal] dir`, committed transactions
+  live in memory up to `max_committed_transactions` and
+  `max_committed_bytes` and clear on restart. Set `[journal] dir` to
+  persist CRC-checked segments across restarts.
+- **503 on `/api/replay`** means `tr_enabled = false` in `proxy.toml`
+  (not a missing Cargo feature).
 
 ## See also
 
-- `heliosproxy-shadow-execute` — for ongoing dual-execute + diff
-- `heliosproxy-switchover` — replay's role during cutover
-- `heliosproxy-config` — `[ha]` journal retention
-- Demo: [`demos/v0.4.0/10-admin-rest/`](../../demos/v0.4.0/10-admin-rest/) — `/api/replay` curl
-- Code: [`src/admin.rs`](../../src/admin.rs) — endpoint impl
-- Code: [`src/replay/`](../../src/replay/) — replay engine
-- Code: [`src/transaction_journal.rs`](../../src/transaction_journal.rs)
+- `heliosproxy-shadow-execute` — dual-execute + result diff (`POST /api/shadow`)
+- `heliosproxy-switchover` — failover & hold-gate behavior
+- `heliosproxy-config` — `[journal]` and `tr_enabled` configuration
+- Code: [`src/admin.rs`](../../src/admin.rs), [`src/replay_sql.rs`](../../src/replay_sql.rs), [`src/transaction_journal.rs`](../../src/transaction_journal.rs), [`src/journal_store.rs`](../../src/journal_store.rs)

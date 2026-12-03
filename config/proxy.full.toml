@@ -9,21 +9,23 @@
 # Environment variable substitution: ${VAR:-default}
 # Duration fields accept integer seconds unless noted otherwise.
 #
-# A prior draft of this file also carried a `[routing]`, `[lag]`, `[rewriter]`,
-# `[graphql]`, JWT/OAuth/LDAP `[auth.*]` sub-tables, `[cache.l1]`/`[cache.l2]`/
-# `[cache.l3]`/`[cache.invalidation]`, `[distribcache]`, `[ha]`, `[logging]`,
-# and `[metrics]` sections. None of those ever matched `ProxyConfig`
-# (src/config.rs). Historically those sections loaded without effect and
-# were removed here. The current parser rejects `[ha]`; other unknown keys
-# warn, or fail with strict_config = true. The real sections with
-# similar intent are `[routing_hints]`, `[lag_routing]`, `[query_rewrite]`,
-# `[graphql_gateway]`, and the two-key `[auth]` below; see CLAUDE.md's
-# Interfaces list for the full, current set of sections `ProxyConfig` parses.
+# A prior draft of this file also carried `[routing]`, `[lag]`, `[rewriter]`,
+# `[graphql]`, `[cache.l1]`/`[cache.l2]`/`[cache.l3]`/`[cache.invalidation]`,
+# `[distribcache]`, `[ha]`, `[logging]`, and `[metrics]` sections. None of
+# those ever matched `ProxyConfig` (src/config.rs). The parser rejects `[ha]`
+# outright; other unknown keys warn at startup, or fail under `strict_config =
+# true` / `heliosdb-proxy check --strict`. The real sections with similar
+# intent are `[routing_hints]`, `[lag_routing]`, `[query_rewrite]`,
+# `[graphql_gateway]`, `[switchover]`, `[batch]`, `[auto_promote]`, and `[auth]`
+# (including `[auth.jwt]`, `[auth.oauth]`, `[auth.api_keys]`, `[auth.ldap]`,
+# `[auth.cert]`, and `[[auth.role_map]]`) below.
 
 # =============================================================================
 # PROXY — Core listener settings
 # =============================================================================
 
+# Built-in default when omitted is "0.0.0.0:5432"; this reference binds 6432
+# so it can coexist with a local PostgreSQL server on 5432.
 listen_address = "${HELIOS_PROXY_LISTEN:-0.0.0.0:6432}"
 # Loopback-only by default. The admin API runs privileged operations; binding it
 # to a non-loopback address requires admin_token (or admin_allow_insecure = true).
@@ -84,7 +86,8 @@ admin_address  = "${HELIOS_PROXY_ADMIN:-127.0.0.1:9090}"
 #   Credentials: re-homing opens a FRESH backend connection. In pass-through
 #   auth mode the proxy never holds the client's password, so only a trust
 #   backend can be reached (a challenging one fails the recovery with 08006).
-#   For SCRAM/MD5 backends set [auth] mode = "scram" with a plaintext auth_file
+#   For SCRAM/MD5 backends set [auth] mode = "scram" (or an identity mode:
+#   "jwt", "oauth", "api_key", "ldap", "cert") with a plaintext auth_file
 #   entry — the proxy then authenticates its own backend connections.
 #   Metrics: tr_failovers_total, tr_statements_reexecuted_total,
 #   tr_transactions_replayed_total, tr_replay_failures_total,
@@ -283,20 +286,28 @@ idle_timeout_secs  = 0
 # max_lifetime_secs applies. 0 = off.
 max_lifetime_secs  = 0
 # Backend connect timeout (seconds), and how long a connection the backend
-# refuses at its max_connections (53300) is retried.
+# refuses at its max_connections (53300) is retried. Built-in default is 30.
 acquire_timeout_secs = 5
 # Probe a parked connection for liveness (one non-blocking read) before
 # handing it out. false skips the probe; a connection that turns out closed
 # when its first request is sent is replaced by a fresh one once, without a
 # node fault.
 test_on_acquire    = true
+# Wire protocol version negotiated on new backend connections: "3.0" (default)
+# or "3.2" (PG 18 variable-length CancelKeyData; auto-downgrades to "3.0" if
+# the backend rejects 3.2 with 0A000).
+# backend_protocol_version = "3.0"
+# Forward internal HeliosDB `hdb_*` ParameterStatus frames to clients
+# (default false captures them into `/topology` `shardNodes` without leaking
+# non-standard parameters to PostgreSQL clients).
+# forward_hdb_params = false
 
 # =============================================================================
 # POOL_MODE — Pooling strategy
 # =============================================================================
 
 [pool_mode]
-# session | transaction | statement
+# session (built-in default when omitted) | transaction | statement
 mode = "${HELIOS_PROXY_POOL_MODE:-transaction}"
 
 max_pool_size        = 100    # Most idle connections parked per (node, user, database)
@@ -315,6 +326,16 @@ reset_query = "DISCARD ALL"
 #   disable — a named Parse or a SQL PREPARE is refused (0A000)
 prepared_statement_mode = "track"
 
+# Skip running `reset_query` when a returned transaction/statement connection
+# provably touched zero session state (default false).
+skip_clean_reset = false
+
+# Track session-level SET / RESET GUCs (including custom two-part RLS GUCs like
+# `SET app.tenant_id = '42'`), match pooled backends by 256-bit SHA-256 digest
+# (0 extra RTTs on hit), and replay on mismatch without pinning connections
+# (default false).
+multiplex_session_settings = false
+
 # There is no request queue: a request waits for a backend connection up to
 # [limits] backend_slot_wait_ms for a node or tenant slot and
 # acquire_timeout_secs overall, then is refused with 53300.
@@ -324,11 +345,15 @@ prepared_statement_mode = "track"
 # =============================================================================
 
 [load_balancer]
-# round_robin | weighted_round_robin | least_connections | latency_based | random
+# round_robin | weighted_round_robin | least_connections | latency_based | random | power_of_two
 read_strategy    = "round_robin"
+# Strategy across active writers when [topology] multi_writer = true (inherits read_strategy when omitted).
+# write_strategy = "round_robin"
 read_write_split = true
 # async (any standby) | sync (synchronous standbys only) | primary (no read offload)
 standby_reads    = "async"
+# Milliseconds after a write/SET/tx-end that offloaded reads stay on primary (0 = off).
+read_your_writes_ms = 1000
 
 # A standby whose smoothed probe latency exceeds this (ms) serves no reads
 # until it drops below latency_readmit_ratio of it. 0 = off.
@@ -337,22 +362,61 @@ latency_readmit_ratio = 0.7   # re-admit below this fraction of the threshold
 latency_smoothing     = 0.3   # weight of the newest probe in the smoothed latency
 
 # =============================================================================
-# TOPOLOGY — authoritative primary tracking (H-01)
+# TOPOLOGY & SWITCHOVER — authoritative primary tracking, promotion & hold gate
 # =============================================================================
 # static (default): configured roles + the health checker decide the primary.
-# postgres: poll pg_is_in_recovery() on every configured node (requires the
-# `postgres-topology` cargo feature) and make that answer authoritative for
-# writes. A promotion then moves the write destination without editing roles,
-# and a missing provider answer waits (fail closed) instead of writing to a
-# stale primary.
+# postgres: poll pg_is_in_recovery() on every configured node (`postgres-topology`).
+# patroni: poll Patroni REST API (`GET /cluster` + leader lock confirmation, `postgres-topology`).
 [topology]
-provider           = "static"   # static | postgres
-poll_interval_secs = 2          # >= 1
-lease_timeout_secs = 10         # >= 1: authority expires this long after the
-                                # last successful provider observation (H-02)
-user               = "postgres" # credentials for the provider's probes
-# password         = "${HELIOS_PROXY_TOPOLOGY_PASSWORD}"
-database           = "postgres"
+provider                    = "static"   # static | postgres | patroni
+poll_interval_secs          = 2          # >= 1
+lease_timeout_secs          = 10         # >= 1: authority expires this long after last observation
+user                        = "postgres" # credentials for the provider's probes
+# password                  = "${HELIOS_PROXY_TOPOLOGY_PASSWORD}"
+database                    = "postgres"
+# multi_writer              = false      # true for CockroachDB, Citus coordinators, or Aurora Limitless routers
+# patroni_endpoints         = ["http://patroni-1:8008", "http://patroni-2:8008"]
+# patroni_request_timeout_ms = 2000
+# patroni_confirm_leader_lock = true
+# patroni_ttl_secs          = 30
+# patroni_loop_wait_secs    = 10
+
+# Opt-in single-proxy automatic standby promotion (requires `[topology] provider = "postgres"`).
+# Never enable on two proxy instances over the same cluster.
+# [auto_promote]
+# enabled              = false
+# down_after_secs      = 30
+# check_interval_secs  = 5
+# max_lag_bytes        = 16777216
+# allow_unknown_lag    = false
+# cooldown_secs        = 300
+# max_attempts         = 3
+# promote_timeout_secs = 60
+# method               = "pg_promote"    # pg_promote | command | http
+# # promote_command    = ["/usr/local/bin/promote-standby"]
+# # promote_url        = "https://orchestrator.internal/promote"
+# # fence_command      = ["/usr/local/bin/fence-old-primary"]
+# fence_timeout_secs   = 30
+
+# Switchover hold gate (`GET/POST /api/switchover`, migration cutovers, `[auto_promote]`,
+# and optional leader-loss hold) plus reconnect wait backoffs.
+[switchover]
+max_hold_ms               = 5000    # longest any hold lasts (1..=31536000000 ms)
+max_held_requests         = 10000   # requests held at once before refusing with 53400
+hold_reads                = false   # also hold autocommit reads during switchover
+auto_hold_on_leader_loss  = false   # begin a hold automatically when write leader is lost
+release_jitter_ms         = 100     # 0..=release_jitter_ms anti-stampede wakeup spread
+reconnect_backoff_base_ms = 100
+reconnect_backoff_cap_ms  = 2000
+standby_redial_ms         = 100
+
+# Opt-in tenant-safe autocommit INSERT coalescing (`[batch]`).
+# [batch]
+# enabled     = false
+# tables      = ["public.events"]   # required when enabled (schema-qualified permanent tables)
+# max_rows    = 1000                # >= 2
+# max_wait_ms = 2                   # >= 1
+# max_bytes   = 1048576             # >= 1
 
 # =============================================================================
 # HEALTH — Backend health checks
@@ -377,15 +441,21 @@ check_query         = "SELECT 1"
 # database = "postgres"
 
 # =============================================================================
-# LAG-AWARE ROUTING — replica freshness (feature `lag-routing`)
+# LAG-AWARE ROUTING & ROUTING HINTS
 # =============================================================================
-# [lag_routing]
-# enabled = true
-# ryw_window_ms = 500          # reads within this window after a session write
-#                              # pin to the primary (read-your-writes)
-# max_lag_bytes = 16777216     # exclude a standby lagging beyond this (0 = off)
-# require_known_lag = false    # true = exclude standbys whose lag is unknown
-#                              # (never measured) instead of treating them as fresh
+# [lag_routing]                # feature `lag-routing`
+# enabled              = true
+# ryw_window_ms        = 500        # timer fallback when LSNs are unavailable (0 = off)
+# max_lag_bytes        = 16777216   # exclude a standby lagging beyond this (0 = off)
+# require_known_lag    = false      # true = exclude standbys whose lag is unknown
+# causal_lsn           = true       # route standby reads once replay_lsn >= session/header min_lsn
+# # causal_token_secret = "${HELIOS_CAUSAL_SECRET}"   # HMAC-SHA256 secret for X-Helios-Commit-LSN / X-Helios-Min-LSN
+
+# [routing_hints]              # feature `routing-hints` (`/*helios:route=primary|standby|vector,...*/`)
+# enabled            = false
+# strip_hints        = true
+# vector_fallback    = "read"       # read | primary | refuse (when no node tagged "vector" is eligible)
+# bounded_max_lag_ms = 1000
 
 # =============================================================================
 # NODES — Backend database cluster members
@@ -395,10 +465,13 @@ check_query         = "SELECT 1"
 host    = "${HELIOS_PROXY_PRIMARY_HOST:-db-primary}"
 port    = 5432
 http_port = 8080              # HTTP API port (HeliosDB SQL API forwarding)
-role    = "primary"           # primary | standby | replica
+role    = "primary"           # primary | multi_writer | coordinator | router | standby | replica
 weight  = 100                 # Weight for weighted_round_robin
 enabled = true
-# name  = "primary-us-east"  # Optional display name for logs
+# name         = "primary-us-east"   # Optional display name for logs / hints / overrides
+# max_connections = 0                # Per-node ceiling (overrides [pool].max_connections; 0 = unlimited)
+# multi_writer = false               # Marks this primary as a concurrent multi-writer member
+# tls_sni      = "db-primary.internal" # Explicit SNI hostname when [tls] backend_tls_mode is enabled
 
 [[nodes]]
 host    = "${HELIOS_PROXY_STANDBY1_HOST:-db-standby1}"
@@ -407,25 +480,22 @@ http_port = 8080
 role    = "standby"
 weight  = 100
 enabled = true
-# name  = "standby-us-east-1"
-
-# [[nodes]]
-# host    = "${HELIOS_PROXY_STANDBY2_HOST:-db-standby2}"
-# port    = 5432
-# role    = "standby"
-# weight  = 50
-# enabled = true
+# name        = "standby-us-east-1"
+# synchronous = false         # true if listed in primary's synchronous_standby_names
+# tags        = ["analytics", "vector"]   # labels selected by [schema_routing] and route=vector
 
 # =============================================================================
-# TLS — Client-facing TLS termination
+# TLS — Client-facing TLS termination & outbound backend TLS
 # =============================================================================
 
 # [tls]
 # enabled             = true
 # cert_path           = "/etc/heliosproxy/tls/server.crt"
 # key_path            = "/etc/heliosproxy/tls/server.key"
-# ca_path             = "/etc/heliosproxy/tls/ca.crt"  # For client cert verification
+# ca_path             = "/etc/heliosproxy/tls/ca.crt"  # For client cert verification (`[auth] mode = "cert"`)
 # require_client_cert = false
+# backend_tls_mode    = "disable"                      # disable | prefer | require
+# # backend_ca_path   = "/etc/heliosproxy/tls/backend-ca.crt"
 
 # =============================================================================
 # CACHE — Query result cache (L1 hot / L2 warm / opt-in L3 semantic)
@@ -439,6 +509,25 @@ trust_backend_read_effects = false
 enabled = ${HELIOS_PROXY_CACHE_ENABLED:-true}
 # Bound inferred plus declared cache dependencies; larger sets bypass caching.
 max_dependency_tables = 64
+# Catalog dependency resolver (`pg_rewrite`, `pg_depend`, `pg_policy`, `pg_inherits`):
+# defaults to `"catalog"` when `trust_backend_read_effects = true` (`"off"` otherwise)
+# so cached reads of views, RLS-protected tables, and partition hierarchies
+# invalidate automatically on base-table writes.
+# dependency_resolution = "catalog"             # catalog | off
+# dependency_resolution_unsupported = "bypass"  # bypass | names | refuse
+# dependency_resolution_ttl_secs = 300          # 1..=86400
+# dependency_resolution_max_entries = 4096      # 1..=4194304
+# Collapse concurrent cold misses for the same scoped cache key into one backend fetch:
+# single_flight = false
+# single_flight_wait_ms = 250                   # 0..=3600000
+# Optional logical-replication invalidation (`wal_level = logical` + `pgoutput` slot):
+# invalidation_source = "proxy"                 # proxy | logical
+# logical_dsn = ""
+# logical_slot = "heliosdb_proxy_cache"
+# logical_publication = "heliosdb_proxy_cache"
+# logical_feedback_ms = 1000
+# logical_max_changes_per_poll = 10000
+# logical_max_slot_lag_bytes = 1073741824
 
 # Hard ceiling, in bytes, on the backend response the proxy will buffer in
 # memory while streaming a cacheable read to the client. The capture is a
@@ -572,101 +661,133 @@ heatmap_min_samples = 100   # reads in the window before a recommendation
 # exclude = true
 
 # =============================================================================
-# RATE LIMIT — Query rate and concurrency limiting
+# RATE LIMIT — Query rate, cost, priority, and concurrency limiting
 # =============================================================================
 
-# Only these keys exist (`RateLimitToml` in src/config.rs). Needs the
-# rate-limiting feature. Every request costs 1; there are no tenant, cost or
-# priority keys.
+# Enforced when built with the `rate-limiting` feature and `enabled = true`.
+# Every key below shows its DEFAULT; live SIGHUP reload applies rate, burst,
+# window, cost, priority, and override changes in place.
 # [rate_limit]
-# enabled               = true
-# default_qps           = 1000     # token-bucket rate per bucket, enforced as configured
-# default_burst         = 2000     # bucket depth
-# max_concurrent        = 0        # >0: requests in flight per bucket; above it 53400
-# key_by                = "user"   # user | client_ip | database | global
-# window_max_requests   = 0        # >0: optional sliding window: at most this many
-# window_secs           = 60       #     requests per bucket within window_secs
-# cleanup_interval_secs = 60       # idle buckets dropped this often (bounds memory)
+# enabled               = false
+# default_qps           = 1000       # token-bucket rate per bucket
+# default_burst         = 2000       # bucket depth
+# max_concurrent        = 0          # >0: requests in flight per bucket; above it 53400
+# key_by                = "user"     # user | client_ip | database | tenant | global
+# unknown_tenant_key    = "_unknown" # bucket under key_by = "tenant" when no tenant is set
+# window_max_requests   = 0          # >0: sliding window ceiling within window_secs
+# window_secs           = 60
+# window_sub_windows    = 60         # sub-window ring counters (~264 B/key at 60)
+# cleanup_interval_secs = 60         # idle buckets dropped this often
+# max_buckets           = 100000     # further keys share one overflow bucket (0 = unbounded)
+# cost_estimation       = false      # charge single-pass SQL cost instead of 1 token
+# cost_hints            = "ignore"   # ignore | raise_only (/*cost=N*/ or /*helios:cost=N*/)
+# max_cost              = 0          # per-request cost cap (0 = [rate_limit.costs].max_cost / burst)
+# on_limit              = "reject"   # reject | queue | throttle
+# max_wait_ms           = 5000
+# queue_size            = 1000
+# throttle_delay_ms     = 100
+# priority_by_user      = { batch = "background", payments = "critical" }
+#
+# [rate_limit.priority]
+# critical   = 0.5
+# high       = 0.75
+# normal     = 1.0
+# low        = 1.5
+# background = 2.0
+#
+# [rate_limit.costs]
+# select               = 1
+# insert               = 2
+# update               = 3
+# delete               = 3
+# ddl                  = 10
+# admin                = 5
+# transaction          = 1
+# vector_search        = 3
+# other                = 1
+# full_scan_multiplier = 5
+# expensive_clause     = 1
+# join                 = 1
+# subquery             = 2
+# aggregation          = 1
+# cte                  = 1
+# max_cost             = 0
+#
+# [[rate_limit.overrides]]
+# key            = "tenant:acme"     # user:<name> | ip:<addr> | db:<db> | tenant:<id> | global
+# qps            = 500
+# burst          = 1000
+# max_concurrent = 16
+# on_limit       = "queue"
 
 # =============================================================================
-# CIRCUIT BREAKER — Per-node failure detection and recovery
+# CIRCUIT BREAKER — Per-node failure detection and adaptive recovery
 # =============================================================================
 
-# Only these keys exist (`CircuitBreakerToml`). Needs the circuit-breaker
-# feature. Faults are counted in a 30 s window; the adaptive threshold is not
-# configurable.
+# Enforced when built with `circuit-breaker` and `enabled = true`. Every key
+# except `enabled` applies live on SIGHUP.
 # [circuit_breaker]
-# enabled           = true
-# failure_threshold = 5    # faults in the window that open a node's circuit
-# open_secs         = 10   # then requests are admitted as half-open probes (<= 2 at once)
-# success_threshold = 3    # successful probes that close it; a failed probe reopens it
+# enabled                = false
+# failure_threshold      = 5         # faults in failure_window_secs that open a node's circuit
+# failure_window_secs    = 30
+# open_secs              = 10        # fast-fail duration before half-open probes
+# success_threshold      = 3         # successful probes that close the circuit
+# half_open_max_probes   = 2         # concurrent half-open probes admitted at once
+# trip_on_sqlstates      = []        # e.g. ["57P01", "57P03", "53300"]
+# adaptive_enabled       = false     # rolling mean + adaptive_sigma * stddev threshold
+# adaptive_window_secs   = 3600
+# adaptive_min_threshold = 0         # 0 = failure_threshold floor
+# adaptive_max_threshold = 100
+# adaptive_sigma         = 3.0
+# adaptive_min_samples   = 10
+#
+# [[circuit_breaker.nodes]]
+# node                 = "pg-standby-1"
+# failure_threshold    = 10
+# failure_window_secs  = 60
+# open_secs            = 30
+# success_threshold    = 2
+# half_open_max_probes = 1
 
 # =============================================================================
 # ANALYTICS — Query analytics, slow query log, and pattern detection
 # =============================================================================
 
-# These are the keys the proxy.toml parser (`AnalyticsToml` in src/config.rs)
-# actually recognises; each line shows its DEFAULT. The `[analytics.*]`
-# sub-tables further down document the library defaults and are IGNORED by
-# proxy.toml.
+# Active when built with `query-analytics` and `enabled = true`. Thresholds,
+# sampling, slow-query log settings, and pattern bounds apply live on SIGHUP.
 # [analytics]
 # enabled                = false     # Record per-query stats / slow log / patterns
 # slow_query_ms          = 1000      # Queries slower than this hit the slow log
 # max_fingerprints       = 10000     # Unique query shapes to track
-# # Bounded queue between the connection tasks and the single background
-# # analytics consumer. Fingerprinting, statistics, the slow-query log, pattern
-# # detection and cost attribution all run on that consumer, so a query only
-# # pays a non-blocking try_send. An execution arriving when the queue is full
-# # is DROPPED — never blocks the relay — and counted as
-# # `analytics_dropped_total` in GET /api/analytics. Must be >= 1. Raise it if
-# # that counter climbs. Because ingest is asynchronous, /api/analytics can lag
-# # the newest query by the queue drain time (microseconds in practice).
-# queue_capacity         = 8192
-# # Bound on the memoized raw-SQL -> fingerprint cache: a repeated statement
-# # skips all six regex normalization passes. Set to 0 to disable memoization.
-# fingerprint_cache_size = 10000
-# # Largest statement (bytes) allowed into that memo. The memo key is the raw
-# # SQL, so this is what bounds it in BYTES and not just in entries: with the
-# # defaults it retains at most 10000 * 4096 = ~40 MiB of SQL. A longer
-# # statement (bulk INSERT with inline VALUES, generated DDL) is still
-# # fingerprinted, it is simply never cached. Must be >= 1; use
-# # fingerprint_cache_size = 0 to turn memoization off.
+# queue_capacity         = 8192      # Bounded async consumer queue (>= 1)
+# fingerprint_cache_size = 10000     # Memoized raw-SQL -> fingerprint entries (0 = off)
 # fingerprint_cache_max_sql_bytes = 4096
+# expose_query_text      = false     # false = normalized fingerprint only in slow log
 #
-# # Slow query log
 # [analytics.slow_query]
 # enabled             = true
-# threshold_ms        = 1000         # Queries slower than this are logged
-# log_parameters      = false
+# # threshold_ms      = 1000         # Optional override of [analytics].slow_query_ms
 # max_query_length    = 4096
 # max_recent_entries  = 1000
-# # log_file           = "/var/log/heliosproxy/slow.log"
+# # log_file          = "/var/log/heliosproxy/slow.log"
 #
-# # Anti-pattern detection
 # [analytics.patterns]
 # n_plus_one_detection  = true
-# n_plus_one_threshold  = 5          # Min repeated similar queries per session
+# n_plus_one_threshold  = 5
+# n_plus_one_window_ms  = 5000
 # burst_detection       = true
-# burst_threshold       = 50         # Queries in burst window
+# burst_threshold       = 50
 # burst_window_ms       = 100
 # session_history_size  = 100
 # session_timeout_secs  = 300
 # max_sessions          = 10000
+# max_alerts            = 1000
 #
-# # Sampling (reduce overhead on high-QPS systems)
 # [analytics.sampling]
-# enabled             = false
-# rate                = 1.0          # 0.0 - 1.0 (1.0 = sample everything)
-# always_sample_slow  = true
+# enabled              = false
+# rate                 = 1.0         # 0.0 - 1.0 (1.0 = sample everything)
+# always_sample_slow   = true
 # always_sample_errors = true
-#
-# # Alerting
-# [analytics.alerts]
-# slow_query_threshold_secs = 5
-# error_rate_threshold      = 0.05   # 5% error rate triggers alert
-# alert_on_n_plus_one       = true
-# alert_on_burst            = true
-# # webhook_url             = "https://hooks.slack.com/services/..."
 
 # =============================================================================
 # ANOMALY DETECTION — in-process statistical + heuristic detector tunables
@@ -692,10 +813,10 @@ heatmap_min_samples = 100   # reads in the window before a recommendation
 # MULTI-TENANCY — Tenant isolation and per-tenant resource limits
 # =============================================================================
 
-# Build with multi-tenancy. Identity is an exact startup parameter, not a
-# username prefix or JWT claim. Authenticate it at a trusted application boundary;
-# use backend privileges/RLS as the security boundary. A session is pinned to
-# its tenant at admission. Applied at startup; a SIGHUP can only resize caps,
+# Build with `multi-tenancy`. Tenant identity is resolved from `identify_by`
+# (or pinned from a verified JWT/OAuth/LDAP claim when `[auth] tenant_binding =
+# "from_claim"` / checked by `"verify"`). Use backend privileges/RLS as the
+# defense-in-depth boundary. Applied at startup; a SIGHUP can resize caps,
 # byte budgets and pool caps that tenants already have.
 # [multi_tenancy]
 # enabled = true
@@ -738,20 +859,105 @@ heatmap_min_samples = 100   # reads in the window before a recommendation
 # pool_max_connections = 8          # backend connections in use and parked; 53300 when full
 
 # =============================================================================
-# AUTH — Client authentication
+# AUTH & HBA — Client authentication, zero-trust identity & host admission
 # =============================================================================
-# Only two keys exist (`AuthConfig` in src/config.rs). `passthrough` (default)
-# relays the client's auth exchange straight to the backend, so the proxy
-# never holds a password. `scram` makes the proxy terminate SCRAM-SHA-256
-# itself against `auth_file`, becoming the auth boundary — required for
-# pooling client credentials across pooled backend connections, and for
-# Transaction Replay recovery against a backend that challenges (a trust
-# backend is otherwise the only kind failover can re-authenticate to).
+# Modes (`AuthConfig` in src/config.rs):
+#   passthrough (default) — relay the client's auth exchange straight to the backend
+#   scram                 — terminate SCRAM-SHA-256 at the proxy against `auth_file` (core)
+#   jwt                   — verify JWS tokens via JWKS / static keys (`auth-proxy`)
+#   oauth                 — RFC 7662 token introspection (`auth-proxy`)
+#   api_key               — SHA-256 API keys from `[auth.api_keys] file` (`auth-proxy`)
+#   ldap                  — LDAP search-then-bind (`ldap-auth`)
+#   cert                  — mTLS client X.509 leaf identity (`auth-proxy` + `[tls] require_client_cert = true`)
+# All non-passthrough modes load backend role credentials from `auth_file` so the
+# proxy can pool connections across identities and re-home sessions on failover.
+
+# [[hba]]
+# action   = "allow"        # allow | reject (evaluated in order before opening any backend socket)
+# user     = "all"
+# database = "all"
+# address  = "10.0.0.0/8"   # "all", IP, or CIDR
 
 # [auth]
-# mode      = "scram"                      # passthrough (default) | scram
-# auth_file = "/etc/heliosproxy/users.txt"  # "user:secret" per line; secret is
-#                                           # plaintext or "SCRAM-SHA-256$..."
+# mode                        = "passthrough"
+# # auth_file                 = "/etc/heliosproxy/users.txt"
+# require_tls                 = true
+# allow_loopback_plaintext    = false
+# max_credential_bytes        = 16384
+# provider_timeout_ms         = 5000
+# provider_max_response_bytes = 1048576
+# cache_ttl_secs              = 60
+# cache_max_entries           = 10000
+# role_selection              = "mapped"        # mapped | requested
+# # default_role              = "app_readonly"
+# # tenant_claim              = "tenant_id"
+# tenant_binding              = "off"           # off | verify | from_claim
+#
+# [[auth.role_map]]
+# role         = "app_admin"
+# group        = "dba"
+# # claim      = "department"
+# # value      = "platform"
+# # scope      = "db:admin"
+# # email_domain = "example.com"
+# # tenant     = "acme"
+# # user       = "alice"
+#
+# # Configure AT MOST ONE provider sub-table matching `auth.mode`:
+# # [auth.jwt]
+# # issuers               = ["https://idp.example.com"]
+# # audience              = "helios-db"
+# # algorithms            = ["RS256", "ES256"]
+# # jwks_url              = "https://idp.example.com/.well-known/jwks.json"
+# # # jwks_file           = "/etc/heliosproxy/jwks.json"
+# # # hs256_secret_file   = "/etc/heliosproxy/jwt.secret"
+# # jwks_refresh_secs     = 3600
+# # jwks_min_refresh_secs = 60
+# # clock_skew_secs       = 60
+# # max_age_secs          = 0
+# # user_claim            = "sub"
+# # roles_claim           = "roles"
+# # groups_claim          = "groups"
+# # # ca_path             = "/etc/heliosproxy/idp-ca.pem"
+#
+# # [auth.oauth]
+# # introspection_url  = "https://idp.example.com/oauth2/introspect"
+# # client_id          = "helios-proxy"
+# # client_secret_file = "/etc/heliosproxy/oauth_secret.txt"
+# # issuer             = "https://idp.example.com"
+# # audience           = "helios-db"
+# # required_scopes    = ["db:connect"]
+# # # ca_path          = "/etc/heliosproxy/idp-ca.pem"
+#
+# # [auth.api_keys]
+# # file = "/etc/heliosproxy/api_keys.txt"   # `<key_id>:<sha256_hex>:<user>[:<tenant>]`
+#
+# # [auth.ldap]
+# # server_url         = "ldaps://ldap.example.com:636"
+# # bind_dn            = "cn=proxy,dc=example,dc=com"
+# # bind_password_file = "/etc/heliosproxy/ldap_bind.secret"
+# # user_search_base   = "ou=users,dc=example,dc=com"
+# # user_filter        = "(uid={0})"
+# # group_attribute    = "memberOf"
+# # starttls           = false
+# # # ca_path          = "/etc/heliosproxy/ldap-ca.pem"
+#
+# # [auth.cert]
+# # identity = "cn"     # cn | san_email | san_dns
+
+# =============================================================================
+# QUERY REWRITING — SQL table, WHERE, and LIMIT rewrite rules (`query-rewriting` feature)
+# =============================================================================
+
+# [query_rewrite]
+# enabled = false
+#
+# [[query_rewrite.rules]]
+# match_table   = "orders"
+# append_where  = "deleted_at IS NULL"
+# # match_regex = "^SELECT \\* FROM events"
+# # replace_table_with = "orders_v2"
+# # add_limit   = 1000
 
 # =============================================================================
 # PLUGINS — WASM plugin runtime
@@ -779,81 +985,206 @@ heatmap_min_samples = 100   # reads in the window before a recommendation
 # # there are no [plugins.<name>] tables.
 
 # =============================================================================
-# SCHEMA ROUTING — Route queries based on schema/table/regex patterns
+# SCHEMA ROUTING — Catalog discovery, node tags, OLAP & vector routing
 # =============================================================================
 
+# Active when built with `schema-routing` and `enabled = true`.
 # [schema_routing]
-# enabled = false
+# enabled               = false
+# analytics_node        = ""              # Optional [[nodes]] name or host:port (in addition to `tags = ["analytics"]`)
+# discover              = true            # Poll catalog (`pg_class`, vector columns/indexes) in background
+# # discovery_user      = "postgres"      # Defaults to [health] user / password / database
+# # discovery_password  = "${PGPASSWORD}"
+# # discovery_database  = "postgres"
+# discovery_schemas     = ["public"]
+# discovery_max_tables  = 10000
+# discovery_timeout_ms  = 10000
+# refresh_interval_secs = 300
+# ddl_refresh_delay_ms  = 1000
+# olap_min_rows         = 1000000
+# route_vector          = true            # Route vector distance searches to nodes with `tags = ["vector"]`
 #
-# # Route analytics queries to a dedicated replica.
-# # [[schema_routing.rules]]
-# # pattern    = "^SELECT .* FROM analytics\\."
-# # target     = "standby-analytics-1"
-# # priority   = 100
+# [[schema_routing.tables]]
+# name           = "events"
+# workload       = "olap"                 # oltp | olap | htap | vector | mixed
+# preferred_node = ""
 #
-# # Route vector operations to GPU-optimised nodes.
-# # [[schema_routing.rules]]
-# # pattern    = "ORDER BY .+ <-> "
-# # target     = "standby-vector-1"
-# # priority   = 90
+# [[schema_routing.rules]]
+# pattern  = "^SELECT .* FROM analytics\\."
+# # table  = "events"
+# # workload = "olap"
+# target   = "analytics"                  # node name / host:port | "analytics" | "vector" | "primary" | "read" | "tag:<tag>"
+# priority = 100
+
+# =============================================================================
+# GATEWAYS — HTTP SQL (`/sql`), GraphQL, MCP Agent Gateway & Agent Contracts
+# =============================================================================
 
 # [http_gateway]
-# # Result caps for the HTTP /sql gateway (defaults shown). A result past either cap is
-# # refused with HTTP 413 (not truncated).
-# max_result_rows  = 10000
-# max_result_bytes = 16777216
+# enabled                 = false
+# listen_address          = "127.0.0.1:9093"
+# backend_host            = "127.0.0.1"
+# backend_port            = 5432
+# backend_user            = "postgres"
+# # backend_password      = "${PGPASSWORD}"
+# # backend_database      = "postgres"
+# # auth_token            = "${HTTP_GW_TOKEN}"
+# use_proxy_auth          = false         # true = verify Bearer/API-key via [auth] and connect as mapped role
+# allow_insecure          = false
+# use_proxy_tls           = false
+# enforce_hba             = true
+# cache_enabled           = true          # serve repeated reads from [cache] (`X-Helios-Cache: hit|miss|bypass`)
+# query_timeout_ms        = 30000
+# max_concurrent_requests = 128
+# tenant_header           = ""
+# max_result_rows         = 10000
+# max_result_bytes        = 16777216
 
-# [graphql_gateway]
-# # Result caps for the GraphQL gateway (defaults shown). A result past either cap is
-# # refused with a RESULT_TOO_LARGE GraphQL error (not truncated).
-# max_result_rows  = 10000
-# max_result_bytes = 16777216
+# [graphql_gateway]                       # feature `graphql-gateway`
+# enabled                    = false
+# listen_address             = "0.0.0.0:9091"
+# backend_host               = "127.0.0.1"
+# backend_port               = 5432
+# backend_user               = "postgres"
+# # backend_password         = "${PGPASSWORD}"
+# # backend_database         = "postgres"
+# # auth_token               = "${GQL_GW_TOKEN}"
+# use_proxy_auth             = false
+# allow_insecure             = false
+# use_proxy_tls              = false
+# enforce_hba                = true
+# read_only                  = true       # false = expose parameterized INSERT/UPDATE/DELETE mutations
+# introspect                 = true       # discover column types, PKs, and FKs from backend catalog
+# introspect_refresh_secs    = 300
+# expose_all_columns         = false      # true + empty `columns` exposes all catalog columns of a listed table
+# cache_enabled              = false      # serve repeated GraphQL reads from [cache] (`extensions.cache`)
+# cache_ttl_secs             = 60
+# parsed_query_cache_entries = 10000
+# query_timeout_ms           = 30000
+# max_concurrent_requests    = 128
+# tenant_header              = ""
+# max_result_rows            = 10000
+# max_result_bytes           = 16777216
+#
+# [[graphql_gateway.tables]]
+# name    = "orders"
+# columns = ["id", "customer_id", "total_cents", "status"]
 
 # [mcp]
-# Vouch separately for hidden read effects and equivalent pooled backend contexts.
+# enabled                    = false
+# listen_address             = "127.0.0.1:9092"
+# backend_host               = "127.0.0.1"
+# backend_port               = 5432
+# backend_user               = "postgres"
+# # backend_password         = "${PGPASSWORD}"
+# # backend_database         = "postgres"
+# read_only                  = true
+# # contract                 = "readonly-analyst"
+# # auth_token               = "${MCP_TOKEN}"
+# use_proxy_auth             = false
+# allow_insecure             = false
+# use_proxy_tls              = false
+# enforce_hba                = true
+# branch_tools_enabled       = false      # expose branch_create / branch_list / branch_switch / branch_drop
+# query_timeout_ms           = 30000
+# max_concurrent_requests    = 128
+# tenant_header              = ""
 # trust_backend_read_effects = false
-# # Result caps for the MCP gateway's query / list_tables / explain tools (defaults shown).
-# # Rows past max_result_rows, or cell bytes past max_result_bytes, are cut and the
-# # tool result is marked truncated (structuredContent.truncated = true).
-# max_result_rows  = 10000
-# max_result_bytes = 16777216
+# max_result_rows            = 10000
+# max_result_bytes           = 16777216
 #
-# # Tool-result cache for query / list_tables (off by default; needs the
-# # query-cache feature). Keyed by (principal, tenant, tool, final SQL), retired by
-# # every write through this proxy and by the TTLs below. Defaults shown.
+# # Tool-result cache for query / list_tables (off by default; needs `query-cache`):
 # tool_cache_enabled                   = false
 # tool_cache_ttl_secs                  = 60
-# tool_cache_catalog_ttl_secs          = 30          # 0 = list_tables not cached
+# tool_cache_catalog_ttl_secs          = 30
 # tool_cache_max_entries               = 10000
-# tool_cache_max_bytes                 = 67108864    # 64 MiB
-# tool_cache_max_entries_per_principal = 1000        # per (principal, tenant)
-# tool_cache_max_bytes_per_principal   = 8388608     # 8 MiB
-# tool_cache_max_entry_bytes           = 1048576     # 1 MiB
+# tool_cache_max_bytes                 = 67108864
+# tool_cache_max_entries_per_principal = 1000
+# tool_cache_max_bytes_per_principal   = 8388608
+# tool_cache_max_entry_bytes           = 1048576
 # tool_cache_max_statement_bytes       = 16384
 #
-# # Agent memory tools: memory_put / get / list / search / delete, rows of
-# # memory_table on the MCP backend owned by (principal, tenant). Off by default;
-# # needs a [[mcp.principals]] entry and a PostgreSQL backend. Defaults shown.
+# # Agent memory tools (`memory_put` / `get` / `list` / `search` / `delete`):
 # memory_enabled               = false
 # memory_table                 = "heliosdb_mcp_memory"
-# memory_auto_create           = false       # false: startup checks the table
-# # memory_backend_user        = "helios_memory"   # default backend_user; give it
-# # memory_backend_password    = "${MCP_MEMORY_PASSWORD}"  # alone the table
+# memory_auto_create           = false
+# # memory_backend_user        = "helios_memory"
+# # memory_backend_password    = "${MCP_MEMORY_PASSWORD}"
 # memory_max_key_bytes         = 256
-# memory_max_value_bytes       = 65536       # 64 KiB of compact JSON
-# memory_max_entries_per_owner = 1000        # live entries per (principal, tenant)
-# memory_default_ttl_secs      = 604800      # 7 days
-# memory_max_ttl_secs          = 2592000     # 30 days
+# memory_max_value_bytes       = 65536
+# memory_max_entries_per_owner = 1000
+# memory_default_ttl_secs      = 604800
+# memory_max_ttl_secs          = 2592000
 # memory_max_tags              = 16
 # memory_max_tag_bytes         = 64
 # memory_list_max_limit        = 100
 #
-# # Per-agent principals (optional, repeatable). The bearer token selects the
-# # principal; holders of the shared auth_token are the one principal "default".
-# # Once any token is configured, an unknown token gets 401.
 # [[mcp.principals]]
-# id    = "etl-agent"            # [A-Za-z0-9_.-]{1,64}, unique; "default" is reserved
-# token = "${MCP_ETL_TOKEN}"     # unique, non-empty; never logged
+# id    = "etl-agent"
+# token = "${MCP_ETL_TOKEN}"
+
+# [[agent_contracts]]
+# id                 = "readonly-analyst"
+# read_only          = true
+# allowed_verbs      = ["SELECT"]
+# allowed_tables     = ["orders", "customers"]
+# denied_tables      = ["credentials"]
+# require_limit      = true
+# max_rows           = 500
+# allow_branch_tools = false
+#
+# [[agent_contracts.require_predicate_on]]
+# table  = "orders"
+# column = "tenant_id"
+
+# =============================================================================
+# EDGE, MIRROR, JOURNAL & BRANCH
+# =============================================================================
+
+# [edge]                                  # feature `edge-proxy`
+# enabled                 = false
+# role                    = "home"        # home | edge
+# home_url                = ""
+# auth_token              = ""
+# allow_insecure_home_url = false
+# default_ttl_secs        = 60
+# max_entries             = 10000
+# max_total_bytes         = 268435456
+# max_edges               = 32
+# liveness_window_secs    = 120
+# subscribe_gc_secs       = 30
+# region                  = ""
+# edge_id                 = ""
+
+# [mirror]
+# enabled           = false
+# sample_rate       = 1.0
+# writes_only       = true
+# queue_size        = 10000
+# backend_host      = "127.0.0.1"
+# backend_port      = 5432
+# backend_user      = "postgres"
+# # backend_password = "${MIRROR_PASSWORD}"
+# # backend_database = "postgres"
+# source_host       = "127.0.0.1"
+# source_port       = 5432
+# source_user       = "postgres"
+# # source_password = "${SOURCE_PASSWORD}"
+# # source_database = "postgres"
+
+# [journal]
+# max_active_transactions     = 50000
+# max_entries_per_transaction = 10000
+# max_bytes_per_transaction   = 67108864
+# max_committed_transactions  = 50000
+# max_committed_bytes         = 268435456
+# max_statement_bytes         = 1048576
+# dir                         = ""        # non-empty path enables durable CRC-checked segments
+# segment_bytes               = 67108864
+# retain_bytes                = 1073741824
+# fsync                       = "interval" # commit | interval | none
+# fsync_interval_ms           = 100
+# writer_queue                = 4096
 
 # =============================================================================
 # BRANCH — branch databases: provisioning (/api/branch) and branch routing

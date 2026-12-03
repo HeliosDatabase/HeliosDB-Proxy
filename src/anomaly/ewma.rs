@@ -84,26 +84,35 @@ impl RateWindow {
         self.buckets[self.head] = self.buckets[self.head].saturating_add(1);
 
         // Need at least window_secs * 0.5 buckets populated AND
-        // non-zero variance in the prior buckets to score.
+        // non-zero variance in the prior buckets to score. Computed in two
+        // stack passes over the ring so the per-query hot path allocates zero
+        // heap memory.
         let n = self.buckets.len();
-        let prior: Vec<u64> = (0..n)
-            .filter(|&i| i != self.head)
-            .map(|i| self.buckets[i])
-            .collect();
-        let prior_sum: u64 = prior.iter().sum();
-        let populated = prior.iter().filter(|&&v| v > 0).count();
+        let prior_len = n - 1;
+        let mut prior_sum: u64 = 0;
+        let mut populated: usize = 0;
+        for (i, &v) in self.buckets.iter().enumerate() {
+            if i == self.head {
+                continue;
+            }
+            prior_sum = prior_sum.saturating_add(v);
+            if v > 0 {
+                populated += 1;
+            }
+        }
         if populated < (n / 2) {
             return None;
         }
-        let mean = prior_sum as f64 / prior.len() as f64;
-        let var = prior
-            .iter()
-            .map(|&v| {
-                let d = v as f64 - mean;
-                d * d
-            })
-            .sum::<f64>()
-            / prior.len() as f64;
+        let mean = prior_sum as f64 / prior_len as f64;
+        let mut var_sum = 0.0f64;
+        for (i, &v) in self.buckets.iter().enumerate() {
+            if i == self.head {
+                continue;
+            }
+            let d = v as f64 - mean;
+            var_sum += d * d;
+        }
+        let var = var_sum / prior_len as f64;
         let std = var.sqrt();
         if std <= 0.0 {
             return None;

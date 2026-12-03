@@ -23,6 +23,8 @@
 # edge-proxy). Requires docker (psql), curl, python3, and PG on 127.0.0.1:25433.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:?usage: edge-proxy-test.sh <proxy-binary>}"
 HOME_CFG="$HERE/proxy-edge-home.toml"
 EDGE_CFG="$HERE/proxy-edge-edge.toml"
@@ -30,7 +32,7 @@ IMG="postgres:18.4-bookworm"
 BUSER=bench; BPASS=benchpass; BDB=benchdb
 TOKEN="edge-e2e-secret"
 
-OUT="${OUT:-/tmp/regress-edge}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then hdb_ensure_private_dir "$OUT"; else OUT="$(hdb_mktemp_dir)"; fi
 HLOG="$OUT/home.log"; ELOG="$OUT/edge.log"
 PASS=0; FAIL=0
 ok(){  PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s %s\n' "$1" "${2:-}"; }
@@ -54,8 +56,9 @@ cleanup(){
   pD -tAc "drop table if exists edge_probe" >/dev/null 2>&1
   [ -n "${EDGEPID:-}" ] && kill "$EDGEPID" 2>/dev/null; wait "${EDGEPID:-}" 2>/dev/null
   [ -n "${HOMEPID:-}" ] && kill "$HOMEPID" 2>/dev/null; wait "${HOMEPID:-}" 2>/dev/null
+  hdb_cleanup_tmp
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # Pre-flight: the proxy binds with SO_REUSEPORT, so a stray proxy left on any of
 # these ports by an earlier run would silently JOIN the load-balancing group —

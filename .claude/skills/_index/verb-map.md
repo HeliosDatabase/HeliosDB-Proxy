@@ -5,35 +5,38 @@ types or thinks. Each row points to the skill that owns the recipe.
 
 If your verb isn't here, start with [`heliosproxy-overview`](../heliosproxy-overview/SKILL.md).
 
-## Lifecycle
+## Lifecycle & Configuration
 
 | Verb / phrase | Skill |
 |---|---|
 | install, build, `cargo install`, system requirements | `heliosproxy-install` |
 | start, run, daemon, `--config`, systemd, foreground | `heliosproxy-start` |
-| configure, `proxy.toml`, feature flags, TLS, nodes block | `heliosproxy-config` |
-| stop, shutdown, drain, SIGTERM | `heliosproxy-shutdown` |
-| reload config | `heliosproxy-shutdown` (drain) + `heliosproxy-start` (re-launch) |
+| configure, `proxy.toml`, `[auth]`, `[cache]`, `[rate_limit]`, `[circuit_breaker]`, `[analytics]`, `[schema_routing]`, `[graphql_gateway]`, `[mcp]` | `heliosproxy-config` |
+| validate config offline, pre-flight, `heliosdb-proxy check` | `heliosproxy-config` |
+| reload config live (`SIGHUP`) | `heliosproxy-config` |
+| stop, shutdown, drain, SIGTERM, SIGUSR2 handoff | `heliosproxy-shutdown` |
 
-## Connectivity & inspection
+## Connectivity, Routing & Inspection
 
 | Verb / phrase | Skill |
 |---|---|
 | connect, psql, asyncpg, jdbc, `SELECT 1` round-trip | `heliosproxy-connect` |
-| route hint, `/*helios:route=primary*/`, force primary | `heliosproxy-connect` |
-| topology, current primary, `/topology`, `/nodes`, `/config` | `heliosproxy-topology` |
+| route hint, `/*helios:route=primary*/`, `route=vector`, causal LSN | `heliosproxy-connect` |
+| explain route, `EXPLAIN (HELIOS)`, `/api/route/explain`, `explain_route` | `heliosproxy-connect` |
+| topology, current primary, `/topology`, `/nodes`, `/config`, `/api/schema_routing` | `heliosproxy-topology` |
 | enable / disable a node | `heliosproxy-topology` |
-| health, `/health`, `/health/ready`, `/health/live`, `/version` | `heliosproxy-health` |
-| metrics, Prometheus, `/metrics`, `/sessions`, `/pools` | `heliosproxy-health` |
+| health, `/health`, `/health/ready`, `/health/live`, `/version`, `/capabilities` | `heliosproxy-health` |
+| metrics, Prometheus, `/metrics`, `/metrics/prometheus`, `/api/stats`, `/sessions`, `/pools` | `heliosproxy-health` |
+| rate limit, circuit breaker, slow queries, N+1 patterns, query intents | `heliosproxy-health` |
 
-## Failure handling
+## Failure handling & Switchover
 
 | Verb / phrase | Skill |
 |---|---|
 | chaos, force unhealthy, fault injection, `/api/chaos` | `heliosproxy-chaos` |
 | restore, reset chaos | `heliosproxy-chaos` |
-| switchover, failover, primary promotion | `heliosproxy-switchover` |
-| read failover log, observe failover | `heliosproxy-switchover` |
+| switchover, hold gate, `/api/switchover`, failover, `[auto_promote]` | `heliosproxy-switchover` |
+| read failover log, observe failover, `/api/promotion` | `heliosproxy-switchover` |
 
 ## Time-travel & shadow
 
@@ -55,8 +58,8 @@ If your verb isn't here, start with [`heliosproxy-overview`](../heliosproxy-over
 
 | Verb / phrase | Skill |
 |---|---|
-| pack, sign, inspect, verify (`helios-plugin` CLI) | `heliosproxy-plugin-pack` |
-| load plugin, drop into `plugins/`, hot-reload | `heliosproxy-plugin-load` |
+| keygen, pack, sign, inspect, verify (`helios-plugin` CLI) | `heliosproxy-plugin-pack` |
+| load plugin, drop into `plugins/`, hot-reload, `/plugins/reload` | `heliosproxy-plugin-load` |
 | trust root, Ed25519 keys, signature verify | `heliosproxy-plugin-pack` |
 | KV, `/admin/kv/<plugin>/<key>`, configure plugin runtime | `heliosproxy-plugin-kv` |
 | which plugin does X, plugin catalog | `heliosproxy-plugin-catalog` |
@@ -66,7 +69,7 @@ If your verb isn't here, start with [`heliosproxy-overview`](../heliosproxy-over
 
 | Verb / phrase | Skill |
 |---|---|
-| edge, geo cache, register edge, invalidate, `/api/edge` | `heliosproxy-edge` |
+| edge, geo cache, register edge, subscribe SSE, invalidate, `/api/edge` | `heliosproxy-edge` |
 
 ## Demos & dev loop
 
@@ -81,23 +84,26 @@ If your verb isn't here, start with [`heliosproxy-overview`](../heliosproxy-over
 |---|---|
 | release, cut version, `cargo publish`, tag-driven | `heliosproxy-release` |
 | Kubernetes, operator, CRD, `HeliosProxy` resource | `heliosproxy-iac` |
-| Terraform, `terraform-provider-HDB-HeliosDB-Proxy` | `heliosproxy-iac` |
-| Pulumi | `heliosproxy-iac` |
+| Terraform, Pulumi | `heliosproxy-iac` |
 
 ## Direct REST endpoint → skill
 
 | Endpoint | Skill |
 |---|---|
-| `GET /health`, `/health/ready`, `/health/live` | `heliosproxy-health` |
-| `GET /version`, `/sessions`, `/pools` | `heliosproxy-health` |
-| `GET /metrics`, `/metrics/prometheus` | `heliosproxy-health` |
+| `GET /health`, `/healthz`, `/health/ready`, `/readyz`, `/health/live`, `/livez` | `heliosproxy-health` |
+| `GET /version`, `/capabilities`, `/sessions`, `/pools`, `/api/stats` | `heliosproxy-health` |
+| `GET /metrics`, `/metrics/prometheus` (`?format=json`) | `heliosproxy-health` |
+| `GET /api/rate_limit`, `GET/POST /api/circuit`, `GET /api/analytics` (+`/slow`, `/patterns`, `/intents`) | `heliosproxy-health` |
+| `GET /api/cache/heatmap`, `GET /api/mcp/cache`, `POST /api/mcp/cache/clear` | `heliosproxy-health` |
 | `GET /topology`, `/nodes`, `/nodes/{addr}`, `/config` | `heliosproxy-topology` |
 | `POST /nodes/{addr}/{enable,disable}` | `heliosproxy-topology` |
+| `GET /api/schema_routing` (+`/tables`, `POST /analyze`, `POST /refresh`) | `heliosproxy-topology` |
 | `GET /api/chaos`, `POST /api/chaos` | `heliosproxy-chaos` |
+| `GET /api/switchover`, `POST /api/switchover`, `GET /api/promotion` | `heliosproxy-switchover` |
 | `POST /api/replay` | `heliosproxy-time-travel` |
 | `POST /api/shadow` | `heliosproxy-shadow-execute` |
 | `GET /anomalies` | `heliosproxy-anomaly` |
-| `GET /plugins` | `heliosproxy-plugin-load` |
+| `GET /plugins`, `/plugins/files`, `POST /plugins/reload` | `heliosproxy-plugin-load` |
 | `PUT/GET/DELETE /admin/kv/<plugin>/<key>` | `heliosproxy-plugin-kv` |
-| `GET /api/edge`, `POST /api/edge/register`, `POST /api/edge/invalidate` | `heliosproxy-edge` |
-| `POST /api/sql` | `heliosproxy-connect` |
+| `GET /api/edge`, `/api/edge/subscribe`, `POST /api/edge/{register,invalidate}` | `heliosproxy-edge` |
+| `POST /api/sql`, `POST /api/route/explain` | `heliosproxy-connect` |

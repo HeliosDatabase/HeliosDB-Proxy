@@ -206,10 +206,13 @@ impl ProxyServer {
         // cycle the backend holds open is paced.
         #[cfg(feature = "rate-limiting")]
         let limited = match continues_cycle {
-            None => Self::rate_limit_check(session, state, config, || false).await,
+            None => {
+                Self::rate_limit_check(session, state, config, || false, |scope| scope.other_cost())
+                    .await
+            }
             Some(cycle) => {
                 if cycle.runs {
-                    Self::rate_limit_pace(session, state, config).await;
+                    Self::rate_limit_pace(session, state, config, |scope| scope.other_cost()).await;
                 }
                 None
             }
@@ -270,6 +273,7 @@ impl ProxyServer {
         #[cfg(feature = "pool-modes")]
         if unknown {
             backend.dirty = true;
+            backend.non_guc_dirty = true;
         }
         let backend_err = match tokio::time::timeout(
             state.limits.backend_write_timeout,
@@ -314,6 +318,13 @@ impl ProxyServer {
             session.reads_pinned.store(true, Ordering::Relaxed);
         }
 
+        #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+        let notes = Self::notes_responses(state);
+        #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+        if notes {
+            Self::response_note_start(session);
+        }
+
         match Self::stream_until_ready_buffered(
             client,
             &mut backend.stream,
@@ -325,8 +336,16 @@ impl ProxyServer {
         .await
         {
             Ok(sent) => {
+                #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+                let note = if notes {
+                    Self::response_note_take(session)
+                } else {
+                    super::policy::ResponseNote::default()
+                };
                 #[cfg(feature = "circuit-breaker")]
-                Self::circuit_record(state, &target, true, "");
+                Self::circuit_record_response(state, &target, &note);
+                #[cfg(all(feature = "query-analytics", not(feature = "circuit-breaker")))]
+                let _ = note;
                 // The edge cache follows the journal's commits; a call
                 // outside a transaction has none.
                 #[cfg(feature = "edge-proxy")]

@@ -12,14 +12,18 @@
 #      PLUGINS_DIR (HeliosDB-Proxy-Plugins checkout, default ./plugins).
 set -u
 cd "$(dirname "$0")/.."
+export HDB_TEST_TMPDIR="${HDB_TEST_TMPDIR:-$HOME/.cache/wt-tmp}"
+# shellcheck source=scripts/lib/temp.sh
+. "$PWD/scripts/lib/temp.sh"
+trap hdb_cleanup_tmp EXIT INT TERM
 STABLE="${STABLE:-stable}"
 MSRV=1.86.0
 LOCK="${LOCK:-${HELIOS_SPRINT:-$HOME/HDB/sprint}/coordination/build.lock}"
 MEM="${MEM:-24G}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target-ci-$STABLE}"
-mkdir -p "$CARGO_TARGET_DIR"
+hdb_ensure_private_dir "$CARGO_TARGET_DIR"
 STATUS="${STATUS:-$CARGO_TARGET_DIR/ci-local.status}"
-LOGS="$CARGO_TARGET_DIR/ci-local-logs"; mkdir -p "$LOGS"
+LOGS="$CARGO_TARGET_DIR/ci-local-logs"; hdb_ensure_private_dir "$LOGS"
 failed=0
 step() { # name cmd...
   local name=$1; shift
@@ -42,7 +46,7 @@ job_test()   { for f in "" ha-tr all-features all-features,postgres-topology; do
                  step "test-${f:-default}" cargo +"$STABLE" test $(features_of "$f"); done; }
 job_msrv()   { step msrv cargo +"$MSRV" check --locked --features msrv-features; }
 job_bench()  { step bench-compile cargo +"$STABLE" bench --features all-features --no-run
-               step gate-comparators bash -c 'python3 scripts/tests/bench_gate_compare_test.py && python3 scripts/tests/bench_gate_confirm_test.py && python3 scripts/tests/compare_usertp_test.py'; }
+               step gate-comparators bash -c 'python3 scripts/tests/bench_gate_compare_test.py && python3 scripts/tests/bench_gate_confirm_test.py && python3 scripts/tests/bench_gate_hot_test.py && python3 scripts/tests/bench_gate_paired_test.py && python3 scripts/tests/compare_usertp_test.py'; }
 # The first-party plugins come from the HeliosDB-Proxy-Plugins repository (CI checks
 # out its default branch into ./plugins); PLUGINS_DIR points at a checkout of it.
 job_plugins() {

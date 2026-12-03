@@ -171,6 +171,16 @@ pub(super) struct ExtBatch<'a> {
     /// it out of band before the batch, and it counts as the batch's held
     /// Parse for the journal and Transaction Replay.
     pub(super) reparked: Option<&'a (bytes::Bytes, bytes::Bytes)>,
+    /// Memoized lexical facts for the session's named prepared statements,
+    /// when available.
+    pub(super) stmt_facts: Option<&'a HashMap<String, Arc<PreparedStmtFacts>>>,
+    /// Memoized lexical facts for the session's active unnamed statement when
+    /// the batch has no unnamed `Parse` of its own.
+    pub(super) unnamed_facts: Option<&'a PreparedStmtFacts>,
+    /// The session's prior cycle's unnamed `Parse` (`plugin_unnamed` or
+    /// `session_unnamed_parse`), so a `Bind` of `""` before any unnamed `Parse`
+    /// in the batch resolves its statement even when `reparked` is unset.
+    pub(super) prior_unnamed: Option<&'a (bytes::Bytes, bytes::Bytes)>,
 }
 
 /// The request a fault interrupted, borrowed so it can be re-executed.
@@ -208,6 +218,8 @@ pub(super) struct TrRecovery<'a> {
 
 /// Why a transaction replay failed.
 pub(super) enum ReplayFailure {
+    /// Waiting for a per-node fair replay permit timed out (`PX-S03`).
+    CapTimeout(crate::node_slots::ReplayTimeout),
     /// The replacement backend's socket failed mid-replay.
     Backend(ProxyError),
     /// A replayed statement was rejected (or re-prepare rejected).
@@ -1216,29 +1228,83 @@ impl ProxyServer {
         if kw(i, "TIME") && kw(i + 1, "ZONE") {
             return Some("timezone".to_string());
         }
+        if kw(i, "XML") && kw(i + 1, "OPTION") {
+            return Some("xmloption".to_string());
+        }
         if let Some((_, name)) = special.iter().find(|(k, _)| kw(i, k)) {
             return Some(name.to_string());
         }
-        // The (possibly dotted) name as written, up to whitespace, `=`, a
-        // comment or a literal.
+        // Parse the (possibly quoted and/or dotted) GUC identifier (`"app"."tenant"`,
+        // `"statement_timeout"`, `app.tenant`) up to `=`, `TO`, `DEFAULT`, `;`,
+        // a comment, or whitespace not bordering `.`.
         let &(at, _, _) = w.get(i)?;
         let tail = &sql[at..];
-        let mut end = tail.len();
-        for (j, c) in tail.char_indices() {
-            if c.is_whitespace()
-                || matches!(c, '=' | ';' | '\'')
-                || tail[j..].starts_with("/*")
-                || tail[j..].starts_with("--")
-            {
-                end = j;
+        let bytes = tail.as_bytes();
+        let mut pos = 0usize;
+        let mut normalized = String::new();
+        loop {
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            if bytes[pos] == b'"' {
+                pos += 1;
+                let mut seg = String::new();
+                let mut closed = false;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'"' {
+                        pos += 1;
+                        if bytes.get(pos) == Some(&b'"') {
+                            seg.push('"');
+                            pos += 1;
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        let ch = tail[pos..].chars().next()?;
+                        seg.push(ch.to_ascii_lowercase());
+                        pos += ch.len_utf8();
+                    }
+                }
+                if !closed || seg.is_empty() {
+                    return None;
+                }
+                normalized.push_str(&seg);
+            } else {
+                let start = pos;
+                while pos < bytes.len() {
+                    let b = bytes[pos];
+                    if b.is_ascii_whitespace()
+                        || matches!(b, b'=' | b';' | b'\'' | b'.' | b'"')
+                        || tail[pos..].starts_with("/*")
+                        || tail[pos..].starts_with("--")
+                    {
+                        break;
+                    }
+                    pos += 1;
+                }
+                let seg = &tail[start..pos];
+                if seg.is_empty() {
+                    return None;
+                }
+                normalized.push_str(&seg.to_ascii_lowercase());
+            }
+            let saved = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if bytes.get(pos) == Some(&b'.') {
+                normalized.push('.');
+                pos += 1;
+            } else {
+                let _ = saved;
                 break;
             }
         }
-        let name = tail[..end]
-            .to_ascii_lowercase()
-            .trim_matches('"')
-            .to_string();
-        (!name.is_empty() && name != "all").then_some(name)
+        (!normalized.is_empty() && normalized != "all").then_some(normalized)
     }
 
     /// Whether a tracked `SET` sets the default isolation level
@@ -1259,6 +1325,37 @@ impl ProxyServer {
         })
     }
 
+    /// Whether a session is blocked from offloading reads to a standby due to
+    /// `SERIALIZABLE` default isolation (either explicit via `SET` or inherited from
+    /// backend startup). CockroachDB handles `SERIALIZABLE` reads natively across nodes.
+    pub(super) fn standby_blocked_by_serializable(session: &ClientSession, tr: &TrSession) -> bool {
+        if session
+            .cockroach_backend
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        tr.serializable_default
+            || (session
+                .startup_serializable
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && !tr.gucs.iter().any(|g| Self::tr_sets_default_isolation(g)))
+    }
+
+    /// Snapshot sensitivity including startup `default_transaction_isolation` when
+    /// not overridden by a session-level `SET`.
+    pub(super) fn tr_session_snapshot_sensitive(
+        session: &ClientSession,
+        sql: &str,
+        gucs: &[String],
+    ) -> bool {
+        Self::tr_snapshot_sensitive(sql, gucs)
+            || (session
+                .startup_snapshot_sensitive
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && !gucs.iter().any(|g| Self::tr_sets_default_isolation(g)))
+    }
+
     /// Whether a `SET` changes the current role or the session
     /// authorization, which PostgreSQL's `RESET ALL` does not reset.
     pub(super) fn tr_is_role_set(sql: &str) -> bool {
@@ -1273,8 +1370,10 @@ impl ProxyServer {
         gucs.iter().any(|g| Self::tr_is_role_set(g))
     }
 
-    /// Apply a `SET` to the committed restore set: replace the variable's
-    /// earlier statement in place, or append it honouring the cap.
+    /// Apply a `SET` to the committed restore set: deduplicate any prior
+    /// statement for the same variable while moving the updated assignment to
+    /// the end so chronological ordering (e.g. `SET ROLE` privilege changes)
+    /// is preserved, or append it honouring the cap (`PX-S01`).
     pub(super) fn tr_apply_set(tr: &mut TrSession, sql: &str, state: &Arc<ServerState>) {
         let name = Self::tr_guc_name(sql);
         if name.as_deref() == Some("session_authorization") {
@@ -1288,11 +1387,31 @@ impl ProxyServer {
                 .iter()
                 .position(|g| Self::tr_guc_name(g).as_deref() == Some(name))
             {
-                tr.gucs[slot] = sql.to_string();
+                tr.gucs.remove(slot);
+                tr.gucs.push(sql.to_string());
                 return;
             }
         }
         Self::tr_push_guc(tr, sql, state);
+    }
+
+    /// Append a deferred `GucOp` inside an open transaction, deduplicating
+    /// repeated `GucOp::Set` of the same variable within the active savepoint
+    /// frame so `ROLLBACK TO savepoint` truncation indices stay exact while
+    /// repeated `SET statement_timeout` calls inside a transaction stay O(1)
+    /// in space (`PX-S01`).
+    pub(super) fn tr_defer_guc_op(tr: &mut TrSession, op: GucOp) {
+        if let GucOp::Set(ref sql) = op {
+            if let Some(name) = Self::tr_guc_name(sql) {
+                let floor = tr.tx_savepoints.last().map_or(0, |&(_, idx)| idx);
+                if let Some(rel) = tr.pending_tx_gucs[floor..].iter().position(|existing| {
+                    matches!(existing, GucOp::Set(prev) if Self::tr_guc_name(prev).as_deref() == Some(name.as_str()))
+                }) {
+                    tr.pending_tx_gucs.remove(floor + rel);
+                }
+            }
+        }
+        tr.pending_tx_gucs.push(op);
     }
 
     /// Apply a `RESET <name>` to the committed restore set. `RESET SESSION
@@ -1312,6 +1431,7 @@ impl ProxyServer {
         crate::protocol::leads_with_keyword(sql, "SET")
             || crate::protocol::leads_with_keyword(sql, "RESET")
             || crate::protocol::leads_with_keyword(sql, "DISCARD")
+            || crate::protocol::leads_with_keyword(sql, "USE")
     }
 
     /// How a statement an extended-protocol cycle binds (or a simple query
@@ -1321,6 +1441,9 @@ impl ProxyServer {
     pub(super) fn tr_bound(sql: &[u8]) -> Bound {
         let head = crate::protocol::skip_leading_comments_bytes(sql);
         let kw = |k: &str| crate::protocol::leads_with_keyword(head, k);
+        if kw("USE") {
+            return Bound::Untracked;
+        }
         let set_like = kw("SET") || kw("RESET") || kw("DISCARD");
         let tx_like = || {
             [
@@ -1469,7 +1592,11 @@ impl ProxyServer {
         } else if kw(0, "DISCARD") {
             kw(1, "ALL")
         } else {
-            kw(0, "SET") && !(kw(1, "LOCAL") || kw(1, "TRANSACTION") || kw(1, "CONSTRAINTS"))
+            kw(0, "SET")
+                && !(kw(1, "LOCAL")
+                    || kw(1, "TRANSACTION")
+                    || kw(1, "CONSTRAINTS")
+                    || kw(1, "CLUSTER"))
         })
     }
 
@@ -1532,6 +1659,169 @@ impl ProxyServer {
             Self::tr_guc_name(core).map(GucOp::Reset)
         } else {
             Some(GucOp::Set(core.to_string()))
+        }
+    }
+
+    /// Whether `sql` (which `stmt_leaves_session_state` marked dirty) leaves
+    /// ONLY tracked session-level GUC state (`SET` / `RESET` / `RESET ALL`)
+    /// alongside session-neutral statements (`D2`).
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn is_pure_tracked_guc_query(sql: &str) -> bool {
+        let t = sql.trim();
+        let core = t.strip_suffix(';').unwrap_or(t).trim_end();
+        let is_guc = |s: &str| {
+            matches!(
+                Self::tr_guc_op(s),
+                Some(GucOp::Set(_) | GucOp::Reset(_) | GucOp::ResetAll)
+            )
+        };
+        if !core.contains(';') {
+            return is_guc(sql);
+        }
+        match crate::replay_sql::split_statements(sql) {
+            Ok(stmts) => {
+                !stmts.is_empty()
+                    && stmts
+                        .iter()
+                        .all(|s| !Self::stmt_leaves_session_state(s) || is_guc(s))
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Synchronize [`ClientSession::guc_snapshot`] with `tr` whenever
+    /// `tr.guc_epoch` or tracking validity changes (`D2` & `[batch]`).
+    #[inline]
+    pub(super) fn sync_session_gucs(
+        tr: &TrSession,
+        session: &ClientSession,
+        last: &mut (u64, bool),
+    ) {
+        let valid = tr.track_gucs && !tr.gucs_unknown && !tr.guc_cap_hit;
+        if *last == (tr.guc_epoch, valid) {
+            return;
+        }
+        *last = (tr.guc_epoch, valid);
+        #[cfg(feature = "pool-modes")]
+        let guc_digest = if valid {
+            super::session::SessionGucSnapshot::digest_of(&tr.gucs)
+        } else {
+            [0; 32]
+        };
+        #[cfg(feature = "pool-modes")]
+        let has_role = valid && Self::tr_sets_role(&tr.gucs);
+        let gucs: Arc<[String]> = if valid && !tr.gucs.is_empty() {
+            Arc::from(tr.gucs.as_slice())
+        } else {
+            Arc::from(&[][..])
+        };
+        *session.guc_snapshot.lock() = super::session::SessionGucSnapshot {
+            #[cfg(feature = "pool-modes")]
+            guc_digest,
+            gucs,
+            #[cfg(feature = "pool-modes")]
+            has_role,
+            valid,
+        };
+    }
+
+    /// Track `SET [SESSION | LOCAL] helios.min_lsn = '...'` and `RESET` /
+    /// `DISCARD ALL` statements on `session` (`D1` / `PX-S02`).
+    pub(super) fn observe_helios_min_lsn_sql(sql: &str, session: &ClientSession) {
+        let bytes = sql.as_bytes();
+        if bytes.len() < 9 {
+            return;
+        }
+        // Fast O(1) leading-keyword reject for ordinary single-statement SQL
+        // (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `BEGIN`, `COMMIT`, `END`)
+        // without scanning the full query body.
+        let trimmed = sql.trim_ascii();
+        let has_multi =
+            memchr::memchr(b';', trimmed.as_bytes()).is_some_and(|pos| pos + 1 < trimmed.len());
+        if !has_multi {
+            let tb = trimmed.as_bytes();
+            if let Some(&b0) = tb.first() {
+                if b0 != b'-' && b0 != b'/' {
+                    let c0 = b0 | 0x20;
+                    if c0 != b's' && c0 != b'r' && c0 != b'd' {
+                        return;
+                    }
+                    if c0 == b's'
+                        && (tb.len() < 4
+                            || !tb[..3].eq_ignore_ascii_case(b"set")
+                            || tb[3].is_ascii_alphanumeric()
+                            || tb[3] == b'_')
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        let mentions_relevant = crate::protocol::contains_ci_bytes(bytes, "helios")
+            || crate::protocol::contains_ci_bytes(bytes, "reset ")
+            || crate::protocol::contains_ci_bytes(bytes, "discard");
+        if !mentions_relevant {
+            return;
+        }
+        let apply_one = |stmt: &str| {
+            let core = crate::protocol::skip_leading_comments(stmt)
+                .trim()
+                .trim_end_matches(';')
+                .trim_end();
+            if core.is_empty() {
+                return;
+            }
+            if matches!(
+                Self::tr_reset_all_op(core),
+                Some(GucOp::ResetAll | GucOp::DiscardAll)
+            ) {
+                session.required_min_lsn.store(0, Ordering::Release);
+                session.explicit_min_lsn.store(false, Ordering::Release);
+                return;
+            }
+            if Self::starts_with_word_ci(core, "RESET")
+                && Self::tr_guc_name(core).as_deref() == Some("helios.min_lsn")
+            {
+                session.required_min_lsn.store(0, Ordering::Release);
+                session.explicit_min_lsn.store(false, Ordering::Release);
+                return;
+            }
+            if !Self::starts_with_word_ci(core, "SET") {
+                return;
+            }
+            let lower = core.to_ascii_lowercase();
+            let Some(pos) = lower.find("helios.min_lsn") else {
+                return;
+            };
+            let rest = core[pos + "helios.min_lsn".len()..].trim_start();
+            let val_part = if let Some(after_eq) = rest.strip_prefix('=') {
+                after_eq.trim()
+            } else if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("to") {
+                rest[2..].trim()
+            } else {
+                return;
+            };
+            if val_part.eq_ignore_ascii_case("default") {
+                session.required_min_lsn.store(0, Ordering::Release);
+                session.explicit_min_lsn.store(false, Ordering::Release);
+                return;
+            }
+            let unquoted = val_part
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .unwrap_or(val_part)
+                .trim();
+            if let Some(lsn) = crate::lsn::parse_lsn(unquoted).filter(|&v| v > 0) {
+                session.required_min_lsn.fetch_max(lsn, Ordering::AcqRel);
+                session.explicit_min_lsn.store(true, Ordering::Release);
+            }
+        };
+        if !sql.contains(';') {
+            apply_one(sql);
+        } else if let Ok(stmts) = crate::replay_sql::split_statements(sql) {
+            for s in stmts {
+                apply_one(s);
+            }
         }
     }
 
@@ -1770,13 +2060,16 @@ impl ProxyServer {
     ) -> bool {
         for op in outcome.ops {
             match op {
-                SettingsOp::Apply(sql) => match Self::tr_guc_op(&sql) {
-                    Some(op) => Self::tr_apply_guc_op(tr, op, state),
-                    // A session-level SET the proxy cannot record.
-                    None => Self::tr_gucs_unknown(tr, session, state),
-                },
+                SettingsOp::Apply(sql) => {
+                    Self::observe_helios_min_lsn_sql(&sql, session);
+                    match Self::tr_guc_op(&sql) {
+                        Some(op) => Self::tr_apply_guc_op(tr, op, state),
+                        // A session-level SET the proxy cannot record.
+                        None => Self::tr_gucs_unknown(tr, session, state),
+                    }
+                }
                 SettingsOp::Defer(sql) => match Self::tr_guc_op(&sql) {
-                    Some(op) => tr.pending_tx_gucs.push(op),
+                    Some(op) => Self::tr_defer_guc_op(tr, op),
                     None => tr.tx_gucs_unknown = true,
                 },
                 SettingsOp::Savepoint(sql) => Self::tr_note_savepoint(
@@ -2057,7 +2350,7 @@ impl ProxyServer {
                     .swap(0, std::sync::atomic::Ordering::Relaxed);
                 logged.result_checksum = (d != 0).then_some(d);
             }
-            if !sql.is_empty() && Self::tr_snapshot_sensitive(sql, &tr.gucs) {
+            if !sql.is_empty() && Self::tr_session_snapshot_sensitive(session, sql, &tr.gucs) {
                 ts.non_replayable = true;
                 ts.statements = Vec::new();
                 ts.replay_bytes = 0;
@@ -2169,6 +2462,7 @@ impl ProxyServer {
             defines,
             unnamed,
             reparked,
+            ..
         } = ext;
         let unnamed = unnamed.or(reparked);
         if !tr.record_tx {
@@ -2759,7 +3053,17 @@ impl ProxyServer {
         // The request's responses now come from two backends (and a replay
         // in between): its tally is not whole.
         session.cycle_counted.store(false, Ordering::Relaxed);
-        let pause = Duration::from_millis(100);
+        // A switchover hold (W05-1): the replacement is chosen once it ends,
+        // so nothing of the session is re-sent to the old primary.
+        if state.switchover.gate.holds_requests() {
+            Self::await_switchover(state, deadline).await;
+        }
+        // `[switchover] standby_redial_ms` between dials, cut short by a
+        // routing publication (after a bounded jitter).
+        let pause = state.switchover.standby_redial;
+        let seed = session.id.as_u128() as u64;
+        let mut attempt: u32 = 0;
+        let mut changes = state.routing.subscribe();
         loop {
             let node = Self::select_primary_until(session, state, config, deadline).await?;
             // Routing can retain another node's socket with an unpublished
@@ -2801,12 +3105,19 @@ impl ProxyServer {
                             "{node} still in hot standby at the recovery deadline"
                         )));
                     }
-                    tokio::time::sleep(pause).await;
+                    Self::routing_pause(state, &mut changes, pause, seed, attempt, deadline).await;
+                    attempt = attempt.saturating_add(1);
                     continue;
                 }
                 Ok(()) => {
                     let bc = conns.get_mut(&node).expect("just ensured");
                     Self::tr_restore_preflight(tr, replays_transaction)?;
+                    #[cfg(feature = "pool-modes")]
+                    let already_synced = !tr.gucs.is_empty()
+                        && bc.applied_guc_digest
+                            == super::session::SessionGucSnapshot::digest_of(&tr.gucs);
+                    #[cfg(not(feature = "pool-modes"))]
+                    let already_synced = false;
                     let (wt, rt, mf) = (
                         state.limits.backend_write_timeout,
                         state.limits.backend_read_timeout,
@@ -2817,6 +3128,9 @@ impl ProxyServer {
                     let mirrored = bc.gucs_synced.is_some();
                     let role = bc.gucs_role;
                     match tokio::time::timeout_at(deadline, async {
+                        if already_synced && !mirrored {
+                            return Ok(tr.gucs.len());
+                        }
                         if mirrored {
                             Self::tr_reset_mirrored(&mut bc.stream, role, wt, rt, mf).await?;
                         }
@@ -2826,9 +3140,7 @@ impl ProxyServer {
                     .unwrap_or_else(|_| Err(expired()))
                     {
                         Ok(n) => {
-                            // Simple Queries reached a socket the session
-                            // kept (a cached one may be reused here).
-                            if mirrored || n > 0 {
+                            if (mirrored || n > 0) && !already_synced {
                                 bc.unnamed_destroyed();
                             }
                             bc.gucs_synced = None;
@@ -2857,9 +3169,6 @@ impl ProxyServer {
                         }
                     }
                 }
-                // A backend that challenges for a credential the proxy does
-                // not hold (pass-through mode) or rejects it is healthy — do
-                // not demote it, and do not wait: fail the recovery now.
                 Err(e @ ProxyError::Auth(_)) => return Err(e),
                 Err(e) => e,
             };
@@ -2870,7 +3179,9 @@ impl ProxyServer {
             if tokio::time::Instant::now() >= deadline {
                 return Err(err);
             }
-            tokio::time::sleep(pause).await;
+            changes.borrow_and_update();
+            Self::routing_pause(state, &mut changes, pause, seed, attempt, deadline).await;
+            attempt = attempt.saturating_add(1);
         }
     }
 
@@ -3425,25 +3736,39 @@ impl ProxyServer {
                     .record(fault_seen.elapsed());
                 if action == TrAction::ReplayThenReexecute {
                     let entries = session.tx_state.read().await.statements.clone();
+                    let tenant = session.with_anomaly_tenant(|t| t.to_string());
                     let replay_started = std::time::Instant::now();
-                    let replayed = tokio::time::timeout_at(
-                        deadline,
-                        Self::tr_replay_transaction(conns, &node, &entries, registry, state),
-                    )
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(ReplayFailure::Backend(ProxyError::Network(
-                            "recovery deadline exceeded during replay".to_string(),
-                        )))
-                    });
+                    let replayed = match state
+                        .node_slots
+                        .acquire_replay(
+                            &node,
+                            &tenant,
+                            deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        )
+                        .await
+                    {
+                        Ok((_replay_permit, _waited)) => tokio::time::timeout_at(
+                            deadline,
+                            Self::tr_replay_transaction(conns, &node, &entries, registry, state),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(ReplayFailure::Backend(ProxyError::Network(
+                                "recovery deadline exceeded during replay".to_string(),
+                            )))
+                        }),
+                        Err(cap_timeout) => Err(ReplayFailure::CapTimeout(cap_timeout)),
+                    };
                     state.latency.tr_replay.record(replay_started.elapsed());
                     // ac858d61400b: a session-level advisory lock the
                     // transaction took is held again by the replacement, even
                     // after a divergence's ROLLBACK, so the session keeps its
                     // tenant permit while it keeps that connection (see
                     // `session_locks_held`). A replacement the replay lost is
-                    // dropped below, and its mark with it.
-                    if session.tenant_budget().is_some_and(|b| b.has_query_cap())
+                    // dropped below, and a replay refused at the cap never ran
+                    // a single statement on `bc`.
+                    if !matches!(replayed, Err(ReplayFailure::CapTimeout(_)))
+                        && session.tenant_budget().is_some_and(|b| b.has_query_cap())
                         && Self::tr_replay_takes_session_lock(&entries, registry)
                     {
                         if let Some(bc) = conns.get_mut(&node) {
@@ -3471,6 +3796,7 @@ impl ProxyServer {
                                 .replay_failures
                                 .fetch_add(1, Ordering::Relaxed);
                             state.latency.record_refusal(match &failure {
+                                ReplayFailure::CapTimeout(_) => ReplayRefusal::Deadline,
                                 ReplayFailure::Statement(_) => ReplayRefusal::Diverged,
                                 ReplayFailure::Backend(_)
                                     if tokio::time::Instant::now() >= deadline =>
@@ -3480,6 +3806,7 @@ impl ProxyServer {
                                 ReplayFailure::Backend(_) => ReplayRefusal::BackendUnavailable,
                             });
                             let detail = match failure {
+                                ReplayFailure::CapTimeout(t) => t.to_string(),
                                 ReplayFailure::Statement(d) => {
                                     // Leave the new backend clean.
                                     if let Some(bc) = conns.get_mut(&node) {
@@ -3520,6 +3847,13 @@ impl ProxyServer {
                     .statements_reexecuted
                     .fetch_add(1, Ordering::Relaxed);
                 *current_node = Some(node.clone());
+                // Any held frames tallied on the dead backend (for example a
+                // `57P01` ErrorResponse buffered under `tr_buffer_small_reads_bytes`
+                // before the socket closed, never shown to the client) died
+                // with that backend: clear the partial response tally while
+                // preserving `cycle_counted` before re-executing on `node`.
+                session.cycle_completions.store(0, Ordering::Relaxed);
+                session.cycle_errored.store(false, Ordering::Relaxed);
                 let mut second: Option<BackendFault> = None;
                 let fwd = ForwardCtx {
                     client,
@@ -3671,5 +4005,204 @@ impl ProxyServer {
         if in_tx {
             tr.tx_aborted = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tr_stage1b_tests {
+    use super::*;
+
+    fn wire(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn cstring(s: &str) -> Vec<u8> {
+        let mut out = s.as_bytes().to_vec();
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn repeated_sets_deduplicate_in_chronological_order_and_normalize_quoted_names() {
+        let mut cfg = ProxyConfig::default();
+        cfg.add_node("127.0.0.1:15432", "primary").unwrap();
+        cfg.limits.tr_max_session_set_statements = 4;
+        let server = ProxyServer::new(cfg).unwrap();
+        let mut tr = TrSession::new(TrMode::Session);
+
+        // Quoted/dotted custom GUC names & XML OPTION normalize identically
+        assert_eq!(
+            ProxyServer::tr_guc_name("SET \"App\".\"Tenant\" = 'acme'").as_deref(),
+            Some("app.tenant")
+        );
+        assert_eq!(
+            ProxyServer::tr_guc_name("SET XML OPTION CONTENT").as_deref(),
+            Some("xmloption")
+        );
+
+        // 1,000 repeated `SET statement_timeout` updates (in varying quote/case forms)
+        // never overflow `tr_max_session_set_statements = 4`.
+        for i in 0..1000 {
+            let sql = if i % 2 == 0 {
+                format!("SET statement_timeout = '{}ms'", i + 1)
+            } else {
+                format!("SET \"statement_timeout\" TO '{}ms'", i + 1)
+            };
+            ProxyServer::tr_apply_set(&mut tr, &sql, &server.state);
+        }
+        assert!(!tr.guc_cap_hit);
+        assert_eq!(tr.gucs, vec!["SET \"statement_timeout\" TO '1000ms'"]);
+
+        // Chronological order preserved on privilege drop:
+        // SET ROLE admin -> SET log_statement = 'all' -> SET ROLE app_user
+        let mut tr2 = TrSession::new(TrMode::Session);
+        ProxyServer::tr_apply_set(&mut tr2, "SET ROLE admin", &server.state);
+        ProxyServer::tr_apply_set(&mut tr2, "SET log_statement = 'all'", &server.state);
+        ProxyServer::tr_apply_set(&mut tr2, "SET ROLE app_user", &server.state);
+        assert_eq!(
+            tr2.gucs,
+            vec![
+                "SET log_statement = 'all'".to_string(),
+                "SET ROLE app_user".to_string(),
+            ]
+        );
+
+        // Savepoint-scoped transaction deduplication preserves exact ROLLBACK TO index
+        let mut tr3 = TrSession::new(TrMode::Session);
+        for i in 0..500 {
+            ProxyServer::tr_defer_guc_op(
+                &mut tr3,
+                GucOp::Set(format!("SET statement_timeout = '{i}ms'")),
+            );
+        }
+        assert_eq!(tr3.pending_tx_gucs.len(), 1);
+        ProxyServer::tr_note_savepoint(&mut tr3, "SAVEPOINT sp1", 16);
+        for i in 500..1000 {
+            ProxyServer::tr_defer_guc_op(
+                &mut tr3,
+                GucOp::Set(format!("SET statement_timeout = '{i}ms'")),
+            );
+        }
+        assert_eq!(tr3.pending_tx_gucs.len(), 2);
+        ProxyServer::tr_note_savepoint(&mut tr3, "ROLLBACK TO SAVEPOINT sp1", 16);
+        assert_eq!(
+            tr3.pending_tx_gucs,
+            vec![GucOp::Set("SET statement_timeout = '499ms'".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn prior_cycle_unnamed_parse_reexecutes_cleanly_on_replacement_backend() {
+        let repl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let repl_addr = repl.local_addr().unwrap().to_string();
+
+        let backend_task = tokio::spawn(async move {
+            let (mut s, _) = repl.accept().await.unwrap();
+            // Startup packet -> AuthOk + RFQ('I')
+            let len = s.read_u32().await.unwrap() as usize;
+            let mut startup = vec![0u8; len - 4];
+            s.read_exact(&mut startup).await.unwrap();
+            s.write_all(&[wire(b'R', &[0; 4]), wire(b'Z', b"I")].concat())
+                .await
+                .unwrap();
+
+            // Expect out-of-band `Parse("", "SELECT 7")` + `Sync` -> `ParseComplete` + `RFQ('I')`
+            let mut head = [0u8; 5];
+            s.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], b'P');
+            let plen = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+            let mut pbody = vec![0u8; plen - 4];
+            s.read_exact(&mut pbody).await.unwrap();
+            let mut sync_head = [0u8; 5];
+            s.read_exact(&mut sync_head).await.unwrap();
+            assert_eq!(sync_head, [b'S', 0, 0, 0, 4]);
+            s.write_all(&[wire(b'1', &[]), wire(b'Z', b"I")].concat())
+                .await
+                .unwrap();
+
+            // Expect re-executed `Bind("", "") + Execute("", 0) + Sync`
+            let mut batch_buf = [0u8; 13 + 10 + 5];
+            s.read_exact(&mut batch_buf).await.unwrap();
+            assert_eq!(batch_buf[0], b'B');
+            s.write_all(&[wire(b'2', &[]), wire(b'C', b"SELECT 1\0"), wire(b'Z', b"I")].concat())
+                .await
+                .unwrap();
+        });
+
+        let mut cfg = ProxyConfig::default();
+        cfg.add_node(&repl_addr, "primary").unwrap();
+        let server = ProxyServer::new(cfg.clone()).unwrap();
+        let session = ClientSession::new_for_test();
+        let mut conns = ConnMap::default();
+        let mut current_node = Some("dead:5432".to_string());
+        let mut tr = TrSession::new(TrMode::Select);
+        let registry = HashMap::new();
+
+        let parse_payload = [cstring(""), cstring("SELECT 7"), vec![0, 0]].concat();
+        let parse_msg = bytes::Bytes::from(wire(b'P', &parse_payload));
+        let parse_sig = bytes::Bytes::copy_from_slice(&parse_payload[1..]);
+        let session_unnamed = (parse_msg, parse_sig);
+
+        let batch = bytes::Bytes::from(
+            [wire(b'B', &[0; 8]), wire(b'E', &[0; 5]), wire(b'S', &[])].concat(),
+        );
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let (accepted, connected) =
+            tokio::join!(client_listener.accept(), TcpStream::connect(client_addr));
+        let (client_sock, mut client_peer) = (accepted.unwrap().0, connected.unwrap());
+        let mut client = ClientStream::Plain(client_sock);
+
+        let res = ProxyServer::tr_handle_fault(
+            TrRecovery {
+                client: &mut client,
+                conns: &mut conns,
+                current_node: &mut current_node,
+                tr: &mut tr,
+                cycle_node: None,
+                registry: &registry,
+                session: &session,
+                state: &server.state,
+                config: &cfg,
+            },
+            BackendFault {
+                node: "dead:5432".to_string(),
+                phase: FaultPhase::NotDelivered,
+                progress: ResponseProgress::default(),
+                kind: None,
+                error: "backend connection closed while the session was idle".to_string(),
+            },
+            InFlight::Extended {
+                ext: ExtBatch {
+                    batch: &batch,
+                    route_sql: None,
+                    wait_ready: true,
+                    defines: &[],
+                    unnamed: None,
+                    reparked: Some(&session_unnamed),
+                    stmt_facts: None,
+                    unnamed_facts: None,
+                    prior_unnamed: None,
+                },
+                reprepare: &[],
+            },
+        )
+        .await
+        .unwrap()
+        .expect("session continues via Reexecute");
+
+        assert_eq!(res.0.as_deref(), Some(repl_addr.as_str()));
+        assert!(tr.fault_resent);
+        drop(client);
+        let mut received = Vec::new();
+        client_peer.read_to_end(&mut received).await.unwrap();
+        assert_eq!(
+            received,
+            [wire(b'2', &[]), wire(b'C', b"SELECT 1\0"), wire(b'Z', b"I"),].concat()
+        );
+        backend_task.await.unwrap();
     }
 }

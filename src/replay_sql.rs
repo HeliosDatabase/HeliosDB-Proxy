@@ -328,6 +328,7 @@ pub(crate) struct Word<'a> {
     pub text: &'a str,
     pub call: bool,
     pub quoted: bool,
+    pub paren_depth: usize,
 }
 
 /// Walk every word of `sql` outside string literals, quoted identifiers,
@@ -366,13 +367,14 @@ pub(crate) fn all_calls_satisfy(
     Ok(true)
 }
 
-fn words_reading(
+pub(crate) fn words_reading(
     sql: &str,
     backslash_escapes: bool,
     mut f: impl FnMut(Word<'_>) -> bool,
 ) -> Result<bool, ()> {
     let b = sql.as_bytes();
     let mut i = 0;
+    let mut paren_depth = 0usize;
     let mut saw_quoted_backslash = false;
     while i < b.len() {
         let start = i;
@@ -420,6 +422,7 @@ fn words_reading(
                 text,
                 call,
                 quoted: false,
+                paren_depth,
             }) {
                 return Ok(saw_quoted_backslash);
             }
@@ -445,6 +448,7 @@ fn words_reading(
                 text: &sql[start..i],
                 call,
                 quoted: true,
+                paren_depth,
             }) {
                 return Ok(saw_quoted_backslash);
             }
@@ -488,6 +492,11 @@ fn words_reading(
                 i += 1;
             }
         } else {
+            match b[i] {
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                _ => {}
+            }
             i += 1;
         }
     }

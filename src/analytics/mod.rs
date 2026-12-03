@@ -10,6 +10,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use arc_swap::ArcSwap;
 use tokio::sync::{mpsc, oneshot};
 
 pub mod config;
@@ -32,7 +33,7 @@ pub use intent::{
     CostAttribution, QueryClassifier, QueryIntent, RagAnalytics, WorkflowTrace, WorkflowTracer,
 };
 pub use metrics::{AnalyticsMetrics, AnalyticsSnapshot, QueryMetricEntry};
-pub use patterns::{NplusOnePattern, PatternAlert, PatternDetector, QueryBurst};
+pub use patterns::{NplusOnePattern, PatternAlert, PatternDetector, PatternKind, QueryBurst};
 pub use slow_log::{SlowQueryEntry, SlowQueryLog, SlowQueryReader};
 pub use statistics::{QueryExecution, QueryStatistics, QueryStats, StatisticsStore};
 
@@ -50,8 +51,8 @@ enum AnalyticsMsg {
 
 /// Main analytics engine
 pub struct QueryAnalytics {
-    /// Configuration
-    config: AnalyticsConfig,
+    /// Live configuration (swapped atomically on SIGHUP reload)
+    config: ArcSwap<AnalyticsConfig>,
 
     /// Query fingerprinter
     fingerprinter: QueryFingerprinter,
@@ -95,9 +96,29 @@ pub struct QueryAnalytics {
 }
 
 impl QueryAnalytics {
-    /// Create new analytics engine
+    /// Create new analytics engine. A slow-query `log_file` that cannot be
+    /// opened is logged and left out; [`QueryAnalytics::try_new`] refuses
+    /// it instead.
     pub fn new(config: AnalyticsConfig) -> Self {
-        let slow_log = SlowQueryLog::new(config.slow_query.clone());
+        match Self::try_new(config.clone()) {
+            Ok(analytics) => analytics,
+            Err(e) => {
+                tracing::warn!(
+                    path = ?config.slow_query.log_file,
+                    error = %e,
+                    "slow-query log file cannot be opened; keeping the log in memory only"
+                );
+                let mut config = config;
+                config.slow_query.log_file = None;
+                Self::try_new(config).expect("no file to open")
+            }
+        }
+    }
+
+    /// Create the engine, opening the slow-query `log_file` (when set) now:
+    /// an error when it cannot be opened.
+    pub fn try_new(config: AnalyticsConfig) -> std::io::Result<Self> {
+        let slow_log = SlowQueryLog::open(config.slow_query.clone(), config.expose_query_text)?;
         let patterns = PatternDetector::new(config.patterns.clone());
         let statistics = StatisticsStore::new(config.max_fingerprints);
         let fingerprinter = QueryFingerprinter::with_cache_limits(
@@ -105,7 +126,7 @@ impl QueryAnalytics {
             config.fingerprint_cache_max_sql_bytes,
         );
 
-        Self {
+        Ok(Self {
             fingerprinter,
             statistics,
             slow_log,
@@ -118,13 +139,37 @@ impl QueryAnalytics {
             dropped: AtomicU64::new(0),
             #[cfg(test)]
             panic_next_ingest: std::sync::atomic::AtomicBool::new(false),
-            config,
-        }
+            config: ArcSwap::from_pointee(config),
+        })
     }
 
     /// Create with default configuration
     pub fn with_defaults() -> Self {
         Self::new(AnalyticsConfig::default())
+    }
+
+    /// Reconfigure live thresholds, sampling, pattern detection, and slow-query
+    /// log settings in place without restarting the consumer. Fails closed
+    /// without mutating the active configuration if a new `slow_query.log_file`
+    /// cannot be opened.
+    pub fn update_config(&self, config: AnalyticsConfig) -> std::io::Result<()> {
+        self.slow_log
+            .update_config(config.slow_query.clone(), config.expose_query_text)?;
+        self.patterns.update_config(config.patterns.clone());
+        self.statistics
+            .set_max_fingerprints(config.max_fingerprints);
+        self.config.store(Arc::new(config));
+        Ok(())
+    }
+
+    /// Whether analytics recording is currently enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.config.load().enabled
+    }
+
+    /// Snapshot of the currently active analytics configuration.
+    pub fn config(&self) -> AnalyticsConfig {
+        (**self.config.load()).clone()
     }
 
     /// Record a query execution.
@@ -140,12 +185,13 @@ impl QueryAnalytics {
     /// With no consumer installed the work is done inline on the caller's
     /// task, byte-for-byte the previous behaviour.
     pub fn record(&self, execution: QueryExecution) {
-        if !self.config.enabled {
+        let cfg = self.config.load();
+        if !cfg.enabled {
             return;
         }
 
         // Apply sampling if configured
-        if self.config.sampling.enabled && !self.should_sample() {
+        if cfg.sampling.enabled && !self.should_sample(&cfg.sampling, &execution) {
             return;
         }
 
@@ -167,11 +213,12 @@ impl QueryAnalytics {
     /// the calling thread even when the background consumer is running. For
     /// tests and callers that must observe the effect immediately.
     pub fn record_now(&self, execution: QueryExecution) {
-        if !self.config.enabled {
+        let cfg = self.config.load();
+        if !cfg.enabled {
             return;
         }
 
-        if self.config.sampling.enabled && !self.should_sample() {
+        if cfg.sampling.enabled && !self.should_sample(&cfg.sampling, &execution) {
             return;
         }
 
@@ -228,14 +275,6 @@ impl QueryAnalytics {
     }
 
     /// [`QueryAnalytics::ingest`] with a panic guard.
-    ///
-    /// The consumer is a SINGLE task shared by every connection: a panic there
-    /// would drop the receiver, so every later `record` would fail its
-    /// `try_send` and analytics would be silently dead for the life of the
-    /// process. Instead a panicking ingest is logged, counted as a dropped
-    /// sample, and the consumer carries on with the next execution. State
-    /// touched by the panicking ingest may be partially updated (the
-    /// `AssertUnwindSafe`), which is strictly better than losing all of it.
     fn ingest_guarded(&self, execution: &QueryExecution) {
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ingest(execution)));
@@ -249,25 +288,8 @@ impl QueryAnalytics {
     }
 
     /// Spawn the single background consumer and install its queue.
-    ///
-    /// Called once at server startup. A second call is a no-op returning
-    /// `None`. The returned handle is aborted by the server at shutdown; the
-    /// task also exits on its own once the engine is dropped (it holds only a
-    /// `Weak`, so it never keeps the engine alive).
-    ///
-    /// Consumers of the shared state (`/api/analytics`, `/anomalies`) read the
-    /// SAME structures as before — they are simply written from the consumer
-    /// task, so a reading endpoint may lag the newest query by the time it
-    /// takes to drain the queue (microseconds while the consumer keeps up).
-    ///
-    /// One semantic consequence: everything the ingest stamps with the current
-    /// time — the slow-query entry timestamp, and the windows
-    /// `PatternDetector` uses for N+1 and burst detection — is now stamped
-    /// when the execution is INGESTED, not when the query completed. Under a
-    /// queue backlog those windows stretch by the backlog delay (the recorded
-    /// query DURATION is measured on the connection task and is unaffected).
     pub fn start_consumer(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
-        let capacity = self.config.queue_capacity.max(1);
+        let capacity = self.config.load().queue_capacity.max(1);
         let (tx, mut rx) = mpsc::channel::<AnalyticsMsg>(capacity);
 
         if self.queue.set(tx).is_err() {
@@ -311,9 +333,13 @@ impl QueryAnalytics {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Check if we should sample this query
-    fn should_sample(&self) -> bool {
-        rand::random::<f64>() < self.config.sampling.rate
+    /// Whether a sampled engine records `execution`: always a slow one
+    /// (`always_sample_slow`) and a failed one (`always_sample_errors`),
+    /// any other with probability `rate`.
+    fn should_sample(&self, sampling: &SamplingConfig, execution: &QueryExecution) -> bool {
+        (sampling.always_sample_errors && execution.error.is_some())
+            || (sampling.always_sample_slow && self.slow_log.is_slow(execution))
+            || rand::random::<f64>() < sampling.rate
     }
 
     /// Get fingerprinter for external use
@@ -326,6 +352,21 @@ impl QueryAnalytics {
         self.statistics.get(fingerprint_hash)
     }
 
+    /// Distinct query fingerprints currently tracked.
+    pub fn fingerprint_count(&self) -> usize {
+        self.statistics.count()
+    }
+
+    /// Sampled queries ingested since start or last reset.
+    pub fn queries_total(&self) -> u64 {
+        self.metrics.total_queries()
+    }
+
+    /// Sampled query errors ingested since start or last reset.
+    pub fn errors_total(&self) -> u64 {
+        self.metrics.total_errors()
+    }
+
     /// Get top queries by a metric
     pub fn top_queries(&self, order_by: OrderBy, limit: usize) -> Vec<QueryStats> {
         self.statistics.top(order_by, limit)
@@ -336,9 +377,44 @@ impl QueryAnalytics {
         self.slow_log.recent(limit)
     }
 
-    /// Get detected patterns
+    /// Every slow query logged since start (not only the ones kept).
+    pub fn slow_query_total(&self) -> u64 {
+        self.slow_log.count()
+    }
+
+    /// Whether slow-query entries keep the statement text as sent.
+    pub fn exposes_query_text(&self) -> bool {
+        self.config.load().expose_query_text
+    }
+
+    /// Get detected patterns, one alert per pattern, most recently seen
+    /// first.
     pub fn get_patterns(&self) -> Vec<PatternAlert> {
         self.patterns.get_alerts()
+    }
+
+    /// Distinct pattern alerts of `kind` raised since start.
+    pub fn pattern_alerts_total(&self, kind: PatternKind) -> u64 {
+        self.patterns.alerts_created(kind)
+    }
+
+    /// Every intent's statistics, zero for an intent not seen yet.
+    pub fn intent_stats(&self) -> Vec<(QueryIntent, IntentStats)> {
+        let seen = self.metrics.by_intent();
+        QueryIntent::ALL
+            .iter()
+            .map(|intent| {
+                (
+                    *intent,
+                    seen.get(intent).cloned().unwrap_or(IntentStats {
+                        calls: 0,
+                        total_time_ms: 0,
+                        avg_time_ms: 0.0,
+                        cache_hit_ratio: 0.0,
+                    }),
+                )
+            })
+            .collect()
     }
 
     /// Get metrics snapshot
@@ -481,9 +557,6 @@ mod tests {
         }
     }
 
-    /// With the background consumer running, `record` must return without
-    /// doing the work, and `flush` must make every queued execution visible
-    /// in exactly the same shared state the admin endpoints read.
     #[tokio::test]
     async fn test_async_consumer_ingests_queued_executions() {
         let analytics = Arc::new(QueryAnalytics::with_defaults());
@@ -504,7 +577,6 @@ mod tests {
         handle.abort();
     }
 
-    /// A second `start_consumer` must not install a second queue.
     #[tokio::test]
     async fn test_start_consumer_is_idempotent() {
         let analytics = Arc::new(QueryAnalytics::with_defaults());
@@ -514,9 +586,6 @@ mod tests {
         first.unwrap().abort();
     }
 
-    /// A full queue must DROP the record (never block the relay) and count it.
-    /// Runs on the single-threaded test runtime and never awaits, so the
-    /// consumer cannot drain between `record` calls.
     #[tokio::test]
     async fn test_record_drops_when_queue_full() {
         let config = AnalyticsConfig::builder().queue_capacity(1).build();
@@ -534,8 +603,6 @@ mod tests {
         handle.abort();
     }
 
-    /// `record_now` bypasses the queue: the effect is visible immediately even
-    /// while the consumer is installed.
     #[tokio::test]
     async fn test_record_now_is_synchronous() {
         let analytics = Arc::new(QueryAnalytics::with_defaults());
@@ -549,7 +616,6 @@ mod tests {
         handle.abort();
     }
 
-    /// Without a consumer, `flush` must return immediately rather than hang.
     #[tokio::test]
     async fn test_flush_without_consumer_is_noop() {
         let analytics = QueryAnalytics::with_defaults();
@@ -558,20 +624,11 @@ mod tests {
         assert_eq!(analytics.top_queries(OrderBy::Calls, 10).len(), 1);
     }
 
-    /// Regression: a statement whose Unicode lowercase is LONGER than the
-    /// original (U+0130 folds to two chars / three bytes) used to make the
-    /// fingerprinter slice the original statement with an offset taken from
-    /// the folded copy — an out-of-range / mid-char slice panic. On the shared
-    /// consumer that panic killed the task and silently disabled analytics
-    /// process-wide. It must now ingest cleanly, and later records must still
-    /// be ingested.
     #[tokio::test]
     async fn test_consumer_survives_length_changing_unicode() {
         let analytics = Arc::new(QueryAnalytics::with_defaults());
         let handle = analytics.start_consumer().unwrap();
 
-        // 14 bytes; 15 lowercased, and `find("from") + 4 == 15` — the exact
-        // input that panicked "byte index 15 is out of range".
         analytics.record(exec("SELECT \u{130} from", "s1"));
         analytics.flush().await;
         analytics.record(exec("SELECT * FROM users WHERE id = 1", "s1"));
@@ -586,10 +643,6 @@ mod tests {
         handle.abort();
     }
 
-    /// Defence in depth for the above: even if some future ingest panics, the
-    /// single shared consumer must survive it — counting the sample as dropped
-    /// and continuing — instead of dropping the receiver and killing analytics
-    /// for the life of the process.
     #[tokio::test]
     async fn test_consumer_survives_panicking_ingest() {
         let analytics = Arc::new(QueryAnalytics::with_defaults());
@@ -618,9 +671,6 @@ mod tests {
         handle.abort();
     }
 
-    /// The ingest path takes exactly ONE case conversion and shares it: the
-    /// intent it records must equal what `QueryClassifier::classify` would
-    /// have produced from the raw statement.
     #[test]
     fn test_ingest_classifies_from_the_shared_lowercase_copy() {
         let analytics = QueryAnalytics::with_defaults();
@@ -642,6 +692,110 @@ mod tests {
         }
 
         assert_eq!(analytics.top_queries(OrderBy::Calls, 10).len(), 5);
+    }
+
+    /// A failed execution is counted as an error in every view.
+    #[test]
+    fn sql_errors_are_counted() {
+        let analytics = QueryAnalytics::with_defaults();
+        analytics.record_now(exec("SELECT * FROM t WHERE id = 1", "s1"));
+        let mut failed = exec("SELECT * FROM t WHERE id = 2", "s1");
+        failed.error = Some("SQLSTATE 42P01".to_string());
+        analytics.record_now(failed);
+        let top = analytics.top_queries(OrderBy::Errors, 10);
+        assert_eq!(top[0].calls, 2);
+        assert_eq!(top[0].errors, 1);
+        assert_eq!(analytics.get_metrics().total_errors, 1);
+    }
+
+    /// Sampling keeps slow and failed executions even at rate 0.
+    #[test]
+    fn sampling_always_keeps_slow_and_failed_executions() {
+        let config = AnalyticsConfig::builder()
+            .sampling(SamplingConfig {
+                enabled: true,
+                rate: 0.0,
+                always_sample_slow: true,
+                always_sample_errors: true,
+            })
+            .slow_query(SlowQueryConfig::default().with_threshold_ms(100))
+            .build();
+        let analytics = QueryAnalytics::new(config.clone());
+        analytics.record_now(exec("SELECT 1", "s"));
+        let mut slow = exec("SELECT 2", "s");
+        slow.duration = Duration::from_millis(150);
+        analytics.record_now(slow);
+        let mut failed = exec("SELECT 3", "s");
+        failed.error = Some("SQLSTATE 57014".to_string());
+        analytics.record_now(failed);
+        assert_eq!(analytics.get_metrics().total_queries, 2);
+        assert_eq!(analytics.slow_query_total(), 1);
+
+        let mut strict_cfg = config;
+        strict_cfg.sampling.always_sample_slow = false;
+        strict_cfg.sampling.always_sample_errors = false;
+        let strict = QueryAnalytics::new(strict_cfg);
+        let mut failed = exec("SELECT 3", "s");
+        failed.error = Some("SQLSTATE 57014".to_string());
+        strict.record_now(failed);
+        assert_eq!(strict.get_metrics().total_queries, 0);
+    }
+
+    /// Every intent is reported, zero when unseen.
+    #[test]
+    fn every_intent_is_reported() {
+        let analytics = QueryAnalytics::with_defaults();
+        analytics.record_now(exec("INSERT INTO t VALUES (1)", "s"));
+        let stats = analytics.intent_stats();
+        assert_eq!(stats.len(), 10);
+        let calls = |i: QueryIntent| stats.iter().find(|(x, _)| *x == i).unwrap().1.calls;
+        assert_eq!(calls(QueryIntent::Storage), 1);
+        assert_eq!(calls(QueryIntent::Retrieval), 0);
+    }
+
+    /// A `log_file` that cannot be opened is refused by `try_new`.
+    #[test]
+    fn an_unopenable_log_file_is_refused() {
+        let dir = crate::test_tmp::tempdir();
+        let config = AnalyticsConfig::builder()
+            .slow_query(
+                SlowQueryConfig::default()
+                    .with_log_file(dir.path().join("missing").join("slow.log")),
+            )
+            .build();
+        assert!(QueryAnalytics::try_new(config.clone()).is_err());
+        // The lenient constructor keeps the log in memory.
+        let lenient = QueryAnalytics::new(config);
+        assert_eq!(lenient.slow_query_total(), 0);
+    }
+
+    /// Live `update_config` updates slow-query thresholds, query text exposure,
+    /// and sampling without restarting.
+    #[test]
+    fn live_update_config_applies_immediately() {
+        let analytics = QueryAnalytics::new(
+            AnalyticsConfig::builder()
+                .slow_query(SlowQueryConfig::default().with_threshold_ms(500))
+                .expose_query_text(false)
+                .build(),
+        );
+        let mut q = exec("SELECT * FROM secrets WHERE token = 'abc'", "s1");
+        q.duration = Duration::from_millis(50);
+        analytics.record_now(q.clone());
+        assert_eq!(analytics.slow_query_total(), 0);
+
+        analytics
+            .update_config(
+                AnalyticsConfig::builder()
+                    .slow_query(SlowQueryConfig::default().with_threshold_ms(10))
+                    .expose_query_text(true)
+                    .build(),
+            )
+            .unwrap();
+        analytics.record_now(q);
+        assert_eq!(analytics.slow_query_total(), 1);
+        assert!(analytics.exposes_query_text());
+        assert!(analytics.slow_queries(1)[0].query.contains("abc"));
     }
 
     #[test]

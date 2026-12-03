@@ -3,10 +3,12 @@
 
 Run: python3 scripts/tests/bench_gate_confirm_test.py
 """
+import contextlib
 import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,26 @@ SCRIPT = HERE.parent / "bench-gate-confirm.py"
 spec = importlib.util.spec_from_file_location("confirm", SCRIPT)
 confirm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(confirm)
+
+
+@contextlib.contextmanager
+def _private_tempdir():
+    os.umask(0o077)
+    for var, suffix in (("HDB_TEST_TMPDIR", None), ("XDG_RUNTIME_DIR", "t")):
+        raw = os.environ.get(var, "").strip()
+        if raw and raw not in ("/tmp", "/dev/shm") and not raw.startswith(("/tmp/", "/dev/shm/")):
+            base = pathlib.Path(raw) / suffix if suffix else pathlib.Path(raw)
+            break
+    else:
+        base = pathlib.Path.home() / ".cache" / "wt-tmp"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="w-", dir=str(base)))
+    os.chmod(tmp, 0o700)
+    try:
+        yield tmp
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def case(name, delta, separated, executable="code-changed"):
@@ -147,8 +169,7 @@ class Cli(unittest.TestCase):
         return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True)
 
     def test_cases_regex_and_verdict_files(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = pathlib.Path(tmp)
+        with _private_tempdir() as tmp:
             (tmp / "cases.tsv").write_text("pooling\tpool/create/10\npooling\tpool/create/100\n"
                                            "cache\tcache/l2/x(1)\n")
             (tmp / "ids.txt").write_text("pool/create/10\ncache/l2/x(1)\n")

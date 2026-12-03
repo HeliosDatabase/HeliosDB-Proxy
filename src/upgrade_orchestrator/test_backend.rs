@@ -19,6 +19,11 @@ use crate::backend::{tls::default_client_config, BackendConfig, TlsMode};
 pub(crate) enum Reply {
     /// One text column named `v`; `None` cells are NULL.
     Rows(Vec<Option<String>>),
+    /// Multi-column text table; each inner vec has `columns.len()` cells.
+    Table {
+        columns: Vec<&'static str>,
+        rows: Vec<Vec<Option<String>>>,
+    },
     /// No rows, just this command tag.
     Command(&'static str),
     /// An ErrorResponse with this message.
@@ -103,25 +108,36 @@ fn reply_bytes(reply: Reply) -> Vec<u8> {
     let mut out = Vec::new();
     match reply {
         Reply::Rows(rows) => {
+            return reply_bytes(Reply::Table {
+                columns: vec!["v"],
+                rows: rows.into_iter().map(|c| vec![c]).collect(),
+            });
+        }
+        Reply::Table { columns, rows } => {
             let mut desc = Vec::new();
-            desc.extend_from_slice(&1u16.to_be_bytes());
-            desc.extend_from_slice(b"v\0");
-            desc.extend_from_slice(&0u32.to_be_bytes());
-            desc.extend_from_slice(&0u16.to_be_bytes());
-            desc.extend_from_slice(&25u32.to_be_bytes());
-            desc.extend_from_slice(&(-1i16).to_be_bytes());
-            desc.extend_from_slice(&(-1i32).to_be_bytes());
-            desc.extend_from_slice(&0u16.to_be_bytes());
+            desc.extend_from_slice(&(columns.len() as u16).to_be_bytes());
+            for col in &columns {
+                desc.extend_from_slice(col.as_bytes());
+                desc.push(0);
+                desc.extend_from_slice(&0u32.to_be_bytes());
+                desc.extend_from_slice(&0u16.to_be_bytes());
+                desc.extend_from_slice(&25u32.to_be_bytes());
+                desc.extend_from_slice(&(-1i16).to_be_bytes());
+                desc.extend_from_slice(&(-1i32).to_be_bytes());
+                desc.extend_from_slice(&0u16.to_be_bytes());
+            }
             out.extend_from_slice(&frame(b'T', &desc));
             let n = rows.len();
-            for cell in rows {
-                let mut row = 1u16.to_be_bytes().to_vec();
-                match cell {
-                    Some(v) => {
-                        row.extend_from_slice(&(v.len() as i32).to_be_bytes());
-                        row.extend_from_slice(v.as_bytes());
+            for cells in rows {
+                let mut row = (cells.len() as u16).to_be_bytes().to_vec();
+                for cell in cells {
+                    match cell {
+                        Some(v) => {
+                            row.extend_from_slice(&(v.len() as i32).to_be_bytes());
+                            row.extend_from_slice(v.as_bytes());
+                        }
+                        None => row.extend_from_slice(&(-1i32).to_be_bytes()),
                     }
-                    None => row.extend_from_slice(&(-1i32).to_be_bytes()),
                 }
                 out.extend_from_slice(&frame(b'D', &row));
             }

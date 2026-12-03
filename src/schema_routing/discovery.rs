@@ -35,6 +35,10 @@ pub struct DiscoveryConfig {
     pub infer_access_patterns: bool,
     /// Sample table statistics for temperature inference
     pub sample_statistics: bool,
+    /// Infer data temperature from statistics
+    pub infer_temperature: bool,
+    /// Maximum number of tables read in one discovery pass
+    pub max_tables: usize,
 }
 
 impl Default for DiscoveryConfig {
@@ -49,6 +53,8 @@ impl Default for DiscoveryConfig {
             discover_indexes: true,
             infer_access_patterns: true,
             sample_statistics: true,
+            infer_temperature: true,
+            max_tables: 10_000,
         }
     }
 }
@@ -269,6 +275,138 @@ impl SchemaDiscovery {
     /// Forget the last refresh time
     pub async fn clear_cache(&self) {
         *self.last_refresh.write().await = None;
+    }
+
+    /// Read a consistent [`crate::catalog::CatalogSnapshot`] from `backend`
+    /// using the unified `src/catalog/` snapshot service.
+    pub async fn discover_catalog_with(
+        &self,
+        backend: &crate::backend::BackendConfig,
+    ) -> Result<crate::catalog::CatalogSnapshot, crate::catalog::CatalogError> {
+        let mut client = crate::backend::BackendClient::connect(backend).await?;
+        let snapshot = crate::catalog::discover_catalog(
+            &mut client,
+            crate::catalog::CatalogScope::Schemas(&self.config.schemas),
+            crate::catalog::RelationKinds::Stored,
+            crate::catalog::CatalogParts {
+                columns: true,
+                indexes: self.config.discover_indexes,
+                foreign_keys: self.config.discover_relationships,
+            },
+            self.config.max_tables.max(1),
+        )
+        .await;
+        let _ = client.close().await;
+        let mut snapshot = snapshot?;
+        if !self.config.exclude_tables.is_empty() {
+            snapshot.tables.retain(|t| {
+                let qualified = format!("{}.{}", t.schema, t.name);
+                !self.config.exclude_tables.iter().any(|ex| {
+                    ex.eq_ignore_ascii_case(&t.name) || ex.eq_ignore_ascii_case(&qualified)
+                })
+            });
+        }
+        *self.last_refresh.write().await = Some(std::time::Instant::now());
+        Ok(snapshot)
+    }
+
+    /// Discover [`TableSchema`] entries from `backend` via [`Self::discover_catalog_with`].
+    pub async fn discover_with(
+        &self,
+        backend: &crate::backend::BackendConfig,
+    ) -> Result<Vec<TableSchema>, DiscoveryError> {
+        let snapshot = self
+            .discover_catalog_with(backend)
+            .await
+            .map_err(|e| match e {
+                crate::catalog::CatalogError::Backend(crate::backend::BackendError::Io(err)) => {
+                    DiscoveryError::ConnectionError(err.to_string())
+                }
+                crate::catalog::CatalogError::Backend(other) => {
+                    DiscoveryError::QueryError(other.to_string())
+                }
+                other => DiscoveryError::QueryError(other.to_string()),
+            })?;
+        Ok(snapshot
+            .tables
+            .into_iter()
+            .map(|meta| self.table_schema_from_meta(meta))
+            .collect())
+    }
+
+    fn table_schema_from_meta(&self, meta: crate::catalog::TableMeta) -> TableSchema {
+        use super::registry::{ColumnSchema, StorageType};
+        let indexed_cols: std::collections::HashSet<&str> = meta
+            .indexes
+            .iter()
+            .flat_map(|i| i.columns.iter().map(String::as_str))
+            .collect();
+        let has_vec = meta.has_vectors();
+        let primary_key = meta.primary_key();
+        let stats = TableStatistics {
+            table_name: meta.name.clone(),
+            row_count: meta.rows,
+            size_bytes: 0,
+            index_size_bytes: 0,
+            seq_scan_count: meta.seq_scans,
+            idx_scan_count: meta.idx_scans,
+            n_tup_ins: meta.writes,
+            n_tup_upd: 0,
+            n_tup_del: 0,
+            last_vacuum: None,
+            last_analyze: None,
+        };
+        let access_pattern = if self.config.infer_access_patterns {
+            self.infer_access_pattern(&stats)
+        } else {
+            AccessPattern::Mixed
+        };
+        let temperature = if self.config.infer_temperature {
+            self.infer_temperature(&stats)
+        } else {
+            DataTemperature::Warm
+        };
+        let workload = if has_vec {
+            WorkloadType::Vector
+        } else if self.config.infer_access_patterns {
+            self.infer_workload(&stats)
+        } else {
+            WorkloadType::Mixed
+        };
+        let columns = meta
+            .columns
+            .into_iter()
+            .map(|c| {
+                let is_indexed = c.primary_key || indexed_cols.contains(c.name.as_str());
+                let storage_type = if crate::catalog::is_vector_type(&c.data_type) {
+                    StorageType::Vector
+                } else {
+                    StorageType::Row
+                };
+                ColumnSchema {
+                    name: c.name,
+                    data_type: c.data_type,
+                    nullable: !c.not_null,
+                    is_primary_key: c.primary_key,
+                    is_indexed,
+                    storage_type,
+                }
+            })
+            .collect();
+        TableSchema {
+            name: meta.name,
+            schema: Some(meta.schema),
+            columns,
+            access_pattern,
+            temperature,
+            workload,
+            primary_key,
+            shard_key: None,
+            partition_key: None,
+            preferred_nodes: Vec::new(),
+            estimated_rows: meta.rows,
+            avg_row_size: 0,
+        }
     }
 }
 

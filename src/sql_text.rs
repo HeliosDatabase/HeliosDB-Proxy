@@ -61,7 +61,12 @@ use crate::sql_lex::{has_comment_marker, is_space, run, Piece, Pieces};
 use crate::sql_lex::{lead, statement_start, Lead, Stripped};
 pub(crate) use crate::sql_relations::char_before;
 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-pub(crate) use crate::sql_relations::{table_matches, table_names};
+pub(crate) use crate::sql_relations::table_matches;
+#[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+pub(crate) use read_relations::{
+    dependency_name, for_each_read_relation, outer_calls_allowlisted, read_spellings,
+    read_table_pattern, relation_dependency, ReadSpellings, READ_TABLE_PATTERN,
+};
 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
 use std::borrow::Cow;
 
@@ -324,6 +329,7 @@ impl TableSpot {
     /// Whether the table extraction, or sqlparser, may read a table name
     /// here: a read with a quoted literal here is not cached
     /// ([`uncacheable_text`]).
+    #[inline(always)]
     fn reads_name(self) -> bool {
         matches!(self, Self::Name(_) | Self::Part(_))
     }
@@ -350,6 +356,7 @@ impl TableSpot {
     /// The spot after `piece`. Whitespace and comments keep it; a Unicode
     /// space inside a [`Piece::Text`] separates its words, as it does for
     /// HeliosDB-Nano, HeliosDB-Lite and the extraction's pattern.
+    #[inline(always)]
     fn after(self, piece: Piece<'_>) -> Self {
         match piece {
             Piece::Space(_) | Piece::Comment(_) => self,
@@ -370,7 +377,14 @@ impl TableSpot {
     /// a word HeliosDB-Lite may read as a keyword ([`may_read_as_keyword`]).
     /// Each word of a text holding a Unicode space is checked against its
     /// own spot.
+    #[inline(always)]
     fn after_write_text(self, text: &str) -> Option<Self> {
+        if self == Self::Elsewhere && text.len() == 1 {
+            let b = text.as_bytes()[0];
+            if b < 0x80 && !ident_start(b) && !b.is_ascii_digit() {
+                return Some(Self::Elsewhere);
+            }
+        }
         if text.is_ascii() {
             return (!(self.names_table() && unreadable_name(text))).then(|| self.after_word(text));
         }
@@ -390,6 +404,7 @@ impl TableSpot {
     /// The spot after the word, operator or punctuation `word`. Only a word
     /// is compared with the keywords: the punctuation of a long `VALUES`
     /// list costs a byte test or two.
+    #[inline(always)]
     fn after_word(self, word: &str) -> Self {
         if !word.bytes().next().is_some_and(ident_start) {
             return match (self, word) {
@@ -651,7 +666,20 @@ pub enum UncacheableText {
 /// pass of the lexer (none without a quote, a dollar quote or a comment
 /// marker), or `None`.
 pub fn uncacheable_text(sql: &str) -> Option<UncacheableText> {
-    if !may_hold_rest(sql.as_bytes()) {
+    let bytes = sql.as_bytes();
+    if !may_hold_rest(bytes) {
+        return None;
+    }
+    if memchr::memchr2(b'\'', b'$', bytes).is_none() {
+        for (_, piece) in Pieces::new(sql) {
+            match piece {
+                Piece::Comment(text) if holds_time_travel_words(text) => {
+                    return Some(UncacheableText::TimeTravelComment)
+                }
+                Piece::Rest(_) => return Some(UncacheableText::AmbiguousText),
+                _ => {}
+            }
+        }
         return None;
     }
     let mut spot = TableSpot::Elsewhere;
@@ -669,6 +697,24 @@ pub fn uncacheable_text(sql: &str) -> Option<UncacheableText> {
         spot = spot.after(piece);
     }
     None
+}
+
+/// Whether `sql` names a relation by a quoted identifier (`FROM "Orders"`,
+/// `JOIN app."kv"`) where the table extraction reads a table name.
+#[cfg(any(feature = "query-cache", test))]
+#[cfg(feature = "query-cache")]
+pub(crate) fn quoted_relation(sql: &str) -> bool {
+    if memchr::memchr(b'"', sql.as_bytes()).is_none() {
+        return false;
+    }
+    let mut spot = TableSpot::Elsewhere;
+    for (_, piece) in Pieces::new(sql) {
+        if matches!(piece, Piece::Ident(_)) && spot.reads_name() {
+            return true;
+        }
+        spot = spot.after(piece);
+    }
+    false
 }
 
 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
@@ -939,6 +985,1270 @@ pub(crate) fn skipped_target(keyword: &str, table: &str) -> bool {
             .any(|word| table.eq_ignore_ascii_case(word))
 }
 
+/// Read-side relation extraction, CTE detection, outer-query function
+/// allowlisting, and dependency-resolver spelling normalization shared by the
+/// query cache and edge cache.
+#[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+mod read_relations {
+    use super::{Cow, Piece, Pieces};
+    use crate::sql_relations::{table_match_spans, SUBQUERY_WORDS};
+
+    pub(crate) use crate::catalog::dependency_name;
+
+    const RELATION_PART: &str =
+        r#"(?:"(?:[^"]|"")+"|(?:[a-zA-Z_]|[^\x00-\x7F\s])(?:[a-zA-Z0-9_$]|[^\x00-\x7F\s])*)"#;
+
+    pub(crate) const READ_TABLE_KEYWORDS: &str = r"FROM|JOIN|INTO|UPDATE|TABLE|INSERT(?:\s+OR\s+[a-zA-Z_]+|\s+REPLACE)?(?:\s+OVERWRITE)?(?:\s+INTO)?(?:\s+TABLE)?";
+
+    pub(crate) fn read_table_pattern(keywords: &str) -> regex::Regex {
+        regex::Regex::new(&format!(
+            r"(?i)({keywords})[\s(]+(?:ONLY(?:\s+|\s*\(\s*))?({RELATION_PART}(?:\s*\.\s*{RELATION_PART}){{0,2}})"
+        ))
+        .expect("the read table pattern compiles")
+    }
+
+    pub(crate) static READ_TABLE_PATTERN: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| read_table_pattern(READ_TABLE_KEYWORDS));
+
+    const FROM_LIST_ENDS: &[&str] = &[
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "WINDOW",
+        "ORDER",
+        "LIMIT",
+        "OFFSET",
+        "FETCH",
+        "FOR",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "RETURNING",
+        "INTO",
+    ];
+
+    /// Expression keywords/functions whose parenthesized argument list uses
+    /// `FROM <expr>` as value-expression syntax rather than a relation clause.
+    const EXPRESSION_FROM_CALLS: &[&str] = &[
+        "BTRIM",
+        "EXTRACT",
+        "LTRIM",
+        "OVERLAY",
+        "POSITION",
+        "RTRIM",
+        "SUBSTRING",
+        "TRIM",
+        "XMLATTRIBUTES",
+        "XMLELEMENT",
+        "XMLFOREST",
+        "XMLPARSE",
+        "XMLROOT",
+        "XMLSERIALIZE",
+    ];
+
+    /// Strictly deterministic built-in SQL / PostgreSQL / pgvector functions
+    /// sorted in ASCII byte order for binary search. Clock, random, sequence,
+    /// session-GUC, privilege, and catalog-probing functions are excluded.
+    const PURE_IMMUTABLE_BUILTINS: &[&str] = &[
+        "abbrev",
+        "abs",
+        "acos",
+        "acosd",
+        "acosh",
+        "any_value",
+        "array_agg",
+        "array_append",
+        "array_cat",
+        "array_dims",
+        "array_fill",
+        "array_length",
+        "array_lower",
+        "array_ndims",
+        "array_position",
+        "array_positions",
+        "array_prepend",
+        "array_remove",
+        "array_replace",
+        "array_to_json",
+        "array_to_string",
+        "array_upper",
+        "ascii",
+        "asin",
+        "asind",
+        "asinh",
+        "atan",
+        "atan2",
+        "atan2d",
+        "atand",
+        "atanh",
+        "avg",
+        "binary_quantize",
+        "bit_and",
+        "bit_count",
+        "bit_length",
+        "bit_or",
+        "bit_xor",
+        "bool_and",
+        "bool_or",
+        "broadcast",
+        "btrim",
+        "cardinality",
+        "cbrt",
+        "ceil",
+        "ceiling",
+        "char_length",
+        "character_length",
+        "chr",
+        "coalesce",
+        "concat",
+        "concat_ws",
+        "convert",
+        "convert_from",
+        "convert_to",
+        "corr",
+        "cos",
+        "cosd",
+        "cosh",
+        "cosine_distance",
+        "cot",
+        "cotd",
+        "count",
+        "covar_pop",
+        "covar_samp",
+        "cume_dist",
+        "date_bin",
+        "date_part",
+        "date_trunc",
+        "decode",
+        "degrees",
+        "dense_rank",
+        "div",
+        "encode",
+        "erf",
+        "erfc",
+        "every",
+        "exp",
+        "extract",
+        "factorial",
+        "family",
+        "first_value",
+        "floor",
+        "format",
+        "gcd",
+        "generate_series",
+        "generate_subscripts",
+        "get_bit",
+        "get_byte",
+        "greatest",
+        "hamming_distance",
+        "host",
+        "hostmask",
+        "initcap",
+        "inner_product",
+        "isempty",
+        "isfinite",
+        "jaccard_distance",
+        "json_agg",
+        "json_array_elements",
+        "json_array_elements_text",
+        "json_array_length",
+        "json_build_array",
+        "json_build_object",
+        "json_each",
+        "json_each_text",
+        "json_extract_path",
+        "json_extract_path_text",
+        "json_object",
+        "json_object_agg",
+        "json_object_keys",
+        "json_populate_record",
+        "json_populate_recordset",
+        "json_strip_nulls",
+        "json_to_record",
+        "json_to_recordset",
+        "json_typeof",
+        "jsonb_agg",
+        "jsonb_array_elements",
+        "jsonb_array_elements_text",
+        "jsonb_array_length",
+        "jsonb_build_array",
+        "jsonb_build_object",
+        "jsonb_each",
+        "jsonb_each_text",
+        "jsonb_extract_path",
+        "jsonb_extract_path_text",
+        "jsonb_insert",
+        "jsonb_object",
+        "jsonb_object_agg",
+        "jsonb_object_keys",
+        "jsonb_path_exists",
+        "jsonb_path_match",
+        "jsonb_path_query",
+        "jsonb_path_query_array",
+        "jsonb_path_query_first",
+        "jsonb_populate_record",
+        "jsonb_populate_recordset",
+        "jsonb_pretty",
+        "jsonb_set",
+        "jsonb_set_lax",
+        "jsonb_strip_nulls",
+        "jsonb_to_record",
+        "jsonb_to_recordset",
+        "jsonb_typeof",
+        "justify_days",
+        "justify_hours",
+        "justify_interval",
+        "l1_distance",
+        "l2_distance",
+        "l2_norm",
+        "l2_normalize",
+        "lag",
+        "last_value",
+        "lcm",
+        "lead",
+        "least",
+        "left",
+        "length",
+        "ln",
+        "log",
+        "log10",
+        "lower",
+        "lower_inc",
+        "lower_inf",
+        "lpad",
+        "ltrim",
+        "make_date",
+        "make_interval",
+        "make_time",
+        "make_timestamp",
+        "make_timestamptz",
+        "masklen",
+        "max",
+        "md5",
+        "min",
+        "min_scale",
+        "mod",
+        "mode",
+        "netmask",
+        "network",
+        "normalize",
+        "nth_value",
+        "ntile",
+        "nullif",
+        "num_nonnulls",
+        "num_nulls",
+        "numnode",
+        "octet_length",
+        "overlay",
+        "parse_ident",
+        "percent_rank",
+        "percentile_cont",
+        "percentile_disc",
+        "phraseto_tsquery",
+        "pi",
+        "plainto_tsquery",
+        "position",
+        "power",
+        "querytree",
+        "quote_ident",
+        "quote_literal",
+        "quote_nullable",
+        "radians",
+        "range_merge",
+        "rank",
+        "regexp_count",
+        "regexp_instr",
+        "regexp_like",
+        "regexp_match",
+        "regexp_matches",
+        "regexp_replace",
+        "regexp_split_to_array",
+        "regexp_split_to_table",
+        "regexp_substr",
+        "regr_avgx",
+        "regr_avgy",
+        "regr_count",
+        "regr_intercept",
+        "regr_r2",
+        "regr_slope",
+        "regr_sxx",
+        "regr_sxy",
+        "regr_syy",
+        "repeat",
+        "replace",
+        "reverse",
+        "right",
+        "round",
+        "row_number",
+        "row_to_json",
+        "rpad",
+        "rtrim",
+        "scale",
+        "set_bit",
+        "set_byte",
+        "set_masklen",
+        "sha224",
+        "sha256",
+        "sha384",
+        "sha512",
+        "sign",
+        "sin",
+        "sind",
+        "sinh",
+        "split_part",
+        "sqrt",
+        "starts_with",
+        "stddev",
+        "stddev_pop",
+        "stddev_samp",
+        "string_agg",
+        "string_to_array",
+        "string_to_table",
+        "strip",
+        "strpos",
+        "substr",
+        "substring",
+        "subvector",
+        "sum",
+        "tan",
+        "tand",
+        "tanh",
+        "to_ascii",
+        "to_bin",
+        "to_char",
+        "to_date",
+        "to_hex",
+        "to_json",
+        "to_jsonb",
+        "to_number",
+        "to_oct",
+        "to_timestamp",
+        "to_tsquery",
+        "to_tsvector",
+        "translate",
+        "trim",
+        "trim_scale",
+        "trunc",
+        "ts_headline",
+        "ts_rank",
+        "ts_rank_cd",
+        "unistr",
+        "unnest",
+        "upper",
+        "upper_inc",
+        "upper_inf",
+        "uuid_nil",
+        "var_pop",
+        "var_samp",
+        "variance",
+        "vector_dims",
+        "vector_norm",
+        "websearch_to_tsquery",
+        "width_bucket",
+        "xmlagg",
+    ];
+
+    /// SQL keywords and type names that may syntactically precede `(` without
+    /// invoking a user function, sorted in ASCII byte order.
+    const CALL_SYNTAX_WORDS: &[&str] = &[
+        "all",
+        "and",
+        "any",
+        "array",
+        "as",
+        "asc",
+        "between",
+        "bit",
+        "bpchar",
+        "by",
+        "case",
+        "cast",
+        "char",
+        "character",
+        "coalesce",
+        "collate",
+        "cross",
+        "cube",
+        "date",
+        "dec",
+        "decimal",
+        "desc",
+        "distinct",
+        "else",
+        "end",
+        "except",
+        "exists",
+        "extract",
+        "filter",
+        "first",
+        "float",
+        "following",
+        "for",
+        "from",
+        "full",
+        "group",
+        "grouping",
+        "halfvec",
+        "having",
+        "ilike",
+        "in",
+        "inner",
+        "int",
+        "integer",
+        "intersect",
+        "interval",
+        "into",
+        "is",
+        "join",
+        "lateral",
+        "leading",
+        "least",
+        "left",
+        "like",
+        "limit",
+        "materialized",
+        "natural",
+        "not",
+        "null",
+        "nullif",
+        "nulls",
+        "numeric",
+        "offset",
+        "on",
+        "only",
+        "or",
+        "order",
+        "outer",
+        "over",
+        "overlay",
+        "partition",
+        "placing",
+        "position",
+        "preceding",
+        "precision",
+        "range",
+        "real",
+        "recursive",
+        "returning",
+        "right",
+        "rollup",
+        "row",
+        "rows",
+        "select",
+        "similar",
+        "some",
+        "sparsevec",
+        "substring",
+        "symmetric",
+        "table",
+        "then",
+        "time",
+        "timestamp",
+        "timestamptz",
+        "timetz",
+        "trailing",
+        "treat",
+        "trim",
+        "unbounded",
+        "union",
+        "using",
+        "values",
+        "varbit",
+        "varchar",
+        "varying",
+        "vector",
+        "when",
+        "where",
+        "window",
+        "with",
+        "within",
+        "xmlattributes",
+        "xmlconcat",
+        "xmlelement",
+        "xmlexists",
+        "xmlforest",
+        "xmlnamespaces",
+        "xmlparse",
+        "xmlpi",
+        "xmlroot",
+        "xmlserialize",
+    ];
+
+    fn is_in_sorted_ascii(list: &[&str], word: &str) -> bool {
+        if !word.is_ascii() || word.len() > 64 {
+            return false;
+        }
+        let mut buf = [0u8; 64];
+        let slice = &mut buf[..word.len()];
+        slice.copy_from_slice(word.as_bytes());
+        slice.make_ascii_lowercase();
+        let Ok(lower) = std::str::from_utf8(slice) else {
+            return false;
+        };
+        list.binary_search(&lower).is_ok()
+    }
+
+    pub(crate) fn for_each_read_relation<'a>(
+        pattern: &'a regex::Regex,
+        text: &'a str,
+        mut each: impl FnMut(&'a str),
+    ) {
+        for (keyword, table) in table_match_spans(pattern, text) {
+            let end = table.end;
+            each(&text[table]);
+            if text[keyword].eq_ignore_ascii_case("FROM") {
+                from_list_items(text, end, &mut |raw, _| each(raw));
+            }
+        }
+    }
+
+    fn from_list_items<'a>(text: &'a str, start: usize, each: &mut impl FnMut(&'a str, usize)) {
+        let b = text.as_bytes();
+        if start >= b.len() || memchr::memchr(b',', &b[start..]).is_none() {
+            return;
+        }
+        let mut i = start;
+        let mut depth = 0usize;
+        while i < b.len() {
+            match b[i] {
+                b'\'' => match crate::sql_lex::string_end(b, i) {
+                    Some(end) => i = end,
+                    None => return,
+                },
+                b'"' => match crate::sql_lex::quoted_ident_end(b, i) {
+                    Some(end) => i = end,
+                    None => return,
+                },
+                b'$' => match crate::sql_lex::dollar_tag_len(b, i) {
+                    Some(tag) => match memchr::memmem::find(&b[i + tag..], &b[i..i + tag]) {
+                        Some(at) => i += tag + at + tag,
+                        None => return,
+                    },
+                    None => i += 1,
+                },
+                b'(' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' | b']' => {
+                    if depth == 0 {
+                        return;
+                    }
+                    depth -= 1;
+                    i += 1;
+                }
+                b';' => return,
+                b',' if depth == 0 => i = from_item(text, i + 1, &mut depth, each),
+                c if c.is_ascii_digit() => {
+                    i = crate::sql_lex::run(b, i, |c| c.is_ascii_alphanumeric() || c == b'_')
+                }
+                c if c.is_ascii_alphabetic() || c == b'_' || !c.is_ascii() => {
+                    let end = word_end(text, i);
+                    if end == i {
+                        i += text[i..].chars().next().map_or(1, char::len_utf8);
+                        continue;
+                    }
+                    if depth == 0
+                        && FROM_LIST_ENDS
+                            .iter()
+                            .any(|w| text[i..end].eq_ignore_ascii_case(w))
+                    {
+                        return;
+                    }
+                    i = end;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+
+    fn word_end(text: &str, at: usize) -> usize {
+        text[at..]
+            .char_indices()
+            .find(|&(_, c)| {
+                !(c.is_ascii_alphanumeric()
+                    || c == '_'
+                    || c == '$'
+                    || (!c.is_ascii() && !c.is_whitespace()))
+            })
+            .map_or(text.len(), |(n, _)| at + n)
+    }
+
+    fn skip_space(text: &str, at: usize) -> usize {
+        text[at..]
+            .char_indices()
+            .find(|&(_, c)| !c.is_whitespace())
+            .map_or(text.len(), |(n, _)| at + n)
+    }
+
+    fn keyword_at(text: &str, at: usize, word: &str) -> Option<usize> {
+        let end = at + word.len();
+        (text.get(at..end)?.eq_ignore_ascii_case(word) && word_end(text, end) == end).then_some(end)
+    }
+
+    fn from_item<'a>(
+        text: &'a str,
+        mut at: usize,
+        depth: &mut usize,
+        each: &mut impl FnMut(&'a str, usize),
+    ) -> usize {
+        let b = text.as_bytes();
+        let mut parenthesized = false;
+        let open = |at: &mut usize, depth: &mut usize, parenthesized: &mut bool| loop {
+            *at = skip_space(text, *at);
+            if b.get(*at) != Some(&b'(') {
+                break;
+            }
+            *depth += 1;
+            *parenthesized = true;
+            *at += 1;
+        };
+        open(&mut at, depth, &mut parenthesized);
+        if let Some(end) = keyword_at(text, at, "LATERAL") {
+            at = end;
+            open(&mut at, depth, &mut parenthesized);
+        }
+        if let Some(end) = keyword_at(text, at, "ONLY") {
+            let next = skip_space(text, end);
+            if next > end || b.get(next) == Some(&b'(') {
+                at = next;
+                open(&mut at, depth, &mut parenthesized);
+            }
+        }
+        let Some(end) = relation_name_end(text, at) else {
+            return at;
+        };
+        let name = &text[at..end];
+        if !(parenthesized && SUBQUERY_WORDS.iter().any(|w| name.eq_ignore_ascii_case(w))) {
+            each(name, end);
+        }
+        end
+    }
+
+    fn relation_name_end(text: &str, at: usize) -> Option<usize> {
+        let mut end = relation_part_end(text, at)?;
+        for _ in 0..2 {
+            let dot = skip_space(text, end);
+            if text.as_bytes().get(dot) != Some(&b'.') {
+                break;
+            }
+            match relation_part_end(text, skip_space(text, dot + 1)) {
+                Some(next) => end = next,
+                None => break,
+            }
+        }
+        Some(end)
+    }
+
+    fn relation_part_end(text: &str, at: usize) -> Option<usize> {
+        let b = text.as_bytes();
+        match *b.get(at)? {
+            b'"' => crate::sql_lex::quoted_ident_end(b, at).filter(|&end| end > at + 2),
+            c if c.is_ascii_digit() || c == b'$' => None,
+            _ => Some(word_end(text, at)).filter(|&end| end > at),
+        }
+    }
+
+    fn relation_parts(raw: &str) -> impl Iterator<Item = (Cow<'_, str>, bool)> {
+        let mut rest = raw;
+        std::iter::from_fn(move || {
+            let s = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '.');
+            if s.is_empty() {
+                return None;
+            }
+            if s.starts_with('"') {
+                let end = crate::sql_lex::quoted_ident_end(s.as_bytes(), 0)?;
+                rest = &s[end..];
+                let inner = &s[1..end - 1];
+                Some((
+                    if inner.contains("\"\"") {
+                        Cow::Owned(inner.replace("\"\"", "\""))
+                    } else {
+                        Cow::Borrowed(inner)
+                    },
+                    true,
+                ))
+            } else {
+                let end = s
+                    .find(|c: char| c == '.' || c.is_whitespace())
+                    .unwrap_or(s.len());
+                rest = &s[end..];
+                Some((Cow::Borrowed(&s[..end]), false))
+            }
+        })
+    }
+
+    pub(crate) fn relation_dependency(raw: &str) -> String {
+        if raw.is_ascii()
+            && raw.len() <= 63
+            && memchr::memchr2(b'"', b'.', raw.as_bytes()).is_none()
+            && !raw.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            return raw.to_ascii_lowercase();
+        }
+        match relation_parts(raw).last() {
+            Some((value, _)) => dependency_name(&value),
+            None => dependency_name(raw.trim()),
+        }
+    }
+
+    pub(crate) fn relation_spelling(raw: &str) -> Option<String> {
+        let parts: Vec<(Cow<'_, str>, bool)> = relation_parts(raw).collect();
+        let parts = match parts.len() {
+            1 | 2 => &parts[..],
+            3 => &parts[1..],
+            _ => return None,
+        };
+        let mut out = String::with_capacity(raw.len() + 2);
+        for (n, (value, quoted)) in parts.iter().enumerate() {
+            if n > 0 {
+                out.push('.');
+            }
+            if *quoted {
+                if value.is_empty()
+                    || !value
+                        .bytes()
+                        .all(|b| (0x20..0x7f).contains(&b) && b != b'\\')
+                {
+                    return None;
+                }
+                out.push('"');
+                for c in value.chars() {
+                    if c == '"' {
+                        out.push('"');
+                    }
+                    out.push(c);
+                }
+                out.push('"');
+            } else {
+                if value.is_empty() || !value.is_ascii() {
+                    return None;
+                }
+                out.extend(value.chars().map(|c| c.to_ascii_lowercase()));
+            }
+        }
+        Some(out)
+    }
+
+    /// Whether the `FROM` keyword at byte `from_start` in comment-free `text`
+    /// sits directly inside an expression syntax call such as
+    /// `EXTRACT(year FROM col)` or `SUBSTRING(s FROM 2 FOR 3)`.
+    fn is_expression_from(text: &str, from_start: usize) -> bool {
+        let b = text.as_bytes();
+        let mut stack: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+        while i < from_start {
+            match b[i] {
+                b'\'' => match crate::sql_lex::string_end(b, i) {
+                    Some(end) => i = end,
+                    None => return false,
+                },
+                b'"' => match crate::sql_lex::quoted_ident_end(b, i) {
+                    Some(end) => i = end,
+                    None => return false,
+                },
+                b'$' => match crate::sql_lex::dollar_tag_len(b, i) {
+                    Some(tag) => match memchr::memmem::find(&b[i + tag..], &b[i..i + tag]) {
+                        Some(at) => i += tag + at + tag,
+                        None => return false,
+                    },
+                    None => i += 1,
+                },
+                b'(' => {
+                    stack.push(i);
+                    i += 1;
+                }
+                b')' => {
+                    stack.pop();
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        let Some(open_paren) = stack.pop() else {
+            return false;
+        };
+        let before = text[..open_paren].trim_end();
+        let start = before
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |idx| idx + 1);
+        let fn_word = &before[start..];
+        EXPRESSION_FROM_CALLS
+            .iter()
+            .any(|kw| fn_word.eq_ignore_ascii_case(kw))
+    }
+
+    fn skip_balanced_parens(text: &str, open_at: usize) -> Option<usize> {
+        let b = text.as_bytes();
+        if b.get(open_at) != Some(&b'(') {
+            return None;
+        }
+        let mut depth = 1usize;
+        let mut i = open_at + 1;
+        while i < b.len() {
+            match b[i] {
+                b'\'' => i = crate::sql_lex::string_end(b, i)?,
+                b'"' => i = crate::sql_lex::quoted_ident_end(b, i)?,
+                b'$' => match crate::sql_lex::dollar_tag_len(b, i) {
+                    Some(tag) => {
+                        let at = memchr::memmem::find(&b[i + tag..], &b[i..i + tag])?;
+                        i += tag + at + tag;
+                    }
+                    None => i += 1,
+                },
+                b'(' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    /// Extract local CTE spellings defined by `WITH [RECURSIVE] name [(cols)]
+    /// AS [[NOT] MATERIALIZED] (...)` anywhere in comment-free `text`.
+    fn extract_cte_spellings(text: &str, ctes: &mut Vec<String>, unresolvable: &mut bool) {
+        let b = text.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            match b[i] {
+                b'\'' => match crate::sql_lex::string_end(b, i) {
+                    Some(end) => i = end,
+                    None => return,
+                },
+                b'"' => match crate::sql_lex::quoted_ident_end(b, i) {
+                    Some(end) => i = end,
+                    None => return,
+                },
+                b'$' => match crate::sql_lex::dollar_tag_len(b, i) {
+                    Some(tag) => match memchr::memmem::find(&b[i + tag..], &b[i..i + tag]) {
+                        Some(at) => i += tag + at + tag,
+                        None => return,
+                    },
+                    None => i += 1,
+                },
+                c if c.is_ascii_alphabetic() || c == b'_' || !c.is_ascii() => {
+                    let end = word_end(text, i);
+                    if end == i {
+                        i += text[i..].chars().next().map_or(1, char::len_utf8);
+                        continue;
+                    }
+                    let word = &text[i..end];
+                    let valid_start = super::char_before(b, i)
+                        .is_none_or(|ch| !(ch.is_alphabetic() || ch.is_ascii_digit() || ch == '_'));
+                    if valid_start && word.eq_ignore_ascii_case("WITH") {
+                        let mut cur = skip_space(text, end);
+                        if let Some(after_rec) = keyword_at(text, cur, "RECURSIVE") {
+                            cur = skip_space(text, after_rec);
+                        }
+                        while let Some(name_end) = relation_part_end(text, cur) {
+                            let raw_name = &text[cur..name_end];
+                            let mut after = skip_space(text, name_end);
+                            if b.get(after) == Some(&b'(') {
+                                let Some(closed) = skip_balanced_parens(text, after) else {
+                                    break;
+                                };
+                                after = skip_space(text, closed);
+                            }
+                            let Some(after_as) = keyword_at(text, after, "AS") else {
+                                break;
+                            };
+                            after = skip_space(text, after_as);
+                            if let Some(after_not) = keyword_at(text, after, "NOT") {
+                                after = skip_space(text, after_not);
+                            }
+                            if let Some(after_mat) = keyword_at(text, after, "MATERIALIZED") {
+                                after = skip_space(text, after_mat);
+                            }
+                            if b.get(after) != Some(&b'(') {
+                                break;
+                            }
+                            match relation_spelling(raw_name) {
+                                Some(sp) => {
+                                    if !ctes.contains(&sp) {
+                                        ctes.push(sp);
+                                    }
+                                }
+                                None => *unresolvable = true,
+                            }
+                            let Some(body_end) = skip_balanced_parens(text, after) else {
+                                break;
+                            };
+                            // Recurse into the CTE body in case it contains a nested `WITH`.
+                            extract_cte_spellings(
+                                &text[after + 1..body_end - 1],
+                                ctes,
+                                unresolvable,
+                            );
+                            cur = skip_space(text, body_end);
+                            if b.get(cur) == Some(&b',') {
+                                cur = skip_space(text, cur + 1);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    i = end;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+
+    fn is_pure_builtin_table_call(text: &str, raw: &str, name_end: usize) -> bool {
+        let after = skip_space(text, name_end);
+        if text.as_bytes().get(after) != Some(&b'(') {
+            return false;
+        }
+        let parts: Vec<(Cow<'_, str>, bool)> = relation_parts(raw).collect();
+        match parts.as_slice() {
+            [(fn_name, false)] => is_in_sorted_ascii(PURE_IMMUTABLE_BUILTINS, fn_name),
+            [(schema, false), (fn_name, false)] if schema.eq_ignore_ascii_case("pg_catalog") => {
+                is_in_sorted_ascii(PURE_IMMUTABLE_BUILTINS, fn_name)
+            }
+            _ => false,
+        }
+    }
+
+    /// Relations and local CTEs referenced by a read query (`read_spellings`).
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub(crate) struct ReadSpellings {
+        /// Each relation's [`relation_spelling`], first seen first, each once.
+        pub(crate) spellings: Vec<String>,
+        /// Local CTE names defined via `WITH [RECURSIVE] cte AS (...)`.
+        pub(crate) ctes: Vec<String>,
+        /// True when a relation or CTE name could not be safely formatted for `to_regclass`.
+        pub(crate) unresolvable: bool,
+    }
+
+    impl ReadSpellings {
+        /// Whether `spelling` names a local `WITH` CTE of this statement.
+        pub(crate) fn is_local_cte(&self, spelling: &str) -> bool {
+            self.ctes.iter().any(|cte| cte == spelling)
+        }
+    }
+
+    /// Extract the relation spellings and local `WITH` CTE names of `sql`.
+    pub(crate) fn read_spellings(sql: &str) -> ReadSpellings {
+        let text = crate::sql_lex::strip_comments(sql);
+        let mut out = ReadSpellings::default();
+        extract_cte_spellings(&text, &mut out.ctes, &mut out.unresolvable);
+
+        let mut push_raw = |raw: &str, end: usize| {
+            if is_pure_builtin_table_call(&text, raw, end) {
+                return;
+            }
+            match relation_spelling(raw) {
+                Some(spelling) => {
+                    if !out.spellings.contains(&spelling) {
+                        out.spellings.push(spelling);
+                    }
+                }
+                None => out.unresolvable = true,
+            }
+        };
+
+        for (keyword, table) in table_match_spans(&READ_TABLE_PATTERN, &text) {
+            let is_from = text[keyword.clone()].eq_ignore_ascii_case("FROM");
+            if is_from && is_expression_from(&text, keyword.start) {
+                continue;
+            }
+            let end = table.end;
+            push_raw(&text[table], end);
+            if is_from {
+                from_list_items(&text, end, &mut push_raw);
+            }
+        }
+        out
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ScanTok<'a> {
+        Word(&'a str),
+        Quoted(&'a str),
+        LParen,
+        RParen,
+        Dot,
+        Comma,
+        Other,
+    }
+
+    impl<'a> ScanTok<'a> {
+        fn is_word(self, expected: &str) -> bool {
+            matches!(self, Self::Word(w) if w.eq_ignore_ascii_case(expected))
+        }
+    }
+
+    fn skip_tok_parens(toks: &[ScanTok<'_>], open_idx: usize) -> Option<usize> {
+        if toks.get(open_idx) != Some(&ScanTok::LParen) {
+            return None;
+        }
+        let mut depth = 1usize;
+        let mut j = open_idx + 1;
+        while j < toks.len() {
+            match toks[j] {
+                ScanTok::LParen => depth += 1,
+                ScanTok::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        None
+    }
+
+    fn is_cte_column_list(toks: &[ScanTok<'_>], ident_idx: usize) -> bool {
+        if ident_idx == 0 {
+            return false;
+        }
+        let prev_ok = matches!(toks[ident_idx - 1], ScanTok::Comma)
+            || toks[ident_idx - 1].is_word("WITH")
+            || toks[ident_idx - 1].is_word("RECURSIVE");
+        if !prev_ok {
+            return false;
+        }
+        let Some(mut after_cols) = skip_tok_parens(toks, ident_idx + 1) else {
+            return false;
+        };
+        if !toks.get(after_cols).is_some_and(|t| t.is_word("AS")) {
+            return false;
+        }
+        after_cols += 1;
+        if toks.get(after_cols).is_some_and(|t| t.is_word("NOT")) {
+            after_cols += 1;
+        }
+        if toks
+            .get(after_cols)
+            .is_some_and(|t| t.is_word("MATERIALIZED"))
+        {
+            after_cols += 1;
+        }
+        toks.get(after_cols) == Some(&ScanTok::LParen)
+    }
+
+    fn is_relation_alias_column_list(toks: &[ScanTok<'_>], ident_idx: usize) -> bool {
+        if ident_idx == 0 {
+            return false;
+        }
+        // `AS alias (c1, c2)` or `(SELECT ...) alias (c1, c2)`
+        if toks[ident_idx - 1].is_word("AS") || toks[ident_idx - 1] == ScanTok::RParen {
+            return true;
+        }
+        // `FROM rel alias (c1, c2)` / `JOIN schema.rel alias (c1, c2)` / `, rel alias (c1, c2)`
+        let mut rel_idx = ident_idx - 1;
+        if !matches!(toks[rel_idx], ScanTok::Word(_) | ScanTok::Quoted(_)) {
+            return false;
+        }
+        if let ScanTok::Word(w) = toks[rel_idx] {
+            if is_in_sorted_ascii(CALL_SYNTAX_WORDS, w) {
+                return false;
+            }
+        }
+        while rel_idx >= 2
+            && toks[rel_idx - 1] == ScanTok::Dot
+            && matches!(toks[rel_idx - 2], ScanTok::Word(_) | ScanTok::Quoted(_))
+        {
+            rel_idx -= 2;
+        }
+        if rel_idx == 0 {
+            return false;
+        }
+        let before_rel = toks[rel_idx - 1];
+        before_rel == ScanTok::Comma
+            || before_rel.is_word("FROM")
+            || before_rel.is_word("JOIN")
+            || before_rel.is_word("ONLY")
+    }
+
+    /// Return `true` when every function call in `sql` is either a pure
+    /// immutable SQL/PostgreSQL/pgvector built-in or explicitly permitted by
+    /// `allow_extra` (`tr_read_functions`).
+    pub(crate) fn outer_calls_allowlisted(sql: &str, allow_extra: impl Fn(&str) -> bool) -> bool {
+        let mut toks: Vec<ScanTok<'_>> = Vec::new();
+        for (_, piece) in Pieces::new(sql) {
+            match piece {
+                Piece::Space(_)
+                | Piece::Comment(_)
+                | Piece::Str(_)
+                | Piece::Dollar(..)
+                | Piece::Number(_) => {}
+                Piece::Rest(_) => return false,
+                Piece::Ident(raw) => toks.push(ScanTok::Quoted(raw)),
+                Piece::Text(t) => match t.as_bytes() {
+                    b"(" => toks.push(ScanTok::LParen),
+                    b")" => toks.push(ScanTok::RParen),
+                    b"." => toks.push(ScanTok::Dot),
+                    b"," => toks.push(ScanTok::Comma),
+                    bytes if super::ident_start(bytes[0]) => toks.push(ScanTok::Word(t)),
+                    _ => toks.push(ScanTok::Other),
+                },
+            }
+        }
+
+        for idx in 0..toks.len() {
+            if toks.get(idx + 1) != Some(&ScanTok::LParen) {
+                continue;
+            }
+            match toks[idx] {
+                ScanTok::Word(name) => {
+                    let qualified = idx >= 2 && toks[idx - 1] == ScanTok::Dot;
+                    if !qualified {
+                        if is_in_sorted_ascii(CALL_SYNTAX_WORDS, name)
+                            || is_cte_column_list(&toks, idx)
+                            || is_relation_alias_column_list(&toks, idx)
+                        {
+                            continue;
+                        }
+                        if is_in_sorted_ascii(PURE_IMMUTABLE_BUILTINS, name) || allow_extra(name) {
+                            continue;
+                        }
+                        return false;
+                    }
+                    // Schema-qualified `schema.fn(...)`: only `pg_catalog.<builtin>`
+                    // matches built-ins; any other schema requires explicit `allow_extra`.
+                    let multi_dot = idx >= 3 && toks[idx - 3] == ScanTok::Dot;
+                    if !multi_dot {
+                        if let ScanTok::Word(schema) = toks[idx - 2] {
+                            if schema.eq_ignore_ascii_case("pg_catalog")
+                                && is_in_sorted_ascii(PURE_IMMUTABLE_BUILTINS, name)
+                            {
+                                continue;
+                            }
+                            let full = format!("{schema}.{name}");
+                            if allow_extra(&full) || allow_extra(name) {
+                                continue;
+                            }
+                        }
+                    }
+                    return false;
+                }
+                ScanTok::Quoted(raw) => {
+                    let inner = &raw[1..raw.len() - 1];
+                    let unescaped: Cow<'_, str> = if inner.contains("\"\"") {
+                        Cow::Owned(inner.replace("\"\"", "\""))
+                    } else {
+                        Cow::Borrowed(inner)
+                    };
+                    if is_cte_column_list(&toks, idx) || is_relation_alias_column_list(&toks, idx) {
+                        continue;
+                    }
+                    if !allow_extra(&unescaped) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sorted_allowlists_are_strictly_ordered_and_exclude_impure_functions() {
+            assert!(
+                PURE_IMMUTABLE_BUILTINS.windows(2).all(|w| w[0] < w[1]),
+                "PURE_IMMUTABLE_BUILTINS must stay strictly sorted"
+            );
+            assert!(
+                CALL_SYNTAX_WORDS.windows(2).all(|w| w[0] < w[1]),
+                "CALL_SYNTAX_WORDS must stay strictly sorted"
+            );
+            for impure in [
+                "age",
+                "clock_timestamp",
+                "current_database",
+                "current_schema",
+                "current_setting",
+                "currval",
+                "gen_random_uuid",
+                "has_table_privilege",
+                "inet_server_addr",
+                "nextval",
+                "now",
+                "pg_backend_pid",
+                "pg_current_xact_id",
+                "pg_sleep",
+                "random",
+                "set_config",
+                "setval",
+                "statement_timestamp",
+                "timeofday",
+                "transaction_timestamp",
+                "txid_current",
+                "version",
+            ] {
+                assert!(
+                    !is_in_sorted_ascii(PURE_IMMUTABLE_BUILTINS, impure),
+                    "{impure} must NOT be in PURE_IMMUTABLE_BUILTINS"
+                );
+            }
+        }
+
+        #[test]
+        fn spellings_extract_ctes_and_skip_expression_from_and_builtin_srfs() {
+            let got = read_spellings(
+                "WITH RECURSIVE local_cte(id, v) AS (SELECT id, v FROM App.Orders_V) \
+                 SELECT extract(year FROM created_at), substring(code FROM 2 FOR 3) \
+                 FROM local_cte, \"Mixed\", active_users_srf(), unnest(ARRAY[1,2])",
+            );
+            assert_eq!(got.ctes, ["local_cte"]);
+            assert_eq!(
+                got.spellings,
+                ["app.orders_v", "local_cte", "\"Mixed\"", "active_users_srf",]
+            );
+            assert!(!got.unresolvable);
+        }
+
+        #[test]
+        fn outer_call_allowlist_distinguishes_pure_sql_from_user_and_volatile_calls() {
+            for allowed in [
+                "SELECT id, upper(name), coalesce(a, b), count(*) FROM users WHERE id IN (1, 2)",
+                "WITH c(x, y) AS MATERIALIZED (SELECT 1, 2 FROM t) SELECT * FROM c AS alias_t(a, b)",
+                "SELECT CAST(v AS numeric(10, 2)), pg_catalog.lower(s), l2_distance(emb, '[1,2,3]'::vector(3)) FROM docs",
+                "SELECT * FROM (VALUES (1), (2)) v(x), a tbl(c1)",
+            ] {
+                assert!(
+                    outer_calls_allowlisted(allowed, |_| false),
+                    "expected allowed: {allowed}"
+                );
+            }
+            for blocked in [
+                "SELECT active_users_srf()",
+                "SELECT * FROM active_users_srf()",
+                "SELECT my_custom_fn(id) FROM users",
+                "SELECT app.upper(name) FROM users",
+                "SELECT now() FROM users",
+                "SELECT random()",
+                "SELECT current_setting('app.tenant') FROM docs",
+            ] {
+                assert!(
+                    !outer_calls_allowlisted(blocked, |_| false),
+                    "expected blocked: {blocked}"
+                );
+            }
+            assert!(outer_calls_allowlisted(
+                "SELECT my_trusted_fn(id) FROM users",
+                |f| f.eq_ignore_ascii_case("my_trusted_fn")
+            ));
+        }
+    }
+}
+
 /// A statement's cache fingerprint: its text with comments removed,
 /// whitespace collapsed and literals replaced by `?`, every other word kept
 /// as written, plus the literals that were replaced, in statement order.
@@ -1091,7 +2401,19 @@ pub fn names_system_catalog(sql: &[u8]) -> bool {
     let word_start = |at: usize| !char_before(sql, at).is_some_and(catalog_word_char);
     unicode_escaped_identifier(sql)
         || memchr::memchr_iter(b'_', sql).any(|i| {
-            (i >= 2 && sql[i - 2..i].eq_ignore_ascii_case(b"pg") && word_start(i - 2))
+            (i >= 2
+                && (sql[i - 2..i].eq_ignore_ascii_case(b"pg")
+                    || sql[i - 2..i].eq_ignore_ascii_case(b"yb"))
+                && word_start(i - 2))
+                || (i >= 3 && sql[i - 3..i].eq_ignore_ascii_case(b"hdb") && word_start(i - 3))
+                || (i >= 4
+                    && sql[i - 4..i].eq_ignore_ascii_case(b"crdb")
+                    && sql
+                        .get(i + 1..i + 9)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(b"internal"))
+                    && word_start(i - 4))
+                || (i >= 5 && sql[i - 5..i].eq_ignore_ascii_case(b"citus") && word_start(i - 5))
+                || (i >= 6 && sql[i - 6..i].eq_ignore_ascii_case(b"aurora") && word_start(i - 6))
                 || (i >= 11
                     && sql[i - 11..i].eq_ignore_ascii_case(b"information")
                     && sql
@@ -3544,6 +4866,14 @@ const VOLATILE_FUNCTION_PATTERNS: &[&str] = &[
     "lastval(",
     "uuid_generate",
     "gen_random_uuid",
+    "uuidv7(",
+    "uuidv4(",
+    "unique_rowid(",
+    "cluster_logical_timestamp(",
+    "follower_read_timestamp(",
+    "yb_server_",
+    "aurora_replica_status(",
+    "as of system time",
     "set_config(",
     // Transaction ids and snapshots: they change per transaction.
     "txid_current",
@@ -3582,6 +4912,54 @@ pub struct VolatileScan {
     /// `None` only if the automaton could not be built (never for a realistic
     /// list); every statement is then refused (fail-closed).
     automaton: Option<aho_corasick::AhoCorasick>,
+    /// Pattern index for `"system"` so multi-whitespace `AS OF SYSTEM TIME`
+    /// clauses are detected in the same single scan pass without extra scanning
+    /// on ordinary queries.
+    temporal_pattern_idx: usize,
+}
+
+fn holds_as_of_system_time(sql: &[u8]) -> bool {
+    let words: [&[u8]; 4] = [b"as", b"of", b"system", b"time"];
+    let mut at = 0;
+    while let Some(found) = memchr::memchr2(b'a', b'A', &sql[at..]) {
+        let start = at + found;
+        at = start + 1;
+        if char_before(sql, start).is_some_and(catalog_word_char) {
+            continue;
+        }
+        let mut cursor = start;
+        let mut matched = true;
+        for (idx, word) in words.iter().enumerate() {
+            if idx > 0 {
+                let mut ws_len = 0;
+                while sql.get(cursor + ws_len).copied().is_some_and(is_space) {
+                    ws_len += 1;
+                }
+                if ws_len == 0 {
+                    matched = false;
+                    break;
+                }
+                cursor += ws_len;
+            }
+            if !sql
+                .get(cursor..cursor + word.len())
+                .is_some_and(|slice| slice.eq_ignore_ascii_case(word))
+            {
+                matched = false;
+                break;
+            }
+            cursor += word.len();
+        }
+        if matched
+            && !std::str::from_utf8(&sql[cursor..])
+                .ok()
+                .and_then(|s| s.chars().next())
+                .is_some_and(catalog_word_char)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl VolatileScan {
@@ -3599,12 +4977,14 @@ impl VolatileScan {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let patterns: Vec<String> = VOLATILE_FUNCTION_PATTERNS
+        let mut patterns: Vec<String> = VOLATILE_FUNCTION_PATTERNS
             .iter()
             .chain(LOCKING_CLAUSE_PATTERNS.iter())
             .map(|p| (*p).to_string())
             .chain(extra.into_iter().map(|n| n.as_ref().to_ascii_lowercase()))
             .collect();
+        let temporal_pattern_idx = patterns.len();
+        patterns.push("system".to_string());
         let automaton = match aho_corasick::AhoCorasick::builder()
             .ascii_case_insensitive(true)
             .build(&patterns)
@@ -3619,16 +4999,31 @@ impl VolatileScan {
                 None
             }
         };
-        Self { automaton }
+        Self {
+            automaton,
+            temporal_pattern_idx,
+        }
     }
 
     /// Whether a result cache must refuse `sql`: it names a volatile function
-    /// or special literal, an extra, or a row-locking clause. Allocation-free.
+    /// or special literal, an extra, a row-locking clause, or `AS OF SYSTEM TIME`.
     pub fn refuses(&self, sql: &str) -> bool {
-        match &self.automaton {
-            Some(automaton) => automaton.is_match(sql),
-            None => true,
+        let Some(automaton) = &self.automaton else {
+            return true;
+        };
+        let mut checked_temporal = false;
+        for m in automaton.find_iter(sql) {
+            if m.pattern().as_usize() != self.temporal_pattern_idx {
+                return true;
+            }
+            if !checked_temporal {
+                checked_temporal = true;
+                if holds_as_of_system_time(sql.as_bytes()) {
+                    return true;
+                }
+            }
         }
+        false
     }
 }
 

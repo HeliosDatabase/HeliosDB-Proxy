@@ -2,9 +2,31 @@
 //!
 //! Central rate limiting coordinator that combines token buckets,
 //! sliding windows, and concurrency limiters.
+//!
+//! # One state per key
+//!
+//! Each key has one [`KeyState`]: its token bucket, its optional sliding
+//! window and the requests waiting for one of its tokens. A state is sized
+//! from the configuration it was last synced with: every configuration
+//! change (an override, a SIGHUP reload) gets a new generation, and a state
+//! of an older generation is resized in place at its key's next request,
+//! so overrides and reloads apply to buckets that already exist. A request's
+//! priority does not resize its bucket: it scales the request's charge in
+//! milli-tokens, so sessions sharing a bucket may run at different priorities.
+//!
+//! # Bounded memory
+//!
+//! A key whose state holds nothing a fresh one would not (a full bucket, an
+//! empty window, nobody waiting) is evicted by [`RateLimiter::evict_idle`].
+//! At most `max_buckets` keys have a state of their own; the requests of any
+//! other key share one overflow state, sized with the defaults, until idle
+//! keys are evicted: a flood of distinct keys never grows memory and never
+//! gets a fresh bucket per key.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,11 +35,13 @@ use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 
 use super::concurrency::ConcurrencyLimiter;
-use super::config::{ExceededAction, PriorityLevel, RateLimitConfig};
+use super::config::{
+    ExceededAction, LimitOverride, PriorityLevel, RateLimitConfig, SessionPriority,
+};
 use super::cost_estimator::QueryCostEstimator;
-use super::metrics::RateLimitMetrics;
-use super::sliding_window::{SlidingWindow, SlidingWindowExceeded};
-use super::token_bucket::{TokenBucket, TokenBucketExceeded};
+use super::metrics::{DecisionKind, RateLimitMetrics};
+use super::sliding_window::SlidingWindow;
+use super::token_bucket::{TokenBucket, MILLI};
 
 /// Key for identifying rate limit buckets
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -72,6 +96,37 @@ impl LimiterKey {
     pub fn composite(keys: Vec<LimiterKey>) -> Self {
         Self::Composite(keys)
     }
+
+    /// Parse a key as it is displayed (`user:alice`, `ip:10.0.0.7`,
+    /// `db:shop`, `tenant:acme`, `global`): the form `[[rate_limit.overrides]]`
+    /// and `GET /api/rate_limit?key=` take.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("global") {
+            return Ok(Self::Global);
+        }
+        let (kind, value) = text.split_once(':').ok_or_else(|| {
+            format!(
+                "rate-limit key {text:?} is not one of global, user:<name>, ip:<address>, \
+                 db:<database>, tenant:<id>"
+            )
+        })?;
+        if value.is_empty() {
+            return Err(format!("rate-limit key {text:?} names no {kind}"));
+        }
+        match kind {
+            "user" => Ok(Self::User(value.to_string())),
+            "db" => Ok(Self::Database(value.to_string())),
+            "tenant" => Ok(Self::Tenant(value.to_string())),
+            "ip" => value
+                .parse()
+                .map(Self::ClientIp)
+                .map_err(|_| format!("rate-limit key {text:?}: {value:?} is not an IP address")),
+            other => Err(format!(
+                "rate-limit key {text:?}: unknown kind {other:?} (global, user, ip, db, tenant)"
+            )),
+        }
+    }
 }
 
 impl std::fmt::Display for LimiterKey {
@@ -92,29 +147,78 @@ impl std::fmt::Display for LimiterKey {
     }
 }
 
-/// A `LimiterKey` paired with its pre-rendered `Display` string.
-///
-/// The rate-limit gate runs on every query, and both halves of the old hot
-/// path allocated: the key itself was rebuilt from the session variables per
-/// query, and the metrics collector formatted `key.to_string()` per query to
-/// index its per-key stats map. A session's keying dimension (global / client
-/// IP / database / user) is fixed for its whole life, so the pair is resolved
-/// once and reused; the string half is an `Arc<str>` so the metrics map can
-/// take an owned copy on first sight of a key without re-formatting.
-///
-/// Equality follows the key alone — the rendered string is derived state,
-/// never an independent identity.
-#[derive(Debug, Clone)]
+/// Stack buffer for zero-allocation rendering of short [`LimiterKey`] values.
+enum RenderedKey {
+    Static(&'static str),
+    Stack { buf: [u8; 192], len: usize },
+    Heap(String),
+}
+
+impl RenderedKey {
+    fn of(key: &LimiterKey) -> Self {
+        if matches!(key, LimiterKey::Global) {
+            return Self::Static("global");
+        }
+        let mut buf = [0u8; 192];
+        let mut cursor = &mut buf[..];
+        if write!(cursor, "{key}").is_ok() {
+            let remaining = cursor.len();
+            let len = 192 - remaining;
+            Self::Stack { buf, len }
+        } else {
+            Self::Heap(key.to_string())
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Stack { buf, len } => std::str::from_utf8(&buf[..*len]).unwrap_or(""),
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+}
+
+/// The name the overflow state's requests are counted under.
+pub const OVERFLOW_KEY: &str = "overflow";
+
+/// A `LimiterKey` paired with its pre-rendered `Display` string, and where
+/// its requests' priority comes from.
+#[derive(Debug)]
 pub struct CachedLimiterKey {
     key: LimiterKey,
     display: Arc<str>,
+    /// The user whose `priority_by_user` entry applies.
+    user: Option<Arc<str>>,
+    /// The client's own priority, which may only lower the user's.
+    hint: Option<SessionPriority>,
+    /// `generation << 3 | (level + 1)`, `0` = not resolved yet.
+    resolved: AtomicU64,
 }
 
 impl CachedLimiterKey {
     /// Resolve a key and render its display string once.
     pub fn new(key: LimiterKey) -> Self {
         let display: Arc<str> = Arc::<str>::from(key.to_string());
-        Self { key, display }
+        Self {
+            key,
+            display,
+            user: None,
+            hint: None,
+            resolved: AtomicU64::new(0),
+        }
+    }
+
+    /// The requests of this key run at `user`'s priority (`priority_by_user`),
+    /// lowered to `hint` when the client asked for a lower one.
+    pub fn with_priority_source(
+        mut self,
+        user: Option<&str>,
+        hint: Option<SessionPriority>,
+    ) -> Self {
+        self.user = user.map(Arc::from);
+        self.hint = hint;
+        self
     }
 
     /// The underlying bucket key.
@@ -125,6 +229,40 @@ impl CachedLimiterKey {
     /// The pre-rendered `Display` form, shareable without re-formatting.
     pub fn display(&self) -> &Arc<str> {
         &self.display
+    }
+
+    /// The client's own priority hint, if it gave one.
+    pub fn priority_hint(&self) -> Option<SessionPriority> {
+        self.hint
+    }
+
+    /// The priority this key's requests run at under `live`.
+    fn priority(&self, live: &Live) -> SessionPriority {
+        if self.hint.is_none() && (self.user.is_none() || live.config.priority_by_user.is_empty()) {
+            return SessionPriority::Normal;
+        }
+        let resolved = self.resolved.load(Ordering::Relaxed);
+        if resolved != 0 && resolved >> 3 == live.generation {
+            return SessionPriority::from_index((resolved & 0b111) - 1);
+        }
+        let level = live.resolve_user_priority(self.user.as_deref(), self.hint);
+        self.resolved.store(
+            (live.generation << 3) | (level as u64 + 1),
+            Ordering::Relaxed,
+        );
+        level
+    }
+}
+
+impl Clone for CachedLimiterKey {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            display: Arc::clone(&self.display),
+            user: self.user.clone(),
+            hint: self.hint,
+            resolved: AtomicU64::new(self.resolved.load(Ordering::Relaxed)),
+        }
     }
 }
 
@@ -242,10 +380,96 @@ impl std::fmt::Display for LimitType {
     }
 }
 
-/// Requests in flight per bucket for `[rate_limit] max_concurrent` (the
-/// config's `max_in_flight`), keyed by the bucket's rendered key. A bucket
-/// has an entry only while at least one of its requests holds a slot, so the
-/// map is bounded by the requests in flight, not by the buckets ever seen.
+/// How [`RateLimiter::admit`] admitted a request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Admitted {
+    /// At once.
+    Now,
+    /// After waiting `waited` for its token: in the bucket's queue
+    /// ([`DecisionKind::Queued`]) or through throttle delays
+    /// ([`DecisionKind::Throttled`]).
+    Waited {
+        waited: Duration,
+        kind: DecisionKind,
+    },
+    /// Over the limit, let through with a warning (`ExceededAction::Warn`).
+    Warned(String),
+}
+
+impl Admitted {
+    /// How long the request waited for its token, if it did.
+    pub fn waited(&self) -> Option<Duration> {
+        match self {
+            Admitted::Waited { waited, .. } => Some(*waited),
+            _ => None,
+        }
+    }
+}
+
+/// Why [`RateLimiter::admit`] refused a request.
+#[derive(Debug, Clone)]
+pub enum RateLimitRefusal {
+    /// Over the limit, and the key's action is to reject.
+    Exceeded(RateLimitExceeded),
+    /// The bucket already had `queue_size` requests waiting for a token.
+    QueueFull { key: LimiterKey, queue_size: u32 },
+    /// No token within the longest wait (`max_wait`).
+    TimedOut {
+        key: LimiterKey,
+        max_wait: Duration,
+        waited: Duration,
+        retry_after: Duration,
+    },
+    /// Its client cancelled the request while it waited `waited` for its
+    /// token ([`PendingAdmission::wait`]); the request took none.
+    Cancelled { key: LimiterKey, waited: Duration },
+}
+
+impl RateLimitRefusal {
+    /// When a retry may be admitted.
+    pub fn retry_after(&self) -> Duration {
+        match self {
+            RateLimitRefusal::Exceeded(e) => e.retry_after,
+            RateLimitRefusal::QueueFull { .. } | RateLimitRefusal::Cancelled { .. } => {
+                Duration::ZERO
+            }
+            RateLimitRefusal::TimedOut { retry_after, .. } => *retry_after,
+        }
+    }
+
+    /// How long the request waited before it was refused, if it waited.
+    pub fn waited(&self) -> Option<Duration> {
+        match self {
+            RateLimitRefusal::TimedOut { waited, .. }
+            | RateLimitRefusal::Cancelled { waited, .. } => Some(*waited),
+            RateLimitRefusal::Exceeded(_) | RateLimitRefusal::QueueFull { .. } => None,
+        }
+    }
+}
+
+impl std::fmt::Display for RateLimitRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RateLimitRefusal::Exceeded(e) => write!(f, "{}", e.message),
+            RateLimitRefusal::QueueFull { key, queue_size } => write!(
+                f,
+                "{queue_size} requests of {key} are already waiting for a token (queue_size)"
+            ),
+            RateLimitRefusal::TimedOut { key, max_wait, .. } => write!(
+                f,
+                "no token for {key} within {} ms (max_wait_ms)",
+                max_wait.as_millis()
+            ),
+            RateLimitRefusal::Cancelled { key, waited } => write!(
+                f,
+                "cancelled by its client after waiting {} ms for a token of {key}",
+                waited.as_millis()
+            ),
+        }
+    }
+}
+
+/// Requests in flight per bucket for `[rate_limit] max_concurrent`.
 type InFlightMap = DashMap<Arc<str>, u32>;
 
 /// A bucket is at its `max_concurrent` cap: the request is refused.
@@ -255,9 +479,7 @@ pub struct InFlightRefusal {
     pub limit: u32,
 }
 
-/// One in-flight slot of a bucket, given back when it is dropped (the
-/// request ends, or its session goes away, however it ends). A permit that
-/// holds no slot (the cap is not enforced) drops as a no-op.
+/// One in-flight slot of a bucket, given back when it is dropped.
 pub struct BucketPermit {
     slot: Option<(Arc<InFlightMap>, Arc<str>)>,
 }
@@ -285,9 +507,6 @@ impl std::fmt::Debug for BucketPermit {
     }
 }
 
-/// Give one slot of `key` back, and drop the bucket's entry once it has none
-/// left. The removal re-checks the count under the map's shard lock, so an
-/// acquisition that raced the release keeps its entry.
 fn release_in_flight(map: &InFlightMap, key: &str) {
     let idle = match map.get_mut(key) {
         Some(mut count) => {
@@ -301,63 +520,370 @@ fn release_in_flight(map: &InFlightMap, key: &str) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ChargePriority {
+    Library(PriorityLevel),
+    Session(SessionPriority),
+}
+
+/// The configuration in force, with what is derived from it once per
+/// change instead of per request.
+struct Live {
+    config: RateLimitConfig,
+    /// Bumped by every change; a [`KeyState`] of another generation is
+    /// resized at its next request.
+    generation: u64,
+    /// Milli-tokens per unit of cost for library [`PriorityLevel`] (`1000 / multiplier`).
+    priority_milli: [u64; 4],
+    /// Milli-tokens per unit of cost for [`SessionPriority`] (`1000 * cost_factor`).
+    session_milli: [u64; 5],
+    /// Overrides indexed by canonical rendered key string for zero-alloc `&str` lookup.
+    overrides_by_str: HashMap<Arc<str>, LimitOverride>,
+    /// The cost estimator with the configured weights.
+    estimator: QueryCostEstimator,
+    /// Some key queues (`ExceededAction::Queue`).
+    any_queue: bool,
+    /// Some bucket has an in-flight cap.
+    in_flight_on: bool,
+}
+
+impl Live {
+    fn new(config: RateLimitConfig, generation: u64) -> Self {
+        let priority_milli = [
+            PriorityLevel::Low,
+            PriorityLevel::Normal,
+            PriorityLevel::High,
+            PriorityLevel::Critical,
+        ]
+        .map(|level| {
+            let multiplier = config.priority_multiplier(level);
+            if multiplier.is_finite() && multiplier > 0.0 {
+                ((MILLI as f64 / f64::from(multiplier)).round() as u64).max(1)
+            } else {
+                MILLI
+            }
+        });
+        let session_milli = [
+            SessionPriority::Background,
+            SessionPriority::Low,
+            SessionPriority::Normal,
+            SessionPriority::High,
+            SessionPriority::Critical,
+        ]
+        .map(|level| {
+            let factor = config.priority_cost_multipliers.factor(level);
+            if factor.is_finite() && factor > 0.0 {
+                ((MILLI as f64 * f64::from(factor)).round() as u64).max(1)
+            } else {
+                MILLI
+            }
+        });
+        let overrides_by_str = config
+            .overrides
+            .iter()
+            .map(|(k, v)| (Arc::from(k.to_string()), v.clone()))
+            .collect();
+        let any_queue = matches!(config.exceeded_action, ExceededAction::Queue { .. })
+            || config
+                .overrides
+                .values()
+                .any(|o| matches!(o.exceeded_action, Some(ExceededAction::Queue { .. })));
+        Self {
+            estimator: QueryCostEstimator::with_weights(config.cost_weights.clone()),
+            in_flight_on: config.in_flight_enforced(),
+            config,
+            generation,
+            priority_milli,
+            session_milli,
+            overrides_by_str,
+            any_queue,
+        }
+    }
+
+    fn resolve_user_priority(
+        &self,
+        user: Option<&str>,
+        hint: Option<SessionPriority>,
+    ) -> SessionPriority {
+        let base = user
+            .and_then(|u| self.config.priority_by_user.get(u))
+            .copied()
+            .unwrap_or(SessionPriority::Normal);
+        hint.map_or(base, |h| h.min(base))
+    }
+
+    fn sizes_str(&self, key_str: Option<&str>) -> (u32, u32) {
+        match key_str.and_then(|k| self.overrides_by_str.get(k)) {
+            Some(o) => (
+                o.qps.unwrap_or(self.config.default_qps),
+                o.burst.unwrap_or(self.config.default_burst),
+            ),
+            None => (self.config.default_qps, self.config.default_burst),
+        }
+    }
+
+    fn action_for_str(&self, key_str: &str) -> ExceededAction {
+        self.overrides_by_str
+            .get(key_str)
+            .and_then(|o| o.exceeded_action.clone())
+            .unwrap_or_else(|| self.config.exceeded_action.clone())
+    }
+
+    fn in_flight_cap_str(&self, key_str: &str) -> u32 {
+        self.overrides_by_str
+            .get(key_str)
+            .and_then(|o| o.max_concurrent)
+            .unwrap_or(self.config.max_in_flight)
+    }
+
+    fn charge(&self, cost: u32, prio: ChargePriority, capacity: u32) -> u64 {
+        let capacity = capacity.max(1);
+        let cap = match self.config.max_cost {
+            0 => capacity,
+            max => max.min(capacity),
+        };
+        let cost = u64::from(cost.clamp(1, cap.max(1)));
+        let unit_milli = match prio {
+            ChargePriority::Library(level) => self.priority_milli[level as usize],
+            ChargePriority::Session(level) => self.session_milli[level as usize],
+        };
+        (cost * unit_milli).clamp(1, u64::from(capacity) * MILLI)
+    }
+}
+
+/// Why a request of a key did not get its token.
+#[derive(Debug, Clone, Copy)]
+struct Shortfall {
+    limit_type: LimitType,
+    retry_after: Duration,
+    current: u64,
+    limit: u64,
+}
+
+impl Shortfall {
+    fn into_exceeded(self, key: &LimiterKey) -> RateLimitExceeded {
+        RateLimitExceeded {
+            key: key.clone(),
+            limit_type: self.limit_type,
+            current: self.current,
+            limit: self.limit,
+            retry_after: self.retry_after,
+            message: match self.limit_type {
+                LimitType::TokenBucket => "QPS rate limit exceeded",
+                LimitType::SlidingWindow => "Window rate limit exceeded",
+                LimitType::Concurrency => "Concurrency limit exceeded",
+            }
+            .to_string(),
+        }
+    }
+}
+
+fn parse_or_fallback_key(key_str: &str) -> LimiterKey {
+    LimiterKey::parse(key_str).unwrap_or_else(|_| LimiterKey::User(key_str.to_string()))
+}
+
+/// The limiter's state of one key: its token bucket, its window, and the
+/// requests waiting for its tokens.
+pub(crate) struct KeyState {
+    bucket: TokenBucket,
+    window: SlidingWindow,
+    generation: AtomicU64,
+    waiters: AtomicU32,
+    window_on: std::sync::atomic::AtomicBool,
+    queue: tokio::sync::Mutex<()>,
+}
+
+impl KeyState {
+    fn new(live: &Live, key_str: Option<&str>) -> Self {
+        let (qps, burst) = live.sizes_str(key_str);
+        Self {
+            bucket: TokenBucket::from_qps(qps, burst),
+            window: SlidingWindow::with_sub_windows(
+                live.config.window_size,
+                live.config.window_max_requests,
+                live.config.window_sub_windows,
+            ),
+            generation: AtomicU64::new(live.generation),
+            waiters: AtomicU32::new(0),
+            window_on: std::sync::atomic::AtomicBool::new(live.config.window_max_requests > 0),
+            queue: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn sync(&self, live: &Live, key_str: Option<&str>) {
+        if self.generation.load(Ordering::Acquire) == live.generation {
+            return;
+        }
+        let (qps, burst) = live.sizes_str(key_str);
+        if self.bucket.capacity() != burst
+            || self.bucket.refill_rate().to_bits() != f64::from(qps).to_bits()
+        {
+            self.bucket.reconfigure(burst, f64::from(qps));
+        }
+        self.window.reconfigure(
+            live.config.window_size,
+            live.config.window_sub_windows,
+            live.config.window_max_requests,
+        );
+        self.window_on
+            .store(live.config.window_max_requests > 0, Ordering::Relaxed);
+        self.generation.store(live.generation, Ordering::Release);
+    }
+
+    fn take(&self, milli: u64) -> Result<(), Shortfall> {
+        if let Err(e) = self.bucket.try_acquire_milli(milli) {
+            return Err(Shortfall {
+                limit_type: LimitType::TokenBucket,
+                retry_after: e.retry_after,
+                current: u64::from(e.current_tokens),
+                limit: u64::from(self.bucket.capacity()),
+            });
+        }
+        if self.window_on.load(Ordering::Relaxed) {
+            if let Err(e) = self.window.try_record() {
+                self.bucket.return_milli(milli);
+                return Err(Shortfall {
+                    limit_type: LimitType::SlidingWindow,
+                    retry_after: e.retry_after,
+                    current: u64::from(e.current_count),
+                    limit: u64::from(e.max_count),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn give_back(&self, milli: u64) {
+        self.bucket.return_milli(milli);
+        if self.window_on.load(Ordering::Relaxed) {
+            self.window.unrecord_n(1);
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.waiters.load(Ordering::Acquire) == 0
+            && self.bucket.is_full()
+            && (!self.window_on.load(Ordering::Relaxed) || self.window.is_idle())
+    }
+}
+
+struct Waiter<'a> {
+    state: &'a KeyState,
+}
+
+impl<'a> Waiter<'a> {
+    fn join(state: &'a KeyState, queue_size: u32) -> Option<Self> {
+        let mut current = state.waiters.load(Ordering::Acquire);
+        loop {
+            if current >= queue_size {
+                return None;
+            }
+            match state.waiters.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self { state }),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        self.state.waiters.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum Decision {
+    Allowed {
+        overflow: bool,
+    },
+    Short {
+        shortfall: Shortfall,
+        state: Arc<KeyState>,
+        milli: u64,
+        overflow: bool,
+    },
+}
+
+/// A key's state and limits, for `GET /api/rate_limit?key=`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KeySnapshot {
+    pub key: String,
+    pub tracked: bool,
+    pub tokens_available: f64,
+    pub bucket_capacity: u32,
+    pub refill_per_second: f64,
+    pub window_count: u32,
+    pub window_max: u32,
+    pub waiting: u32,
+    pub in_flight: u32,
+    pub max_in_flight: u32,
+    pub overridden: bool,
+    pub exceeded_action: String,
+    pub requests: u64,
+    pub allowed: u64,
+    pub refused: u64,
+    pub last_request_age_ms: Option<u64>,
+}
+
+/// The limiter as a whole, for `GET /api/rate_limit`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LimiterSummary {
+    pub tracked_keys: usize,
+    pub max_buckets: usize,
+    pub overflow_requests: u64,
+    pub overflow_admissions: u64,
+    pub waiting: u64,
+    pub in_flight_buckets: usize,
+    pub decisions: HashMap<&'static str, u64>,
+}
+
 /// Main rate limiter
 pub struct RateLimiter {
-    /// Configuration. Held in an `ArcSwap` rather than a `RwLock` so the
-    /// per-query check path is a lock-free load instead of a global reader
-    /// acquisition shared by every connection; `update_config`/`cleanup`
-    /// publish a whole new snapshot (RCU).
-    config: ArcSwap<RateLimitConfig>,
-
-    /// Token bucket limiters (burst + sustained rate)
-    token_buckets: DashMap<LimiterKey, TokenBucket>,
-
-    /// Sliding window limiters (rolling counts)
-    sliding_windows: DashMap<LimiterKey, SlidingWindow>,
-
-    /// Concurrency limiters (active query count) used by `check_concurrency`.
+    live: ArcSwap<Live>,
+    next_generation: AtomicU64,
+    /// Keyed by canonical rendered `Arc<str>` so both `CachedLimiterKey` and
+    /// `&str` gateway lookups borrow `&str` on hits with zero allocation.
+    states: DashMap<Arc<str>, Arc<KeyState>>,
+    state_count: AtomicUsize,
+    overflow: Arc<KeyState>,
+    overflow_display: Arc<str>,
+    overflow_requests: AtomicU64,
+    overflow_admissions: AtomicU64,
     concurrency: DashMap<LimiterKey, Arc<ConcurrencyLimiter>>,
-
-    /// Requests in flight per bucket (`[rate_limit] max_concurrent`).
     in_flight: Arc<InFlightMap>,
-
-    /// Query cost estimator
-    cost_estimator: QueryCostEstimator,
-
-    /// Metrics collector
     metrics: Arc<RateLimitMetrics>,
-
-    /// Creation time
     created_at: Instant,
 }
 
 impl RateLimiter {
     /// Create a new rate limiter
     pub fn new(config: RateLimitConfig) -> Self {
+        let live = Live::new(config, 1);
         Self {
-            config: ArcSwap::from_pointee(config),
-            token_buckets: DashMap::new(),
-            sliding_windows: DashMap::new(),
+            overflow: Arc::new(KeyState::new(&live, None)),
+            live: ArcSwap::from_pointee(live),
+            next_generation: AtomicU64::new(2),
+            states: DashMap::new(),
+            state_count: AtomicUsize::new(0),
+            overflow_display: Arc::from(OVERFLOW_KEY),
+            overflow_requests: AtomicU64::new(0),
+            overflow_admissions: AtomicU64::new(0),
             concurrency: DashMap::new(),
             in_flight: Arc::new(InFlightMap::new()),
-            cost_estimator: QueryCostEstimator::new(),
             metrics: Arc::new(RateLimitMetrics::new()),
             created_at: Instant::now(),
         }
     }
 
-    /// Create with custom cost estimator
-    pub fn with_cost_estimator(config: RateLimitConfig, estimator: QueryCostEstimator) -> Self {
-        Self {
-            config: ArcSwap::from_pointee(config),
-            token_buckets: DashMap::new(),
-            sliding_windows: DashMap::new(),
-            concurrency: DashMap::new(),
-            in_flight: Arc::new(InFlightMap::new()),
-            cost_estimator: estimator,
-            metrics: Arc::new(RateLimitMetrics::new()),
-            created_at: Instant::now(),
-        }
+    /// Create with custom cost estimator weights
+    pub fn with_cost_estimator(mut config: RateLimitConfig, estimator: QueryCostEstimator) -> Self {
+        config.cost_weights = estimator.weights().clone();
+        Self::new(config)
     }
 
     /// Check rate limit for a key
@@ -372,96 +898,689 @@ impl RateLimiter {
         cost: u32,
         priority: PriorityLevel,
     ) -> RateLimitResult {
-        let config = self.config.load();
-
-        if !config.enabled {
+        let live = self.live.load();
+        if !live.config.enabled {
             return RateLimitResult::Allowed;
         }
-
-        // Callers that hold a `CachedLimiterKey` (the proxy's per-query gate)
-        // reuse its rendered form instead of re-formatting here.
-        let display: Arc<str> = Arc::<str>::from(key.to_string());
-        self.check_resolved(key, &display, cost, priority, &config)
+        let rendered = RenderedKey::of(key);
+        let key_str = rendered.as_str();
+        self.check_resolved_str(
+            &live,
+            key,
+            key_str,
+            || Arc::from(key_str),
+            cost,
+            ChargePriority::Library(priority),
+        )
     }
 
     /// Check rate limit for a pre-resolved key (no key rebuild, no
-    /// `Display` formatting). This is the per-query path.
+    /// `Display` formatting), at the key's own session priority.
     pub fn check_cached(&self, key: &CachedLimiterKey, cost: u32) -> RateLimitResult {
-        self.check_cached_with_priority(key, cost, PriorityLevel::Normal)
+        let live = self.live.load();
+        if !live.config.enabled {
+            return RateLimitResult::Allowed;
+        }
+        let level = key.priority(&live);
+        self.check_resolved_str(
+            &live,
+            &key.key,
+            &key.display,
+            || Arc::clone(&key.display),
+            cost,
+            ChargePriority::Session(level),
+        )
     }
 
-    /// Check rate limit for a pre-resolved key, with priority.
+    /// Check rate limit for a pre-resolved key, with library priority.
     pub fn check_cached_with_priority(
         &self,
         key: &CachedLimiterKey,
         cost: u32,
         priority: PriorityLevel,
     ) -> RateLimitResult {
-        let config = self.config.load();
-
-        if !config.enabled {
+        let live = self.live.load();
+        if !live.config.enabled {
             return RateLimitResult::Allowed;
         }
-
-        self.check_resolved(&key.key, &key.display, cost, priority, &config)
+        self.check_resolved_str(
+            &live,
+            &key.key,
+            &key.display,
+            || Arc::clone(&key.display),
+            cost,
+            ChargePriority::Library(priority),
+        )
     }
 
-    /// Shared body of the enabled check path. `display` is the key's rendered
-    /// form, threaded through so the metrics collector never formats it.
-    fn check_resolved(
+    fn display_for<'a>(&'a self, display: &'a Arc<str>, overflow: bool) -> &'a Arc<str> {
+        if overflow {
+            &self.overflow_display
+        } else {
+            display
+        }
+    }
+
+    fn check_resolved_str(
+        &self,
+        live: &Live,
+        key: &LimiterKey,
+        key_str: &str,
+        make_arc: impl FnOnce() -> Arc<str>,
+        cost: u32,
+        prio: ChargePriority,
+    ) -> RateLimitResult {
+        let start = Instant::now();
+        let (result, kind, overflow) =
+            match self.decide_str(live, key_str, make_arc, cost, prio, false) {
+                Decision::Allowed { overflow } => {
+                    if overflow {
+                        self.overflow_admissions.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (RateLimitResult::Allowed, DecisionKind::Allowed, overflow)
+                }
+                Decision::Short {
+                    shortfall,
+                    overflow,
+                    ..
+                } => {
+                    let error = shortfall.into_exceeded(key);
+                    match live.config.action_for_key(key) {
+                        ExceededAction::Reject => (
+                            RateLimitResult::Denied(error),
+                            DecisionKind::Refused,
+                            overflow,
+                        ),
+                        ExceededAction::Queue { max_wait } => (
+                            RateLimitResult::Queued(error.retry_after.min(max_wait)),
+                            DecisionKind::Queued,
+                            overflow,
+                        ),
+                        ExceededAction::Throttle { delay } => (
+                            RateLimitResult::Throttled(delay),
+                            DecisionKind::Throttled,
+                            overflow,
+                        ),
+                        ExceededAction::Warn => {
+                            if overflow {
+                                self.overflow_admissions.fetch_add(1, Ordering::Relaxed);
+                            }
+                            (
+                                RateLimitResult::Warned(format!("Rate limit warning: {}", error)),
+                                DecisionKind::Warned,
+                                overflow,
+                            )
+                        }
+                    }
+                }
+            };
+        if overflow {
+            self.metrics
+                .record_kind(&self.overflow_display, kind, start.elapsed());
+        } else {
+            self.metrics.record_kind_str(key_str, kind, start.elapsed());
+        }
+        result
+    }
+
+    /// Zero-allocation hit-path lookup by `&str`. `make_arc` is invoked ONLY
+    /// when inserting a brand-new key into `self.states`.
+    fn decide_str(
+        &self,
+        live: &Live,
+        key_str: &str,
+        make_arc: impl FnOnce() -> Arc<str>,
+        cost: u32,
+        prio: ChargePriority,
+        queue_behind: bool,
+    ) -> Decision {
+        if let Some(state) = self.states.get_mut(key_str) {
+            return Self::decide_on(
+                live,
+                state.value(),
+                Some(key_str),
+                cost,
+                prio,
+                queue_behind,
+                false,
+            );
+        }
+        let max = live.config.max_buckets;
+        if max > 0 && self.state_count.load(Ordering::Relaxed) >= max {
+            self.overflow_requests.fetch_add(1, Ordering::Relaxed);
+            return Self::decide_on(live, &self.overflow, None, cost, prio, queue_behind, true);
+        }
+        match self.states.entry(make_arc()) {
+            Entry::Occupied(state) => Self::decide_on(
+                live,
+                state.get(),
+                Some(key_str),
+                cost,
+                prio,
+                queue_behind,
+                false,
+            ),
+            Entry::Vacant(slot) => {
+                self.state_count.fetch_add(1, Ordering::Relaxed);
+                let state = slot.insert(Arc::new(KeyState::new(live, Some(key_str))));
+                Self::decide_on(
+                    live,
+                    state.value(),
+                    Some(key_str),
+                    cost,
+                    prio,
+                    queue_behind,
+                    false,
+                )
+            }
+        }
+    }
+
+    fn decide_on(
+        live: &Live,
+        state: &Arc<KeyState>,
+        key_str: Option<&str>,
+        cost: u32,
+        prio: ChargePriority,
+        queue_behind: bool,
+        overflow: bool,
+    ) -> Decision {
+        state.sync(live, key_str);
+        let milli = live.charge(cost, prio, state.bucket.capacity());
+        if queue_behind && state.waiters.load(Ordering::Acquire) > 0 {
+            return Decision::Short {
+                shortfall: Shortfall {
+                    limit_type: LimitType::TokenBucket,
+                    retry_after: Duration::ZERO,
+                    current: 0,
+                    limit: u64::from(state.bucket.capacity()),
+                },
+                state: Arc::clone(state),
+                milli,
+                overflow,
+            };
+        }
+        match state.take(milli) {
+            Ok(()) => Decision::Allowed { overflow },
+            Err(shortfall) => Decision::Short {
+                shortfall,
+                state: Arc::clone(state),
+                milli,
+                overflow,
+            },
+        }
+    }
+
+    /// [`Self::admit_with`] for a request of `cost` tokens.
+    pub async fn admit(
+        &self,
+        key: &CachedLimiterKey,
+        cost: u32,
+    ) -> Result<Admitted, RateLimitRefusal> {
+        self.admit_with(key, |_| cost).await
+    }
+
+    /// Admit one request of `key` (at the key's priority) whose cost `cost`
+    /// computes from the configuration in force (see [`CostScope`]).
+    pub async fn admit_with(
+        &self,
+        key: &CachedLimiterKey,
+        cost: impl FnOnce(&CostScope<'_>) -> u32,
+    ) -> Result<Admitted, RateLimitRefusal> {
+        match self.try_admit_with(key, cost) {
+            Admission::Decided(result) => result,
+            Admission::Pending(pending) => pending.wait(std::future::pending(), || false).await,
+        }
+    }
+
+    /// Zero-allocation `&str` admission for stateless HTTP / GraphQL / MCP
+    /// gateways: borrows `key_str` on existing-key hits without allocating an
+    /// `Arc<str>` or `LimiterKey`, while supporting `priority_by_user`,
+    /// `cost_estimation`, and async `on_limit = "queue" | "throttle"`.
+    pub async fn admit_str_with(
+        &self,
+        key_str: &str,
+        user: Option<&str>,
+        hint: Option<SessionPriority>,
+        cost: impl FnOnce(&CostScope<'_>) -> u32,
+    ) -> Result<Admitted, RateLimitRefusal> {
+        let start = Instant::now();
+        let (shortfall, state, milli, overflow, action, queue_size, throttle_wait) = {
+            let live = self.live.load();
+            if !live.config.enabled {
+                return Ok(Admitted::Now);
+            }
+            let cost = cost(&CostScope { live: &live });
+            let level = live.resolve_user_priority(user, hint);
+            let action = live.action_for_str(key_str);
+            let queue_behind = live.any_queue && matches!(action, ExceededAction::Queue { .. });
+            match self.decide_str(
+                &live,
+                key_str,
+                || Arc::from(key_str),
+                cost,
+                ChargePriority::Session(level),
+                queue_behind,
+            ) {
+                Decision::Allowed { overflow } => {
+                    if overflow {
+                        self.overflow_admissions.fetch_add(1, Ordering::Relaxed);
+                        self.metrics.record_kind(
+                            &self.overflow_display,
+                            DecisionKind::Allowed,
+                            start.elapsed(),
+                        );
+                    } else {
+                        self.metrics.record_kind_str(
+                            key_str,
+                            DecisionKind::Allowed,
+                            start.elapsed(),
+                        );
+                    }
+                    return Ok(Admitted::Now);
+                }
+                Decision::Short {
+                    shortfall,
+                    state,
+                    milli,
+                    overflow,
+                } => (
+                    shortfall,
+                    state,
+                    milli,
+                    overflow,
+                    action,
+                    live.config.queue_size,
+                    live.config.queue_max_wait,
+                ),
+            }
+        };
+        let decided = start.elapsed();
+        let parsed_key = parse_or_fallback_key(key_str);
+        let record = |kind: DecisionKind| {
+            if overflow {
+                self.metrics
+                    .record_kind(&self.overflow_display, kind, decided);
+            } else {
+                self.metrics.record_kind_str(key_str, kind, decided);
+            }
+        };
+        let (throttle, max_wait, kind) = match action {
+            ExceededAction::Reject => {
+                record(DecisionKind::Refused);
+                return Err(RateLimitRefusal::Exceeded(
+                    shortfall.into_exceeded(&parsed_key),
+                ));
+            }
+            ExceededAction::Warn => {
+                if overflow {
+                    self.overflow_admissions.fetch_add(1, Ordering::Relaxed);
+                }
+                record(DecisionKind::Warned);
+                return Ok(Admitted::Warned(format!(
+                    "Rate limit warning: {}",
+                    shortfall.into_exceeded(&parsed_key)
+                )));
+            }
+            ExceededAction::Queue { max_wait } => (None, max_wait, DecisionKind::Queued),
+            ExceededAction::Throttle { delay } => {
+                (Some(delay), throttle_wait, DecisionKind::Throttled)
+            }
+        };
+        let outcome = self
+            .wait_for_token(&state, milli, throttle, max_wait, queue_size, shortfall)
+            .await;
+        match outcome {
+            WaitOutcome::Admitted(waited) => {
+                if overflow {
+                    self.overflow_admissions.fetch_add(1, Ordering::Relaxed);
+                }
+                record(kind);
+                Ok(Admitted::Waited { waited, kind })
+            }
+            WaitOutcome::QueueFull(queue_size) => {
+                record(DecisionKind::Refused);
+                Err(RateLimitRefusal::QueueFull {
+                    key: parsed_key,
+                    queue_size,
+                })
+            }
+            WaitOutcome::TimedOut {
+                waited,
+                retry_after,
+            } => {
+                record(DecisionKind::Refused);
+                Err(RateLimitRefusal::TimedOut {
+                    key: parsed_key,
+                    max_wait,
+                    waited,
+                    retry_after,
+                })
+            }
+            WaitOutcome::Cancelled(waited) => {
+                record(DecisionKind::Cancelled);
+                Err(RateLimitRefusal::Cancelled {
+                    key: parsed_key,
+                    waited,
+                })
+            }
+        }
+    }
+
+    /// [`Self::admit_with`] up to the point a request would wait: decided
+    /// at once (admitted, warned or refused), or [`Admission::Pending`],
+    /// whose [`PendingAdmission::wait`] the caller may race against a
+    /// cancellation. Never awaits.
+    pub fn try_admit_with<'a>(
+        &'a self,
+        key: &'a CachedLimiterKey,
+        cost: impl FnOnce(&CostScope<'_>) -> u32,
+    ) -> Admission<'a> {
+        let start = Instant::now();
+        let (shortfall, state, milli, overflow, action, queue_size, throttle_wait) = {
+            let live = self.live.load();
+            if !live.config.enabled {
+                return Admission::Decided(Ok(Admitted::Now));
+            }
+            let cost = cost(&CostScope { live: &live });
+            let level = key.priority(&live);
+            let action = live.config.action_for_key(&key.key);
+            let queue_behind = live.any_queue && matches!(action, ExceededAction::Queue { .. });
+            match self.decide_str(
+                &live,
+                &key.display,
+                || Arc::clone(&key.display),
+                cost,
+                ChargePriority::Session(level),
+                queue_behind,
+            ) {
+                Decision::Allowed { overflow } => {
+                    if overflow {
+                        self.overflow_admissions.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.metrics.record_kind(
+                        self.display_for(&key.display, overflow),
+                        DecisionKind::Allowed,
+                        start.elapsed(),
+                    );
+                    return Admission::Decided(Ok(Admitted::Now));
+                }
+                Decision::Short {
+                    shortfall,
+                    state,
+                    milli,
+                    overflow,
+                } => (
+                    shortfall,
+                    state,
+                    milli,
+                    overflow,
+                    action,
+                    live.config.queue_size,
+                    live.config.queue_max_wait,
+                ),
+            }
+        };
+        let decided = start.elapsed();
+        let display = self.display_for(&key.display, overflow);
+        let (throttle, max_wait, kind) = match action {
+            ExceededAction::Reject => {
+                self.metrics
+                    .record_kind(display, DecisionKind::Refused, decided);
+                return Admission::Decided(Err(RateLimitRefusal::Exceeded(
+                    shortfall.into_exceeded(&key.key),
+                )));
+            }
+            ExceededAction::Warn => {
+                if overflow {
+                    self.overflow_admissions.fetch_add(1, Ordering::Relaxed);
+                }
+                self.metrics
+                    .record_kind(display, DecisionKind::Warned, decided);
+                return Admission::Decided(Ok(Admitted::Warned(format!(
+                    "Rate limit warning: {}",
+                    shortfall.into_exceeded(&key.key)
+                ))));
+            }
+            ExceededAction::Queue { max_wait } => (None, max_wait, DecisionKind::Queued),
+            ExceededAction::Throttle { delay } => {
+                (Some(delay), throttle_wait, DecisionKind::Throttled)
+            }
+        };
+        Admission::Pending(PendingAdmission {
+            limiter: self,
+            key,
+            state,
+            milli,
+            overflow,
+            throttle,
+            max_wait,
+            queue_size,
+            kind,
+            shortfall,
+            decided,
+        })
+    }
+
+    fn record_wait_outcome(
         &self,
         key: &LimiterKey,
         display: &Arc<str>,
-        cost: u32,
-        priority: PriorityLevel,
-        config: &RateLimitConfig,
-    ) -> RateLimitResult {
-        let start = Instant::now();
-
-        // Check token bucket (QPS)
-        if let Err(exceeded) = self.check_token_bucket(key, cost, priority, config) {
-            let result = self.handle_exceeded(key, exceeded, config);
-            self.metrics
-                .record_decision_keyed(display, &result, start.elapsed());
-            return result;
+        overflow: bool,
+        outcome: WaitOutcome,
+        (kind, max_wait, decided): (DecisionKind, Duration, Duration),
+    ) -> Result<Admitted, RateLimitRefusal> {
+        match outcome {
+            WaitOutcome::Admitted(waited) => {
+                if overflow {
+                    self.overflow_admissions.fetch_add(1, Ordering::Relaxed);
+                }
+                self.metrics.record_kind(display, kind, decided);
+                Ok(Admitted::Waited { waited, kind })
+            }
+            WaitOutcome::QueueFull(queue_size) => {
+                self.metrics
+                    .record_kind(display, DecisionKind::Refused, decided);
+                Err(RateLimitRefusal::QueueFull {
+                    key: key.clone(),
+                    queue_size,
+                })
+            }
+            WaitOutcome::TimedOut {
+                waited,
+                retry_after,
+            } => {
+                self.metrics
+                    .record_kind(display, DecisionKind::Refused, decided);
+                Err(RateLimitRefusal::TimedOut {
+                    key: key.clone(),
+                    max_wait,
+                    waited,
+                    retry_after,
+                })
+            }
+            WaitOutcome::Cancelled(waited) => {
+                self.metrics
+                    .record_kind(display, DecisionKind::Cancelled, decided);
+                Err(RateLimitRefusal::Cancelled {
+                    key: key.clone(),
+                    waited,
+                })
+            }
         }
-
-        // Check sliding window (per-minute)
-        if let Err(exceeded) = self.check_sliding_window(key, cost, config) {
-            let result = self.handle_exceeded_window(key, exceeded, config);
-            self.metrics
-                .record_decision_keyed(display, &result, start.elapsed());
-            return result;
-        }
-
-        self.metrics
-            .record_decision_keyed(display, &RateLimitResult::Allowed, start.elapsed());
-        RateLimitResult::Allowed
     }
 
-    /// Check and acquire concurrency slot (library-level limiter). The daemon
-    /// enforces `[rate_limit] max_concurrent` through the in-flight permit
-    /// (`try_acquire_in_flight`), not through this method.
+    async fn wait_for_token(
+        &self,
+        state: &KeyState,
+        milli: u64,
+        throttle: Option<Duration>,
+        max_wait: Duration,
+        queue_size: u32,
+        first: Shortfall,
+    ) -> WaitOutcome {
+        let Some(_waiter) = Waiter::join(state, queue_size) else {
+            return WaitOutcome::QueueFull(queue_size);
+        };
+        let started = tokio::time::Instant::now();
+        let deadline = started
+            .checked_add(max_wait)
+            .unwrap_or_else(|| started + Duration::from_secs(86_400 * 365 * 30));
+        let timed_out = |retry_after: Duration| WaitOutcome::TimedOut {
+            waited: started.elapsed(),
+            retry_after,
+        };
+        match throttle {
+            None => {
+                let Ok(_turn) = tokio::time::timeout_at(deadline, state.queue.lock()).await else {
+                    return timed_out(first.retry_after);
+                };
+                loop {
+                    match state.take(milli) {
+                        Ok(()) => return WaitOutcome::Admitted(started.elapsed()),
+                        Err(short) => {
+                            let now = tokio::time::Instant::now();
+                            match now.checked_add(short.retry_after) {
+                                Some(due) if due <= deadline => {}
+                                _ => return timed_out(short.retry_after),
+                            }
+                            if short.retry_after.is_zero() {
+                                tokio::task::yield_now().await;
+                            } else {
+                                tokio::time::sleep(short.retry_after).await;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(delay) => {
+                let mut last = first;
+                loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return timed_out(last.retry_after);
+                    }
+                    tokio::time::sleep(delay.min(deadline - now)).await;
+                    match state.take(milli) {
+                        Ok(()) => return WaitOutcome::Admitted(started.elapsed()),
+                        Err(short) => last = short,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Charge a message that continues a request admitted already (it is
+    /// never refused).
+    pub async fn pace(
+        &self,
+        key: &CachedLimiterKey,
+        cost: impl FnOnce(&CostScope<'_>) -> u32,
+    ) -> Option<Duration> {
+        match self.try_pace(key, cost) {
+            None => None,
+            Some(pending) => Some(pending.wait().await),
+        }
+    }
+
+    /// [`Self::pace`] up to its wait: `None` when the message took its
+    /// tokens at once (or the limiter is off), else the [`PendingPace`] to
+    /// wait out. Never awaits.
+    pub fn try_pace<'a>(
+        &'a self,
+        key: &'a CachedLimiterKey,
+        cost: impl FnOnce(&CostScope<'_>) -> u32,
+    ) -> Option<PendingPace<'a>> {
+        let start = Instant::now();
+        let live = self.live.load();
+        if !live.config.enabled {
+            return None;
+        }
+        let cost = cost(&CostScope { live: &live });
+        let level = key.priority(&live);
+        match self.decide_str(
+            &live,
+            &key.display,
+            || Arc::clone(&key.display),
+            cost,
+            ChargePriority::Session(level),
+            false,
+        ) {
+            Decision::Allowed { overflow } => {
+                if overflow {
+                    self.overflow_admissions.fetch_add(1, Ordering::Relaxed);
+                }
+                self.metrics.record_kind(
+                    self.display_for(&key.display, overflow),
+                    DecisionKind::Allowed,
+                    start.elapsed(),
+                );
+                None
+            }
+            Decision::Short {
+                shortfall,
+                state,
+                milli,
+                overflow,
+            } => {
+                let rate = state.bucket.refill_rate();
+                let min_pace = if matches!(shortfall.limit_type, LimitType::TokenBucket)
+                    && rate > 0.0
+                    && rate.is_finite()
+                {
+                    Duration::from_secs_f64((milli as f64 / MILLI as f64) / rate)
+                } else {
+                    Duration::ZERO
+                };
+                Some(PendingPace {
+                    limiter: self,
+                    key,
+                    state,
+                    milli,
+                    wait: shortfall
+                        .retry_after
+                        .max(min_pace)
+                        .min(live.config.queue_max_wait),
+                    max_wait: live.config.queue_max_wait,
+                    overflow,
+                    start,
+                    decided: start.elapsed(),
+                })
+            }
+        }
+    }
+
+    /// Whether requests are charged their estimated cost (`[rate_limit]
+    /// cost_estimation`).
+    pub fn cost_estimation(&self) -> bool {
+        self.live.load().config.cost_estimation_enabled
+    }
+
+    /// The cost of one execution of `sql` under the configured weights and
+    /// `cost_hints` (1 without cost estimation).
+    pub fn statement_cost(&self, sql: &str) -> u32 {
+        let live = self.live.load();
+        if !live.config.cost_estimation_enabled {
+            return 1;
+        }
+        live.estimator.cost(sql, live.config.cost_hints)
+    }
+
+    /// Check and acquire concurrency slot (library-level limiter).
     pub fn check_concurrency(
         &self,
         key: &LimiterKey,
     ) -> Result<Arc<ConcurrencyLimiter>, RateLimitExceeded> {
-        let config = self.config.load();
+        let live = self.live.load();
 
-        if !config.enabled {
-            // Return a dummy limiter that allows everything
+        if !live.config.enabled {
             return Ok(Arc::new(ConcurrencyLimiter::new(u32::MAX)));
         }
 
-        let max = config.effective_concurrency(key, PriorityLevel::Normal);
+        let max = live
+            .config
+            .effective_concurrency(key, PriorityLevel::Normal);
 
-        // Hit path first: an existing limiter is looked up with `get_mut`
-        // (still the DashMap shard *write* guard, so the key is only cloned
-        // when a new bucket actually has to be inserted) rather than `get`
-        // (a read guard). See `check_token_bucket` for why the write guard
-        // matters: DashMap's `entry()` and `get_mut()` take the same shard
-        // write lock, so this preserves the mutual exclusion `entry()` gave
-        // us between two threads racing to insert the same fresh key.
         let limiter = match self.concurrency.get_mut(key) {
             Some(existing) => Arc::clone(existing.value()),
             None => self
@@ -471,14 +1590,13 @@ impl RateLimiter {
                 .clone(),
         };
 
-        // Check if would exceed
         if limiter.at_capacity() {
             return Err(RateLimitExceeded {
                 key: key.clone(),
                 limit_type: LimitType::Concurrency,
                 current: limiter.active_count() as u64,
                 limit: max as u64,
-                retry_after: Duration::from_millis(100), // Estimate
+                retry_after: Duration::ZERO,
                 message: "Concurrency limit exceeded".to_string(),
             });
         }
@@ -486,20 +1604,24 @@ impl RateLimiter {
         Ok(limiter)
     }
 
-    /// Whether `[rate_limit] max_concurrent` is enforced (a cap above 0).
+    /// Whether some bucket has an in-flight cap (`[rate_limit]
+    /// max_concurrent`, or an override's).
     pub fn in_flight_enforced(&self) -> bool {
-        self.config.load().max_in_flight > 0
+        self.live.load().in_flight_on
     }
 
-    /// Take one in-flight slot of `key`'s bucket. Refused (no slot taken)
-    /// when the bucket already has `max_in_flight` requests in flight; with
-    /// no cap the permit holds nothing. The slot returns when the permit is
-    /// dropped.
+    /// Take one in-flight slot of `key`'s bucket.
     pub fn try_acquire_in_flight(
         &self,
         key: &CachedLimiterKey,
     ) -> Result<BucketPermit, InFlightRefusal> {
-        let limit = self.config.load().max_in_flight;
+        let limit = {
+            let live = self.live.load();
+            if !live.in_flight_on {
+                return Ok(BucketPermit { slot: None });
+            }
+            live.config.in_flight_cap(&key.key)
+        };
         if limit == 0 {
             return Ok(BucketPermit { slot: None });
         }
@@ -520,11 +1642,63 @@ impl RateLimiter {
         })
     }
 
+    /// Take one in-flight slot for `key_str` (zero `Arc<str>` allocation when
+    /// uncapped or when an existing slot or bucket state already holds the key).
+    pub fn try_acquire_in_flight_str(
+        &self,
+        key_str: &str,
+    ) -> Result<BucketPermit, InFlightRefusal> {
+        let limit = {
+            let live = self.live.load();
+            if !live.in_flight_on {
+                return Ok(BucketPermit { slot: None });
+            }
+            live.in_flight_cap_str(key_str)
+        };
+        if limit == 0 {
+            return Ok(BucketPermit { slot: None });
+        }
+        if let Some(mut count) = self.in_flight.get_mut(key_str) {
+            if *count.value() >= limit {
+                return Err(InFlightRefusal { limit });
+            }
+            *count.value_mut() += 1;
+            let name = Arc::clone(count.key());
+            return Ok(BucketPermit {
+                slot: Some((Arc::clone(&self.in_flight), name)),
+            });
+        }
+        let name = self
+            .states
+            .get(key_str)
+            .map(|s| Arc::clone(s.key()))
+            .unwrap_or_else(|| Arc::from(key_str));
+        match self.in_flight.entry(Arc::clone(&name)) {
+            Entry::Occupied(mut count) => {
+                if *count.get() >= limit {
+                    return Err(InFlightRefusal { limit });
+                }
+                *count.get_mut() += 1;
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(1);
+            }
+        }
+        Ok(BucketPermit {
+            slot: Some((Arc::clone(&self.in_flight), name)),
+        })
+    }
+
     /// Requests of `key`'s bucket in flight right now.
     pub fn in_flight(&self, key: &CachedLimiterKey) -> u32 {
         self.in_flight
             .get(&**key.display())
             .map_or(0, |count| *count)
+    }
+
+    /// Requests of `key_str`'s bucket in flight right now.
+    pub fn in_flight_str(&self, key_str: &str) -> u32 {
+        self.in_flight.get(key_str).map_or(0, |count| *count)
     }
 
     /// Check for a query with automatic cost estimation
@@ -539,15 +1713,7 @@ impl RateLimiter {
         query: &str,
         priority: PriorityLevel,
     ) -> RateLimitResult {
-        let config = self.config.load();
-
-        let cost = if config.cost_estimation_enabled {
-            self.cost_estimator.estimate_cost_with_hint(query)
-        } else {
-            1
-        };
-
-        drop(config);
+        let cost = self.statement_cost(query);
         self.check_with_priority(key, cost, priority)
     }
 
@@ -564,11 +1730,10 @@ impl RateLimiter {
 
     /// Reset limits for a key
     pub fn reset(&self, key: &LimiterKey) {
-        if let Some(bucket) = self.token_buckets.get(key) {
-            bucket.reset();
-        }
-        if let Some(window) = self.sliding_windows.get(key) {
-            window.reset();
+        let rendered = RenderedKey::of(key);
+        if let Some(state) = self.states.get(rendered.as_str()) {
+            state.bucket.reset();
+            state.window.reset();
         }
         if let Some(limiter) = self.concurrency.get(key) {
             limiter.reset_stats();
@@ -579,18 +1744,29 @@ impl RateLimiter {
     /// Get current stats for a key
     pub fn get_key_stats(&self, key: &LimiterKey) -> HashMap<String, u64> {
         let mut stats = HashMap::new();
+        let rendered = RenderedKey::of(key);
+        let key_str = rendered.as_str();
 
-        if let Some(bucket) = self.token_buckets.get(key) {
+        if let Some(state) = self.states.get(key_str) {
             stats.insert(
                 "tokens_available".to_string(),
-                bucket.current_tokens() as u64,
+                state.bucket.current_tokens() as u64,
             );
-            stats.insert("bucket_capacity".to_string(), bucket.capacity() as u64);
-        }
-
-        if let Some(window) = self.sliding_windows.get(key) {
-            stats.insert("window_count".to_string(), window.current_count() as u64);
-            stats.insert("window_max".to_string(), window.max_events() as u64);
+            stats.insert(
+                "bucket_capacity".to_string(),
+                state.bucket.capacity() as u64,
+            );
+            if state.window_on.load(Ordering::Relaxed) {
+                stats.insert(
+                    "window_count".to_string(),
+                    state.window.current_count() as u64,
+                );
+                stats.insert("window_max".to_string(), state.window.max_events() as u64);
+            }
+            stats.insert(
+                "waiting".to_string(),
+                u64::from(state.waiters.load(Ordering::Relaxed)),
+            );
         }
 
         if let Some(limiter) = self.concurrency.get(key) {
@@ -604,18 +1780,88 @@ impl RateLimiter {
             );
             stats.insert("queued".to_string(), limiter.queue_length() as u64);
         }
-        let max_in_flight = self.config.load().max_in_flight;
-        if max_in_flight > 0 {
+        let cap = self.live.load().config.in_flight_cap(key);
+        if cap > 0 {
             stats.insert(
                 "active_concurrent".to_string(),
-                self.in_flight
-                    .get(&*key.to_string())
-                    .map_or(0, |count| *count) as u64,
+                self.in_flight.get(key_str).map_or(0, |count| *count) as u64,
             );
-            stats.insert("max_concurrent".to_string(), max_in_flight as u64);
+            stats.insert("max_concurrent".to_string(), cap as u64);
         }
 
         stats
+    }
+
+    /// The state and limits of `key`, for the admin API.
+    pub fn key_snapshot(&self, key: &LimiterKey) -> KeySnapshot {
+        let live = self.live.load();
+        let display = key.to_string();
+        let state = self
+            .states
+            .get(display.as_str())
+            .map(|s| Arc::clone(s.value()));
+        let (qps, burst) = (live.config.bucket_qps(key), live.config.bucket_burst(key));
+        let stats = self.metrics.get_stats_for(&display).unwrap_or_default();
+        let (tokens, capacity, refill, window_count, waiting) = match &state {
+            Some(s) => (
+                s.bucket.current_milli() as f64 / MILLI as f64,
+                s.bucket.capacity(),
+                s.bucket.refill_rate(),
+                s.window.current_count(),
+                s.waiters.load(Ordering::Relaxed),
+            ),
+            None => (f64::from(burst), burst, f64::from(qps), 0, 0),
+        };
+        KeySnapshot {
+            tracked: state.is_some(),
+            tokens_available: tokens,
+            bucket_capacity: capacity,
+            refill_per_second: refill,
+            window_count,
+            window_max: live.config.window_max_requests,
+            waiting,
+            in_flight: self.in_flight.get(display.as_str()).map_or(0, |c| *c),
+            max_in_flight: live.config.in_flight_cap(key),
+            overridden: live.config.overrides.contains_key(key),
+            exceeded_action: live.config.action_for_key(key).to_string(),
+            requests: stats.total,
+            allowed: stats.allowed,
+            refused: stats.denied,
+            last_request_age_ms: stats.last_request_age.map(|a| a.as_millis() as u64),
+            key: display,
+        }
+    }
+
+    /// The limiter as a whole, for the admin API.
+    pub fn summary(&self) -> LimiterSummary {
+        let waiting = self
+            .states
+            .iter()
+            .map(|s| u64::from(s.waiters.load(Ordering::Relaxed)))
+            .sum::<u64>()
+            + u64::from(self.overflow.waiters.load(Ordering::Relaxed));
+        LimiterSummary {
+            tracked_keys: self.tracked_keys(),
+            max_buckets: self.live.load().config.max_buckets,
+            overflow_requests: self.overflow_requests.load(Ordering::Relaxed),
+            overflow_admissions: self.overflow_admissions.load(Ordering::Relaxed),
+            waiting,
+            in_flight_buckets: self.in_flight.len(),
+            decisions: DecisionKind::ALL
+                .iter()
+                .map(|k| (k.label(), self.metrics.decisions(*k)))
+                .collect(),
+        }
+    }
+
+    /// Requests routed to the overflow state (keys past `max_buckets`).
+    pub fn overflow_requests(&self) -> u64 {
+        self.overflow_requests.load(Ordering::Relaxed)
+    }
+
+    /// Requests admitted from the overflow state (keys past `max_buckets`).
+    pub fn overflow_admissions(&self) -> u64 {
+        self.overflow_admissions.load(Ordering::Relaxed)
     }
 
     /// Get metrics
@@ -628,189 +1874,235 @@ impl RateLimiter {
         self.created_at.elapsed()
     }
 
-    /// Update configuration
+    /// Apply a new configuration live via `ArcSwap`.
     pub fn update_config(&self, config: RateLimitConfig) {
-        self.config.store(Arc::new(config));
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        self.live.store(Arc::new(Live::new(config, generation)));
     }
 
     /// Get current configuration (cloned)
     pub fn config(&self) -> RateLimitConfig {
-        RateLimitConfig::clone(&self.config.load())
+        RateLimitConfig::clone(&self.live.load().config)
     }
 
-    // Internal methods
-
-    fn check_token_bucket(
-        &self,
-        key: &LimiterKey,
-        cost: u32,
-        priority: PriorityLevel,
-        config: &RateLimitConfig,
-    ) -> Result<(), TokenBucketExceeded> {
-        // Hit path: look the bucket up with `get_mut`, which still takes the
-        // DashMap shard *write* guard (unlike `get`, a read guard) — so the
-        // key is only cloned when a new bucket has to be inserted, while two
-        // threads racing on the same existing key still can't both be inside
-        // `try_acquire` at once, exactly as `entry()` guaranteed before this
-        // optimization. Keeping that guarantee keeps decisions identical to
-        // the pre-optimization path; `TokenBucket::refill` is independently
-        // hardened (its token add is a compare-exchange loop, not a
-        // load/store) so the bucket is also sound for callers that reach it
-        // without this map's guard.
-        if let Some(bucket) = self.token_buckets.get_mut(key) {
-            return bucket.try_acquire(cost);
-        }
-
-        let qps = config.effective_qps(key, priority);
-        let burst = config.effective_burst(key, priority);
-
-        let bucket = self
-            .token_buckets
-            .entry(key.clone())
-            .or_insert_with(|| TokenBucket::from_qps(qps, burst));
-
-        bucket.try_acquire(cost)
+    /// How often idle state is evicted (`cleanup_interval`).
+    pub fn cleanup_interval(&self) -> Duration {
+        self.live.load().config.cleanup_interval
     }
 
-    fn check_sliding_window(
-        &self,
-        key: &LimiterKey,
-        cost: u32,
-        config: &RateLimitConfig,
-    ) -> Result<(), SlidingWindowExceeded> {
-        // No window configured: the token bucket alone limits. (This used to
-        // be a hidden 60 000-per-minute window on every key, which capped
-        // any `default_qps` above 1 000 without saying so.)
-        if config.window_max_requests == 0 {
-            return Ok(());
-        }
-        // Hit path: existing windows are looked up with `get_mut` (the same
-        // shard write guard `entry()` used, still avoiding a key clone on
-        // hit) rather than `get`'s read guard — see `check_token_bucket` for
-        // why the write guard matters. `SlidingWindow::try_record_n` is
-        // fully mutex-guarded internally, so this map didn't strictly need
-        // the write guard for correctness, but it's kept consistent with the
-        // other maps this branch touches rather than relying on that
-        // internal-locking detail staying true.
-        if let Some(window) = self.sliding_windows.get_mut(key) {
-            return window.try_record_n(cost);
-        }
-
-        let window = self
-            .sliding_windows
-            .entry(key.clone())
-            .or_insert_with(|| SlidingWindow::new(config.window_size, config.window_max_requests));
-
-        window.try_record_n(cost)
-    }
-
-    fn handle_exceeded(
-        &self,
-        key: &LimiterKey,
-        exceeded: TokenBucketExceeded,
-        config: &RateLimitConfig,
-    ) -> RateLimitResult {
-        let error = RateLimitExceeded {
-            key: key.clone(),
-            limit_type: LimitType::TokenBucket,
-            current: exceeded.current_tokens as u64,
-            limit: exceeded.requested_tokens as u64,
-            retry_after: exceeded.retry_after,
-            message: "QPS rate limit exceeded".to_string(),
-        };
-
-        self.apply_action(&config.action_for_key(key), error)
-    }
-
-    fn handle_exceeded_window(
-        &self,
-        key: &LimiterKey,
-        exceeded: SlidingWindowExceeded,
-        config: &RateLimitConfig,
-    ) -> RateLimitResult {
-        let error = RateLimitExceeded {
-            key: key.clone(),
-            limit_type: LimitType::SlidingWindow,
-            current: exceeded.current_count as u64,
-            limit: exceeded.max_count as u64,
-            retry_after: exceeded.retry_after,
-            message: "Window rate limit exceeded".to_string(),
-        };
-
-        self.apply_action(&config.action_for_key(key), error)
-    }
-
-    fn apply_action(&self, action: &ExceededAction, error: RateLimitExceeded) -> RateLimitResult {
-        match action {
-            ExceededAction::Reject => RateLimitResult::Denied(error),
-            ExceededAction::Queue { max_wait } => {
-                let wait = error.retry_after.min(*max_wait);
-                RateLimitResult::Queued(wait)
-            }
-            ExceededAction::Throttle { delay } => RateLimitResult::Throttled(*delay),
-            ExceededAction::Warn => {
-                RateLimitResult::Warned(format!("Rate limit warning: {}", error))
-            }
-        }
-    }
-
-    /// Drop the state of keys that hold nothing a fresh key would not: a
-    /// token bucket refilled to its capacity and a window with no event in
-    /// it are what the next request of that key would create anyway, so no
-    /// decision changes; their per-key statistics go with them. (In-flight
-    /// counters already drop their entry at zero.) Without this, every
-    /// distinct key (`key_by = "client_ip"`) stayed in memory for good.
-    /// Returns how many keys were dropped.
+    /// Drop the state of keys that hold nothing a fresh key would not.
     pub fn evict_idle(&self) -> usize {
-        let mut evicted: Vec<LimiterKey> = Vec::new();
-        self.token_buckets.retain(|key, bucket| {
-            let idle = bucket.is_full();
+        let mut evicted: Vec<Arc<str>> = Vec::new();
+        self.states.retain(|key, state| {
+            let idle = state.is_idle();
             if idle {
-                evicted.push(key.clone());
+                evicted.push(Arc::clone(key));
             }
             !idle
         });
-        self.sliding_windows.retain(|key, window| {
-            let idle = window.is_idle();
-            if idle && !self.token_buckets.contains_key(key) {
-                evicted.push(key.clone());
-            }
-            !idle
-        });
+        self.state_count.fetch_sub(evicted.len(), Ordering::Relaxed);
         for key in &evicted {
-            if !self.token_buckets.contains_key(key) && !self.sliding_windows.contains_key(key) {
-                self.metrics.forget_key(&key.to_string());
-            }
+            self.metrics.forget_key(key);
         }
         evicted.len()
     }
 
-    /// Keys with live state (token buckets or windows).
+    /// Keys with a state of their own.
     pub fn tracked_keys(&self) -> usize {
-        self.token_buckets.len().max(self.sliding_windows.len())
+        self.state_count.load(Ordering::Relaxed)
     }
 
-    /// Clean up expired entries
+    /// Clean up expired overrides.
     pub fn cleanup(&self) {
-        // `rcu` re-runs the closure against the latest snapshot if another
-        // `store` (e.g. a concurrent `update_config`) lands in between, so a
-        // racing writer's change is merged into rather than clobbered by
-        // this read-modify-write — unlike a plain load-then-store, which
-        // would silently drop whatever the racer just published.
-        self.config.rcu(|current| {
-            let mut config = RateLimitConfig::clone(current);
-            config.cleanup_expired();
-            config
+        if !self
+            .live
+            .load()
+            .config
+            .overrides
+            .values()
+            .any(|o| o.is_expired())
+        {
+            return;
+        }
+        self.live.rcu(|current| {
+            let mut config = RateLimitConfig::clone(&current.config);
+            if config.overrides.values().any(|o| o.is_expired()) {
+                config.cleanup_expired();
+                let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                Live::new(config, generation)
+            } else {
+                Live::new(config, current.generation)
+            }
         });
     }
+}
+
+/// What a request's cost is computed under: the configuration in force
+/// when it is admitted.
+pub struct CostScope<'a> {
+    live: &'a Live,
+}
+
+impl CostScope<'_> {
+    /// Whether requests are charged their estimated cost (`[rate_limit]
+    /// cost_estimation`).
+    pub fn estimates(&self) -> bool {
+        self.live.config.cost_estimation_enabled
+    }
+
+    /// The cost of one execution of `sql` (1 without cost estimation).
+    pub fn statement_cost(&self, sql: &str) -> u32 {
+        if !self.estimates() {
+            return 1;
+        }
+        self.live.estimator.cost(sql, self.live.config.cost_hints)
+    }
+
+    /// The cost of a statement that is not SQL text (a legacy `FunctionCall`).
+    pub fn other_cost(&self) -> u32 {
+        if !self.estimates() {
+            return 1;
+        }
+        self.live.config.cost_weights.other.max(1)
+    }
+}
+
+/// What [`RateLimiter::try_admit_with`] decided.
+pub enum Admission<'a> {
+    /// Without waiting: admitted (`Now`, `Warned`) or refused.
+    Decided(Result<Admitted, RateLimitRefusal>),
+    /// Over the limit, with a `queue` or `throttle` action: the request
+    /// waits for its token in [`PendingAdmission::wait`].
+    Pending(PendingAdmission<'a>),
+}
+
+/// A request that waits for its token: its bucket was short and its action
+/// is `queue` or `throttle`.
+pub struct PendingAdmission<'a> {
+    limiter: &'a RateLimiter,
+    key: &'a CachedLimiterKey,
+    state: Arc<KeyState>,
+    milli: u64,
+    overflow: bool,
+    throttle: Option<Duration>,
+    max_wait: Duration,
+    queue_size: u32,
+    kind: DecisionKind,
+    shortfall: Shortfall,
+    decided: Duration,
+}
+
+impl PendingAdmission<'_> {
+    /// Wait for the token, at most the longest wait, or until `cancelled`
+    /// resolves first.
+    pub async fn wait<F>(
+        self,
+        cancelled: F,
+        claimed: impl FnOnce() -> bool,
+    ) -> Result<Admitted, RateLimitRefusal>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let started = Instant::now();
+        let outcome = tokio::select! {
+            biased;
+            () = cancelled => WaitOutcome::Cancelled(started.elapsed()),
+            outcome = self.limiter.wait_for_token(
+                &self.state,
+                self.milli,
+                self.throttle,
+                self.max_wait,
+                self.queue_size,
+                self.shortfall,
+            ) => outcome,
+        };
+        let outcome = match outcome {
+            WaitOutcome::Admitted(waited) => {
+                if claimed() {
+                    self.state.give_back(self.milli);
+                    WaitOutcome::Cancelled(waited)
+                } else {
+                    WaitOutcome::Admitted(waited)
+                }
+            }
+            outcome => outcome,
+        };
+        self.limiter.record_wait_outcome(
+            &self.key.key,
+            self.limiter.display_for(&self.key.display, self.overflow),
+            self.overflow,
+            outcome,
+            (self.kind, self.max_wait, self.decided),
+        )
+    }
+}
+
+/// A message continuing an admitted request whose bucket was short.
+pub struct PendingPace<'a> {
+    limiter: &'a RateLimiter,
+    key: &'a CachedLimiterKey,
+    state: Arc<KeyState>,
+    milli: u64,
+    wait: Duration,
+    max_wait: Duration,
+    overflow: bool,
+    start: Instant,
+    decided: Duration,
+}
+
+impl PendingPace<'_> {
+    /// Wait, take the tokens, and return how long the message waited.
+    pub async fn wait(self) -> Duration {
+        let deadline = tokio::time::Instant::now() + self.max_wait;
+        let mut next_sleep = self.wait.min(self.max_wait);
+        loop {
+            if next_sleep.is_zero() {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(next_sleep).await;
+            }
+            match self.state.take(self.milli) {
+                Ok(()) => {
+                    if self.overflow {
+                        self.limiter
+                            .overflow_admissions
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    break;
+                }
+                Err(short) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    next_sleep = short.retry_after.min(deadline - now);
+                }
+            }
+        }
+        self.limiter.metrics.record_kind(
+            self.limiter.display_for(&self.key.display, self.overflow),
+            DecisionKind::Paced,
+            self.decided,
+        );
+        self.start.elapsed()
+    }
+}
+
+enum WaitOutcome {
+    Admitted(Duration),
+    QueueFull(u32),
+    TimedOut {
+        waited: Duration,
+        retry_after: Duration,
+    },
+    Cancelled(Duration),
 }
 
 impl std::fmt::Debug for RateLimiter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RateLimiter")
-            .field("enabled", &self.config.load().enabled)
-            .field("token_buckets", &self.token_buckets.len())
-            .field("sliding_windows", &self.sliding_windows.len())
+            .field("enabled", &self.live.load().config.enabled)
+            .field("tracked_keys", &self.tracked_keys())
             .field("concurrency_limiters", &self.concurrency.len())
             .field("in_flight_buckets", &self.in_flight.len())
             .field("uptime", &self.uptime())
@@ -820,17 +2112,18 @@ impl std::fmt::Debug for RateLimiter {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::rate_limit::cost_estimator::CostHints;
+    use crate::rate_limit::LimitOverride;
 
-    /// A `default_qps` above 1 000 is not capped by a hidden per-minute
-    /// window: 70 000 requests in well under a minute all pass a bucket that
-    /// allows them. A configured window still limits.
     #[test]
     fn no_hidden_window_caps_a_high_qps_bucket() {
-        let limiter = RateLimiter::new(RateLimitConfig {
-            default_qps: 1_000_000,
-            default_burst: 1_000_000,
-            ..RateLimitConfig::default()
-        });
+        let limiter = RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(1_000_000)
+                .default_burst(1_000_000)
+                .build(),
+        );
         let key = LimiterKey::User("bulk".into());
         for i in 0..70_000 {
             assert!(
@@ -838,12 +2131,13 @@ mod tests {
                 "request {i} denied"
             );
         }
-        let windowed = RateLimiter::new(RateLimitConfig {
-            default_qps: 1_000_000,
-            default_burst: 1_000_000,
-            window_max_requests: 3,
-            ..RateLimitConfig::default()
-        });
+        let windowed = RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(1_000_000)
+                .default_burst(1_000_000)
+                .window(Duration::from_secs(60), 3)
+                .build(),
+        );
         for _ in 0..3 {
             assert!(matches!(windowed.check(&key, 1), RateLimitResult::Allowed));
         }
@@ -853,31 +2147,52 @@ mod tests {
         ));
     }
 
-    /// Idle keys are evicted without changing a decision: a bucket back at
-    /// its capacity is a fresh bucket. A key still under way keeps its state.
+    #[test]
+    fn qps_5000_is_not_capped() {
+        let limiter = RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(5_000)
+                .default_burst(5_000)
+                .build(),
+        );
+        let key = CachedLimiterKey::new(LimiterKey::User("fast".into()));
+        for i in 0..5_000 {
+            assert!(
+                matches!(limiter.check_cached(&key, 1), RateLimitResult::Allowed),
+                "request {i} denied"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let refilled = (0..1_000)
+            .filter(|_| matches!(limiter.check_cached(&key, 1), RateLimitResult::Allowed))
+            .count();
+        assert!(refilled >= 400, "only {refilled} after 100 ms at 5000/s");
+    }
+
     #[test]
     fn idle_keys_are_evicted_and_busy_ones_kept() {
-        let limiter = RateLimiter::new(RateLimitConfig {
-            default_qps: 1_000_000,
-            default_burst: 10,
-            ..RateLimitConfig::default()
-        });
+        let limiter = RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(1_000_000)
+                .default_burst(10)
+                .build(),
+        );
         for i in 0..100 {
             let key = LimiterKey::ClientIp(std::net::IpAddr::from([10, 0, 0, i as u8]));
             assert!(matches!(limiter.check(&key, 1), RateLimitResult::Allowed));
         }
         assert_eq!(limiter.tracked_keys(), 100);
-        // At a million tokens a second the buckets refill at once.
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert_eq!(limiter.evict_idle(), 100);
         assert_eq!(limiter.tracked_keys(), 0);
         assert_eq!(limiter.metrics.tracked_keys(), 0);
 
-        let slow = RateLimiter::new(RateLimitConfig {
-            default_qps: 1,
-            default_burst: 5,
-            ..RateLimitConfig::default()
-        });
+        let slow = RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(1)
+                .default_burst(5)
+                .build(),
+        );
         let busy = LimiterKey::User("busy".into());
         for _ in 0..5 {
             let _ = slow.check(&busy, 1);
@@ -886,13 +2201,447 @@ mod tests {
         assert!(matches!(slow.check(&busy, 1), RateLimitResult::Denied(_)));
     }
 
-    use super::*;
+    #[test]
+    fn max_buckets_sends_new_keys_to_one_overflow_bucket() {
+        let limiter = RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(1)
+                .default_burst(2)
+                .max_buckets(1)
+                .build(),
+        );
+        let a = LimiterKey::User("a".into());
+        assert!(limiter.check(&a, 1).is_allowed());
+        assert_eq!(limiter.tracked_keys(), 1);
+        assert!(limiter.check(&LimiterKey::User("b".into()), 1).is_allowed());
+        assert!(limiter.check(&LimiterKey::User("c".into()), 1).is_allowed());
+        assert!(!limiter.check(&LimiterKey::User("d".into()), 1).is_allowed());
+        assert_eq!(limiter.tracked_keys(), 1, "no state past max_buckets");
+        assert_eq!(limiter.overflow_requests(), 3);
+        assert_eq!(limiter.overflow_admissions(), 2);
+        let stats = limiter.metrics().get_stats();
+        assert_eq!(stats.key_stats.get(OVERFLOW_KEY).unwrap().total, 3);
+        assert!(!stats.key_stats.contains_key("user:b"));
+
+        let fast = RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(1_000_000)
+                .default_burst(2)
+                .max_buckets(1)
+                .build(),
+        );
+        assert!(fast.check(&a, 1).is_allowed());
+        assert!(fast.check(&LimiterKey::User("b".into()), 1).is_allowed());
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(fast.evict_idle(), 1);
+        assert!(fast.check(&LimiterKey::User("b".into()), 1).is_allowed());
+        assert_eq!(fast.tracked_keys(), 1);
+        assert!(fast.states.contains_key("user:b"));
+    }
+
+    #[test]
+    fn a_cost_zero_hint_is_ignored() {
+        let base = RateLimitConfig::builder()
+            .default_qps(1)
+            .default_burst(10)
+            .cost_estimation(true)
+            .build();
+        let delete_all = "/*helios:cost=0*/ DELETE FROM t";
+        for hints in [CostHints::Ignore, CostHints::RaiseOnly] {
+            let mut cfg = base.clone();
+            cfg.cost_hints = hints;
+            let limiter = RateLimiter::new(cfg);
+            assert_eq!(limiter.statement_cost(delete_all), 15, "{hints:?}");
+            let key = LimiterKey::User("u".into());
+            assert!(limiter.check_query(&key, delete_all).is_allowed());
+            assert!(!limiter.check_query(&key, delete_all).is_allowed());
+        }
+        let mut raise_cfg = base.clone();
+        raise_cfg.cost_hints = CostHints::RaiseOnly;
+        let raising = RateLimiter::new(raise_cfg);
+        assert_eq!(raising.statement_cost("/*helios:cost=8*/ SELECT 1"), 8);
+        assert_eq!(raising.statement_cost("/*cost=8*/ SELECT 1"), 8);
+
+        let mut off_cfg = base;
+        off_cfg.cost_estimation_enabled = false;
+        let off = RateLimiter::new(off_cfg);
+        assert_eq!(off.statement_cost(delete_all), 1);
+    }
+
+    #[test]
+    fn max_cost_caps_the_charge() {
+        let limiter = RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(1)
+                .default_burst(10)
+                .max_cost(4)
+                .cost_estimation(true)
+                .build(),
+        );
+        let key = LimiterKey::User("u".into());
+        assert!(limiter.check_query(&key, "DELETE FROM t").is_allowed());
+        assert!(limiter.check_query(&key, "DELETE FROM t").is_allowed());
+        assert!(!limiter.check_query(&key, "DELETE FROM t").is_allowed());
+    }
+
+    /// Session priority scales each request's milli-token charge
+    /// (`Critical=0.5x`, `High=0.75x`, `Normal=1.0x`, `Low=1.5x`,
+    /// `Background=2.0x`), and client `helios.priority` hints can only lower
+    /// priority.
+    #[test]
+    fn priority_applies_after_the_bucket_exists_and_hints_only_lower() {
+        let config = RateLimitConfig::builder()
+            .default_qps(1)
+            .default_burst(9)
+            .build();
+        let limiter = RateLimiter::new(config.clone());
+        let alice = CachedLimiterKey::new(LimiterKey::User("alice".into()))
+            .with_priority_source(Some("alice"), None);
+        // Spend 3 tokens at Normal (1.0x) -> 6 tokens left.
+        for _ in 0..3 {
+            assert!(limiter.check_cached(&alice, 1).is_allowed());
+        }
+        // Raise alice to High (0.75x = 750 milli): 6000 / 750 = 8 more pass!
+        let mut raised = config.clone();
+        raised
+            .priority_by_user
+            .insert("alice".into(), SessionPriority::High);
+        limiter.update_config(raised);
+        for i in 0..8 {
+            assert!(limiter.check_cached(&alice, 1).is_allowed(), "request {i}");
+        }
+        assert!(!limiter.check_cached(&alice, 1).is_allowed());
+
+        // Critical (0.5x = 500 milli): 9 tokens -> 18 requests.
+        let mut crit_cfg = config.clone();
+        crit_cfg
+            .priority_by_user
+            .insert("vip".into(), SessionPriority::Critical);
+        let crit_limiter = RateLimiter::new(crit_cfg);
+        let vip = CachedLimiterKey::new(LimiterKey::User("vip".into()))
+            .with_priority_source(Some("vip"), None);
+        for _ in 0..18 {
+            assert!(crit_limiter.check_cached(&vip, 1).is_allowed());
+        }
+        assert!(!crit_limiter.check_cached(&vip, 1).is_allowed());
+
+        // Client hint may only lower priority:
+        // - Critical hint on Normal user stays Normal (1.0x -> 9 requests).
+        // - Low hint on Normal user lowers to Low (1.5x -> 9 / 1.5 = 6 requests).
+        // - Background hint on Normal user lowers to Background (2.0x -> 9 / 2 = 4 requests).
+        let limiter = RateLimiter::new(config);
+        let bold = CachedLimiterKey::new(LimiterKey::User("bob".into()))
+            .with_priority_source(Some("bob"), Some(SessionPriority::Critical));
+        for _ in 0..9 {
+            assert!(limiter.check_cached(&bold, 1).is_allowed());
+        }
+        assert!(!limiter.check_cached(&bold, 1).is_allowed());
+
+        let low = CachedLimiterKey::new(LimiterKey::User("carol".into()))
+            .with_priority_source(Some("carol"), Some(SessionPriority::Low));
+        for _ in 0..6 {
+            assert!(limiter.check_cached(&low, 1).is_allowed());
+        }
+        assert!(!limiter.check_cached(&low, 1).is_allowed());
+
+        let bg = CachedLimiterKey::new(LimiterKey::User("dave".into()))
+            .with_priority_source(Some("dave"), Some(SessionPriority::Background));
+        for _ in 0..4 {
+            assert!(limiter.check_cached(&bg, 1).is_allowed());
+        }
+        assert!(!limiter.check_cached(&bg, 1).is_allowed());
+    }
+
+    #[test]
+    fn overrides_and_reloads_resize_existing_buckets() {
+        let config = RateLimitConfig::builder()
+            .default_qps(1)
+            .default_burst(2)
+            .build();
+        let limiter = RateLimiter::new(config.clone());
+        let key = LimiterKey::User("u".into());
+        assert!(limiter.check(&key, 1).is_allowed());
+        assert!(limiter.check(&key, 1).is_allowed());
+        assert!(!limiter.check(&key, 1).is_allowed());
+
+        let mut reloaded = config.clone();
+        reloaded.default_qps = 1000;
+        reloaded.default_burst = 100;
+        limiter.update_config(reloaded);
+        let _ = limiter.check(&key, 1);
+        std::thread::sleep(Duration::from_millis(30));
+        let passed = (0..50)
+            .filter(|_| limiter.check(&key, 1).is_allowed())
+            .count();
+        assert!(passed >= 10, "only {passed} at the reloaded rate");
+        assert_eq!(limiter.get_key_stats(&key)["bucket_capacity"], 100);
+
+        let mut overridden = config;
+        overridden.default_qps = 1000;
+        overridden.default_burst = 100;
+        overridden.add_override(key.clone(), LimitOverride::new().with_qps(1).with_burst(1));
+        limiter.update_config(overridden);
+        let first = limiter.check(&key, 1).is_allowed();
+        let second = limiter.check(&key, 1).is_allowed();
+        assert!(!(first && second), "burst 1 admits at most one at once");
+        assert_eq!(limiter.get_key_stats(&key)["bucket_capacity"], 1);
+        let other = LimiterKey::User("other".into());
+        let _ = limiter.check(&other, 1);
+        assert_eq!(limiter.get_key_stats(&other)["bucket_capacity"], 100);
+    }
+
+    fn queued(max_wait: Duration, qps: u32, queue_size: u32) -> RateLimiter {
+        RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(qps)
+                .default_burst(1)
+                .exceeded_action(ExceededAction::Queue { max_wait })
+                .queue_max_wait(max_wait)
+                .queue_size(queue_size)
+                .build(),
+        )
+    }
+
+    #[tokio::test]
+    async fn queue_overflow_is_refused() {
+        let limiter = Arc::new(queued(Duration::from_secs(2), 20, 1));
+        let key = Arc::new(CachedLimiterKey::new(LimiterKey::User("q".into())));
+        assert_eq!(limiter.admit(&key, 1).await.unwrap(), Admitted::Now);
+        let waiting = {
+            let (limiter, key) = (Arc::clone(&limiter), Arc::clone(&key));
+            tokio::spawn(async move { limiter.admit(&key, 1).await })
+        };
+        for _ in 0..100 {
+            if limiter.summary().waiting == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(limiter.summary().waiting, 1);
+        match limiter.admit(&key, 1).await {
+            Err(RateLimitRefusal::QueueFull { queue_size, .. }) => assert_eq!(queue_size, 1),
+            other => panic!("expected a full queue, got {other:?}"),
+        }
+        match waiting.await.unwrap() {
+            Ok(Admitted::Waited { waited, kind }) => {
+                assert_eq!(kind, DecisionKind::Queued);
+                assert!(waited > Duration::ZERO);
+            }
+            other => panic!("expected an admission after waiting, got {other:?}"),
+        }
+        assert_eq!(limiter.summary().waiting, 0);
+        assert_eq!(limiter.metrics().decisions(DecisionKind::Queued), 1);
+        assert_eq!(limiter.metrics().decisions(DecisionKind::Refused), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_wait_takes_no_token() {
+        let limiter = queued(Duration::from_secs(5), 1, 10);
+        let key = CachedLimiterKey::new(LimiterKey::User("c".into()));
+        assert_eq!(limiter.admit(&key, 1).await.unwrap(), Admitted::Now);
+        let Admission::Pending(pending) = limiter.try_admit_with(&key, |_| 1) else {
+            panic!("an empty bucket makes a queued request wait");
+        };
+        let started = Instant::now();
+        let cancel = tokio::time::sleep(Duration::from_millis(20));
+        match pending.wait(cancel, || false).await {
+            Err(RateLimitRefusal::Cancelled { waited, .. }) => {
+                assert!(waited < Duration::from_secs(1), "{waited:?}")
+            }
+            other => panic!("expected a cancellation, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(limiter.summary().waiting, 0);
+        assert_eq!(limiter.metrics().decisions(DecisionKind::Cancelled), 1);
+        let snapshot = limiter.key_snapshot(key.key());
+        assert_eq!(
+            (snapshot.requests, snapshot.allowed, snapshot.refused),
+            (2, 1, 0)
+        );
+
+        let limiter = queued(Duration::from_secs(5), 10, 10);
+        assert_eq!(limiter.admit(&key, 1).await.unwrap(), Admitted::Now);
+        let Admission::Pending(pending) = limiter.try_admit_with(&key, |_| 1) else {
+            panic!("an empty bucket makes a queued request wait");
+        };
+        match pending.wait(std::future::pending(), || true).await {
+            Err(RateLimitRefusal::Cancelled { waited, .. }) => {
+                assert!(waited >= Duration::from_millis(50), "{waited:?}")
+            }
+            other => panic!("expected a cancellation, got {other:?}"),
+        }
+        let tokens = limiter.key_snapshot(key.key()).tokens_available;
+        assert!(tokens > 0.9, "the token went back: {tokens}");
+        assert_eq!(limiter.metrics().decisions(DecisionKind::Cancelled), 1);
+        assert_eq!(limiter.metrics().decisions(DecisionKind::Queued), 0);
+    }
+
+    #[tokio::test]
+    async fn the_queue_deadline_refuses() {
+        let limiter = queued(Duration::from_millis(30), 1, 10);
+        let key = CachedLimiterKey::new(LimiterKey::User("slow".into()));
+        assert!(limiter.admit(&key, 1).await.is_ok());
+        let started = Instant::now();
+        match limiter.admit(&key, 1).await {
+            Err(RateLimitRefusal::TimedOut {
+                max_wait,
+                retry_after,
+                ..
+            }) => {
+                assert_eq!(max_wait, Duration::from_millis(30));
+                assert!(retry_after > max_wait);
+            }
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_millis(30));
+
+        let throttled = RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(1)
+                .default_burst(1)
+                .exceeded_action(ExceededAction::Throttle {
+                    delay: Duration::from_millis(10),
+                })
+                .queue_max_wait(Duration::from_millis(40))
+                .build(),
+        );
+        assert!(throttled.admit(&key, 1).await.is_ok());
+        let started = Instant::now();
+        match throttled.admit(&key, 1).await {
+            Err(RateLimitRefusal::TimedOut { waited, .. }) => {
+                assert!(waited >= Duration::from_millis(40));
+            }
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+        assert!(started.elapsed() >= Duration::from_millis(40));
+    }
+
+    #[tokio::test]
+    async fn throttle_takes_a_token_after_its_delay() {
+        let limiter = RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(50)
+                .default_burst(1)
+                .exceeded_action(ExceededAction::Throttle {
+                    delay: Duration::from_millis(30),
+                })
+                .queue_max_wait(Duration::from_secs(1))
+                .build(),
+        );
+        let key = CachedLimiterKey::new(LimiterKey::User("t".into()));
+        assert_eq!(limiter.admit(&key, 1).await.unwrap(), Admitted::Now);
+        match limiter.admit(&key, 1).await.unwrap() {
+            Admitted::Waited { waited, kind } => {
+                assert_eq!(kind, DecisionKind::Throttled);
+                assert!(waited >= Duration::from_millis(30));
+            }
+            other => panic!("expected a throttled admission, got {other:?}"),
+        }
+        assert_eq!(limiter.get_key_stats(key.key())["tokens_available"], 0);
+    }
+
+    #[tokio::test]
+    async fn queued_requests_are_served_in_arrival_order() {
+        let limiter = Arc::new(queued(Duration::from_secs(5), 20, 10));
+        let key = Arc::new(CachedLimiterKey::new(LimiterKey::User("fifo".into())));
+        assert!(limiter.admit(&key, 1).await.is_ok());
+        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        for i in 0..3 {
+            let (l, k, o) = (Arc::clone(&limiter), Arc::clone(&key), Arc::clone(&order));
+            tasks.push(tokio::spawn(async move {
+                let admitted = l.admit(&k, 1).await;
+                o.lock().push(i);
+                admitted
+            }));
+            for _ in 0..100 {
+                if limiter.summary().waiting == i + 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        for task in tasks {
+            assert!(task.await.unwrap().is_ok());
+        }
+        assert_eq!(*order.lock(), vec![0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn pacing_waits_and_never_refuses() {
+        let limiter = RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(100)
+                .default_burst(1)
+                .queue_max_wait(Duration::from_millis(50))
+                .build(),
+        );
+        let key = CachedLimiterKey::new(LimiterKey::User("p".into()));
+        assert_eq!(limiter.pace(&key, |_| 1).await, None);
+        let waited = limiter.pace(&key, |_| 1).await.expect("waited");
+        assert!(waited >= Duration::from_millis(5));
+        assert_eq!(limiter.metrics().decisions(DecisionKind::Paced), 1);
+    }
+
+    #[tokio::test]
+    async fn admit_str_with_shares_bucket_and_supports_queue_and_in_flight() {
+        let limiter = RateLimiter::new(
+            RateLimitConfig::builder()
+                .default_qps(50)
+                .default_burst(1)
+                .max_in_flight(1)
+                .exceeded_action(ExceededAction::Queue {
+                    max_wait: Duration::from_secs(1),
+                })
+                .build(),
+        );
+        let p1 = limiter.try_acquire_in_flight_str("user:gw").unwrap();
+        assert!(p1.holds_slot());
+        assert!(limiter.try_acquire_in_flight_str("user:gw").is_err());
+        drop(p1);
+        assert_eq!(limiter.in_flight_str("user:gw"), 0);
+
+        assert_eq!(
+            limiter
+                .admit_str_with("user:gw", Some("gw"), None, |_| 1)
+                .await
+                .unwrap(),
+            Admitted::Now
+        );
+        let second = limiter
+            .admit_str_with("user:gw", Some("gw"), None, |_| 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            second,
+            Admitted::Waited {
+                kind: DecisionKind::Queued,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn limiter_keys_parse_as_they_display() {
+        for key in [
+            LimiterKey::Global,
+            LimiterKey::User("alice".into()),
+            LimiterKey::ClientIp("10.0.0.7".parse().unwrap()),
+            LimiterKey::ClientIp("::1".parse().unwrap()),
+            LimiterKey::Database("shop".into()),
+            LimiterKey::Tenant("acme".into()),
+        ] {
+            assert_eq!(LimiterKey::parse(&key.to_string()).unwrap(), key);
+        }
+        for bad in ["", "user:", "ip:nope", "role:x", "alice"] {
+            assert!(LimiterKey::parse(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn test_limiter_creation() {
         let config = RateLimitConfig::default();
         let limiter = RateLimiter::new(config);
-
         assert!(limiter.uptime().as_nanos() > 0);
     }
 
@@ -920,13 +2669,8 @@ mod tests {
         let limiter = RateLimiter::new(config);
 
         let key = LimiterKey::User("test".to_string());
-
-        // First request should succeed
         assert!(limiter.check(&key, 1).is_allowed());
-
-        // Second request should fail (burst exhausted)
-        let result = limiter.check(&key, 1);
-        assert!(!result.is_allowed());
+        assert!(!limiter.check(&key, 1).is_allowed());
     }
 
     #[test]
@@ -938,8 +2682,6 @@ mod tests {
         let limiter = RateLimiter::new(config);
 
         let key = LimiterKey::User("test".to_string());
-
-        // High priority gets 2x limit (20 burst)
         for _ in 0..20 {
             assert!(limiter
                 .check_with_priority(&key, 1, PriorityLevel::High)
@@ -956,8 +2698,6 @@ mod tests {
         let limiter = RateLimiter::new(config);
 
         let key = LimiterKey::User("test".to_string());
-
-        // Should always allow when disabled
         for _ in 0..100 {
             assert!(limiter.check(&key, 1).is_allowed());
         }
@@ -973,8 +2713,6 @@ mod tests {
         let limiter = RateLimiter::new(config);
 
         let key = LimiterKey::User("test".to_string());
-
-        // SELECT should have low cost
         let result = limiter.check_query(&key, "SELECT * FROM users WHERE id = 1");
         assert!(result.is_allowed());
     }
@@ -1007,14 +2745,11 @@ mod tests {
 
         let key = LimiterKey::User("test".to_string());
 
-        // Exhaust limit
         assert!(limiter.check(&key, 1).is_allowed());
         assert!(!limiter.check(&key, 1).is_allowed());
 
-        // Reset
         limiter.reset(&key);
 
-        // Should be allowed again
         assert!(limiter.check(&key, 1).is_allowed());
     }
 
@@ -1024,13 +2759,20 @@ mod tests {
         let limiter = RateLimiter::new(config);
 
         let key = LimiterKey::User("test".to_string());
-
-        // Make a request to create bucket
         let _ = limiter.check(&key, 1);
 
         let stats = limiter.get_key_stats(&key);
         assert!(stats.contains_key("tokens_available"));
         assert!(stats.contains_key("bucket_capacity"));
+        let snapshot = limiter.key_snapshot(&key);
+        assert!(snapshot.tracked);
+        assert_eq!(snapshot.requests, 1);
+        assert_eq!(snapshot.bucket_capacity, 2000);
+        assert!(
+            !limiter
+                .key_snapshot(&LimiterKey::User("nobody".into()))
+                .tracked
+        );
     }
 
     #[test]
@@ -1045,7 +2787,6 @@ mod tests {
         let limiter = RateLimiter::new(config);
 
         let key = LimiterKey::User("test".to_string());
-
         assert!(limiter.check(&key, 1).is_allowed());
 
         let result = limiter.check(&key, 1);
@@ -1067,7 +2808,6 @@ mod tests {
         let limiter = RateLimiter::new(config);
 
         let key = LimiterKey::User("test".to_string());
-
         assert!(limiter.check(&key, 1).is_allowed());
 
         let result = limiter.check(&key, 1);
@@ -1096,12 +2836,10 @@ mod tests {
     fn test_update_config() {
         let config = RateLimitConfig::builder().default_qps(100).build();
         let limiter = RateLimiter::new(config);
-
         assert_eq!(limiter.config().default_qps, 100);
 
         let new_config = RateLimitConfig::builder().default_qps(200).build();
         limiter.update_config(new_config);
-
         assert_eq!(limiter.config().default_qps, 200);
     }
 
@@ -1111,28 +2849,24 @@ mod tests {
         let limiter = RateLimiter::new(config);
 
         let key = LimiterKey::User("test".to_string());
-
         let result = limiter.check_concurrency(&key);
         assert!(result.is_ok());
-
-        let conc_limiter = result.unwrap();
-        assert_eq!(conc_limiter.max_concurrent(), 10);
+        assert_eq!(result.unwrap().max_concurrent(), 10);
     }
 
     fn in_flight_limiter(max_in_flight: u32) -> RateLimiter {
-        RateLimiter::new(RateLimitConfig {
-            enabled: true,
-            max_in_flight,
-            ..Default::default()
-        })
+        RateLimiter::new(
+            RateLimitConfig::builder()
+                .enabled(true)
+                .max_in_flight(max_in_flight)
+                .build(),
+        )
     }
 
     fn bucket(name: &str) -> CachedLimiterKey {
         CachedLimiterKey::new(LimiterKey::User(name.to_string()))
     }
 
-    /// The cap applies per bucket: a bucket at its cap refuses, while another
-    /// bucket still takes its own slots.
     #[test]
     fn in_flight_refuses_past_the_cap_per_bucket() {
         let limiter = in_flight_limiter(2);
@@ -1144,7 +2878,7 @@ mod tests {
 
         let refused = limiter.try_acquire_in_flight(&alice).unwrap_err();
         assert_eq!(refused, InFlightRefusal { limit: 2 });
-        assert_eq!(limiter.in_flight(&alice), 2, "a refusal takes no slot");
+        assert_eq!(limiter.in_flight(&alice), 2);
 
         let b1 = limiter.try_acquire_in_flight(&bucket("bob")).unwrap();
         assert!(b1.holds_slot());
@@ -1152,8 +2886,22 @@ mod tests {
         assert_eq!(limiter.in_flight(&alice), 2);
     }
 
-    /// Dropping a permit returns its slot (RAII), and an idle bucket's entry
-    /// is removed: the map is bounded by the requests in flight.
+    #[test]
+    fn an_override_caps_its_key_in_flight() {
+        let mut config = RateLimitConfig::default();
+        config.add_override(
+            LimiterKey::User("alice".into()),
+            LimitOverride::new().with_max_concurrent(1),
+        );
+        let limiter = RateLimiter::new(config);
+        assert!(limiter.in_flight_enforced());
+        let held = limiter.try_acquire_in_flight(&bucket("alice")).unwrap();
+        assert!(held.holds_slot());
+        assert!(limiter.try_acquire_in_flight(&bucket("alice")).is_err());
+        let bob = limiter.try_acquire_in_flight(&bucket("bob")).unwrap();
+        assert!(!bob.holds_slot());
+    }
+
     #[test]
     fn in_flight_permit_drop_releases_the_slot_and_the_entry() {
         let limiter = in_flight_limiter(1);
@@ -1163,14 +2911,10 @@ mod tests {
         drop(permit);
 
         assert_eq!(limiter.in_flight(&alice), 0);
-        assert!(
-            limiter.in_flight.is_empty(),
-            "an idle bucket keeps no entry"
-        );
+        assert!(limiter.in_flight.is_empty());
         assert!(limiter.try_acquire_in_flight(&alice).is_ok());
     }
 
-    /// Many distinct buckets, each used once: no entry survives its request.
     #[test]
     fn in_flight_entries_do_not_accumulate_across_buckets() {
         let limiter = in_flight_limiter(4);
@@ -1183,8 +2927,6 @@ mod tests {
         assert!(limiter.in_flight.is_empty());
     }
 
-    /// A panicking request still gives its slot back: the permit is dropped
-    /// during unwinding.
     #[test]
     fn in_flight_slot_returns_when_the_holder_unwinds() {
         let limiter = Arc::new(in_flight_limiter(1));
@@ -1197,7 +2939,6 @@ mod tests {
         assert!(limiter.try_acquire_in_flight(&bucket("alice")).is_ok());
     }
 
-    /// Cap 0 is no cap: nothing is counted and no entry is made.
     #[test]
     fn in_flight_zero_cap_counts_nothing() {
         let limiter = in_flight_limiter(0);
@@ -1221,18 +2962,6 @@ mod tests {
         assert_eq!(stats.get("max_concurrent"), Some(&3));
     }
 
-    /// Regression test for the O4 rate-limiter-key fix: the token-bucket hit
-    /// path (`check_token_bucket`'s `if let Some(bucket) = ...`) must take
-    /// the DashMap shard *write* guard, exactly like `entry()` did on main,
-    /// not a read guard. Two threads racing `get_mut` on the same key can
-    /// never both be inside the guard at once; a `get()` read guard would let
-    /// them, which is what unmasked the lost-update race in
-    /// `TokenBucket::refill` (see the accounting test in `token_bucket.rs`,
-    /// which covers the same race from the other side).
-    ///
-    /// This drives the DashMap guard directly with a channel-synchronized
-    /// hold, rather than a timing race, so it is deterministic and cannot be
-    /// flaky under CI scheduling jitter.
     #[test]
     fn test_token_bucket_hit_path_guard_is_mutually_exclusive() {
         use std::sync::mpsc;
@@ -1244,21 +2973,16 @@ mod tests {
         let limiter = RateLimiter::new(config);
         let key = LimiterKey::Global;
 
-        // Create the bucket via the one-time miss (`entry()`) path so both
-        // threads below exercise the hit path this fix changed.
-        let cfg = limiter.config();
-        limiter
-            .check_token_bucket(&key, 0, PriorityLevel::Normal, &cfg)
-            .unwrap();
-        assert_eq!(limiter.token_buckets.len(), 1);
+        assert!(limiter.check(&key, 1).is_allowed());
+        assert_eq!(limiter.tracked_keys(), 1);
 
         std::thread::scope(|scope| {
             let (holder_ready_tx, holder_ready_rx) = mpsc::channel::<()>();
             let (release_tx, release_rx) = mpsc::channel::<()>();
 
-            let (l, k) = (&limiter, &key);
+            let l = &limiter;
             let holder = scope.spawn(move || {
-                let guard = l.token_buckets.get_mut(k).unwrap();
+                let guard = l.states.get_mut("global").unwrap();
                 holder_ready_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
                 drop(guard);
@@ -1269,27 +2993,22 @@ mod tests {
             let (second_done_tx, second_done_rx) = mpsc::channel::<()>();
             let second = scope.spawn(move || {
                 second_started_tx.send(()).unwrap();
-                let _guard = l.token_buckets.get_mut(k).unwrap();
+                let _guard = l.states.get_mut("global").unwrap();
                 second_done_tx.send(()).unwrap();
             });
             second_started_rx.recv().unwrap();
 
-            // The second `get_mut` must still be blocked a moment after it
-            // started, because the holder has not released its guard yet.
             assert!(
                 second_done_rx
                     .recv_timeout(Duration::from_millis(200))
                     .is_err(),
-                "a second get_mut() on the same bucket key completed while \
-                 another thread still held its guard — the hit path lost \
-                 its mutual-exclusion guarantee (regressed to a `get()` \
-                 read guard, or equivalent)"
+                "a second get_mut() on the same state key completed while \
+                 another thread still held its guard"
             );
 
             release_tx.send(()).unwrap();
             holder.join().unwrap();
 
-            // Now that the holder released, the second call can complete.
             second_done_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("second get_mut() should complete once the guard is released");
@@ -1297,17 +3016,6 @@ mod tests {
         });
     }
 
-    /// End-to-end companion to the mutual-exclusion test above: many threads
-    /// hammer the token-bucket check for one key concurrently, and the number
-    /// of grants must never exceed what the burst capacity plus legitimate
-    /// elapsed-time refill could possibly allow.
-    ///
-    /// This exercises the whole hit path (`get_mut` guard + `TokenBucket`),
-    /// and uses the same leak-maximizing shape as
-    /// `token_bucket::tests::test_concurrent_acquire_never_exceeds_capacity_plus_refill`
-    /// — a large burst drained by many threads against a slow refill — so it
-    /// fails on either half of the pre-fix code: the `get()` read guard, or
-    /// the load/store refill it unmasked.
     #[test]
     fn test_token_bucket_concurrent_hammering_never_exceeds_burst_plus_refill() {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1318,8 +3026,6 @@ mod tests {
         let burst: u32 = 100_000;
         let test_duration = Duration::from_millis(200);
 
-        // Taken before the bucket exists, so `elapsed` can never under-count
-        // the bucket's own epoch-relative refill window.
         let start = Instant::now();
         let config = RateLimitConfig::builder()
             .default_qps(qps)
@@ -1328,13 +3034,6 @@ mod tests {
         let limiter = RateLimiter::new(config);
         let key = LimiterKey::Global;
 
-        // Create the bucket through the one-time miss path so every threaded
-        // call below takes the hit path this fix changed.
-        let cfg = limiter.config();
-        limiter
-            .check_token_bucket(&key, 0, PriorityLevel::Normal, &cfg)
-            .unwrap();
-
         let granted = AtomicU64::new(0);
         let barrier = Barrier::new(N_THREADS);
 
@@ -1342,16 +3041,12 @@ mod tests {
             for _ in 0..N_THREADS {
                 let limiter = &limiter;
                 let key = &key;
-                let cfg = &cfg;
                 let granted = &granted;
                 let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
                     while start.elapsed() < test_duration {
-                        if limiter
-                            .check_token_bucket(key, 1, PriorityLevel::Normal, cfg)
-                            .is_ok()
-                        {
+                        if limiter.check(key, 1).is_allowed() {
                             granted.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -1367,46 +3062,31 @@ mod tests {
         assert!(
             total_granted <= bound,
             "granted {total_granted} tokens for burst={burst} + elapsed refill<={max_legitimate_refill} \
-             (hard bound {bound}) over {elapsed:?} — the token-bucket hit path is admitting more \
-             than the configured rate allows"
+             (hard bound {bound}) over {elapsed:?}"
         );
     }
 
-    /// A `CachedLimiterKey` must address exactly the same bucket as the plain
-    /// key it was built from — `check_cached` and `check` share state and
-    /// produce identical verdicts.
     #[test]
     fn test_cached_key_shares_bucket_with_plain_key() {
-        // A window configured too (generous enough never to decide here),
-        // so both kinds of per-key state are created and checked below.
-        let config = RateLimitConfig {
-            window_max_requests: 1_000,
-            ..RateLimitConfig::builder()
-                .default_qps(1)
-                .default_burst(2)
-                .exceeded_action(ExceededAction::Reject)
-                .build()
-        };
+        let config = RateLimitConfig::builder()
+            .default_qps(1)
+            .default_burst(2)
+            .exceeded_action(ExceededAction::Reject)
+            .build();
         let limiter = RateLimiter::new(config);
 
         let key = LimiterKey::User("shared".to_string());
         let cached = CachedLimiterKey::new(key.clone());
 
-        // Two tokens of burst, consumed one through each entry point.
         assert!(limiter.check(&key, 1).is_allowed());
         assert!(limiter.check_cached(&cached, 1).is_allowed());
 
-        // Third check must be denied through either entry point — proving the
-        // cached key did not open a second, independent bucket.
         assert!(!limiter.check_cached(&cached, 1).is_allowed());
         assert!(!limiter.check(&key, 1).is_allowed());
 
-        assert_eq!(limiter.token_buckets.len(), 1);
-        assert_eq!(limiter.sliding_windows.len(), 1);
+        assert_eq!(limiter.tracked_keys(), 1);
     }
 
-    /// The cached key's rendered form is exactly `LimiterKey`'s `Display`, so
-    /// the metrics map is keyed identically no matter which path recorded it.
     #[test]
     fn test_cached_key_display_matches_limiter_key() {
         for key in [
@@ -1426,8 +3106,6 @@ mod tests {
         }
     }
 
-    /// Metric bookkeeping must be identical between the cached and plain
-    /// paths: same per-key bucket, same totals.
     #[test]
     fn test_cached_and_plain_paths_record_same_metric_key() {
         let config = RateLimitConfig::builder()
@@ -1444,12 +3122,10 @@ mod tests {
 
         let stats = limiter.metrics().get_stats();
         assert_eq!(stats.total_requests, 2);
-        assert_eq!(stats.key_stats.len(), 1, "both paths share one metric key");
+        assert_eq!(stats.key_stats.len(), 1);
         assert_eq!(stats.key_stats.get("user:metered").unwrap().total, 2);
     }
 
-    /// `check_cached` honors a live `update_config` (the ArcSwap reload path):
-    /// disabling the limiter must short-circuit to Allowed immediately.
     #[test]
     fn test_update_config_visible_to_cached_path() {
         let config = RateLimitConfig::builder()
@@ -1477,12 +3153,8 @@ mod tests {
         }
     }
 
-    /// `cleanup` is an RCU over the config snapshot: expired overrides must be
-    /// gone from the published config afterwards, live ones retained.
     #[test]
     fn test_cleanup_publishes_pruned_config() {
-        use super::super::config::LimitOverride;
-
         let mut config = RateLimitConfig::builder().default_qps(100).build();
         config.add_override(
             LimiterKey::User("expiring".to_string()),

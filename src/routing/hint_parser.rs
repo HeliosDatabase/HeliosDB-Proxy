@@ -114,6 +114,7 @@ impl HintParser {
                 .parse::<u64>()
                 .ok()
                 .map(|s| RoutingHint::CacheTtl(Duration::from_secs(s))),
+            "min_lsn" => crate::lsn::parse_lsn(value).map(RoutingHint::MinLsn),
             _ => None,
         }
     }
@@ -268,6 +269,8 @@ pub struct ParsedHints {
     pub twr: Option<bool>,
     /// Cache TTL override (if specified)
     pub cache_ttl: Option<Duration>,
+    /// Minimum causal WAL LSN / commit watermark (`/*helios:min_lsn=0/16B3748*/`)
+    pub min_lsn: Option<u64>,
 }
 
 impl ParsedHints {
@@ -286,6 +289,9 @@ impl ParsedHints {
             RoutingHint::Branch(name) => self.branch = Some(name.clone()),
             RoutingHint::TransparentWriteRouting(enabled) => self.twr = Some(*enabled),
             RoutingHint::CacheTtl(dur) => self.cache_ttl = Some(*dur),
+            RoutingHint::MinLsn(lsn) => {
+                self.min_lsn = Some(self.min_lsn.map_or(*lsn, |cur| cur.max(*lsn)));
+            }
             _ => {}
         }
         self.hints.push(hint);
@@ -389,6 +395,9 @@ pub enum RoutingHint {
 
     /// Cache TTL override
     CacheTtl(Duration),
+
+    /// Minimum causal WAL LSN / commit watermark (`0/16B3748` or decimal `u64`)
+    MinLsn(u64),
 }
 
 /// Route target types
@@ -1049,5 +1058,20 @@ mod tests {
         assert_eq!(hints.route, Some(RouteTarget::Standby));
         assert_eq!(hints.cache, Some(CacheBehavior::Skip));
         assert_eq!(parser.strip(query), "SELECT a - b / c FROM t -- x");
+    }
+
+    #[test]
+    fn min_lsn_hint_parses_pg_hex_and_decimal_watermarks() {
+        let parser = HintParser::new();
+        let query = "/*helios:min_lsn=0/16B3748*/ SELECT * FROM items WHERE id = 1";
+        let hints = parser.parse(query);
+        assert_eq!(hints.min_lsn, Some(0x16B3748));
+        assert_eq!(parser.strip(query), "SELECT * FROM items WHERE id = 1");
+
+        // Multiple min_lsn hints keep the maximum causal watermark.
+        let multi = "/*helios:min_lsn=100,route=standby*/ SELECT /*helios:min_lsn=0/FF*/ 1";
+        let hints2 = parser.parse(multi);
+        assert_eq!(hints2.min_lsn, Some(0xFF));
+        assert_eq!(hints2.route, Some(RouteTarget::Standby));
     }
 }

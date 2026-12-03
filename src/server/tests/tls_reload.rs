@@ -15,6 +15,7 @@ fn tls(cert: &str, key: &str) -> Option<TlsConfig> {
         key_path: fixture(key),
         ca_path: None,
         require_client_cert: false,
+        ..Default::default()
     })
 }
 

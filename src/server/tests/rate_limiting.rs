@@ -4,12 +4,11 @@ use crate::rate_limit::{LimiterKey, RateLimitConfig, RateLimitResult, RateLimite
 fn burst_allows_then_denies() {
     // Mirror the wiring's config conversion: tiny bucket, reject on
     // exceed (the engine default).
-    let cfg = RateLimitConfig {
-        enabled: true,
-        default_qps: 1,
-        default_burst: 2,
-        ..Default::default()
-    };
+    let cfg = RateLimitConfig::builder()
+        .enabled(true)
+        .default_qps(1)
+        .default_burst(2)
+        .build();
     let limiter = RateLimiter::new(cfg);
     let key = LimiterKey::User("u".to_string());
 
@@ -38,13 +37,14 @@ async fn session_key_is_memoized_after_startup_params() {
     let mut cfg = super::test_config();
     cfg.rate_limit.key_by = RateLimitKeyBy::User;
 
+    let server = super::ProxyServer::new(cfg.clone()).unwrap();
     let session = super::make_test_session();
     {
         let mut vars = session.variables.write().await;
         vars.insert("user".into(), "alice".into());
     }
 
-    let first = super::ProxyServer::rate_limit_key(&session, &cfg).await;
+    let first = super::ProxyServer::rate_limit_key(&session, &server.state, &cfg).await;
     assert_eq!(first.as_ref().to_string(), "user:alice");
     drop(first);
 
@@ -55,7 +55,7 @@ async fn session_key_is_memoized_after_startup_params() {
 
     // The second call must borrow the memoized value rather than
     // rebuild one.
-    let second = super::ProxyServer::rate_limit_key(&session, &cfg).await;
+    let second = super::ProxyServer::rate_limit_key(&session, &server.state, &cfg).await;
     assert!(
         matches!(second, std::borrow::Cow::Borrowed(_)),
         "key was rebuilt instead of reused"
@@ -74,9 +74,10 @@ async fn key_is_not_memoized_before_startup_params() {
     let mut cfg = super::test_config();
     cfg.rate_limit.key_by = RateLimitKeyBy::Database;
 
+    let server = super::ProxyServer::new(cfg.clone()).unwrap();
     let session = super::make_test_session();
 
-    let early = super::ProxyServer::rate_limit_key(&session, &cfg).await;
+    let early = super::ProxyServer::rate_limit_key(&session, &server.state, &cfg).await;
     assert_eq!(early.as_ref().to_string(), "db:");
     assert!(
         matches!(early, std::borrow::Cow::Owned(_)),
@@ -93,7 +94,7 @@ async fn key_is_not_memoized_before_startup_params() {
         vars.insert("database".into(), "shop".into());
     }
 
-    let later = super::ProxyServer::rate_limit_key(&session, &cfg).await;
+    let later = super::ProxyServer::rate_limit_key(&session, &server.state, &cfg).await;
     assert_eq!(later.as_ref().to_string(), "db:shop");
     drop(later);
     assert!(session.rate_limit_key.get().is_some());
@@ -112,8 +113,9 @@ async fn variable_free_keys_are_cached_immediately() {
         let mut cfg = super::test_config();
         cfg.rate_limit.key_by = key_by;
 
+        let server = super::ProxyServer::new(cfg.clone()).unwrap();
         let session = super::make_test_session();
-        let key = super::ProxyServer::rate_limit_key(&session, &cfg).await;
+        let key = super::ProxyServer::rate_limit_key(&session, &server.state, &cfg).await;
         assert_eq!(key.as_ref().to_string(), expected);
         drop(key);
         assert!(session.rate_limit_key.get().is_some());
@@ -122,12 +124,11 @@ async fn variable_free_keys_are_cached_immediately() {
 
 #[test]
 fn distinct_keys_have_independent_buckets() {
-    let cfg = RateLimitConfig {
-        enabled: true,
-        default_qps: 1,
-        default_burst: 1,
-        ..Default::default()
-    };
+    let cfg = RateLimitConfig::builder()
+        .enabled(true)
+        .default_qps(1)
+        .default_burst(1)
+        .build();
     let limiter = RateLimiter::new(cfg);
     // Each user gets its own bucket: both first checks are admitted.
     assert!(matches!(
@@ -156,7 +157,7 @@ async fn a_rate_limited_statement_inside_a_transaction_reports_status_t() {
     let session = super::make_test_session();
     // Spend the bucket's only token: the next statements are refused.
     assert!(
-        super::ProxyServer::rate_limit_check(&session, &state, &config, || false)
+        super::ProxyServer::rate_limit_check(&session, &state, &config, || false, |_| 1)
             .await
             .is_none()
     );

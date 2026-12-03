@@ -18,6 +18,10 @@
 //! and `cache/mcp/*` the MCP tool-result cache (`[mcp] tool_cache_*`): a hit,
 //! a miss that stores, and a store that evicts at the owner's bound.
 
+#[cfg(feature = "query-cache")]
+#[path = "../tests/common_tmp.rs"]
+mod common_tmp;
+
 use criterion::{criterion_group, criterion_main, Criterion};
 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
 use std::hint::black_box;
@@ -48,7 +52,7 @@ fn bench_l2_cache(c: &mut Criterion) {
     let memory = L2WarmCache::new(L2Config::default());
     rt.block_on(memory.put(key.clone(), result.clone()));
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common_tmp::tempdir();
     let spill = L2WarmCache::new(L2Config {
         storage: StorageBackend::Mmap,
         mmap_path: Some(dir.path().join("spill")),
@@ -911,6 +915,198 @@ fn bench_mcp_tool_cache(c: &mut Criterion) {
 #[cfg(not(feature = "query-cache"))]
 fn bench_mcp_tool_cache(_c: &mut Criterion) {}
 
+/// A frontend frame: `tag`, its length, `payload`.
+#[cfg(feature = "query-cache")]
+fn frontend_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![tag];
+    frame.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// A named statement's `Bind` (one text parameter `value`, one text result
+/// column), `Execute` (no row limit) and `Sync`: the batch a server-prepared
+/// statement's execution sends.
+#[cfg(feature = "query-cache")]
+fn named_execution(statement: &str, value: &str) -> Vec<u8> {
+    let mut bind = vec![0u8];
+    bind.extend_from_slice(statement.as_bytes());
+    bind.push(0);
+    bind.extend_from_slice(&1u16.to_be_bytes());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    bind.extend_from_slice(&1u16.to_be_bytes());
+    bind.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    bind.extend_from_slice(value.as_bytes());
+    bind.extend_from_slice(&1u16.to_be_bytes());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    [
+        frontend_frame(b'B', &bind),
+        frontend_frame(b'E', &[0, 0, 0, 0, 0]),
+        frontend_frame(b'S', &[]),
+    ]
+    .concat()
+}
+
+/// The query cache on the extended protocol (`PX-P06` + `PX-P03`), through the
+/// public surface the daemon's extended path uses, with a 1 KiB result:
+/// - `plan_namespace`: parse a named statement's `Bind`/`Execute`/`Sync` batch
+///   (`cache::extended::ExtendedRead::of`) and derive its 32-byte namespace
+///   from the session scope;
+/// - `l1_hit_1k`: derive the stack-allocated 65-byte L1 key (`l1_key_bytes`)
+///   and hit L1 (`QueryCache::get_extended`, `CacheLevel::L1Hot`);
+/// - `l2_hit_1k`: hit L2 without L1 (`QueryCache::get_extended`, `repeats = true`);
+/// - `miss_store_1k`: rotating bound values with `single_flight` off;
+/// - `miss_store_1k_single_flight`: rotating bound values with `single_flight` on.
+#[cfg(feature = "query-cache")]
+fn bench_extended_cache(c: &mut Criterion) {
+    use bytes::Bytes;
+    use heliosdb_proxy::cache::extended::ExtendedRead;
+    use heliosdb_proxy::cache::{CacheConfig, CacheContext, CacheLevel, CacheLookup, QueryCache};
+    use std::collections::HashMap;
+    use std::time::Duration;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let sql = "SELECT id, name, email FROM accounts WHERE id = $1 AND status = 'active'";
+    let mut parse = b"s1\0".to_vec();
+    parse.extend_from_slice(sql.as_bytes());
+    parse.push(0);
+    parse.extend_from_slice(&1u16.to_be_bytes());
+    parse.extend_from_slice(&23u32.to_be_bytes());
+    let registry: HashMap<String, Bytes> =
+        HashMap::from([("s1".to_string(), Bytes::from(frontend_frame(b'P', &parse)))]);
+    let scope = [7u8; 32];
+    let data = Bytes::from(vec![b'x'; 1024]);
+    let conn = CacheContext {
+        database: "bench".to_string(),
+        user: Some("bench".to_string()),
+        branch: None,
+        connection_id: Some(1),
+    };
+    let shared = CacheContext {
+        connection_id: None,
+        ..conn.clone()
+    };
+    let missing = CacheContext {
+        database: "bench_miss".to_string(),
+        ..shared.clone()
+    };
+    let hit_batch = named_execution("s1", "42");
+    let hit_read = ExtendedRead::of(&hit_batch, None, &registry).expect("a cacheable batch");
+    let namespace = hit_read.namespace(&scope);
+    let hit_l1_buf = hit_read.l1_key_bytes(&namespace);
+    let hit_l1_key = std::str::from_utf8(&hit_l1_buf).unwrap();
+
+    let cache = QueryCache::new(CacheConfig::default());
+    rt.block_on(cache.put_extended(sql, Some(hit_l1_key), &conn, &namespace, data.clone(), 1));
+    assert!(matches!(
+        rt.block_on(cache.get_extended(sql, Some(hit_l1_key), &conn, &namespace, true))
+            .0,
+        CacheLookup::Hit {
+            level: CacheLevel::L1Hot,
+            ..
+        }
+    ));
+    assert!(matches!(
+        rt.block_on(cache.get_extended(sql, None, &shared, &namespace, true))
+            .0,
+        CacheLookup::Hit {
+            level: CacheLevel::L2Warm,
+            ..
+        }
+    ));
+
+    let rotation: Vec<[u8; 32]> = (0..ROTATION)
+        .map(|i| {
+            let batch = named_execution("s1", &i.to_string());
+            ExtendedRead::of(&batch, None, &registry)
+                .expect("a cacheable batch")
+                .namespace(&scope)
+        })
+        .collect();
+
+    let mut group = c.benchmark_group("cache/ext");
+    group.sample_size(50);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(2));
+    group.bench_function("plan_namespace", |b| {
+        b.iter(|| {
+            let read = ExtendedRead::of(black_box(&hit_batch), None, &registry).unwrap();
+            black_box(read.namespace(black_box(&scope)))
+        })
+    });
+    group.bench_function("l1_hit_1k", |b| {
+        b.iter(|| {
+            let read = ExtendedRead::of(black_box(&hit_batch), None, &registry).unwrap();
+            let ns = read.namespace(black_box(&scope));
+            let key_buf = read.l1_key_bytes(&ns);
+            let key = std::str::from_utf8(&key_buf).unwrap();
+            let (lookup, _) =
+                rt.block_on(cache.get_extended(black_box(read.sql), Some(key), &conn, &ns, true));
+            assert!(matches!(
+                lookup,
+                CacheLookup::Hit {
+                    level: CacheLevel::L1Hot,
+                    ..
+                }
+            ));
+            black_box(lookup)
+        })
+    });
+    group.bench_function("l2_hit_1k", |b| {
+        b.iter(|| {
+            let (lookup, _) =
+                rt.block_on(cache.get_extended(black_box(sql), None, &shared, &namespace, true));
+            assert!(matches!(
+                lookup,
+                CacheLookup::Hit {
+                    level: CacheLevel::L2Warm,
+                    ..
+                }
+            ));
+            black_box(lookup)
+        })
+    });
+    let single_flight = QueryCache::new(CacheConfig {
+        single_flight: true,
+        single_flight_wait: Duration::from_secs(1),
+        ..CacheConfig::default()
+    });
+    for (name, cache) in [
+        ("miss_store_1k", &cache),
+        ("miss_store_1k_single_flight", &single_flight),
+    ] {
+        let mut next = 0usize;
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let namespace = &rotation[next];
+                next = (next + 1) % ROTATION;
+                rt.block_on(async {
+                    let (lookup, _prep) = cache
+                        .get_scoped(black_box(sql), None, &missing, namespace)
+                        .await;
+                    assert!(matches!(lookup, CacheLookup::Miss));
+                    cache
+                        .put_scoped(
+                            black_box(sql),
+                            &shared,
+                            namespace,
+                            data.clone(),
+                            1,
+                            Duration::ZERO,
+                        )
+                        .await;
+                })
+            })
+        });
+    }
+    group.finish();
+}
+
+#[cfg(not(feature = "query-cache"))]
+fn bench_extended_cache(_c: &mut Criterion) {}
+
 criterion_group!(
     benches,
     bench_l2_cache,
@@ -920,6 +1116,7 @@ criterion_group!(
     bench_exclusions,
     bench_heatmap,
     bench_volatile_scan,
-    bench_mcp_tool_cache
+    bench_mcp_tool_cache,
+    bench_extended_cache
 );
 criterion_main!(benches);

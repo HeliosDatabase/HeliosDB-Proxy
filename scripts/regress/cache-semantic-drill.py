@@ -159,6 +159,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -166,6 +167,20 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+
+
+def _private_base_dir() -> pathlib.Path:
+    os.umask(0o077)
+    for var, suffix in (("HDB_TEST_TMPDIR", None), ("XDG_RUNTIME_DIR", "t")):
+        raw = os.environ.get(var, "").strip()
+        if raw and raw not in ("/tmp", "/dev/shm") and not raw.startswith(("/tmp/", "/dev/shm/")):
+            base = pathlib.Path(raw) / suffix if suffix else pathlib.Path(raw)
+            break
+    else:
+        base = pathlib.Path.home() / ".cache" / "wt-tmp"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    return base
 
 try:
     import psycopg
@@ -621,8 +636,14 @@ class Drill:
         self.backend = parse_backend(os.environ.get("REGRESS_BACKEND", DEFAULT_BACKEND))
         self.nano = parse_backend(args.nano_backend) if args.nano_backend else None
         self.proxy_conn = dict(self.backend, host="127.0.0.1", port=PROXY_PORT)
-        self.dir = pathlib.Path(args.dir or tempfile.mkdtemp(prefix="cache-semantic-drill-"))
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self._owns_dir = args.dir is None
+        if args.dir:
+            self.dir = pathlib.Path(args.dir)
+            self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(self.dir, 0o700)
+        else:
+            self.dir = pathlib.Path(tempfile.mkdtemp(prefix="w-", dir=str(_private_base_dir())))
+            os.chmod(self.dir, 0o700)
         self.binary = args.proxy_binary
         self.stub_port = args.stub_port
         self.control = self.dir / "stub-control.json"
@@ -813,8 +834,13 @@ class Drill:
         """The query cache's hits per tier: {"l1": n, "l2": n, "l3": n}."""
         return dict(self.query_cache()["hits"])
 
+    def _prom_text(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{ADMIN}/metrics/prometheus", timeout=5) as r:
+            raw = r.read().decode("utf-8", errors="replace")
+        return json.loads(raw)["text"] if raw.lstrip().startswith("{") else raw
+
     def prom_value(self, name):
-        text = http_json(f"http://127.0.0.1:{ADMIN}/metrics/prometheus")["text"]
+        text = self._prom_text()
         for line in text.splitlines():
             if line.startswith(name + " "):
                 return int(float(line.split()[1]))
@@ -824,7 +850,7 @@ class Drill:
         try:
             self.snapshots[label] = {
                 "metrics": self.metrics(),
-                "prometheus": http_json(f"http://127.0.0.1:{ADMIN}/metrics/prometheus")["text"],
+                "prometheus": self._prom_text(),
                 "stub_requests": self.stub_count(),
             }
         except (OSError, urllib.error.URLError) as e:
@@ -1356,34 +1382,40 @@ def main():
     )
     args = parser.parse_args()
     drill = Drill(args)
-    error = None
     try:
-        drill.run()
-    except Exception as e:  # report what ran, then fail
-        error = f"{type(e).__name__}: {e}"
-        print(f"ERROR {error}", file=sys.stderr, flush=True)
+        error = None
+        try:
+            drill.run()
+        except Exception as e:  # report what ran, then fail
+            error = f"{type(e).__name__}: {e}"
+            print(f"ERROR {error}", file=sys.stderr, flush=True)
+        finally:
+            drill.stop_all()
+            drill.drop_tables()
+        failed = [r["case"] for r in drill.results if not r["pass"]]
+        evidence = {
+            "backend": {k: v for k, v in drill.backend.items() if k != "password"},
+            "nano_backend": drill.nano and {k: v for k, v in drill.nano.items() if k != "password"},
+            "results": drill.results,
+            "failed": failed,
+            "skipped": drill.skipped,
+            "premise_gone": drill.premise_gone,
+            "error": error,
+            "snapshots": drill.snapshots,
+            "dir": str(drill.dir),
+        }
+        if args.output:
+            drill.output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        drill.output.write_text(json.dumps(evidence, indent=2, default=str))
+        skipped = f", skipped: {', '.join(drill.skipped)}" if drill.skipped else ""
+        if drill.premise_gone:
+            skipped += f", premise gone: {', '.join(p['case'] for p in drill.premise_gone)}"
+        print(f"== cache-semantic drill: {len(drill.results) - len(failed)} passed, "
+              f"{len(failed)} failed{', error' if error else ''}{skipped}; evidence {drill.output} ==")
+        sys.exit(1 if failed or error else 0)
     finally:
-        drill.stop_all()
-        drill.drop_tables()
-    failed = [r["case"] for r in drill.results if not r["pass"]]
-    evidence = {
-        "backend": {k: v for k, v in drill.backend.items() if k != "password"},
-        "nano_backend": drill.nano and {k: v for k, v in drill.nano.items() if k != "password"},
-        "results": drill.results,
-        "failed": failed,
-        "skipped": drill.skipped,
-        "premise_gone": drill.premise_gone,
-        "error": error,
-        "snapshots": drill.snapshots,
-        "dir": str(drill.dir),
-    }
-    drill.output.write_text(json.dumps(evidence, indent=2, default=str))
-    skipped = f", skipped: {', '.join(drill.skipped)}" if drill.skipped else ""
-    if drill.premise_gone:
-        skipped += f", premise gone: {', '.join(p['case'] for p in drill.premise_gone)}"
-    print(f"== cache-semantic drill: {len(drill.results) - len(failed)} passed, "
-          f"{len(failed)} failed{', error' if error else ''}{skipped}; evidence {drill.output} ==")
-    sys.exit(1 if failed or error else 0)
+        if drill._owns_dir:
+            shutil.rmtree(drill.dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

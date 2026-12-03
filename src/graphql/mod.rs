@@ -40,8 +40,10 @@
 pub mod config;
 pub mod dataloader;
 pub mod engine;
+pub(crate) mod introspection;
 pub mod introspector;
 pub mod metrics;
+pub mod parser;
 pub mod resolver;
 pub mod sql_generator;
 pub mod validation;
@@ -140,34 +142,28 @@ pub enum GraphQLScalar {
 }
 
 impl GraphQLScalar {
-    /// Convert SQL type to GraphQL scalar
+    /// Convert a SQL type (as `format_type` spells it, or a common alias) to
+    /// a GraphQL scalar.
     pub fn from_sql_type(sql_type: &str) -> Self {
-        let lower = sql_type.to_lowercase();
-
-        if lower.contains("serial") || lower == "uuid" {
-            GraphQLScalar::ID
-        } else if lower.contains("int") || lower == "smallint" {
-            if lower.contains("big") {
-                GraphQLScalar::BigInt
-            } else {
-                GraphQLScalar::Int
+        let lower = sql_type.trim().to_lowercase();
+        if lower.ends_with("[]") {
+            return GraphQLScalar::String;
+        }
+        let base = lower.split('(').next().unwrap_or(&lower).trim();
+        match base {
+            "uuid" | "serial" | "serial4" | "smallserial" | "serial2" | "bigserial" | "serial8" => {
+                GraphQLScalar::ID
             }
-        } else if lower.contains("float") || lower.contains("double") || lower == "real" {
-            GraphQLScalar::Float
-        } else if lower.contains("numeric") || lower.contains("decimal") {
-            GraphQLScalar::Decimal
-        } else if lower == "boolean" || lower == "bool" {
-            GraphQLScalar::Boolean
-        } else if lower.contains("timestamp") || lower == "datetime" {
-            GraphQLScalar::DateTime
-        } else if lower == "date" {
-            GraphQLScalar::Date
-        } else if lower == "time" {
-            GraphQLScalar::Time
-        } else if lower == "json" || lower == "jsonb" {
-            GraphQLScalar::JSON
-        } else {
-            GraphQLScalar::String
+            "smallint" | "int2" | "integer" | "int" | "int4" => GraphQLScalar::Int,
+            "bigint" | "int8" => GraphQLScalar::BigInt,
+            "real" | "float4" | "double precision" | "float8" | "float" => GraphQLScalar::Float,
+            "numeric" | "decimal" | "money" => GraphQLScalar::Decimal,
+            "boolean" | "bool" => GraphQLScalar::Boolean,
+            "date" => GraphQLScalar::Date,
+            "json" | "jsonb" => GraphQLScalar::JSON,
+            b if b.starts_with("timestamp") || b == "datetime" => GraphQLScalar::DateTime,
+            b if b == "time" || b.starts_with("time ") || b == "timetz" => GraphQLScalar::Time,
+            _ => GraphQLScalar::String,
         }
     }
 

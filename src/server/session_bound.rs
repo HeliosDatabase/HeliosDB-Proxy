@@ -249,7 +249,8 @@ pub(super) fn statement_effect(sql: &str) -> Effect {
         } else {
             0
         }
-    } else if crate::protocol::contains_ci(head, "set_config") && ProxyServer::tr_sets_config(head)
+    } else if kw("USE")
+        || (crate::protocol::contains_ci(head, "set_config") && ProxyServer::tr_sets_config(head))
     {
         SETTINGS
     } else {
@@ -297,19 +298,89 @@ pub(super) fn statement_effect(sql: &str) -> Effect {
     }
 }
 
-/// `SELECT ... INTO [TEMP | TEMPORARY] ...` (also behind a `WITH`): the
-/// word after an unquoted `INTO` outside literals and comments.
-fn selects_into_temporary(sql: &str) -> bool {
-    let mut after_into = false;
+/// `SELECT ... INTO [GLOBAL | LOCAL] [TEMP | TEMPORARY] ...` or
+/// `SELECT ... INTO [TABLE] pg_temp[_\d+].t` (also behind a `WITH`): checks
+/// the target tokens after each unquoted `INTO` outside literals and comments.
+pub(super) fn selects_into_temporary(sql: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Idle,
+        AfterInto,
+        AfterLocality,
+        AfterTable,
+    }
+
+    fn is_pg_temp_schema(w: &crate::replay_sql::Word<'_>) -> bool {
+        let name = if w.quoted {
+            w.text
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or("")
+        } else {
+            w.text
+        };
+        name.eq_ignore_ascii_case("pg_temp")
+            || (name.len() > 8
+                && name[..8].eq_ignore_ascii_case("pg_temp_")
+                && name[8..].bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    let mut state = State::Idle;
     let mut temporary = false;
+    let base = sql.as_ptr() as usize;
     let _ = crate::replay_sql::words(sql, |w| {
-        if after_into {
-            temporary = !w.quoted
-                && (w.text.eq_ignore_ascii_case("TEMP")
-                    || w.text.eq_ignore_ascii_case("TEMPORARY"));
-            return false;
+        let followed_by_dot = || {
+            let end = (w.text.as_ptr() as usize - base) + w.text.len();
+            crate::protocol::skip_leading_comments(&sql[end..]).starts_with('.')
+        };
+        match state {
+            State::AfterInto => {
+                if !w.quoted
+                    && (w.text.eq_ignore_ascii_case("TEMP")
+                        || w.text.eq_ignore_ascii_case("TEMPORARY"))
+                {
+                    temporary = true;
+                    return false;
+                }
+                if !w.quoted
+                    && (w.text.eq_ignore_ascii_case("GLOBAL")
+                        || w.text.eq_ignore_ascii_case("LOCAL"))
+                {
+                    state = State::AfterLocality;
+                    return true;
+                }
+                if !w.quoted && w.text.eq_ignore_ascii_case("TABLE") {
+                    state = State::AfterTable;
+                    return true;
+                }
+                if is_pg_temp_schema(&w) && followed_by_dot() {
+                    temporary = true;
+                    return false;
+                }
+                state = State::Idle;
+            }
+            State::AfterLocality => {
+                if !w.quoted
+                    && (w.text.eq_ignore_ascii_case("TEMP")
+                        || w.text.eq_ignore_ascii_case("TEMPORARY"))
+                {
+                    temporary = true;
+                    return false;
+                }
+                state = State::Idle;
+            }
+            State::AfterTable => {
+                if is_pg_temp_schema(&w) && followed_by_dot() {
+                    temporary = true;
+                    return false;
+                }
+                state = State::Idle;
+            }
+            State::Idle => {}
         }
-        after_into = !w.quoted && w.text.eq_ignore_ascii_case("INTO");
+        if !w.quoted && w.text.eq_ignore_ascii_case("INTO") {
+            state = State::AfterInto;
+        }
         true
     });
     temporary
@@ -351,6 +422,14 @@ mod tests {
             ("CREATE TABLE pg_temp.t (a int)", TEMP_OBJECTS),
             ("SELECT * INTO TEMP t FROM x", TEMP_OBJECTS),
             ("select a into temporary table t from x", TEMP_OBJECTS),
+            ("SELECT * INTO pg_temp.t FROM x", TEMP_OBJECTS),
+            ("SELECT * INTO TABLE pg_temp.t FROM x", TEMP_OBJECTS),
+            ("SELECT * INTO \"pg_temp\".t FROM x", TEMP_OBJECTS),
+            ("SELECT * INTO pg_temp_3.t FROM x", TEMP_OBJECTS),
+            (
+                "WITH q AS (SELECT 1) SELECT * INTO pg_temp.t FROM q",
+                TEMP_OBJECTS,
+            ),
             (
                 "WITH q AS (SELECT 1) SELECT * INTO TEMP t FROM q",
                 TEMP_OBJECTS,
@@ -380,6 +459,8 @@ mod tests {
             "CREATE TABLE temperature (a int)",
             "SELECT * FROM t WHERE note = 'into temp'",
             "SELECT a INTO STRICT x FROM t",
+            "SELECT * INTO pg_temp_archive FROM x",
+            "SELECT * INTO regular_tbl FROM pg_temp.src",
             "DECLARE c CURSOR FOR SELECT * FROM t WITH HOLD_ME",
             "DECLARE c CURSOR FOR SELECT 1",
             "PREPARE TRANSACTION 'gid'",

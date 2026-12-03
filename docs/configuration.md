@@ -28,6 +28,9 @@ heliosdb-proxy --config config.toml --log-level debug
 
 # Emit JSON-structured logs
 heliosdb-proxy --config config.toml --json-logs
+
+# Validate a configuration file offline (exit 0 = valid, 1 = warnings under --strict, 2 = invalid)
+heliosdb-proxy check --config config.toml --strict --json
 ```
 
 ---
@@ -47,8 +50,10 @@ heliosdb-proxy --config config.toml --json-logs
 | `--log-level` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error`. |
 | `--json-logs` | `false` | Emit logs in JSON format. |
 
-There is also an `install skills` subcommand (`--target claude|codex|both`,
-`--symlink`, `--force`, `--dry-run`) for installing the bundled agent skills.
+Subcommands:
+
+- **`heliosdb-proxy check --config <path> [--strict] [--json]`** — validates `<path>` offline without binding listeners or connecting to backends: runs `${VAR}` environment substitution, deserializes `ProxyConfig`, reports unknown keys with rename/typo hints, runs `ProxyConfig::validate`, checks that referenced certificate/auth/JWKS/API-key/secret files exist on disk, and evaluates the compiled/enabled/wired capability manifest. Exits `0` when valid, `1` when warnings are present under `--strict` (or `strict_config = true`), and `2` on any parse, file, or validation error.
+- **`heliosdb-proxy install skills`** (`--target claude|codex|both`, `--symlink`, `--force`, `--dry-run`) — installs the bundled agent skills.
 
 When `--config` is provided, the file drives the whole configuration. Command-line node
 arguments (`--primary`, `--standby`) build an in-memory config only when no config file
@@ -165,16 +170,16 @@ Renamed or non-existent keys operators reach for:
 | `[pool_mode] queue_timeout_secs`, `max_queue_size` | Never keys: the pool does not queue acquisitions; `acquire_timeout_secs` bounds the wait. |
 | `[ha]` | Rejected (below). |
 | `[logging]`, `[metrics]` | `--log-level` / `--json-logs`; `/metrics` and `/metrics/prometheus` are always on. |
-| `[routing]`, `[lag]`, `[rewriter]`, `[graphql]`, `[[tenants]]`, `[[schema_routes]]`, `[auth.jwt]`, `[cache.l1]` | `[load_balancer]` / `[routing_hints]` / `[lag_routing]`, `[query_rewrite]`, `[graphql_gateway]`, `[multi_tenancy]`, `[schema_routing]`, `[auth] mode`, flat `[cache]` keys. |
+| `[routing]`, `[lag]`, `[rewriter]`, `[graphql]`, `[[tenants]]`, `[[schema_routes]]`, `[cache.l1]` | `[load_balancer]` / `[routing_hints]` / `[lag_routing]`, `[query_rewrite]`, `[graphql_gateway]`, `[multi_tenancy]`, `[schema_routing]`, flat `[cache]` keys. |
 | `[ai_cache]` (`semantic_cache_enabled`, `similarity_threshold`, `rag_chunk_cache_size`, …) | Never a section. The semantic tier is configured under `[cache]`: `semantic_enabled` (was `semantic_cache_enabled`) and `semantic_similarity_threshold` (was `similarity_threshold`), used by statements that carry `/*helios:cache=semantic*/` ([Semantic tier](#semantic-tier-l3)). MCP conversation/RAG memory and tool-result caching use the separate `[mcp] memory_*` and `tool_cache_*` keys, with authenticated principal/tenant identity; they are separate from SQL-result caching. The legacy `distribcache` module is not configured by the daemon. |
 | `[cache.query]` (`max_result_size`, `exclude_patterns`) | `[cache]` with `max_result_bytes`. There is no exclusion pattern: only single-statement `SELECT` reads are cached and writes always invalidate; keep a table out of the cache with `[cache] exclude_tables` or `[[cache.tables]] exclude = true`. |
 | `[cache.semantic]`, `[cache.l3]`, `[cache] similarity_threshold`, `semantic_cache_enabled` | The semantic keys are flat under `[cache]`: `semantic_enabled`, `semantic_similarity_threshold`, `semantic_*`. |
 | `[cache] exclude_patterns`, `excluded_tables` | `exclude_tables` (whole table names; writes are never cached). |
 | `[[cache.tables]] ttl`, `table`, `exclude_columns`; `[cache] exclude_columns` | `ttl_secs`, `name`. `exclude_columns` is **refused at load** in any spelling under `[cache]` (flat, per table, as a table, or inside any other table such as `[cache.query]` or `[cache.l3]`, at any depth and in any case), even without `strict_config`: column-level exclusion cannot be enforced (a `SELECT *`, a view or a function hides which columns a read returns); set `exclude = true` for the table, or list it in `exclude_tables`. |
-| `[tenancy]`, `[[tenancy.tenant]]` | `[multi_tenancy]` (`identify_by`, `tenant_column`, `tenant_tables`, `tenants`, `max_clients_per_tenant`, `tenant_max_clients`, `max_active_queries_per_tenant`, `tenant_max_active_queries`, `active_query_wait_ms`, `idle_permit_timeout_ms`, `max_replay_bytes_per_tenant`, `tenant_max_replay_bytes`, `max_journal_bytes_per_tenant`, `tenant_max_journal_bytes`). |
-| `[rate_limit] global_connections`, `[[rate_limit.tenant]]` | Rate limits apply per bucket (`key_by`); there are no per-tenant rate-limit tables. Per-tenant concurrency is `[multi_tenancy] max_active_queries_per_tenant`. |
-| `[circuit_breaker] reset_timeout`, `half_open_requests` | `open_secs`, `success_threshold`. |
-| `[auth] enabled`, `[auth.api_key]`, `[auth.ldap]` | `[auth] mode = "passthrough" \| "scram"` plus `auth_file`; admission rules are `[[hba]]`. |
+| `[tenancy]`, `[[tenancy.tenant]]` | `[multi_tenancy]` (`identify_by`, `tenant_column`, `tenant_tables`, `tenants`, `tenant_settings`, `max_clients_per_tenant`, `tenant_max_clients`, `max_active_queries_per_tenant`, `tenant_max_active_queries`, `active_query_wait_ms`, `idle_permit_timeout_ms`, `max_replay_bytes_per_tenant`, `tenant_max_replay_bytes`, `max_journal_bytes_per_tenant`, `tenant_max_journal_bytes`). |
+| `[rate_limit] global_connections`, `[[rate_limit.tenant]]` | Rate limits apply per bucket (`key_by = "user" \| "client_ip" \| "database" \| "tenant" \| "global"`) with optional `[[rate_limit.overrides]]` (`key = "tenant:acme"`). Per-tenant concurrency is `[multi_tenancy] max_active_queries_per_tenant`. |
+| `[circuit_breaker] reset_timeout`, `half_open_requests` | `open_secs`, `success_threshold`, `half_open_max_probes`. |
+| `[auth] enabled`, `[auth.api_key]` | `[auth] mode = "passthrough" \| "scram" \| "jwt" \| "oauth" \| "api_key" \| "ldap" \| "cert"` plus `auth_file` and `[auth.api_keys]` (plural); admission rules are `[[hba]]`. |
 | `[transparent_write_routing]`, `[upgrade]`, `[[upgrade.stages]]` | Never sections: writes always go to the primary (`tr_mode`, `write_timeout_secs`, `[load_balancer] read_write_split`); the upgrade orchestrator is a library module. |
 | `[[plugins]]` (array of `name`, `source`, `hooks`, `verify_with`) | `[plugins]` is one table (`enabled`, `plugin_dir`, `trust_root`, limits); an array where a table is expected is a parse error, not an ignored key. |
 
@@ -393,19 +398,21 @@ acquire_timeout_secs = 0
 reset_query = "DISCARD ALL"
 # prepared_statement_mode: "named" in session pooling, "track" in transaction/statement pooling
 skip_clean_reset = false
+multiplex_session_settings = false
 ```
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `mode` | string | `"session"` | Pooling mode: `session` (a client keeps its backend connection), `transaction` (the connection returns to the pool when the client is outside a transaction block: after each autocommit statement, or at a transaction's end), `statement` (it returns after every statement, so no transaction block may stay open across statements: a lone `BEGIN` / `START TRANSACTION` is refused with `0A000` on either protocol and the session goes on; a block that one request opens and ends, such as `BEGIN; ...; COMMIT` in one query or an extended cycle's implicit transaction, runs; a request that leaves a block open anyway is answered, then its session ends with FATAL `0A000` and its connection is closed, so the backend rolls the block back, as in PgBouncer's statement mode). Prepared statements work in both pooled modes (`prepared_statement_mode`). Read at startup (a SIGHUP keeps the running mode). |
 | `max_pool_size` | u32 | `100` | Most idle connections parked per `(node, user, database)` identity (at least 1) in the pooled modes; `[limits] max_total_idle_backend_conns` caps them across identities. Not a cap on a node's connections: that is `[pool] max_connections`. Read at startup. |
-| `min_idle` | u32 | `0` | Pooled modes: idle connections the idle reaper keeps ready per identity a session parked a connection of within the idle timeout. Every `[limits] pool_reap_interval_secs` it opens the missing ones ahead of use (never waiting for a node or tenant slot, never above `max_pool_size`), and the idle timeout spares the newest `min_idle` of each identity (the max lifetime does not). Opening a connection without a client needs a credential the proxy holds (`[auth] mode = "scram"` with a plaintext `auth_file` entry) or a trust backend; with pass-through auth an identity whose backend asks for a password is never opened ahead of use, a warning is logged once, and no node fault is recorded. `0` = none. Must be ≤ `max_pool_size`. |
+| `min_idle` | u32 | `0` | Pooled modes: idle connections the idle reaper keeps ready per identity a session parked a connection of within the idle timeout. Every `[limits] pool_reap_interval_secs` it opens the missing ones ahead of use (never waiting for a node or tenant slot, never above `max_pool_size`), and the idle timeout spares the newest `min_idle` of each identity (the max lifetime does not). Opening a connection without a client needs a credential the proxy holds (`[auth] auth_file` plaintext entry) or a trust backend; with pass-through auth an identity whose backend asks for a password is never opened ahead of use, a warning is logged once, and no node fault is recorded. `0` = none. Must be ≤ `max_pool_size`. |
 | `idle_timeout_secs` | u64 | `600` | Pooled modes: close a parked connection idle this long. With `[pool] idle_timeout_secs` also set, the smaller non-zero value applies. `0` = never. |
 | `max_lifetime_secs` | u64 | `0` | Pooled modes: a pooled connection older than this is closed instead of being parked (at the end of a transaction), dropped when it would be handed out, and closed by the idle reaper. A connection in use, and every session-pooling connection, is never closed for its age. With `[pool] max_lifetime_secs` also set, the smaller non-zero value applies. Counted in `/api/stats` `pools.idle_pool.lifetime_expired_total` and `heliosdb_proxy_pool_lifetime_expired_total`. `0` = no limit. |
 | `acquire_timeout_secs` | u64 | `0` | Pooled modes: one deadline over opening a backend connection for a session (not its first, whose authentication the client takes part in): the node and tenant slot waits, the reconnect permit, the connect, the authentication and the retries of a backend at `max_connections`. On expiry the request is refused with SQLSTATE 53300 (the session goes on; no node fault) and counted in `acquire_timeouts_total`. `0` = only the individual bounds apply (`[limits] backend_slot_wait_ms`, `[pool] acquire_timeout_secs`). |
-| `reset_query` | string | `"DISCARD ALL"` | SQL run when a connection returns to the pool. |
+| `reset_query` | string | `"DISCARD ALL"` | SQL run when a connection returns to the pool. When the default `DISCARD ALL` fails with SQLSTATE `0A000`, `42601`, or `XX000` at idle (`'I'`), such as on upstream poolers (`PgBouncer`, `Supavisor`) or partial-SQL engines (`HeliosDB-Lite`, `CrateDB`, `QuestDB`), the reset path falls back once to `"RESET ALL; DEALLOCATE ALL"`. |
 | `prepared_statement_mode` | string | `"named"` in session pooling, `"track"` in transaction/statement pooling | How prepared statements live across the connections a session borrows (see below). Session pooling accepts only `named`; `named` with transaction or statement pooling is a startup error. |
 | `skip_clean_reset` | bool | `false` | Transaction/Statement pooling only: park a connection that provably touched **no** session state (no `SET`/GUC, temp table, prepared statement, `LISTEN`, advisory lock, …) *without* running `reset_query`, saving a round-trip per clean transaction. Classification is conservative — a misclassification only ever costs an unnecessary reset, never leaks state. Intended for autocommit / simple-protocol workloads. |
+| `multiplex_session_settings` | bool | `false` | Transaction/Statement pooling only: track session-level `SET` / `RESET` GUCs (including custom two-part RLS GUCs such as `SET app.tenant_id = '42'`), tag each pooled connection with a 256-bit SHA-256 digest of its effective settings, prefer an idle connection already carrying that exact digest (0 extra round trips on a digest hit), and replay `RESET ALL` + tracked `SET`s when leasing a connection with a different digest. Sessions holding temp tables, cursors, `LISTEN` or advisory locks still run `reset_query` when released. |
 
 The keys that only act in transaction/statement pooling (`[pool] min_connections`,
 `idle_timeout_secs`, `max_lifetime_secs`, `test_on_acquire`, `[pool_mode] min_idle`,
@@ -443,6 +450,8 @@ idle_timeout_secs = 0
 max_lifetime_secs = 0
 acquire_timeout_secs = 30
 test_on_acquire = true
+backend_protocol_version = "3.0"
+forward_hdb_params = false
 ```
 
 | Key | Type | Default | Description |
@@ -453,6 +462,8 @@ test_on_acquire = true
 | `max_lifetime_secs` | u64 | `0` | Pooled modes: lifetime of a pooled connection (see `[pool_mode] max_lifetime_secs`); the smaller non-zero of the two applies. `0` = off. |
 | `acquire_timeout_secs` | u64 | `30` | TCP connect timeout of a backend connection, and how long a connection the backend refuses at its `max_connections` (53300) keeps being retried: each retry first closes one idle pooled connection to that node, and only after this timeout does the client receive the 53300. Must be ≥ 1. |
 | `test_on_acquire` | bool | `true` | Pooled modes: probe a parked connection for liveness (one non-blocking read) when it is handed out, and drop one the backend closed while it was parked. `false` skips the probe: a connection whose first write then fails (the backend reset it while it was parked) is replaced by a fresh dial once and the request sent again, with no node fault recorded (`stale_lease_redials_total`); a request that reached a connection the backend had closed fails like any lost connection. |
+| `backend_protocol_version` | string | `"3.0"` | PG wire protocol version negotiated with backends when the client also speaks that version or newer: `"3.0"` or `"3.2"` (PostgreSQL 18 variable-length `CancelKeyData`, 4–256 bytes). When `"3.2"` is configured and a backend rejects `3.2` startup with SQLSTATE `0A000`, the proxy automatically downgrades once to `"3.0"`. |
+| `forward_hdb_params` | bool | `false` | Whether to relay internal HeliosDB `hdb_*` `ParameterStatus` frames (`hdb_shard_id`, `hdb_shard_epoch`, `hdb_node_id`, …) to clients during startup and active relay. When `false`, the proxy still captures `hdb_*` and `server_version` metadata into `GET /topology` `shardNodes` while suppressing non-standard `hdb_*` frames from PostgreSQL clients. |
 
 ---
 
@@ -463,6 +474,7 @@ test_on_acquire = true
 ```toml
 [load_balancer]
 read_strategy = "round_robin"
+# write_strategy = "round_robin"
 read_write_split = true
 standby_reads = "async"     # "async" | "sync" | "primary"
 read_your_writes_ms = 1000
@@ -474,6 +486,7 @@ latency_smoothing = 0.3
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `read_strategy` | string | `"round_robin"` | Read routing strategy (see below). |
+| `write_strategy` | string | *(inherits `read_strategy`)* | Optional strategy (`round_robin`, `weighted_round_robin`, `least_connections`, `latency_based`, `random`, `power_of_two`) used to select among healthy active writers when `[topology] multi_writer = true` (CockroachDB nodes, Citus coordinators, Aurora Limitless routers). |
 | `read_write_split` | bool | `true` | Route writes to the primary and, per `standby_reads`, reads to standby/replica nodes. `false`: every statement stays on the session's node (the primary). |
 | `standby_reads` | string | `"async"` | Which standbys serve reads: `async` — any healthy standby or read replica, which may lag the primary; `sync` — only synchronous standbys (`[[nodes]] synchronous = true`, or Patroni's `sync_standby` member with `[topology] provider = "patroni"`), reads stay on the primary while there is none; `primary` — reads stay on the primary. |
 | `read_your_writes_ms` | u64 | `1000` | For this long after a session sends a write — or `SET`, a transaction statement, or any statement the proxy cannot show is a side-effect-free read (`CALL`, `DO`, a function that may write) — its reads stay on the primary, so it reads back what it just wrote despite replica lag. `0` disables. A `/*helios:route=standby*/` hint overrides it. |
@@ -617,6 +630,7 @@ lease_timeout_secs = 10
 user = "postgres"
 # password = "${HELIOS_PROXY_TOPOLOGY_PASSWORD}"
 database = "postgres"
+# multi_writer = false
 # patroni_endpoints = ["http://10.0.0.1:8008", "http://10.0.0.2:8008"]
 # patroni_request_timeout_ms = 2000
 # patroni_confirm_leader_lock = true
@@ -632,6 +646,7 @@ database = "postgres"
 | `user` | string | `"postgres"` | User for the provider's own probe connections. |
 | `password` | string | *(none)* | Password for the probe user, if required. |
 | `database` | string | `"postgres"` | Database the probe connects to. |
+| `multi_writer` | bool | `false` | Permit multiple simultaneous writable nodes (`static` or `postgres` provider) without triggering single-primary split-brain fencing or `pg_control_checkpoint()` timeline probes. Automatically enabled when any node uses `multi_writer = true` or `role = "multi_writer" \| "coordinator" \| "router"`. |
 | `patroni_endpoints` | list of URLs | `[]` | Patroni REST API base URLs (`http(s)://host:8008`), tried in order each poll; the first that answers is used. **Required** for `provider = "patroni"`; each must start with `http://` or `https://`. |
 | `patroni_request_timeout_ms` | u64 | `2000` | Timeout for one Patroni REST request. **Must be ≥ 1**. |
 | `patroni_confirm_leader_lock` | bool | `true` | *(patroni)* Count the leader `GET /cluster` names only while its own REST API answers `GET /primary` with 200, i.e. it holds Patroni's DCS leader lock (H-02). |
@@ -698,6 +713,71 @@ with your own tooling.
 
 ---
 
+## Switchover Hold Gate (`[switchover]`)
+
+Controls the request-boundary switchover hold gate (`GET/POST /api/switchover`,
+`/api/migration/cutover`, `[auto_promote]`, and optional leader-loss holds) plus
+reconnect wait backoffs. Always compiled in; when idle, each request pays one relaxed
+atomic load.
+
+```toml
+[switchover]
+max_hold_ms               = 5000
+max_held_requests         = 10000
+hold_reads                = false
+auto_hold_on_leader_loss  = false
+release_jitter_ms         = 100
+reconnect_backoff_base_ms = 100
+reconnect_backoff_cap_ms  = 2000
+standby_redial_ms         = 100
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `max_hold_ms` | u64 | `5000` | Maximum duration any switchover hold stays active (`1..=31536000000` ms). Waiters still held when the window expires are released to fail closed with `08006` (`hold_timeouts_total`). |
+| `max_held_requests` | usize | `10000` | Maximum requests held concurrently across all sessions (`>= 1`). Requests beyond the cap are refused immediately with SQLSTATE `53400` (`hold_refused_total`). |
+| `hold_reads` | bool | `false` | Also hold autocommit read statements while a switchover hold is active; when `false`, standby-eligible reads keep flowing and only primary-bound requests wait. |
+| `auto_hold_on_leader_loss` | bool | `false` | Automatically begin a bounded switchover hold when the topology poller or health checker observes loss of the write leader, releasing as soon as a new leader is observed. |
+| `release_jitter_ms` | u64 | `100` | Uniform random `0..=release_jitter_ms` spread applied when releasing held requests after `release` or leader discovery (`0..=60000` ms), preventing a reconnect stampede. |
+| `reconnect_backoff_base_ms` | u64 | `100` | Initial retry sleep when waiting for a healthy primary (`>= 1`). |
+| `reconnect_backoff_cap_ms` | u64 | `2000` | Upper bound on the exponential primary-wait retry sleep (`>= reconnect_backoff_base_ms`). |
+| `standby_redial_ms` | u64 | `100` | Pause before redialing a standby connection on read-offload error (`>= 1`). |
+
+Sessions already inside an explicit transaction (`BEGIN ...`) are never held at the
+gate so lock holders can finish and commit or abort before cutover completes.
+
+---
+
+## Batch Operations (`[batch]`)
+
+Opt-in autocommit `INSERT` coalescing (`src/batch.rs`) on the PG-wire relay path. Off
+by default.
+
+```toml
+[batch]
+enabled     = false
+tables      = ["public.events"]
+max_rows    = 1000
+max_wait_ms = 2
+max_bytes   = 1048576
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `false` | Coalesce eligible concurrent autocommit single-row `INSERT INTO <table> (<cols>) VALUES (...)` statements (without `RETURNING`, `ON CONFLICT`, CTEs, or subqueries). |
+| `tables` | list of strings | `[]` | Required when `enabled = true`: allowlisted permanent tables (`schema.table` or `table`). Statements targeting any other table run individually. |
+| `max_rows` | usize | `1000` | Maximum single-row inserts combined into one multi-row `INSERT` (`>= 2`). |
+| `max_wait_ms` | u64 | `2` | Maximum micro-batch collection window before flushing (`1..=60000` ms). |
+| `max_bytes` | usize | `1048576` | Maximum combined SQL payload bytes per batch (`>= 1`). |
+
+Batches are strictly partitioned by `(node, database, user, tenant, settings_digest)` so
+two users, tenants, databases, or GUC environments never share a batch. Each member
+receives its own `INSERT 0 1` `CommandComplete` + `ReadyForQuery` on commit, or the
+backend error on failure; transport faults after dispatch surface `08007`
+(`unknown_outcome_total` in `GET /api/stats` `batch`).
+
+---
+
 ## Nodes (`[[nodes]]`)
 
 One entry per backend. At least one node with `role = "primary"` is required.
@@ -719,27 +799,32 @@ role = "standby"
 weight = 100
 enabled = true
 name = "standby-1"
+tags = ["analytics", "vector"]
 ```
 
 | Key | Type | Default | Required | Description |
 |-----|------|---------|----------|-------------|
 | `host` | string | — | Yes | Backend hostname or IP. |
-| `port` | u16 | — | Yes | PostgreSQL-protocol port. |
+| `port` | u16 | `5432` | No | PostgreSQL-protocol port. |
 | `http_port` | u16 | `8080` | No | HTTP API port on the backend node (SQL API forwarding). |
-| `role` | string | — | Yes | `primary`, `standby`, or `replica`. |
-| `weight` | u32 | — | Yes* | Load-balancing weight. |
+| `role` | string | — | Yes | `primary`, `multi_writer` (or `multi-writer`), `coordinator`, `router`, `standby`, or `replica`. |
+| `weight` | u32 | `100` | No | Load-balancing weight. |
 | `synchronous` | bool | `false` | No | The standby replicates synchronously (it is listed in the primary's `synchronous_standby_names`). Only such standbys serve reads with `[load_balancer] standby_reads = "sync"`. |
-| `max_connections` | usize | `0` | No | Most backend connections this proxy keeps to the node at once, in use and parked idle alike (H-05); must be ≤ `tokio::sync::Semaphore::MAX_PERMITS`; `0` = unlimited. A full node first gives up one idle pooled connection, then waits up to `[limits] backend_slot_wait_ms`, then refuses the request with SQLSTATE 53300 (the node is not marked unhealthy). Health and topology probes are not counted: keep the backend's own `max_connections` above the sum of every proxy's caps plus probes and admins. |
-| `enabled` | bool | — | Yes* | Whether the node is routable. Toggleable at runtime via the admin API. |
-| `name` | string | *(none)* | No | Human-readable name for logs/metrics/admin. |
-
-\* `weight` and `enabled` have no serde default — supply them explicitly per node.
+| `max_connections` | usize | `0` | No | Most backend connections this proxy keeps to the node at once, in use and parked idle alike (H-05); must be ≤ `tokio::sync::Semaphore::MAX_PERMITS`; `0` = unlimited (falls back to `[pool] max_connections`). A full node first gives up one idle pooled connection, then waits up to `[limits] backend_slot_wait_ms`, then refuses the request with SQLSTATE 53300 (the node is not marked unhealthy). Health and topology probes are not counted: keep the backend's own `max_connections` above the sum of every proxy's caps plus probes and admins. |
+| `enabled` | bool | `true` | No | Whether the node is routable. Toggleable at runtime via the admin API. |
+| `name` | string | *(none)* | No | Human-readable name for logs/metrics/admin/hints. |
+| `tags` | list of strings | `[]` | No | Capability labels (e.g. `["analytics", "vector"]`) matched by `[schema_routing]` (`target = "analytics"`, `"vector"`, or `"tag:<label>"`) and `/*helios:route=vector*/`. |
+| `multi_writer` | bool | `false` | No | Marks this `primary` node as a concurrent writer in a multi-writer topology (also enabled automatically for `role = "multi_writer" \| "coordinator" \| "router"`). |
+| `tls_sni` | string | *(uses `host`)* | No | Optional TLS SNI server name used during outbound TLS verification when `[tls] backend_tls_mode` is `"prefer"` or `"require"` (for SNI-routed endpoints such as Neon or IP-addressed endpoints behind hostname certificates). |
 
 ### Node Roles
 
 | Role | Description |
 |------|-------------|
-| `primary` | Read/write node. All writes and transaction-control statements route here. At least one required. |
+| `primary` | Read/write node. All writes and transaction-control statements route here. At least one writable node is required. |
+| `multi_writer` / `multi-writer` | Concurrent read/write member (sets `multi_writer = true` and enables `[topology] multi_writer` routing via `[load_balancer] write_strategy`). |
+| `coordinator` | Distributed coordinator primary alias (e.g. Citus coordinator nodes); implies `multi_writer = true`. |
+| `router` | Distributed query router alias (e.g. AWS Aurora Limitless DB shard routers); implies `multi_writer = true`. |
 | `standby` | Receives side-effect-free reads when `read_write_split` is on (see [Read offload](#read-offload) and `standby_reads`). Becomes a write destination only after external promotion and discovery by an authoritative provider, or an operator updates its configured role to `primary`. The proxy does not promote it. |
 | `replica` | Read-only replica. Not promotable; receives reads only. |
 
@@ -762,15 +847,19 @@ cert_path = "/etc/heliosproxy/server.crt"
 key_path = "/etc/heliosproxy/server.key"
 ca_path = "/etc/heliosproxy/ca.crt"
 require_client_cert = false
+backend_tls_mode = "disable"
+# backend_ca_path = "/etc/heliosproxy/backend-ca.crt"
 ```
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | bool | — | Enable TLS for client-facing connections. |
-| `cert_path` | string | — | PEM server certificate path. |
-| `key_path` | string | — | PEM private key path. |
-| `ca_path` | string | *(none)* | CA cert for client-certificate verification. |
-| `require_client_cert` | bool | — | Require a valid client certificate. |
+| `enabled` | bool | `false` | Enable TLS for client-facing connections. |
+| `cert_path` | string | `""` | PEM server certificate path (required when `enabled = true`). |
+| `key_path` | string | `""` | PEM private key path (required when `enabled = true`). |
+| `ca_path` | string | *(none)* | CA cert for client-certificate verification (`require_client_cert = true`, `[auth] mode = "cert"`). |
+| `require_client_cert` | bool | `false` | Require a valid client X.509 certificate signed by `ca_path`. |
+| `backend_tls_mode` | string | `"disable"` | Outbound TLS policy for proxy→backend PostgreSQL connections (PG-wire relay, health/topology probes, and gateways): `"disable"` (plaintext), `"prefer"` (negotiate `SSLRequest` TLS when offered, fall back to plaintext if declined), or `"require"` (fail closed when the backend refuses TLS or presents an untrusted certificate). |
+| `backend_ca_path` | string | *(none)* | Optional PEM CA bundle used to verify backend server certificates when `backend_tls_mode` is `"prefer"` or `"require"` (uses system roots when omitted). |
 
 ---
 
@@ -945,9 +1034,10 @@ carries the `Parse` and the `Describe`) and the session scope a simple query's
 entry has. A text result and a binary result of the same statement are two
 entries; so are two parameter values, or the same value sent as text and as
 binary. The statement's name is not part of the key: sessions that prepared the
-same text under different names share an entry. Entries live in the shared tiers
-(L2, and L3 when enabled) and are invalidated, expired and bounded like any other;
-the per-connection exact-text tier (L1) is not used for them.
+same text under different names share an entry. Entries live in the per-connection L1 tier
+(keyed by the exact batch signature, parameter OIDs, format codes and bound values) as well
+as the shared tiers (L2, and L3 when enabled) and are invalidated, expired and bounded like
+any other.
 
 A hit runs nothing on the backend. The client was told its unnamed `Parse`
 succeeded, so the connection the batch was routed to is given that statement
@@ -1079,7 +1169,13 @@ ttl_secs = 10
 | `enabled` | bool | `false` | Serve read SELECT results from the L1/L2 cache. |
 | `ttl_secs` | u64 | `300` | Time-to-live for cached results. A client `cache_ttl` hint can only shorten it; a `[[cache.tables]]` TTL can shorten or lengthen it (below). |
 | `max_result_bytes` | usize | `1048576` | Largest single result to cache; larger results bypass. |
-| `max_dependency_tables` | usize | `64` | Bound inferred/declaration metadata names per result. Larger sets bypass caching; positive and applied at construction. Increasing it permits more per-entry metadata. |
+| `max_dependency_tables` | usize | `64` | Bound inferred/declaration/catalog metadata names per result. Larger sets bypass caching; positive and applied at construction. Increasing it permits more per-entry metadata. |
+| `dependency_resolution` | string | `"catalog"` when `trust_backend_read_effects = true`, `"off"` otherwise | How cached reads discover underlying base relations: `"catalog"` queries `pg_rewrite`, `pg_depend`, `pg_policy`, and `pg_inherits` on the backend so views, RLS policy subqueries, and partition/inheritance hierarchies invalidate automatically when any underlying table is written; `"off"` uses only relation names extracted from the SQL text plus `cache_tables` hints. |
+| `dependency_resolution_unsupported` | string | `"bypass"` | Action when a backend cannot run the catalog dependency query (e.g. non-PostgreSQL wire engines): `"bypass"` (fail-closed default: run natively without caching for `dependency_resolution_ttl_secs`), `"names"` (fall back to SQL-text relation names), or `"refuse"` (return SQLSTATE `0A000`). |
+| `dependency_resolution_ttl_secs` | u64 | `300` | TTL of cached catalog dependency entries per `(node, database, search_path)` scope (`1..=86400`); DDL through the proxy invalidates the map immediately. |
+| `dependency_resolution_max_entries` | usize | `4096` | Maximum entries retained in the catalog dependency map (`1..=4194304`). |
+| `single_flight` | bool | `false` | Coalesce concurrent cold cache misses for the same scoped cache key so one leader fetches from the backend and shares the result with waiting readers. |
+| `single_flight_wait_ms` | u64 | `250` | Maximum milliseconds a follower waits on an in-flight miss leader before fetching natively (`0..=3600000`). |
 | `max_cacheable_response_bytes` | usize | `4194304` | Ceiling on the response the proxy buffers while streaming a cacheable read to the client, shared by this cache and `[edge]`; past it the capture is dropped (the client still receives everything) and `heliosdb_proxy_cache_capture_oversize_total` counts it. Applies even with `enabled = false` while `[edge]` caches reads. Must be ≥ 1. |
 | `invalidation_source` | string | `"proxy"` | `proxy`: only writes through this proxy invalidate (below). `logical`: also every committed change decoded from a `pgoutput` logical replication slot on the primary — writes from other proxies, direct connections, triggers and cron jobs (C-02 slice 2). |
 | `logical_dsn` | string | `""` | *(logical)* libpq-style `host=... port=... user=... password=... dbname=...` of a role with `REPLICATION` on the primary; its own connection, separate from data-path credentials. Required for `logical`. |
@@ -1737,8 +1833,8 @@ cache hints.
 
 ## Lag-Aware Routing (`[lag_routing]`)
 
-Replica-lag-aware routing + read-your-writes. Only enforced with the `lag-routing`
-feature and `enabled = true`.
+Replica-lag-aware routing + timer and causal-LSN read-your-writes. Only enforced with the
+`lag-routing` feature and `enabled = true`.
 
 ```toml
 [lag_routing]
@@ -1746,18 +1842,22 @@ enabled = true
 ryw_window_ms = 500
 max_lag_bytes = 0
 require_known_lag = false
+causal_lsn = true
+# causal_token_secret = "${HELIOS_CAUSAL_SECRET}"
 ```
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `enabled` | bool | `false` | Enable lag-aware read routing + read-your-writes. |
-| `ryw_window_ms` | u64 | `500` | Reads within this many ms of a write in the same session pin to the primary (read-your-writes). 0 disables the window. |
-| `max_lag_bytes` | u64 | `0` | Exclude a standby when its measured replication lag exceeds this many bytes. 0 = no lag-based exclusion. |
-| `require_known_lag` | bool | `false` | Strict freshness: when `true`, a standby whose lag was never measured is excluded instead of being treated as fresh. Lag is measured only when `[health] user` is configured and this feature is enabled. |
+| `ryw_window_ms` | u64 | `500` | Fallback timer window (milliseconds) keeping a session's reads on the primary after a write when LSNs are unavailable (`0` disables the timer window). |
+| `max_lag_bytes` | u64 | `0` | Exclude a standby when its measured replication lag exceeds this many bytes (`0` = no lag-based exclusion). |
+| `require_known_lag` | bool | `false` | Strict freshness: when `true`, a standby whose lag was never measured is excluded instead of being treated as fresh. Lag and WAL positions (`primary_lsn` / `replay_lsn`) are measured when `[health] user` is configured. |
+| `causal_lsn` | bool | `true` | Causal read-your-writes: records the primary's latest `primary_lsn` on a session write (or accepts an explicit `SET [LOCAL] helios.min_lsn = '0/...'`, `/*helios:min_lsn=0/...*/`, or gateway `X-Helios-Min-LSN` header) and admits standbys whose sampled `replay_lsn >= min_lsn`, falling back to the primary when no standby has caught up. |
+| `causal_token_secret` | string | *(none)* | Optional HMAC-SHA256 secret signing and verifying `X-Helios-Commit-LSN` / `X-Helios-Min-LSN` tokens on the HTTP SQL and GraphQL gateways so untrusted clients cannot forge LSN floors. |
 
 ---
 
-## Routing Hints (`[routing_hints]`)
+## Routing Hints (`[routing_hints]`) and `EXPLAIN (HELIOS)`
 
 SQL-comment routing hints (`/*helios:route=primary*/`). Only honored with the
 `routing-hints` feature and `enabled = true`.
@@ -1766,27 +1866,47 @@ SQL-comment routing hints (`/*helios:route=primary*/`). Only honored with the
 [routing_hints]
 enabled = true
 strip_hints = true
+vector_fallback = "read"
+bounded_max_lag_ms = 1000
 ```
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `enabled` | bool | `false` | Parse and honor `/*helios:...*/` hints; an applied hint overrides default verb routing (but never a plugin `Block`). |
 | `strip_hints` | bool | `true` | Remove the hint comment from SQL before forwarding to the backend. |
+| `vector_fallback` | string | `"read"` | Fallback when `/*helios:route=vector*/` finds no healthy node tagged `"vector"` (`[[nodes]] tags`): `"read"` (normal read-pool routing), `"primary"` (route to the primary), or `"refuse"` (return SQLSTATE `53000`). |
+| `bounded_max_lag_ms` | u64 | `1000` | Maximum standby lag budget (milliseconds) honored by `/*helios:consistency=bounded*/` (`>= 1`). |
+
+Supported routing hint keys inside `/*helios:...*/`:
+- `route=primary | standby | vector`, `node=<name_or_host:port>`
+- `consistency=strong | bounded | eventual` (`max_lag=<ms>`)
+- `min_lsn=<X/Y>` (causal WAL LSN floor)
+- `branch=<name>` (moves session to `<name>` or `<base>@<name>`; see [Branch routing](#branch-routing))
+- `cost=<N>` (honored when `[rate_limit] cost_hints = "raise_only"`)
+- `cache=on|skip|refresh|semantic|l1|l2|all`, `cache_ttl=<duration>`, `cache_tables=a,b`
 
 Hints are recognised only in comments outside string literals, dollar-quoted
 literals and quoted identifiers; text such as `/*helios:route=standby*/` inside a
 literal is data, neither routed on nor changed.
 
-`branch=<name>` moves the session to a branch database before the statement runs, and
-`branch=` (no name) moves it back; see [Branch routing](#branch-routing) (`[branch]
-route_enabled`). Without `route_enabled` such a statement is refused (`42000`).
+### In-proxy route inspection (`EXPLAIN (HELIOS)`)
+
+Any PG-wire session can run `EXPLAIN (HELIOS) <sql>` or `EXPLAIN (HELIOS, FORMAT JSON) <sql>`
+(case-insensitive, simple or extended protocol) to inspect how the proxy classifies and
+routes `<sql>` **without executing `<sql>` on any backend**. The synthetic result set
+reports the target node, role, routing reason, read/write classification, cache
+eligibility, parsed hints, causal LSN floor, circuit-breaker state, and pooling mode. The
+same non-executing route decision engine backs `POST /api/route/explain` on the admin API
+and the `explain_route` MCP tool.
 
 ---
 
 ## Rate Limiting (`[rate_limit]`)
 
-Token-bucket + concurrency limiting. Only enforced with the `rate-limiting` feature and
-`enabled = true`.
+Token-bucket, sliding-window, SQL-cost, priority, and concurrency limiting. Only enforced
+with the `rate-limiting` feature and `enabled = true`. Rate, burst, window, cost, priority,
+and per-key overrides reload live on `SIGHUP`; inspect live bucket state at
+`GET /api/rate_limit`.
 
 ```toml
 [rate_limit]
@@ -1795,18 +1915,59 @@ default_qps = 1000
 default_burst = 2000
 max_concurrent = 0
 key_by = "user"
+unknown_tenant_key = "_unknown"
+cost_estimation = false
+cost_hints = "ignore"
+on_limit = "reject"
+
+[rate_limit.priority]
+critical = 0.5
+high = 0.75
+normal = 1.0
+low = 1.5
+background = 2.0
+
+[rate_limit.costs]
+select = 1
+insert = 2
+update = 3
+delete = 3
+ddl = 10
+vector_search = 3
+full_scan_multiplier = 5
+
+[[rate_limit.overrides]]
+key = "tenant:acme"
+qps = 500
+burst = 1000
+max_concurrent = 16
+on_limit = "queue"
 ```
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `enabled` | bool | `false` | Enforce rate limits. |
-| `default_qps` | u32 | `1000` | Sustained queries/sec per bucket. |
+| `default_qps` | u32 | `1000` | Sustained tokens/sec per bucket. |
 | `default_burst` | u32 | `2000` | Token-bucket depth (burst) per bucket. |
-| `max_concurrent` | u32 | `0` | Enforced per bucket: at most this many requests of one `key_by` bucket are in flight at once. A request over the cap is refused with SQLSTATE `53400` (the same refusal and message style as the QPS limit, with its ReadyForQuery reporting the transaction's real status), not queued; it is counted in `heliosdb_proxy_rate_limit_concurrency_refused_total`. A request takes its bucket's slot at the request boundary, and returns it when its ReadyForQuery is relayed (a Flush-dispatched extended cycle keeps it until its `Sync`), when it fails, and when its client disconnects. A refused request spends no QPS token. `COMMIT`, `END`, `ROLLBACK` and `ABORT` (a single statement, 2PC forms included, as a simple query or a proved fresh unnamed Parse/Bind/Execute/Sync cycle with no parameter OIDs, values or formats; named/prior identities, extra work, Flush and configured transforms use ordinary admission) run past the cap, so a session can always end its transaction. A bucket with nothing in flight keeps no state. `0` = not enforced (the default; no request pays for the check beyond one branch). Read at startup, like `default_qps`. For a per-tenant cap that queues instead of refusing, see `[multi_tenancy] max_active_queries_per_tenant`. |
-| `key_by` | string | `"user"` | Bucket key: `user`, `client_ip`, `database`, `global`. |
-| `window_max_requests` | u32 | `0` | An optional second limit: at most this many requests per bucket within any `window_secs` (a sliding window of request times). `0` = none: the token bucket alone enforces `default_qps`. |
-| `window_secs` | u64 | `60` | Length of that window, seconds. Must be ≥ 1. |
-| `cleanup_interval_secs` | u64 | `60` | How often the state of idle buckets is dropped: a token bucket back at its capacity and a window with nothing in it are what the next request of that key would create, so no decision changes. Bounds memory with many distinct keys (`key_by = "client_ip"`). Must be ≥ 1. |
+| `max_concurrent` | u32 | `0` | Enforced per bucket: at most this many requests of one `key_by` bucket are in flight at once (`53400` above it; `COMMIT`/`ROLLBACK` always pass so a session can end its transaction). `0` = not enforced. |
+| `key_by` | string | `"user"` | Bucket key: `user`, `client_ip`, `database`, `tenant`, or `global`. |
+| `unknown_tenant_key` | string | `"_unknown"` | Bucket key used under `key_by = "tenant"` when a session or gateway request carries no resolved tenant. |
+| `window_max_requests` | u32 | `0` | Optional sliding-window ceiling within `window_secs` (`0` = off). |
+| `window_secs` | u64 | `60` | Length of the sliding window, seconds (`>= 1`). |
+| `window_sub_windows` | usize | `60` | Ring-buffer sub-windows dividing `window_secs` (`1..=3600`, ~264 bytes/key at 60). |
+| `cleanup_interval_secs` | u64 | `60` | How often idle buckets back at full capacity are dropped (`>= 1`). |
+| `max_buckets` | usize | `100000` | Cap on distinct tracked buckets; excess keys share one overflow bucket (`0` = unbounded). |
+| `cost_estimation` | bool | `false` | Charge single-pass lexical SQL cost (`[rate_limit.costs]`) instead of `1` token per statement. |
+| `cost_hints` | string | `"ignore"` | `"ignore"` or `"raise_only"` (`/*cost=N*/` or `/*helios:cost=N*/` can only raise the estimated cost, never lower it). |
+| `max_cost` | u32 | `0` | Per-request cost ceiling (`0` uses `[rate_limit.costs].max_cost`, capped at bucket burst so a single query never exceeds bucket capacity). |
+| `on_limit` | string | `"reject"` | Action when a bucket lacks tokens: `"reject"` (return `53400` / HTTP `429` immediately), `"queue"` (FIFO wait up to `max_wait_ms`, bounded by `queue_size`), or `"throttle"` (pace for up to `throttle_delay_ms`). |
+| `max_wait_ms` | u64 | `5000` | Maximum wait in `"queue"` mode before rejecting (`1..=300000`). |
+| `queue_size` | usize | `1000` | Maximum concurrent waiters across `"queue"` buckets (`>= 1`). |
+| `throttle_delay_ms` | u64 | `100` | Pacing delay in `"throttle"` mode (`1..=60000`). |
+| `priority_by_user` | map | `{}` | Map of PostgreSQL username → priority tier (`critical`, `high`, `normal`, `low`, `background`); sessions can also set `helios.priority` via startup options or `SET helios.priority`. |
+| `[rate_limit.priority]` | table | `0.5 / 0.75 / 1.0 / 1.5 / 2.0` | Cost multipliers for `critical`, `high`, `normal`, `low`, and `background` priority tiers (`> 0`). |
+| `[rate_limit.costs]` | table | see example | Base token costs (`select`, `insert`, `update`, `delete`, `ddl`, `admin`, `transaction`, `vector_search`, `other`), additive weights (`expensive_clause`, `join`, `subquery`, `aggregation`, `cte`), `full_scan_multiplier`, and `max_cost`. |
+| `[[rate_limit.overrides]]` | table array | `[]` | Per-bucket overrides (`key` = `user:<name>`, `ip:<addr>`, `db:<db>`, `tenant:<id>`, or `global`, with `qps`, `burst`, optional `max_concurrent` and `on_limit`). |
 
 > The keys are `default_qps` / `default_burst`. A file that says `global_qps` /
 > `global_burst` loads with a warning naming the right key and the limiter runs at its
@@ -1851,23 +2012,49 @@ same way.
 
 ## Circuit Breaker (`[circuit_breaker]`)
 
-Per-node circuit breaker. Only enforced with the `circuit-breaker` feature and
-`enabled = true`.
+Per-node sliding-window and rolling adaptive circuit breaker. Only enforced with the
+`circuit-breaker` feature and `enabled = true`. Thresholds, SQLSTATE trip lists, adaptive
+settings, and per-node overrides reload live on `SIGHUP`; operators can inspect and force
+node states via `GET/POST /api/circuit`.
 
 ```toml
 [circuit_breaker]
 enabled = true
 failure_threshold = 5
+failure_window_secs = 30
 open_secs = 10
 success_threshold = 3
+half_open_max_probes = 2
+trip_on_sqlstates = ["57P01", "57P03"]
+adaptive_enabled = false
+adaptive_window_secs = 3600
+adaptive_min_threshold = 0
+adaptive_max_threshold = 100
+adaptive_sigma = 3.0
+adaptive_min_samples = 10
+
+[[circuit_breaker.nodes]]
+node = "standby-1"
+failure_threshold = 10
+open_secs = 30
 ```
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `enabled` | bool | `false` | Trip failing backends out of rotation. |
-| `failure_threshold` | u32 | `5` | Backend faults within the breaker's failure window (30 seconds) that open a node's circuit; a success does not reset the count. |
-| `open_secs` | u64 | `10` | How long a circuit stays open. After it, the next request to that node turns the circuit half-open and runs as a probe (at most two probes at once; a third request meanwhile is fast-failed). |
-| `success_threshold` | u32 | `3` | Successful probes that close a half-open circuit; a failed probe opens it again for another `open_secs`. |
+| `failure_threshold` | u32 | `5` | Backend faults within `failure_window_secs` that open a node's circuit (`>= 1`). |
+| `failure_window_secs` | u64 | `30` | Sliding window over which backend faults are counted (`>= 1`). |
+| `open_secs` | u64 | `10` | Cooldown duration (alias `cooldown_secs`) before an open circuit transitions to half-open (`>= 1`). |
+| `success_threshold` | u32 | `3` | Consecutive successful half-open probes (alias `half_open_success_threshold`) required to close the circuit (`>= 1`); any failed probe reopens it. |
+| `half_open_max_probes` | u32 | `2` | Maximum concurrent half-open probes admitted to a node at once (`>= 1`); excess requests fast-fail while probes are in flight. |
+| `trip_on_sqlstates` | list of strings | `[]` | 5-character PostgreSQL SQLSTATE codes (e.g. `"57P01"`, `"57P03"`, `"53300"`) that count as breaker failures alongside transport/connect faults. |
+| `adaptive_enabled` | bool | `false` | Compute a dynamic failure threshold from rolling failure-count history (`mean + adaptive_sigma * stddev`), clamped to `[adaptive_min_threshold, adaptive_max_threshold]` once `adaptive_min_samples` windows are collected. |
+| `adaptive_window_secs` | u64 | `3600` | Rolling baseline window for adaptive threshold calculation (`>= 60`). |
+| `adaptive_min_threshold` | u32 | `0` | Floor on the adaptive threshold (`0` uses `failure_threshold`). |
+| `adaptive_max_threshold` | u32 | `100` | Ceiling on the adaptive threshold (`>= failure_threshold`). |
+| `adaptive_sigma` | f64 | `3.0` | Standard-deviation multiplier above the rolling mean (`> 0`, finite). |
+| `adaptive_min_samples` | usize | `10` | Minimum completed sample buckets before the adaptive threshold activates (`>= 1`). |
+| `[[circuit_breaker.nodes]]` | table array | `[]` | Per-node overrides matching a `[[nodes]]` `name` or `host:port` (`node`, `failure_threshold`, `failure_window_secs`, `open_secs`, `success_threshold`, `half_open_max_probes`). |
 
 While a circuit is open, reads prefer other nodes; once its `open_secs` have passed the
 node is eligible again, so a recovered node takes traffic back without a restart. The
@@ -2019,21 +2206,61 @@ What the journal records is described in [transaction-replay.md](transaction-rep
 
 ## Query Analytics (`[analytics]`)
 
-Fingerprinting, per-query stats, slow-query log, pattern detection. Only active with the
-`query-analytics` feature and `enabled = true`.
+Fingerprinting, sortable per-query stats (`GET /api/analytics`), slow-query ring buffer and
+optional log sink (`GET /api/analytics/slow`), N+1 and burst pattern detection
+(`GET /api/analytics/patterns`), and verb/intent classification
+(`GET /api/analytics/intents`). Only active with the `query-analytics` feature and
+`enabled = true`. Recording enqueues onto a bounded non-blocking channel (`queue_capacity`)
+so client latency never waits on analytics; thresholds, sampling, and pattern settings
+reload live on `SIGHUP`.
 
 ```toml
 [analytics]
 enabled = true
 slow_query_ms = 1000
 max_fingerprints = 10000
+queue_capacity = 8192
+fingerprint_cache_size = 10000
+fingerprint_cache_max_sql_bytes = 4096
+expose_query_text = false
+
+[analytics.slow_query]
+enabled = true
+max_query_length = 4096
+max_recent_entries = 1000
+# log_file = "/var/log/heliosproxy/slow.log"
+
+[analytics.patterns]
+n_plus_one_detection = true
+n_plus_one_threshold = 5
+n_plus_one_window_ms = 5000
+burst_detection = true
+burst_threshold = 50
+burst_window_ms = 100
+session_history_size = 100
+session_timeout_secs = 300
+max_sessions = 10000
+max_alerts = 1000
+
+[analytics.sampling]
+enabled = false
+rate = 1.0
+always_sample_slow = true
+always_sample_errors = true
 ```
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | bool | `false` | Record per-query statistics and slow-query log. |
-| `slow_query_ms` | u64 | `1000` | Queries slower than this are added to the slow-query log. |
-| `max_fingerprints` | u32 | `10000` | Maximum distinct query fingerprints to track. |
+| `enabled` | bool | `false` | Record per-query statistics, slow-query entries, and pattern alerts. |
+| `slow_query_ms` | u64 | `1000` | Default slow-query threshold in milliseconds (`[analytics.slow_query] threshold_ms` overrides it when set). |
+| `max_fingerprints` | u32 | `10000` | Maximum distinct query fingerprints retained (`>= 1`). |
+| `queue_capacity` | usize | `8192` | Bounded capacity of the async analytics ingestion channel (`>= 1`); events beyond it increment `analytics_dropped_total` without blocking relays. |
+| `fingerprint_cache_size` | usize | `10000` | Memoized raw-SQL → fingerprint cache entries (`0` disables memoization). |
+| `fingerprint_cache_max_sql_bytes` | usize | `4096` | Longest SQL string eligible for fingerprint memoization. |
+| `expose_query_text` | bool | `false` | Redaction default: when `false`, slow-query entries store and expose only the literal-stripped normalized fingerprint (`raw_sql` is `null`); set `true` to retain raw SQL up to `max_query_length` (bound parameters are never logged). |
+| `[analytics.slow_query]` | table | see example | `enabled` (`true`), optional `threshold_ms`, `max_query_length` (`4096`), `max_recent_entries` (`1000`), and optional `log_file` path. |
+| `[analytics.patterns]` | table | see example | Per-session N+1 (`n_plus_one_detection`, `n_plus_one_threshold`, `n_plus_one_window_ms`) and burst (`burst_detection`, `burst_threshold`, `burst_window_ms`) detectors, bounded by `session_history_size`, `session_timeout_secs`, `max_sessions`, and `max_alerts`. |
+| `[analytics.sampling]` | table | see example | Probabilistic sampling (`enabled`, `rate` in `0.0..=1.0`, `always_sample_slow`, `always_sample_errors`). |
 
 ---
 
@@ -2375,40 +2602,89 @@ per-tenant counters show which tenants wait).
 
 ---
 
-## Schema Routing (`[schema_routing]`)
+## Schema & Vector Routing (`[schema_routing]`)
 
-Route analytical (OLAP) queries to a dedicated node. Only active with the
-`schema-routing` feature and `enabled = true`.
+Route analytical (OLAP), vector similarity (`<->`, `<#>`, `<=>`, `<+>`), and table-specific
+reads using background catalog discovery, node capability tags (`[[nodes]] tags`), explicit
+table workload classifications, and ordered rules. Only active with the `schema-routing`
+feature and `enabled = true`. Inspect live metadata and rules via `GET /api/schema_routing`,
+`GET /api/schema_routing/tables`, `POST /api/schema_routing/analyze`, and
+`POST /api/schema_routing/refresh`.
 
 ```toml
 [schema_routing]
 enabled = true
 analytics_node = "analytics-1"
+discover = true
+discovery_schemas = ["public"]
+discovery_max_tables = 10000
+discovery_timeout_ms = 10000
+refresh_interval_secs = 300
+ddl_refresh_delay_ms = 1000
+olap_min_rows = 1000000
+route_vector = true
+
+[[schema_routing.tables]]
+name = "events"
+workload = "olap"
+preferred_node = "analytics-1"
+
+[[schema_routing.rules]]
+pattern = "^SELECT .* FROM reporting\\."
+target = "analytics"
+priority = 100
 ```
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | bool | `false` | Route aggregations / GROUP BY / window-function queries to a node. |
-| `analytics_node` | string | `""` | `name` (or `host:port`) of the configured node analytical queries route to. A value that names no `[[nodes]]` entry is a startup error. |
+| `enabled` | bool | `false` | Enable schema, OLAP, and vector read routing. |
+| `analytics_node` | string | `""` | Optional `name` (or `host:port`) of a configured `[[nodes]]` entry for analytical reads (in addition to nodes carrying `tags = ["analytics"]`). Naming an unknown node is a startup error. |
+| `discover` | bool | `true` | Poll PostgreSQL catalog metadata (`pg_class` row estimates, pgvector `vector`/`halfvec`/`sparsevec` columns, HNSW/IVFFlat indexes) in the background; degrades cleanly without failing queries on backends without PostgreSQL catalogs. |
+| `discovery_user` / `discovery_password` / `discovery_database` | string | `([health] credentials)` | Optional credentials for catalog discovery probes; defaults to `[health]` credentials when unset. |
+| `discovery_schemas` | list of strings | `["public"]` | Schemas inspected by background catalog discovery. |
+| `discovery_max_tables` | usize | `10000` | Maximum tables loaded per refresh (`>= 1`). |
+| `discovery_timeout_ms` | u64 | `10000` | Per-refresh query timeout in milliseconds (`>= 1`). |
+| `refresh_interval_secs` | u64 | `300` | Periodic catalog refresh cadence in seconds (`>= 1`). |
+| `ddl_refresh_delay_ms` | u64 | `1000` | Debounce delay before refreshing catalog metadata after DDL passes through the proxy. |
+| `olap_min_rows` | u64 | `1000000` | Estimated row threshold above which a discovered table is classified as `olap`. |
+| `route_vector` | bool | `true` | Route read queries using pgvector distance operators (`<->`, `<#>`, `<=>`, `<+>`) or `vector` tables to healthy nodes carrying `tags = ["vector"]`. |
+| `[[schema_routing.tables]]` | table array | `[]` | Static table overrides (`name`, `workload` = `oltp \| olap \| htap \| vector \| mixed`, optional `preferred_node`) that take precedence over catalog discovery. |
+| `[[schema_routing.rules]]` | table array | `[]` | Priority-ordered routing rules (`pattern` regex, `table`, `workload`, `target` = node name / `host:port` / `"analytics"` / `"vector"` / `"primary"` / `"read"` / `"tag:<label>"`, `priority`). |
 
-On the extended protocol a whole cycle goes to `analytics_node` only when every statement
-of it (each `Parse`, and each prepared statement it executes) is an analytical read and no
-`Flush` split it; a write or a point read in the same cycle keeps it on the primary. A
-routing hint or a route plugin's node wins over schema routing. Every forced target, from
-schema routing, a `node=` hint or a route plugin, must be a configured node (by `name` or
-address): a target that is not is refused with `42704` and the statement is not run; the
-proxy never dials an address a client or a plugin supplied.
+On the extended protocol a whole cycle is routed to a specialized node only when every
+statement of it (each `Parse`, and each prepared statement it executes) agrees on that
+read target and no `Flush` split it; a write in the same cycle keeps it on the primary. A
+routing hint or a route plugin's node wins over schema routing. Every forced target must
+be a configured node (by `name` or address): an unknown target is refused with `42704`.
 
 ---
 
 ## Authentication (`[auth]`) and HBA Rules (`[[hba]]`)
 
-Client-side authentication mode and pg_hba-style admission.
+Client-side authentication mode, zero-trust identity providers (`auth-proxy` / `ldap-auth`),
+role mapping, tenant claim binding, and pg_hba-style admission.
 
 ```toml
 [auth]
 mode = "scram"
 auth_file = "/etc/heliosproxy/userlist.txt"
+require_tls = true
+allow_loopback_plaintext = false
+role_selection = "mapped"
+# default_role = "app_readonly"
+# tenant_claim = "tenant_id"
+tenant_binding = "off"
+
+[[auth.role_map]]
+role = "app_admin"
+group = "dba"
+
+# Configure at most one provider sub-table matching `mode` (`jwt`, `oauth`, `api_keys`, `ldap`, `cert`):
+# [auth.jwt]
+# issuers = ["https://idp.example.com"]
+# audience = "helios-db"
+# algorithms = ["RS256", "ES256"]
+# jwks_url = "https://idp.example.com/.well-known/jwks.json"
 
 [[hba]]
 action = "allow"
@@ -2427,8 +2703,25 @@ address = "all"        # trailing rule = default-deny
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `mode` | string | `"passthrough"` | `passthrough` relays client auth to the backend; `scram` makes the proxy terminate SCRAM-SHA-256 against `auth_file`. |
-| `auth_file` | string | *(none)* | Path to a pgbouncer-style user list (`user:secret`, secret = plaintext or a `SCRAM-SHA-256$...` verifier). Required when `mode = "scram"`. |
+| `mode` | string | `"passthrough"` | `"passthrough"` relays client auth straight to the backend; `"scram"` terminates SCRAM-SHA-256 against `auth_file` (core); `"jwt"` verifies JWS tokens via `[auth.jwt]` (`auth-proxy`); `"oauth"` runs RFC 7662 token introspection via `[auth.oauth]` (`auth-proxy`); `"api_key"` verifies SHA-256 keys from `[auth.api_keys] file` (`auth-proxy`); `"ldap"` runs LDAP search-then-bind via `[auth.ldap]` (`ldap-auth`); `"cert"` authenticates the mTLS client X.509 certificate via `[auth.cert]` (`auth-proxy` + `[tls] require_client_cert = true`). |
+| `auth_file` | string | *(none)* | Path to a pgbouncer-style user list (`user:secret`, secret = plaintext or `SCRAM-SHA-256$...`). Required for `"scram"`, and used in identity modes (`jwt`/`oauth`/`api_key`/`ldap`/`cert`) to supply backend credentials when opening pooled or failover connections as the mapped PostgreSQL role. |
+| `require_tls` | bool | `true` | Require client TLS (`[tls] enabled = true`, or HTTPS on gateways) before accepting bearer/password credentials in identity modes (`jwt`, `oauth`, `api_key`, `ldap`). |
+| `allow_loopback_plaintext` | bool | `false` | Permit loopback (`127.0.0.1` / `::1`) connections without TLS when `require_tls = true` (local development / sidecars). |
+| `max_credential_bytes` | usize | `16384` | Maximum byte length of a client token/password payload (`256..=65536`). |
+| `provider_timeout_ms` | u64 | `5000` | Timeout per outbound JWKS, OAuth introspection, or LDAP call (`100..=60000`). |
+| `provider_max_response_bytes` | usize | `1048576` | Maximum HTTP body bytes accepted from JWKS or OAuth endpoints (`1024..=16777216`). |
+| `cache_ttl_secs` | u64 | `60` | Positive-verification cache TTL (`0` disables caching). Keyed by SHA-256 of the presented credential and bounded by token `exp`; negative outcomes are never cached. |
+| `cache_max_entries` | usize | `10000` | Maximum entries in the verified-credential cache. |
+| `role_selection` | string | `"mapped"` | `"mapped"` selects the backend PostgreSQL role from the first matching `[[auth.role_map]]` rule (else `default_role`); `"requested"` allows the startup user requested by the client when authorized by identity roles. |
+| `default_role` | string | *(none)* | Fallback PostgreSQL role when no `[[auth.role_map]]` rule matches. |
+| `tenant_claim` | string | *(none)* | Claim or attribute name carrying the caller's tenant ID (e.g. `"tenant_id"`). |
+| `tenant_binding` | string | `"off"` | `"off"`, `"verify"` (reject `28000` / HTTP `403` if client-supplied tenant disagrees with the verified claim), or `"from_claim"` (pin the session/request tenant directly from the verified claim). |
+| `[[auth.role_map]]` | table array | `[]` | Ordered mapping rules (`role` target, matching any combination of `group`, `claim` + `value`, `scope`, `email_domain`, `tenant`, `user`). |
+| `[auth.jwt]` | table | *(none)* | Required when `mode = "jwt"`: `issuers`, `audience`, `algorithms` (`RS256`, `ES256`, `HS256`; `"none"` is always rejected), `jwks_url` / `jwks_file` / `hs256_secret_file`, `jwks_refresh_secs`, `jwks_min_refresh_secs`, `clock_skew_secs`, `max_age_secs`, `user_claim`, `roles_claim`, `groups_claim`, optional `ca_path`. |
+| `[auth.oauth]` | table | *(none)* | Required when `mode = "oauth"`: `introspection_url`, `client_id`, `client_secret_file`, optional `issuer`, `audience`, `required_scopes`, `ca_path`. |
+| `[auth.api_keys]` | table | *(none)* | Required when `mode = "api_key"`: `file` (`<key_id>:<sha256_hex>:<user>[:<tenant>]`), reloaded live on `SIGHUP`. |
+| `[auth.ldap]` | table | *(none)* | Required when `mode = "ldap"` (`ldap-auth` feature): `server_url`, `bind_dn`, `bind_password_file`, `user_search_base`, `user_filter` (LDAP-escaped `{0}`), `group_attribute`, `starttls`, optional `ca_path`. |
+| `[auth.cert]` | table | *(none)* | Optional with `mode = "cert"`: `identity` = `"cn"` (default), `"san_email"`, or `"san_dns"`. |
 
 `[[hba]]` rules are evaluated in order; the first rule whose `user`, `database`, and
 `address` all match decides the outcome. If **no** rule matches, the connection is
@@ -2646,8 +2939,11 @@ Limits: a legacy `FunctionCall` carries no SQL and passes none of these hooks (s
 
 ## MCP Agent Gateway (`[mcp]`) and Agent Contracts (`[[agent_contracts]]`)
 
-Native MCP server exposing `query` / `list_tables` / `explain` tools, and with
-`memory_enabled` the [agent memory tools](#mcp-agent-memory-tools). Disabled by default.
+Native MCP server exposing `query` / `list_tables` / `explain` / `explain_route` tools,
+with `memory_enabled` the [agent memory tools](#mcp-agent-memory-tools), and with
+`branch_tools_enabled` + `[[agent_contracts]] allow_branch_tools = true` governed branch
+sandbox tools (`branch_create`, `branch_list`, `branch_switch`, `branch_drop`). Disabled
+by default.
 
 ```toml
 [mcp]
@@ -2701,7 +2997,12 @@ max_rows = 1000
 | `backend_database` | string | *(none)* | Backend database. |
 | `read_only` | bool | `true` | Refuse write/DDL — agents get a read-only surface. |
 | `contract` | string | *(none)* | Name of an `[[agent_contracts]]` entry to enforce on every tool call. |
-| `auth_token` | string | *(none)* | Bearer token required on every MCP request. Absent = open, so **set this for any non-loopback deployment** — MCP exposes SQL and must not be anonymous off localhost. Its holders are the one principal `default` (see `principals`). |
+| `auth_token` | string | *(none)* | Bearer token required on every MCP request (unless `use_proxy_auth = true`). Absent = open on loopback only (non-loopback binds require `auth_token`, `[[mcp.principals]]`, `use_proxy_auth = true`, or `allow_insecure = true`). Its holders are the one principal `default` (see `principals`). |
+| `use_proxy_auth` | bool | `false` | Authenticate `Authorization: Bearer <token>` / `X-API-Key` through the proxy's `[auth]` identity verifier (`jwt`, `oauth`, `api_key`, `ldap`), pool backend connections per mapped role (`auth_file`), and apply `[auth] tenant_binding`. |
+| `allow_insecure` | bool | `false` | Explicit opt-in to bind a non-loopback `listen_address` without `auth_token`, `principals`, or `use_proxy_auth`. |
+| `use_proxy_tls` | bool | `false` | Terminate HTTPS on this listener using `[tls]` `cert_path` / `key_path`. |
+| `enforce_hba` | bool | `true` | Evaluate `[[hba]]` rules against the caller IP, resolved backend role, and target database before executing tools. |
+| `branch_tools_enabled` | bool | `false` | Expose governed branch sandbox tools (`branch_create`, `branch_list`, `branch_switch`, `branch_drop`) when `[branch]` is configured and the active `[[agent_contracts]]` entry sets `allow_branch_tools = true`. `branch_switch` pins only that principal's session sandbox without affecting other principals. |
 | `principals` | array of tables | `[]` | Per-agent principals, `[[mcp.principals]]` with `id` and `token` (below). |
 | `query_timeout_ms` | u64 | `30000` | Per-`tools/call` backend execution timeout, milliseconds. Was a hardcoded 30 s. Must be > 0. |
 | `max_concurrent_requests` | usize | `64` | Maximum `tools/call` requests admitted concurrently; beyond this the gateway answers a JSON-RPC error (code `-32000`) instead of queuing indefinitely. `initialize`/`ping`/`tools/list` and notifications are never gated. Must be > 0. |
@@ -2993,20 +3294,22 @@ Each `[[agent_contracts]]` entry (scoped grants, referenced by `id` from `[mcp] 
 | `allowed_verbs` | array | *(none)* | If set, only these SQL verbs are allowed (upper-case). |
 | `allowed_tables` | array | *(none)* | If set, only these tables may be referenced. |
 | `denied_tables` | array | `[]` | Tables that may never be referenced (takes precedence over allow). |
-| `require_predicate_on` | array | `[]` | Predicates that must be present when a named table is touched. |
+| `require_predicate_on` | array of tables | `[]` | Required column predicates (`[[agent_contracts.require_predicate_on]]` with `table` and `column`) that must appear in `WHERE` when a named table is queried. |
 | `require_limit` | bool | `false` | Require a LIMIT on SELECTs. |
 | `max_rows` | u64 | *(none)* | Suggested/enforced row cap. |
+| `allow_branch_tools` | bool | `false` | Permit this contract to invoke MCP branch sandbox tools (`branch_create`, `branch_list`, `branch_switch`, `branch_drop`) when `[mcp] branch_tools_enabled = true`. |
 
 ---
 
 ## HTTP SQL Gateway (`[http_gateway]`)
 
 > **Request policies (H-06), all three gateways (HTTP, GraphQL, MCP):** `[rate_limit]`
-> applies per request (keyed by `key_by`; HTTP 429 on denial), `[query_rewrite]` rules
-> rewrite every statement a gateway sends, and `[circuit_breaker]` fast-fails a gateway
-> (HTTP 503) while its backend's circuit is open. `[multi_tenancy]` filtering does **not**
-> reach the gateways (no per-request tenant identity); `strict_config = true` refuses
-> that combination at startup.
+> applies per request (keyed by `key_by`, including `tenant`; HTTP 429 on denial),
+> `[query_rewrite]` rules rewrite every statement a gateway sends, `[circuit_breaker]`
+> fast-fails a gateway (HTTP 503) while its backend's circuit is open, `[[hba]]` applies
+> when `enforce_hba = true`, and `[multi_tenancy]` row isolation + active-query caps apply
+> when `tenant_header` is set or `[auth] tenant_binding = "from_claim"` is used with
+> `use_proxy_auth = true`.
 
 Neon-serverless-driver-compatible `POST /sql` endpoint. Disabled by default.
 
@@ -3020,6 +3323,8 @@ backend_user = "postgres"
 # backend_password = "..."
 # backend_database = "app"
 auth_token = "${HTTP_GW_TOKEN}"
+use_proxy_auth = false
+cache_enabled = true
 query_timeout_ms = 30000
 max_concurrent_requests = 64
 ```
@@ -3030,21 +3335,28 @@ max_concurrent_requests = 64
 | `listen_address` | string | `"127.0.0.1:9093"` | HTTP listen address. |
 | `backend_host` | string | `"127.0.0.1"` | Backend host. |
 | `backend_port` | u16 | `5432` | Backend port. |
-| `backend_user` | string | `"postgres"` | Backend user. |
+| `backend_user` | string | `"postgres"` | Backend user (default when `use_proxy_auth = false`). |
 | `backend_password` | string | *(none)* | Backend password. |
 | `backend_database` | string | *(none)* | Backend database. |
-| `auth_token` | string | *(none)* | Optional Bearer token required on requests. |
-| `query_timeout_ms` | u64 | `30000` | Per-request backend execution timeout, milliseconds. Was a hardcoded 30 s. Must be > 0. |
-| `max_concurrent_requests` | usize | `64` | Maximum `/sql` requests admitted concurrently; beyond this the gateway answers `503 Service Unavailable` with a `Retry-After` header instead of queuing indefinitely (`/health` is never gated). Must be > 0. |
-| `tenant_header` | string | `""` | With `[multi_tenancy]` (H-06): the request header naming the tenant (e.g. `X-Helios-Tenant`). Every request must name a known tenant in it (403 otherwise), and its statements get that tenant's row filter, as a PG-wire session does. Trusted as sent: put the gateway behind a front end that authenticates the caller and sets the header. Empty = no per-request tenant, which `[multi_tenancy]` refuses under `strict_config` (warns otherwise). |
-| `max_result_rows` | usize | `10000` | Most rows a `/sql` result carries. A result past it is **refused** with HTTP 413 and the error body `{"error": "result exceeds http_gateway.max_result_rows (N)"}`, not truncated: the Neon-compatible response has no truncation field. A result of exactly the cap is served. The backend connection stays pooled. Counted in `heliosdb_proxy_gateway_results_refused_total{gateway="http"}`. Must be 1 to 1000000. |
-| `max_result_bytes` | usize | `16777216` (16 MiB) | Most cell bytes a `/sql` result carries (the text bytes of the stored values, NULL counting 0). Past it the result is refused as with `max_result_rows` (HTTP 413, naming `http_gateway.max_result_bytes`). A result that exactly fits is served. Must be 1 to 1073741824 (1 GiB). |
+| `auth_token` | string | *(none)* | Static Bearer token required on requests (non-loopback binds require `auth_token`, `use_proxy_auth = true`, or `allow_insecure = true`). |
+| `use_proxy_auth` | bool | `false` | Authenticate `Authorization: Bearer` / `X-API-Key` through `[auth]` (`jwt`, `oauth`, `api_key`, `ldap`), connect using the mapped role's `auth_file` credential, and apply `tenant_binding`. |
+| `allow_insecure` | bool | `false` | Explicit opt-in to bind a non-loopback `listen_address` without authentication. |
+| `use_proxy_tls` | bool | `false` | Serve HTTPS using `[tls]` `cert_path` / `key_path`. |
+| `enforce_hba` | bool | `true` | Enforce `[[hba]]` rules against client IP, role, and database. |
+| `cache_enabled` | bool | `true` | Serve eligible `SELECT` requests through `[cache]` when `[cache] enabled = true`, setting `X-Helios-Cache: hit \| miss \| bypass`. Writes return `X-Helios-Commit-LSN` and reads honor `X-Helios-Min-LSN` (HMAC-verified when `[lag_routing] causal_token_secret` is set). |
+| `query_timeout_ms` | u64 | `30000` | Per-request backend execution timeout, milliseconds. Must be > 0. |
+| `max_concurrent_requests` | usize | `64` | Maximum `/sql` requests admitted concurrently; beyond this the gateway answers `503 Service Unavailable` with `Retry-After` (`/health` is never gated). Must be > 0. |
+| `tenant_header` | string | `""` | With `[multi_tenancy]`: request header naming the tenant (e.g. `X-Helios-Tenant`), verified or overridden by `[auth] tenant_binding` when `use_proxy_auth = true`. |
+| `max_result_rows` | usize | `10000` | Most rows a `/sql` result carries; past it HTTP `413` is returned (`1..=1000000`). |
+| `max_result_bytes` | usize | `16777216` (16 MiB) | Most cell bytes a `/sql` result carries; past it HTTP `413` is returned (`1..=1073741824`). |
 
 ---
 
 ## GraphQL Gateway (`[graphql_gateway]`)
 
-GraphQL-to-SQL gateway on a separate HTTP listener. Only active with the
+GraphQL-to-SQL gateway on a separate HTTP listener with live PostgreSQL catalog
+introspection, `$variables`, fragments, field aliases, nested PK/FK relationships, opt-in
+parameterized mutations, and shared `[cache]` integration. Only active with the
 `graphql-gateway` feature and `enabled = true`.
 
 ```toml
@@ -3056,7 +3368,15 @@ backend_port = 5432
 backend_user = "postgres"
 # backend_password = "..."
 # backend_database = "app"
-# auth_token = "..."
+auth_token = "${GQL_GW_TOKEN}"
+use_proxy_auth = false
+read_only = true
+introspect = true
+introspect_refresh_secs = 300
+expose_all_columns = false
+cache_enabled = false
+cache_ttl_secs = 60
+parsed_query_cache_entries = 10000
 query_timeout_ms = 30000
 max_concurrent_requests = 64
 
@@ -3073,18 +3393,29 @@ columns = ["id", "customer_id", "total", "created_at"]
 | `listen_address` | string | `"0.0.0.0:9091"` | HTTP listen address. |
 | `backend_host` | string | `"127.0.0.1"` | Backend host. |
 | `backend_port` | u16 | `5432` | Backend port. |
-| `backend_user` | string | `"postgres"` | Backend user. |
+| `backend_user` | string | `"postgres"` | Backend user (default when `use_proxy_auth = false`). |
 | `backend_password` | string | *(none)* | Backend password. |
 | `backend_database` | string | *(none)* | Backend database. |
-| `auth_token` | string | *(none)* | Optional Bearer token required on requests. |
-| `tables` | array | `[]` | Tables exposed as GraphQL types (`[[graphql_gateway.tables]]`). |
-| `query_timeout_ms` | u64 | `30000` | Per-request backend execution timeout, milliseconds. Was a hardcoded 30 s. Must be > 0. |
-| `max_concurrent_requests` | usize | `64` | Maximum GraphQL requests admitted concurrently; beyond this the gateway answers `503 Service Unavailable` with a `Retry-After` header instead of queuing indefinitely (`/health` is never gated). Must be > 0. |
-| `tenant_header` | string | `""` | With `[multi_tenancy]` (H-06): the request header naming the tenant (e.g. `X-Helios-Tenant`). Every request must name a known tenant in it (403 otherwise), and its statements get that tenant's row filter, as a PG-wire session does. Trusted as sent: put the gateway behind a front end that authenticates the caller and sets the header. Empty = no per-request tenant, which `[multi_tenancy]` refuses under `strict_config` (warns otherwise). |
-| `max_result_rows` | usize | `10000` | Most rows one request's generated SQL may return. A result past it is **refused**: the response carries a GraphQL error `{"message": "result exceeds graphql_gateway.max_result_rows (N)", "extensions": {"code": "RESULT_TOO_LARGE"}}` (HTTP 200, the GraphQL convention), not truncated data. Counted in `heliosdb_proxy_gateway_results_refused_total{gateway="graphql"}`. Must be 1 to 1000000. |
-| `max_result_bytes` | usize | `16777216` (16 MiB) | Most cell bytes one request's generated SQL may return. Past it the request is refused as with `max_result_rows` (`RESULT_TOO_LARGE`, naming `graphql_gateway.max_result_bytes`). Must be 1 to 1073741824 (1 GiB). |
+| `auth_token` | string | *(none)* | Static Bearer token required on requests (non-loopback binds require `auth_token`, `use_proxy_auth = true`, or `allow_insecure = true`). |
+| `use_proxy_auth` | bool | `false` | Authenticate `Authorization: Bearer` / `X-API-Key` through `[auth]`, connect as the mapped PostgreSQL role, and enforce `tenant_binding`. |
+| `allow_insecure` | bool | `false` | Explicit opt-in to bind a non-loopback `listen_address` without authentication. |
+| `use_proxy_tls` | bool | `false` | Serve HTTPS using `[tls]` `cert_path` / `key_path`. |
+| `enforce_hba` | bool | `true` | Enforce `[[hba]]` rules against client IP, role, and database. |
+| `tables` | array | `[]` | Tables exposed as GraphQL types (`[[graphql_gateway.tables]]`; unlisted tables are never exposed). |
+| `read_only` | bool | `true` | When `true`, only `Query` operations and `__schema` / `__type` introspection are allowed; set `false` to expose parameterized `insert_<table>`, `update_<table>` (requires non-empty `where`), and `delete_<table>` (requires non-empty `where`) mutations. |
+| `introspect` | bool | `true` | Query PostgreSQL `information_schema` / `pg_catalog` for real column scalar types (`Int`, `Float`, `Boolean`, `String`, `JSON`), nullability, primary keys, and foreign-key relationships between allowlisted tables (degrading to `String` columns when unavailable). |
+| `introspect_refresh_secs` | u64 | `300` | Periodic catalog introspection refresh interval in seconds (`0` = startup only). |
+| `expose_all_columns` | bool | `false` | Allow a `[[graphql_gateway.tables]]` entry with `columns = []` to expose all introspected columns of that table. |
+| `cache_enabled` | bool | `false` | Serve eligible read-only GraphQL queries from the shared `[cache]` (emitting `extensions.cache`), invalidated by C-02 table generations on mutations and PG-wire writes. |
+| `cache_ttl_secs` | u64 | `60` | TTL cap for cached GraphQL responses (`>= 1`). |
+| `parsed_query_cache_entries` | usize | `10000` | Bounded LRU cache of parsed GraphQL AST documents (`0` disables AST caching). |
+| `query_timeout_ms` | u64 | `30000` | Per-request backend execution timeout, milliseconds. Must be > 0. |
+| `max_concurrent_requests` | usize | `64` | Maximum GraphQL requests admitted concurrently; beyond this the gateway answers `503 Service Unavailable` with `Retry-After`. Must be > 0. |
+| `tenant_header` | string | `""` | With `[multi_tenancy]`: request header naming the tenant (e.g. `X-Helios-Tenant`). |
+| `max_result_rows` | usize | `10000` | Most rows one request's generated SQL may return (`RESULT_TOO_LARGE` above it; `1..=1000000`). |
+| `max_result_bytes` | usize | `16777216` (16 MiB) | Most cell bytes one request's generated SQL may return (`RESULT_TOO_LARGE` above it; `1..=1073741824`). |
 
-Each `[[graphql_gateway.tables]]`: `name` (string) and `columns` (array of strings).
+Each `[[graphql_gateway.tables]]`: `name` (string) and `columns` (array of strings; must be non-empty unless `expose_all_columns = true`).
 
 ---
 

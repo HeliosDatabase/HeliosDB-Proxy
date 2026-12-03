@@ -83,6 +83,21 @@ pub struct TenantPlan {
 }
 
 impl TenantPlan {
+    /// Construct an uncapped row-isolated plan for dynamic `tenant_binding = "from_claim"`
+    /// deployments where `[multi_tenancy] tenants` does not statically enumerate tenant IDs.
+    pub fn ad_hoc_row(id: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.into(),
+            isolation: IsolationPlan::Row,
+            schema_apply: SchemaApply::default(),
+            branch_mode: BranchRouteMode::default(),
+            lock_search_path: false,
+            pool_suffix: None,
+            pool_max_idle: AtomicUsize::new(0),
+            pool: None,
+        })
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -1103,7 +1118,7 @@ pub struct TenantSlots {
     /// their tenant's active-query cap a CancelRequest naming it may end.
     /// A cancel can tell which session sent it only when exactly one live
     /// session holds the key, so only then does it end that session's wait.
-    cancel_keys: dashmap::DashMap<(u32, u32), KeyHolders>,
+    cancel_keys: dashmap::DashMap<crate::protocol::CancelKeyData, KeyHolders>,
     /// Serializes [`Self::reload_caps`].
     resizing: parking_lot::Mutex<()>,
 }
@@ -1179,8 +1194,12 @@ pub struct TenantCapChange {
 impl TenantSlots {
     pub fn from_config(config: &ProxyConfig) -> Self {
         let mt = &config.multi_tenancy;
+        let rate_limit_tracks = cfg!(feature = "rate-limiting") && config.rate_limit.enabled;
         if !mt.enabled {
-            return Self::default();
+            return Self {
+                track_cancel_keys: rate_limit_tracks,
+                ..Self::default()
+            };
         }
         let tenants = mt
             .tenant_ids()
@@ -1260,12 +1279,13 @@ impl TenantSlots {
                 "[multi_tenancy] replay-byte budgets have no effect unless tr_mode is \"select\" or \"transaction\""
             );
         }
-        let track_cancel_keys = budgets.values().any(|b| b.has_query_cap());
-        if track_cancel_keys && Self::vanished_clients_keep_permits(config) {
+        let has_query_cap = budgets.values().any(|b| b.has_query_cap());
+        if has_query_cap && Self::vanished_clients_keep_permits(config) {
             tracing::warn!(
                 "[multi_tenancy] active-query caps with [limits] client_tcp_keepalive_secs = 0: a client that vanishes without closing its connection while its session holds a permit keeps that permit until the proxy restarts unless a timeout ends the session; idle_permit_timeout_ms ends only one idle in a transaction or holding advisory locks, [limits] client_idle_timeout_secs also one in the middle of an extended cycle, copy_idle_timeout_secs can bound a stalled COPY, but a partly received non-COPY message has no idle deadline"
             );
         }
+        let track_cancel_keys = has_query_cap || rate_limit_tracks;
         Self {
             identify_by: mt.identify_by.clone(),
             known: mt.tenant_ids().map(str::to_string).collect(),
@@ -1476,6 +1496,23 @@ impl TenantSlots {
         self.plans.get(tenant)
     }
 
+    /// Look up a configured tenant's plan by exact or lowercase ID.
+    pub fn plan_for_id(&self, tenant: &str) -> Option<&Arc<TenantPlan>> {
+        self.plans
+            .get(tenant)
+            .or_else(|| self.plans.get(&tenant.to_lowercase()))
+    }
+
+    /// True when `[multi_tenancy]` lists explicit configured tenants.
+    pub fn has_configured_tenants(&self) -> bool {
+        !self.known.is_empty()
+    }
+
+    /// Raw startup tenant parameter (`identify_by`) before role/isolation rewrites.
+    pub fn raw_startup_tenant<'p>(&self, params: &'p HashMap<String, String>) -> Option<&'p str> {
+        self.key(params)
+    }
+
     /// A known tenant uses schema, database or branch isolation.
     pub fn has_non_row_tenants(&self) -> bool {
         self.plans.values().any(|p| p.pins_database_or_schema())
@@ -1576,17 +1613,29 @@ impl TenantSlots {
     /// or not), so [`Self::cancel_query_wait`] knows whether the key names
     /// one session.
     pub fn session_key_relayed(&self, key: (u32, u32)) {
+        self.session_key_relayed_v32(&crate::protocol::CancelKeyData::from_legacy(key.0, key.1));
+    }
+
+    /// Protocol-version-agnostic variant of [`Self::session_key_relayed`] supporting
+    /// variable-length v3.2 cancel keys.
+    pub fn session_key_relayed_v32(&self, key: &crate::protocol::CancelKeyData) {
         if self.track_cancel_keys {
-            self.cancel_keys.entry(key).or_default().sessions += 1;
+            self.cancel_keys.entry(key.clone()).or_default().sessions += 1;
         }
     }
 
     /// The live session relayed `key` ended.
     pub fn session_key_ended(&self, key: (u32, u32)) {
+        self.session_key_ended_v32(&crate::protocol::CancelKeyData::from_legacy(key.0, key.1));
+    }
+
+    /// Protocol-version-agnostic variant of [`Self::session_key_ended`].
+    pub fn session_key_ended_v32(&self, key: &crate::protocol::CancelKeyData) {
         if !self.track_cancel_keys {
             return;
         }
-        if let dashmap::mapref::entry::Entry::Occupied(mut e) = self.cancel_keys.entry(key) {
+        if let dashmap::mapref::entry::Entry::Occupied(mut e) = self.cancel_keys.entry(key.clone())
+        {
             let holders = e.get_mut();
             holders.sessions = holders.sessions.saturating_sub(1);
             if holders.sessions == 0 && holders.waits.is_empty() {
@@ -1601,9 +1650,14 @@ impl TenantSlots {
     /// [`Self::cancel_query_wait`]), and the session ends it with
     /// [`Self::unregister_query_wait`].
     pub fn register_query_wait(&self, key: (u32, u32)) -> Arc<QueryWait> {
+        self.register_query_wait_v32(&crate::protocol::CancelKeyData::from_legacy(key.0, key.1))
+    }
+
+    /// Protocol-version-agnostic variant of [`Self::register_query_wait`].
+    pub fn register_query_wait_v32(&self, key: &crate::protocol::CancelKeyData) -> Arc<QueryWait> {
         let wait = Arc::new(QueryWait::default());
         self.cancel_keys
-            .entry(key)
+            .entry(key.clone())
             .or_default()
             .waits
             .push(Arc::clone(&wait));
@@ -1614,7 +1668,20 @@ impl TenantSlots {
     /// under the same key stays registered) and report whether a
     /// CancelRequest claimed it first.
     pub fn unregister_query_wait(&self, key: (u32, u32), wait: &Arc<QueryWait>) -> bool {
-        if let dashmap::mapref::entry::Entry::Occupied(mut e) = self.cancel_keys.entry(key) {
+        self.unregister_query_wait_v32(
+            &crate::protocol::CancelKeyData::from_legacy(key.0, key.1),
+            wait,
+        )
+    }
+
+    /// Protocol-version-agnostic variant of [`Self::unregister_query_wait`].
+    pub fn unregister_query_wait_v32(
+        &self,
+        key: &crate::protocol::CancelKeyData,
+        wait: &Arc<QueryWait>,
+    ) -> bool {
+        if let dashmap::mapref::entry::Entry::Occupied(mut e) = self.cancel_keys.entry(key.clone())
+        {
             let holders = e.get_mut();
             if let Some(i) = holders.waits.iter().position(|w| Arc::ptr_eq(w, wait)) {
                 holders.waits.swap_remove(i);
@@ -1638,7 +1705,12 @@ impl TenantSlots {
     /// backend as before. The claim removes the wait, so a cancel racing an
     /// admission is never lost nor applied twice.
     pub fn cancel_query_wait(&self, pid: u32, key: u32) -> bool {
-        let dashmap::mapref::entry::Entry::Occupied(mut e) = self.cancel_keys.entry((pid, key))
+        self.cancel_query_wait_v32(&crate::protocol::CancelKeyData::from_legacy(pid, key))
+    }
+
+    /// Protocol-version-agnostic variant of [`Self::cancel_query_wait`].
+    pub fn cancel_query_wait_v32(&self, key: &crate::protocol::CancelKeyData) -> bool {
+        let dashmap::mapref::entry::Entry::Occupied(mut e) = self.cancel_keys.entry(key.clone())
         else {
             return false;
         };
@@ -2224,7 +2296,11 @@ mod tests {
         let s = budgets(1, 0, &[], 0);
         s.session_key_relayed((7, 9));
         s.session_key_relayed((7, 9));
-        let registered = |s: &TenantSlots| s.cancel_keys.get(&(7, 9)).map(|h| h.waits.len());
+        let registered = |s: &TenantSlots| {
+            s.cancel_keys
+                .get(&crate::protocol::CancelKeyData::from_legacy(7, 9))
+                .map(|h| h.waits.len())
+        };
         let first = s.register_query_wait((7, 9));
         let second = s.register_query_wait((7, 9));
         // A cancel naming the key cannot tell which session sent it: it

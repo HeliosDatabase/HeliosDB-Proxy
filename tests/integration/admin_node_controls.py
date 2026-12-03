@@ -34,7 +34,6 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -170,8 +169,7 @@ def static_cases(binary, report):
     a, b, s = wire.Backend(), wire.Backend(), wire.Backend()
     proxy = None
     try:
-        with tempfile.TemporaryDirectory(prefix="proxy-nodectl-") as directory:
-            directory = pathlib.Path(directory)
+        with wire.private_tempdir() as directory:
             port, admin = wire.free_port(), wire.free_port()
             proxy = Proxy(binary, directory, config_text(
                 port, admin, [(a, "primary"), (b, "primary"), (s, "standby")]))
@@ -275,8 +273,7 @@ def patroni_case(binary, report):
     authority.leaders(a)
     proxy = None
     try:
-        with tempfile.TemporaryDirectory(prefix="proxy-nodectl-") as directory:
-            directory = pathlib.Path(directory)
+        with wire.private_tempdir() as directory:
             port, admin = wire.free_port(), wire.free_port()
             proxy = Proxy(binary, directory, config_text(
                 port, admin, [(a, "primary"), (b, "standby")], "patroni", authority))

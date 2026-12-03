@@ -64,6 +64,11 @@ impl BackendClientPool {
     }
 
     fn key(cfg: &BackendConfig) -> String {
+        let tls_tag = match cfg.tls_mode {
+            crate::backend::TlsMode::Disable => 0u8,
+            crate::backend::TlsMode::Prefer => 1u8,
+            crate::backend::TlsMode::Require => 2u8,
+        };
         format!(
             "{}:{}:{}:{}:{}:{}",
             cfg.host,
@@ -71,7 +76,7 @@ impl BackendClientPool {
             cfg.user,
             cfg.database.as_deref().unwrap_or(""),
             cfg.application_name.as_deref().unwrap_or(""),
-            matches!(cfg.tls_mode, crate::backend::TlsMode::Disable) as u8,
+            tls_tag,
         )
     }
 

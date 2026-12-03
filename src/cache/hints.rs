@@ -163,7 +163,7 @@ impl CacheHint {
                 }
                 last = Some(part);
             }
-            out.push(last.ok_or(())?.to_ascii_lowercase());
+            out.push(crate::sql_text::dependency_name(last.ok_or(())?));
         }
         out.sort_unstable();
         out.dedup();

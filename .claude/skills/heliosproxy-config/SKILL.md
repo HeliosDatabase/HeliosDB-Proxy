@@ -1,6 +1,6 @@
 ---
 name: heliosproxy-config
-description: Author or edit `proxy.toml`. Walk through every block (top-level keys, nodes, pool, pool_mode, cache, plugins, anomaly, edge, multi-tenancy, etc.). Use when the user asks "how do I configure X", "where do I put Y in proxy.toml", or after pasting a TOML snippet that doesn't load.
+description: Author, edit, or validate `proxy.toml` (`heliosdb-proxy check -c proxy.toml`). Walk through every block (top-level keys, nodes, pool_mode, switchover, batch, auth, cache, rate_limit, circuit_breaker, analytics, schema_routing, graphql_gateway, mcp, plugins, anomaly, edge, multi_tenancy). Use when the user asks "how do I configure X", "where do I put Y in proxy.toml", or pastes a TOML snippet that doesn't load.
 allowed-tools: Read, Grep, Glob, Bash(heliosdb-proxy *), Bash(curl *)
 related: [heliosproxy-overview, heliosproxy-start, heliosproxy-install]
 ---
@@ -9,112 +9,242 @@ related: [heliosproxy-overview, heliosproxy-start, heliosproxy-install]
 
 `proxy.toml` is the single source of truth. Reference configs ship in
 the repo: `config/proxy.minimal.toml` (smallest valid file),
-`config/proxy.example.toml` (commented starter) and
-`config/proxy.full.toml` (every section, commented). The authoritative
+`config/proxy.example.toml` (commented starter), `config/proxy.postgres.toml`,
+and `config/proxy.full.toml` (every section, commented). The authoritative
 key reference is `docs/configuration.md`; the parser is `ProxyConfig` in
 `src/config.rs`.
 
 ## When to use
 
-- Authoring a new deployment's TOML
-- Adding a feature (plugins, edge, anomaly, cache, tenants) to an existing one
-- Diagnosing "feature returns 503" → the feature is not compiled in, or its section is off
-- Migrating a CLI-flags-only setup to a TOML file
+- Authoring or validating a deployment's `proxy.toml`
+- Configuring identity auth (`jwt`, `oauth`, `api_key`, `ldap`, `cert`), rate limiting, adaptive circuit breakers, analytics, schema/vector routing, or gateways
+- Diagnosing "feature returns 503" → inspect `GET /capabilities` or run `heliosdb-proxy check -c proxy.toml --strict`
+- Reloading config live with `SIGHUP`
 
-🔵 Read-only — editing a file; SIGHUP applies what it can, the rest needs a restart
+🔵 Read-only — editing a file; `heliosdb-proxy check` opens zero sockets; `SIGHUP` applies live-reloadable settings
 
 ## Top-level keys and sections
 
-There is **no `[server]` table**: `listen_address`, `admin_address`,
-`admin_token`, `admin_allow_insecure`, `tr_enabled`, `tr_mode`,
-`write_timeout_secs`, `optimize_unnamed_parse`, `function_call`,
-`shutdown_drain_timeout_secs` and `strict_config` sit at the document root.
+There is **no `[server]` table**: `listen_address` (default `"0.0.0.0:5432"`),
+`admin_address` (default `"127.0.0.1:9090"`), `admin_token`,
+`admin_allow_insecure`, `strict_config`, `tr_enabled`, `tr_mode`,
+`tr_read_functions`, `write_timeout_secs`, `optimize_unnamed_parse`,
+`function_call`, and `shutdown_drain_timeout_secs` sit at the document root.
 Logging is `--log-level` / `--json-logs` / `RUST_LOG`, not TOML.
 
-| Section | Purpose | Needs |
+| Section | Purpose | Cargo feature |
 |---|---|---|
-| `[[nodes]]`       | each backend: `host`, `port`, `role` (`primary` / `standby` / `replica`), `weight`, `enabled`, `name` | ≥ 1, with a primary |
-| `[pool]`, `[pool_mode]` | pool sizing; `mode` = session / transaction / statement | optional (defaults) |
-| `[load_balancer]`, `[health]` | read strategy, read/write split; health probes | optional |
-| `[topology]`      | `static` (default), `postgres`, `patroni` | `postgres-topology` for the last two |
-| `[tls]`           | client TLS termination | optional |
-| `[auth]`, `[[hba]]` | `mode = "passthrough" \| "scram"` + `auth_file`; admission rules | optional |
-| `[cache]`         | query cache (`trust_backend_read_effects`, `proof_ttl_ms`, tiers, semantic L3) | `query-cache` |
-| `[plugins]`       | WASM plugin dir, trust root, hot reload | `wasm-plugins` |
-| `[anomaly]`       | detector thresholds | `anomaly-detection` |
-| `[edge]`          | `role` = home / edge | `edge-proxy` |
-| `[multi_tenancy]` | tenant identity, row filter, per-tenant caps and budgets | `multi-tenancy` |
-| `[rate_limit]`, `[circuit_breaker]` | token bucket / window / in-flight cap; per-node breaker | `rate-limiting`, `circuit-breaker` |
-| `[branch]`        | branch databases and branch routing (`route_enabled`) | — |
-| `[mcp]`, `[http_gateway]`, `[graphql_gateway]` | gateways | `graphql-gateway` for GraphQL |
-| `[limits]`, `[journal]`, `[admin]` | operational bounds, recovery journal, `/api/stats` | — |
+| `[[nodes]]` | Backend nodes: `host`, `port`, `role` (`primary` / `standby` / `replica`), `weight`, `enabled`, `name`, `max_connections`, `synchronous`, `tags` | core |
+| `[pool]`, `[pool_mode]` | Node bounds, timeouts (`acquire_timeout_secs` default `30`), `mode` (`session` / `transaction` / `statement`, default `"session"`), `prepared_statement_mode`, `multiplex_session_settings` | `pool-modes` (default) |
+| `[load_balancer]`, `[health]` | Read strategy, `standby_reads`, latency gate; health/LSN probes | core |
+| `[lag_routing]` | Replica lag ceiling + causal LSN read-your-writes (`causal_lsn = true`, `causal_token_secret`) | `lag-routing` |
+| `[routing_hints]` | SQL-comment hints (`/*helios:route=primary\|standby\|vector*/`, `vector_fallback`) | `routing-hints` |
+| `[topology]`, `[auto_promote]` | `static` (default), `postgres`, `patroni`; single-proxy standby promotion | `postgres-topology` (for `postgres`/`patroni`) |
+| `[switchover]`, `[batch]` | Switchover hold gate (`/api/switchover`) + reconnect backoffs; opt-in autocommit `INSERT` coalescing | core |
+| `[tls]` | Client TLS termination + outbound `backend_tls_mode` / `backend_ca_path` | core |
+| `[auth]`, `[[hba]]` | `mode = "passthrough" \| "scram" \| "jwt" \| "oauth" \| "api_key" \| "ldap" \| "cert"`, `[[auth.role_map]]`, `tenant_binding`; HBA rules | core (`scram`), `auth-proxy`, `ldap-auth` |
+| `[cache]` | L1/L2/L3 result cache, catalog `dependency_resolution`, `single_flight`, `extended_protocol`, `logical` invalidation | `query-cache` |
+| `[rate_limit]` | `key_by` (`user`/`client_ip`/`database`/`global`/`tenant`), `[rate_limit.costs]`, `[rate_limit.priority]`, `on_limit` (`reject`/`queue`/`throttle`), `[[rate_limit.overrides]]` | `rate-limiting` |
+| `[circuit_breaker]` | Sliding-window breaker, `trip_on_sqlstates`, `adaptive_*`, `[[circuit_breaker.nodes]]` | `circuit-breaker` |
+| `[analytics]` | Query fingerprinting, `[analytics.slow_query]`, `[analytics.patterns]`, `[analytics.sampling]` | `query-analytics` |
+| `[schema_routing]` | Background catalog discovery (`discover`), `[[nodes]] tags`, `route_vector`, `[[schema_routing.tables]]`, `[[schema_routing.rules]]` | `schema-routing` |
+| `[multi_tenancy]` | `row`/`schema`/`database`/`branch` isolation, per-tenant pools & budgets | `multi-tenancy` |
+| `[query_rewrite]` | SQL table, `WHERE`, and `LIMIT` rewrite rules (`[[query_rewrite.rules]]`) | `query-rewriting` |
+| `[plugins]` | Signed WASM artefacts, `trust_root`, `hot_reload` | `wasm-plugins` |
+| `[anomaly]` | SQLi heuristics, auth bursts, rate spikes, novel fingerprints | `anomaly-detection` |
+| `[edge]` | `role = "home" \| "edge"` geo cache + SSE invalidation | `edge-proxy` |
+| `[http_gateway]`, `[graphql_gateway]`, `[mcp]`, `[[agent_contracts]]` | Serverless `/sql`, GraphQL (`introspect`, `read_only`, `cache_enabled`), MCP (`explain_route`, memory, `branch_tools_enabled`), `use_proxy_auth` | core (`graphql-gateway` for GraphQL) |
+| `[branch]`, `[mirror]`, `[limits]`, `[journal]`, `[admin]` | Branch databases, traffic mirroring, wire bounds, recovery journal, `/api/stats` cap | core |
 
-`[ha]` is **rejected** at startup (promotion is external, or the opt-in
-`[auto_promote]`). Any other unknown key is warned and ignored;
-`strict_config = true` refuses it.
+`[ha]` is **rejected** at startup (promotion is external or via opt-in
+`[auto_promote]`). Unknown keys log startup warnings and are rejected when
+`strict_config = true` or `heliosdb-proxy check --strict` is used.
 
 ## Recipes
 
-### Recipe 1: Minimal config with a standby
+### Recipe 1: Minimal production starter + offline pre-flight check
 
 ```toml
-listen_address = "0.0.0.0:6432"
-admin_address  = "127.0.0.1:9090"   # non-loopback needs admin_token
+strict_config  = true
+listen_address = "0.0.0.0:5432"
+admin_address  = "127.0.0.1:9090"
 
 [pool_mode]
 mode = "transaction"
+multiplex_session_settings = true
 
 [[nodes]]
+name = "primary"
 host = "pg-primary"
 port = 5432
 role = "primary"
 
 [[nodes]]
+name = "replica-1"
 host = "pg-replica-1"
 port = 5432
 role = "standby"
+tags = ["analytics", "vector"]
 
 [health]
 check_interval_secs = 5
 failure_threshold   = 3
-```
+user                = "helios_monitor"
+password            = "${HEALTH_PASSWORD:-monitor}"
+database            = "postgres"
 
-Check it loads: start it and read `GET /config` — `ignored_config_keys`
-lists every key the proxy did not recognise (also in the startup log).
-
-### Recipe 2: Add WASM plugins
-
-```toml
-[plugins]
+[lag_routing]
 enabled    = true
-plugin_dir = "/etc/heliosproxy/plugins"
-trust_root = "/etc/heliosproxy/plugin-keys"   # dir of *.pub, one key file, or 64 hex digits
-hot_reload = true
+causal_lsn = true
 ```
 
-Drop signed `.tar.gz` artefacts (or `.wasm` modules with a `.sig`) into
-`plugin_dir`. There are no per-plugin tables: push a plugin's settings at
-runtime with `PUT /admin/kv/<plugin>/<key>` (`heliosproxy-plugin-kv`). See
-`heliosproxy-plugin-load`.
+Validate offline before starting or reloading (checks TOML keys, feature
+availability, `[[hba]]` CIDRs, `[auth]` files, `[tls]` PEM pairs & X.509
+expiry, and `[plugins]` Ed25519 signatures with zero network sockets):
 
-### Recipe 3: Transaction Replay
+```bash
+heliosdb-proxy check -c proxy.toml --strict
+heliosdb-proxy check -c proxy.toml --strict --json | jq .
+```
+
+### Recipe 2: Zero-trust JWT identity auth + tenant binding
 
 ```toml
-tr_enabled = true
-tr_mode    = "session"     # none | session | select | transaction
-write_timeout_secs = 30
+[tls]
+enabled   = true
+cert_path = "/etc/heliosproxy/server.crt"
+key_path  = "/etc/heliosproxy/server.key"
 
-[journal]
-# dir = "/var/lib/heliosproxy/journal"   # optional durable recovery journal
+[auth]
+mode           = "jwt"
+auth_file      = "/etc/heliosproxy/backend_roles.txt"
+require_tls    = true
+role_selection = "mapped"
+tenant_claim   = "tenant_id"
+tenant_binding = "from_claim"
+default_role   = "app_readonly"
+
+[auth.jwt]
+issuers    = ["https://idp.example.com"]
+audience   = "helios-db"
+algorithms = ["RS256", "ES256"]
+jwks_url   = "https://idp.example.com/.well-known/jwks.json"
+
+[[auth.role_map]]
+group = "dba"
+role  = "app_admin"
+
+[[auth.role_map]]
+scope = "db:write"
+role  = "app_rw"
 ```
 
-Replay of a journal window is `POST /api/replay` — see
-`heliosproxy-time-travel`.
+Other supported `mode` values: `"passthrough"` (default), `"scram"`,
+`"oauth"` (`[auth.oauth]`), `"api_key"` (`[auth.api_keys]`), `"ldap"`
+(`[auth.ldap]`, requires `ldap-auth`), and `"cert"` (`[auth.cert]` with
+`[tls] require_client_cert = true`). HTTP, GraphQL, and MCP gateways can
+share the same verifier via `use_proxy_auth = true`.
 
-### Recipe 4: Anomaly detection
+### Recipe 3: Switchover hold gate + opt-in `INSERT` batching
+
+```toml
+[switchover]
+max_hold_ms              = 5000
+max_held_requests        = 10000
+hold_reads               = false
+auto_hold_on_leader_loss = true
+release_jitter_ms        = 100
+
+[batch]
+enabled     = true
+tables      = ["public.events", "public.audit_log"]
+max_rows    = 500
+max_wait_ms = 2
+max_bytes   = 524288
+```
+
+### Recipe 4: Tenant/cost rate limiting, adaptive circuit breaker, and analytics
+
+```toml
+[rate_limit]
+enabled         = true
+key_by          = "tenant"
+default_qps     = 500
+default_burst   = 1000
+cost_estimation = true
+cost_hints      = "raise_only"
+on_limit        = "queue"
+max_wait_ms     = 2000
+queue_size      = 500
+
+[rate_limit.costs]
+select        = 1
+insert        = 2
+update        = 3
+delete        = 3
+ddl           = 10
+vector_search = 5
+
+[circuit_breaker]
+enabled            = true
+failure_threshold  = 5
+failure_window_secs = 30
+open_secs          = 10
+trip_on_sqlstates  = ["57P01", "57P03", "53300"]
+adaptive_enabled   = true
+adaptive_sigma     = 3.0
+
+[analytics]
+enabled           = true
+slow_query_ms     = 250
+expose_query_text = false
+
+[analytics.patterns]
+n_plus_one_detection = true
+n_plus_one_threshold = 5
+burst_detection      = true
+```
+
+### Recipe 5: Schema & vector routing, GraphQL introspection, and query cache
+
+```toml
+[cache]
+enabled                    = true
+trust_backend_read_effects = true
+dependency_resolution      = "catalog"
+single_flight              = true
+extended_protocol          = "on"
+
+[schema_routing]
+enabled             = true
+discover            = true
+discovery_schemas   = ["public"]
+olap_min_rows       = 1000000
+route_vector        = true
+
+[graphql_gateway]
+enabled            = true
+listen_address     = "127.0.0.1:9091"
+backend_host       = "pg-primary"
+backend_port       = 5432
+backend_user       = "app_ro"
+backend_database   = "app"
+use_proxy_auth     = true
+read_only          = true
+introspect         = true
+expose_all_columns = false
+cache_enabled      = true
+
+[[graphql_gateway.tables]]
+name    = "orders"
+columns = ["id", "customer_id", "total_cents", "status"]
+```
+
+### Recipe 6: Edge-mode proxy and anomaly detection
 
 ```toml
 [anomaly]
+enabled             = true
 rate_window_secs    = 60
 spike_z_threshold   = 3.0
 auth_window_secs    = 60
@@ -122,65 +252,44 @@ auth_warning_count  = 5
 auth_critical_count = 10
 event_buffer_size   = 1024
 max_auth_windows    = 10000
-```
 
-### Recipe 5: Edge-mode proxy
-
-```toml
 [edge]
-enabled  = true
-role     = "edge"                          # "home" (default) or "edge"
-home_url = "https://home-proxy:9090"
-auth_token = "${EDGE_HOME_TOKEN}"
-edge_id  = "edge-eu-west"
-region   = "eu-west"
+enabled          = true
+role             = "edge"
+home_url         = "https://home-proxy:9090"
+auth_token       = "${EDGE_HOME_TOKEN:-replace-me}"
+edge_id          = "edge-eu-west"
+region           = "eu-west"
 default_ttl_secs = 60
-max_entries = 10000
+max_entries      = 10000
 ```
 
-See `heliosproxy-edge`.
-
-### Recipe 6: Client TLS
-
-```toml
-[tls]
-enabled   = true
-cert_path = "/etc/heliosproxy/server.crt"
-key_path  = "/etc/heliosproxy/server.key"
-```
-
-### Recipe 7: Apply config changes
+### Recipe 7: Validate and apply config changes (`SIGHUP`)
 
 ```bash
-sudo systemctl reload heliosproxy   # if the unit has ExecReload=/bin/kill -HUP $MAINPID
-kill -HUP $(pgrep -x heliosdb-proxy)
+heliosdb-proxy check -c /etc/heliosproxy/proxy.toml --strict
+sudo systemctl reload heliosproxy   # ExecReload=/bin/kill -HUP $MAINPID
+# or: kill -HUP $(pgrep -x heliosdb-proxy)
 ```
 
-SIGHUP reloads what can change live (the node set, `[tls]` and its
-certificate files, `tr_mode` for new sessions, the sizes of per-tenant
-caps and budgets, the plugin directory's files) and warns about what it
-keeps for a restart (`listen_address`, `admin_address`, `[edge]`,
-`[cache]`, `[limits]`, `[plugins]` settings, other `[multi_tenancy]`
-changes, `[anomaly]`). For those, `systemctl restart` (SIGTERM drain, then start)
-or a SIGUSR2 handoff to a new process.
+`SIGHUP` reloads live-mutable settings (node list, `[tls]` certificates,
+`[auth]` / `[[hba]]`, `[rate_limit]` limits/costs/overrides,
+`[circuit_breaker]` thresholds, `[analytics]` thresholds/sampling,
+`[switchover]`, `[batch]`, `tr_mode` for new sessions, per-tenant caps,
+and `[plugins]` directory files) and logs warnings for startup-only keys.
 
 ## Pitfalls
 
-- **`[server]`, `[ha]`, `address = "host:port"` in `[[nodes]]`** are
-  not ProxyConfig: use top-level keys, `host` + `port`, and see above
-  for `[ha]`.
-- **A feature section without its cargo feature** is parsed but does
-  nothing; `strict_config = true` makes it a startup error and
-  `GET /capabilities` shows compiled / enabled / wired per subsystem.
-- **`--primary` / `--standby` apply only without `--config`.**
-- **Secrets:** reference the environment (`admin_token =
-  "${ADMIN_TOKEN}"`, `${VAR:-default}`); an unset `${VAR}` fails startup.
-- **Path resolution is relative to CWD,** not the config file's
-  directory. Prefer absolute paths for `plugin_dir`, `trust_root`,
-  cert paths.
-- **The query cache caches only `SELECT <integer>` until you set
-  `[cache] trust_backend_read_effects = true`** — read its contract in
-  `docs/configuration.md` first.
+- **`[server]`, `[ha]`, and `address = "host:port"` in `[[nodes]]`** do
+  not exist in `ProxyConfig`: use root keys, `host` + `port`, and
+  `[topology]` / `[auto_promote]`.
+- **Always run `heliosdb-proxy check -c proxy.toml --strict` in CI** to
+  catch unknown keys, uncompiled features, expired certificates, or
+  unsigned plugins before rollout.
+- **Query cache safety contract**: `[cache]` caches only constant integer
+  `SELECT`s until `[cache] trust_backend_read_effects = true` is set;
+  when enabled, `dependency_resolution` defaults to `"catalog"` so views,
+  RLS policies, and partitions invalidate automatically on base-table writes.
 
 ## See also
 
@@ -188,6 +297,6 @@ or a SIGUSR2 handoff to a new process.
 - [`config/proxy.example.toml`](../../config/proxy.example.toml) — commented starter
 - [`config/proxy.full.toml`](../../config/proxy.full.toml) — every section, commented
 - [`docs/configuration.md`](../../docs/configuration.md) — every key with its default
-- `heliosproxy-start` — how to launch with the config you wrote
+- `heliosproxy-start` — launch with the validated config
 - `heliosproxy-shutdown` — drain semantics of a restart
-- Code: [`src/config.rs`](../../src/config.rs) — TOML schema
+- Code: [`src/config.rs`](../../src/config.rs), [`src/check_cli.rs`](../../src/check_cli.rs)

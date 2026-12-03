@@ -2,7 +2,7 @@
 //!
 //! Track execution statistics per query fingerprint.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -377,7 +377,7 @@ pub struct StatisticsStore {
     stats: DashMap<u64, QueryStatistics>,
 
     /// Maximum fingerprints to track
-    max_fingerprints: usize,
+    max_fingerprints: AtomicUsize,
 }
 
 impl StatisticsStore {
@@ -385,16 +385,25 @@ impl StatisticsStore {
     pub fn new(max_fingerprints: usize) -> Self {
         Self {
             stats: DashMap::new(),
-            max_fingerprints,
+            max_fingerprints: AtomicUsize::new(max_fingerprints),
+        }
+    }
+
+    /// Reconfigure the tracked-fingerprint ceiling in place.
+    pub fn set_max_fingerprints(&self, max_fingerprints: usize) {
+        let cap = max_fingerprints.max(1);
+        self.max_fingerprints.store(cap, Ordering::Relaxed);
+        while self.stats.len() > cap {
+            self.evict_oldest();
         }
     }
 
     /// Record execution for a fingerprint
     pub fn record(&self, fingerprint: &QueryFingerprint, execution: &QueryExecution) {
+        let max_fp = self.max_fingerprints.load(Ordering::Relaxed);
         // Enforce max fingerprints before entering the entry API
         // (reading len() inside or_insert_with would deadlock on DashMap)
-        if !self.stats.contains_key(&fingerprint.hash) && self.stats.len() >= self.max_fingerprints
-        {
+        if !self.stats.contains_key(&fingerprint.hash) && self.stats.len() >= max_fp {
             self.evict_oldest();
         }
 

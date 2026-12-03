@@ -97,6 +97,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: test-${{ matrix.features }}
+      - name: Prepare private test temp directory
+        run: |
+          mkdir -p -m 700 "$HOME/.cache/wt-tmp"
+          chmod 700 "$HOME/.cache/wt-tmp"
+          echo "HDB_TEST_TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
+          echo "TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
       - name: cargo test
         run: |
           if [ -z "${{ matrix.features }}" ]; then
@@ -130,11 +136,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: bench
+      - name: Prepare private test temp directory
+        run: |
+          mkdir -p -m 700 "$HOME/.cache/wt-tmp"
+          chmod 700 "$HOME/.cache/wt-tmp"
+          echo "HDB_TEST_TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
+          echo "TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
       - run: cargo bench --features all-features --no-run
       - name: Criterion and user-path gate comparator tests
         run: |
           python3 scripts/tests/bench_gate_compare_test.py
           python3 scripts/tests/bench_gate_confirm_test.py
+          python3 scripts/tests/bench_gate_hot_test.py
+          python3 scripts/tests/bench_gate_paired_test.py
           python3 scripts/tests/compare_usertp_test.py
 
   # ── First-party WASM plugins through the proxy's runtime ─────────────
@@ -163,7 +177,12 @@ jobs:
         env:
           HELIOS_PLUGINS_DIR: ${{ github.workspace }}/plugins/target/wasm32-unknown-unknown/release
           HELIOS_PLUGINS_REQUIRED: "1"
-        run: cargo test --features wasm-plugins --test wasm_plugin_e2e
+        run: |
+          mkdir -p -m 700 "$HOME/.cache/wt-tmp"
+          chmod 700 "$HOME/.cache/wt-tmp"
+          export HDB_TEST_TMPDIR="$HOME/.cache/wt-tmp"
+          export TMPDIR="$HOME/.cache/wt-tmp"
+          cargo test --features wasm-plugins --test wasm_plugin_e2e
 
   # ── Integration tests: PostgreSQL 18 primary + standby (REQUIRED) ────
   # Uses only the public postgres:18 image from Docker Hub, so it runs on every
@@ -228,7 +247,12 @@ jobs:
           key: integrate-pg
 
       - name: Build proxy binary
-        run: cargo build --features "all-features,postgres-topology"
+        run: |
+          mkdir -p -m 700 "$HOME/.cache/wt-tmp"
+          chmod 700 "$HOME/.cache/wt-tmp"
+          echo "HDB_TEST_TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
+          echo "TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
+          cargo build --features "all-features,postgres-topology"
 
       - name: Integration tests against PostgreSQL 18
         continue-on-error: false
@@ -332,7 +356,12 @@ jobs:
           key: integrate-nano
 
       - name: Build proxy binary
-        run: cargo build --features "all-features,postgres-topology"
+        run: |
+          mkdir -p -m 700 "$HOME/.cache/wt-tmp"
+          chmod 700 "$HOME/.cache/wt-tmp"
+          echo "HDB_TEST_TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
+          echo "TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
+          cargo build --features "all-features,postgres-topology"
 
       - name: Integration tests against HeliosDB Nano 4.42
         continue-on-error: false

@@ -24,6 +24,8 @@
 # backend write amplification.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:?usage: bench-scalability.sh <proxy-binary> [label]}"
 LABEL="${2:-$(basename "$(dirname "$(dirname "$BIN")")")}"
 
@@ -38,7 +40,11 @@ MODES="${MODES:-session transaction}"
 EFF_CLIENTS="${EFF_CLIENTS:-32}"
 EFF_RATE="${EFF_RATE:-200}"
 
-OUT="${OUT:-/tmp/bench-scalability}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then
+  hdb_ensure_private_dir "$OUT"
+else
+  OUT="$(hdb_mktemp_dir)"
+fi
 LOG="$OUT/proxy-$LABEL.log"
 PROXYPID=""
 
@@ -112,7 +118,8 @@ backend_conns(){
     "select count(*) from pg_stat_activity where datname='$BDB' and usename='$BUSER' and backend_type='client backend' and application_name <> 'conn_probe'" 2>/dev/null | tr -d '[:space:]'
 }
 
-trap 'stop_proxy; docker start codex-pg184-bench >/dev/null 2>&1 || true' EXIT
+cleanup(){ stop_proxy; hdb_cleanup_tmp; }
+trap cleanup EXIT INT TERM
 echo "=================================================================="
 echo " HeliosProxy scalability bench  —  $LABEL  ($("$BIN" --version 2>/dev/null))"
 echo " backend=$PGHOST:$PGPORT  scale=20  select-only  dur=${DUR}s  clients=[$CLIENTS]"

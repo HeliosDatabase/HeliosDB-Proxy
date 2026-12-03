@@ -36,6 +36,9 @@ pub struct MirrorMetrics {
     pub dropped: AtomicU64,
     /// Apply/connect failures.
     pub errors: AtomicU64,
+    /// Woken after each statement the worker applies or fails, so a cutover
+    /// that holds writes waits for the backlog to drain without polling.
+    pub progress: tokio::sync::Notify,
 }
 
 /// Operator-facing migration status (served at `/api/migration/status`).
@@ -412,6 +415,7 @@ async fn worker(config: MirrorConfig, mut rx: mpsc::Receiver<String>, metrics: A
                 Err(e) => {
                     metrics.errors.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(error = %e, "mirror connect failed; dropping statement");
+                    metrics.progress.notify_waiters();
                     continue;
                 }
             }
@@ -427,6 +431,7 @@ async fn worker(config: MirrorConfig, mut rx: mpsc::Receiver<String>, metrics: A
         } else {
             metrics.mirrored.fetch_add(1, Ordering::Relaxed);
         }
+        metrics.progress.notify_waiters();
     }
     tracing::info!("traffic mirror worker stopped");
 }

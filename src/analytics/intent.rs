@@ -47,6 +47,23 @@ pub enum QueryIntent {
     Unknown,
 }
 
+impl QueryIntent {
+    /// Every intent, in label order (the `intent` label of
+    /// `heliosdb_proxy_analytics_queries_total`).
+    pub const ALL: [QueryIntent; 10] = [
+        QueryIntent::Retrieval,
+        QueryIntent::Storage,
+        QueryIntent::Embedding,
+        QueryIntent::Schema,
+        QueryIntent::Transaction,
+        QueryIntent::Utility,
+        QueryIntent::RagRetrieval,
+        QueryIntent::RagIndexing,
+        QueryIntent::AgentMemory,
+        QueryIntent::Unknown,
+    ];
+}
+
 impl std::fmt::Display for QueryIntent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

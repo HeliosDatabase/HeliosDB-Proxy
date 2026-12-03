@@ -55,7 +55,7 @@ fn the_rows(frames: &[Vec<u8>]) -> Vec<String> {
 #[cfg(feature = "wasm-plugins")]
 #[tokio::test]
 async fn a_plugins_cached_result_answers_an_extended_cycle() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::test_tmp::tempdir();
     cached_plugin(dir.path(), "cache", "'cached'");
     let h = Harness::new(0, None, |c| plugins_from(c, &dir)).await;
     let mut a = h.connect("acme").await;
@@ -103,7 +103,7 @@ async fn a_plugins_cached_result_answers_an_extended_cycle() {
 #[cfg(feature = "wasm-plugins")]
 #[tokio::test]
 async fn a_prepared_statements_execution_is_answered_at_its_bind() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::test_tmp::tempdir();
     let h = Harness::new(0, None, |c| plugins_from(c, &dir)).await;
     let pm = h.state.plugin_manager.clone().expect("plugins are on");
     let mut a = h.connect("acme").await;
@@ -129,7 +129,7 @@ async fn a_prepared_statements_execution_is_answered_at_its_bind() {
 #[cfg(feature = "wasm-plugins")]
 #[tokio::test]
 async fn other_cycle_shapes_run_on_the_backend() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::test_tmp::tempdir();
     cached_plugin(dir.path(), "cache", "'cached'");
     let h = Harness::new(0, None, |c| plugins_from(c, &dir)).await;
     let mut a = h.connect("acme").await;
@@ -171,7 +171,7 @@ async fn other_cycle_shapes_run_on_the_backend() {
 #[cfg(feature = "wasm-plugins")]
 #[tokio::test]
 async fn a_rebind_without_the_plugin_prepares_the_statement_on_the_backend() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::test_tmp::tempdir();
     cached_plugin(dir.path(), "cache", "'cached'");
     let h = Harness::new(0, None, |c| plugins_from(c, &dir)).await;
     let pm = h.state.plugin_manager.clone().expect("plugins are on");

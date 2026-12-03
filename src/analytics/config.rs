@@ -54,11 +54,21 @@ pub struct AnalyticsConfig {
     /// Sampling configuration
     pub sampling: SamplingConfig,
 
-    /// Alert configuration
+    /// Keep the statement text as sent (literals included) in the slow-query
+    /// log; `false`: only its normalized form, which holds no literal.
+    pub expose_query_text: bool,
+
+    /// Deprecated alert configuration retained for 3.x SemVer compatibility.
+    #[deprecated(
+        since = "3.2.0",
+        note = "unused; configure pattern alerts via `AnalyticsConfig::patterns` instead"
+    )]
+    #[allow(deprecated)]
     pub alerts: AlertConfig,
 }
 
 impl Default for AnalyticsConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             enabled: true,
@@ -73,6 +83,7 @@ impl Default for AnalyticsConfig {
             slow_query: SlowQueryConfig::default(),
             patterns: PatternConfig::default(),
             sampling: SamplingConfig::default(),
+            expose_query_text: false,
             alerts: AlertConfig::default(),
         }
     }
@@ -144,6 +155,16 @@ impl AnalyticsConfigBuilder {
         self
     }
 
+    pub fn expose_query_text(mut self, expose: bool) -> Self {
+        self.config.expose_query_text = expose;
+        self
+    }
+
+    #[deprecated(
+        since = "3.2.0",
+        note = "unused; configure pattern alerts via `AnalyticsConfigBuilder::patterns` instead"
+    )]
+    #[allow(deprecated)]
     pub fn alerts(mut self, config: AlertConfig) -> Self {
         self.config.alerts = config;
         self
@@ -172,10 +193,15 @@ pub struct SlowQueryConfig {
     /// Log file path (None for in-memory only)
     pub log_file: Option<PathBuf>,
 
-    /// Log parameter values
+    /// Deprecated flag retained for 3.x SemVer compatibility; parameter values
+    /// are never written to the slow-query log.
+    #[deprecated(
+        since = "3.2.0",
+        note = "unused; parameter values are never written to the slow-query log"
+    )]
     pub log_parameters: bool,
 
-    /// Maximum query length to log
+    /// Maximum query length to log, in bytes (cut at a character boundary)
     pub max_query_length: usize,
 
     /// Maximum recent entries to keep in memory
@@ -183,6 +209,7 @@ pub struct SlowQueryConfig {
 }
 
 impl Default for SlowQueryConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             enabled: true,
@@ -196,6 +223,11 @@ impl Default for SlowQueryConfig {
 }
 
 impl SlowQueryConfig {
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
     pub fn with_threshold_ms(mut self, ms: u64) -> Self {
         self.threshold = Duration::from_millis(ms);
         self
@@ -208,6 +240,11 @@ impl SlowQueryConfig {
 
     pub fn with_log_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.log_file = Some(path.into());
+        self
+    }
+
+    pub fn with_max_query_length(mut self, max: usize) -> Self {
+        self.max_query_length = max;
         self
     }
 
@@ -226,6 +263,9 @@ pub struct PatternConfig {
     /// Threshold for N+1 detection (min repeated queries)
     pub n_plus_one_threshold: usize,
 
+    /// The window the repeats are counted in
+    pub n_plus_one_window: Duration,
+
     /// Enable burst detection
     pub burst_detection: bool,
 
@@ -243,6 +283,9 @@ pub struct PatternConfig {
 
     /// Maximum sessions to track
     pub max_sessions: usize,
+
+    /// Maximum alerts kept (the least recently seen goes first)
+    pub max_alerts: usize,
 }
 
 impl Default for PatternConfig {
@@ -250,6 +293,8 @@ impl Default for PatternConfig {
         Self {
             n_plus_one_detection: true,
             n_plus_one_threshold: 5,
+            n_plus_one_window: Duration::from_secs(5),
+            max_alerts: 1000,
             burst_detection: true,
             burst_threshold: 50,
             burst_window: Duration::from_millis(100),
@@ -266,8 +311,23 @@ impl PatternConfig {
         self
     }
 
+    pub fn with_burst_detection(mut self, enabled: bool) -> Self {
+        self.burst_detection = enabled;
+        self
+    }
+
+    pub fn with_n_plus_one_window(mut self, window: Duration) -> Self {
+        self.n_plus_one_window = window;
+        self
+    }
+
     pub fn with_burst_threshold(mut self, threshold: usize) -> Self {
         self.burst_threshold = threshold;
+        self
+    }
+
+    pub fn with_max_alerts(mut self, max: usize) -> Self {
+        self.max_alerts = max;
         self
     }
 
@@ -311,9 +371,23 @@ impl SamplingConfig {
         self.enabled = rate < 1.0;
         self
     }
+
+    pub fn with_always_sample_slow(mut self, always: bool) -> Self {
+        self.always_sample_slow = always;
+        self
+    }
+
+    pub fn with_always_sample_errors(mut self, always: bool) -> Self {
+        self.always_sample_errors = always;
+        self
+    }
 }
 
-/// Alert configuration
+/// Deprecated alert configuration retained for 3.x SemVer compatibility.
+#[deprecated(
+    since = "3.2.0",
+    note = "unused; configure pattern alerts via `PatternConfig` instead"
+)]
 #[derive(Debug, Clone)]
 pub struct AlertConfig {
     /// Slow query alert threshold
@@ -332,6 +406,7 @@ pub struct AlertConfig {
     pub webhook_url: Option<String>,
 }
 
+#[allow(deprecated)]
 impl Default for AlertConfig {
     fn default() -> Self {
         Self {
@@ -344,6 +419,7 @@ impl Default for AlertConfig {
     }
 }
 
+#[allow(deprecated)]
 impl AlertConfig {
     pub fn with_webhook(mut self, url: impl Into<String>) -> Self {
         self.webhook_url = Some(url.into());
@@ -371,6 +447,7 @@ mod tests {
         assert!(config.enabled);
         assert!(config.normalize_queries);
         assert!(!config.track_parameters);
+        assert!(!config.expose_query_text);
         assert_eq!(config.max_fingerprints, 10000);
         assert_eq!(config.fingerprint_cache_size, 10000);
         assert_eq!(config.fingerprint_cache_max_sql_bytes, 4096);
@@ -385,11 +462,13 @@ mod tests {
             .fingerprint_cache_size(64)
             .fingerprint_cache_max_sql_bytes(128)
             .queue_capacity(16)
+            .expose_query_text(true)
             .build();
 
         assert_eq!(config.fingerprint_cache_size, 64);
         assert_eq!(config.fingerprint_cache_max_sql_bytes, 128);
         assert_eq!(config.queue_capacity, 16);
+        assert!(config.expose_query_text);
     }
 
     #[test]
@@ -419,10 +498,14 @@ mod tests {
     fn test_pattern_config() {
         let config = PatternConfig::default()
             .with_n_plus_one_threshold(10)
-            .with_burst_threshold(100);
+            .with_n_plus_one_window(Duration::from_secs(2))
+            .with_burst_threshold(100)
+            .with_max_alerts(250);
 
         assert_eq!(config.n_plus_one_threshold, 10);
+        assert_eq!(config.n_plus_one_window, Duration::from_secs(2));
         assert_eq!(config.burst_threshold, 100);
+        assert_eq!(config.max_alerts, 250);
     }
 
     #[test]
@@ -430,5 +513,24 @@ mod tests {
         let config = SamplingConfig::default().with_rate(0.1);
         assert!(config.enabled);
         assert!((config.rate - 0.1).abs() < 0.001);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_alert_config_and_log_parameters_remain_compatible() {
+        let alert = AlertConfig::default()
+            .with_webhook("https://example.invalid/hook")
+            .with_slow_threshold_secs(10)
+            .with_error_rate(0.2);
+        let sq = SlowQueryConfig {
+            log_parameters: true,
+            ..Default::default()
+        };
+        let cfg = AnalyticsConfig::builder()
+            .slow_query(sq)
+            .alerts(alert)
+            .build();
+        assert!(cfg.slow_query.log_parameters);
+        assert_eq!(cfg.alerts.slow_query_threshold, Duration::from_secs(10));
     }
 }

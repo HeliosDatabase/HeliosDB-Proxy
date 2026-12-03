@@ -68,7 +68,9 @@ with this file, `Cargo.toml`, or `.github/workflows/ci.yml`, those win.
    must still be attributed by the reviewer. Comparator tests:
    `python3 scripts/tests/bench_gate_compare_test.py`,
    `python3 scripts/tests/bench_gate_confirm_test.py`,
-   `python3 scripts/tests/bench_gate_hot_test.py`. The
+   `python3 scripts/tests/bench_gate_hot_test.py`,
+   `python3 scripts/tests/bench_gate_paired_test.py`,
+   `python3 scripts/tests/compare_usertp_test.py`. The
    proxy-path scalability harness is `scripts/regress/bench-scalability.sh
    <proxy-binary>` (Dockerized pgbench against an already-running PG 18.4 backend at
    `127.0.0.1:25433`; heavy — see Resource Constraints); its evidence
@@ -109,7 +111,11 @@ with this file, `Cargo.toml`, or `.github/workflows/ci.yml`, those win.
     `--admin` (default `127.0.0.1:9090`), `--admin-token <token>`, `--admin-allow-insecure`
     (both CLI-mode only: rejected together with `--config`), `--primary <host:port>`,
     `--standby <host:port>` (repeatable), `--tr` (default true), `--log-level`, `--json-logs`
-  - Subcommand: `install skills [--target claude|codex|both] [--symlink] [--force] [--dry-run]`
+  - Subcommands:
+    - `check -c/--config <file> [--strict] [--json]` (offline pre-flight validator: TOML schema,
+      compiled feature availability, `[[hba]]` CIDRs, `[auth]` files/keys, `[tls]` PEM pair +
+      X.509 expiry, and `[plugins]` Ed25519 artefact signatures; opens zero network sockets)
+    - `install skills [--target claude|codex|both] [--symlink] [--force] [--dry-run]`
   - Signals: SIGHUP = live config reload; SIGTERM / SIGINT = shutdown drain bounded by
     `shutdown_drain_timeout_secs` (env override `HELIOS_DRAIN_TIMEOUT_SECS`): listeners
     closed (PG wire and the HTTP/MCP/GraphQL gateways), `/health/ready` 503, each
@@ -123,63 +129,75 @@ with this file, `Cargo.toml`, or `.github/workflows/ci.yml`, those win.
   file: one `[[nodes]]` with `host` + `role`; every other key/section has a serde default),
   `config/proxy.example.toml`, `config/proxy.full.toml`, `config/proxy.postgres.toml`; the working configs under
   `scripts/regress/*.toml` are the most current examples. Authoritative parser:
-  `ProxyConfig` in `src/config.rs` (~4300 lines).
+  `ProxyConfig` in `src/config.rs`.
   Top-level keys: `listen_address`, `admin_address`, `admin_token`,
-  `admin_allow_insecure`, `tr_enabled`, `tr_mode`, `write_timeout_secs`,
+  `admin_allow_insecure`, `tr_enabled`, `tr_mode`, `tr_read_functions`, `write_timeout_secs`,
   `optimize_unnamed_parse`, `function_call`, `shutdown_drain_timeout_secs`, `strict_config`.
-  Sections: `[pool]`, `[pool_mode]`, `[load_balancer]`, `[health]`, `[[nodes]]`, `[tls]`,
-  `[cache]`, `[routing_hints]`, `[lag_routing]`, `[rate_limit]`, `[circuit_breaker]`,
-  `[limits]`, `[analytics]`, `[anomaly]`, `[multi_tenancy]`, `[auth]` (only `mode = "passthrough"|"scram"` +
-  `auth_file`), `[[hba]]`, `[query_rewrite]` (+`[[query_rewrite.rules]]`), `[plugins]`,
-  `[graphql_gateway]` (+`[[graphql_gateway.tables]]`), `[schema_routing]`, `[mcp]`,
-  `[[agent_contracts]]`, `[http_gateway]`, `[mirror]`, `[edge]`, `[branch]`, `[topology]`,
+  Sections: `[pool]`, `[pool_mode]` (+ `multiplex_session_settings`), `[load_balancer]`, `[health]`,
+  `[[nodes]]` (+ `tags`, `synchronous`, `max_connections`), `[tls]` (+ `backend_tls_mode`, `backend_ca_path`),
+  `[cache]` (+ `dependency_resolution`, `single_flight`, `extended_protocol`, `logical_*`),
+  `[routing_hints]` (+ `vector_fallback`), `[lag_routing]` (+ `causal_lsn`, `causal_token_secret`),
+  `[rate_limit]` (+ `[rate_limit.costs]`, `[rate_limit.priority]`, `[[rate_limit.overrides]]`),
+  `[circuit_breaker]` (+ `[[circuit_breaker.nodes]]`, `adaptive_*`, `trip_on_sqlstates`),
+  `[limits]`, `[analytics]` (+ `[analytics.slow_query]`, `[analytics.patterns]`, `[analytics.sampling]`),
+  `[anomaly]`, `[multi_tenancy]` (+ `[[multi_tenancy.tenant_settings]]`),
+  `[auth]` (`mode = "passthrough"|"scram"|"jwt"|"oauth"|"api_key"|"ldap"|"cert"`, `auth_file`,
+  `[[auth.role_map]]`, `tenant_binding`, `[auth.jwt]`, `[auth.oauth]`, `[auth.api_keys]`, `[auth.ldap]`, `[auth.cert]`),
+  `[[hba]]`, `[query_rewrite]` (+ `[[query_rewrite.rules]]`), `[plugins]`,
+  `[graphql_gateway]` (+ `[[graphql_gateway.tables]]`, `introspect`, `read_only`, `cache_enabled`, `use_proxy_auth`),
+  `[schema_routing]` (+ `discover`, `route_vector`, `[[schema_routing.tables]]`, `[[schema_routing.rules]]`),
+  `[mcp]` (+ `[[mcp.principals]]`, `use_proxy_auth`, `branch_tools_enabled`, `tool_cache_*`, `memory_*`),
+  `[[agent_contracts]]` (+ `allow_branch_tools`), `[http_gateway]` (+ `use_proxy_auth`, `cache_enabled`),
+  `[mirror]`, `[edge]`, `[branch]`, `[topology]`, `[switchover]`, `[batch]`,
   `[journal]`, `[admin]` (`stats_max_items` for `GET /api/stats`), `[auto_promote]` (opt-in, off by default).
   `[ha]` is REJECTED at startup even without `strict_config` (the proxy promotes only via the opt-in
   `[auto_promote]` section, single-proxy; otherwise an external HA manager must, and
-  `[topology]` tracks it); an empty
-  `admin_token` is a startup error.
+  `[topology]` tracks it); an empty `admin_token` is a startup error.
   CAUTION: other keys `ProxyConfig` does not know, at any depth, are ignored by the parser;
-  startup logs one warning per ignored key path, and `strict_config = true` makes them
-  (and enabled features not compiled into the build) a startup error instead. The
-  commented `[routing.*]`, `[lag]`, `[rewriter]`, `[graphql]`, `[auth.jwt]`-style,
-  `[cache.l1]`-style blocks in `config/proxy.full.toml` do NOT exist in `ProxyConfig`;
-  the shipped examples and `scripts/regress/*.toml` are tested to load with zero ignored
-  keys (`shipped_example_configs_load`, `regress_configs_have_no_unexpected_ignored_keys`).
-  There is no `[distribcache]`
-  section (distribcache is a library module, not proxy.toml-wired). NOTE: as of the
-  1.4.1 config batch, anomaly detection IS proxy.toml-wired via the `[anomaly]` section
-  (its defaults reproduce the old hardcoded `AnomalyConfig::default()` +
-  `MAX_SEEN_FINGERPRINTS`, so an absent section is unchanged), and operational limits
-  via `[limits]`
+  startup logs one warning per ignored key path, and `strict_config = true` (or
+  `heliosdb-proxy check --strict`) makes them and enabled features not compiled into the
+  build a validation error instead. Legacy `[routing.*]`, `[lag]`, `[rewriter]`, `[graphql]`,
+  `[cache.l1]`-style, `[logging]`, `[metrics]`, and `[distribcache]` blocks do NOT exist in
+  `ProxyConfig`; the shipped examples, embedded `.claude/skills/**/*.md` snippets, and
+  `scripts/regress/*.toml` are tested to load with zero ignored keys
+  (`shipped_example_configs_load`, `regress_configs_have_no_unexpected_ignored_keys`,
+  `embedded_skill_toml_blocks_parse_with_zero_ignored_keys`).
 - **PG-wire listener** (default `:5432`): any PostgreSQL client; routing hints via
-  SQL comments, e.g. `/*helios:route=primary*/` (syntax is `/*helios:key=value,...*/` —
-  see `src/routing/hint_parser.rs`; requires the `routing-hints` feature AND
-  `[routing_hints] enabled = true`)
+  SQL comments, e.g. `/*helios:route=primary*/` (`/*helios:key=value,...*/`,
+  `src/routing/hint_parser.rs`; requires `routing-hints` + `[routing_hints] enabled = true`),
+  and in-proxy dry-run diagnostics via `EXPLAIN (HELIOS [, FORMAT TEXT|JSON]) <sql>`
+  (`src/server/explain_helios.rs`).
 - **Admin HTTP API** (default `127.0.0.1:9090`; token-gated off loopback), src/admin.rs:
   `/health`, `/health/live`, `/health/ready` (plus token-exempt Kubernetes-style
-  aliases `/healthz`→`/health`, `/livez`→`/health/live`, `/readyz`→`/health/ready`,
-  routed and identical to their slash-form twins), `/metrics`,
-  `/metrics/prometheus`, `/version`, `/config`, `/topology`, `/nodes`, `/nodes/{addr}`,
-  `/nodes/{addr}/enable|disable`, `/sessions`, `/pools`, `/plugins` (+`/plugins/files`,
-  `POST /plugins/reload`), `/analytics`, `/anomalies`, `/branch`, `/api/sql`,
-  `/api/chaos`, `/api/replay`, `/api/shadow`,
-  `/api/branch`, `/api/circuit`, `/api/promotion`, `/api/analytics`,
-  `/api/stats` (schema version 1), `/api/cache/heatmap`,
-  `/api/edge` (+`/register`, `/subscribe`, `/invalidate`),
+  aliases `/healthz`→`/health`, `/livez`→`/health/live`, `/readyz`→`/health/ready`),
+  `/metrics`, `/metrics/prometheus` (raw `text/plain; version=0.0.4` + `?format=json`),
+  `/version`, `/capabilities` (`/api/capabilities`), `/config`, `/topology`, `/nodes`,
+  `/nodes/{addr}`, `/nodes/{addr}/enable|disable`, `/sessions`, `/pools`,
+  `/plugins` (+ `/plugins/files`, `POST /plugins/reload`), `/admin/kv/{plugin}/{key}`,
+  `/anomalies`, `/branch`, `/api/sql`, `/api/route/explain`, `/api/chaos`, `/api/replay`,
+  `/api/shadow`, `/api/branch`, `GET/POST /api/switchover`, `/api/promotion`,
+  `GET /api/rate_limit` (`?key=...`), `GET/POST /api/circuit`,
+  `GET /api/analytics` (+ `/slow`, `/patterns`, `/intents`, and `/analytics*` aliases),
+  `GET /api/schema_routing` (+ `/tables`, `POST /analyze`, `POST /refresh`),
+  `/api/stats` (schema version 1, 15 sections), `/api/cache/heatmap`,
+  `GET /api/mcp/cache` (+ `POST /api/mcp/cache/clear`),
+  `/api/edge` (+ `/register`, `/subscribe`, `/invalidate`),
   `/api/migration/{snapshot,cutover,cutover/rollback,status}`
 - **Web UI**: embedded admin dashboard at `GET /` and `/ui` on the admin port
   (src/admin_ui.html)
 - **HTTP SQL gateway** (`[http_gateway] enabled = true`): Neon-serverless-compatible
-  `POST /sql` (src/http_gateway.rs)
+  `POST /sql` with `use_proxy_auth`, `[cache]` integration (`X-Helios-Cache`), and
+  causal LSN headers (`X-Helios-Commit-LSN` / `X-Helios-Min-LSN`) (src/http_gateway.rs)
 - **GraphQL gateway** (`[graphql_gateway] enabled = true`): separate HTTP listener
-  (default `0.0.0.0:9091`), `POST` body `{"query": "..."}` → `{"data": ...}`
-  (src/graphql_gateway.rs; tables exposed via `[[graphql_gateway.tables]]`)
+  (default `0.0.0.0:9091`), catalog introspection (`introspect`, `__schema`/`__type`),
+  `$variables`, fragments, aliases, opt-in parameterized mutations (`read_only = false`),
+  and `[cache]` integration (src/graphql_gateway.rs; tables exposed via `[[graphql_gateway.tables]]`)
 - **MCP agent gateway** (`[mcp] enabled = true`): JSON-RPC 2.0 over HTTP POST; tools
-  `query`, `list_tables`, `explain`, plus opt-in PostgreSQL-backed `memory_put`,
-  `memory_get`, `memory_list`, `memory_search`, `memory_delete` (src/mcp.rs).
-  `[mcp] principals` binds authenticated agent identity; `tool_cache_*` controls
-  per-principal tool-result caching, and `memory_*` controls conversation/RAG
-  memory with a separate backend role and owner quotas. See docs/configuration.md.
+  `query`, `list_tables`, `explain`, `explain_route`, opt-in governed branch sandbox tools
+  (`branch_create`, `branch_list`, `branch_switch`, `branch_drop` via `branch_tools_enabled`),
+  and opt-in PostgreSQL-backed `memory_put`, `memory_get`, `memory_list`, `memory_search`,
+  `memory_delete` (src/mcp.rs). Supports `[[mcp.principals]]` and `use_proxy_auth = true`.
+  See docs/configuration.md.
 
 ## Resource Constraints
 

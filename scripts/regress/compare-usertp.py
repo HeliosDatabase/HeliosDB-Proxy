@@ -29,7 +29,7 @@ regresses beyond BUDGET_PCT (default 3%) in TPS or p99, medians over passes;
 cell excluded as 0/0 — is reported but is not itself a failure).
 
 Env:
-  OUT         results directory (default /tmp/bench-usertp-tr07b)
+  OUT         results directory (default <private-tmp>/usertp)
   PREFIX      result-file prefix; matches the <label> passed to
               perf-gate-userpath.sh / bench-usertp.sh (default "tr07")
   PASSES      number of interleaved passes to load (default 2)
@@ -40,11 +40,29 @@ Env:
 """
 import json
 import os
+import pathlib
 import statistics
 import sys
 from datetime import datetime, timezone
 
-OUT = os.environ.get("OUT", "/tmp/bench-usertp-tr07b")
+
+def _default_out() -> str:
+    os.umask(0o077)
+    for var, suffix in (("HDB_TEST_TMPDIR", None), ("XDG_RUNTIME_DIR", "t")):
+        raw = os.environ.get(var, "").strip()
+        if raw and raw not in ("/tmp", "/dev/shm") and not raw.startswith(("/tmp/", "/dev/shm/")):
+            base = pathlib.Path(raw) / suffix if suffix else pathlib.Path(raw)
+            break
+    else:
+        base = pathlib.Path.home() / ".cache" / "wt-tmp"
+    out = base / "usertp"
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(out, 0o700)
+    return str(out)
+
+
+os.umask(0o077)
+OUT = os.environ.get("OUT") or _default_out()
 PREFIX = os.environ.get("PREFIX", "tr07")
 PASSES = int(os.environ.get("PASSES", "2"))
 CAND = os.environ.get("CAND", "cand")

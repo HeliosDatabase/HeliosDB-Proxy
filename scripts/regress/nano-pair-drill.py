@@ -53,7 +53,9 @@ Exit 1 if any case fails its expectation.
 import argparse
 import hashlib
 import json
+import os
 import pathlib
+import shutil
 import socket
 import struct
 import subprocess
@@ -63,6 +65,20 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+
+def _private_base_dir() -> pathlib.Path:
+    os.umask(0o077)
+    for var, suffix in (("HDB_TEST_TMPDIR", None), ("XDG_RUNTIME_DIR", "t")):
+        raw = os.environ.get(var, "").strip()
+        if raw and raw not in ("/tmp", "/dev/shm") and not raw.startswith(("/tmp/", "/dev/shm/")):
+            base = pathlib.Path(raw) / suffix if suffix else pathlib.Path(raw)
+            break
+    else:
+        base = pathlib.Path.home() / ".cache" / "wt-tmp"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    return base
 
 HERE = pathlib.Path(__file__).resolve().parent
 PRIMARY = "127.0.0.1:27721"
@@ -271,7 +287,9 @@ def wait_for(predicate, timeout, step=0.25):
 def reads_offloaded():
     """`heliosdb_proxy_reads_offloaded_total` from the Prometheus text (the JSON
     `/metrics` endpoint does not carry this counter)."""
-    text = http("/metrics/prometheus")["text"]
+    with urllib.request.urlopen(f"http://127.0.0.1:{ADMIN}/metrics/prometheus", timeout=5) as r:
+        raw = r.read().decode("utf-8", errors="replace")
+    text = json.loads(raw)["text"] if raw.lstrip().startswith("{") else raw
     for line in text.splitlines():
         if line.startswith("heliosdb_proxy_reads_offloaded_total "):
             return int(float(line.split()[1]))
@@ -320,208 +338,220 @@ def main():
                              "offline) or SELECT pg_promote on the running standby (Nano P5.2)")
     args = parser.parse_args()
 
-    workdir = pathlib.Path(args.dir) if args.dir else pathlib.Path(tempfile.mkdtemp(prefix="nano-pair-drill-"))
-    workdir.mkdir(parents=True, exist_ok=True)
-    log = (workdir / "drill.log").open("w")
-    report = {"nano_binary": args.nano_binary,
-              "nano_sha256": hashlib.sha256(pathlib.Path(args.nano_binary).read_bytes()).hexdigest(),
-              "proxy_binary": args.proxy_binary,
-              "proxy_sha256": hashlib.sha256(pathlib.Path(args.proxy_binary).read_bytes()).hexdigest(),
-              "dir": str(workdir), "fixture_args": args.fixture_arg, "promote_mode": args.promote_mode,
-              "cases": {}}
-    cases = report["cases"]
-    print(f"nano pair drill: nano {report['nano_sha256'][:12]} proxy {report['proxy_sha256'][:12]} dir {workdir}")
-
-    fixture = Fixture(args.fixture, args.nano_binary, workdir / "pair", log, args.fixture_arg)
-    proxy = None
-    proxy_log = None
+    owns_workdir = not args.dir
+    if args.dir:
+        workdir = pathlib.Path(args.dir)
+        workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(workdir, 0o700)
+    else:
+        workdir = pathlib.Path(tempfile.mkdtemp(prefix="w-", dir=str(_private_base_dir())))
+        os.chmod(workdir, 0o700)
     try:
-        started = fixture.run("--start")
-        report["fixture_start"] = started
+        log = (workdir / "drill.log").open("w")
+        report = {"nano_binary": args.nano_binary,
+                  "nano_sha256": hashlib.sha256(pathlib.Path(args.nano_binary).read_bytes()).hexdigest(),
+                  "proxy_binary": args.proxy_binary,
+                  "proxy_sha256": hashlib.sha256(pathlib.Path(args.proxy_binary).read_bytes()).hexdigest(),
+                  "dir": str(workdir), "fixture_args": args.fixture_arg, "promote_mode": args.promote_mode,
+                  "cases": {}}
+        cases = report["cases"]
+        print(f"nano pair drill: nano {report['nano_sha256'][:12]} proxy {report['proxy_sha256'][:12]} dir {workdir}")
 
-        config_text = (HERE / "proxy-nano-pair.toml").read_text().replace(
-            "write_timeout_secs = 30", "write_timeout_secs = 5")
-        config = workdir / "proxy-nano-pair.toml"
-        config.write_text(config_text)
-        proxy_log = (workdir / "proxy.log").open("w+")
-        proxy = subprocess.Popen([args.proxy_binary, "--config", str(config)], stdout=proxy_log, stderr=proxy_log)
-
-        # ---- startup
-        leader = wait_for(lambda: primary() == PRIMARY and primary(), 30)
-        both = wait_for(lambda: node(PRIMARY)["healthy"] and node(STANDBY)["healthy"], 15)
-        lag = wait_for(lambda: node(STANDBY).get("replication_lag_bytes") is not None and node(STANDBY), 15)
-        ignored = http("/config").get("ignored_config_keys")
-        proxy_log.flush()
-        proxy_log.seek(0)
-        unknown_lines = [l for l in proxy_log.read().splitlines() if "unknown config key" in l]
-        check(cases, "startup", leader == PRIMARY and both and lag and ignored == [] and not unknown_lines
-              and replicas() == [STANDBY],
-              {"currentPrimary": leader, "standby": lag if lag else node(STANDBY), "ignored_config_keys": ignored,
-               "replicas": replicas(), "fixture": started})
-
-        # ---- write_read
-        write("CREATE TABLE IF NOT EXISTS drill (id INT PRIMARY KEY, v TEXT)")
-        write("DELETE FROM drill")
-        inserted = write("INSERT INTO drill VALUES (1, 'one')")
-        time.sleep(1.5)
-        read = write("SELECT count(*) FROM drill")
-        check(cases, "write_read", not inserted["errors"] and read["rows"] == [["1"]],
-              {"insert": inserted, "read": read})
-
-        # ---- offload
-        before = reads_offloaded()
-        time.sleep(1.5)  # outside read_your_writes_ms
-        results = [write("SELECT count(*) FROM drill") for _ in range(6)]
-        after = reads_offloaded()
-        check(cases, "offload", after > before and all(r["rows"] == [["1"]] for r in results),
-              {"reads_offloaded_before": before, "after": after,
-               "standby_lag": node(STANDBY).get("replication_lag_bytes")})
-
-        # ---- chaos_standby
-        status, body = post("/api/chaos", {"action": "force_unhealthy", "target_node": STANDBY})
-        forced = node(STANDBY)
-        empty = replicas()
-        during = reads_offloaded()
-        reads = [write("SELECT count(*) FROM drill") for _ in range(4)]
-        still = reads_offloaded()
-        post("/api/chaos", {"action": "restore", "target_node": STANDBY})
-        back = wait_for(lambda: replicas() == [STANDBY] and replicas(), 10)
-        check(cases, "chaos_standby",
-              status == 200 and forced["healthy"] is False and forced.get("override", {}).get("kind") == "force_unhealthy"
-              and empty == [] and all(r["rows"] == [["1"]] for r in reads) and still == during and back == [STANDBY],
-              {"status": status, "node_forced": forced, "replicas_forced": empty,
-               "reads_offloaded_during": (during, still), "replicas_after_restore": back})
-
-        # ---- chaos_primary
-        status, body = post("/api/chaos", {"action": "force_unhealthy", "target_node": PRIMARY})
-        dropped = wait_for(lambda: primary() is None and True, 5)
-        t0 = time.monotonic()
-        refused = write("INSERT INTO drill VALUES (2, 'two')")
-        elapsed = time.monotonic() - t0
-        post("/api/chaos", {"action": "restore", "target_node": PRIMARY})
-        back = wait_for(lambda: primary() == PRIMARY and primary(), 15)
-        resumed = write("INSERT INTO drill VALUES (3, 'three')")
-        check(cases, "chaos_primary",
-              status == 200 and dropped and refused["sqlstate"] == "08006" and elapsed < 12
-              and back == PRIMARY and not resumed["errors"],
-              {"leader_dropped": dropped, "write_while_forced": refused, "elapsed_s": round(elapsed, 2),
-               "leader_after_restore": back, "write_after_restore": resumed})
-
-        # ---- kill_standby
-        fixture.run("--kill", "standby")
-        gone = wait_for(lambda: node(STANDBY)["healthy"] is False and replicas() == [] and node(STANDBY), 15)
-        restarted = fixture.run("--restart", "standby")
-        ready = wait_for(lambda: node(STANDBY)["healthy"] and replicas() == [STANDBY]
-                         and node(STANDBY).get("replication_lag_bytes") is not None and node(STANDBY), 60)
-        check(cases, "kill_standby", bool(gone) and bool(ready),
-              {"after_kill": gone, "fixture_restart": restarted, "after_restart": ready})
-
-        # ---- load
-        samples = []
-        stop = threading.Event()
-
-        def sampler():
-            while not stop.is_set():
-                try:
-                    n = node(STANDBY)
-                    samples.append((round(time.monotonic(), 2), n["healthy"], n.get("replication_lag_bytes"),
-                                    STANDBY in replicas()))
-                except (OSError, urllib.error.URLError, AssertionError):
-                    samples.append((round(time.monotonic(), 2), None, None, None))
-                time.sleep(0.5)
-
-        thread = threading.Thread(target=sampler, daemon=True)
-        thread.start()
-        loaded = fixture.run("--load", str(args.load_rate), "--duration", str(args.load_duration),
-                             timeout=args.load_duration + 120)
-        time.sleep(3)
-        stop.set()
-        thread.join(5)
-        lags = [s[2] for s in samples if s[2] is not None]
-        check(cases, "load",
-              bool(samples) and all(s[1] is True for s in samples) and all(s[3] for s in samples)
-              and lags and max(lags) < 30000,
-              {"ops_per_s": loaded.get("ops_per_s") if loaded else None, "samples": len(samples),
-               "max_lag": max(lags) if lags else None, "unhealthy_samples": sum(1 for s in samples if s[1] is not True),
-               "out_of_read_set_samples": sum(1 for s in samples if not s[3])})
-
-        # ---- kill_primary
-        fixture.run("--kill", "primary")
-        dropped = wait_for(lambda: primary() is None and node(PRIMARY)["healthy"] is False and True, 15)
-        refused = write("INSERT INTO drill VALUES (4, 'four')")
-        standby_alive = node(STANDBY)
-        restarted = fixture.run("--restart", "primary")
-        back = wait_for(lambda: primary() == PRIMARY and node(PRIMARY)["healthy"] and primary(), 60)
-        resumed = write("INSERT INTO drill VALUES (5, 'five')")
-        standby_after = wait_for(lambda: node(STANDBY)["healthy"] and STANDBY in replicas() and node(STANDBY), 30)
-        check(cases, "kill_primary",
-              bool(dropped) and refused["sqlstate"] in ("08006", "connection") and back == PRIMARY
-              and not resumed["errors"] and bool(standby_after),
-              {"leader_dropped": dropped, "write_while_down": refused, "standby_while_primary_down": standby_alive,
-               "fixture_restart": restarted, "leader_after_restart": back, "write_after_restart": resumed,
-               "standby_after": standby_after})
-
-        # ---- promote (the fixture's offline action, Nano P5.1; or pg_promote online, P5.2)
-        case = {"fixture": "promote", "online": "promote_online",
-                "online-nowait": "promote_online_nowait"}[args.promote_mode]
-        if args.promote_mode == "fixture" and "--promote" not in pathlib.Path(args.fixture).read_text():
-            report.setdefault("skipped", []).append("promote")
-            print("  SKIP promote: the fixture has no --promote action (Nano before P5.1)")
-        else:
-            pinned = Client(PROXY_PORT)
-            opened = [pinned.query("BEGIN"), pinned.query("INSERT INTO drill VALUES (6, 'six')")]
-            if args.promote_mode == "fixture":
-                node_side_ok, promoted = True, fixture.run("--promote", "standby")
-            else:
-                node_side_ok, promoted = promote_online(args.promote_mode == "online")
-            moved = wait_for(lambda: primary() == STANDBY and node(STANDBY)["healthy"] and primary(), 60)
-            try:
-                after_fence = pinned.query("INSERT INTO drill VALUES (7, 'seven')")
-            except (ConnectionError, OSError, RuntimeError) as error:
-                after_fence = {"rows": [], "errors": [{"M": str(error)}], "tags": "", "sqlstate": "connection"}
-            pinned.close()
-            landed = write("INSERT INTO drill VALUES (8, 'eight')")
-            time.sleep(1.5)
-            new_row = write("SELECT count(*) FROM drill WHERE id = 8")
-            lost_rows = write("SELECT count(*) FROM drill WHERE id IN (6, 7)")
-            fenced = wait_for(lambda: node(PRIMARY)["healthy"] is False and PRIMARY not in replicas()
-                              and node(PRIMARY), 30)
-            direct_write = direct(PRIMARY_PORT, "INSERT INTO drill VALUES (9, 'nine')")
-            epochs = (promoted or {}).get("nodes") if args.promote_mode == "fixture" else promoted.get("timelines")
-            check(cases, case,
-                  node_side_ok and all(not o["errors"] for o in opened) and moved == STANDBY
-                  and after_fence["sqlstate"] is not None and not landed["errors"]
-                  and new_row["rows"] == [["1"]] and lost_rows["rows"] == [["0"]]
-                  and bool(fenced) and direct_write["sqlstate"] == "25006",
-                  {"open_transaction": opened, "promotion": promoted, "epochs": epochs,
-                   "leader_after_promote": moved, "open_transaction_after_fence": after_fence,
-                   "write_after_promote": landed, "row_after_promote": new_row,
-                   "uncommitted_rows_visible": lost_rows, "fenced_node": fenced,
-                   "direct_write_on_fenced_node": direct_write})
-    except Exception as error:  # noqa: BLE001 - the report must say what broke
-        cases["exception"] = {"ok": False, "error": repr(error)}
-        print(f"  FAIL exception: {error!r}")
-    finally:
-        if proxy is not None:
-            proxy.terminate()
-            try:
-                proxy.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proxy.kill()
-        if proxy_log is not None:
-            proxy_log.close()
+        fixture = Fixture(args.fixture, args.nano_binary, workdir / "pair", log, args.fixture_arg)
+        proxy = None
+        proxy_log = None
         try:
-            report["fixture_stop"] = fixture.run("--stop")
-        except Exception as error:  # noqa: BLE001
-            report["fixture_stop"] = repr(error)
-        log.close()
+            started = fixture.run("--start")
+            report["fixture_start"] = started
 
-    failed = [name for name, case in cases.items() if not case["ok"]]
-    report["failed"] = failed
-    if args.output:
-        pathlib.Path(args.output).write_text(json.dumps(report, indent=2, default=str) + "\n")
-    print("FAILED: " + ", ".join(failed) if failed else "all cases passed")
-    sys.exit(1 if failed else 0)
+            config_text = (HERE / "proxy-nano-pair.toml").read_text().replace(
+                "write_timeout_secs = 30", "write_timeout_secs = 5")
+            config = workdir / "proxy-nano-pair.toml"
+            config.write_text(config_text)
+            proxy_log = (workdir / "proxy.log").open("w+")
+            proxy = subprocess.Popen([args.proxy_binary, "--config", str(config)], stdout=proxy_log, stderr=proxy_log)
+
+            # ---- startup
+            leader = wait_for(lambda: primary() == PRIMARY and primary(), 30)
+            both = wait_for(lambda: node(PRIMARY)["healthy"] and node(STANDBY)["healthy"], 15)
+            lag = wait_for(lambda: node(STANDBY).get("replication_lag_bytes") is not None and node(STANDBY), 15)
+            ignored = http("/config").get("ignored_config_keys")
+            proxy_log.flush()
+            proxy_log.seek(0)
+            unknown_lines = [l for l in proxy_log.read().splitlines() if "unknown config key" in l]
+            check(cases, "startup", leader == PRIMARY and both and lag and ignored == [] and not unknown_lines
+                  and replicas() == [STANDBY],
+                  {"currentPrimary": leader, "standby": lag if lag else node(STANDBY), "ignored_config_keys": ignored,
+                   "replicas": replicas(), "fixture": started})
+
+            # ---- write_read
+            write("CREATE TABLE IF NOT EXISTS drill (id INT PRIMARY KEY, v TEXT)")
+            write("DELETE FROM drill")
+            inserted = write("INSERT INTO drill VALUES (1, 'one')")
+            time.sleep(1.5)
+            read = write("SELECT count(*) FROM drill")
+            check(cases, "write_read", not inserted["errors"] and read["rows"] == [["1"]],
+                  {"insert": inserted, "read": read})
+
+            # ---- offload
+            before = reads_offloaded()
+            time.sleep(1.5)  # outside read_your_writes_ms
+            results = [write("SELECT count(*) FROM drill") for _ in range(6)]
+            after = reads_offloaded()
+            check(cases, "offload", after > before and all(r["rows"] == [["1"]] for r in results),
+                  {"reads_offloaded_before": before, "after": after,
+                   "standby_lag": node(STANDBY).get("replication_lag_bytes")})
+
+            # ---- chaos_standby
+            status, body = post("/api/chaos", {"action": "force_unhealthy", "target_node": STANDBY})
+            forced = node(STANDBY)
+            empty = replicas()
+            during = reads_offloaded()
+            reads = [write("SELECT count(*) FROM drill") for _ in range(4)]
+            still = reads_offloaded()
+            post("/api/chaos", {"action": "restore", "target_node": STANDBY})
+            back = wait_for(lambda: replicas() == [STANDBY] and replicas(), 10)
+            check(cases, "chaos_standby",
+                  status == 200 and forced["healthy"] is False and forced.get("override", {}).get("kind") == "force_unhealthy"
+                  and empty == [] and all(r["rows"] == [["1"]] for r in reads) and still == during and back == [STANDBY],
+                  {"status": status, "node_forced": forced, "replicas_forced": empty,
+                   "reads_offloaded_during": (during, still), "replicas_after_restore": back})
+
+            # ---- chaos_primary
+            status, body = post("/api/chaos", {"action": "force_unhealthy", "target_node": PRIMARY})
+            dropped = wait_for(lambda: primary() is None and True, 5)
+            t0 = time.monotonic()
+            refused = write("INSERT INTO drill VALUES (2, 'two')")
+            elapsed = time.monotonic() - t0
+            post("/api/chaos", {"action": "restore", "target_node": PRIMARY})
+            back = wait_for(lambda: primary() == PRIMARY and primary(), 15)
+            resumed = write("INSERT INTO drill VALUES (3, 'three')")
+            check(cases, "chaos_primary",
+                  status == 200 and dropped and refused["sqlstate"] == "08006" and elapsed < 12
+                  and back == PRIMARY and not resumed["errors"],
+                  {"leader_dropped": dropped, "write_while_forced": refused, "elapsed_s": round(elapsed, 2),
+                   "leader_after_restore": back, "write_after_restore": resumed})
+
+            # ---- kill_standby
+            fixture.run("--kill", "standby")
+            gone = wait_for(lambda: node(STANDBY)["healthy"] is False and replicas() == [] and node(STANDBY), 15)
+            restarted = fixture.run("--restart", "standby")
+            ready = wait_for(lambda: node(STANDBY)["healthy"] and replicas() == [STANDBY]
+                             and node(STANDBY).get("replication_lag_bytes") is not None and node(STANDBY), 60)
+            check(cases, "kill_standby", bool(gone) and bool(ready),
+                  {"after_kill": gone, "fixture_restart": restarted, "after_restart": ready})
+
+            # ---- load
+            samples = []
+            stop = threading.Event()
+
+            def sampler():
+                while not stop.is_set():
+                    try:
+                        n = node(STANDBY)
+                        samples.append((round(time.monotonic(), 2), n["healthy"], n.get("replication_lag_bytes"),
+                                        STANDBY in replicas()))
+                    except (OSError, urllib.error.URLError, AssertionError):
+                        samples.append((round(time.monotonic(), 2), None, None, None))
+                    time.sleep(0.5)
+
+            thread = threading.Thread(target=sampler, daemon=True)
+            thread.start()
+            loaded = fixture.run("--load", str(args.load_rate), "--duration", str(args.load_duration),
+                                 timeout=args.load_duration + 120)
+            time.sleep(3)
+            stop.set()
+            thread.join(5)
+            lags = [s[2] for s in samples if s[2] is not None]
+            check(cases, "load",
+                  bool(samples) and all(s[1] is True for s in samples) and all(s[3] for s in samples)
+                  and lags and max(lags) < 30000,
+                  {"ops_per_s": loaded.get("ops_per_s") if loaded else None, "samples": len(samples),
+                   "max_lag": max(lags) if lags else None, "unhealthy_samples": sum(1 for s in samples if s[1] is not True),
+                   "out_of_read_set_samples": sum(1 for s in samples if not s[3])})
+
+            # ---- kill_primary
+            fixture.run("--kill", "primary")
+            dropped = wait_for(lambda: primary() is None and node(PRIMARY)["healthy"] is False and True, 15)
+            refused = write("INSERT INTO drill VALUES (4, 'four')")
+            standby_alive = node(STANDBY)
+            restarted = fixture.run("--restart", "primary")
+            back = wait_for(lambda: primary() == PRIMARY and node(PRIMARY)["healthy"] and primary(), 60)
+            resumed = write("INSERT INTO drill VALUES (5, 'five')")
+            standby_after = wait_for(lambda: node(STANDBY)["healthy"] and STANDBY in replicas() and node(STANDBY), 30)
+            check(cases, "kill_primary",
+                  bool(dropped) and refused["sqlstate"] in ("08006", "connection") and back == PRIMARY
+                  and not resumed["errors"] and bool(standby_after),
+                  {"leader_dropped": dropped, "write_while_down": refused, "standby_while_primary_down": standby_alive,
+                   "fixture_restart": restarted, "leader_after_restart": back, "write_after_restart": resumed,
+                   "standby_after": standby_after})
+
+            # ---- promote (the fixture's offline action, Nano P5.1; or pg_promote online, P5.2)
+            case = {"fixture": "promote", "online": "promote_online",
+                    "online-nowait": "promote_online_nowait"}[args.promote_mode]
+            if args.promote_mode == "fixture" and "--promote" not in pathlib.Path(args.fixture).read_text():
+                report.setdefault("skipped", []).append("promote")
+                print("  SKIP promote: the fixture has no --promote action (Nano before P5.1)")
+            else:
+                pinned = Client(PROXY_PORT)
+                opened = [pinned.query("BEGIN"), pinned.query("INSERT INTO drill VALUES (6, 'six')")]
+                if args.promote_mode == "fixture":
+                    node_side_ok, promoted = True, fixture.run("--promote", "standby")
+                else:
+                    node_side_ok, promoted = promote_online(args.promote_mode == "online")
+                moved = wait_for(lambda: primary() == STANDBY and node(STANDBY)["healthy"] and primary(), 60)
+                try:
+                    after_fence = pinned.query("INSERT INTO drill VALUES (7, 'seven')")
+                except (ConnectionError, OSError, RuntimeError) as error:
+                    after_fence = {"rows": [], "errors": [{"M": str(error)}], "tags": "", "sqlstate": "connection"}
+                pinned.close()
+                landed = write("INSERT INTO drill VALUES (8, 'eight')")
+                time.sleep(1.5)
+                new_row = write("SELECT count(*) FROM drill WHERE id = 8")
+                lost_rows = write("SELECT count(*) FROM drill WHERE id IN (6, 7)")
+                fenced = wait_for(lambda: node(PRIMARY)["healthy"] is False and PRIMARY not in replicas()
+                                  and node(PRIMARY), 30)
+                direct_write = direct(PRIMARY_PORT, "INSERT INTO drill VALUES (9, 'nine')")
+                epochs = (promoted or {}).get("nodes") if args.promote_mode == "fixture" else promoted.get("timelines")
+                check(cases, case,
+                      node_side_ok and all(not o["errors"] for o in opened) and moved == STANDBY
+                      and after_fence["sqlstate"] is not None and not landed["errors"]
+                      and new_row["rows"] == [["1"]] and lost_rows["rows"] == [["0"]]
+                      and bool(fenced) and direct_write["sqlstate"] == "25006",
+                      {"open_transaction": opened, "promotion": promoted, "epochs": epochs,
+                       "leader_after_promote": moved, "open_transaction_after_fence": after_fence,
+                       "write_after_promote": landed, "row_after_promote": new_row,
+                       "uncommitted_rows_visible": lost_rows, "fenced_node": fenced,
+                       "direct_write_on_fenced_node": direct_write})
+        except Exception as error:  # noqa: BLE001 - the report must say what broke
+            cases["exception"] = {"ok": False, "error": repr(error)}
+            print(f"  FAIL exception: {error!r}")
+        finally:
+            if proxy is not None:
+                proxy.terminate()
+                try:
+                    proxy.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proxy.kill()
+            if proxy_log is not None:
+                proxy_log.close()
+            try:
+                report["fixture_stop"] = fixture.run("--stop")
+            except Exception as error:  # noqa: BLE001
+                report["fixture_stop"] = repr(error)
+            log.close()
+
+        failed = [name for name, case in cases.items() if not case["ok"]]
+        report["failed"] = failed
+        if args.output:
+            out_path = pathlib.Path(args.output)
+            out_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report, indent=2, default=str) + "\n")
+        print("FAILED: " + ", ".join(failed) if failed else "all cases passed")
+        sys.exit(1 if failed else 0)
+    finally:
+        if owns_workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 if __name__ == "__main__":

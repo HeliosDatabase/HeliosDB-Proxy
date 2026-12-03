@@ -278,7 +278,6 @@ fn create_symlink(src: &Path, dst: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
     #[test]
     fn embedded_bundle_has_overview_and_template() {
@@ -303,14 +302,14 @@ mod tests {
 
     #[test]
     fn resolve_targets_errors_when_no_dirs_exist() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::test_tmp::tempdir();
         let err = resolve_targets(tmp.path(), InstallTarget::Both).unwrap_err();
         assert!(matches!(err, InstallError::NoTargetDir { .. }));
     }
 
     #[test]
     fn resolve_targets_picks_existing_dirs() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::test_tmp::tempdir();
         fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         let dirs = resolve_targets(tmp.path(), InstallTarget::Both).unwrap();
         assert_eq!(dirs, vec![tmp.path().join(".claude/skills")]);
@@ -318,7 +317,7 @@ mod tests {
 
     #[test]
     fn install_copy_mode_writes_skill_files() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::test_tmp::tempdir();
         fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         let report = install_skills_at(
             tmp.path(),
@@ -339,7 +338,7 @@ mod tests {
 
     #[test]
     fn install_skips_existing_without_force() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::test_tmp::tempdir();
         fs::create_dir_all(tmp.path().join(".claude/skills/heliosproxy-overview")).unwrap();
         let report = install_skills_at(
             tmp.path(),
@@ -357,7 +356,7 @@ mod tests {
 
     #[test]
     fn install_force_overwrites() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::test_tmp::tempdir();
         let pre = tmp.path().join(".claude/skills/heliosproxy-overview");
         fs::create_dir_all(&pre).unwrap();
         fs::write(pre.join("stale.txt"), b"old").unwrap();
@@ -379,7 +378,7 @@ mod tests {
 
     #[test]
     fn dry_run_writes_nothing() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::test_tmp::tempdir();
         fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         let report = install_skills_at(
             tmp.path(),
@@ -399,7 +398,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_symlink_mode_creates_symlinks() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::test_tmp::tempdir();
         fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         let report = install_skills_at(
             tmp.path(),
@@ -433,7 +432,7 @@ mod tests {
         // Re-run scenario: simulate the binary being upgraded — operator
         // re-runs the command, and the prior symlink should be replaced
         // and pointed at the freshly extracted cache.
-        let tmp = TempDir::new().unwrap();
+        let tmp = crate::test_tmp::tempdir();
         fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         install_skills_at(
             tmp.path(),
@@ -452,5 +451,126 @@ mod tests {
         )
         .unwrap();
         assert!(report.changes() >= 22);
+    }
+
+    fn collect_embedded_markdown<'a>(dir: &'a Dir<'a>, out: &mut Vec<(&'a Path, &'a str)>) {
+        for entry in dir.entries() {
+            match entry {
+                DirEntry::Dir(sub) => collect_embedded_markdown(sub, out),
+                DirEntry::File(f) => {
+                    if f.path().extension().and_then(|e| e.to_str()) == Some("md") {
+                        let body = f.contents_utf8().unwrap_or_else(|| {
+                            panic!(
+                                "embedded skill file is not valid UTF-8: {}",
+                                f.path().display()
+                            )
+                        });
+                        out.push((f.path(), body));
+                    }
+                }
+            }
+        }
+    }
+
+    fn extract_fenced_toml_blocks(markdown: &str) -> Vec<(usize, String)> {
+        let mut blocks = Vec::new();
+        let mut current: Option<(usize, String)> = None;
+        for (idx, line) in markdown.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = line.trim();
+            if let Some((start_line, ref mut buf)) = current {
+                if trimmed == "```" {
+                    blocks.push((start_line, std::mem::take(buf)));
+                    current = None;
+                } else {
+                    buf.push_str(line);
+                    buf.push('\n');
+                }
+            } else if trimmed == "```toml" || trimmed.starts_with("```toml ") {
+                current = Some((line_no, String::new()));
+            }
+        }
+        assert!(
+            current.is_none(),
+            "unclosed ```toml fenced code block starting at line {}",
+            current.map(|(l, _)| l).unwrap_or(0)
+        );
+        blocks
+    }
+
+    /// `PX-W10`: every ```toml fenced code block across `.claude/skills/**/*.md`
+    /// must parse as a valid `ProxyConfig` with zero ignored/unknown keys.
+    #[test]
+    fn embedded_skill_toml_blocks_parse_with_zero_ignored_keys() {
+        let mut files = Vec::new();
+        collect_embedded_markdown(&EMBEDDED_SKILLS, &mut files);
+        assert!(
+            files.len() >= 25,
+            "expected at least 25 markdown files in .claude/skills, found {}",
+            files.len()
+        );
+
+        let mut total_blocks = 0usize;
+        let known = crate::config::known_config_keys();
+
+        for (rel_path, body) in &files {
+            assert!(
+                !body.contains("/tmp/"),
+                ".claude/skills/{} contains a shared /tmp/ path; use private ./logs or ~/.cache paths",
+                rel_path.display()
+            );
+
+            for (start_line, snippet) in extract_fenced_toml_blocks(body) {
+                total_blocks += 1;
+                let expanded = crate::config::substitute_env(&snippet).unwrap_or_else(|e| {
+                    panic!(
+                        ".claude/skills/{}:{}: env substitution failed: {e}\n{snippet}",
+                        rel_path.display(),
+                        start_line
+                    )
+                });
+                let parsed_table: toml::Table = toml::from_str(&expanded).unwrap_or_else(|e| {
+                    panic!(
+                        ".claude/skills/{}:{}: invalid TOML syntax: {e}\n{expanded}",
+                        rel_path.display(),
+                        start_line
+                    )
+                });
+                let with_nodes = if parsed_table.contains_key("nodes") {
+                    expanded
+                } else {
+                    format!("{expanded}\n[[nodes]]\nhost = \"127.0.0.1\"\nport = 5432\nrole = \"primary\"\n")
+                };
+
+                let (_config, ignored) =
+                    crate::config::deserialize_reporting_ignored_paths(&with_nodes).unwrap_or_else(
+                        |e| {
+                            panic!(
+                                ".claude/skills/{}:{}: ProxyConfig failed to deserialize: {e}\n{with_nodes}",
+                                rel_path.display(),
+                                start_line
+                            )
+                        },
+                    );
+
+                if !ignored.is_empty() {
+                    let details: Vec<String> = ignored
+                        .iter()
+                        .map(|k| crate::config::describe_ignored_key(k, &known))
+                        .collect();
+                    panic!(
+                        ".claude/skills/{}:{}: unknown TOML keys in skill snippet:\n  {}",
+                        rel_path.display(),
+                        start_line,
+                        details.join("\n  ")
+                    );
+                }
+            }
+        }
+
+        assert!(
+            total_blocks >= 10,
+            "expected at least 10 ```toml blocks across .claude/skills, found {total_blocks}"
+        );
     }
 }

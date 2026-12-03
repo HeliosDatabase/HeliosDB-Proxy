@@ -83,6 +83,8 @@ impl ResolvedLimits {
             response_timeout: self.backend_response_timeout,
             observation_bytes: self.tr_max_observation_bytes,
             hold_bytes: 0,
+            #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+            note_errors: false,
         }
     }
 

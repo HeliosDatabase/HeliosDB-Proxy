@@ -119,11 +119,11 @@ After PUT, immediately make a request that exercises the plugin and
 inspect the result. For residency-router:
 
 ```bash
-psql -h localhost -p 6432 -U postgres -d demo \
+psql -h 127.0.0.1 -p 5432 -U postgres -d demo \
   -c "SET helios.region='eu-west'; SELECT 1"
 # routed to pg-eu-west:5432 (visible in proxy logs)
 
-psql -h localhost -p 6432 -U postgres -d demo \
+psql -h 127.0.0.1 -p 5432 -U postgres -d demo \
   -c "SET helios.region='antarctica'; SELECT 1"
 # rejected if `enforce=true` was set
 ```

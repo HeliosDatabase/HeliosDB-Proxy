@@ -541,6 +541,10 @@ impl FakeBackend {
                     }
                     show_all_reply(status)
                 }
+                #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                b'Q' if crate::server::cache_deps::test_support::is_resolver(&text) => {
+                    crate::server::cache_deps::test_support::conventional(&text, status)
+                }
                 b'Q' if text == "SELECT v FROM scope_tenant_fixture" => [
                     text_row_description(&["v"]),
                     text_data_row(&["1"]),
@@ -3884,8 +3888,8 @@ fn write_hook_plugin(
 /// answers `result` for the statements whose context contains `needle`
 /// ([`write_hook_plugin`]).
 #[cfg(feature = "wasm-plugins")]
-fn hook_plugin_dir_for(hook: &str, needle: &str, result: &str) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("a temp dir");
+pub(super) fn hook_plugin_dir_for(hook: &str, needle: &str, result: &str) -> tempfile::TempDir {
+    let dir = crate::test_tmp::tempdir();
     write_hook_plugin(dir.path(), "answer", hook, needle, result);
     dir
 }
@@ -3904,7 +3908,7 @@ fn pre_query_plugin_dir(result: &str) -> tempfile::TempDir {
 
 /// Plugins from `dir` on.
 #[cfg(feature = "wasm-plugins")]
-fn plugins_from(c: &mut ProxyConfig, dir: &tempfile::TempDir) {
+pub(super) fn plugins_from(c: &mut ProxyConfig, dir: &tempfile::TempDir) {
     c.plugins.enabled = true;
     c.plugins.plugin_dir = dir.path().to_string_lossy().into_owned();
 }
@@ -5975,75 +5979,68 @@ fn a_replay_that_takes_a_session_lock_is_recognised() {
 /// classified afresh.
 #[test]
 fn a_named_statements_session_lock_is_classified_once_per_definition() {
-    let parse_of = |sql: &str| bytes::Bytes::from(parse("s1", sql));
-    let mut registry: HashMap<String, bytes::Bytes> = HashMap::new();
-    let mut memo = HashMap::new();
+    let parse_of = |sql: &str| PreparedStmtFacts::from_parse_payload(&parse("s1", sql)[5..]);
+    let mut stmt_facts: HashMap<String, Arc<PreparedStmtFacts>> = HashMap::new();
     assert!(
-        !ProxyServer::named_takes_session_lock(&mut memo, &registry, "s1"),
+        !stmt_facts
+            .get("s1")
+            .is_some_and(|f| f.takes_advisory_lock()),
         "an unknown statement takes none"
     );
-    registry.insert("s1".into(), parse_of("SELECT pg_advisory_lock(1)"));
-    assert!(ProxyServer::named_takes_session_lock(
-        &mut memo, &registry, "s1"
-    ));
-    // The memo answers for these very bytes without a rescan: an answer
-    // planted for them is what comes back.
-    memo.get_mut("s1").expect("memoized").1 = false;
-    assert!(!ProxyServer::named_takes_session_lock(
-        &mut memo, &registry, "s1"
-    ));
-    // A re-Parse (new bytes, even with the same text) is classified again.
-    registry.insert("s1".into(), parse_of("SELECT pg_advisory_lock(1)"));
-    assert!(ProxyServer::named_takes_session_lock(
-        &mut memo, &registry, "s1"
-    ));
-    registry.insert("s1".into(), parse_of("SELECT pg_advisory_xact_lock(1)"));
-    assert!(!ProxyServer::named_takes_session_lock(
-        &mut memo, &registry, "s1"
-    ));
+    stmt_facts.insert("s1".into(), parse_of("SELECT pg_advisory_lock(1)"));
+    assert!(stmt_facts["s1"].takes_advisory_lock());
+    // Repeated reads consult the memoized OnceLock cell without rescanning.
+    assert!(stmt_facts["s1"].takes_advisory_lock());
+    // A re-Parse replaces the entry and classifies the new definition afresh.
+    stmt_facts.insert("s1".into(), parse_of("SELECT pg_advisory_xact_lock(1)"));
+    assert!(!stmt_facts["s1"].takes_advisory_lock());
+    stmt_facts.insert("s1".into(), parse_of("SELECT pg_advisory_lock_shared(9)"));
+    assert!(stmt_facts["s1"].takes_advisory_lock());
 }
 
 /// What a named statement does to the session-bound state, and whether it
 /// releases the session's advisory locks, is read from its text once per
-/// definition (memoized against the registry's Parse bytes): every Bind is
-/// a lookup, and a redefinition is read afresh.
+/// definition (`PreparedStmtFacts`): every Bind is a lookup, and a
+/// redefinition is read afresh.
 #[test]
 fn a_named_statements_text_facts_are_read_once_per_definition() {
-    let parse_of = |sql: &str| bytes::Bytes::from(parse("s1", sql));
-    let mut registry: HashMap<String, bytes::Bytes> = HashMap::new();
-    let mut memo = HashMap::new();
+    let parse_of = |sql: &str| PreparedStmtFacts::from_parse_payload(&parse("s1", sql)[5..]);
+    let mut stmt_facts: HashMap<String, Arc<PreparedStmtFacts>> = HashMap::new();
     assert!(
-        ProxyServer::named_text_facts(&mut memo, &registry, "s1").is_none(),
+        !stmt_facts.contains_key("s1"),
         "an unknown statement says nothing"
     );
-    assert!(memo.is_empty());
     let listen = "LISTEN jobs";
-    registry.insert("s1".into(), parse_of(listen));
-    let facts = ProxyServer::named_text_facts(&mut memo, &registry, "s1").expect("known");
-    assert_eq!(facts.effect, super::session_bound::text_effect(listen));
-    assert_ne!(facts.effect, super::session_bound::Effect::default());
-    assert!(!facts.unlocks);
-    // The memo answers for these very bytes without a rescan: an answer
-    // planted for them is what comes back.
-    memo.get_mut("s1").expect("memoized").1 = None;
-    assert!(ProxyServer::named_text_facts(&mut memo, &registry, "s1").is_none());
-    // A re-Parse (new bytes, even with the same text) is read again.
-    registry.insert("s1".into(), parse_of(listen));
+    stmt_facts.insert("s1".into(), parse_of(listen));
+    let facts = &stmt_facts["s1"];
     assert_eq!(
-        ProxyServer::named_text_facts(&mut memo, &registry, "s1"),
-        Some(facts)
+        facts.session_bound_effect(),
+        super::session_bound::text_effect(listen)
     );
+    assert_ne!(
+        facts.session_bound_effect(),
+        super::session_bound::Effect::default()
+    );
+    assert!(!facts.releases_session_locks());
     let unlock = "SELECT pg_advisory_unlock_all()";
-    registry.insert("s1".into(), parse_of(unlock));
-    let facts = ProxyServer::named_text_facts(&mut memo, &registry, "s1").expect("known");
-    assert!(facts.unlocks);
-    assert_eq!(facts.effect, super::session_bound::text_effect(unlock));
-    // Text that is not UTF-8 says nothing (the backend refuses it).
+    stmt_facts.insert("s1".into(), parse_of(unlock));
+    let facts = &stmt_facts["s1"];
+    assert!(facts.releases_session_locks());
+    assert_eq!(
+        facts.session_bound_effect(),
+        super::session_bound::text_effect(unlock)
+    );
+    // Text that is not UTF-8 yields no UTF-8 text facts (the backend refuses it).
     let mut invalid = parse("s1", "SELECT 'x'");
     let at = invalid.iter().position(|&b| b == b'x').expect("literal");
     invalid[at] = 0xff;
-    registry.insert("s1".into(), bytes::Bytes::from(invalid));
-    assert!(ProxyServer::named_text_facts(&mut memo, &registry, "s1").is_none());
+    let non_utf8 = PreparedStmtFacts::from_parse_payload(&invalid[5..]);
+    assert!(non_utf8.sql().is_none());
+    assert_eq!(
+        non_utf8.session_bound_effect(),
+        super::session_bound::Effect::default()
+    );
+    assert!(!non_utf8.releases_session_locks());
 }
 
 /// The frames the proxy sends `client` up to a ReadyForQuery or the end of
@@ -6395,7 +6392,7 @@ async fn an_abandoned_statements_cancel_goes_to_the_server_its_connection_is_ope
     let elsewhere = FakeBackend::start(None).await;
     let server = ProxyServer::new(test_config()).unwrap();
     let mut bc = BackendConn::new(TcpStream::connect(running.addr).await.unwrap());
-    bc.backend_key = Some((7, 1007));
+    bc.backend_key = Some(crate::protocol::CancelKeyData::from_legacy(7, 1007));
     let node = elsewhere.addr.to_string();
     ProxyServer::cancel_abandoned(bc, &node, &make_test_session(), &server.state).await;
     let cancels = |b: &FakeBackend| -> Vec<String> {
@@ -6428,9 +6425,9 @@ async fn an_abandoned_statements_cancel_goes_to_the_server_its_connection_is_ope
 /// authentication, and the proxy's own with an `auth_file`).
 #[tokio::test]
 async fn a_client_cancel_goes_to_the_server_its_key_came_from() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_tmp::tempdir();
     let users = dir.path().join("users.txt");
-    std::fs::write(&users, "acme:pw\n").unwrap();
+    crate::test_tmp::write_private(&users, "acme:pw\n").unwrap();
     let cancels = |b: &FakeBackend| -> Vec<String> {
         b.log()
             .into_iter()
@@ -6453,18 +6450,37 @@ async fn a_client_cancel_goes_to_the_server_its_key_came_from() {
         let (client_raw, _client_peer) = pair().await;
         let mut client = ClientStream::Plain(client_raw);
         let session = make_test_session();
+        let mut login = if proxy_auth {
+            let cred = h
+                .state
+                .auth_file
+                .as_ref()
+                .and_then(|af| af.password("acme").map(str::to_owned));
+            crate::server::auth::BackendLogin::Proxy {
+                user: "acme".to_string(),
+                credential: cred.clone(),
+                session_credential: cred,
+            }
+        } else {
+            crate::server::auth::BackendLogin::Relay
+        };
         ProxyServer::authenticate_backend(
             &mut client,
             &mut backend,
             &session,
             &h.state,
-            "acme",
+            &mut login,
             &node,
             &mut false,
         )
         .await
         .expect("startup completes");
-        let key = *session.cancel_key.get().expect("the key was registered");
+        let key = session
+            .cancel_key
+            .get()
+            .expect("the key was registered")
+            .as_legacy()
+            .expect("legacy 4-byte key");
 
         h.cancel(key).await;
         assert_eq!(
@@ -8037,3 +8053,142 @@ mod session_bound;
 mod shutdown_drain;
 mod statement_pooling;
 mod tenant_isolation;
+
+#[cfg(feature = "query-cache")]
+#[tokio::test]
+async fn an_extended_view_read_is_retired_by_its_base_tables_write() {
+    let h = cache_harness(|_| {}).await;
+    let mut a = h.connect("acme").await;
+    let read = || {
+        [
+            parse("", "SELECT v FROM kv_v WHERE id = $1"),
+            bind_value("", "1", 0),
+            execute(),
+            sync(),
+        ]
+        .concat()
+    };
+    for (expected, what) in [(1, "the first fill"), (2, "stored"), (2, "a hit")] {
+        a.send(&read()).await;
+        assert_eq!(tags(&a.until_ready().await), b"12CZ", "{what}");
+        assert_eq!(backend_saw(&h, b'E'), expected, "{what}");
+    }
+    h.until("acme", "the permit returned", |s| s.queries_active == 0)
+        .await;
+    let mut writer = h.connect("acme").await;
+    assert_served(
+        &writer.query("UPDATE kv SET v = 2 WHERE id = 1").await,
+        b'I',
+    );
+    h.until("acme", "the permit returned", |s| s.queries_active == 0)
+        .await;
+    a.send(&read()).await;
+    assert_eq!(tags(&a.until_ready().await), b"12CZ");
+    assert_eq!(
+        backend_saw(&h, b'E'),
+        3,
+        "retired by the base table's write"
+    );
+    let opaque = || {
+        [
+            parse("", "SELECT v FROM kv_fn WHERE id = $1"),
+            bind_value("", "1", 0),
+            execute(),
+            sync(),
+        ]
+        .concat()
+    };
+    for expected in [4, 5, 6] {
+        a.send(&opaque()).await;
+        assert_eq!(tags(&a.until_ready().await), b"12CZ");
+        assert_eq!(backend_saw(&h, b'E'), expected, "opaque: always executed");
+    }
+    let outer_fn = || {
+        [
+            parse("", "SELECT custom_fn(v) FROM kv WHERE id = $1"),
+            bind_value("", "1", 0),
+            execute(),
+            sync(),
+        ]
+        .concat()
+    };
+    for expected in [7, 8] {
+        a.send(&outer_fn()).await;
+        assert_eq!(tags(&a.until_ready().await), b"12CZ");
+        assert_eq!(
+            backend_saw(&h, b'E'),
+            expected,
+            "outer_fn without cache_tables: never stored"
+        );
+    }
+}
+
+#[cfg(feature = "query-cache")]
+#[tokio::test]
+async fn extended_reads_use_l1_whether_or_not_context_is_immutable() {
+    for immutable in [false, true] {
+        let h = cache_harness(|c| c.cache.backend_context_immutable = immutable).await;
+        let mut a = h.connect("acme").await;
+        let read = |value: &str| {
+            [
+                parse("", KV_READ),
+                bind_value("", value, 0),
+                execute(),
+                sync(),
+            ]
+            .concat()
+        };
+        let first = {
+            a.send(&read("1")).await;
+            a.until_ready().await
+        };
+        for _ in 0..2 {
+            a.send(&read("1")).await;
+            assert_eq!(a.until_ready().await, first, "immutable={immutable}");
+        }
+        a.send(&read("2")).await;
+        assert_eq!(tags(&a.until_ready().await), b"12CZ");
+        assert_eq!(backend_saw(&h, b'E'), 2, "immutable={immutable}");
+        let stats = h.state.query_cache.as_ref().unwrap().stats();
+        assert_eq!(
+            stats.l1.hits, 2,
+            "served from L1 when l1.enabled is true (immutable={immutable})"
+        );
+    }
+}
+
+#[cfg(all(feature = "edge-proxy", feature = "query-cache"))]
+#[tokio::test]
+async fn extended_reads_reach_the_edge_cache() {
+    for query_cache in [false, true] {
+        let h = Harness::new(0, None, |c| {
+            c.cache.enabled = query_cache;
+            c.cache.extended_protocol = crate::config::ExtendedProtocolCache::On;
+            c.cache.trust_backend_read_effects = true;
+            c.edge.enabled = true;
+        })
+        .await;
+        let mut a = h.connect("acme").await;
+        let read = |value: &str| {
+            [
+                parse("", "SELECT v FROM kv WHERE id = $1"),
+                bind_value("", value, 0),
+                execute(),
+                sync(),
+            ]
+            .concat()
+        };
+        a.send(&read("1")).await;
+        let first = a.until_ready().await;
+        assert_eq!(tags(&first), b"12CZ");
+        a.send(&read("1")).await;
+        assert_eq!(a.until_ready().await, first, "query_cache={query_cache}");
+        a.send(&read("2")).await;
+        assert_eq!(tags(&a.until_ready().await), b"12CZ");
+        let executed = h.backend.log().iter().filter(|s| s.tag == b'E').count();
+        assert_eq!(executed, 2, "query_cache={query_cache}");
+        let edge = h.state.edge_cache.stats();
+        assert_eq!(edge.inserts, 2, "query_cache={query_cache}");
+        assert_eq!(edge.hits, 1, "query_cache={query_cache}");
+    }
+}

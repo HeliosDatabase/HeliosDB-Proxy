@@ -429,7 +429,7 @@ async fn a_route_block_refuses_an_extended_cycle() {
 #[cfg(feature = "wasm-plugins")]
 #[tokio::test]
 async fn a_block_refuses_the_later_execution_of_a_prepared_statement() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::test_tmp::tempdir();
     write_hook_plugin(
         dir.path(),
         "allow",
@@ -596,7 +596,7 @@ async fn a_statement_that_is_not_utf8_is_forwarded_without_hooks() {
 #[cfg(all(feature = "wasm-plugins", feature = "query-rewriting"))]
 #[tokio::test]
 async fn the_plugin_hooks_read_the_clients_text_at_a_later_execution() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::test_tmp::tempdir();
     write_hook_plugin(
         dir.path(),
         "guard",
@@ -650,7 +650,7 @@ async fn the_plugin_hooks_read_the_clients_text_at_a_later_execution() {
 #[cfg(feature = "wasm-plugins")]
 #[tokio::test]
 async fn a_changed_plugin_rewrite_refuses_the_execution_of_a_prepared_statement() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::test_tmp::tempdir();
     write_hook_plugin(
         dir.path(),
         "mask-v1",
@@ -765,7 +765,7 @@ async fn schema_routing_reads_every_statement_of_a_cycle() {
 async fn the_route_plugin_routes_by_every_statement_of_a_cycle() {
     let eu = FakeBackend::start(None).await;
     let eu_addr = eu.addr.to_string();
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::test_tmp::tempdir();
     write_hook_plugin(
         dir.path(),
         "residency",

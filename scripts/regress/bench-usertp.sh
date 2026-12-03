@@ -14,7 +14,7 @@
 #
 # Usage:  ./bench-usertp.sh /path/to/heliosdb-proxy [label]
 # Env:    CLIENTS="1 16 64"  DUR=10  MODES="direct session transaction"
-#         OUT=/tmp/bench-usertp  CKPT_BEFORE_WRITE=1  WARMUP_SECS=8
+#         OUT=<dir>  CKPT_BEFORE_WRITE=1  WARMUP_SECS=8
 #         PGBENCH_PROTOCOL=simple|extended|prepared (pgbench -M for the measured
 #         cells; unset = pgbench default, simple)
 #         TR_MODE=session (the proxy's tr_mode; `transaction` exercises the
@@ -43,6 +43,8 @@
 # backend and does not touch any other service.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/temp.sh
+. "$HERE/../lib/temp.sh"
 BIN="${1:?usage: bench-usertp.sh <proxy-binary> [label]}"
 LABEL="${2:-$(basename "$(dirname "$(dirname "$BIN")")")}"
 
@@ -54,7 +56,11 @@ BUSER=bench; BPASS=benchpass; BDB=benchdb
 CLIENTS="${CLIENTS:-1 16 64}"
 DUR="${DUR:-10}"
 MODES="${MODES:-direct session transaction}"
-OUT="${OUT:-/tmp/bench-usertp}"; mkdir -p "$OUT"
+if [ -n "${OUT:-}" ]; then
+  hdb_ensure_private_dir "$OUT"
+else
+  OUT="$(hdb_mktemp_dir)"
+fi
 [ -n "${PGOPTIONS:-}" ] && echo "PGOPTIONS=$PGOPTIONS"
 # TR_ENABLED=false / EXTRA_TOML=$'[journal]\nmax_committed_transactions = 1' isolate one subsystem's cost.
 [ -n "${TR_ENABLED:-}${EXTRA_TOML:-}" ] && echo "TR_ENABLED=${TR_ENABLED:-true} EXTRA_TOML=${EXTRA_TOML:-}"
@@ -126,7 +132,8 @@ settle_backend(){
 ckpt_delta(){
   if [ -n "$1" ] && [ -n "$2" ]; then echo $(( $2 - $1 )); else echo -1; fi
 }
-trap cleanup EXIT
+on_exit(){ cleanup; hdb_cleanup_tmp; }
+trap on_exit EXIT INT TERM
 
 write_proxy_config(){
   local mode=$1 path=$2

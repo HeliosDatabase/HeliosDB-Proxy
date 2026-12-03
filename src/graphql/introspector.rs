@@ -195,10 +195,13 @@ impl GraphQLSchema {
                     format!("({})", args.join(", "))
                 };
 
-                sdl.push_str(&format!(
-                    "  {}{}: {}\n",
-                    mutation.name, args_str, mutation.return_type
-                ));
+                let ret = if mutation.non_null {
+                    format!("{}!", mutation.return_type)
+                } else {
+                    mutation.return_type.clone()
+                };
+
+                sdl.push_str(&format!("  {}{}: {}\n", mutation.name, args_str, ret));
             }
             sdl.push_str("}\n");
         }
@@ -438,6 +441,8 @@ pub struct MutationDefinition {
     pub arguments: Vec<ArgumentDefinition>,
     /// Return type
     pub return_type: String,
+    /// Whether the return type is non-null (`Type!`)
+    pub non_null: bool,
     /// Source table
     pub table_name: Option<String>,
     /// Mutation kind
@@ -455,9 +460,16 @@ impl MutationDefinition {
             name: name.into(),
             arguments: Vec::new(),
             return_type: return_type.into(),
+            non_null: false,
             table_name: None,
             kind,
         }
+    }
+
+    /// Mark return type as non-null (`Type!`)
+    pub fn non_null(mut self, non_null: bool) -> Self {
+        self.non_null = non_null;
+        self
     }
 
     /// Add an argument
@@ -576,6 +588,36 @@ impl Relationship {
     }
 }
 
+/// Derive `(singular, plural)` camelCase GraphQL field names for `table_name`
+/// without producing `"orderss"` double-`s` names when the SQL table is already plural.
+pub(crate) fn root_query_names(table_name: &str) -> (String, String) {
+    let camel = to_camel_case(table_name);
+    if camel.len() > 3 && camel.ends_with("ies") {
+        let singular = format!("{}y", &camel[..camel.len() - 3]);
+        return (singular, camel);
+    }
+    if camel.len() > 2
+        && camel.ends_with('s')
+        && !camel.ends_with("ss")
+        && !camel.ends_with("us")
+        && !camel.ends_with("is")
+    {
+        let singular = camel[..camel.len() - 1].to_string();
+        return (singular, camel);
+    }
+    if camel.ends_with("ss")
+        || camel.ends_with("sh")
+        || camel.ends_with("ch")
+        || camel.ends_with('x')
+        || camel.ends_with('z')
+    {
+        let plural = format!("{camel}es");
+        return (camel, plural);
+    }
+    let plural = format!("{camel}s");
+    (camel, plural)
+}
+
 /// Schema introspector - generates GraphQL schema from database
 #[derive(Debug)]
 pub struct SchemaIntrospector {
@@ -585,6 +627,8 @@ pub struct SchemaIntrospector {
     excluded_columns: HashMap<String, Vec<String>>,
     /// Type name overrides
     type_names: HashMap<String, String>,
+    /// Whether to generate `Mutation` fields and `Create*Input`/`Update*Input` types
+    include_mutations: bool,
 }
 
 impl SchemaIntrospector {
@@ -594,7 +638,14 @@ impl SchemaIntrospector {
             excluded_tables: vec!["pg_catalog".to_string(), "information_schema".to_string()],
             excluded_columns: HashMap::new(),
             type_names: HashMap::new(),
+            include_mutations: true,
         }
+    }
+
+    /// Control whether `Mutation` and mutation input types are generated (`false` when `read_only = true`).
+    pub fn with_mutations(mut self, include: bool) -> Self {
+        self.include_mutations = include;
+        self
     }
 
     /// Exclude a table
@@ -629,18 +680,27 @@ impl SchemaIntrospector {
             let type_name = type_def.name.clone();
             schema.add_type(type_def);
 
-            // Generate queries
+            // Generate queries (singular PK lookup + plural list, avoiding "orderss")
+            let (singular_q, plural_q) = root_query_names(&table.name);
+            let pk_arg = table
+                .columns
+                .iter()
+                .find(|c| c.is_primary_key)
+                .map(|c| to_camel_case(&c.name))
+                .unwrap_or_else(|| "id".to_string());
+
             schema.add_query(
-                QueryDefinition::new(to_camel_case(&table.name), &type_name)
+                QueryDefinition::new(&singular_q, &type_name)
                     .arg(
-                        ArgumentDefinition::new("id", FieldType::scalar(GraphQLScalar::ID))
+                        ArgumentDefinition::new(&pk_arg, FieldType::scalar(GraphQLScalar::ID))
                             .required(),
                     )
+                    .returns_list(false)
                     .from_table(&table.name),
             );
 
             schema.add_query(
-                QueryDefinition::new(format!("{}s", to_camel_case(&table.name)), &type_name)
+                QueryDefinition::new(&plural_q, &type_name)
                     .arg(ArgumentDefinition::new(
                         "limit",
                         FieldType::scalar(GraphQLScalar::Int),
@@ -657,66 +717,75 @@ impl SchemaIntrospector {
                     .from_table(&table.name),
             );
 
-            // Generate mutations
-            schema.add_mutation(
-                MutationDefinition::new(
-                    format!("create{}", type_name),
-                    &type_name,
-                    MutationKind::Create,
-                )
-                .arg(
-                    ArgumentDefinition::new(
-                        "input",
-                        FieldType::object(format!("Create{}Input", type_name)),
-                    )
-                    .required(),
-                )
-                .from_table(&table.name),
-            );
-
-            schema.add_mutation(
-                MutationDefinition::new(
-                    format!("update{}", type_name),
-                    &type_name,
-                    MutationKind::Update,
-                )
-                .arg(ArgumentDefinition::new("id", FieldType::scalar(GraphQLScalar::ID)).required())
-                .arg(
-                    ArgumentDefinition::new(
-                        "input",
-                        FieldType::object(format!("Update{}Input", type_name)),
-                    )
-                    .required(),
-                )
-                .from_table(&table.name),
-            );
-
-            schema.add_mutation(
-                MutationDefinition::new(
-                    format!("delete{}", type_name),
-                    "Boolean".to_string(),
-                    MutationKind::Delete,
-                )
-                .arg(ArgumentDefinition::new("id", FieldType::scalar(GraphQLScalar::ID)).required())
-                .from_table(&table.name),
-            );
-
             // Generate filter input type
             let filter_type = self.generate_filter_type(table);
             schema.input_types.push(filter_type);
 
-            // Generate create input type
-            let create_input = self.generate_create_input(table, &type_name);
-            schema.input_types.push(create_input);
+            if self.include_mutations {
+                schema.add_mutation(
+                    MutationDefinition::new(
+                        format!("create{}", type_name),
+                        &type_name,
+                        MutationKind::Create,
+                    )
+                    .non_null(true)
+                    .arg(
+                        ArgumentDefinition::new(
+                            "input",
+                            FieldType::object(format!("Create{}Input", type_name)),
+                        )
+                        .required(),
+                    )
+                    .from_table(&table.name),
+                );
 
-            // Generate update input type
-            let update_input = self.generate_update_input(table, &type_name);
-            schema.input_types.push(update_input);
+                schema.add_mutation(
+                    MutationDefinition::new(
+                        format!("update{}", type_name),
+                        &type_name,
+                        MutationKind::Update,
+                    )
+                    .arg(
+                        ArgumentDefinition::new(&pk_arg, FieldType::scalar(GraphQLScalar::ID))
+                            .required(),
+                    )
+                    .arg(
+                        ArgumentDefinition::new(
+                            "input",
+                            FieldType::object(format!("Update{}Input", type_name)),
+                        )
+                        .required(),
+                    )
+                    .from_table(&table.name),
+                );
+
+                schema.add_mutation(
+                    MutationDefinition::new(
+                        format!("delete{}", type_name),
+                        &type_name,
+                        MutationKind::Delete,
+                    )
+                    .arg(
+                        ArgumentDefinition::new(&pk_arg, FieldType::scalar(GraphQLScalar::ID))
+                            .required(),
+                    )
+                    .from_table(&table.name),
+                );
+
+                let create_input = self.generate_create_input(table, &type_name);
+                schema.input_types.push(create_input);
+
+                let update_input = self.generate_update_input(table, &type_name);
+                schema.input_types.push(update_input);
+            }
         }
 
-        // Generate relationships from foreign keys
+        // Generate relationships from foreign keys between exposed tables
         for table in tables {
             for fk in &table.foreign_keys {
+                if !tables.iter().any(|t| t.name == fk.referenced_table) {
+                    continue;
+                }
                 let from_type = self.get_type_name(&table.name);
                 let to_type = self.get_type_name(&fk.referenced_table);
 
@@ -728,7 +797,22 @@ impl SchemaIntrospector {
                 );
 
                 // Reverse one-to-many relationship
-                let reverse_name = format!("{}s", to_camel_case(&table.name));
+                let (_, mut reverse_name) = root_query_names(&table.name);
+                let taken = |name: &str, schema: &GraphQLSchema| {
+                    schema
+                        .get_type(&to_type)
+                        .is_some_and(|t| t.get_field(name).is_some())
+                        || schema
+                            .get_relationships_for(&to_type)
+                            .iter()
+                            .any(|r| r.field_name == name)
+                };
+                if taken(&reverse_name, &schema) {
+                    reverse_name = format!("{reverse_name}By{}", to_pascal_case(&fk.column));
+                }
+                if taken(&reverse_name, &schema) {
+                    continue;
+                }
                 schema.add_relationship(
                     Relationship::new(&reverse_name, &to_type, &from_type, RelationType::OneToMany)
                         .columns(&fk.referenced_column, &fk.column)
@@ -891,6 +975,15 @@ impl TableDefinition {
     pub fn foreign_key(mut self, fk: ForeignKeyDefinition) -> Self {
         self.foreign_keys.push(fk);
         self
+    }
+
+    /// Qualified SQL relation name (`schema.name`, or `name` when `schema` is empty).
+    pub fn sql_name(&self) -> String {
+        if self.schema.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.schema, self.name)
+        }
     }
 }
 

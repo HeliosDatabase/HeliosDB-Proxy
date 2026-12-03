@@ -7,27 +7,23 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
-use super::config::CircuitBreakerConfig;
-use super::sliding_counter::SlidingWindowCounter;
+use super::adaptive::{AdaptiveStats, AdaptiveThreshold};
+use super::config::{AdaptiveSettings, CircuitBreakerConfig};
+use super::sliding_counter::{SlidingWindowCounter, DEFAULT_MAX_EVENTS};
 use super::state::{CircuitBreakerListener, CircuitEvent, CircuitState, TransitionReason};
 
 /// Error returned when circuit is open
 #[derive(Debug, Clone)]
 pub struct CircuitOpen {
-    /// Node this circuit protects
     pub node_id: String,
-    /// Time until circuit may transition to half-open
     pub retry_after: Duration,
-    /// Current failure count
     pub failure_count: u32,
-    /// Last error that caused circuit to open
     pub last_error: Option<String>,
 }
 
 impl CircuitOpen {
-    /// Create a new CircuitOpen error
     pub fn new(node_id: impl Into<String>, retry_after: Duration) -> Self {
         Self {
             node_id: node_id.into(),
@@ -37,19 +33,16 @@ impl CircuitOpen {
         }
     }
 
-    /// Add failure count
     pub fn with_failure_count(mut self, count: u32) -> Self {
         self.failure_count = count;
         self
     }
 
-    /// Add last error
     pub fn with_last_error(mut self, error: impl Into<String>) -> Self {
         self.last_error = Some(error.into());
         self
     }
 
-    /// Generate LLM-friendly error message
     pub fn to_llm_message(&self) -> String {
         format!(
             r#"{{"error":"circuit_breaker_open","node":"{}","retry_after_ms":{},"failure_count":{},"message":"Backend node is temporarily unavailable. Please retry after {} milliseconds."}}"#,
@@ -101,7 +94,6 @@ impl RequestGuard {
         }
     }
 
-    /// Mark request as successful
     pub fn success(mut self) {
         self.completed = true;
         let duration = self.start_time.elapsed();
@@ -114,7 +106,6 @@ impl RequestGuard {
         self.breaker.record_success_internal();
     }
 
-    /// Mark request as failed
     pub fn failure(mut self, error: &str) {
         self.completed = true;
         let duration = self.start_time.elapsed();
@@ -127,12 +118,10 @@ impl RequestGuard {
         self.breaker.record_failure_internal(error);
     }
 
-    /// Get elapsed time since request started
     pub fn elapsed(&self) -> Duration {
         self.start_time.elapsed()
     }
 
-    /// Check if this is a probe request (half-open state)
     pub fn is_probe(&self) -> bool {
         self.is_probe
     }
@@ -140,7 +129,6 @@ impl RequestGuard {
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        // If not explicitly completed, count as failure
         if !self.completed {
             if self.is_probe {
                 self.breaker.active_probes.fetch_sub(1, Ordering::SeqCst);
@@ -150,8 +138,6 @@ impl Drop for RequestGuard {
     }
 }
 
-/// How long a request refused because every half-open probe slot is taken
-/// is told to wait: probes are single requests, so a slot frees quickly.
 const HALF_OPEN_RETRY_AFTER: Duration = Duration::from_millis(100);
 
 /// What [`CircuitBreaker::admit`] decided.
@@ -159,9 +145,7 @@ const HALF_OPEN_RETRY_AFTER: Duration = Duration::from_millis(100);
 pub enum Admission {
     /// The circuit is closed.
     Allowed,
-    /// The circuit is half-open: this request is one of its probes. Keep the
-    /// permit until the request is done (dropping it frees the slot; the
-    /// outcome is recorded separately).
+    /// The circuit is half-open: this request is one of its probes.
     Probe(ProbePermit),
     /// Refused: the circuit is open, or every probe slot is taken.
     Rejected { retry_after: Duration },
@@ -186,49 +170,119 @@ impl Drop for ProbePermit {
     }
 }
 
-/// Internal circuit breaker state
+/// Cap on periods retained in adaptive history.
+const MAX_ADAPTIVE_PERIODS: u64 = 100_000;
+
+struct AdaptiveTracker {
+    threshold: AdaptiveThreshold,
+    settings: AdaptiveSettings,
+    base: u32,
+    period: Duration,
+    period_start: Instant,
+    period_failures: u32,
+    max_periods: u64,
+}
+
+impl AdaptiveTracker {
+    fn new(config: &CircuitBreakerConfig) -> Self {
+        let period = config.failure_window.max(Duration::from_millis(1));
+        let max_periods = u64::try_from(
+            config
+                .adaptive
+                .window
+                .as_nanos()
+                .div_ceil(period.as_nanos())
+                .max(1),
+        )
+        .unwrap_or(MAX_ADAPTIVE_PERIODS)
+        .min(MAX_ADAPTIVE_PERIODS);
+        Self {
+            threshold: AdaptiveThreshold::with_settings(
+                config.failure_threshold,
+                config.adaptive.window,
+                (adaptive_floor(config), config.adaptive.max_threshold),
+                config.adaptive.sigma,
+                config.adaptive.min_samples,
+                usize::try_from(max_periods.saturating_add(1)).unwrap_or(usize::MAX),
+            ),
+            settings: config.adaptive.clone(),
+            base: config.failure_threshold,
+            period,
+            period_start: Instant::now(),
+            period_failures: 0,
+            max_periods,
+        }
+    }
+
+    fn built_from(&self, config: &CircuitBreakerConfig) -> bool {
+        self.settings == config.adaptive
+            && self.base == config.failure_threshold
+            && self.period == config.failure_window.max(Duration::from_millis(1))
+    }
+
+    fn roll(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.period_start);
+        if elapsed < self.period {
+            return;
+        }
+        let periods =
+            u64::try_from(elapsed.as_nanos() / self.period.as_nanos()).unwrap_or(u64::MAX);
+        self.threshold.record_failures(self.period_failures);
+        for _ in 0..(periods - 1).min(self.max_periods) {
+            self.threshold.record_failures(0);
+        }
+        self.period_failures = 0;
+        let into_period = Duration::from_nanos(
+            u64::try_from(elapsed.as_nanos() % self.period.as_nanos()).unwrap_or(0),
+        );
+        self.period_start = now - into_period;
+    }
+
+    fn note_failure(&mut self, now: Instant) -> u32 {
+        self.roll(now);
+        self.period_failures = self.period_failures.saturating_add(1);
+        self.threshold.compute_threshold()
+    }
+
+    fn stats(&mut self, now: Instant) -> AdaptiveStats {
+        self.roll(now);
+        self.threshold.get_stats()
+    }
+}
+
+fn adaptive_floor(config: &CircuitBreakerConfig) -> u32 {
+    match config.adaptive.min_threshold {
+        0 => config.failure_threshold,
+        n => n,
+    }
+}
+
+fn failure_counter_cap(config: &CircuitBreakerConfig) -> usize {
+    let highest = if config.adaptive_enabled {
+        config.failure_threshold.max(config.adaptive.max_threshold)
+    } else {
+        config.failure_threshold
+    };
+    (highest as usize).max(DEFAULT_MAX_EVENTS)
+}
+
 struct CircuitBreakerInner {
-    /// Node this circuit protects
     node_id: String,
-
-    /// Current state (atomic u8)
     state: AtomicU8,
-
-    /// Failure counter (rolling window)
     failure_counter: SlidingWindowCounter,
-
-    /// Success counter (for half-open validation)
     success_counter: AtomicU32,
-
-    /// Time when circuit opened (nanos since start)
     opened_at: AtomicU64,
-
-    /// Start time for relative timestamps
     start_time: Instant,
-
-    /// Number of active probes in half-open
     active_probes: AtomicU32,
-
-    /// Last error message
     last_error: RwLock<Option<String>>,
-
-    /// Configuration
     config: RwLock<CircuitBreakerConfig>,
-
-    /// Event listeners
     listeners: RwLock<Vec<Arc<dyn CircuitBreakerListener>>>,
-
-    /// Transition history (limited size)
     history: RwLock<Vec<super::state::StateTransition>>,
-
-    /// Total times circuit opened
     open_count: AtomicU64,
-
-    /// Total failures recorded
     total_failures: AtomicU64,
-
-    /// Total successes recorded
     total_successes: AtomicU64,
+    fast_fails: AtomicU64,
+    adaptive: Mutex<Option<AdaptiveTracker>>,
 }
 
 impl CircuitBreakerInner {
@@ -274,8 +328,6 @@ impl CircuitBreakerInner {
         }
     }
 
-    /// Move an open circuit to half-open, once: `false` when another caller
-    /// already did, or the circuit is no longer open.
     fn open_to_half_open(&self) -> bool {
         if self
             .state
@@ -298,7 +350,6 @@ impl CircuitBreakerInner {
         true
     }
 
-    /// Claim one of the half-open circuit's probe slots.
     fn claim_probe(self: &Arc<Self>) -> Option<ProbePermit> {
         let max = self.config.read().half_open_max_probes;
         let mut active = self.active_probes.load(Ordering::SeqCst);
@@ -351,24 +402,18 @@ impl CircuitBreakerInner {
         self.total_successes.fetch_add(1, Ordering::SeqCst);
 
         match self.get_state() {
-            CircuitState::Closed => {
-                // Success in closed state - could reset failure counter
-                // (optional behavior, we keep failures for window duration)
-            }
+            CircuitState::Closed => {}
             CircuitState::HalfOpen => {
-                let config = self.config.read();
+                let threshold = self.config.read().half_open_success_threshold;
                 let count = self.success_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                if count >= config.half_open_success_threshold {
-                    drop(config);
+                if count >= threshold {
                     self.transition_to_closed(TransitionReason::ProbeSucceeded {
                         success_count: count,
-                        threshold: count,
+                        threshold,
                     });
                 }
             }
-            CircuitState::Open => {
-                // Should not happen - requests blocked in open state
-            }
+            CircuitState::Open => {}
         }
     }
 
@@ -379,13 +424,11 @@ impl CircuitBreakerInner {
         match self.get_state() {
             CircuitState::Closed => {
                 let count = self.failure_counter.increment();
-                let config = self.config.read();
-                let threshold = config.failure_threshold;
+                let threshold = self.trip_threshold_on_failure();
 
                 self.notify_failure_recorded(error, count);
 
                 if count >= threshold {
-                    drop(config);
                     self.transition_to_open(TransitionReason::FailureThresholdExceeded {
                         failure_count: count,
                         threshold,
@@ -393,23 +436,35 @@ impl CircuitBreakerInner {
                 }
             }
             CircuitState::HalfOpen => {
-                // Any failure in half-open goes back to open
                 self.transition_to_open(TransitionReason::ProbeFailed {
                     error: error.to_string(),
                 });
             }
             CircuitState::Open => {
-                // Already open, just update timestamp
                 self.opened_at.store(self.now_nanos(), Ordering::SeqCst);
             }
         }
+    }
+
+    fn trip_threshold_on_failure(&self) -> u32 {
+        if let Some(tracker) = self.adaptive.lock().as_mut() {
+            return tracker.note_failure(Instant::now()).max(1);
+        }
+        self.config.read().failure_threshold
+    }
+
+    fn trip_threshold(&self) -> u32 {
+        if let Some(tracker) = self.adaptive.lock().as_mut() {
+            tracker.roll(Instant::now());
+            return tracker.threshold.compute_threshold().max(1);
+        }
+        self.config.read().failure_threshold
     }
 
     fn record_transition(&self, from: CircuitState, to: CircuitState, reason: TransitionReason) {
         let transition = super::state::StateTransition::new(from, to, reason);
         let mut history = self.history.write();
         history.push(transition);
-        // Keep last 100 transitions
         if history.len() > 100 {
             history.remove(0);
         }
@@ -435,7 +490,6 @@ impl CircuitBreakerInner {
     }
 
     fn notify_closed(&self, reason: TransitionReason) {
-        // Calculate recovery time from when circuit was opened
         let opened_at = self.opened_at.load(Ordering::SeqCst);
         let recovery_nanos = self.now_nanos().saturating_sub(opened_at);
 
@@ -474,9 +528,6 @@ impl CircuitBreakerInner {
 }
 
 /// Circuit Breaker
-///
-/// Protects against cascading failures by tracking errors and temporarily
-/// blocking requests to unhealthy nodes.
 #[derive(Clone)]
 pub struct CircuitBreaker {
     inner: Arc<CircuitBreakerInner>,
@@ -486,11 +537,17 @@ impl CircuitBreaker {
     /// Create a new circuit breaker
     pub fn new(node_id: impl Into<String>, config: CircuitBreakerConfig) -> Self {
         let failure_window = config.failure_window;
+        let adaptive = config
+            .adaptive_enabled
+            .then(|| AdaptiveTracker::new(&config));
         Self {
             inner: Arc::new(CircuitBreakerInner {
                 node_id: node_id.into(),
                 state: AtomicU8::new(CircuitState::Closed as u8),
-                failure_counter: SlidingWindowCounter::new(failure_window),
+                failure_counter: SlidingWindowCounter::with_max_events(
+                    failure_window,
+                    failure_counter_cap(&config),
+                ),
                 success_counter: AtomicU32::new(0),
                 opened_at: AtomicU64::new(0),
                 start_time: Instant::now(),
@@ -502,6 +559,8 @@ impl CircuitBreaker {
                 open_count: AtomicU64::new(0),
                 total_failures: AtomicU64::new(0),
                 total_successes: AtomicU64::new(0),
+                fast_fails: AtomicU64::new(0),
+                adaptive: Mutex::new(adaptive),
             }),
         }
     }
@@ -516,45 +575,34 @@ impl CircuitBreaker {
         self.inner.get_state()
     }
 
-    /// Admit one request whose outcome the caller records itself (with
-    /// [`CircuitBreaker::record_success`] / [`CircuitBreaker::record_failure`]):
-    /// the data path's check. A closed circuit admits it; an open one refuses
-    /// it until `cooldown` has passed since it opened, then turns half-open;
-    /// a half-open one admits up to `half_open_max_probes` requests at once,
-    /// each holding a [`ProbePermit`] until it is done, and refuses the rest.
-    /// `success_threshold` successes close it, a failure opens it again.
+    /// Admit one request whose outcome the caller records itself.
     pub fn admit(&self) -> Admission {
         match self.inner.get_state() {
             CircuitState::Closed => return Admission::Allowed,
             CircuitState::Open => {
                 if !self.inner.should_try_half_open() {
-                    return Admission::Rejected {
-                        retry_after: self.inner.time_until_half_open(),
-                    };
+                    return self.fast_fail(self.inner.time_until_half_open());
                 }
-                // Whoever wins the transition, the circuit is now half-open
-                // (or was closed again by a concurrent success).
                 self.inner.open_to_half_open();
             }
             CircuitState::HalfOpen => {}
         }
         match self.inner.get_state() {
             CircuitState::Closed => Admission::Allowed,
-            CircuitState::Open => Admission::Rejected {
-                retry_after: self.inner.time_until_half_open(),
-            },
+            CircuitState::Open => self.fast_fail(self.inner.time_until_half_open()),
             CircuitState::HalfOpen => match self.inner.claim_probe() {
                 Some(permit) => Admission::Probe(permit),
-                None => Admission::Rejected {
-                    retry_after: HALF_OPEN_RETRY_AFTER,
-                },
+                None => self.fast_fail(HALF_OPEN_RETRY_AFTER),
             },
         }
     }
 
-    /// Whether [`CircuitBreaker::admit`] would admit a request now (without
-    /// changing the state or claiming a probe): routing uses it to prefer
-    /// other nodes over one that would only fast-fail.
+    fn fast_fail(&self, retry_after: Duration) -> Admission {
+        self.inner.fast_fails.fetch_add(1, Ordering::Relaxed);
+        Admission::Rejected { retry_after }
+    }
+
+    /// Whether [`CircuitBreaker::admit`] would admit a request now.
     pub fn admits_now(&self) -> bool {
         match self.inner.get_state() {
             CircuitState::Closed => true,
@@ -592,12 +640,12 @@ impl CircuitBreaker {
         }
     }
 
-    /// Record a success (called internally by RequestGuard)
+    /// Record a success
     pub fn record_success(&self) {
         self.inner.record_success_internal();
     }
 
-    /// Record a failure directly (bypassing guard pattern)
+    /// Record a failure directly
     pub fn record_failure_direct(&self) {
         self.inner.record_failure_internal("direct failure");
     }
@@ -630,9 +678,60 @@ impl CircuitBreaker {
         self.inner.transition_to_closed(TransitionReason::Reset);
     }
 
-    /// Update configuration
+    /// Update configuration live (SIGHUP).
     pub fn update_config(&self, config: CircuitBreakerConfig) {
+        self.inner
+            .failure_counter
+            .reconfigure(config.failure_window, failure_counter_cap(&config));
+        {
+            let mut adaptive = self.inner.adaptive.lock();
+            match (&*adaptive, config.adaptive_enabled) {
+                (Some(t), true) if t.built_from(&config) => {}
+                (_, true) => *adaptive = Some(AdaptiveTracker::new(&config)),
+                (_, false) => *adaptive = None,
+            }
+        }
         *self.inner.config.write() = config;
+    }
+
+    /// Whether a backend error with `sqlstate` counts as a failure of this
+    /// node (`trip_on_sqlstates`).
+    pub fn trips_on(&self, sqlstate: &str) -> bool {
+        self.inner
+            .config
+            .read()
+            .trip_on_sqlstates
+            .contains(sqlstate)
+    }
+
+    /// Requests refused while open, or with every probe slot taken.
+    pub fn fast_fail_count(&self) -> u64 {
+        self.inner.fast_fails.load(Ordering::Relaxed)
+    }
+
+    /// Probes in flight (half-open).
+    pub fn active_probes(&self) -> u32 {
+        self.inner.active_probes.load(Ordering::SeqCst)
+    }
+
+    /// Successful probes since the circuit turned half-open.
+    pub fn half_open_successes(&self) -> u32 {
+        self.inner.success_counter.load(Ordering::SeqCst)
+    }
+
+    /// The failure threshold in force.
+    pub fn trip_threshold(&self) -> u32 {
+        self.inner.trip_threshold()
+    }
+
+    /// The adaptive threshold's statistics (`None` without
+    /// `adaptive_enabled`).
+    pub fn adaptive_stats(&self) -> Option<AdaptiveStats> {
+        self.inner
+            .adaptive
+            .lock()
+            .as_mut()
+            .map(|t| t.stats(Instant::now()))
     }
 
     /// Get current configuration
@@ -734,11 +833,6 @@ mod tests {
         assert_eq!(breaker.get_state(), CircuitState::Open);
     }
 
-    /// The data path's admission (`admit`): an open circuit refuses until its
-    /// cooldown has passed, then turns half-open and admits a bounded number
-    /// of probes; their successes close it. Before this, the daemon only read
-    /// the state, which never left Open: one burst of failures fast-failed a
-    /// node until restart.
     #[test]
     fn admit_half_opens_after_the_cooldown_and_bounds_its_probes() {
         let config = CircuitBreakerConfig {
@@ -756,7 +850,7 @@ mod tests {
         assert!(matches!(breaker.admit(), Admission::Rejected { .. }));
 
         std::thread::sleep(Duration::from_millis(60));
-        assert!(breaker.admits_now(), "ready to probe");
+        assert!(breaker.admits_now());
         let Admission::Probe(first) = breaker.admit() else {
             panic!("a probe after the cooldown");
         };
@@ -764,11 +858,7 @@ mod tests {
         let Admission::Probe(second) = breaker.admit() else {
             panic!("a second probe");
         };
-        assert!(
-            matches!(breaker.admit(), Admission::Rejected { .. }),
-            "probe slots are bounded"
-        );
-        // An abandoned probe frees its slot without counting as a failure.
+        assert!(matches!(breaker.admit(), Admission::Rejected { .. }));
         drop(second);
         assert_eq!(breaker.get_state(), CircuitState::HalfOpen);
         let Admission::Probe(third) = breaker.admit() else {
@@ -781,7 +871,6 @@ mod tests {
         assert_eq!(breaker.get_state(), CircuitState::Closed);
         assert!(matches!(breaker.admit(), Admission::Allowed));
 
-        // A failed probe opens it again, for another cooldown.
         breaker.record_failure("down again");
         std::thread::sleep(Duration::from_millis(60));
         let Admission::Probe(probe) = breaker.admit() else {
@@ -791,6 +880,143 @@ mod tests {
         drop(probe);
         assert_eq!(breaker.get_state(), CircuitState::Open);
         assert!(matches!(breaker.admit(), Admission::Rejected { .. }));
+    }
+
+    #[test]
+    fn failures_count_in_a_sliding_window_and_successes_do_not_reset_it() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 3,
+            failure_window: Duration::from_millis(80),
+            ..CircuitBreakerConfig::default()
+        };
+        let breaker = CircuitBreaker::new("n", config);
+        breaker.record_failure("a");
+        breaker.record_success();
+        breaker.record_failure("b");
+        breaker.record_success();
+        assert_eq!(breaker.failure_count(), 2);
+        breaker.record_failure("c");
+        assert_eq!(breaker.get_state(), CircuitState::Open);
+
+        let breaker = CircuitBreaker::new(
+            "m",
+            CircuitBreakerConfig {
+                failure_threshold: 3,
+                failure_window: Duration::from_millis(80),
+                ..CircuitBreakerConfig::default()
+            },
+        );
+        breaker.record_failure("a");
+        breaker.record_failure("b");
+        std::thread::sleep(Duration::from_millis(100));
+        breaker.record_failure("c");
+        assert_eq!(breaker.failure_count(), 1);
+        assert_eq!(breaker.get_state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn closes_after_success_threshold_successes() {
+        let breaker = CircuitBreaker::new(
+            "n",
+            CircuitBreakerConfig {
+                failure_threshold: 1,
+                cooldown: Duration::from_millis(20),
+                half_open_success_threshold: 3,
+                half_open_max_probes: 1,
+                ..CircuitBreakerConfig::default()
+            },
+        );
+        breaker.record_failure("down");
+        assert!(matches!(breaker.admit(), Admission::Rejected { .. }));
+        assert_eq!(breaker.fast_fail_count(), 1);
+        std::thread::sleep(Duration::from_millis(30));
+        for i in 1..=3 {
+            let Admission::Probe(probe) = breaker.admit() else {
+                panic!("probe {i}");
+            };
+            assert_eq!(breaker.active_probes(), 1);
+            breaker.record_success();
+            drop(probe);
+            let expected = if i < 3 {
+                CircuitState::HalfOpen
+            } else {
+                CircuitState::Closed
+            };
+            assert_eq!(breaker.get_state(), expected);
+        }
+        assert_eq!(breaker.open_count(), 1);
+    }
+
+    #[test]
+    fn the_adaptive_threshold_trips_above_the_learned_level() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 5,
+            failure_window: Duration::from_secs(1),
+            adaptive_enabled: true,
+            adaptive: AdaptiveSettings {
+                window: Duration::from_secs(3600),
+                min_threshold: 0,
+                max_threshold: 50,
+                sigma: 3.0,
+                min_samples: 4,
+            },
+            ..CircuitBreakerConfig::default()
+        };
+        let end_period = |b: &CircuitBreaker| {
+            b.inner.failure_counter.reset();
+            let mut adaptive = b.inner.adaptive.lock();
+            let t = adaptive.as_mut().unwrap();
+            t.period_start = t.period_start.checked_sub(t.period).unwrap();
+        };
+        let noisy = CircuitBreaker::new("noisy", config.clone());
+        assert_eq!(noisy.trip_threshold(), 5);
+        for n in [0, 4, 0, 4] {
+            for _ in 0..n {
+                noisy.record_failure("noise");
+            }
+            assert_eq!(noisy.get_state(), CircuitState::Closed);
+            end_period(&noisy);
+        }
+        assert_eq!(noisy.trip_threshold(), 9);
+        let stats = noisy.adaptive_stats().unwrap();
+        assert_eq!(stats.sample_count, 4);
+        for _ in 0..8 {
+            noisy.record_failure("burst");
+        }
+        assert_eq!(noisy.get_state(), CircuitState::Closed);
+        noisy.record_failure("burst");
+        assert_eq!(noisy.get_state(), CircuitState::Open);
+
+        let quiet = CircuitBreaker::new("quiet", config.clone());
+        for _ in 0..4 {
+            end_period(&quiet);
+            assert_eq!(quiet.trip_threshold(), 5);
+        }
+        assert_eq!(quiet.adaptive_stats().unwrap().sample_count, 4);
+        quiet.update_config(CircuitBreakerConfig {
+            adaptive_enabled: false,
+            failure_threshold: 2,
+            ..config
+        });
+        assert!(quiet.adaptive_stats().is_none());
+        assert_eq!(quiet.trip_threshold(), 2);
+    }
+
+    #[test]
+    fn a_high_threshold_is_reachable() {
+        let breaker = CircuitBreaker::new(
+            "n",
+            CircuitBreakerConfig {
+                failure_threshold: 1500,
+                ..CircuitBreakerConfig::default()
+            },
+        );
+        for _ in 0..1499 {
+            breaker.record_failure("x");
+        }
+        assert_eq!(breaker.get_state(), CircuitState::Closed);
+        breaker.record_failure("x");
+        assert_eq!(breaker.get_state(), CircuitState::Open);
     }
 
     #[test]

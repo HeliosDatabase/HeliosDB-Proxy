@@ -240,6 +240,41 @@ fn read_record(r: &mut BufReader<File>) -> io::Result<Option<TransactionJournalE
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
+#[cfg(unix)]
+fn ensure_journal_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn ensure_journal_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+fn open_segment_append(path: &Path, create: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    if create {
+        opts.create(true);
+    }
+    opts.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 impl SegmentStore {
     /// Open (creating the directory) and recover the newest transactions,
     /// bounded by `max_txs` / `max_bytes` (the journal's committed caps).
@@ -248,7 +283,7 @@ impl SegmentStore {
         max_txs: usize,
         max_bytes: usize,
     ) -> io::Result<(Self, Recovered)> {
-        fs::create_dir_all(&cfg.dir)?;
+        ensure_journal_dir(&cfg.dir)?;
         let mut rec = Recovered::default();
         let segments = list_segments(&cfg.dir)?;
         rec.segments = segments.len();
@@ -393,14 +428,14 @@ struct Writer {
 
 impl Writer {
     fn open(cfg: StoreConfig) -> io::Result<Self> {
-        fs::create_dir_all(&cfg.dir)?;
+        ensure_journal_dir(&cfg.dir)?;
         let segments = list_segments(&cfg.dir)?;
         // Continue the newest segment when it has room; else start a new one
         // named after the next sequence (unknown here: use high+1 of the
         // file names, refined on the first append).
         if let Some((_, path, len)) = segments.last() {
             if *len < cfg.segment_bytes {
-                let file = OpenOptions::new().append(true).open(path)?;
+                let file = open_segment_append(path, false)?;
                 return Ok(Self {
                     cfg,
                     file,
@@ -411,7 +446,7 @@ impl Writer {
         }
         let next = segments.last().map(|(s, _, _)| s + 1).unwrap_or(1);
         let path = segment_path(&cfg.dir, next);
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = open_segment_append(&path, true)?;
         Ok(Self {
             cfg,
             file,
@@ -423,7 +458,7 @@ impl Writer {
     fn rotate(&mut self, first_seq: u64) -> io::Result<()> {
         self.file.sync_all()?;
         let path = segment_path(&self.cfg.dir, first_seq);
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = open_segment_append(&path, true)?;
         self.file = file;
         self.path = path;
         self.len = 0;
@@ -617,7 +652,7 @@ mod tests {
     /// an explicit error and left untouched, never truncated as corrupt.
     #[test]
     fn legacy_format_segment_is_refused_not_truncated() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let path = segment_path(dir.path(), 1);
         let payload = b"not a postcard record";
         let mut rec = Vec::new();
@@ -650,7 +685,7 @@ mod tests {
     /// policy's interval.
     #[test]
     fn shutdown_flush_through_the_journal_writes_accepted_records() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let mut slow = cfg(dir.path());
         slow.fsync = JournalFsync::Interval;
         slow.fsync_interval = Duration::from_secs(3600);
@@ -676,7 +711,7 @@ mod tests {
 
     #[test]
     fn records_round_trip_through_a_segment() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let (store, rec) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
         assert_eq!(rec.records_read, 0);
         let sink = store.spawn_writer().unwrap();
@@ -725,7 +760,7 @@ mod tests {
 
     #[test]
     fn recovery_keeps_only_the_newest_within_caps() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let (store, _) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
         let sink = store.spawn_writer().unwrap();
         for i in 1..=10 {
@@ -746,7 +781,7 @@ mod tests {
 
     #[test]
     fn torn_tail_is_truncated_and_earlier_records_survive() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let (store, _) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
         let sink = store.spawn_writer().unwrap();
         for i in 1..=3 {
@@ -787,7 +822,7 @@ mod tests {
 
     #[test]
     fn segments_rotate_and_retention_retires_the_oldest() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let mut c = cfg(dir.path());
         c.segment_bytes = 400; // a few records per segment
         c.retain_bytes = 1200;
@@ -825,7 +860,7 @@ mod tests {
 
     #[test]
     fn full_queue_drops_and_counts_instead_of_blocking() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let mut c = cfg(dir.path());
         c.queue = 1;
         // Never spawn the writer: the queue holds one record, the next drops.
@@ -839,5 +874,33 @@ mod tests {
         assert!(sink.append(&Arc::new(tx(1, "a"))));
         assert!(!sink.append(&Arc::new(tx(2, "b"))));
         assert_eq!(sink.dropped(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_directory_and_segments_enforce_private_unix_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_tmp::tempdir();
+        let jdir = dir.path().join("nested").join("journal");
+        let mut c = cfg(&jdir);
+        c.segment_bytes = 300;
+        let (store, _) = SegmentStore::open(c, 1000, usize::MAX).unwrap();
+        let dir_mode = fs::metadata(&jdir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let sink = store.spawn_writer().unwrap();
+        for i in 1..=12 {
+            assert!(sink.append(&Arc::new(tx(i, "insert into t values (1)"))));
+        }
+        sink.flush();
+        drop(sink);
+
+        let segments = list_segments(&jdir).unwrap();
+        assert!(segments.len() >= 2);
+        for (_, seg_path, _) in segments {
+            let mode = fs::metadata(&seg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "segment {} mode", seg_path.display());
+        }
     }
 }

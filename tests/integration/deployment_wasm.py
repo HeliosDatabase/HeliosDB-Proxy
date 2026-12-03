@@ -15,7 +15,6 @@ import json
 import pathlib
 import subprocess
 import sys
-import tempfile
 import urllib.request
 
 sys.dont_write_bytecode = True
@@ -93,8 +92,7 @@ def scenario(binary, action, enabled=True):
     rewritten = "INSERT INTO fixture VALUES (20)"
     reason = "deployment-wasm-fixture-blocked"
     try:
-        with tempfile.TemporaryDirectory(prefix="proxy-wasm-") as directory:
-            directory = pathlib.Path(directory)
+        with wire.private_tempdir() as directory:
             plugin_dir = directory / "plugins"
             plugin_dir.mkdir()
             wasm = wasm_plugin(action, rewritten if action == "rewrite" else reason)

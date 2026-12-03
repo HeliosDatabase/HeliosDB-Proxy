@@ -26,7 +26,7 @@ def main():
     ap.add_argument("--output", required=True, type=Path)
     args = ap.parse_args()
     out, binary = args.output.resolve(), args.binary.resolve()
-    out.mkdir(parents=True, exist_ok=False)
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
     name = "proxy-edge-flush-" + secrets.token_hex(12)
     pg, px, admin = h.port(), h.port(), h.port()
     owned = proxy = None

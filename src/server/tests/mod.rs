@@ -12,15 +12,23 @@ fn test_config() -> ProxyConfig {
 }
 
 // ---- single-pass statement facts ----
+#[cfg(feature = "auth-proxy")]
+mod auth_proxy;
+mod batch_insert;
+mod causal_lsn_and_guc_mux;
 mod commit_flush;
 mod ext_set;
 mod mcp_memory;
 mod node_overrides;
+mod pg_compat_matrix;
 mod prepared_commit_flush;
 mod read_offload;
+mod scripted_pg;
+mod stage6_wire;
 mod startup_terminal;
 mod startup_wait;
 mod stmt_facts;
+mod switchover;
 mod tls_reload;
 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
 mod volatile_scan;
@@ -289,6 +297,9 @@ fn make_test_session_mode(tr_mode: crate::config::TrMode) -> Arc<ClientSession> 
         startup_slot: parking_lot::Mutex::new(None),
         tenant: std::sync::OnceLock::new(),
         startup_tenant_slot: parking_lot::Mutex::new(None),
+        tenant_client_slot: parking_lot::Mutex::new(None),
+        #[cfg(feature = "auth-proxy")]
+        auth_identity: std::sync::OnceLock::new(),
         #[cfg(feature = "pool-modes")]
         stale_lease: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "pool-modes")]
@@ -301,6 +312,19 @@ fn make_test_session_mode(tr_mode: crate::config::TrMode) -> Arc<ClientSession> 
         tenant_charge: std::sync::OnceLock::new(),
         cancel_key: std::sync::OnceLock::new(),
         drain_waker: parking_lot::Mutex::new(None),
+        batch_eligible: std::sync::atomic::AtomicBool::new(false),
+        required_min_lsn: std::sync::atomic::AtomicU64::new(0),
+        explicit_min_lsn: std::sync::atomic::AtomicBool::new(false),
+        query_min_lsn: std::sync::atomic::AtomicU64::new(0),
+        guc_snapshot: parking_lot::Mutex::new(Default::default()),
+        cockroach_backend: std::sync::atomic::AtomicBool::new(false),
+        startup_serializable: std::sync::atomic::AtomicBool::new(false),
+        startup_snapshot_sensitive: std::sync::atomic::AtomicBool::new(false),
+        database_switched: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+        response_error_code: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(feature = "query-analytics")]
+        response_rows: std::sync::atomic::AtomicU64::new(0),
     })
 }
 
@@ -412,7 +436,7 @@ async fn test_apply_authenticate_hook_no_plugin_manager_defers() {
     params.insert("user".to_string(), "alice".to_string());
     params.insert("database".to_string(), "app".to_string());
 
-    let result = ProxyServer::apply_authenticate_hook(&params, &session, &server.state).await;
+    let result = ProxyServer::apply_authenticate_hook(&params, None, &session, &server.state).await;
     assert!(result.is_ok());
 
     // No plugin → no identity stored.
@@ -534,13 +558,22 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         cancel_map: Arc::new(DashMap::new()),
         cancel_order: Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
         tls_acceptor: arc_swap::ArcSwapOption::from(None),
+        backend_tls_config: arc_swap::ArcSwap::from(crate::backend::tls::default_client_config()),
         auth_file: None,
+        #[cfg(feature = "auth-proxy")]
+        auth_gateway: None,
         mirror: None,
         cutover: Arc::new(ArcSwap::from_pointee(None)),
         offload_refusals: OffloadRefusals::default(),
         primary_tracker: Arc::new(PrimaryTracker::new_standalone()),
         authoritative_topology: false,
         routing: Arc::new(crate::routing_snapshot::RoutingView::new(false)),
+        switchover: super::switchover::Switchover::from_config(
+            &crate::config::SwitchoverToml::default(),
+            &crate::metrics_hist::default_latency_buckets_ms(),
+        ),
+        batcher: None,
+        latest_primary_lsn: Arc::new(AtomicU64::new(0)),
         gateway_pools: Arc::new(crate::gateway_pool::GatewayPools::new(1)),
         node_slots: Arc::new(crate::node_slots::NodeSlots::default()),
         latency_gate: Default::default(),
@@ -602,12 +635,15 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         )),
         #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
         heliosdb_backend: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+        cache_deps: None,
     });
 
     let mut params = HashMap::new();
     params.insert("user".to_string(), "alice".to_string());
 
-    let result = ProxyServer::apply_authenticate_hook(&params, &session, &augmented_state).await;
+    let result =
+        ProxyServer::apply_authenticate_hook(&params, None, &session, &augmented_state).await;
     assert!(result.is_ok());
     let ident = session.plugin_identity.read().await;
     assert!(ident.is_none());
@@ -731,6 +767,13 @@ mod routing_hints;
 
 #[cfg(feature = "rate-limiting")]
 mod rate_limiting;
+
+#[cfg(all(
+    feature = "rate-limiting",
+    feature = "circuit-breaker",
+    feature = "query-analytics"
+))]
+mod policy_wire;
 
 /// Run `sql` through `forward_simple_query` for `session`, which has no
 /// backend connection, and return what the client received. The request
@@ -900,6 +943,8 @@ async fn capture_excludes_async_frames_from_cacheable() {
                 response_timeout: None,
                 observation_bytes: usize::MAX,
                 hold_bytes: 0,
+                #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+                note_errors: false,
             },
             usize::MAX,
             &metrics,
@@ -1019,6 +1064,8 @@ async fn capture_stops_and_frees_buffer_past_byte_cap() {
                 response_timeout: None,
                 observation_bytes: usize::MAX,
                 hold_bytes: 0,
+                #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+                note_errors: false,
             },
             CAP,
             &metrics,
@@ -1660,7 +1707,7 @@ async fn handle_client_enables_the_configured_tcp_keepalive() {
 /// while the rest of the reload applies.
 #[tokio::test]
 async fn a_sighup_keeps_the_running_client_tcp_keepalive() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_tmp::tempdir();
     let path = dir.path().join("proxy.toml");
     let nodes = "[[nodes]]\nhost = \"db\"\nport = 5432\nrole = \"primary\"\n";
     std::fs::write(

@@ -117,7 +117,7 @@ over `down`.
 ```bash
 pgrep -x heliosdb-proxy && echo "still running" || echo "stopped"
 curl -sf http://localhost:9090/health || echo "admin port closed"
-ss -tnlp | grep -E ':6432|:9090'    # Linux: confirm no listeners
+ss -tnlp | grep -E ':5432|:9090'    # Linux: confirm no listeners
 ```
 
 ## Pitfalls

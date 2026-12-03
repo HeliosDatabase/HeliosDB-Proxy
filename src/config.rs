@@ -167,6 +167,18 @@ pub struct PoolModeConfig {
     /// user functions.
     #[serde(default)]
     pub skip_clean_reset: bool,
+    /// Transaction / Statement pooling GUC & RLS context multiplexing (`D2`):
+    /// when `true`, session-level `SET` / `RESET` statements (including
+    /// `SET TIME ZONE`, `SET search_path`, `SET application_name`,
+    /// `SET statement_timeout`, and custom two-part RLS GUCs like
+    /// `SET app.tenant_id = '42'`) are tracked on the client session, matched
+    /// by 256-bit SHA-256 digest on pool checkout (0 extra RTTs on hit), and
+    /// cleanly reset/replayed on mismatched checkouts without pinning the
+    /// backend connection. Defaults to `false` so standard PgBouncer-compatible
+    /// transaction pooling discards session GUCs between transactions unless
+    /// explicitly enabled.
+    #[serde(default)]
+    pub multiplex_session_settings: bool,
 }
 
 fn default_pool_mode_max_size() -> u32 {
@@ -209,6 +221,7 @@ impl Default for PoolModeConfig {
             reset_query: default_reset_query(),
             prepared_statement_mode: default_prepared_statement_mode(),
             skip_clean_reset: false,
+            multiplex_session_settings: false,
         }
     }
 }
@@ -499,6 +512,178 @@ pub struct ProxyConfig {
     /// (`admin_address`, `admin_token`, `admin_allow_insecure`).
     #[serde(default)]
     pub admin: AdminToml,
+    /// The switchover hold gate (`POST /api/switchover`, a migration
+    /// cutover's `hold_ms`, `[auto_promote]`, and the opt-in hold on leader
+    /// loss) plus reconnect wait backoffs. Every key defaults to keep an
+    /// absent `[switchover]` unchanged.
+    #[serde(default)]
+    pub switchover: SwitchoverToml,
+    /// Tenant-safe autocommit `INSERT` coalescing (`[batch]`): opt-in, per table.
+    #[serde(default)]
+    pub batch: BatchToml,
+}
+
+/// `[switchover]` — the switchover hold gate and the reconnect waits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SwitchoverToml {
+    /// Longest a hold lasts, whatever started it: past it the hold ends and
+    /// every held request goes on, so a forgotten hold cannot stall writes.
+    /// Must be >= 1.
+    pub max_hold_ms: u64,
+    /// Most requests held at once; the next one is refused with SQLSTATE
+    /// 53400. Must be >= 1.
+    pub max_held_requests: usize,
+    /// Hold reads too (outside transactions), not only statements that may
+    /// write.
+    pub hold_reads: bool,
+    /// Begin a hold when the routing view loses its write leader; it ends
+    /// when a leader is back (or at `max_hold_ms`).
+    pub auto_hold_on_leader_loss: bool,
+    /// After a hold ends, and after a routing change wakes a session that
+    /// waits for a write target, each one waits a random `0..=release_jitter_ms`
+    /// milliseconds before going on so sessions do not stampede in lockstep.
+    /// `0` = no jitter.
+    pub release_jitter_ms: u64,
+    /// First backoff of a wait for a write target, a startup node, or a
+    /// backend at its `max_connections` (full-jitter exponential backoff,
+    /// doubling per attempt). Must be >= 1.
+    pub reconnect_backoff_base_ms: u64,
+    /// Largest backoff of those waits. Must be >= `reconnect_backoff_base_ms`.
+    pub reconnect_backoff_cap_ms: u64,
+    /// Pause before transaction replay dials its replacement again. Must be >= 1.
+    pub standby_redial_ms: u64,
+}
+
+impl Default for SwitchoverToml {
+    fn default() -> Self {
+        Self {
+            max_hold_ms: 5_000,
+            max_held_requests: 10_000,
+            hold_reads: false,
+            auto_hold_on_leader_loss: false,
+            release_jitter_ms: 100,
+            reconnect_backoff_base_ms: 100,
+            reconnect_backoff_cap_ms: 2_000,
+            standby_redial_ms: 100,
+        }
+    }
+}
+
+impl SwitchoverToml {
+    fn validate(&self) -> Result<()> {
+        let max_ms = MAX_LIMIT_SECS * 1000;
+        for (key, value) in [
+            ("max_hold_ms", self.max_hold_ms),
+            ("reconnect_backoff_base_ms", self.reconnect_backoff_base_ms),
+            ("reconnect_backoff_cap_ms", self.reconnect_backoff_cap_ms),
+            ("standby_redial_ms", self.standby_redial_ms),
+        ] {
+            if value == 0 || value > max_ms {
+                return Err(ProxyError::Config(format!(
+                    "switchover.{key} must be between 1 and {max_ms}"
+                )));
+            }
+        }
+        if self.release_jitter_ms > max_ms {
+            return Err(ProxyError::Config(format!(
+                "switchover.release_jitter_ms must be at most {max_ms}"
+            )));
+        }
+        if self.max_held_requests == 0 {
+            return Err(ProxyError::Config(
+                "switchover.max_held_requests must be >= 1".to_string(),
+            ));
+        }
+        if self.reconnect_backoff_cap_ms < self.reconnect_backoff_base_ms {
+            return Err(ProxyError::Config(
+                "switchover.reconnect_backoff_cap_ms must be >= switchover.reconnect_backoff_base_ms"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `[batch]` — tenant-safe autocommit `INSERT` coalescing (`PX-W05`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BatchToml {
+    /// Coalesce INSERTs. Default `false`.
+    pub enabled: bool,
+    /// Schema-qualified permanent tables whose INSERTs may be coalesced
+    /// (`"public.events"`). Required when enabled.
+    pub tables: Vec<String>,
+    /// Most rows one combined INSERT carries. Must be >= 2.
+    pub max_rows: usize,
+    /// Longest a statement waits for others to join its batch (ms). Must be >= 1.
+    pub max_wait_ms: u64,
+    /// Most bytes of `VALUES` text one combined INSERT carries. Must be >= 1.
+    pub max_bytes: usize,
+}
+
+impl Default for BatchToml {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tables: Vec::new(),
+            max_rows: 1000,
+            max_wait_ms: 2,
+            max_bytes: 1024 * 1024,
+        }
+    }
+}
+
+impl BatchToml {
+    /// The configured tables, parsed.
+    pub fn table_names(&self) -> Result<Vec<crate::batch::TableName>> {
+        self.tables
+            .iter()
+            .map(|t| {
+                crate::batch::TableName::parse(t)
+                    .map_err(|e| ProxyError::Config(format!("batch.tables: {e}")))
+            })
+            .collect()
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.table_names()?;
+        if self.enabled && self.tables.is_empty() {
+            return Err(ProxyError::Config(
+                "batch.enabled = true needs batch.tables: the schema-qualified tables whose \
+                 INSERTs may be coalesced"
+                    .to_string(),
+            ));
+        }
+        if self.max_rows < 2 {
+            return Err(ProxyError::Config(
+                "batch.max_rows must be >= 2".to_string(),
+            ));
+        }
+        if self.max_wait_ms == 0 || self.max_wait_ms > MAX_LIMIT_SECS * 1000 {
+            return Err(ProxyError::Config(format!(
+                "batch.max_wait_ms must be between 1 and {}",
+                MAX_LIMIT_SECS * 1000
+            )));
+        }
+        if self.max_bytes == 0 {
+            return Err(ProxyError::Config(
+                "batch.max_bytes must be >= 1".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve to [`crate::batch::CoalesceConfig`].
+    pub fn to_coalesce_config(&self) -> Result<crate::batch::CoalesceConfig> {
+        Ok(crate::batch::CoalesceConfig {
+            enabled: self.enabled,
+            tables: self.table_names()?,
+            max_rows: self.max_rows,
+            max_wait: Duration::from_millis(self.max_wait_ms),
+            max_bytes: self.max_bytes,
+        })
+    }
 }
 
 /// `[admin]` — admin API tunables.
@@ -823,6 +1008,14 @@ pub struct HttpGatewayConfig {
     /// Optional Bearer token required on requests.
     #[serde(default)]
     pub auth_token: Option<String>,
+    /// Authenticate requests through `[auth]` (`jwt`, `oauth`, `api_key`, or
+    /// `ldap`) instead of a static `auth_token`. Default `false`.
+    #[serde(default)]
+    pub use_proxy_auth: bool,
+    /// Explicit opt-in to bind a non-loopback `listen_address` without
+    /// `auth_token` or `use_proxy_auth` configured. Default `false`.
+    #[serde(default)]
+    pub allow_insecure: bool,
     /// Per-request backend execution timeout, milliseconds. Was a hardcoded
     /// 30 s; must be > 0.
     #[serde(default = "default_gateway_query_timeout_ms")]
@@ -851,6 +1044,20 @@ pub struct HttpGatewayConfig {
     /// >= 1 and <= [`MCP_MAX_RESULT_BYTES_CEILING`].
     #[serde(default = "default_gateway_max_result_bytes")]
     pub max_result_bytes: usize,
+    /// Serve repeated `/sql` reads from the shared `[cache]` result cache
+    /// (needs `[cache] enabled`, and a backend whose writes this proxy sees),
+    /// each response carrying `X-Helios-Cache: hit|miss|bypass`. Default
+    /// `true`; `false` keeps the gateway off the cache.
+    #[serde(default = "default_true_bool")]
+    pub cache_enabled: bool,
+    /// Wrap incoming HTTP connections with the `[tls]` server certificate
+    /// (`[tls] enabled = true`). Default `false`.
+    #[serde(default)]
+    pub use_proxy_tls: bool,
+    /// Enforce `[[hba]]` rules against the HTTP client IP, effective user, and
+    /// target database when `[[hba]]` is configured. Default `true`.
+    #[serde(default = "default_true")]
+    pub enforce_hba: bool,
 }
 
 impl Default for HttpGatewayConfig {
@@ -864,11 +1071,16 @@ impl Default for HttpGatewayConfig {
             backend_password: None,
             backend_database: None,
             auth_token: None,
+            use_proxy_auth: false,
+            allow_insecure: false,
             query_timeout_ms: default_gateway_query_timeout_ms(),
             max_concurrent_requests: default_gateway_max_concurrent_requests(),
             tenant_header: String::new(),
             max_result_rows: default_gateway_max_result_rows(),
             max_result_bytes: default_gateway_max_result_bytes(),
+            cache_enabled: true,
+            use_proxy_tls: false,
+            enforce_hba: true,
         }
     }
 }
@@ -933,6 +1145,15 @@ pub struct McpConfig {
     /// whose token matches none is refused (401).
     #[serde(default)]
     pub principals: Vec<McpPrincipal>,
+    /// Authenticate requests through `[auth]` (`jwt`, `oauth`, `api_key`, or
+    /// `ldap`), setting each request's principal to the verified `user_id` and
+    /// connecting to the backend as the mapped role. Default `false`.
+    #[serde(default)]
+    pub use_proxy_auth: bool,
+    /// Explicit opt-in to bind a non-loopback `listen_address` without
+    /// `auth_token`, `principals`, or `use_proxy_auth` configured. Default `false`.
+    #[serde(default)]
+    pub allow_insecure: bool,
     /// Per-request backend execution timeout, milliseconds. Was a hardcoded
     /// 30 s; must be > 0.
     #[serde(default = "default_gateway_query_timeout_ms")]
@@ -1064,6 +1285,20 @@ pub struct McpConfig {
     /// default `limit` (1..=[`MCP_MEMORY_LIST_MAX_LIMIT_CEILING`]).
     #[serde(default = "default_mcp_memory_list_max_limit")]
     pub memory_list_max_limit: usize,
+    /// Wrap incoming MCP HTTP connections with the `[tls]` server certificate
+    /// (`[tls] enabled = true`). Default `false`.
+    #[serde(default)]
+    pub use_proxy_tls: bool,
+    /// Enforce `[[hba]]` rules against the MCP client IP, effective user, and
+    /// target database when `[[hba]]` is configured. Default `true`.
+    #[serde(default = "default_true")]
+    pub enforce_hba: bool,
+    /// Expose governed AI branch-sandbox tools (`branch_create`, `branch_list`,
+    /// `branch_switch`, `branch_drop`) backed by `[branch]` when permitted by
+    /// the caller's `[[agent_contracts]]` (`allow_branch_tools = true`, or when
+    /// unbound to a contract). Default `false`.
+    #[serde(default)]
+    pub branch_tools_enabled: bool,
 }
 
 /// Upper bound of `[mcp] memory_max_key_bytes` and `memory_max_tag_bytes`
@@ -1457,6 +1692,8 @@ impl Default for McpConfig {
             contract: None,
             auth_token: None,
             principals: Vec::new(),
+            use_proxy_auth: false,
+            allow_insecure: false,
             query_timeout_ms: default_gateway_query_timeout_ms(),
             max_concurrent_requests: default_gateway_max_concurrent_requests(),
             tenant_header: String::new(),
@@ -1486,6 +1723,9 @@ impl Default for McpConfig {
             memory_max_tags: default_mcp_memory_max_tags(),
             memory_max_tag_bytes: default_mcp_memory_max_tag_bytes(),
             memory_list_max_limit: default_mcp_memory_list_max_limit(),
+            use_proxy_tls: false,
+            enforce_hba: true,
+            branch_tools_enabled: false,
         }
     }
 }
@@ -1533,29 +1773,729 @@ fn default_gateway_max_concurrent_requests() -> usize {
     64
 }
 
-/// Client-side authentication configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// Client-side authentication configuration (`[auth]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AuthConfig {
-    /// `passthrough` (default) relays client auth to the backend.
-    /// `scram` makes the proxy terminate SCRAM-SHA-256 itself against
-    /// `auth_file`, becoming the auth boundary (foundation for pooling).
-    #[serde(default)]
+    /// `passthrough` (default) relays client auth to the backend; `scram`
+    /// terminates SCRAM-SHA-256 at the proxy; `jwt`, `oauth`, `api_key`,
+    /// `ldap`, and `cert` terminate zero-trust identity auth at the proxy.
     pub mode: AuthMode,
-    /// Path to a pgbouncer-style user list (`user:secret`, secret = plaintext
-    /// or a `SCRAM-SHA-256$...` verifier). Required when `mode = "scram"`.
-    #[serde(default)]
+    /// Path to a pgbouncer-style user list (`user:secret`). Required for
+    /// `scram` and all identity modes (stores backend role passwords).
     pub auth_file: Option<String>,
+    /// Require client TLS before accepting credentials (`jwt`, `oauth`,
+    /// `api_key`, `ldap`). Default `true`.
+    pub require_tls: bool,
+    /// Allow `CleartextPassword` over plaintext TCP **only** when the peer IP
+    /// is a loopback address (`127.0.0.0/8` or `::1`), while still requiring
+    /// TLS for non-loopback peers. Default `false`.
+    pub allow_loopback_plaintext: bool,
+    /// Largest `PasswordMessage` payload accepted, in bytes. Default `16384`.
+    pub max_credential_bytes: usize,
+    /// Timeout for JWKS, RFC 7662 introspection, and LDAP round-trips (ms).
+    /// Default `5000`.
+    pub provider_timeout_ms: u64,
+    /// Maximum HTTP response body accepted from JWKS or OAuth endpoints.
+    /// Default `1048576` (1 MiB).
+    pub provider_max_response_bytes: usize,
+    /// TTL of verified JWT/OAuth/LDAP digest cache entries (seconds). `0` disables.
+    pub cache_ttl_secs: u64,
+    /// Maximum entries in the verified credential digest cache. `0` disables.
+    pub cache_max_entries: usize,
+    /// Ordered `[[auth.role_map]]` rules mapping identities to backend roles.
+    pub role_map: Vec<RoleMapRule>,
+    /// Fallback backend role when no `role_map` rule matches (`mapped`) or no
+    /// rule matches (`requested`).
+    pub default_role: Option<String>,
+    /// `mapped` (default) uses the first matching rule's role; `requested`
+    /// allows the startup `user` when granted by matching rules.
+    pub role_selection: RoleSelection,
+    /// Claim / LDAP attribute read into `Identity::tenant_id` (`jwt`, `oauth`, `ldap`).
+    pub tenant_claim: Option<String>,
+    /// `off` (default), `verify` (checks startup tenant == credential tenant),
+    /// or `from_claim` (pins session tenant directly from the credential).
+    pub tenant_binding: TenantBinding,
+    /// `[auth.jwt]` settings when `mode = "jwt"`.
+    pub jwt: Option<AuthJwtToml>,
+    /// `[auth.oauth]` settings when `mode = "oauth"`.
+    pub oauth: Option<AuthOAuthToml>,
+    /// `[auth.api_keys]` settings when `mode = "api_key"`.
+    pub api_keys: Option<AuthApiKeysToml>,
+    /// `[auth.ldap]` settings when `mode = "ldap"`.
+    pub ldap: Option<AuthLdapToml>,
+    /// `[auth.cert]` settings when `mode = "cert"`.
+    pub cert: Option<AuthCertToml>,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            mode: AuthMode::Passthrough,
+            auth_file: None,
+            require_tls: true,
+            allow_loopback_plaintext: false,
+            max_credential_bytes: 16 * 1024,
+            provider_timeout_ms: 5_000,
+            provider_max_response_bytes: 1024 * 1024,
+            cache_ttl_secs: 60,
+            cache_max_entries: 10_000,
+            role_map: Vec::new(),
+            default_role: None,
+            role_selection: RoleSelection::Mapped,
+            tenant_claim: None,
+            tenant_binding: TenantBinding::Off,
+            jwt: None,
+            oauth: None,
+            api_keys: None,
+            ldap: None,
+            cert: None,
+        }
+    }
 }
 
 /// Proxy client-authentication mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum AuthMode {
     /// Relay the client's auth exchange straight to the backend.
     #[default]
     Passthrough,
     /// Terminate SCRAM-SHA-256 at the proxy against `auth_file`.
     Scram,
+    /// Verify JWS-signed JWT bearer tokens.
+    Jwt,
+    /// Verify OAuth 2.0 access tokens via RFC 7662 introspection.
+    Oauth,
+    /// Verify SHA-256 API keys from `[auth.api_keys] file`.
+    ApiKey,
+    /// Verify credentials via LDAP search-then-bind.
+    Ldap,
+    /// Verify mTLS client X.509 leaf certificate identity (`CN`, `SAN` email/DNS).
+    Cert,
+}
+
+impl AuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passthrough => "passthrough",
+            Self::Scram => "scram",
+            Self::Jwt => "jwt",
+            Self::Oauth => "oauth",
+            Self::ApiKey => "api_key",
+            Self::Ldap => "ldap",
+            Self::Cert => "cert",
+        }
+    }
+
+    /// True for `jwt`, `oauth`, `api_key`, `ldap`, and `cert`.
+    pub fn is_identity(self) -> bool {
+        matches!(
+            self,
+            Self::Jwt | Self::Oauth | Self::ApiKey | Self::Ldap | Self::Cert
+        )
+    }
+
+    /// True for modes that accept a secret credential (`jwt`, `oauth`, `api_key`, `ldap`).
+    pub fn reads_credential(self) -> bool {
+        matches!(self, Self::Jwt | Self::Oauth | Self::ApiKey | Self::Ldap)
+    }
+
+    /// True when the required cargo feature is compiled into this binary.
+    pub fn compiled(self) -> bool {
+        match self {
+            Self::Passthrough | Self::Scram => true,
+            Self::Jwt | Self::Oauth | Self::ApiKey | Self::Cert => cfg!(feature = "auth-proxy"),
+            Self::Ldap => cfg!(feature = "ldap-auth"),
+        }
+    }
+
+    /// Cargo feature required by this mode (`None` for core modes).
+    pub fn required_feature(self) -> Option<&'static str> {
+        match self {
+            Self::Passthrough | Self::Scram => None,
+            Self::Jwt | Self::Oauth | Self::ApiKey | Self::Cert => Some("auth-proxy"),
+            Self::Ldap => Some("ldap-auth"),
+        }
+    }
+}
+
+/// How the backend PostgreSQL role is chosen after identity verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleSelection {
+    #[default]
+    Mapped,
+    Requested,
+}
+
+/// How `[auth]` binds a verified principal's tenant to `[multi_tenancy]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TenantBinding {
+    #[default]
+    Off,
+    Verify,
+    FromClaim,
+}
+
+/// Leaf X.509 certificate attribute used as `user_id` when `[auth] mode = "cert"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CertIdentity {
+    #[default]
+    Cn,
+    SanEmail,
+    SanDns,
+}
+
+impl CertIdentity {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Cn => "subject CommonName (CN)",
+            Self::SanEmail => "SubjectAltName rfc822Name (email)",
+            Self::SanDns => "SubjectAltName dNSName",
+        }
+    }
+}
+
+/// One `[[auth.role_map]]` rule: all configured predicates are ANDed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoleMapRule {
+    pub role: String,
+    pub group: Option<String>,
+    pub claim: Option<String>,
+    pub value: Option<String>,
+    pub scope: Option<String>,
+    pub email_domain: Option<String>,
+    pub tenant: Option<String>,
+    pub user: Option<String>,
+}
+
+/// `[auth.jwt]` settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthJwtToml {
+    pub issuers: Vec<String>,
+    pub audience: Option<String>,
+    pub algorithms: Vec<String>,
+    pub jwks_url: Option<String>,
+    pub jwks_file: Option<String>,
+    pub hs256_secret_file: Option<String>,
+    pub jwks_refresh_secs: u64,
+    pub jwks_min_refresh_secs: u64,
+    pub clock_skew_secs: u64,
+    pub max_age_secs: u64,
+    pub user_claim: String,
+    pub roles_claim: String,
+    pub groups_claim: String,
+    pub ca_path: Option<String>,
+}
+
+impl Default for AuthJwtToml {
+    fn default() -> Self {
+        Self {
+            issuers: Vec::new(),
+            audience: None,
+            algorithms: Vec::new(),
+            jwks_url: None,
+            jwks_file: None,
+            hs256_secret_file: None,
+            jwks_refresh_secs: 3600,
+            jwks_min_refresh_secs: 60,
+            clock_skew_secs: 60,
+            max_age_secs: 0,
+            user_claim: "sub".to_string(),
+            roles_claim: "roles".to_string(),
+            groups_claim: "groups".to_string(),
+            ca_path: None,
+        }
+    }
+}
+
+/// `[auth.oauth]` settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthOAuthToml {
+    pub introspection_url: String,
+    pub client_id: String,
+    pub client_secret_file: Option<String>,
+    pub issuer: Option<String>,
+    pub audience: Option<String>,
+    pub required_scopes: Vec<String>,
+    pub ca_path: Option<String>,
+}
+
+/// `[auth.api_keys]` settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthApiKeysToml {
+    pub file: String,
+}
+
+/// `[auth.ldap]` settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthLdapToml {
+    pub server_url: String,
+    pub bind_dn: Option<String>,
+    pub bind_password_file: Option<String>,
+    pub user_search_base: String,
+    pub user_filter: String,
+    pub group_attribute: String,
+    pub starttls: bool,
+    pub ca_path: Option<String>,
+}
+
+impl Default for AuthLdapToml {
+    fn default() -> Self {
+        Self {
+            server_url: String::new(),
+            bind_dn: None,
+            bind_password_file: None,
+            user_search_base: String::new(),
+            user_filter: "(uid={0})".to_string(),
+            group_attribute: "memberOf".to_string(),
+            starttls: false,
+            ca_path: None,
+        }
+    }
+}
+
+/// `[auth.cert]` settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthCertToml {
+    pub identity: CertIdentity,
+}
+
+fn url_host_is_loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+const JWT_ALGORITHMS: &[&str] = &[
+    "HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256",
+    "ES384", "EdDSA",
+];
+
+fn provider_url_error(key: &str, url: &str) -> Option<String> {
+    if url.starts_with("https://") && !url["https://".len()..].is_empty() {
+        return None;
+    }
+    if url.starts_with("http://") && url_host_is_loopback(url) {
+        return None;
+    }
+    Some(format!(
+        "{key} {url:?} must be an https:// URL (http:// is accepted for a loopback host only)"
+    ))
+}
+
+impl AuthConfig {
+    /// Validate `[auth]` settings against `config`.
+    pub fn validate(&self, config: &ProxyConfig) -> Result<()> {
+        let err = |msg: String| Err(ProxyError::Config(msg));
+        let mode = self.mode;
+
+        if !mode.compiled() {
+            let feat = mode.required_feature().unwrap_or("auth-proxy");
+            return err(format!(
+                "auth.mode = {:?} needs the `{feat}` cargo feature, which this build lacks (rebuild with --features {feat})",
+                mode.as_str()
+            ));
+        }
+
+        for (section, present, owner) in [
+            ("[auth.jwt]", self.jwt.is_some(), AuthMode::Jwt),
+            ("[auth.oauth]", self.oauth.is_some(), AuthMode::Oauth),
+            ("[auth.api_keys]", self.api_keys.is_some(), AuthMode::ApiKey),
+            ("[auth.ldap]", self.ldap.is_some(), AuthMode::Ldap),
+            ("[auth.cert]", self.cert.is_some(), AuthMode::Cert),
+        ] {
+            if present && mode != owner {
+                return err(format!(
+                    "{section} is configured but auth.mode = {:?}: set mode = {:?} or remove the section",
+                    mode.as_str(),
+                    owner.as_str()
+                ));
+            }
+        }
+
+        if !mode.is_identity() {
+            for (key, set) in [
+                ("auth.role_map", !self.role_map.is_empty()),
+                ("auth.default_role", self.default_role.is_some()),
+                ("auth.tenant_claim", self.tenant_claim.is_some()),
+                (
+                    "auth.tenant_binding",
+                    self.tenant_binding != TenantBinding::Off,
+                ),
+                (
+                    "auth.allow_loopback_plaintext",
+                    self.allow_loopback_plaintext,
+                ),
+            ] {
+                if set {
+                    return err(format!(
+                        "{key} only applies to the identity modes (jwt, oauth, api_key, ldap, cert); auth.mode = {:?}",
+                        mode.as_str()
+                    ));
+                }
+            }
+            return Ok(());
+        }
+
+        if self
+            .auth_file
+            .as_deref()
+            .is_none_or(|p| p.trim().is_empty())
+        {
+            return err(format!(
+                "auth.mode = {:?} requires auth.auth_file: the plaintext passwords of the backend roles the proxy logs in as",
+                mode.as_str()
+            ));
+        }
+        if self.role_map.is_empty() && self.default_role.is_none() {
+            return err(
+                "auth: an identity mode needs [[auth.role_map]] rules or auth.default_role to choose a backend role"
+                    .to_string(),
+            );
+        }
+        for (i, rule) in self.role_map.iter().enumerate() {
+            if rule.role.trim().is_empty() {
+                return err(format!("auth.role_map[{i}].role must not be empty"));
+            }
+            if rule.claim.is_some() != rule.value.is_some() {
+                return err(format!(
+                    "auth.role_map[{i}]: claim and value must be given together"
+                ));
+            }
+            for (key, value) in [
+                ("group", &rule.group),
+                ("claim", &rule.claim),
+                ("scope", &rule.scope),
+                ("email_domain", &rule.email_domain),
+                ("tenant", &rule.tenant),
+                ("user", &rule.user),
+            ] {
+                if value.as_deref().is_some_and(str::is_empty) {
+                    return err(format!("auth.role_map[{i}].{key} must not be empty"));
+                }
+            }
+        }
+        if self
+            .default_role
+            .as_deref()
+            .is_some_and(|r| r.trim().is_empty())
+        {
+            return err("auth.default_role must not be empty".to_string());
+        }
+        if self.max_credential_bytes == 0 || self.max_credential_bytes > (u32::MAX - 4) as usize {
+            return err(format!(
+                "auth.max_credential_bytes must be between 1 and {} (got {})",
+                u32::MAX - 4,
+                self.max_credential_bytes
+            ));
+        }
+        let startup_ms = config.limits.startup_timeout_secs.saturating_mul(1000);
+        if self.provider_timeout_ms == 0 || self.provider_timeout_ms >= startup_ms {
+            return err(format!(
+                "auth.provider_timeout_ms must be >= 1 and below limits.startup_timeout_secs ({startup_ms} ms) (got {})",
+                self.provider_timeout_ms
+            ));
+        }
+        if self.provider_max_response_bytes == 0 {
+            return err("auth.provider_max_response_bytes must be >= 1".to_string());
+        }
+        if self.cache_ttl_secs > MAX_LIMIT_SECS {
+            return err(format!(
+                "auth.cache_ttl_secs must be <= {MAX_LIMIT_SECS} seconds (1 year)"
+            ));
+        }
+
+        let tls = config.tls.as_ref().filter(|t| t.enabled);
+        let listen_is_loopback = config
+            .listen_address
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|sa| sa.ip().is_loopback())
+            || url_host_is_loopback(&config.listen_address);
+
+        if mode == AuthMode::Cert {
+            if self.allow_loopback_plaintext {
+                return err(
+                    "auth.allow_loopback_plaintext cannot be used with auth.mode = \"cert\": client certificate authentication always requires mTLS"
+                        .to_string(),
+                );
+            }
+            if !tls.is_some_and(|t| t.require_client_cert && t.ca_path.is_some()) {
+                return err(
+                    "auth.mode = \"cert\" needs [tls] enabled = true and require_client_cert = true (with ca_path): the identity is the verified client certificate"
+                        .to_string(),
+                );
+            }
+        } else if mode.reads_credential() {
+            if self.require_tls
+                && tls.is_none()
+                && !(self.allow_loopback_plaintext && listen_is_loopback)
+            {
+                return err(format!(
+                    "auth.require_tls = true (auth.mode = {:?}) needs [tls] enabled = true: the credential must not cross the network in cleartext (or set allow_loopback_plaintext = true on a loopback listen_address, or require_tls = false)",
+                    mode.as_str()
+                ));
+            }
+            if !self.require_tls && !listen_is_loopback {
+                let detail = format!(
+                    "[auth] require_tls = false on non-loopback listen_address {:?} (auth.mode = {:?}) exposes bearer tokens / passwords in cleartext TCP; enable [tls] with require_tls = true (and allow_loopback_plaintext = true if local loopback tools need plaintext)",
+                    config.listen_address,
+                    mode.as_str()
+                );
+                if config.strict_config {
+                    return err(format!("strict_config: {detail}"));
+                }
+                tracing::warn!("{detail}");
+            }
+        }
+
+        if config.multi_tenancy.enabled
+            && config.multi_tenancy.identify_by == "user"
+            && self.tenant_binding != TenantBinding::FromClaim
+        {
+            return err(format!(
+                "multi_tenancy.identify_by = \"user\" cannot be used with auth.mode = {:?} unless auth.tenant_binding = \"from_claim\": the backend user is the mapped role, not the client's identity",
+                mode.as_str()
+            ));
+        }
+
+        if matches!(
+            self.tenant_binding,
+            TenantBinding::Verify | TenantBinding::FromClaim
+        ) {
+            if !(config.multi_tenancy.enabled && cfg!(feature = "multi-tenancy")) {
+                return err(format!(
+                    "auth.tenant_binding = {:?} needs [multi_tenancy] enabled = true (and the multi-tenancy feature)",
+                    match self.tenant_binding {
+                        TenantBinding::Verify => "verify",
+                        TenantBinding::FromClaim => "from_claim",
+                        TenantBinding::Off => "off",
+                    }
+                ));
+            }
+            let has_source = match mode {
+                AuthMode::Jwt | AuthMode::Oauth | AuthMode::Ldap => self.tenant_claim.is_some(),
+                AuthMode::ApiKey => true,
+                _ => false,
+            };
+            if !has_source {
+                return err(format!(
+                    "auth.tenant_binding needs a tenant from the credential: set auth.tenant_claim (jwt, oauth, ldap) or use api_key tenants; auth.mode = {:?} has none",
+                    mode.as_str()
+                ));
+            }
+        }
+
+        if self.tenant_claim.as_deref().is_some_and(str::is_empty) {
+            return err("auth.tenant_claim must not be empty".to_string());
+        }
+        if self.tenant_claim.is_some() && matches!(mode, AuthMode::ApiKey | AuthMode::Cert) {
+            return err(format!(
+                "auth.tenant_claim has no meaning for auth.mode = {:?} (api_key tenants come from the key file)",
+                mode.as_str()
+            ));
+        }
+
+        match mode {
+            AuthMode::Jwt => {
+                let jwt = self.jwt.as_ref().ok_or_else(|| {
+                    ProxyError::Config("auth.mode = \"jwt\" requires [auth.jwt]".to_string())
+                })?;
+                jwt.validate()
+            }
+            AuthMode::Oauth => {
+                let oauth = self.oauth.as_ref().ok_or_else(|| {
+                    ProxyError::Config("auth.mode = \"oauth\" requires [auth.oauth]".to_string())
+                })?;
+                oauth.validate()
+            }
+            AuthMode::ApiKey => {
+                let keys = self.api_keys.as_ref().ok_or_else(|| {
+                    ProxyError::Config(
+                        "auth.mode = \"api_key\" requires [auth.api_keys]".to_string(),
+                    )
+                })?;
+                if keys.file.trim().is_empty() {
+                    return err("auth.api_keys.file is required".to_string());
+                }
+                Ok(())
+            }
+            AuthMode::Ldap => {
+                let ldap = self.ldap.as_ref().ok_or_else(|| {
+                    ProxyError::Config("auth.mode = \"ldap\" requires [auth.ldap]".to_string())
+                })?;
+                ldap.validate()
+            }
+            AuthMode::Cert | AuthMode::Passthrough | AuthMode::Scram => Ok(()),
+        }
+    }
+}
+
+impl AuthJwtToml {
+    fn validate(&self) -> Result<()> {
+        let err = |msg: String| Err(ProxyError::Config(msg));
+        if self.algorithms.is_empty() {
+            return err(
+                "auth.jwt.algorithms must list the accepted signature algorithms (e.g. [\"RS256\"])"
+                    .to_string(),
+            );
+        }
+        for alg in &self.algorithms {
+            if alg.eq_ignore_ascii_case("none") {
+                return err(
+                    "auth.jwt.algorithms must not contain \"none\": unsigned tokens are never accepted"
+                        .to_string(),
+                );
+            }
+            if !JWT_ALGORITHMS.contains(&alg.as_str()) {
+                return err(format!(
+                    "auth.jwt.algorithms: {alg:?} is not supported (supported: {})",
+                    JWT_ALGORITHMS.join(", ")
+                ));
+            }
+        }
+        let sources = [
+            self.jwks_url.is_some(),
+            self.jwks_file.is_some(),
+            self.hs256_secret_file.is_some(),
+        ];
+        if sources.iter().filter(|s| **s).count() != 1 {
+            return err(
+                "[auth.jwt] needs exactly one of jwks_url, jwks_file and hs256_secret_file"
+                    .to_string(),
+            );
+        }
+        if let Some(url) = &self.jwks_url {
+            if let Some(why) = provider_url_error("auth.jwt.jwks_url", url) {
+                return err(why);
+            }
+        }
+        if self.ca_path.is_some() && self.jwks_url.is_none() {
+            return err("auth.jwt.ca_path only applies to jwks_url".to_string());
+        }
+        let symmetric = self
+            .algorithms
+            .iter()
+            .filter(|a| a.starts_with("HS"))
+            .count();
+        if self.hs256_secret_file.is_some() && symmetric != self.algorithms.len() {
+            return err(
+                "auth.jwt.hs256_secret_file verifies HS256/HS384/HS512 only: the other algorithms need public keys (jwks_url or jwks_file)"
+                    .to_string(),
+            );
+        }
+        if self.jwks_url.is_some() && symmetric > 0 {
+            return err(
+                "auth.jwt.algorithms lists an HS* algorithm with jwks_url: a fetched key set must not carry shared secrets (use hs256_secret_file, or symmetric keys in a jwks_file)"
+                    .to_string(),
+            );
+        }
+        if self.jwks_refresh_secs == 0 || self.jwks_min_refresh_secs == 0 {
+            return err(
+                "auth.jwt.jwks_refresh_secs and jwks_min_refresh_secs must be >= 1".to_string(),
+            );
+        }
+        if self.jwks_min_refresh_secs > self.jwks_refresh_secs {
+            return err(
+                "auth.jwt.jwks_min_refresh_secs must not exceed jwks_refresh_secs".to_string(),
+            );
+        }
+        for (key, value) in [
+            ("jwks_refresh_secs", self.jwks_refresh_secs),
+            ("clock_skew_secs", self.clock_skew_secs),
+            ("max_age_secs", self.max_age_secs),
+        ] {
+            if value > MAX_LIMIT_SECS {
+                return err(format!(
+                    "auth.jwt.{key} must be <= {MAX_LIMIT_SECS} seconds (1 year)"
+                ));
+            }
+        }
+        if self.user_claim.trim().is_empty() {
+            return err("auth.jwt.user_claim must not be empty".to_string());
+        }
+        Ok(())
+    }
+}
+
+impl AuthOAuthToml {
+    fn validate(&self) -> Result<()> {
+        let err = |msg: String| Err(ProxyError::Config(msg));
+        if let Some(why) =
+            provider_url_error("auth.oauth.introspection_url", &self.introspection_url)
+        {
+            return err(why);
+        }
+        if self.client_id.trim().is_empty() {
+            return err("auth.oauth.client_id is required".to_string());
+        }
+        if self
+            .client_secret_file
+            .as_deref()
+            .is_none_or(|p| p.trim().is_empty())
+        {
+            return err("auth.oauth.client_secret_file is required".to_string());
+        }
+        Ok(())
+    }
+}
+
+impl AuthLdapToml {
+    fn validate(&self) -> Result<()> {
+        let err = |msg: String| Err(ProxyError::Config(msg));
+        let url = self.server_url.as_str();
+        let is_ldaps = url.starts_with("ldaps://");
+        let is_ldap = url.starts_with("ldap://");
+        if !is_ldaps && !is_ldap {
+            return err(format!(
+                "auth.ldap.server_url {url:?} must start with ldaps:// or ldap://"
+            ));
+        }
+        if is_ldap && !self.starttls && !url_host_is_loopback(url) {
+            return err(format!(
+                "auth.ldap.server_url {url:?}: cleartext ldap:// without starttls = true is accepted for loopback hosts only; use ldaps:// or set starttls = true"
+            ));
+        }
+        if is_ldaps && self.starttls {
+            return err(
+                "auth.ldap: starttls = true cannot be combined with an ldaps:// server_url"
+                    .to_string(),
+            );
+        }
+        if self.bind_dn.is_some() != self.bind_password_file.is_some() {
+            return err(
+                "auth.ldap: bind_dn and bind_password_file must be configured together".to_string(),
+            );
+        }
+        if self.user_search_base.trim().is_empty() {
+            return err("auth.ldap.user_search_base is required".to_string());
+        }
+        if !self.user_filter.contains("{0}") {
+            return err(
+                "auth.ldap.user_filter must contain the {0} username placeholder".to_string(),
+            );
+        }
+        if self.group_attribute.trim().is_empty() {
+            return err("auth.ldap.group_attribute must not be empty".to_string());
+        }
+        Ok(())
+    }
 }
 
 /// A single pg_hba-style admission rule. The first rule whose `user`,
@@ -1691,6 +2631,11 @@ pub struct TopologyConfig {
     /// Default 10.
     #[serde(default = "default_patroni_loop_wait_secs")]
     pub patroni_loop_wait_secs: u64,
+    /// Allow multiple concurrent writable primary/coordinator/router nodes
+    /// (e.g. CockroachDB, YugabyteDB, Citus multi-coordinator, Aurora Limitless).
+    /// When `false` (default), at most one primary is treated as active writer.
+    #[serde(default)]
+    pub multi_writer: bool,
 }
 
 impl Default for TopologyConfig {
@@ -1707,6 +2652,7 @@ impl Default for TopologyConfig {
             patroni_confirm_leader_lock: true,
             patroni_ttl_secs: default_patroni_ttl_secs(),
             patroni_loop_wait_secs: default_patroni_loop_wait_secs(),
+            multi_writer: false,
         }
     }
 }
@@ -1884,7 +2830,11 @@ impl AutoPromoteConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GqlTableToml {
+    /// The table, as the backend resolves it (`orders`, or `sales.orders`).
     pub name: String,
+    /// The columns the GraphQL type exposes: no other column is ever
+    /// selectable. Empty: every column of the table, which needs
+    /// `introspect = true` and `expose_all_columns = true`.
     pub columns: Vec<String>,
 }
 
@@ -1905,6 +2855,14 @@ pub struct GraphqlGatewayConfig {
     pub backend_database: Option<String>,
     /// Optional Bearer token required on requests.
     pub auth_token: Option<String>,
+    /// Authenticate requests through `[auth]` (`jwt`, `oauth`, `api_key`, or
+    /// `ldap`) instead of a static `auth_token`. Default `false`.
+    #[serde(default)]
+    pub use_proxy_auth: bool,
+    /// Explicit opt-in to bind a non-loopback `listen_address` without
+    /// `auth_token` or `use_proxy_auth` configured. Default `false`.
+    #[serde(default)]
+    pub allow_insecure: bool,
     /// Tables exposed as GraphQL types.
     pub tables: Vec<GqlTableToml>,
     /// Per-request backend execution timeout, milliseconds. Was a hardcoded
@@ -1934,6 +2892,53 @@ pub struct GraphqlGatewayConfig {
     /// [`MCP_MAX_RESULT_BYTES_CEILING`].
     #[serde(default = "default_gateway_max_result_bytes")]
     pub max_result_bytes: usize,
+    /// Reject `mutation` operations and omit `type Mutation` from SDL and
+    /// `__schema` when `true` (default). Set `read_only = false` to opt into
+    /// parameterized `INSERT` / `UPDATE` / `DELETE` mutations.
+    #[serde(default = "default_true_bool")]
+    pub read_only: bool,
+    /// Type exposed columns from the backend catalog (`src/catalog`), mark
+    /// primary keys and derive single-column foreign keys in the background
+    /// when credentials exist. Default `true`.
+    #[serde(default = "default_true_bool")]
+    pub introspect: bool,
+    /// Seconds between two introspections (0 = once at startup, plus DDL
+    /// generation wakeups). Default 300.
+    #[serde(default = "default_gql_introspect_refresh_secs")]
+    pub introspect_refresh_secs: u64,
+    /// With `introspect = true`, a table whose `columns` list is empty exposes
+    /// every column discovered in the catalog. Default `false`.
+    #[serde(default)]
+    pub expose_all_columns: bool,
+    /// Serve repeated GraphQL reads from the shared `[cache]` result cache
+    /// (reporting outcome in `extensions.cache`). Default `false`.
+    #[serde(default)]
+    pub cache_enabled: bool,
+    /// Longest a cached GraphQL statement result is served, seconds (>= 1).
+    /// Default 60.
+    #[serde(default = "default_gql_cache_ttl_secs")]
+    pub cache_ttl_secs: u64,
+    /// Parsed & planned GraphQL documents cached in memory until schema epoch
+    /// changes (0 = disabled). Default 10000.
+    #[serde(default = "default_gql_parsed_query_cache_entries")]
+    pub parsed_query_cache_entries: usize,
+    /// Wrap incoming GraphQL HTTP connections with `[tls]`. Default `false`.
+    #[serde(default)]
+    pub use_proxy_tls: bool,
+    /// Enforce `[[hba]]` rules against GraphQL requests when `[[hba]]` is
+    /// configured. Default `true`.
+    #[serde(default = "default_true")]
+    pub enforce_hba: bool,
+}
+
+fn default_gql_introspect_refresh_secs() -> u64 {
+    300
+}
+fn default_gql_cache_ttl_secs() -> u64 {
+    60
+}
+fn default_gql_parsed_query_cache_entries() -> usize {
+    10_000
 }
 
 impl Default for GraphqlGatewayConfig {
@@ -1947,27 +2952,172 @@ impl Default for GraphqlGatewayConfig {
             backend_password: None,
             backend_database: None,
             auth_token: None,
+            use_proxy_auth: false,
+            allow_insecure: false,
             tables: Vec::new(),
             query_timeout_ms: default_gateway_query_timeout_ms(),
             max_concurrent_requests: default_gateway_max_concurrent_requests(),
             tenant_header: String::new(),
             max_result_rows: default_gateway_max_result_rows(),
             max_result_bytes: default_gateway_max_result_bytes(),
+            read_only: true,
+            introspect: true,
+            introspect_refresh_secs: default_gql_introspect_refresh_secs(),
+            expose_all_columns: false,
+            cache_enabled: false,
+            cache_ttl_secs: default_gql_cache_ttl_secs(),
+            parsed_query_cache_entries: default_gql_parsed_query_cache_entries(),
+            use_proxy_tls: false,
+            enforce_hba: true,
         }
     }
 }
 
 /// Schema/workload-aware routing configuration (always present). Only active
 /// when the `schema-routing` feature is compiled in AND `enabled = true`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SchemaRoutingToml {
-    /// Route analytical (OLAP) queries — aggregations, GROUP BY, window
-    /// functions — to a dedicated node. Default `false`.
+    /// Route analytical (OLAP) reads — aggregations, GROUP BY, window
+    /// functions — to the analytics nodes, and with `route_vector` vector
+    /// searches to the nodes tagged `vector`. Default `false`.
     pub enabled: bool,
-    /// Name of the node analytical queries are routed to.
+    /// One analytics node (a `[[nodes]]` name or `host:port`), in addition to
+    /// every node tagged `analytics`. Empty: only the tagged nodes.
     pub analytics_node: String,
+    /// Tables classified by configuration (`[[schema_routing.tables]]`):
+    /// they win over what discovery reads for the same table.
+    pub tables: Vec<SchemaRoutingTableToml>,
+    /// Explicit regex/table/workload routing rules (`[[schema_routing.rules]]`),
+    /// evaluated in descending `priority` order before automatic table/lexical
+    /// heuristics.
+    pub rules: Vec<SchemaRoutingRuleToml>,
+    /// Read the catalog (tables, sizes, vector columns and indexes) from the
+    /// backend in the background: at startup, every `refresh_interval_secs`,
+    /// and after DDL the proxy relays. Needs credentials
+    /// (`discovery_user`, else `[health] user`); without any the registry
+    /// holds only `tables`. Default `true`.
+    pub discover: bool,
+    /// Role the catalog is read as. Unset: `[health] user`.
+    pub discovery_user: Option<String>,
+    /// Password of `discovery_user` (unset with `[health] user` in use:
+    /// `[health] password`).
+    pub discovery_password: Option<String>,
+    /// Database the catalog is read from. Unset: `[health] database`.
+    pub discovery_database: Option<String>,
+    /// Schemas discovery reads. Default `["public"]`.
+    pub discovery_schemas: Vec<String>,
+    /// Most tables one discovery reads (the largest by row estimate when
+    /// there are more). Default 10000; >= 1.
+    pub discovery_max_tables: usize,
+    /// Deadline of one discovery (connect and every catalog query), ms.
+    /// Default 10000; >= 1.
+    pub discovery_timeout_ms: u64,
+    /// Seconds between two discoveries. Default 300; >= 1.
+    pub refresh_interval_secs: u64,
+    /// After DDL the proxy relays, discovery runs again this many milliseconds
+    /// later; DDL within that window joins the same discovery. Default 1000.
+    pub ddl_refresh_delay_ms: u64,
+    /// With a non-empty registry, an analytical read goes to the analytics
+    /// nodes only when a table it names is classified `olap` or holds at
+    /// least this many rows (the catalog's estimate). Default 1000000.
+    pub olap_min_rows: u64,
+    /// Send vector searches to the nodes tagged `vector` (`[routing_hints]
+    /// vector_fallback` decides what happens when none can serve). Default `true`.
+    pub route_vector: bool,
 }
+
+impl Default for SchemaRoutingToml {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            analytics_node: String::new(),
+            tables: Vec::new(),
+            rules: Vec::new(),
+            discover: true,
+            discovery_user: None,
+            discovery_password: None,
+            discovery_database: None,
+            discovery_schemas: vec!["public".to_string()],
+            discovery_max_tables: 10_000,
+            discovery_timeout_ms: 10_000,
+            refresh_interval_secs: 300,
+            ddl_refresh_delay_ms: 1_000,
+            olap_min_rows: 1_000_000,
+            route_vector: true,
+        }
+    }
+}
+
+/// One `[[schema_routing.tables]]` entry: a table's routing class.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchemaRoutingTableToml {
+    /// Table name, optionally `schema.table`; matched case-insensitively.
+    pub name: String,
+    /// `oltp`, `olap`, `htap`, `vector` or `mixed` (the default when empty).
+    pub workload: String,
+    /// A node (`[[nodes]]` name or `host:port`) reads of this table prefer
+    /// while it is enabled, healthy and read-eligible. Empty: none.
+    pub preferred_node: String,
+}
+
+/// One `[[schema_routing.rules]]` entry: an explicit read routing rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchemaRoutingRuleToml {
+    /// Optional regex matched against the SQL text.
+    pub pattern: Option<String>,
+    /// Optional table name (optionally `schema.table`), matched case-insensitively.
+    pub table: Option<String>,
+    /// Optional workload filter (`oltp`, `olap`, `htap`, `vector`, `mixed`).
+    pub workload: Option<String>,
+    /// Destination: a `[[nodes]]` name or `host:port`, `"analytics"`,
+    /// `"vector"`, `"primary"`, `"read"`, or `"tag:<tag>"`.
+    pub target: String,
+    /// Higher-priority rules match first (ties preserve declaration order).
+    pub priority: i32,
+}
+
+/// A `[[schema_routing.tables]] workload` class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SchemaWorkload {
+    /// Transactional: point reads and writes.
+    Oltp,
+    /// Analytical: its analytical reads go to the analytics nodes.
+    Olap,
+    /// Both.
+    Htap,
+    /// Holds vectors: a distance-operator read of it is a vector search.
+    Vector,
+    /// Unclassified (the default).
+    Mixed,
+}
+
+/// The class a `[[schema_routing.tables]] workload` spelling names
+/// (ASCII-case-insensitive; empty is `mixed`, `ai` is `vector`), or `None`.
+pub fn schema_workload_class(spelling: &str) -> Option<SchemaWorkload> {
+    let s = spelling.trim();
+    [
+        ("", SchemaWorkload::Mixed),
+        ("mixed", SchemaWorkload::Mixed),
+        ("oltp", SchemaWorkload::Oltp),
+        ("olap", SchemaWorkload::Olap),
+        ("htap", SchemaWorkload::Htap),
+        ("vector", SchemaWorkload::Vector),
+        ("ai", SchemaWorkload::Vector),
+    ]
+    .into_iter()
+    .find(|(name, _)| s.eq_ignore_ascii_case(name))
+    .map(|(_, class)| class)
+}
+
+/// The `[[nodes]] tags` entry `route=vector` hints and `[schema_routing]`
+/// vector searches select nodes by.
+pub const VECTOR_TAG: &str = "vector";
+/// The `[[nodes]] tags` entry `[schema_routing]` analytical reads select
+/// nodes by (with `analytics_node`).
+pub const ANALYTICS_TAG: &str = "analytics";
 
 /// Multi-tenancy configuration (always present). Converted to a
 /// `multi_tenancy::TenantManager` at startup; only active when the
@@ -2669,8 +3819,21 @@ impl MultiTenancyToml {
         }
         // A schema, database or branch is chosen by the tenant's identity:
         // one the client picks freely (an `application_name`) would let it
-        // pick another tenant's.
-        if !matches!(self.identify_by.as_str(), "user" | "database") {
+        // pick another tenant's. Under `[auth]` identity modes, `tenant_binding`
+        // (`verify` or `from_claim`) binds the tenant to the verified credential.
+        if config.auth.mode.is_identity() {
+            if !matches!(
+                config.auth.tenant_binding,
+                TenantBinding::Verify | TenantBinding::FromClaim
+            ) {
+                return Err(ProxyError::Config(format!(
+                    "multi_tenancy: schema, database and branch isolation with auth.mode = {:?} \
+                     require auth.tenant_binding = \"verify\" or \"from_claim\" so clients cannot \
+                     choose another tenant's isolated target",
+                    config.auth.mode.as_str()
+                )));
+            }
+        } else if !matches!(self.identify_by.as_str(), "user" | "database") {
             return Err(ProxyError::Config(format!(
                 "multi_tenancy: schema, database and branch isolation need a tenant identity \
                  the client cannot choose freely: identify_by = \"user\" (authenticated) or \
@@ -2903,6 +4066,62 @@ impl<'de> Deserialize<'de> for ExtendedProtocolCache {
     }
 }
 
+/// How cached reads discover the relations their rows depend on
+/// (`[cache] dependency_resolution`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyResolution {
+    /// Walk `pg_rewrite`, `pg_depend`, `pg_policy`, and `pg_inherits` in the
+    /// backend catalog so views, RLS policies, and partition hierarchies
+    /// invalidate on writes to any underlying relation.
+    Catalog,
+    /// Depend only on the relation names extracted from the SQL text.
+    Off,
+}
+
+impl DependencyResolution {
+    /// TOML string representation (`"catalog"` or `"off"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Catalog => "catalog",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Policy when a backend cannot run the catalog dependency resolver
+/// (`[cache] dependency_resolution_unsupported`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyResolutionUnsupported {
+    /// Default (fail-closed for caching): execute natively and bypass caching
+    /// relation reads on that scope for `dependency_resolution_ttl_secs`.
+    #[default]
+    Bypass,
+    /// Fall back to invalidating by the relation names extracted from SQL text.
+    Names,
+    /// Refuse relation reads with PostgreSQL SQLSTATE `0A000`.
+    Refuse,
+}
+
+impl DependencyResolutionUnsupported {
+    /// TOML string representation (`"bypass"`, `"names"`, or `"refuse"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bypass => "bypass",
+            Self::Names => "names",
+            Self::Refuse => "refuse",
+        }
+    }
+}
+
+/// Upper bound of `[cache] dependency_resolution_max_entries` (~4M entries).
+pub const DEPENDENCY_RESOLUTION_MAX_ENTRIES_CEILING: usize = 1 << 22;
+/// Upper bound of `[cache] dependency_resolution_ttl_secs` (one day).
+pub const DEPENDENCY_RESOLUTION_TTL_SECS_CEILING: u64 = 86_400;
+/// Upper bound of `[cache] single_flight_wait_ms` (one hour).
+pub const SINGLE_FLIGHT_WAIT_MS_CEILING: u64 = 3_600_000;
+
 /// Query-result cache configuration (TOML-friendly, always present). Converted
 /// to `crate::cache::CacheConfig` at startup (L1 hot / L2 warm, and the L3
 /// semantic tier when `semantic_enabled`) and only active when the
@@ -2956,6 +4175,27 @@ pub struct CacheToml {
     /// Maximum retained inferred/declared dependency names per result.
     /// Larger or unreadable sets bypass caching. Default 64; positive.
     pub max_dependency_tables: usize,
+    /// How cached reads discover underlying relation dependencies (`"catalog"`
+    /// or `"off"`). When omitted (`None`), defaults to `"catalog"` when
+    /// `trust_backend_read_effects = true`, and `"off"` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_resolution: Option<DependencyResolution>,
+    /// Policy when a backend cannot execute the catalog dependency resolver:
+    /// `"bypass"` (default), `"names"`, or `"refuse"`.
+    pub dependency_resolution_unsupported: DependencyResolutionUnsupported,
+    /// TTL (seconds) for cached relation-dependency and unsupported-scope
+    /// entries (`1..=86_400`). Default `300`.
+    pub dependency_resolution_ttl_secs: u64,
+    /// Maximum entries retained across the sharded `DependencyMap`
+    /// (`1..=4_194_304`). Default `4096`.
+    pub dependency_resolution_max_entries: usize,
+    /// Collapse concurrent cold misses for the same scoped cache key into one
+    /// backend execution (`PX-P03`). Default `false` (preserves 3.1 behavior).
+    pub single_flight: bool,
+    /// Maximum milliseconds a follower waits on an active single-flight miss
+    /// before falling back to its own backend fetch (`0..=3_600_000`).
+    /// Default `250`.
+    pub single_flight_wait_ms: u64,
     /// Hard ceiling, in bytes, on the response the proxy is willing to buffer
     /// in memory while streaming a cacheable read to the client.
     ///
@@ -3735,6 +4975,49 @@ impl CacheToml {
         Ok(())
     }
 
+    /// Effective dependency-resolution mode (`None` -> `Catalog` when
+    /// `trust_backend_read_effects` is enabled, `Off` otherwise).
+    pub fn effective_dependency_resolution(&self) -> DependencyResolution {
+        self.dependency_resolution
+            .unwrap_or(if self.trust_backend_read_effects {
+                DependencyResolution::Catalog
+            } else {
+                DependencyResolution::Off
+            })
+    }
+
+    fn validate_dependency_and_single_flight(&self) -> Result<()> {
+        if !(1..=DEPENDENCY_RESOLUTION_TTL_SECS_CEILING)
+            .contains(&self.dependency_resolution_ttl_secs)
+        {
+            return Err(ProxyError::Config(format!(
+                "cache.dependency_resolution_ttl_secs must be in 1..={DEPENDENCY_RESOLUTION_TTL_SECS_CEILING}, got {}",
+                self.dependency_resolution_ttl_secs
+            )));
+        }
+        if !(1..=DEPENDENCY_RESOLUTION_MAX_ENTRIES_CEILING)
+            .contains(&self.dependency_resolution_max_entries)
+        {
+            return Err(ProxyError::Config(format!(
+                "cache.dependency_resolution_max_entries must be in 1..={DEPENDENCY_RESOLUTION_MAX_ENTRIES_CEILING}, got {}",
+                self.dependency_resolution_max_entries
+            )));
+        }
+        if self.single_flight_wait_ms > SINGLE_FLIGHT_WAIT_MS_CEILING {
+            return Err(ProxyError::Config(format!(
+                "cache.single_flight_wait_ms must be <= {SINGLE_FLIGHT_WAIT_MS_CEILING}, got {}",
+                self.single_flight_wait_ms
+            )));
+        }
+        if self.single_flight && self.single_flight_wait_ms == 0 {
+            return Err(ProxyError::Config(
+                "cache.single_flight_wait_ms must be >= 1 when cache.single_flight = true"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The startup warning for a semantic byte budget below
     /// `max_result_bytes`: a cacheable result whose entry alone exceeds
     /// `semantic_max_bytes` is never stored in the semantic tier (it would
@@ -3838,6 +5121,8 @@ impl CacheToml {
                 max_tables: self.heatmap_max_tables,
                 min_samples: self.heatmap_min_samples,
             },
+            single_flight: self.single_flight,
+            single_flight_wait: Duration::from_millis(self.single_flight_wait_ms),
             ..Default::default()
         }
     }
@@ -3858,6 +5143,12 @@ impl Default for CacheToml {
             ttl_secs: 300,
             max_result_bytes: 1024 * 1024,
             max_dependency_tables: DEFAULT_CACHE_MAX_DEPENDENCY_TABLES,
+            dependency_resolution: None,
+            dependency_resolution_unsupported: DependencyResolutionUnsupported::Bypass,
+            dependency_resolution_ttl_secs: 300,
+            dependency_resolution_max_entries: 4096,
+            single_flight: false,
+            single_flight_wait_ms: 250,
             max_cacheable_response_bytes: 4 * 1024 * 1024,
             invalidation_source: CacheInvalidationSource::Proxy,
             logical_dsn: String::new(),
@@ -4174,6 +5465,12 @@ pub struct LimitsToml {
     /// the limit. Default 16; 0 = unlimited.
     #[serde(default = "default_max_concurrent_reconnects_per_node")]
     pub max_concurrent_reconnects_per_node: usize,
+    /// Fair per-node concurrency cap on in-session failover transaction replays
+    /// (`tr_replay_transaction`), scheduled round-robin across waiting tenants
+    /// so one noisy tenant cannot starve others during failover (PX-S03).
+    /// Default 8; `0` = unlimited.
+    #[serde(default = "default_max_concurrent_replays_per_node")]
+    pub max_concurrent_replays_per_node: usize,
     /// Bound, in milliseconds, on sending one CancelRequest to a backend: the
     /// TCP connect, the request, and the backend closing that connection
     /// once it has signalled the statement (as libpq waits for it). Covers a
@@ -4215,6 +5512,10 @@ pub const MAX_STARTUP_NODE_WAIT_MS: u64 = 600_000;
 
 fn default_max_concurrent_reconnects_per_node() -> usize {
     16
+}
+
+fn default_max_concurrent_replays_per_node() -> usize {
+    8
 }
 
 fn default_backend_cancel_timeout_ms() -> u64 {
@@ -4349,6 +5650,7 @@ impl Default for LimitsToml {
             backend_slot_wait_ms: default_backend_slot_wait_ms(),
             startup_node_wait_ms: default_startup_node_wait_ms(),
             max_concurrent_reconnects_per_node: default_max_concurrent_reconnects_per_node(),
+            max_concurrent_replays_per_node: default_max_concurrent_replays_per_node(),
             backend_cancel_timeout_ms: default_backend_cancel_timeout_ms(),
             tr_buffer_small_reads_bytes: 0,
         }
@@ -4376,6 +5678,20 @@ pub struct LagRoutingToml {
     /// `lag_routing.enabled` is set; otherwise every standby is unknown.
     #[serde(default)]
     pub require_known_lag: bool,
+    /// Causal LSN read-your-writes (`PX-S02` / `D1`): when `true` (default)
+    /// and WAL/commit LSNs are available from health probes, hints, or
+    /// `SET helios.min_lsn`, allow standby reads immediately once
+    /// `standby.replay_lsn >= required_min_lsn` (even before `ryw_window_ms`
+    /// expires) and hold standbys with `replay_lsn < required_min_lsn` out
+    /// even after `ryw_window_ms` expires. Falls back seamlessly to the
+    /// `ryw_window_ms` timer when LSNs are `None`.
+    #[serde(default = "default_true_bool")]
+    pub causal_lsn: bool,
+    /// Optional shared HMAC-SHA256 secret used to sign `X-Helios-Commit-LSN`
+    /// and authenticate incoming `X-Helios-Min-LSN` headers across proxies and
+    /// gateways. Never serialized back out.
+    #[serde(default, skip_serializing)]
+    pub causal_token_secret: Option<String>,
 }
 
 impl Default for LagRoutingToml {
@@ -4385,20 +5701,24 @@ impl Default for LagRoutingToml {
             ryw_window_ms: 500,
             max_lag_bytes: 0,
             require_known_lag: false,
+            causal_lsn: true,
+            causal_token_secret: None,
         }
     }
 }
 
 /// Query-analytics configuration (TOML-friendly, always present). Converted to
 /// `crate::analytics::AnalyticsConfig` at startup and only active when the
-/// `query-analytics` feature is compiled in AND `enabled = true`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `query-analytics` feature is compiled in AND `enabled = true`. Thresholds,
+/// sampling, slow-query log settings, and pattern bounds apply live on SIGHUP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnalyticsToml {
     /// Record per-query statistics, slow-query log, and pattern detection.
     /// Default `false`.
     pub enabled: bool,
-    /// Queries slower than this (milliseconds) are added to the slow-query log.
+    /// Queries slower than this (milliseconds) are added to the slow-query log
+    /// (unless overridden by `[analytics.slow_query] threshold_ms`).
     pub slow_query_ms: u64,
     /// Maximum distinct query fingerprints to track.
     pub max_fingerprints: u32,
@@ -4418,6 +5738,17 @@ pub struct AnalyticsToml {
     /// `fingerprint_cache_size` of them. Longer statements are still
     /// fingerprinted, just never memoized. Must be >= 1.
     pub fingerprint_cache_max_sql_bytes: u32,
+    /// Show the statement text as the client sent it (literals included) in
+    /// the slow-query log, its `log_file` and `GET /api/analytics/slow`.
+    /// Default `false`: only the normalized form (`select * from t where id
+    /// = ?`), which holds no literal value.
+    pub expose_query_text: bool,
+    /// `[analytics.slow_query]`: the slow-query log.
+    pub slow_query: AnalyticsSlowQueryToml,
+    /// `[analytics.patterns]`: N+1 and burst detection.
+    pub patterns: AnalyticsPatternsToml,
+    /// `[analytics.sampling]`: record only a share of the executions.
+    pub sampling: AnalyticsSamplingToml,
 }
 
 impl Default for AnalyticsToml {
@@ -4436,7 +5767,229 @@ impl Default for AnalyticsToml {
             queue_capacity: 8192,
             fingerprint_cache_size: 10000,
             fingerprint_cache_max_sql_bytes: 4096,
+            expose_query_text: false,
+            slow_query: AnalyticsSlowQueryToml::default(),
+            patterns: AnalyticsPatternsToml::default(),
+            sampling: AnalyticsSamplingToml::default(),
         }
+    }
+}
+
+impl AnalyticsToml {
+    /// Effective slow-query threshold in milliseconds (`[analytics.slow_query]
+    /// threshold_ms` when set, otherwise `[analytics] slow_query_ms`).
+    pub fn effective_slow_query_ms(&self) -> u64 {
+        self.slow_query.threshold_ms.unwrap_or(self.slow_query_ms)
+    }
+}
+
+/// `[analytics.slow_query]`: the slow-query log of executions slower than
+/// `[analytics] slow_query_ms` (or `threshold_ms` when set here).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnalyticsSlowQueryToml {
+    /// Keep the slow-query log. Default `true`.
+    pub enabled: bool,
+    /// Optional nested threshold (milliseconds); overrides `[analytics]
+    /// slow_query_ms` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_ms: Option<u64>,
+    /// Longest statement text an entry keeps, in bytes; a longer one is cut
+    /// at a character boundary and marked `...`. Default 4096, >= 1.
+    pub max_query_length: usize,
+    /// Most recent entries kept in memory (`GET /api/analytics/slow`).
+    /// Default 1000, >= 1.
+    pub max_recent_entries: usize,
+    /// Also append each entry as a line to this file (opened at startup with
+    /// `0600` permissions on Unix; startup/reload fails when it cannot be
+    /// opened). Default: none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<String>,
+}
+
+impl Default for AnalyticsSlowQueryToml {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_ms: None,
+            max_query_length: 4096,
+            max_recent_entries: 1000,
+            log_file: None,
+        }
+    }
+}
+
+/// `[analytics.patterns]`: per-session anti-pattern detection. An alert is
+/// kept once per pattern (a session and statement for N+1, a session for a
+/// burst) and updated while the pattern goes on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnalyticsPatternsToml {
+    /// Detect N+1 query patterns. Default `true`.
+    pub n_plus_one_detection: bool,
+    /// Executions of one statement shape in one session within
+    /// `n_plus_one_window_ms` that make an N+1 pattern. Default 5, >= 2.
+    pub n_plus_one_threshold: usize,
+    /// The N+1 window, milliseconds. Default 5000, >= 1.
+    pub n_plus_one_window_ms: u64,
+    /// Detect query bursts. Default `true`.
+    pub burst_detection: bool,
+    /// Queries of one session within `burst_window_ms` that make a burst.
+    /// Default 50, >= 1.
+    pub burst_threshold: usize,
+    /// The burst window, milliseconds. Default 100, >= 1.
+    pub burst_window_ms: u64,
+    /// Recent queries remembered per session (the detection looks at no
+    /// more). Default 100; at least each enabled threshold.
+    pub session_history_size: usize,
+    /// A session's history is dropped after this long without a query,
+    /// seconds. Default 300, >= 1.
+    pub session_timeout_secs: u64,
+    /// Most sessions with a history; the least recently active is dropped
+    /// first. Default 10000, >= 1.
+    pub max_sessions: usize,
+    /// Most alerts kept; the least recently seen is dropped first.
+    /// Default 1000, >= 1.
+    pub max_alerts: usize,
+}
+
+impl Default for AnalyticsPatternsToml {
+    fn default() -> Self {
+        Self {
+            n_plus_one_detection: true,
+            n_plus_one_threshold: 5,
+            n_plus_one_window_ms: 5000,
+            burst_detection: true,
+            burst_threshold: 50,
+            burst_window_ms: 100,
+            session_history_size: 100,
+            session_timeout_secs: 300,
+            max_sessions: 10000,
+            max_alerts: 1000,
+        }
+    }
+}
+
+/// `[analytics.sampling]`: record only a share of the executions, to bound
+/// the analytics overhead on very busy proxies. Statistics then count the
+/// sampled executions only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnalyticsSamplingToml {
+    /// Sample. Default `false` (every execution is recorded).
+    pub enabled: bool,
+    /// Share of executions recorded, 0.0 to 1.0. Default 1.0.
+    pub rate: f64,
+    /// Always record an execution slower than the slow-query threshold. Default `true`.
+    pub always_sample_slow: bool,
+    /// Always record an execution that failed. Default `true`.
+    pub always_sample_errors: bool,
+}
+
+impl Default for AnalyticsSamplingToml {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rate: 1.0,
+            always_sample_slow: true,
+            always_sample_errors: true,
+        }
+    }
+}
+
+impl ProxyConfig {
+    /// `[analytics.slow_query]`, `[analytics.patterns]`, `[analytics.sampling]`.
+    fn validate_analytics_sections(&self) -> Result<()> {
+        let a = &self.analytics;
+        let err = |m: String| Err(ProxyError::Config(format!("analytics.{m}")));
+        if a.max_fingerprints == 0 {
+            return err("max_fingerprints must be >= 1".to_string());
+        }
+        if a.slow_query.max_query_length == 0 || a.slow_query.max_recent_entries == 0 {
+            return err(
+                "slow_query.max_query_length and slow_query.max_recent_entries must be >= 1"
+                    .to_string(),
+            );
+        }
+        let p = &a.patterns;
+        if p.n_plus_one_threshold < 2 {
+            return err("patterns.n_plus_one_threshold must be >= 2".to_string());
+        }
+        if p.burst_threshold == 0
+            || p.burst_window_ms == 0
+            || p.n_plus_one_window_ms == 0
+            || p.session_timeout_secs == 0
+            || p.max_sessions == 0
+            || p.max_alerts == 0
+        {
+            return err(
+                "patterns.burst_threshold, burst_window_ms, n_plus_one_window_ms, \
+                 session_timeout_secs, max_sessions and max_alerts must be >= 1"
+                    .to_string(),
+            );
+        }
+        let needed = [
+            (p.n_plus_one_detection, p.n_plus_one_threshold),
+            (p.burst_detection, p.burst_threshold),
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, n)| *n)
+        .max()
+        .unwrap_or(1);
+        if p.session_history_size < needed {
+            return err(format!(
+                "patterns.session_history_size ({}) must hold at least each enabled threshold ({})",
+                p.session_history_size, needed
+            ));
+        }
+        if !(0.0..=1.0).contains(&a.sampling.rate) {
+            return err("sampling.rate must be between 0.0 and 1.0".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "query-analytics")]
+impl AnalyticsToml {
+    /// The analytics engine's configuration.
+    pub fn to_analytics_config(&self) -> crate::analytics::AnalyticsConfig {
+        let p = &self.patterns;
+        let mut slow_query = crate::analytics::SlowQueryConfig::default()
+            .with_enabled(self.slow_query.enabled)
+            .with_threshold_ms(self.effective_slow_query_ms())
+            .with_max_query_length(self.slow_query.max_query_length)
+            .with_max_recent(self.slow_query.max_recent_entries);
+        if let Some(ref path) = self.slow_query.log_file {
+            slow_query = slow_query.with_log_file(path);
+        }
+        crate::analytics::AnalyticsConfig::builder()
+            .enabled(self.enabled)
+            .max_fingerprints(self.max_fingerprints as usize)
+            .queue_capacity(self.queue_capacity as usize)
+            .fingerprint_cache_size(self.fingerprint_cache_size as usize)
+            .fingerprint_cache_max_sql_bytes(self.fingerprint_cache_max_sql_bytes as usize)
+            .expose_query_text(self.expose_query_text)
+            .slow_query(slow_query)
+            .patterns(crate::analytics::PatternConfig {
+                n_plus_one_detection: p.n_plus_one_detection,
+                n_plus_one_threshold: p.n_plus_one_threshold,
+                n_plus_one_window: Duration::from_millis(p.n_plus_one_window_ms),
+                burst_detection: p.burst_detection,
+                burst_threshold: p.burst_threshold,
+                burst_window: Duration::from_millis(p.burst_window_ms),
+                session_history_size: p.session_history_size,
+                session_timeout: Duration::from_secs(p.session_timeout_secs),
+                max_sessions: p.max_sessions,
+                max_alerts: p.max_alerts,
+            })
+            .sampling(crate::analytics::SamplingConfig {
+                enabled: self.sampling.enabled,
+                rate: self.sampling.rate,
+                always_sample_slow: self.sampling.always_sample_slow,
+                always_sample_errors: self.sampling.always_sample_errors,
+            })
+            .build()
     }
 }
 
@@ -4448,6 +6001,10 @@ impl Default for AnalyticsToml {
 /// EXACTLY, so an absent `[anomaly]` section changes nothing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnomalyToml {
+    /// Master switch for the in-process anomaly detector. Default `true` so
+    /// existing 3.0/3.1 configs keep identical behaviour when omitted.
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
     /// Rolling window for the per-tenant rate EWMA, seconds. Must be >= 1.
     #[serde(default = "default_anomaly_rate_window_secs")]
     pub rate_window_secs: u64,
@@ -4514,6 +6071,7 @@ fn default_anomaly_max_auth_windows() -> usize {
 impl Default for AnomalyToml {
     fn default() -> Self {
         Self {
+            enabled: true,
             rate_window_secs: default_anomaly_rate_window_secs(),
             spike_z_threshold: default_anomaly_spike_z_threshold(),
             auth_window_secs: default_anomaly_auth_window_secs(),
@@ -4534,6 +6092,7 @@ impl AnomalyToml {
     /// `crate::anomaly::AnomalyConfig::default()` when the section is absent.
     pub fn to_anomaly_config(&self) -> crate::anomaly::AnomalyConfig {
         crate::anomaly::AnomalyConfig {
+            enabled: self.enabled,
             rate_window_secs: self.rate_window_secs,
             spike_z_threshold: self.spike_z_threshold,
             auth_window_secs: self.auth_window_secs,
@@ -4550,18 +6109,63 @@ impl AnomalyToml {
 /// Circuit-breaker configuration (TOML-friendly, always present). Converted to
 /// `crate::circuit_breaker::ManagerConfig` at startup and only enforced when
 /// the `circuit-breaker` feature is compiled in AND `enabled = true`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// A node's circuit opens when `failure_threshold` backend faults land within
+/// the last `failure_window_secs` (a sliding window: successes in between do
+/// not reset the count; a fault leaves the count when it is older than the
+/// window). An open circuit fast-fails for `open_secs`, then turns half-open
+/// and admits up to `half_open_max_probes` requests at once as probes:
+/// `success_threshold` successful probes close it, a failed one opens it
+/// again for another `open_secs`. Every key but `enabled` applies at a SIGHUP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CircuitBreakerToml {
-    /// Trip backends out of rotation after repeated failures. Default `false`.
+    /// Trip backends out of rotation after repeated failures. Default
+    /// `false`. Read at startup.
     pub enabled: bool,
-    /// Consecutive failures (within the failure window) that open a node's
-    /// circuit.
+    /// Backend faults within `failure_window_secs` that open a node's
+    /// circuit. Default 5, >= 1.
     pub failure_threshold: u32,
-    /// How long a circuit stays open before a half-open probe is allowed.
+    /// The sliding window the faults are counted in, seconds. Default 30,
+    /// >= 1.
+    pub failure_window_secs: u64,
+    /// How long a circuit stays open before a half-open probe is allowed,
+    /// seconds. Default 10. Also accepted as `cooldown_secs`.
+    #[serde(alias = "cooldown_secs")]
     pub open_secs: u64,
-    /// Successful probes required to close a half-open circuit.
+    /// Successful probes that close a half-open circuit. Default 3, >= 1.
+    /// Also accepted as `half_open_success_threshold`.
+    #[serde(alias = "half_open_success_threshold")]
     pub success_threshold: u32,
+    /// Requests a half-open circuit admits as probes at once; more are
+    /// fast-failed. Default 2, >= 1.
+    pub half_open_max_probes: u32,
+    /// SQLSTATEs of backend `ErrorResponse`s that count as node faults (an
+    /// SQL error is otherwise the backend answering, never a fault), e.g.
+    /// `["57P01", "57P03", "53300"]`. Default empty.
+    pub trip_on_sqlstates: Vec<String>,
+    /// Learn each node's normal failure level and trip only above it: the
+    /// threshold becomes `mean + adaptive_sigma * stddev` of the faults per
+    /// `failure_window_secs` period over the last `adaptive_window_secs`,
+    /// between `adaptive_min_threshold` and `adaptive_max_threshold`, once
+    /// `adaptive_min_samples` periods are known (`failure_threshold` until
+    /// then). Default `false`.
+    pub adaptive_enabled: bool,
+    /// The history the adaptive threshold learns from, seconds. Default
+    /// 3600, at least `failure_window_secs`.
+    pub adaptive_window_secs: u64,
+    /// Lowest adaptive threshold. Default 0 = `failure_threshold` (so a
+    /// node's quiet history never makes it trip sooner than without).
+    pub adaptive_min_threshold: u32,
+    /// Highest adaptive threshold. Default 100, at least the lowest.
+    pub adaptive_max_threshold: u32,
+    /// Standard deviations above the mean. Default 3.0, finite and >= 0.
+    pub adaptive_sigma: f64,
+    /// Periods of history needed before the threshold adapts. Default 10,
+    /// >= 2.
+    pub adaptive_min_samples: u32,
+    /// Per-node overrides (`[[circuit_breaker.nodes]]`).
+    pub nodes: Vec<CircuitBreakerNodeToml>,
 }
 
 impl Default for CircuitBreakerToml {
@@ -4569,9 +6173,199 @@ impl Default for CircuitBreakerToml {
         Self {
             enabled: false,
             failure_threshold: 5,
+            failure_window_secs: 30,
             open_secs: 10,
             success_threshold: 3,
+            half_open_max_probes: 2,
+            trip_on_sqlstates: Vec::new(),
+            adaptive_enabled: false,
+            adaptive_window_secs: 3600,
+            adaptive_min_threshold: 0,
+            adaptive_max_threshold: 100,
+            adaptive_sigma: 3.0,
+            adaptive_min_samples: 10,
+            nodes: Vec::new(),
         }
+    }
+}
+
+/// `[[circuit_breaker.nodes]]`: one node's own circuit settings. Unset keys
+/// take the `[circuit_breaker]` value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CircuitBreakerNodeToml {
+    /// The node: its `[[nodes]] name`, or its `host:port`.
+    pub node: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_threshold: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_window_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_threshold: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_open_max_probes: Option<u32>,
+}
+
+/// Most failure windows an adaptive circuit breaker's history covers
+/// (`adaptive_window_secs / failure_window_secs`): it keeps one count per
+/// window, about 24 bytes each per node, and recomputes its statistics over
+/// them once per window.
+const MAX_ADAPTIVE_PERIODS: u64 = 100_000;
+
+impl CircuitBreakerToml {
+    /// The adaptive floor: `adaptive_min_threshold`, or `failure_threshold`
+    /// when it is 0.
+    pub fn adaptive_floor(&self) -> u32 {
+        match self.adaptive_min_threshold {
+            0 => self.failure_threshold,
+            n => n,
+        }
+    }
+
+    /// Check the section: thresholds and windows, the SQLSTATEs, the
+    /// adaptive bounds, and that each node override names one configured
+    /// node once and sets something.
+    fn validate(&self, nodes: &[NodeConfig]) -> Result<()> {
+        let err = |m: String| Err(ProxyError::Config(format!("circuit_breaker.{m}")));
+        if self.failure_threshold == 0
+            || self.success_threshold == 0
+            || self.half_open_max_probes == 0
+        {
+            return err(
+                "failure_threshold, success_threshold and half_open_max_probes must be >= 1"
+                    .to_string(),
+            );
+        }
+        if self.failure_window_secs == 0 {
+            return err("failure_window_secs must be >= 1".to_string());
+        }
+        for code in &self.trip_on_sqlstates {
+            if code.len() != 5
+                || !code
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+            {
+                return err(format!(
+                    "trip_on_sqlstates: {code:?} is not a SQLSTATE (five digits or upper-case letters)"
+                ));
+            }
+        }
+        if self.adaptive_enabled {
+            if self.adaptive_min_samples < 2 {
+                return err("adaptive_min_samples must be >= 2".to_string());
+            }
+            let windows = std::iter::once(self.failure_window_secs)
+                .chain(self.nodes.iter().filter_map(|n| n.failure_window_secs));
+            for window in windows.filter(|w| *w > 0) {
+                let periods = self.adaptive_window_secs / window;
+                if periods < u64::from(self.adaptive_min_samples) {
+                    return err(format!(
+                        "adaptive_window_secs ({}) must cover adaptive_min_samples ({}) failure \
+                         windows of {window} s",
+                        self.adaptive_window_secs, self.adaptive_min_samples
+                    ));
+                }
+                if periods > MAX_ADAPTIVE_PERIODS {
+                    return err(format!(
+                        "adaptive_window_secs ({}) covers more than {MAX_ADAPTIVE_PERIODS} \
+                         failure windows of {window} s (the history keeps one count per window)",
+                        self.adaptive_window_secs
+                    ));
+                }
+            }
+            if !self.adaptive_sigma.is_finite() || self.adaptive_sigma < 0.0 {
+                return err("adaptive_sigma must be a finite number >= 0".to_string());
+            }
+            if self.adaptive_max_threshold < self.adaptive_floor() {
+                return err(format!(
+                    "adaptive_max_threshold ({}) must be at least the adaptive floor ({})",
+                    self.adaptive_max_threshold,
+                    self.adaptive_floor()
+                ));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for n in &self.nodes {
+            let Some(node) = nodes
+                .iter()
+                .find(|c| c.name.as_deref() == Some(n.node.as_str()) || c.address() == n.node)
+            else {
+                return err(format!(
+                    "nodes: {:?} is not a configured node (a [[nodes]] name or host:port)",
+                    n.node
+                ));
+            };
+            if !seen.insert(node.address().to_string()) {
+                return err(format!("nodes: {:?} has two entries", n.node));
+            }
+            if n.failure_threshold.is_none()
+                && n.failure_window_secs.is_none()
+                && n.open_secs.is_none()
+                && n.success_threshold.is_none()
+                && n.half_open_max_probes.is_none()
+            {
+                return err(format!("nodes: the entry for {:?} sets nothing", n.node));
+            }
+            if [
+                n.failure_threshold,
+                n.success_threshold,
+                n.half_open_max_probes,
+            ]
+            .contains(&Some(0))
+                || n.failure_window_secs == Some(0)
+            {
+                return err(format!(
+                    "nodes: {:?}: failure_threshold, failure_window_secs, success_threshold and \
+                     half_open_max_probes must be >= 1",
+                    n.node
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "circuit-breaker")]
+impl CircuitBreakerToml {
+    /// The breaker manager's configuration; `[[circuit_breaker.nodes]]`
+    /// entries are resolved to node addresses through `nodes`.
+    pub fn to_manager_config(&self, nodes: &[NodeConfig]) -> crate::circuit_breaker::ManagerConfig {
+        use crate::circuit_breaker::{
+            AdaptiveSettings, CircuitBreakerConfig, ManagerConfig, NodeOverride,
+        };
+        let base = CircuitBreakerConfig {
+            failure_threshold: self.failure_threshold,
+            failure_window: Duration::from_secs(self.failure_window_secs),
+            cooldown: Duration::from_secs(self.open_secs),
+            half_open_success_threshold: self.success_threshold,
+            half_open_max_probes: self.half_open_max_probes,
+            adaptive_enabled: self.adaptive_enabled,
+            adaptive: AdaptiveSettings {
+                window: Duration::from_secs(self.adaptive_window_secs),
+                min_threshold: self.adaptive_floor(),
+                max_threshold: self.adaptive_max_threshold,
+                sigma: self.adaptive_sigma,
+                min_samples: self.adaptive_min_samples as usize,
+            },
+            trip_on_sqlstates: self.trip_on_sqlstates.iter().cloned().collect(),
+            ..Default::default()
+        };
+        let mut config = ManagerConfig::new(base);
+        for n in &self.nodes {
+            let address = nodes
+                .iter()
+                .find(|c| c.name.as_deref() == Some(n.node.as_str()) || c.address() == n.node)
+                .map_or_else(|| n.node.clone(), |c| c.address().to_string());
+            let mut o = NodeOverride::new(address);
+            o.failure_threshold = n.failure_threshold;
+            o.failure_window = n.failure_window_secs.map(Duration::from_secs);
+            o.cooldown = n.open_secs.map(Duration::from_secs);
+            o.half_open_success_threshold = n.success_threshold;
+            o.half_open_max_probes = n.half_open_max_probes;
+            config = config.with_node_override(o);
+        }
+        config
     }
 }
 
@@ -4588,39 +6382,300 @@ pub enum RateLimitKeyBy {
     Database,
     /// A single global bucket for the whole proxy.
     Global,
+    /// One bucket per tenant, resolved from the session's pre-rewrite tenant
+    /// identity (or `[multi_tenancy] identify_by` at admission); a session
+    /// with no known tenant uses `unknown_tenant_key`.
+    Tenant,
+}
+
+/// What a request over its bucket's limit does (`[rate_limit] on_limit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitExceededAction {
+    /// Refused at once with SQLSTATE 53400.
+    #[default]
+    Reject,
+    /// Waits its turn among the bucket's waiters (FIFO) for a token, up to
+    /// `max_wait_ms`, then runs; refused (53400) when it cannot get one in
+    /// time or `queue_size` requests of the bucket already wait.
+    Queue,
+    /// Retries every `throttle_delay_ms` for a token, up to `max_wait_ms`,
+    /// then runs; refused like `queue`.
+    Throttle,
+}
+
+/// What a `/*cost=N*/` or `/*helios:cost=N*/` comment does (`[rate_limit] cost_hints`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitCostHints {
+    /// Hints are not read.
+    #[default]
+    Ignore,
+    /// A hint above the estimate raises it; a lower one is ignored (so a
+    /// client can never make a statement cheaper).
+    RaiseOnly,
+}
+
+/// A rate-limit session priority level (ordered from lowest to highest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitPriority {
+    Background,
+    Low,
+    Normal,
+    High,
+    Critical,
+}
+
+impl RateLimitPriority {
+    /// The level a startup `helios.priority` value names.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "background" => Some(Self::Background),
+            "low" => Some(Self::Low),
+            "normal" => Some(Self::Normal),
+            "high" => Some(Self::High),
+            "critical" => Some(Self::Critical),
+            _ => None,
+        }
+    }
+}
+
+/// `[rate_limit.priority]`: cost multipliers per session priority level
+/// (`Critical=0.5x`, `High=0.75x`, `Normal=1.0x`, `Low=1.5x`, `Background=2.0x`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RateLimitPriorityToml {
+    pub critical: f64,
+    pub high: f64,
+    pub normal: f64,
+    pub low: f64,
+    pub background: f64,
+}
+
+impl Default for RateLimitPriorityToml {
+    fn default() -> Self {
+        Self {
+            critical: 0.5,
+            high: 0.75,
+            normal: 1.0,
+            low: 1.5,
+            background: 2.0,
+        }
+    }
+}
+
+/// `[rate_limit.costs]`: the weights of the cost estimate
+/// (`cost_estimation = true`), in tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RateLimitCostsToml {
+    /// `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`.
+    pub select: u32,
+    /// `INSERT`, `COPY`.
+    pub insert: u32,
+    pub update: u32,
+    pub delete: u32,
+    /// `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `COMMENT`, `GRANT`, `REVOKE`.
+    pub ddl: u32,
+    /// `ANALYZE`, `VACUUM`, `REINDEX`, `CLUSTER`, `REFRESH`.
+    pub admin: u32,
+    /// `BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`,
+    /// `RELEASE`.
+    pub transaction: u32,
+    /// A read with a pgvector distance operator or distance function.
+    pub vector_search: u32,
+    /// Any other statement, and a legacy `FunctionCall`.
+    pub other: u32,
+    /// Factor for a statement that reads or changes a whole table (`SELECT
+    /// ... FROM` or `UPDATE`/`DELETE` without `WHERE`). >= 1.
+    pub full_scan_multiplier: u32,
+    /// Added per `ORDER BY`, `DISTINCT`, `UNION`, `CROSS JOIN`, `FULL [OUTER] JOIN`.
+    pub expensive_clause: u32,
+    /// Added per `JOIN` keyword.
+    pub join: u32,
+    /// Added per nested `(SELECT ...)` subquery.
+    pub subquery: u32,
+    /// Added per `GROUP BY` / `HAVING` / aggregate function.
+    pub aggregation: u32,
+    /// Added per `WITH` CTE clause.
+    pub cte: u32,
+    /// Optional per-statement cost cap (`0` defers to `[rate_limit] max_cost`
+    /// / the bucket burst).
+    pub max_cost: u32,
+}
+
+impl Default for RateLimitCostsToml {
+    fn default() -> Self {
+        Self {
+            select: 1,
+            insert: 2,
+            update: 3,
+            delete: 3,
+            ddl: 10,
+            admin: 5,
+            transaction: 1,
+            vector_search: 3,
+            other: 1,
+            full_scan_multiplier: 5,
+            expensive_clause: 1,
+            join: 1,
+            subquery: 2,
+            aggregation: 1,
+            cte: 1,
+            max_cost: 0,
+        }
+    }
+}
+
+/// `[[rate_limit.overrides]]`: one bucket's own limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimitOverrideToml {
+    /// The bucket, as it is displayed: `user:<name>`, `ip:<address>`,
+    /// `db:<database>`, `tenant:<id>` or `global`.
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
+    #[serde(
+        default,
+        alias = "exceeded_action",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub on_limit: Option<RateLimitExceededAction>,
+}
+
+/// A rate-limit bucket key as written (`user:alice`, `ip:10.0.0.7`,
+/// `db:shop`, `tenant:acme`, `global`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RateLimitKeySpec {
+    Global,
+    User(String),
+    ClientIp(std::net::IpAddr),
+    Database(String),
+    Tenant(String),
+}
+
+impl RateLimitKeySpec {
+    /// Parse a key as the limiter displays it.
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("global") {
+            return Ok(Self::Global);
+        }
+        let (kind, value) = text.split_once(':').ok_or_else(|| {
+            format!(
+                "rate-limit key {text:?} is not one of global, user:<name>, ip:<address>, \
+                 db:<database>, tenant:<id>"
+            )
+        })?;
+        if value.is_empty() {
+            return Err(format!("rate-limit key {text:?} names no {kind}"));
+        }
+        match kind {
+            "user" => Ok(Self::User(value.to_string())),
+            "db" => Ok(Self::Database(value.to_string())),
+            "tenant" => Ok(Self::Tenant(value.to_string())),
+            "ip" => value
+                .parse()
+                .map(Self::ClientIp)
+                .map_err(|_| format!("rate-limit key {text:?}: {value:?} is not an IP address")),
+            other => Err(format!(
+                "rate-limit key {text:?}: unknown kind {other:?} (global, user, ip, db, tenant)"
+            )),
+        }
+    }
 }
 
 /// Rate-limiting configuration (TOML-friendly, always present so configs
 /// round-trip on any build). Converted to `crate::rate_limit::RateLimitConfig`
 /// at startup and only enforced when the `rate-limiting` feature is compiled
 /// in AND `enabled = true`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// A SIGHUP applies every key live, to existing buckets too (they are
+/// resized at their next request), except `enabled`, `key_by` and
+/// `unknown_tenant_key`, which keep their running values and log "restart
+/// to apply" (a session's bucket key is resolved once, at its first
+/// request). `priority_by_user` applies from each session's next request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RateLimitToml {
     /// Enforce rate limits. Default `false`.
     pub enabled: bool,
-    /// Sustained queries per second per bucket.
+    /// Sustained queries per second per bucket. Default 1000, >= 1.
     pub default_qps: u32,
-    /// Burst capacity (token-bucket depth) per bucket.
+    /// Burst capacity (token-bucket depth) per bucket. Default 2000, >= 1.
     pub default_burst: u32,
     /// Requests each bucket may have in flight at once; a request over it is
     /// refused with 53400 (not queued). `0` = not enforced. Per-tenant
     /// concurrency with queueing is `[multi_tenancy]
-    /// max_active_queries_per_tenant`.
+    /// max_active_queries_per_tenant`. Also accepted as `default_concurrency`.
+    #[serde(alias = "default_concurrency")]
     pub max_concurrent: u32,
     /// What each bucket is keyed on.
     pub key_by: RateLimitKeyBy,
+    /// Under `key_by = "tenant"`: the bucket key used when a session has no
+    /// resolved tenant. `"_unknown"` (default) shares `tenant:_unknown`;
+    /// `"user"` or `"client_ip"` falls back to the session's user or IP.
+    pub unknown_tenant_key: String,
     /// An optional second limit beside the token bucket: at most
     /// `window_max_requests` requests per bucket within any `window_secs`.
     /// `0` (default) = no window.
     pub window_max_requests: u32,
     /// Length of that window, seconds. Default `60`; must be >= 1.
     pub window_secs: u64,
+    /// Sub-window counters the window is kept in: it is exact to
+    /// `window_secs / window_sub_windows`, and costs 4 bytes per sub-window
+    /// per bucket. Default 60; >= 1, and one sub-window at least 1 ms.
+    pub window_sub_windows: u32,
     /// How often the state of idle buckets is dropped (a bucket back at its
     /// capacity, a window with nothing in it: what a new request of that key
     /// would create anyway), seconds. Bounds memory with many distinct keys
     /// (`key_by = "client_ip"`). Default `60`; must be >= 1.
     pub cleanup_interval_secs: u64,
+    /// Most buckets with a state of their own. The requests of further keys
+    /// share one overflow bucket (the default limits) until idle buckets
+    /// are dropped. Default 100000; `0` = no bound.
+    pub max_buckets: usize,
+    /// Charge each request its estimated cost instead of one token (one
+    /// quote-aware pass over the statement per request). Default `false`.
+    /// Also accepted as `cost_estimation_enabled`.
+    #[serde(alias = "cost_estimation_enabled")]
+    pub cost_estimation: bool,
+    /// What a `/*cost=N*/` or `/*helios:cost=N*/` comment does: `ignore`
+    /// (default) or `raise_only`. Needs `cost_estimation`.
+    pub cost_hints: RateLimitCostHints,
+    /// Most tokens one request is charged; `0` (default) = `[rate_limit.costs]
+    /// max_cost` or the bucket's burst. A request is never charged more than
+    /// its bucket's burst, so a full bucket admits any request.
+    pub max_cost: u32,
+    /// What a request over its bucket's limit does: `reject` (default),
+    /// `queue` or `throttle`. Also accepted as `exceeded_action`.
+    #[serde(alias = "exceeded_action")]
+    pub on_limit: RateLimitExceededAction,
+    /// Longest a `queue` / `throttle` request waits for its token,
+    /// milliseconds; also the longest a message continuing an admitted
+    /// request is paced. Default 5000.
+    pub max_wait_ms: u64,
+    /// Requests of one bucket that may wait for a token at once; one more
+    /// is refused at once. Default 1000.
+    pub queue_size: u32,
+    /// The delay between a `throttle` request's tries, milliseconds.
+    /// Default 100.
+    pub throttle_delay_ms: u64,
+    /// `[rate_limit.costs]`: the weights of the estimate.
+    pub costs: RateLimitCostsToml,
+    /// `[rate_limit.priority]`: the cost multiplier of each priority level.
+    pub priority: RateLimitPriorityToml,
+    /// The priority each user's sessions run at (default `normal`). A client
+    /// may only lower its own, with the startup parameter `helios.priority`
+    /// (or `-c helios.priority=low` in `options`).
+    pub priority_by_user: std::collections::BTreeMap<String, RateLimitPriority>,
+    /// `[[rate_limit.overrides]]`: per-bucket limits.
+    pub overrides: Vec<RateLimitOverrideToml>,
 }
 
 impl Default for RateLimitToml {
@@ -4631,10 +6686,217 @@ impl Default for RateLimitToml {
             default_burst: 2000,
             max_concurrent: 0,
             key_by: RateLimitKeyBy::User,
+            unknown_tenant_key: "_unknown".to_string(),
             window_max_requests: 0,
             window_secs: 60,
+            window_sub_windows: 60,
             cleanup_interval_secs: 60,
+            max_buckets: 100_000,
+            cost_estimation: false,
+            cost_hints: RateLimitCostHints::Ignore,
+            max_cost: 0,
+            costs: RateLimitCostsToml::default(),
+            on_limit: RateLimitExceededAction::Reject,
+            max_wait_ms: 5000,
+            queue_size: 1000,
+            throttle_delay_ms: 100,
+            priority: RateLimitPriorityToml::default(),
+            priority_by_user: std::collections::BTreeMap::new(),
+            overrides: Vec::new(),
         }
+    }
+}
+
+impl RateLimitToml {
+    fn validate(&self) -> Result<()> {
+        let err = |m: String| Err(ProxyError::Config(format!("rate_limit.{m}")));
+        if self.window_secs == 0 || self.cleanup_interval_secs == 0 {
+            return err(
+                "window_secs and rate_limit.cleanup_interval_secs must be >= 1".to_string(),
+            );
+        }
+        if self.unknown_tenant_key.trim().is_empty() {
+            return err("unknown_tenant_key must not be empty".to_string());
+        }
+        if self.window_sub_windows == 0
+            || u64::from(self.window_sub_windows) > self.window_secs.saturating_mul(1000)
+        {
+            return err(format!(
+                "window_sub_windows must be >= 1 and leave each sub-window at least 1 ms \
+                 (window_secs = {} allows at most {})",
+                self.window_secs,
+                self.window_secs.saturating_mul(1000)
+            ));
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.default_qps == 0 || self.default_burst == 0 {
+            return err("default_qps and rate_limit.default_burst must be >= 1".to_string());
+        }
+        if self.cost_hints == RateLimitCostHints::RaiseOnly && !self.cost_estimation {
+            return err(
+                "cost_hints = \"raise_only\" needs cost_estimation = true (hints are read \
+                 with the estimate)"
+                    .to_string(),
+            );
+        }
+        if self.costs.full_scan_multiplier == 0 {
+            return err("costs.full_scan_multiplier must be >= 1".to_string());
+        }
+        let waits = |action: RateLimitExceededAction| action != RateLimitExceededAction::Reject;
+        let some_bucket_waits =
+            waits(self.on_limit) || self.overrides.iter().any(|o| o.on_limit.is_some_and(waits));
+        if some_bucket_waits && (self.max_wait_ms == 0 || self.queue_size == 0) {
+            return err(
+                "max_wait_ms and rate_limit.queue_size must be >= 1 when a bucket queues or \
+                 throttles"
+                    .to_string(),
+            );
+        }
+        if self.max_wait_ms > MAX_LIMIT_SECS * 1000
+            || self.throttle_delay_ms > MAX_LIMIT_SECS * 1000
+        {
+            return err(format!(
+                "max_wait_ms and rate_limit.throttle_delay_ms must be <= {} (1 year)",
+                MAX_LIMIT_SECS * 1000
+            ));
+        }
+        if (self.on_limit == RateLimitExceededAction::Throttle
+            || self
+                .overrides
+                .iter()
+                .any(|o| o.on_limit == Some(RateLimitExceededAction::Throttle)))
+            && self.throttle_delay_ms == 0
+        {
+            return err("throttle_delay_ms must be >= 1 when a bucket throttles".to_string());
+        }
+        let p = &self.priority;
+        if [p.critical, p.high, p.normal, p.low, p.background]
+            .iter()
+            .any(|m| !m.is_finite() || *m <= 0.0)
+        {
+            return err("priority multipliers must be finite and > 0".to_string());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for o in &self.overrides {
+            let key = RateLimitKeySpec::parse(&o.key)
+                .map_err(|e| ProxyError::Config(format!("rate_limit.overrides: {e}")))?;
+            if !seen.insert(format!("{key:?}")) {
+                return err(format!("overrides: {:?} has two entries", o.key));
+            }
+            if o.qps.is_none()
+                && o.burst.is_none()
+                && o.max_concurrent.is_none()
+                && o.on_limit.is_none()
+            {
+                return err(format!("overrides: the entry for {:?} sets nothing", o.key));
+            }
+            if o.qps == Some(0) || o.burst == Some(0) {
+                return err(format!(
+                    "overrides: {:?}: qps and burst must be >= 1",
+                    o.key
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "rate-limiting")]
+impl RateLimitToml {
+    /// The limiter's configuration.
+    pub fn to_rate_limit_config(&self) -> crate::rate_limit::RateLimitConfig {
+        use crate::rate_limit::{
+            CostHints, CostWeights, ExceededAction, LimitOverride, LimiterKey,
+            PriorityCostMultipliers, RateLimitConfig, SessionPriority,
+        };
+        let max_wait = Duration::from_millis(self.max_wait_ms);
+        let action = |a: RateLimitExceededAction| match a {
+            RateLimitExceededAction::Reject => ExceededAction::Reject,
+            RateLimitExceededAction::Queue => ExceededAction::Queue { max_wait },
+            RateLimitExceededAction::Throttle => ExceededAction::Throttle {
+                delay: Duration::from_millis(self.throttle_delay_ms),
+            },
+        };
+        let level = |p: RateLimitPriority| match p {
+            RateLimitPriority::Background => SessionPriority::Background,
+            RateLimitPriority::Low => SessionPriority::Low,
+            RateLimitPriority::Normal => SessionPriority::Normal,
+            RateLimitPriority::High => SessionPriority::High,
+            RateLimitPriority::Critical => SessionPriority::Critical,
+        };
+        let c = &self.costs;
+        let effective_max_cost = if self.max_cost > 0 {
+            self.max_cost
+        } else {
+            c.max_cost
+        };
+        let mut config = RateLimitConfig::builder()
+            .enabled(self.enabled)
+            .default_qps(self.default_qps)
+            .default_burst(self.default_burst)
+            .build();
+        if self.max_concurrent > 0 {
+            config.default_concurrency = self.max_concurrent;
+        }
+        config.max_in_flight = self.max_concurrent;
+        config.exceeded_action = action(self.on_limit);
+        config.queue_max_wait = max_wait;
+        config.queue_size = self.queue_size;
+        config.cleanup_interval = Duration::from_secs(self.cleanup_interval_secs.max(1));
+        config.window_size = Duration::from_secs(self.window_secs.max(1));
+        config.window_max_requests = self.window_max_requests;
+        config.window_sub_windows = self.window_sub_windows;
+        config.max_buckets = self.max_buckets;
+        config.priority_by_user = self
+            .priority_by_user
+            .iter()
+            .map(|(user, p)| (user.clone(), level(*p)))
+            .collect();
+        config.priority_cost_multipliers = PriorityCostMultipliers {
+            critical: self.priority.critical as f32,
+            high: self.priority.high as f32,
+            normal: self.priority.normal as f32,
+            low: self.priority.low as f32,
+            background: self.priority.background as f32,
+        };
+        config.cost_estimation_enabled = self.cost_estimation;
+        config.cost_hints = match self.cost_hints {
+            RateLimitCostHints::Ignore => CostHints::Ignore,
+            RateLimitCostHints::RaiseOnly => CostHints::RaiseOnly,
+        };
+        config.max_cost = effective_max_cost;
+        config.cost_weights = CostWeights {
+            select: c.select,
+            insert: c.insert,
+            update: c.update,
+            delete: c.delete,
+            ddl: c.ddl,
+            admin: c.admin,
+            transaction: c.transaction,
+            vector_search: c.vector_search,
+            other: c.other,
+            full_scan_multiplier: c.full_scan_multiplier,
+            expensive_clause: c.expensive_clause,
+            join: c.join,
+            subquery: c.subquery,
+            aggregation: c.aggregation,
+            cte: c.cte,
+            max_cost: c.max_cost,
+        };
+        for o in &self.overrides {
+            let Ok(key) = LimiterKey::parse(&o.key) else {
+                continue;
+            };
+            let mut limits = LimitOverride::new();
+            limits.qps = o.qps;
+            limits.burst = o.burst;
+            limits.max_concurrent = o.max_concurrent;
+            limits.exceeded_action = o.on_limit.map(action);
+            config.add_override(key, limits);
+        }
+        config
     }
 }
 
@@ -4653,6 +6915,13 @@ pub struct RoutingHintsConfig {
     /// Default `true`. Hint comments are valid SQL comments, so leaving them
     /// in is harmless; stripping keeps backend query logs clean.
     pub strip_hints: bool,
+    /// What a vector read (a `route=vector` hint, or a vector search
+    /// `[schema_routing]` sends to the nodes tagged `vector`) does when no
+    /// enabled, healthy, read-eligible node carries the tag. Default `read`.
+    pub vector_fallback: VectorFallback,
+    /// The replication delay `consistency=bounded` allows a standby when the
+    /// statement gives no `lag=`, in milliseconds. Default 1000; >= 1.
+    pub bounded_max_lag_ms: u64,
 }
 
 impl Default for RoutingHintsConfig {
@@ -4660,6 +6929,33 @@ impl Default for RoutingHintsConfig {
         Self {
             enabled: false,
             strip_hints: true,
+            vector_fallback: VectorFallback::default(),
+            bounded_max_lag_ms: 1_000,
+        }
+    }
+}
+
+/// `[routing_hints] vector_fallback`: where a vector read runs when no node
+/// tagged `vector` can serve it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorFallback {
+    /// As any other read: read offload or the session's node.
+    #[default]
+    Read,
+    /// On the primary.
+    Primary,
+    /// Not at all: the statement is refused with SQLSTATE 57P03.
+    Refuse,
+}
+
+impl VectorFallback {
+    /// The config spelling (also the metric label).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VectorFallback::Read => "read",
+            VectorFallback::Primary => "primary",
+            VectorFallback::Refuse => "refuse",
         }
     }
 }
@@ -4714,6 +7010,8 @@ impl Default for ProxyConfig {
             limits: LimitsToml::default(),
             journal: JournalToml::default(),
             admin: AdminToml::default(),
+            switchover: SwitchoverToml::default(),
+            batch: BatchToml::default(),
         }
     }
 }
@@ -4901,51 +7199,224 @@ impl Default for PluginToml {
 /// are operator-controlled, so this is acceptable; do NOT feed an
 /// untrusted-party-controlled env var into a `${...}` reference.
 ///
-/// Comment-awareness is intentionally LINE-LEVEL only: a line whose first
-/// non-whitespace byte is `#` (a full-line TOML comment) is copied verbatim so
-/// the many commented `${VAR}` examples in the shipped reference configs (some
-/// with no `:-default`) do not trigger the unset-variable error. A trailing
-/// `#` comment on a value line is NOT treated as a comment — a full
-/// TOML-comment-aware tokenizer is overkill for the shipped configs and out of
-/// scope here.
-fn substitute_env(text: &str) -> Result<String> {
-    // `split_inclusive` keeps the line terminator attached to each piece, so
-    // reassembling preserves the original text (including a missing trailing
-    // newline) exactly outside of the substituted spans.
+/// Comment- and quote-aware TOML pre-processor: `#` comments outside TOML
+/// string literals (both full-line and trailing inline `#` comments) are copied
+/// verbatim without expanding `${VAR}`, and environment variable values
+/// substituted inside `"..."` / `"""..."""` basic strings escape `\` and `"`
+/// (plus ASCII control characters) safely so arbitrary secret values cannot
+/// break TOML string syntax.
+pub(crate) fn substitute_env(text: &str) -> Result<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LexState {
+        Unquoted,
+        BasicString,
+        MultilineBasicString,
+        LiteralString,
+        MultilineLiteralString,
+    }
+
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        if line.trim_start().starts_with('#') {
-            // Full-line comment: copy verbatim, never substitute.
-            out.push_str(line);
-        } else {
-            substitute_line(line, &mut out)?;
+    let mut state = LexState::Unquoted;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        match state {
+            LexState::Unquoted => {
+                if bytes[i] == b'#' {
+                    // Comment runs to end of line (or EOF); copy verbatim.
+                    match text[i..].find('\n') {
+                        Some(nl) => {
+                            out.push_str(&text[i..=i + nl]);
+                            i += nl + 1;
+                        }
+                        None => {
+                            out.push_str(&text[i..]);
+                            break;
+                        }
+                    }
+                } else if text[i..].starts_with("\"\"\"") {
+                    out.push_str("\"\"\"");
+                    i += 3;
+                    state = LexState::MultilineBasicString;
+                } else if bytes[i] == b'"' {
+                    out.push('"');
+                    i += 1;
+                    state = LexState::BasicString;
+                } else if text[i..].starts_with("'''") {
+                    out.push_str("'''");
+                    i += 3;
+                    state = LexState::MultilineLiteralString;
+                } else if bytes[i] == b'\'' {
+                    out.push('\'');
+                    i += 1;
+                    state = LexState::LiteralString;
+                } else if text[i..].starts_with("${") {
+                    match parse_placeholder(&text[i + 2..], false)? {
+                        Some((value, consumed)) => {
+                            out.push_str(&value);
+                            i += 2 + consumed;
+                        }
+                        None => {
+                            out.push_str("${");
+                            i += 2;
+                        }
+                    }
+                } else {
+                    let ch = text[i..].chars().next().expect("i < bytes.len()");
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            LexState::BasicString => {
+                if bytes[i] == b'\\' {
+                    out.push('\\');
+                    i += 1;
+                    if i < bytes.len() {
+                        let ch = text[i..].chars().next().expect("i < bytes.len()");
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                } else if bytes[i] == b'"' {
+                    out.push('"');
+                    i += 1;
+                    state = LexState::Unquoted;
+                } else if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                    state = LexState::Unquoted;
+                } else if text[i..].starts_with("${") {
+                    match parse_placeholder(&text[i + 2..], true)? {
+                        Some((value, consumed)) => {
+                            out.push_str(&value);
+                            i += 2 + consumed;
+                        }
+                        None => {
+                            out.push_str("${");
+                            i += 2;
+                        }
+                    }
+                } else {
+                    let ch = text[i..].chars().next().expect("i < bytes.len()");
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            LexState::MultilineBasicString => {
+                if bytes[i] == b'\\' {
+                    out.push('\\');
+                    i += 1;
+                    if i < bytes.len() {
+                        let ch = text[i..].chars().next().expect("i < bytes.len()");
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                } else if text[i..].starts_with("\"\"\"") {
+                    let mut extra = 0;
+                    while extra < 2 && i + 3 + extra < bytes.len() && bytes[i + 3 + extra] == b'"' {
+                        out.push('"');
+                        extra += 1;
+                    }
+                    out.push_str("\"\"\"");
+                    i += 3 + extra;
+                    state = LexState::Unquoted;
+                } else if text[i..].starts_with("${") {
+                    match parse_placeholder(&text[i + 2..], true)? {
+                        Some((value, consumed)) => {
+                            out.push_str(&value);
+                            i += 2 + consumed;
+                        }
+                        None => {
+                            out.push_str("${");
+                            i += 2;
+                        }
+                    }
+                } else {
+                    let ch = text[i..].chars().next().expect("i < bytes.len()");
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            LexState::LiteralString => {
+                if bytes[i] == b'\'' {
+                    out.push('\'');
+                    i += 1;
+                    state = LexState::Unquoted;
+                } else if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                    state = LexState::Unquoted;
+                } else if text[i..].starts_with("${") {
+                    match parse_placeholder(&text[i + 2..], false)? {
+                        Some((value, consumed)) => {
+                            out.push_str(&value);
+                            i += 2 + consumed;
+                        }
+                        None => {
+                            out.push_str("${");
+                            i += 2;
+                        }
+                    }
+                } else {
+                    let ch = text[i..].chars().next().expect("i < bytes.len()");
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            LexState::MultilineLiteralString => {
+                if text[i..].starts_with("'''") {
+                    let mut extra = 0;
+                    while extra < 2 && i + 3 + extra < bytes.len() && bytes[i + 3 + extra] == b'\''
+                    {
+                        out.push('\'');
+                        extra += 1;
+                    }
+                    out.push_str("'''");
+                    i += 3 + extra;
+                    state = LexState::Unquoted;
+                } else if text[i..].starts_with("${") {
+                    match parse_placeholder(&text[i + 2..], false)? {
+                        Some((value, consumed)) => {
+                            out.push_str(&value);
+                            i += 2 + consumed;
+                        }
+                        None => {
+                            out.push_str("${");
+                            i += 2;
+                        }
+                    }
+                } else {
+                    let ch = text[i..].chars().next().expect("i < bytes.len()");
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
         }
     }
     Ok(out)
 }
 
-/// Expand every `${...}` reference in a single (non-comment) line into `out`.
-fn substitute_line(line: &str, out: &mut String) -> Result<()> {
-    let mut rest = line;
-    while let Some(idx) = rest.find("${") {
-        out.push_str(&rest[..idx]);
-        let body = &rest[idx + 2..]; // text after the opening "${"
-        match parse_placeholder(body)? {
-            Some((value, consumed)) => {
-                out.push_str(&value);
-                rest = &body[consumed..];
+/// Escape an environment variable value so it can be spliced safely inside a
+/// TOML basic string (`"..."` or `"""..."""`).
+fn escape_basic_string_env_value(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            '\u{0008}' => escaped.push_str("\\b"),
+            '\u{000C}' => escaped.push_str("\\f"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(escaped, "\\u{:04X}", c as u32);
             }
-            None => {
-                // Not a well-formed `${NAME...}`: emit the literal "${" and
-                // keep scanning after it so a later valid placeholder on the
-                // same line still expands.
-                out.push_str("${");
-                rest = body;
-            }
+            c => escaped.push(c),
         }
     }
-    out.push_str(rest);
-    Ok(())
+    escaped
 }
 
 /// Parse the body of a placeholder (the text AFTER the opening `${`).
@@ -4955,7 +7426,7 @@ fn substitute_line(line: &str, out: &mut String) -> Result<()> {
 /// when `body` is not a well-formed placeholder (the caller leaves it literal).
 /// Returns `Err` only for a well-formed `${NAME}` (no default) whose env var is
 /// unset.
-fn parse_placeholder(body: &str) -> Result<Option<(String, usize)>> {
+fn parse_placeholder(body: &str, escape_basic: bool) -> Result<Option<(String, usize)>> {
     let bytes = body.as_bytes();
     // NAME = [A-Za-z_][A-Za-z0-9_]*
     let mut n = 0;
@@ -4981,7 +7452,14 @@ fn parse_placeholder(body: &str) -> Result<Option<(String, usize)>> {
     if after.starts_with('}') {
         // `${NAME}` — must be set, no fallback.
         match std::env::var(name) {
-            Ok(v) => Ok(Some((v, n + 1))),
+            Ok(v) => {
+                let rendered = if escape_basic {
+                    escape_basic_string_env_value(&v)
+                } else {
+                    v
+                };
+                Ok(Some((rendered, n + 1)))
+            }
             Err(_) => Err(ProxyError::Config(format!(
                 "config env-var substitution: `${{{name}}}` references environment \
                  variable `{name}`, which is not set (and no `:-default` fallback \
@@ -4993,7 +7471,11 @@ fn parse_placeholder(body: &str) -> Result<Option<(String, usize)>> {
         match after_op.find('}') {
             Some(end) => {
                 let default = &after_op[..end];
-                let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
+                let value = match std::env::var(name) {
+                    Ok(v) if escape_basic => escape_basic_string_env_value(&v),
+                    Ok(v) => v,
+                    Err(_) => default.to_string(),
+                };
                 // consumed = NAME(n) + ":-"(2) + default(end) + "}"(1)
                 Ok(Some((value, n + 2 + end + 1)))
             }
@@ -5023,16 +7505,28 @@ fn parse_placeholder(body: &str) -> Result<Option<(String, usize)>> {
 /// paths. A genuine parse error (bad TOML syntax, wrong type) is still
 /// returned as `Err`, formatted exactly as the old direct `toml::from_str`
 /// call was.
-fn deserialize_reporting_ignored_paths(text: &str) -> Result<(ProxyConfig, Vec<String>)> {
+pub(crate) fn deserialize_reporting_ignored_paths(
+    text: &str,
+) -> Result<(ProxyConfig, Vec<String>)> {
     let mut ignored: Vec<String> = Vec::new();
     let deserializer = toml::Deserializer::new(text);
     let config: ProxyConfig = serde_ignored::deserialize(deserializer, |path| {
-        ignored.push(path.to_string());
+        ignored.push(toml_key_path(&path));
     })
     .map_err(|e| ProxyError::Config(format!("Failed to parse config: {}", e)))?;
     ignored.sort();
     ignored.dedup();
     Ok((config, ignored))
+}
+
+/// Strip `Option` `?` segments emitted by `serde_ignored` inside optional tables
+/// (`[tls]`, `[auth.jwt]`, `[auth.ldap]`, etc.) so reported paths match TOML spelling.
+fn toml_key_path(path: &serde_ignored::Path<'_>) -> String {
+    path.to_string()
+        .split('.')
+        .filter(|segment| *segment != "?")
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// Keys operators reach for that `ProxyConfig` never had, or had under another
@@ -5094,9 +7588,37 @@ const IGNORED_KEY_ALIASES: &[(&str, &str)] = &[
     ("tenants", "did you mean [multi_tenancy]?"),
     ("schema_routes", "did you mean [schema_routing]?"),
     (
-        "auth.jwt",
-        "there is no JWT auth: [auth] mode is \"passthrough\" or \"scram\"",
+        "auth.jwt.enabled",
+        "there is no auth.jwt.enabled: set [auth] mode = \"jwt\"",
     ),
+    (
+        "auth.jwt.issuer",
+        "did you mean 'auth.jwt.issuers'? (a list of accepted issuers)",
+    ),
+    (
+        "auth.jwt.secret",
+        "the HS* secret is read from a file: auth.jwt.hs256_secret_file",
+    ),
+    (
+        "auth.oauth.enabled",
+        "there is no auth.oauth.enabled: set [auth] mode = \"oauth\"",
+    ),
+    (
+        "auth.oauth.client_secret",
+        "the client secret is read from a file: auth.oauth.client_secret_file",
+    ),
+    (
+        "auth.ldap.enabled",
+        "there is no auth.ldap.enabled: set [auth] mode = \"ldap\"",
+    ),
+    ("auth.ldap.server", "did you mean 'auth.ldap.server_url'?"),
+    ("auth.ldap.url", "did you mean 'auth.ldap.server_url'?"),
+    (
+        "auth.ldap.bind_password",
+        "the bind password is read from a file: auth.ldap.bind_password_file",
+    ),
+    ("auth.role_mapping", "did you mean [[auth.role_map]]?"),
+    ("auth.roles", "did you mean [[auth.role_map]]?"),
     (
         "cache.l1",
         "there is no [cache.l1]: the cache's keys are flat under [cache] (l1_max_entries, \
@@ -5212,9 +7734,15 @@ const IGNORED_KEY_ALIASES: &[(&str, &str)] = &[
          write_timeout_secs, [load_balancer] read_write_split)",
     ),
     ("upgrade", "there is no [upgrade] section: the upgrade orchestrator is a library module"),
-    ("auth.enabled", "there is no auth.enabled: [auth] mode is \"passthrough\" or \"scram\""),
-    ("auth.api_key", "there is no API-key auth: [auth] mode is \"passthrough\" or \"scram\""),
-    ("auth.ldap", "there is no [auth.ldap]: [auth] mode is \"passthrough\" or \"scram\""),
+    (
+        "auth.enabled",
+        "there is no auth.enabled: choose the method with [auth] mode = \"passthrough\" | \
+         \"scram\" | \"jwt\" | \"oauth\" | \"api_key\" | \"ldap\" | \"cert\"",
+    ),
+    (
+        "auth.api_key",
+        "did you mean [auth.api_keys]? (with [auth] mode = \"api_key\": file = the key file)",
+    ),
     (
         "rate_limit.global_connections",
         "there is no global connection cap here: per-tenant concurrency is [multi_tenancy] \
@@ -5223,11 +7751,92 @@ const IGNORED_KEY_ALIASES: &[(&str, &str)] = &[
     ),
     (
         "rate_limit.tenant",
-        "there is no [[rate_limit.tenant]]: limits apply per bucket, key_by = user | client_ip | \
-         database | global",
+        "there is no [[rate_limit.tenant]]: limits apply per bucket; key_by = \"tenant\" gives \
+         each tenant its own, and a [[rate_limit.overrides]] entry (key = \"tenant:<id>\") its \
+         own limits",
+    ),
+    (
+        "rate_limit.retry_after",
+        "there is no retry_after switch: a refusal always names its retry delay (\"retry after \
+         N ms\"), and the gateways answer 429 with it",
+    ),
+    (
+        "rate_limit.user_limits_enabled",
+        "there are no per-scope switches: one key_by (user | client_ip | database | tenant | \
+         global) chooses each request's bucket",
+    ),
+    (
+        "rate_limit.database_limits_enabled",
+        "there are no per-scope switches: one key_by (user | client_ip | database | tenant | \
+         global) chooses each request's bucket",
+    ),
+    (
+        "rate_limit.client_ip_limits_enabled",
+        "there are no per-scope switches: one key_by (user | client_ip | database | tenant | \
+         global) chooses each request's bucket",
+    ),
+    (
+        "rate_limit.pattern_limits_enabled",
+        "there are no per-pattern limits: one key_by (user | client_ip | database | tenant | \
+         global) chooses each request's bucket; cost_estimation charges costly statements more",
+    ),
+    (
+        "rate_limit.replication_throttle_threshold_secs",
+        "there is no replication throttle: standby lag is measured in bytes; keep lagging \
+         standbys out of read routing with [lag_routing] max_lag_bytes",
+    ),
+    (
+        "rate_limit.queue_max_wait_secs",
+        "did you mean 'rate_limit.max_wait_ms'? (milliseconds)",
+    ),
+    (
+        "switchover.buffer_timeout",
+        "did you mean 'switchover.max_hold_ms'?",
+    ),
+    (
+        "switchover.switchover_buffer_capacity",
+        "did you mean 'switchover.max_held_requests'?",
+    ),
+    (
+        "switchover.max_buffered_queries",
+        "did you mean 'switchover.max_held_requests'?",
+    ),
+    ("batch.batch_tables", "did you mean 'batch.tables'?"),
+    ("batch.max_batch_size", "did you mean 'batch.max_rows'?"),
+    ("batch.max_batch_bytes", "did you mean 'batch.max_bytes'?"),
+    (
+        "pipeline",
+        "there is no [pipeline] section: the proxy already sends each extended-protocol \
+         batch (Parse/Bind/Describe/Execute up to a Sync or Flush) to the backend in one \
+         write; it does not overlap several Sync cycles",
     ),
     ("circuit_breaker.reset_timeout", "did you mean 'circuit_breaker.open_secs'?"),
-    ("circuit_breaker.half_open_requests", "did you mean 'circuit_breaker.success_threshold'?"),
+    (
+        "circuit_breaker.half_open_requests",
+        "did you mean 'circuit_breaker.success_threshold' (successful probes that close a \
+         circuit) or 'circuit_breaker.half_open_max_probes' (probes at once)?",
+    ),
+    (
+        "circuit_breaker.failure_conditions",
+        "there is no [circuit_breaker.failure_conditions]: backend faults (connect, read and \
+         write errors) always count, backend error SQLSTATEs count when listed in \
+         circuit_breaker.trip_on_sqlstates, and a slow query never trips a node",
+    ),
+    (
+        "circuit_breaker.sync_modes",
+        "there are no per-sync-mode thresholds: give a node its own with \
+         [[circuit_breaker.nodes]]",
+    ),
+    (
+        "analytics.alerts",
+        "there is no [analytics.alerts]: pattern alerts are GET /api/analytics/patterns and \
+         heliosdb_proxy_analytics_pattern_alerts_total{kind}; alert on the Prometheus series",
+    ),
+    (
+        "analytics.slow_query.log_parameters",
+        "parameters are never logged: an entry keeps the normalized statement (analytics.\
+         expose_query_text = true keeps the text as sent)",
+    ),
 ];
 
 /// Keys a serialised default `ProxyConfig` does not show (optional fields
@@ -5235,12 +7844,68 @@ const IGNORED_KEY_ALIASES: &[(&str, &str)] = &[
 /// so a typo next to them still gets a suggestion.
 const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "admin_token",
+    "tls",
+    "tls.enabled",
+    "tls.cert_path",
+    "tls.key_path",
+    "tls.ca_path",
+    "tls.require_client_cert",
+    "tls.backend_tls_mode",
+    "tls.backend_ca_path",
     "health.user",
     "health.password",
     "health.database",
     "topology.password",
     "auth.auth_file",
+    "auth.default_role",
+    "auth.tenant_claim",
+    "auth.role_map.role",
+    "auth.role_map.group",
+    "auth.role_map.claim",
+    "auth.role_map.value",
+    "auth.role_map.scope",
+    "auth.role_map.email_domain",
+    "auth.role_map.tenant",
+    "auth.role_map.user",
+    "auth.jwt",
+    "auth.jwt.issuers",
+    "auth.jwt.audience",
+    "auth.jwt.algorithms",
+    "auth.jwt.jwks_url",
+    "auth.jwt.jwks_file",
+    "auth.jwt.hs256_secret_file",
+    "auth.jwt.jwks_refresh_secs",
+    "auth.jwt.jwks_min_refresh_secs",
+    "auth.jwt.clock_skew_secs",
+    "auth.jwt.max_age_secs",
+    "auth.jwt.user_claim",
+    "auth.jwt.roles_claim",
+    "auth.jwt.groups_claim",
+    "auth.jwt.ca_path",
+    "auth.oauth",
+    "auth.oauth.introspection_url",
+    "auth.oauth.client_id",
+    "auth.oauth.client_secret_file",
+    "auth.oauth.issuer",
+    "auth.oauth.audience",
+    "auth.oauth.required_scopes",
+    "auth.oauth.ca_path",
+    "auth.api_keys",
+    "auth.api_keys.file",
+    "auth.ldap",
+    "auth.ldap.server_url",
+    "auth.ldap.bind_dn",
+    "auth.ldap.bind_password_file",
+    "auth.ldap.user_search_base",
+    "auth.ldap.user_filter",
+    "auth.ldap.group_attribute",
+    "auth.ldap.starttls",
+    "auth.ldap.ca_path",
+    "auth.cert",
+    "auth.cert.identity",
     "auto_promote.promote_url",
+    "plugins.trust_root",
+    "branch.admin_password",
     "nodes.host",
     "nodes.port",
     "nodes.http_port",
@@ -5250,14 +7915,71 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "nodes.name",
     "nodes.max_connections",
     "nodes.synchronous",
+    "nodes.tags",
+    "nodes.tls_sni",
+    "nodes.multi_writer",
+    "load_balancer.write_strategy",
+    "schema_routing.tables.name",
+    "schema_routing.tables.workload",
+    "schema_routing.tables.preferred_node",
+    "schema_routing.rules.pattern",
+    "schema_routing.rules.table",
+    "schema_routing.rules.workload",
+    "schema_routing.rules.target",
+    "schema_routing.rules.priority",
+    "schema_routing.discovery_user",
+    "schema_routing.discovery_password",
+    "schema_routing.discovery_database",
+    "hba.action",
+    "hba.user",
+    "hba.database",
+    "hba.address",
+    "agent_contracts.id",
+    "agent_contracts.read_only",
+    "agent_contracts.allowed_verbs",
+    "agent_contracts.allowed_tables",
+    "agent_contracts.denied_tables",
+    "agent_contracts.require_predicate_on",
+    "agent_contracts.require_predicate_on.table",
+    "agent_contracts.require_predicate_on.column",
+    "agent_contracts.require_limit",
+    "agent_contracts.max_rows",
+    "agent_contracts.allow_branch_tools",
+    "cache.dependency_resolution",
     "cache.tables.name",
     "cache.tables.ttl_secs",
     "cache.tables.exclude",
+    "query_rewrite.rules.match_table",
+    "query_rewrite.rules.match_regex",
+    "query_rewrite.rules.replace_table_with",
+    "query_rewrite.rules.append_where",
+    "query_rewrite.rules.add_limit",
+    "mirror.backend_password",
+    "mirror.backend_database",
+    "mirror.source_password",
+    "mirror.source_database",
+    "http_gateway.backend_password",
+    "http_gateway.backend_database",
+    "http_gateway.auth_token",
+    "http_gateway.allow_insecure",
+    "graphql_gateway.backend_password",
+    "graphql_gateway.backend_database",
+    "graphql_gateway.auth_token",
+    "graphql_gateway.allow_insecure",
+    "graphql_gateway.tables.name",
+    "graphql_gateway.tables.columns",
+    "mcp.backend_password",
+    "mcp.backend_database",
+    "mcp.contract",
     "mcp.auth_token",
+    "mcp.allow_insecure",
     "mcp.principals.id",
     "mcp.principals.token",
     "mcp.memory_backend_user",
     "mcp.memory_backend_password",
+    "anomaly.enabled",
+    "limits.max_concurrent_replays_per_node",
+    "lag_routing.causal_token_secret",
     "pool_mode.prepared_statement_mode",
     "multi_tenancy.tenant_settings.id",
     "multi_tenancy.tenant_settings.isolation",
@@ -5270,6 +7992,25 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "multi_tenancy.tenant_settings.max_journal_bytes",
     "multi_tenancy.tenant_settings.pool_max_idle",
     "multi_tenancy.tenant_settings.pool_max_connections",
+    "rate_limit.exceeded_action",
+    "rate_limit.default_concurrency",
+    "rate_limit.cost_estimation_enabled",
+    "rate_limit.overrides.key",
+    "rate_limit.overrides.qps",
+    "rate_limit.overrides.burst",
+    "rate_limit.overrides.max_concurrent",
+    "rate_limit.overrides.on_limit",
+    "rate_limit.overrides.exceeded_action",
+    "circuit_breaker.cooldown_secs",
+    "circuit_breaker.half_open_success_threshold",
+    "circuit_breaker.nodes.node",
+    "circuit_breaker.nodes.failure_threshold",
+    "circuit_breaker.nodes.failure_window_secs",
+    "circuit_breaker.nodes.open_secs",
+    "circuit_breaker.nodes.success_threshold",
+    "circuit_breaker.nodes.half_open_max_probes",
+    "analytics.slow_query.threshold_ms",
+    "analytics.slow_query.log_file",
 ];
 
 /// Every dotted key path `ProxyConfig` knows, taken from a serialised default
@@ -5626,6 +8367,42 @@ impl ProxyConfig {
         Ok(config)
     }
 
+    /// Load and parse a TOML configuration file (`${VAR}` expanded, `[ha]` and
+    /// column-exclusion rejected, `ignored_keys` populated) without failing
+    /// early on `strict_config` unknown keys or `validate()`, so
+    /// `heliosdb-proxy check` (`D4`) can collect every finding in one pass.
+    pub(crate) fn load_unvalidated_for_check(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Err(ProxyError::Config(format!(
+                "Configuration file not found: {}",
+                path.display()
+            )));
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| ProxyError::Config(format!("Failed to read config: {}", e)))?;
+        let contents = substitute_env(&raw)?;
+        let (mut config, ignored) = deserialize_reporting_ignored_paths(&contents)?;
+        if let Some(col_path) = column_exclusion_key(&contents) {
+            return Err(ProxyError::Config(format!(
+                "{col_path}: column-level exclusion is not supported (a SELECT *, a view or a \
+                 function hides which columns a read returns); keep the whole table out of \
+                 the cache with cache.exclude_tables or exclude = true in its \
+                 [[cache.tables]] entry"
+            )));
+        }
+        if ignored.iter().any(|p| p == "ha") {
+            return Err(ProxyError::Config(
+                "[ha] is not supported: HeliosProxy does not automatically promote databases unless the opt-in \
+                 [auto_promote] section (single proxy) is enabled. Otherwise configure an external HA manager to fence/promote, then use \
+                 [topology] provider = \"postgres\" or \"patroni\" with the postgres-topology \
+                 feature to track its primary. Static topology uses configured node roles."
+                    .to_string(),
+            ));
+        }
+        config.ignored_keys = ignored;
+        Ok(config)
+    }
+
     /// Add a node from host:port string
     pub fn add_node(&mut self, host_port: &str, role: &str) -> Result<()> {
         let parts: Vec<&str> = host_port.rsplitn(2, ':').collect();
@@ -5642,10 +8419,11 @@ impl ProxyConfig {
 
         let host = parts[1].to_string();
 
-        let role = match role {
-            "primary" => NodeRole::Primary,
-            "standby" => NodeRole::Standby,
-            "replica" => NodeRole::ReadReplica,
+        let (role, multi_writer) = match role {
+            "primary" => (NodeRole::Primary, false),
+            "multi_writer" | "multi-writer" | "coordinator" | "router" => (NodeRole::Primary, true),
+            "standby" => (NodeRole::Standby, false),
+            "replica" => (NodeRole::ReadReplica, false),
             _ => return Err(ProxyError::Config(format!("Unknown role: {}", role))),
         };
 
@@ -5659,6 +8437,9 @@ impl ProxyConfig {
             name: None,
             max_connections: 0,
             synchronous: false,
+            tags: Vec::new(),
+            tls_sni: None,
+            multi_writer,
             addr_cache: OnceLock::new(),
         });
 
@@ -5678,6 +8459,16 @@ impl ProxyConfig {
         let has_primary = self.nodes.iter().any(|n| n.role == NodeRole::Primary);
         if !has_primary {
             return Err(ProxyError::Config("No primary node configured".to_string()));
+        }
+        if self
+            .nodes
+            .iter()
+            .any(|n| n.multi_writer && n.role != NodeRole::Primary)
+        {
+            return Err(ProxyError::Config(
+                "nodes.multi_writer = true requires a writable node role (primary, multi_writer, coordinator, or router)"
+                    .to_string(),
+            ));
         }
 
         // `[multi_tenancy]` admission caps (H-05) and request budgets
@@ -5714,6 +8505,10 @@ impl ProxyConfig {
             (
                 "limits.max_concurrent_reconnects_per_node",
                 self.limits.max_concurrent_reconnects_per_node,
+            ),
+            (
+                "limits.max_concurrent_replays_per_node",
+                self.limits.max_concurrent_replays_per_node,
             ),
         ]
         .into_iter()
@@ -5940,6 +8735,7 @@ impl ProxyConfig {
         self.cache.validate_semantic_and_tables()?;
         self.cache.validate_refresh_ahead()?;
         self.cache.validate_heatmap()?;
+        self.cache.validate_dependency_and_single_flight()?;
 
         // Refuse to expose the admin API beyond loopback without a token. The
         // admin surface runs privileged operations (arbitrary SQL via
@@ -5974,6 +8770,173 @@ impl ProxyConfig {
             return Err(ProxyError::Config(
                 "admin.stats_max_items must be >= 1".to_string(),
             ));
+        }
+        self.switchover.validate()?;
+        self.batch.validate()?;
+        match self.pool.backend_protocol_version.trim() {
+            "3.0" | "3.2" => {}
+            other => {
+                return Err(ProxyError::Config(format!(
+                    "pool.backend_protocol_version '{}' is unsupported (expected \"3.0\" or \"3.2\")",
+                    other
+                )));
+            }
+        }
+        if let Some(sec) = self.lag_routing.causal_token_secret.as_deref() {
+            if sec.trim().is_empty() {
+                return Err(ProxyError::Config(
+                    "lag_routing.causal_token_secret must not be empty when set".to_string(),
+                ));
+            }
+        }
+
+        // `[auth]` SCRAM termination requires a non-empty user list file.
+        if self.auth.mode == AuthMode::Scram
+            && self
+                .auth
+                .auth_file
+                .as_deref()
+                .is_none_or(|p| p.trim().is_empty())
+        {
+            return Err(ProxyError::Config(
+                "auth.mode = \"scram\" requires a non-empty auth.auth_file".to_string(),
+            ));
+        }
+        self.auth.validate(self)?;
+
+        // Validate `use_proxy_auth` on HTTP, GraphQL, and MCP gateways.
+        for (section, enabled, use_proxy_auth, has_static_auth) in [
+            (
+                "http_gateway",
+                self.http_gateway.enabled,
+                self.http_gateway.use_proxy_auth,
+                self.http_gateway
+                    .auth_token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty()),
+            ),
+            (
+                "graphql_gateway",
+                self.graphql_gateway.enabled,
+                self.graphql_gateway.use_proxy_auth,
+                self.graphql_gateway
+                    .auth_token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty()),
+            ),
+            (
+                "mcp",
+                self.mcp.enabled,
+                self.mcp.use_proxy_auth,
+                self.mcp
+                    .auth_token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty())
+                    || !self.mcp.principals.is_empty(),
+            ),
+        ] {
+            if use_proxy_auth && has_static_auth {
+                return Err(ProxyError::Config(format!(
+                    "[{section}] use_proxy_auth = true cannot be combined with static auth_token / principals"
+                )));
+            }
+            if enabled && use_proxy_auth && !self.auth.mode.reads_credential() {
+                return Err(ProxyError::Config(format!(
+                    "[{section}] use_proxy_auth = true requires [auth] mode to be one of jwt, oauth, api_key, or ldap (got {:?})",
+                    self.auth.mode.as_str()
+                )));
+            }
+        }
+
+        // `[mirror]` bounds when traffic mirroring is enabled.
+        if self.mirror.enabled {
+            if !(self.mirror.sample_rate.is_finite()
+                && (0.0..=1.0).contains(&self.mirror.sample_rate))
+            {
+                return Err(ProxyError::Config(format!(
+                    "mirror.sample_rate must be a finite value in 0.0..=1.0 (got {})",
+                    self.mirror.sample_rate
+                )));
+            }
+            if self.mirror.queue_size == 0 {
+                return Err(ProxyError::Config(
+                    "mirror.queue_size must be >= 1".to_string(),
+                ));
+            }
+        }
+
+        // `[circuit_breaker]` bounds when circuit breaking is enabled.
+        if self.circuit_breaker.enabled {
+            if self.circuit_breaker.failure_threshold == 0 {
+                return Err(ProxyError::Config(
+                    "circuit_breaker.failure_threshold must be >= 1".to_string(),
+                ));
+            }
+            if self.circuit_breaker.open_secs == 0 {
+                return Err(ProxyError::Config(
+                    "circuit_breaker.open_secs must be >= 1".to_string(),
+                ));
+            }
+            if self.circuit_breaker.success_threshold == 0 {
+                return Err(ProxyError::Config(
+                    "circuit_breaker.success_threshold must be >= 1".to_string(),
+                ));
+            }
+        }
+
+        // Owner Decision A3: unauthenticated non-loopback HTTP/GraphQL/MCP
+        // gateway listeners error under `strict_config = true` and emit a
+        // startup warning under `strict_config = false`, unless
+        // `allow_insecure = true` is explicitly set on that gateway.
+        {
+            let non_loopback = |addr: &str| {
+                addr.parse::<std::net::SocketAddr>()
+                    .is_ok_and(|sa| !sa.ip().is_loopback())
+            };
+            let empty_token =
+                |tok: &Option<String>| tok.as_deref().is_none_or(|t| t.trim().is_empty());
+            for (section, enabled, addr, unauth, allow_insecure, auth_hint) in [
+                (
+                    "http_gateway",
+                    self.http_gateway.enabled,
+                    self.http_gateway.listen_address.as_str(),
+                    !self.http_gateway.use_proxy_auth && empty_token(&self.http_gateway.auth_token),
+                    self.http_gateway.allow_insecure,
+                    "[http_gateway] auth_token or use_proxy_auth = true",
+                ),
+                (
+                    "graphql_gateway",
+                    self.graphql_gateway.enabled,
+                    self.graphql_gateway.listen_address.as_str(),
+                    !self.graphql_gateway.use_proxy_auth
+                        && empty_token(&self.graphql_gateway.auth_token),
+                    self.graphql_gateway.allow_insecure,
+                    "[graphql_gateway] auth_token or use_proxy_auth = true",
+                ),
+                (
+                    "mcp",
+                    self.mcp.enabled,
+                    self.mcp.listen_address.as_str(),
+                    !self.mcp.use_proxy_auth
+                        && empty_token(&self.mcp.auth_token)
+                        && self.mcp.principals.is_empty(),
+                    self.mcp.allow_insecure,
+                    "[mcp] auth_token, [[mcp.principals]], or use_proxy_auth = true",
+                ),
+            ] {
+                if enabled && !allow_insecure && unauth && non_loopback(addr) {
+                    let detail = format!(
+                        "[{section}] listen_address '{addr}' is not loopback and no \
+                         authentication is configured; set {auth_hint}, bind \
+                         [{section}] listen_address to 127.0.0.1, or set \
+                         [{section}] allow_insecure = true to override"
+                    );
+                    if self.strict_config {
+                        return Err(ProxyError::Config(format!("strict_config: {detail}")));
+                    }
+                    tracing::warn!("{detail}");
+                }
+            }
         }
 
         // Operational limits/timeouts. Each of these was a compiled-in safety
@@ -6320,27 +9283,66 @@ impl ProxyConfig {
                     .to_string(),
             ));
         }
-
-        if self.rate_limit.window_secs == 0 || self.rate_limit.cleanup_interval_secs == 0 {
-            return Err(ProxyError::Config(
-                "rate_limit.window_secs and rate_limit.cleanup_interval_secs must be >= 1"
-                    .to_string(),
-            ));
-        }
+        self.validate_analytics_sections()?;
+        self.circuit_breaker.validate(&self.nodes)?;
+        self.rate_limit.validate()?;
 
         // `[schema_routing] analytics_node` must name a configured node (by
         // name or address): the proxy only ever routes to configured nodes,
         // and an unknown one would refuse every analytical read.
         if self.schema_routing.enabled && !self.schema_routing.analytics_node.is_empty() {
             let target = self.schema_routing.analytics_node.as_str();
-            if !self
-                .nodes
-                .iter()
-                .any(|n| n.name.as_deref() == Some(target) || n.address() == target)
-            {
+            if !self.nodes.iter().any(|n| n.is_named(target)) {
                 return Err(ProxyError::Config(format!(
                     "schema_routing.analytics_node {target:?} is not a configured node (give a \
                      [[nodes]] name or host:port)"
+                )));
+            }
+        }
+        self.validate_schema_routing()?;
+        for node in &self.nodes {
+            if let Some(bad) = node.tags.iter().find(|t| !valid_node_tag(t)) {
+                return Err(ProxyError::Config(format!(
+                    "nodes ({}): tag {bad:?} is not valid (1 to {MAX_NODE_TAG_BYTES} bytes of \
+                     A-Z a-z 0-9 _ . -)",
+                    node.address()
+                )));
+            }
+            if let Some(sni) = node.tls_sni.as_deref() {
+                let sni = sni.trim();
+                if sni.is_empty()
+                    || rustls::pki_types::ServerName::try_from(sni.to_string()).is_err()
+                {
+                    return Err(ProxyError::Config(format!(
+                        "nodes ({}): invalid tls_sni {sni:?} (expected non-empty DNS name or IP)",
+                        node.address()
+                    )));
+                }
+            }
+        }
+        if self.routing_hints.bounded_max_lag_ms == 0 {
+            return Err(ProxyError::Config(
+                "routing_hints.bounded_max_lag_ms must be >= 1".to_string(),
+            ));
+        }
+        self.validate_graphql_gateway()?;
+        let proxy_tls_enabled = self.tls.as_ref().is_some_and(|t| t.enabled);
+        for (section, enabled, use_proxy_tls) in [
+            (
+                "http_gateway",
+                self.http_gateway.enabled,
+                self.http_gateway.use_proxy_tls,
+            ),
+            (
+                "graphql_gateway",
+                self.graphql_gateway.enabled,
+                self.graphql_gateway.use_proxy_tls,
+            ),
+            ("mcp", self.mcp.enabled, self.mcp.use_proxy_tls),
+        ] {
+            if enabled && use_proxy_tls && !proxy_tls_enabled {
+                return Err(ProxyError::Config(format!(
+                    "{section}.use_proxy_tls = true requires [tls] enabled = true"
                 )));
             }
         }
@@ -6524,9 +9526,9 @@ impl ProxyConfig {
         // Memory is per principal, and the shared principal `default` (the
         // `auth_token` holders, or every caller with no token) is refused,
         // so the tools need a `[[mcp.principals]]` entry to be usable.
-        if self.mcp.memory_on() && self.mcp.principals.is_empty() {
+        if self.mcp.memory_on() && self.mcp.principals.is_empty() && !self.mcp.use_proxy_auth {
             return Err(ProxyError::Config(
-                "[mcp] memory_enabled = true needs at least one [[mcp.principals]] entry: \
+                "[mcp] memory_enabled = true needs at least one [[mcp.principals]] entry (or use_proxy_auth = true): \
                  memory belongs to a principal, and the memory tools refuse the shared \
                  principal \"default\" (the auth_token holders, or every caller when no token \
                  is configured)"
@@ -6560,6 +9562,27 @@ impl ProxyConfig {
                  logical source, or set strict_config = false to accept it",
                 self.mcp.backend_host, self.mcp.backend_port, self.mcp.tool_cache_ttl_secs
             )));
+        }
+
+        let server_tls_enabled = self.tls.as_ref().is_some_and(|t| t.enabled);
+        for (section, enabled, use_proxy_tls) in [
+            (
+                "http_gateway",
+                self.http_gateway.enabled,
+                self.http_gateway.use_proxy_tls,
+            ),
+            (
+                "graphql_gateway",
+                self.graphql_gateway.enabled,
+                self.graphql_gateway.use_proxy_tls,
+            ),
+            ("mcp", self.mcp.enabled, self.mcp.use_proxy_tls),
+        ] {
+            if enabled && use_proxy_tls && !server_tls_enabled {
+                return Err(ProxyError::Config(format!(
+                    "[{section}] use_proxy_tls = true requires [tls] enabled = true"
+                )));
+            }
         }
 
         Ok(())
@@ -6694,16 +9717,72 @@ impl ProxyConfig {
     /// Whether writes to the HTTP gateway's backend are visible to its SQL
     /// result cache through proxy routing or logical invalidation (C-02).
     pub fn http_gateway_cache_sees_writes(&self) -> bool {
+        self.gateway_backend_writes_seen(
+            &self.http_gateway.backend_host,
+            self.http_gateway.backend_port,
+        )
+    }
+
+    /// Whether writes to the GraphQL gateway's backend are visible to its
+    /// result cache through proxy routing or logical invalidation (C-02).
+    pub fn graphql_gateway_cache_sees_writes(&self) -> bool {
+        self.gateway_backend_writes_seen(
+            &self.graphql_gateway.backend_host,
+            self.graphql_gateway.backend_port,
+        )
+    }
+
+    /// Configured outbound backend TLS mode (`[tls] backend_tls_mode`, default
+    /// `Disable`).
+    pub fn backend_tls_mode(&self) -> crate::backend::TlsMode {
+        self.tls
+            .as_ref()
+            .map(|t| t.backend_tls_mode.to_tls_mode())
+            .unwrap_or(crate::backend::TlsMode::Disable)
+    }
+
+    /// Configured outbound backend CA bundle path (`[tls] backend_ca_path`,
+    /// falling back to `[tls] ca_path` when `backend_tls_mode` is enabled).
+    pub fn backend_ca_path(&self) -> Option<&str> {
+        let tls = self.tls.as_ref()?;
+        tls.backend_ca_path.as_deref().or_else(|| {
+            (tls.backend_tls_mode != BackendTlsMode::Disable)
+                .then_some(tls.ca_path.as_deref())
+                .flatten()
+        })
+    }
+
+    /// Optional explicit TLS SNI hostname configured on the node matching `node_addr`
+    /// (`host:port` or node name).
+    pub fn node_tls_sni(&self, node_addr: &str) -> Option<&str> {
+        self.nodes
+            .iter()
+            .find(|n| n.address() == node_addr || n.name.as_deref() == Some(node_addr))
+            .and_then(|n| n.tls_sni.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Whether this topology permits multiple concurrent writable nodes
+    /// (CockroachDB, YugabyteDB, Citus coordinators, Aurora Limitless routers).
+    pub fn is_multi_writer(&self) -> bool {
+        self.topology.multi_writer || self.nodes.iter().any(|n| n.multi_writer)
+    }
+
+    /// Strategy used when selecting among multiple writers. Falls back to
+    /// `load_balancer.read_strategy` when `write_strategy` is unset.
+    pub fn effective_write_strategy(&self) -> Strategy {
+        self.load_balancer
+            .write_strategy
+            .unwrap_or(self.load_balancer.read_strategy)
+    }
+
+    fn gateway_backend_writes_seen(&self, backend_host: &str, port: u16) -> bool {
         if self.cache.enabled && self.cache.invalidation_source == CacheInvalidationSource::Logical
         {
             return true;
         }
-        let host = self
-            .http_gateway
-            .backend_host
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        let port = self.http_gateway.backend_port;
+        let host = backend_host.trim_start_matches('[').trim_end_matches(']');
         let same_host = |a: &str| {
             a.trim_start_matches('[')
                 .trim_end_matches(']')
@@ -6726,6 +9805,143 @@ impl ProxyConfig {
         let loopback =
             matches!(host, "127.0.0.1" | "::1") || host.eq_ignore_ascii_case("localhost");
         same_host(listen_host) || (matches!(listen_host, "0.0.0.0" | "::" | "") && loopback)
+    }
+
+    fn validate_schema_routing(&self) -> Result<()> {
+        let s = &self.schema_routing;
+        for (name, value) in [
+            ("discovery_max_tables", s.discovery_max_tables as u64),
+            ("discovery_timeout_ms", s.discovery_timeout_ms),
+            ("refresh_interval_secs", s.refresh_interval_secs),
+        ] {
+            if value == 0 {
+                return Err(ProxyError::Config(format!(
+                    "schema_routing.{name} must be >= 1"
+                )));
+            }
+        }
+        if s.discovery_password.is_some() && s.discovery_user.is_none() {
+            return Err(ProxyError::Config(
+                "schema_routing.discovery_password is set without discovery_user (it is that \
+                 role's password; unset, discovery uses [health] user and password)"
+                    .to_string(),
+            ));
+        }
+        if let Some(bad) = s
+            .discovery_schemas
+            .iter()
+            .find(|schema| schema.trim().is_empty())
+        {
+            return Err(ProxyError::Config(format!(
+                "schema_routing.discovery_schemas: {bad:?} is not a schema name"
+            )));
+        }
+        if !s.enabled {
+            return Ok(());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for table in &s.tables {
+            let name = table.name.trim();
+            if name.is_empty() {
+                return Err(ProxyError::Config(
+                    "schema_routing.tables: an entry has no name".to_string(),
+                ));
+            }
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(ProxyError::Config(format!(
+                    "schema_routing.tables: {name:?} is listed twice"
+                )));
+            }
+            if schema_workload_class(&table.workload).is_none() {
+                return Err(ProxyError::Config(format!(
+                    "schema_routing.tables ({name}): workload {:?} is not one of oltp, olap, \
+                     htap, vector, mixed",
+                    table.workload
+                )));
+            }
+            let node = table.preferred_node.as_str();
+            if !node.is_empty() && !self.nodes.iter().any(|n| n.is_named(node)) {
+                return Err(ProxyError::Config(format!(
+                    "schema_routing.tables ({name}): preferred_node {node:?} is not a configured \
+                     node (give a [[nodes]] name or host:port)"
+                )));
+            }
+        }
+        for rule in &s.rules {
+            let target = rule.target.trim();
+            if target.is_empty() {
+                return Err(ProxyError::Config(
+                    "schema_routing.rules: an entry has no target".to_string(),
+                ));
+            }
+            let has_pattern = rule.pattern.as_deref().is_some_and(|p| !p.is_empty());
+            let has_table = rule.table.as_deref().is_some_and(|t| !t.trim().is_empty());
+            let has_workload = rule
+                .workload
+                .as_deref()
+                .is_some_and(|w| !w.trim().is_empty());
+            if !has_pattern && !has_table && !has_workload {
+                return Err(ProxyError::Config(
+                    "schema_routing.rules: each rule must set pattern, table, or workload"
+                        .to_string(),
+                ));
+            }
+            if let Some(pat) = rule.pattern.as_deref().filter(|p| !p.is_empty()) {
+                if let Err(e) = regex::Regex::new(pat) {
+                    return Err(ProxyError::Config(format!(
+                        "schema_routing.rules: invalid regex {pat:?}: {e}"
+                    )));
+                }
+            }
+            if let Some(w) = rule.workload.as_deref().filter(|w| !w.trim().is_empty()) {
+                if schema_workload_class(w).is_none() {
+                    return Err(ProxyError::Config(format!(
+                        "schema_routing.rules: workload {w:?} is not one of oltp, olap, htap, \
+                         vector, mixed"
+                    )));
+                }
+            }
+            let builtin_target = matches!(
+                target.to_ascii_lowercase().as_str(),
+                "analytics" | "vector" | "primary" | "read"
+            );
+            let tag_target = target.strip_prefix("tag:").is_some_and(valid_node_tag);
+            if !builtin_target && !tag_target && !self.nodes.iter().any(|n| n.is_named(target)) {
+                return Err(ProxyError::Config(format!(
+                    "schema_routing.rules: target {target:?} is not a configured node, built-in \
+                     target (analytics, vector, primary, read), or tag:<tag>"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_graphql_gateway(&self) -> Result<()> {
+        let g = &self.graphql_gateway;
+        if g.cache_ttl_secs == 0 {
+            return Err(ProxyError::Config(
+                "graphql_gateway.cache_ttl_secs must be >= 1".to_string(),
+            ));
+        }
+        if !g.enabled {
+            return Ok(());
+        }
+        for table in &g.tables {
+            if table.name.trim().is_empty() {
+                return Err(ProxyError::Config(
+                    "graphql_gateway.tables: an entry has no name".to_string(),
+                ));
+            }
+            if table.columns.is_empty() && !(g.introspect && g.expose_all_columns) {
+                return Err(ProxyError::Config(format!(
+                    "graphql_gateway.tables ({}): no columns listed; list the columns the type \
+                     exposes, or set introspect = true and expose_all_columns = true to expose \
+                     every column of the table",
+                    table.name
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Get primary node
@@ -6843,6 +10059,23 @@ pub struct PoolConfig {
     /// then turns out closed when its first request is sent is replaced by a
     /// fresh one once, with no node fault recorded.
     pub test_on_acquire: bool,
+    /// PostgreSQL wire protocol version spoken on outbound backend dials:
+    /// `"3.0"` (default, universally compatible with PG 14-18, CockroachDB,
+    /// YugabyteDB, Citus, Aurora, Neon, HeliosDB) or `"3.2"` (PG 18+ with
+    /// variable-length cancel keys and `_pq_.*` negotiation; falls back to
+    /// `"3.0"` if a backend rejects `3.2` with `0A000` or negotiates down via `'v'`).
+    #[serde(default = "default_backend_protocol_version")]
+    pub backend_protocol_version: String,
+    /// Forward internal `hdb_*` `ParameterStatus` (`'S'`) frames (shard epoch,
+    /// shard ID, routing metadata) to downstream PostgreSQL clients. Default
+    /// `false` strips `hdb_*` frames at the client boundary so standard drivers
+    /// never see non-standard GUCs while the proxy still tracks node state.
+    #[serde(default)]
+    pub forward_hdb_params: bool,
+}
+
+fn default_backend_protocol_version() -> String {
+    "3.0".to_string()
 }
 
 impl Default for PoolConfig {
@@ -6854,11 +10087,20 @@ impl Default for PoolConfig {
             max_lifetime_secs: DEFAULT_POOL_MAX_LIFETIME_SECS,
             acquire_timeout_secs: DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS,
             test_on_acquire: DEFAULT_POOL_TEST_ON_ACQUIRE,
+            backend_protocol_version: default_backend_protocol_version(),
+            forward_hdb_params: false,
         }
     }
 }
 
 impl PoolConfig {
+    /// Wire protocol version integer corresponding to `backend_protocol_version`.
+    pub fn backend_protocol_version_code(&self) -> u32 {
+        match self.backend_protocol_version.trim() {
+            "3.2" => crate::protocol::PG_PROTOCOL_V3_2,
+            _ => crate::protocol::PG_PROTOCOL_V3_0,
+        }
+    }
     /// Get idle timeout as Duration
     pub fn idle_timeout(&self) -> Duration {
         Duration::from_secs(self.idle_timeout_secs)
@@ -6886,6 +10128,10 @@ impl PoolConfig {
 pub struct LoadBalancerConfig {
     /// Routing strategy for read queries
     pub read_strategy: Strategy,
+    /// Optional routing strategy for writes when `[topology] multi_writer = true`
+    /// or `[[nodes]]` declares multiple writers (`role = "multi_writer" | "coordinator" | "router"`).
+    /// Defaults to `read_strategy` when unset.
+    pub write_strategy: Option<Strategy>,
     /// Enable read/write splitting: writes go to the primary and, per
     /// `standby_reads`, standby-safe reads to standbys. `false` keeps every
     /// statement on the session's node.
@@ -6917,6 +10163,7 @@ impl Default for LoadBalancerConfig {
     fn default() -> Self {
         Self {
             read_strategy: Strategy::RoundRobin,
+            write_strategy: None,
             read_write_split: true,
             standby_reads: StandbyReads::default(),
             read_your_writes_ms: 1000,
@@ -7057,7 +10304,7 @@ impl HealthConfig {
 }
 
 /// Backend node configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct NodeConfig {
     /// Node host
     pub host: String,
@@ -7091,12 +10338,109 @@ pub struct NodeConfig {
     /// `[load_balancer] standby_reads = "sync"`. Default `false`.
     #[serde(default)]
     pub synchronous: bool,
+    /// Labels routing selects nodes by (`tags = ["vector", "analytics"]`),
+    /// compared ASCII-case-insensitively. Each 1 to 63 bytes of `A-Z a-z 0-9
+    /// _ . -`. Default none.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Optional explicit TLS SNI hostname sent to this backend node when outbound
+    /// backend TLS (`[tls] backend_tls_mode = "prefer" | "require"`) is active.
+    /// Defaults to `host` when unset.
+    #[serde(default)]
+    pub tls_sni: Option<String>,
+    /// Whether this writable node operates as part of a multi-writer cluster
+    /// (set automatically for `role = "multi_writer" | "coordinator" | "router"`).
+    #[serde(default)]
+    pub multi_writer: bool,
     /// Lazily-computed `"host:port"` string, cached so the hot query path
     /// (looked up several times per read query — health, circuit-breaker,
     /// lag, and the winning node) doesn't `format!()` a fresh `String` on
     /// every call. Not part of the wire/config format.
     #[serde(skip)]
     addr_cache: OnceLock<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NodeRoleWire {
+    Primary,
+    Standby,
+    #[serde(rename = "replica")]
+    ReadReplica,
+    #[serde(
+        rename = "multi_writer",
+        alias = "multi-writer",
+        alias = "multiwriter",
+        alias = "coordinator",
+        alias = "router"
+    )]
+    MultiWriter,
+}
+
+#[derive(Deserialize)]
+struct NodeConfigWire {
+    host: String,
+    #[serde(default = "default_node_port")]
+    port: u16,
+    #[serde(default = "default_http_port")]
+    http_port: u16,
+    role: NodeRoleWire,
+    #[serde(default = "default_node_weight")]
+    weight: u32,
+    #[serde(default = "default_node_enabled")]
+    enabled: bool,
+    name: Option<String>,
+    #[serde(default)]
+    max_connections: usize,
+    #[serde(default)]
+    synchronous: bool,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    tls_sni: Option<String>,
+    #[serde(default)]
+    multi_writer: bool,
+}
+
+impl<'de> Deserialize<'de> for NodeConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = NodeConfigWire::deserialize(deserializer)?;
+        let (role, inferred_multi_writer) = match wire.role {
+            NodeRoleWire::Primary => (NodeRole::Primary, false),
+            NodeRoleWire::Standby => (NodeRole::Standby, false),
+            NodeRoleWire::ReadReplica => (NodeRole::ReadReplica, false),
+            NodeRoleWire::MultiWriter => (NodeRole::Primary, true),
+        };
+        Ok(Self {
+            host: wire.host,
+            port: wire.port,
+            http_port: wire.http_port,
+            role,
+            weight: wire.weight,
+            enabled: wire.enabled,
+            name: wire.name,
+            max_connections: wire.max_connections,
+            synchronous: wire.synchronous,
+            tags: wire.tags,
+            tls_sni: wire.tls_sni,
+            multi_writer: wire.multi_writer || inferred_multi_writer,
+            addr_cache: OnceLock::new(),
+        })
+    }
+}
+
+const MAX_NODE_TAG_BYTES: usize = 63;
+
+/// Whether `tag` is a valid `[[nodes]] tags` entry (1..=63 bytes of
+/// `A-Z a-z 0-9 _ . -`).
+pub fn valid_node_tag(tag: &str) -> bool {
+    (1..=MAX_NODE_TAG_BYTES).contains(&tag.len())
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 fn default_http_port() -> u16 {
@@ -7127,6 +10471,9 @@ impl Default for NodeConfig {
             name: None,
             max_connections: 0,
             synchronous: false,
+            tags: Vec::new(),
+            tls_sni: None,
+            multi_writer: false,
             addr_cache: OnceLock::new(),
         }
     }
@@ -7156,6 +10503,16 @@ impl NodeConfig {
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.host)
     }
+
+    /// Whether this node carries `tag` (ASCII-case-insensitive).
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+    }
+
+    /// Whether `name` matches this node's `name` or `host:port` `address()`.
+    pub fn is_named(&self, name: &str) -> bool {
+        self.name.as_deref() == Some(name) || self.address() == name
+    }
 }
 
 /// Node role
@@ -7171,8 +10528,35 @@ pub enum NodeRole {
     ReadReplica,
 }
 
+/// Outbound TLS policy for proxy-initiated backend connections (`[tls]
+/// backend_tls_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendTlsMode {
+    /// Plain TCP only (default).
+    #[default]
+    Disable,
+    /// Attempt PostgreSQL `SSLRequest` TLS upgrade; fall back to plain TCP if
+    /// the server refuses.
+    Prefer,
+    /// Require PostgreSQL `SSLRequest` TLS upgrade.
+    Require,
+}
+
+impl BackendTlsMode {
+    /// Convert to [`crate::backend::TlsMode`].
+    pub fn to_tls_mode(self) -> crate::backend::TlsMode {
+        match self {
+            BackendTlsMode::Disable => crate::backend::TlsMode::Disable,
+            BackendTlsMode::Prefer => crate::backend::TlsMode::Prefer,
+            BackendTlsMode::Require => crate::backend::TlsMode::Require,
+        }
+    }
+}
+
 /// TLS configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TlsConfig {
     /// Enable TLS for client connections
     pub enabled: bool,
@@ -7184,6 +10568,12 @@ pub struct TlsConfig {
     pub ca_path: Option<String>,
     /// Require client certificates
     pub require_client_cert: bool,
+    /// Outbound TLS mode for gateway/backend connections. Default `"disable"`.
+    #[serde(default)]
+    pub backend_tls_mode: BackendTlsMode,
+    /// Optional CA PEM bundle trusted for outbound backend TLS connections.
+    #[serde(default)]
+    pub backend_ca_path: Option<String>,
 }
 
 #[cfg(test)]
@@ -7523,9 +10913,10 @@ mod tests {
                 .unwrap()
                 .contains("[multi_tenancy] tenant_column")
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let path = dir.path().join("proxy.toml");
-        std::fs::write(&path, format!("strict_config = true\n{text}")).unwrap();
+        crate::test_tmp::write_private(&path, format!("strict_config = true\n{text}").as_bytes())
+            .unwrap();
         let e = ProxyConfig::from_file(path.to_str().unwrap())
             .unwrap_err()
             .to_string();
@@ -7764,7 +11155,7 @@ mod tests {
              max_journal_bytes_per_tenant = 4096\n",
         )
         .unwrap();
-        config.journal.dir = "/tmp/proxy-journal".into();
+        config.journal.dir = "/var/lib/heliosproxy/journal".into();
         let error = config.validate().unwrap_err().to_string();
         assert!(
             error.contains("cannot be combined with journal.dir"),
@@ -7856,14 +11247,7 @@ mod tests {
     fn strict_config_error_and_loaded_config_carry_the_ignored_keys() {
         let src =
             std::fs::read_to_string("config/proxy.example.toml").expect("example config present");
-        let stamp = format!(
-            "{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let dir = crate::test_tmp::tempdir();
         // The example config has no `[rate_limit]` table, so one can be
         // appended with the field report's wrong key names.
         assert!(
@@ -7874,12 +11258,11 @@ mod tests {
             format!("{src}\n[rate_limit]\nenabled = false\nglobal_qps = 1\nglobal_burst = 1\n");
 
         let strict = format!("strict_config = true\n{with_typos}");
-        let path = std::env::temp_dir().join(format!("helios-hint-strict-{stamp}.toml"));
-        std::fs::write(&path, strict).unwrap();
-        let err = ProxyConfig::from_file(path.to_str().unwrap())
+        let strict_path = dir.path().join("strict-cfg.toml");
+        crate::test_tmp::write_private(&strict_path, strict.as_bytes()).unwrap();
+        let err = ProxyConfig::from_file(strict_path.to_str().unwrap())
             .unwrap_err()
             .to_string();
-        let _ = std::fs::remove_file(&path);
         assert!(
             err.contains("rate_limit.global_qps (did you mean 'rate_limit.default_qps'?)")
                 && err
@@ -7887,10 +11270,9 @@ mod tests {
             "{err}"
         );
 
-        let path = std::env::temp_dir().join(format!("helios-hint-lax-{stamp}.toml"));
-        std::fs::write(&path, with_typos).unwrap();
-        let config = ProxyConfig::from_file(path.to_str().unwrap()).unwrap();
-        let _ = std::fs::remove_file(&path);
+        let lax_path = dir.path().join("lax-cfg.toml");
+        crate::test_tmp::write_private(&lax_path, with_typos.as_bytes()).unwrap();
+        let config = ProxyConfig::from_file(lax_path.to_str().unwrap()).unwrap();
         assert_eq!(
             config.ignored_keys,
             vec![
@@ -7987,8 +11369,10 @@ role = "primary"
                 "ai_cache",
                 "auth.api_key",
                 "auth.enabled",
-                "auth.jwt",
-                "auth.ldap",
+                "auth.jwt.enabled",
+                "auth.jwt.issuer",
+                "auth.ldap.enabled",
+                "auth.ldap.server",
                 "cache.query",
                 "circuit_breaker.half_open_requests",
                 "circuit_breaker.reset_timeout",
@@ -8018,9 +11402,12 @@ role = "primary"
             ("transparent_write_routing", "primary"),
             ("upgrade", "library"),
             ("auth.enabled", "passthrough"),
-            ("auth.jwt", "passthrough"),
-            ("auth.api_key", "passthrough"),
-            ("auth.ldap", "passthrough"),
+            ("auth.enabled", "\"jwt\""),
+            ("auth.jwt.enabled", "mode = \"jwt\""),
+            ("auth.jwt.issuer", "auth.jwt.issuers"),
+            ("auth.api_key", "[auth.api_keys]"),
+            ("auth.ldap.enabled", "mode = \"ldap\""),
+            ("auth.ldap.server", "auth.ldap.server_url"),
             ("rate_limit.global_qps", "rate_limit.default_qps"),
             (
                 "rate_limit.global_connections",
@@ -8059,19 +11446,12 @@ role = "primary"
             std::fs::read_to_string("config/proxy.example.toml").expect("example config present");
         // Top-level keys must precede the first table header.
         let strict = format!("strict_config = true\nnonsense_top_level = 1\n{src}");
-        let path = std::env::temp_dir().join(format!(
-            "helios-strict-{}-{}.toml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, strict).unwrap();
+        let dir = crate::test_tmp::tempdir();
+        let path = dir.path().join("cfg.toml");
+        crate::test_tmp::write_private(&path, strict.as_bytes()).unwrap();
         let err = ProxyConfig::from_file(path.to_str().unwrap())
             .unwrap_err()
             .to_string();
-        let _ = std::fs::remove_file(&path);
         assert!(
             err.contains("unknown config keys") && err.contains("nonsense_top_level"),
             "{err}"
@@ -8088,19 +11468,12 @@ role = "primary"
         let src =
             std::fs::read_to_string("config/proxy.example.toml").expect("example config present");
         let strict = format!("strict_config = true\n{src}\n[journal]\nfsyncc = \"commit\"\n");
-        let path = std::env::temp_dir().join(format!(
-            "helios-strict-nested-{}-{}.toml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, strict).unwrap();
+        let dir = crate::test_tmp::tempdir();
+        let path = dir.path().join("cfg.toml");
+        crate::test_tmp::write_private(&path, strict.as_bytes()).unwrap();
         let err = ProxyConfig::from_file(path.to_str().unwrap())
             .unwrap_err()
             .to_string();
-        let _ = std::fs::remove_file(&path);
         assert!(
             err.contains("unknown config keys") && err.contains("journal.fsyncc"),
             "{err}"
@@ -8114,17 +11487,10 @@ role = "primary"
         let src =
             std::fs::read_to_string("config/proxy.example.toml").expect("example config present");
         let lenient = format!("{src}\n[journal]\nfsyncc = \"commit\"\n");
-        let path = std::env::temp_dir().join(format!(
-            "helios-lenient-nested-{}-{}.toml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, lenient).unwrap();
+        let dir = crate::test_tmp::tempdir();
+        let path = dir.path().join("cfg.toml");
+        crate::test_tmp::write_private(&path, lenient.as_bytes()).unwrap();
         let result = ProxyConfig::from_file(path.to_str().unwrap());
-        let _ = std::fs::remove_file(&path);
         assert!(result.is_ok(), "{:?}", result.err());
     }
 
@@ -8734,6 +12100,7 @@ database = "helios"
             queue_capacity: 128,
             fingerprint_cache_size: 0,
             fingerprint_cache_max_sql_bytes: 512,
+            ..Default::default()
         };
         let s = toml::to_string(&base).unwrap();
         assert!(s.contains("[analytics]"), "serialized config: {s}");
@@ -8803,6 +12170,7 @@ database = "helios"
         let mut base = ProxyConfig::default();
         base.add_node("localhost:5432", "primary").unwrap();
         base.anomaly = AnomalyToml {
+            enabled: false,
             rate_window_secs: 30,
             spike_z_threshold: 4.5,
             auth_window_secs: 120,
@@ -8816,6 +12184,7 @@ database = "helios"
         let s = toml::to_string(&base).unwrap();
         assert!(s.contains("[anomaly]"), "serialized config: {s}");
         let cfg: ProxyConfig = toml::from_str(&s).unwrap();
+        assert!(!cfg.anomaly.enabled);
         assert_eq!(cfg.anomaly.rate_window_secs, 30);
         assert_eq!(cfg.anomaly.spike_z_threshold, 4.5);
         assert_eq!(cfg.anomaly.auth_window_secs, 120);
@@ -8917,6 +12286,7 @@ database = "helios"
         );
 
         let toml = AnomalyToml {
+            enabled: false,
             rate_window_secs: 15,
             spike_z_threshold: 2.5,
             auth_window_secs: 90,
@@ -8928,6 +12298,7 @@ database = "helios"
             max_seen_fingerprints: 500_000,
         };
         let rt = toml.to_anomaly_config();
+        assert!(!rt.enabled);
         assert_eq!(rt.rate_window_secs, 15);
         assert_eq!(rt.spike_z_threshold, 2.5);
         assert_eq!(rt.auth_window_secs, 90);
@@ -10678,22 +14049,14 @@ exclude = true
     #[test]
     fn exclude_columns_is_refused_at_load() {
         let load = |cache: &str| {
-            let path = std::env::temp_dir().join(format!(
-                "helios-exclude-columns-{}-{}.toml",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::write(
+            let dir = crate::test_tmp::tempdir();
+            let path = dir.path().join("cfg.toml");
+            crate::test_tmp::write_private(
                 &path,
-                format!("{cache}[[nodes]]\nhost = \"db\"\nrole = \"primary\"\n"),
+                format!("{cache}[[nodes]]\nhost = \"db\"\nrole = \"primary\"\n").as_bytes(),
             )
             .unwrap();
-            let loaded = ProxyConfig::from_file(path.to_str().unwrap());
-            let _ = std::fs::remove_file(&path);
-            loaded
+            ProxyConfig::from_file(path.to_str().unwrap())
         };
         for (cache, key) in [
             (
@@ -11190,14 +14553,14 @@ exclude = true
 
             [plugins]
             enabled = true
-            plugin_dir = "/tmp/helios-plugins"
+            plugin_dir = "/var/lib/heliosproxy/plugins"
             hot_reload = true
             memory_limit_mb = 128
             timeout_ms = 250
         "#;
         let config: ProxyConfig = toml::from_str(toml_text).expect("parse");
         assert!(config.plugins.enabled);
-        assert_eq!(config.plugins.plugin_dir, "/tmp/helios-plugins");
+        assert_eq!(config.plugins.plugin_dir, "/var/lib/heliosproxy/plugins");
         assert!(config.plugins.hot_reload);
         assert_eq!(config.plugins.memory_limit_mb, 128);
         assert_eq!(config.plugins.timeout_ms, 250);
@@ -11905,6 +15268,396 @@ exclude = true
         c.mcp.max_result_bytes = MCP_MAX_RESULT_BYTES_CEILING;
         assert!(c.validate().is_ok());
     }
+
+    #[test]
+    fn substitute_env_ignores_inline_comments_and_escapes_basic_strings() {
+        std::env::remove_var("HELIOS_SUBST_TEST_INLINE_COMMENT");
+        let input = "listen_address = \"127.0.0.1:5432\" # override via ${HELIOS_SUBST_TEST_INLINE_COMMENT}\n\
+                     tag = \"url#frag-${HELIOS_SUBST_TEST_INLINE_COMMENT:-ok}\" # trailing ${HELIOS_SUBST_TEST_INLINE_COMMENT}\n";
+        let out = substitute_env(input).unwrap();
+        assert!(out.contains("tag = \"url#frag-ok\""), "{out}");
+        assert!(
+            out.contains("# override via ${HELIOS_SUBST_TEST_INLINE_COMMENT}"),
+            "{out}"
+        );
+
+        std::env::set_var("HELIOS_SUBST_TEST_QUOTES", "pa\"ss\\word\nline2");
+        let raw = "admin_token = \"${HELIOS_SUBST_TEST_QUOTES}\"\n[[nodes]]\nhost = \"db\"\nrole = \"primary\"\n";
+        let expanded = substitute_env(raw).unwrap();
+        std::env::remove_var("HELIOS_SUBST_TEST_QUOTES");
+        let parsed: ProxyConfig = toml::from_str(&expanded).expect("valid TOML after escaping");
+        assert_eq!(parsed.admin_token.as_deref(), Some("pa\"ss\\word\nline2"));
+    }
+
+    #[test]
+    fn non_loopback_unauthenticated_gateways_follow_owner_decision_a3() {
+        let base = || {
+            let mut c = ProxyConfig::default();
+            c.add_node("localhost:5432", "primary").unwrap();
+            c
+        };
+
+        // Default GraphqlGatewayConfig keeps 0.0.0.0:9091.
+        assert_eq!(
+            GraphqlGatewayConfig::default().listen_address,
+            "0.0.0.0:9091"
+        );
+
+        // HTTP gateway off loopback without auth: warns when non-strict, errors when strict.
+        let mut c = base();
+        c.http_gateway.enabled = true;
+        c.http_gateway.listen_address = "0.0.0.0:9093".into();
+        assert!(c.validate().is_ok());
+        c.strict_config = true;
+        let err = c.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("http_gateway")
+                && err.contains("auth_token")
+                && err.contains("allow_insecure = true"),
+            "{err}"
+        );
+        c.http_gateway.allow_insecure = true;
+        assert!(c.validate().is_ok());
+        c.http_gateway.allow_insecure = false;
+        c.http_gateway.auth_token = Some("tok".into());
+        assert!(c.validate().is_ok());
+
+        // GraphQL gateway (only under graphql-gateway feature when strict_config is true).
+        #[cfg(feature = "graphql-gateway")]
+        {
+            let mut g = base();
+            g.strict_config = true;
+            g.graphql_gateway.enabled = true;
+            let err = g.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("graphql_gateway") && err.contains("allow_insecure = true"),
+                "{err}"
+            );
+            g.graphql_gateway.allow_insecure = true;
+            assert!(g.validate().is_ok());
+        }
+
+        // MCP gateway off loopback without auth_token or principals: rejected under strict_config,
+        // accepted with principals or auth_token or allow_insecure.
+        let mut m = base();
+        m.mcp.enabled = true;
+        m.mcp.listen_address = "0.0.0.0:9092".into();
+        assert!(m.validate().is_ok());
+        m.strict_config = true;
+        let err = m.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("[mcp]") && err.contains("allow_insecure = true"),
+            "{err}"
+        );
+        m.mcp.principals.push(McpPrincipal {
+            id: "agent1".into(),
+            token: "sec".into(),
+        });
+        assert!(m.validate().is_ok());
+    }
+
+    #[test]
+    fn mirror_circuit_breaker_scram_and_replay_limit_validations() {
+        let base = || {
+            let mut c = ProxyConfig::default();
+            c.add_node("localhost:5432", "primary").unwrap();
+            c
+        };
+
+        // [mirror] when enabled
+        for bad_rate in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let mut c = base();
+            c.mirror.enabled = true;
+            c.mirror.sample_rate = bad_rate;
+            let err = c.validate().unwrap_err().to_string();
+            assert!(err.contains("mirror.sample_rate"), "{err}");
+        }
+        let mut c = base();
+        c.mirror.enabled = true;
+        c.mirror.queue_size = 0;
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("mirror.queue_size"));
+
+        // [circuit_breaker] when enabled
+        for (mutate, key) in [
+            (
+                (|c: &mut ProxyConfig| c.circuit_breaker.failure_threshold = 0)
+                    as fn(&mut ProxyConfig),
+                "circuit_breaker.failure_threshold",
+            ),
+            (
+                |c: &mut ProxyConfig| c.circuit_breaker.open_secs = 0,
+                "circuit_breaker.open_secs",
+            ),
+            (
+                |c: &mut ProxyConfig| c.circuit_breaker.success_threshold = 0,
+                "circuit_breaker.success_threshold",
+            ),
+        ] {
+            let mut c = base();
+            c.circuit_breaker.enabled = true;
+            mutate(&mut c);
+            let err = c.validate().unwrap_err().to_string();
+            assert!(err.contains(key), "{key}: {err}");
+        }
+
+        // [auth] mode = "scram" requires non-empty auth_file
+        let mut c = base();
+        c.auth.mode = AuthMode::Scram;
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("auth.auth_file"));
+        c.auth.auth_file = Some("   ".into());
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("auth.auth_file"));
+        c.auth.auth_file = Some("/etc/helios/users.txt".into());
+        assert!(c.validate().is_ok());
+
+        // [limits] max_concurrent_replays_per_node
+        assert_eq!(LimitsToml::default().max_concurrent_replays_per_node, 8);
+        let mut c = base();
+        c.limits.max_concurrent_replays_per_node = tokio::sync::Semaphore::MAX_PERMITS + 1;
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("limits.max_concurrent_replays_per_node"));
+    }
+
+    #[test]
+    fn known_config_keys_covers_every_populated_option_and_vec_field() {
+        let mut full = ProxyConfig {
+            admin_token: Some("tok".into()),
+            tls: Some(TlsConfig {
+                enabled: true,
+                cert_path: "cert.pem".into(),
+                key_path: "key.pem".into(),
+                ca_path: Some("ca.pem".into()),
+                require_client_cert: true,
+                backend_tls_mode: BackendTlsMode::Prefer,
+                backend_ca_path: Some("bca.pem".into()),
+            }),
+            ..Default::default()
+        };
+        full.health.user = Some("u".into());
+        full.health.password = Some("p".into());
+        full.health.database = Some("d".into());
+        full.topology.password = Some("tp".into());
+        full.auth.auth_file = Some("users.txt".into());
+        full.auto_promote.promote_url = Some("http://localhost:8008/promote".into());
+        full.plugins.trust_root = Some("/etc/helios/keys".into());
+        full.branch.admin_password = Some("bp".into());
+        let mut node = NodeConfig::new("db", 5432);
+        node.role = NodeRole::Primary;
+        node.name = Some("n1".into());
+        node.tags.push("vector".into());
+        full.nodes.push(node);
+        full.schema_routing.discovery_user = Some("disc".into());
+        full.schema_routing.discovery_password = Some("dp".into());
+        full.schema_routing.discovery_database = Some("dd".into());
+        full.schema_routing.tables.push(SchemaRoutingTableToml {
+            name: "events".into(),
+            workload: "olap".into(),
+            preferred_node: "n1".into(),
+        });
+        full.schema_routing.rules.push(SchemaRoutingRuleToml {
+            pattern: Some("^SELECT".into()),
+            table: Some("events".into()),
+            workload: Some("olap".into()),
+            target: "n1".into(),
+            priority: 10,
+        });
+        full.hba.push(HbaRule {
+            action: HbaAction::Allow,
+            user: "all".into(),
+            database: "all".into(),
+            address: "all".into(),
+        });
+        full.agent_contracts
+            .push(crate::agent_contract::AgentContract {
+                id: "c1".into(),
+                read_only: true,
+                allowed_verbs: Some(vec!["SELECT".into()]),
+                allowed_tables: Some(vec!["orders".into()]),
+                denied_tables: vec!["secrets".into()],
+                require_predicate_on: vec![crate::agent_contract::PredicateRule {
+                    table: "orders".into(),
+                    column: "tenant_id".into(),
+                }],
+                require_limit: true,
+                max_rows: Some(100),
+                allow_branch_tools: true,
+            });
+        full.cache.dependency_resolution = Some(DependencyResolution::Catalog);
+        full.cache.tables.push(CacheTableToml {
+            name: "orders".into(),
+            ttl_secs: Some(60),
+            exclude: false,
+        });
+        full.query_rewrite.rules.push(RewriteRuleToml {
+            match_table: Some("orders".into()),
+            match_regex: Some("^SELECT".into()),
+            replace_table_with: Some("orders_v2".into()),
+            append_where: Some("1=1".into()),
+            add_limit: Some(50),
+        });
+        full.mirror.backend_password = Some("mp".into());
+        full.mirror.backend_database = Some("md".into());
+        full.mirror.source_password = Some("sp".into());
+        full.mirror.source_database = Some("sd".into());
+        full.http_gateway.backend_password = Some("hp".into());
+        full.http_gateway.backend_database = Some("hd".into());
+        full.http_gateway.auth_token = Some("ht".into());
+        full.graphql_gateway.backend_password = Some("gp".into());
+        full.graphql_gateway.backend_database = Some("gd".into());
+        full.graphql_gateway.auth_token = Some("gt".into());
+        full.graphql_gateway.tables.push(GqlTableToml {
+            name: "orders".into(),
+            columns: vec!["id".into()],
+        });
+        full.mcp.backend_password = Some("mp".into());
+        full.mcp.backend_database = Some("md".into());
+        full.mcp.contract = Some("c1".into());
+        full.mcp.auth_token = Some("mt".into());
+        full.mcp.principals.push(McpPrincipal {
+            id: "agent1".into(),
+            token: "t1".into(),
+        });
+        full.mcp.memory_backend_user = Some("mem".into());
+        full.mcp.memory_backend_password = Some("memp".into());
+        full.lag_routing.causal_token_secret = Some("causal-secret".into());
+        full.batch.tables.push("public.events".into());
+        full.multi_tenancy.tenant_settings.push(TenantSpec {
+            id: "acme".into(),
+            isolation: TenantIsolation::Schema,
+            schema: Some("acme_s".into()),
+            database: Some("acme_db".into()),
+            branch: Some("acme_br".into()),
+            max_clients: Some(10),
+            max_active_queries: Some(5),
+            max_replay_bytes: Some(1024),
+            max_journal_bytes: Some(2048),
+            pool_max_idle: Some(2),
+            pool_max_connections: Some(4),
+        });
+        full.rate_limit.overrides.push(RateLimitOverrideToml {
+            key: "user:alice".into(),
+            qps: Some(50),
+            burst: Some(100),
+            max_concurrent: Some(4),
+            on_limit: Some(RateLimitExceededAction::Queue),
+        });
+        full.circuit_breaker.nodes.push(CircuitBreakerNodeToml {
+            node: "n1".into(),
+            failure_threshold: Some(5),
+            failure_window_secs: Some(30),
+            open_secs: Some(10),
+            success_threshold: Some(2),
+            half_open_max_probes: Some(2),
+        });
+        full.analytics.slow_query.threshold_ms = Some(500);
+        full.analytics.slow_query.log_file = Some("/var/log/heliosproxy/slow.log".into());
+
+        fn collect_paths(
+            prefix: &str,
+            value: &toml::Value,
+            out: &mut std::collections::BTreeSet<String>,
+        ) {
+            match value {
+                toml::Value::Table(table) => {
+                    for (k, v) in table {
+                        let p = if prefix.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{prefix}.{k}")
+                        };
+                        out.insert(p.clone());
+                        collect_paths(&p, v, out);
+                    }
+                }
+                toml::Value::Array(items) => {
+                    for item in items {
+                        collect_paths(prefix, item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let value = toml::Value::try_from(&full).expect("full config serialises");
+        let mut populated_paths = std::collections::BTreeSet::new();
+        collect_paths("", &value, &mut populated_paths);
+        // Secret fields skipped on serialisation must also be known.
+        populated_paths.insert("mcp.principals.token".into());
+        populated_paths.insert("mcp.memory_backend_password".into());
+        populated_paths.insert("lag_routing.causal_token_secret".into());
+
+        let known = known_config_keys();
+        let missing: Vec<&String> = populated_paths.difference(&known).collect();
+        assert!(
+            missing.is_empty(),
+            "populated ProxyConfig fields missing from known_config_keys(): {missing:?}"
+        );
+    }
+
+    #[test]
+    fn switchover_and_batch_and_stage3_keys_parse_and_validate() {
+        let d = SwitchoverToml::default();
+        assert_eq!(
+            (
+                d.max_hold_ms,
+                d.max_held_requests,
+                d.hold_reads,
+                d.auto_hold_on_leader_loss,
+                d.release_jitter_ms,
+                d.reconnect_backoff_base_ms,
+                d.reconnect_backoff_cap_ms,
+                d.standby_redial_ms
+            ),
+            (5_000, 10_000, false, false, 100, 100, 2_000, 100)
+        );
+        assert!(!PoolModeConfig::default().multiplex_session_settings);
+        assert!(LagRoutingToml::default().causal_lsn);
+        assert!(LagRoutingToml::default().causal_token_secret.is_none());
+
+        let base = "[[nodes]]\nhost = \"db\"\nrole = \"primary\"\n";
+        let (parsed, ignored) = deserialize_reporting_ignored_paths(&format!(
+            "{base}[switchover]\nmax_hold_ms = 750\nmax_held_requests = 3\nhold_reads = true\n\
+             auto_hold_on_leader_loss = true\nrelease_jitter_ms = 0\n\
+             reconnect_backoff_base_ms = 10\nreconnect_backoff_cap_ms = 40\nstandby_redial_ms = 5\n\
+             [batch]\nenabled = true\ntables = [\"public.events\", 'app.\"Log\"']\n\
+             max_rows = 50\nmax_wait_ms = 5\nmax_bytes = 4096\n\
+             [lag_routing]\ncausal_lsn = true\ncausal_token_secret = \"hmac-key\"\n\
+             [pool_mode]\nmultiplex_session_settings = true\n"
+        ))
+        .unwrap();
+        assert!(ignored.is_empty(), "unexpected ignored keys: {ignored:?}");
+        assert!(parsed.validate().is_ok());
+        assert_eq!(parsed.switchover.max_hold_ms, 750);
+        assert_eq!(
+            parsed.lag_routing.causal_token_secret.as_deref(),
+            Some("hmac-key")
+        );
+        let resolved = parsed.batch.to_coalesce_config().unwrap();
+        assert_eq!(resolved.tables.len(), 2);
+        assert_eq!(resolved.tables[1].name, "Log");
+
+        let mut bad_secret = parsed.clone();
+        bad_secret.lag_routing.causal_token_secret = Some("  ".into());
+        assert!(bad_secret.validate().is_err());
+
+        let mut bad_batch = parsed.clone();
+        bad_batch.batch.tables.clear();
+        assert!(bad_batch.validate().is_err());
+    }
 }
 
 #[cfg(test)]
@@ -11936,5 +15689,441 @@ mod cache_effects_contract_tests {
         ).unwrap();
         assert!(parsed.cache.trust_backend_read_effects);
         assert!(!parsed.mcp.trust_backend_read_effects);
+    }
+}
+
+#[cfg(test)]
+mod policy_section_tests {
+    use super::*;
+
+    const NODES: &str =
+        "[[nodes]]\nhost = \"10.0.0.1\"\nport = 5432\nrole = \"primary\"\nname = \"main\"\n";
+
+    fn parse(text: &str) -> (ProxyConfig, Vec<String>) {
+        deserialize_reporting_ignored_paths(&format!("{NODES}{text}")).unwrap()
+    }
+
+    fn invalid(text: &str) -> String {
+        let (config, ignored) = parse(text);
+        assert!(ignored.is_empty(), "{ignored:?}");
+        config.validate().unwrap_err().to_string()
+    }
+
+    const FULL: &str = r#"
+[rate_limit]
+enabled = true
+default_qps = 200
+default_burst = 400
+max_concurrent = 8
+key_by = "tenant"
+unknown_tenant_key = "_unknown"
+window_max_requests = 1000
+window_secs = 10
+window_sub_windows = 20
+cleanup_interval_secs = 30
+max_buckets = 500
+cost_estimation = true
+cost_hints = "raise_only"
+max_cost = 50
+on_limit = "throttle"
+max_wait_ms = 2500
+queue_size = 64
+throttle_delay_ms = 20
+priority_by_user = { batch = "background", report = "low", payments = "critical" }
+[rate_limit.priority]
+critical = 0.5
+high = 0.75
+normal = 1.0
+low = 1.5
+background = 2.0
+[rate_limit.costs]
+select = 2
+insert = 3
+update = 4
+delete = 5
+ddl = 20
+admin = 6
+transaction = 1
+vector_search = 7
+other = 2
+full_scan_multiplier = 3
+expensive_clause = 2
+join = 2
+subquery = 3
+aggregation = 2
+cte = 2
+max_cost = 40
+[[rate_limit.overrides]]
+key = "tenant:acme"
+qps = 50
+burst = 60
+max_concurrent = 2
+on_limit = "queue"
+[[rate_limit.overrides]]
+key = "ip:10.1.2.3"
+on_limit = "reject"
+[circuit_breaker]
+enabled = true
+failure_threshold = 4
+failure_window_secs = 20
+open_secs = 7
+success_threshold = 2
+half_open_max_probes = 3
+trip_on_sqlstates = ["57P01", "53300"]
+adaptive_enabled = true
+adaptive_window_secs = 600
+adaptive_min_threshold = 0
+adaptive_max_threshold = 40
+adaptive_sigma = 2.5
+adaptive_min_samples = 6
+[[circuit_breaker.nodes]]
+node = "main"
+failure_threshold = 9
+open_secs = 30
+[analytics]
+enabled = true
+slow_query_ms = 250
+expose_query_text = true
+[analytics.slow_query]
+enabled = false
+threshold_ms = 300
+max_query_length = 512
+max_recent_entries = 50
+log_file = "/var/log/heliosproxy/slow.log"
+[analytics.patterns]
+n_plus_one_detection = true
+n_plus_one_threshold = 4
+n_plus_one_window_ms = 2000
+burst_detection = false
+burst_threshold = 30
+burst_window_ms = 250
+session_history_size = 40
+session_timeout_secs = 120
+max_sessions = 500
+max_alerts = 20
+[analytics.sampling]
+enabled = true
+rate = 0.25
+always_sample_slow = false
+always_sample_errors = true
+"#;
+
+    #[test]
+    fn every_policy_key_parses_and_validates() {
+        let (config, ignored) = parse(FULL);
+        assert!(ignored.is_empty(), "{ignored:?}");
+        config.validate().unwrap();
+        let rl = &config.rate_limit;
+        assert_eq!(rl.key_by, RateLimitKeyBy::Tenant);
+        assert_eq!(rl.unknown_tenant_key, "_unknown");
+        assert_eq!(rl.on_limit, RateLimitExceededAction::Throttle);
+        assert_eq!(rl.cost_hints, RateLimitCostHints::RaiseOnly);
+        assert_eq!(rl.priority_by_user["payments"], RateLimitPriority::Critical);
+        assert_eq!(rl.priority_by_user["batch"], RateLimitPriority::Background);
+        assert_eq!(rl.priority.critical, 0.5);
+        assert_eq!(rl.costs.vector_search, 7);
+        assert_eq!(rl.costs.join, 2);
+        assert_eq!(rl.costs.subquery, 3);
+        assert_eq!(rl.overrides.len(), 2);
+        assert_eq!(
+            rl.overrides[0].on_limit,
+            Some(RateLimitExceededAction::Queue)
+        );
+        let cb = &config.circuit_breaker;
+        assert_eq!(cb.failure_window_secs, 20);
+        assert_eq!(cb.half_open_max_probes, 3);
+        assert_eq!(cb.adaptive_floor(), 4, "0 = failure_threshold");
+        assert_eq!(cb.nodes[0].failure_threshold, Some(9));
+        let a = &config.analytics;
+        assert!(a.expose_query_text && !a.slow_query.enabled);
+        assert_eq!(a.effective_slow_query_ms(), 300);
+        assert_eq!(
+            a.slow_query.log_file.as_deref(),
+            Some("/var/log/heliosproxy/slow.log")
+        );
+        assert_eq!(a.patterns.n_plus_one_window_ms, 2000);
+        assert_eq!(a.patterns.max_alerts, 20);
+        assert_eq!(a.sampling.rate, 0.25);
+
+        let known = known_config_keys();
+        for key in [
+            "rate_limit.cost_hints",
+            "rate_limit.on_limit",
+            "rate_limit.priority.critical",
+            "rate_limit.priority.background",
+            "rate_limit.costs.join",
+            "rate_limit.costs.subquery",
+            "rate_limit.costs.aggregation",
+            "rate_limit.costs.cte",
+            "rate_limit.overrides.on_limit",
+            "circuit_breaker.trip_on_sqlstates",
+            "circuit_breaker.nodes.half_open_max_probes",
+            "analytics.patterns.n_plus_one_window_ms",
+            "analytics.slow_query.threshold_ms",
+            "analytics.slow_query.log_file",
+            "analytics.sampling.always_sample_errors",
+        ] {
+            assert!(known.contains(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_defaults_reproduce_the_old_behaviour() {
+        let (config, _) = parse("");
+        let rl = &config.rate_limit;
+        assert!(!rl.cost_estimation);
+        assert_eq!(rl.on_limit, RateLimitExceededAction::Reject);
+        assert_eq!(rl.unknown_tenant_key, "_unknown");
+        assert_eq!(rl.window_max_requests, 0);
+        assert_eq!(rl.max_wait_ms, 5000);
+        assert!(rl.overrides.is_empty() && rl.priority_by_user.is_empty());
+        let cb = &config.circuit_breaker;
+        assert_eq!((cb.failure_window_secs, cb.half_open_max_probes), (30, 2));
+        assert!(!cb.adaptive_enabled && cb.trip_on_sqlstates.is_empty());
+        let p = &config.analytics.patterns;
+        assert_eq!((p.n_plus_one_window_ms, p.max_alerts), (5000, 1000));
+        assert!(!config.analytics.expose_query_text);
+        assert_eq!(config.analytics.effective_slow_query_ms(), 1000);
+    }
+
+    #[test]
+    fn the_aliases_are_accepted() {
+        let (config, ignored) = parse(
+            "[rate_limit]\ndefault_concurrency = 7\ncost_estimation_enabled = true\n\
+             exceeded_action = \"queue\"\n\
+             [[rate_limit.overrides]]\nkey = \"user:alice\"\nexceeded_action = \"throttle\"\n\
+             [circuit_breaker]\ncooldown_secs = 42\nhalf_open_success_threshold = 9\n",
+        );
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(config.rate_limit.max_concurrent, 7);
+        assert!(config.rate_limit.cost_estimation);
+        assert_eq!(config.rate_limit.on_limit, RateLimitExceededAction::Queue);
+        assert_eq!(
+            config.rate_limit.overrides[0].on_limit,
+            Some(RateLimitExceededAction::Throttle)
+        );
+        assert_eq!(config.circuit_breaker.open_secs, 42);
+        assert_eq!(config.circuit_breaker.success_threshold, 9);
+    }
+
+    #[test]
+    fn invalid_policy_settings_are_refused_by_name() {
+        let on = "[rate_limit]\nenabled = true\n";
+        for (text, needle) in [
+            (format!("{on}cost_hints = \"raise_only\"\n"), "cost_estimation"),
+            (format!("{on}default_qps = 0\n"), "default_qps"),
+            (format!("{on}on_limit = \"queue\"\nqueue_size = 0\n"), "queue_size"),
+            (format!("{on}on_limit = \"throttle\"\nthrottle_delay_ms = 0\n"), "throttle_delay_ms"),
+            (format!("{on}[rate_limit.priority]\nhigh = 0.0\n"), "priority"),
+            (format!("{on}[[rate_limit.overrides]]\nkey = \"user\"\nqps = 1\n"), "rate-limit key"),
+            (format!("{on}[[rate_limit.overrides]]\nkey = \"ip:nope\"\nqps = 1\n"), "IP address"),
+            (format!("{on}[[rate_limit.overrides]]\nkey = \"user:a\"\n"), "sets nothing"),
+            (
+                format!("{on}[[rate_limit.overrides]]\nkey = \"user:a\"\nqps = 1\n[[rate_limit.overrides]]\nkey = \"user:a\"\nburst = 1\n"),
+                "two entries",
+            ),
+            (format!("{on}[[rate_limit.overrides]]\nkey = \"global\"\nqps = 0\n"), "qps and burst"),
+            ("[rate_limit]\nwindow_secs = 1\nwindow_sub_windows = 5000\n".to_string(), "window_sub_windows"),
+            ("[rate_limit]\nunknown_tenant_key = \" \"\n".to_string(), "unknown_tenant_key"),
+            ("[circuit_breaker]\nhalf_open_max_probes = 0\n".to_string(), "half_open_max_probes"),
+            ("[circuit_breaker]\ntrip_on_sqlstates = [\"57p01\"]\n".to_string(), "SQLSTATE"),
+            ("[[circuit_breaker.nodes]]\nnode = \"elsewhere:5432\"\nopen_secs = 1\n".to_string(), "not a configured node"),
+            ("[[circuit_breaker.nodes]]\nnode = \"main\"\n".to_string(), "sets nothing"),
+            (
+                "[circuit_breaker]\nadaptive_enabled = true\nadaptive_window_secs = 5\n".to_string(),
+                "adaptive_window_secs",
+            ),
+            (
+                "[circuit_breaker]\nadaptive_enabled = true\nadaptive_window_secs = 200\n".to_string(),
+                "cover adaptive_min_samples (10) failure windows of 30 s",
+            ),
+            (
+                "[circuit_breaker]\nadaptive_enabled = true\nfailure_window_secs = 60\n\
+                 adaptive_window_secs = 3000000\n[[circuit_breaker.nodes]]\nnode = \"main\"\n\
+                 failure_window_secs = 1\n"
+                    .to_string(),
+                "more than 100000 failure windows of 1 s",
+            ),
+            (
+                format!("{on}on_limit = \"queue\"\nmax_wait_ms = 31536000001\n"),
+                "max_wait_ms",
+            ),
+            (
+                "[circuit_breaker]\nadaptive_enabled = true\nadaptive_max_threshold = 2\n".to_string(),
+                "adaptive_max_threshold",
+            ),
+            ("[analytics.patterns]\nn_plus_one_threshold = 1\n".to_string(), "n_plus_one_threshold"),
+            ("[analytics.patterns]\nsession_history_size = 10\n".to_string(), "session_history_size"),
+            ("[analytics.sampling]\nrate = 1.5\n".to_string(), "sampling.rate"),
+            ("[analytics.slow_query]\nmax_query_length = 0\n".to_string(), "max_query_length"),
+        ] {
+            let err = invalid(&text);
+            assert!(err.contains(needle), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn removed_policy_keys_get_hints() {
+        let (_, ignored) = parse(
+            "[rate_limit]\nretry_after = true\nuser_limits_enabled = true\nqueue_max_wait_secs = 5\n\
+             replication_throttle_threshold_secs = 5\n\
+             [circuit_breaker.failure_conditions]\ntimeout_secs = 5\n\
+             [circuit_breaker.sync_modes]\nsync_threshold = 3\n\
+             [analytics.slow_query]\nlog_parameters = false\n\
+             [analytics.alerts]\nalert_on_burst = true\n",
+        );
+        let known = known_config_keys();
+        for (path, needle) in [
+            ("rate_limit.retry_after", "retry after"),
+            ("rate_limit.user_limits_enabled", "key_by"),
+            ("rate_limit.queue_max_wait_secs", "rate_limit.max_wait_ms"),
+            (
+                "rate_limit.replication_throttle_threshold_secs",
+                "max_lag_bytes",
+            ),
+            ("circuit_breaker.failure_conditions", "trip_on_sqlstates"),
+            ("circuit_breaker.sync_modes", "[[circuit_breaker.nodes]]"),
+            ("analytics.slow_query.log_parameters", "expose_query_text"),
+            ("analytics.alerts", "/api/analytics/patterns"),
+        ] {
+            assert!(
+                ignored.iter().any(|p| p == path),
+                "{path} not reported: {ignored:?}"
+            );
+            let hint = ignored_key_hint(path, &known).unwrap_or_default();
+            assert!(hint.contains(needle), "{path}: {hint:?}");
+        }
+    }
+
+    #[test]
+    fn auth_proxy_and_gateway_use_proxy_auth_keys_are_known_and_validated() {
+        let (_, ignored) = parse(
+            r#"
+[multi_tenancy]
+enabled = true
+tenants = ["acme"]
+
+[auth]
+mode = "jwt"
+auth_file = "/etc/helios/users.txt"
+require_tls = true
+allow_loopback_plaintext = true
+max_credential_bytes = 8192
+provider_timeout_ms = 2000
+provider_max_response_bytes = 524288
+cache_ttl_secs = 30
+cache_max_entries = 500
+default_role = "app_ro"
+role_selection = "mapped"
+tenant_claim = "org"
+tenant_binding = "from_claim"
+
+[[auth.role_map]]
+role = "app_rw"
+group = "dba"
+claim = "tier"
+value = "gold"
+scope = "db:write"
+email_domain = "example.com"
+tenant = "acme"
+user = "svc_*"
+
+[auth.jwt]
+issuers = ["https://idp.example"]
+audience = "helios"
+algorithms = ["RS256", "EdDSA"]
+jwks_url = "https://idp.example/.well-known/jwks.json"
+jwks_refresh_secs = 600
+jwks_min_refresh_secs = 30
+clock_skew_secs = 15
+max_age_secs = 3600
+user_claim = "sub"
+roles_claim = "roles"
+groups_claim = "groups"
+ca_path = "/etc/helios/idp-ca.pem"
+
+[http_gateway]
+enabled = true
+use_proxy_auth = true
+
+[graphql_gateway]
+enabled = true
+use_proxy_auth = true
+
+[mcp]
+enabled = true
+use_proxy_auth = true
+"#,
+        );
+        assert!(ignored.is_empty(), "unexpected ignored keys: {ignored:?}");
+
+        let known = known_config_keys();
+        for key in [
+            "auth.allow_loopback_plaintext",
+            "auth.tenant_binding",
+            "auth.oauth.introspection_url",
+            "auth.oauth.client_secret_file",
+            "auth.api_keys.file",
+            "auth.ldap.server_url",
+            "auth.ldap.bind_password_file",
+            "auth.cert.identity",
+            "http_gateway.use_proxy_auth",
+            "graphql_gateway.use_proxy_auth",
+            "mcp.use_proxy_auth",
+        ] {
+            assert!(known.contains(key), "missing known key {key}");
+        }
+
+        // Non-loopback require_tls = false fails under strict_config = true when auth-proxy is compiled.
+        #[cfg(feature = "auth-proxy")]
+        {
+            let strict_cleartext = r#"
+strict_config = true
+listen_address = "0.0.0.0:5432"
+[[nodes]]
+host = "127.0.0.1"
+role = "primary"
+[auth]
+mode = "api_key"
+auth_file = "/etc/helios/users.txt"
+require_tls = false
+default_role = "app_rw"
+[auth.api_keys]
+file = "/etc/helios/keys.txt"
+"#;
+            let err = toml::from_str::<ProxyConfig>(strict_cleartext)
+                .unwrap()
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("require_tls = false"), "{err}");
+
+            // use_proxy_auth = true with mode = "cert" is rejected.
+            let bad_gw = r#"
+listen_address = "127.0.0.1:5432"
+[[nodes]]
+host = "127.0.0.1"
+role = "primary"
+[tls]
+enabled = true
+cert_path = "c.pem"
+key_path = "k.pem"
+ca_path = "ca.pem"
+require_client_cert = true
+[auth]
+mode = "cert"
+auth_file = "/etc/helios/users.txt"
+default_role = "app_rw"
+[http_gateway]
+enabled = true
+use_proxy_auth = true
+"#;
+            let err = toml::from_str::<ProxyConfig>(bad_gw)
+                .unwrap()
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("use_proxy_auth"), "{err}");
+        }
     }
 }

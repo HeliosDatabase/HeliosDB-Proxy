@@ -282,6 +282,27 @@ async fn populated_state(stats_max_items: usize) -> Arc<AdminState> {
     config.rate_limit.enabled = true;
     config.http_gateway.enabled = true;
     config.mcp.enabled = true;
+    config.auth.mode = crate::config::AuthMode::Jwt;
+    config.auth.tenant_binding = crate::config::TenantBinding::FromClaim;
+
+    let policy = Arc::new(crate::server::SessionPolicyCounters::default());
+    policy
+        .auth
+        .attempts
+        .store(10, std::sync::atomic::Ordering::Relaxed);
+    policy
+        .auth
+        .succeeded
+        .store(9, std::sync::atomic::Ordering::Relaxed);
+    policy
+        .auth
+        .rejected
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    policy
+        .auth
+        .cache_hits
+        .store(7, std::sync::atomic::Ordering::Relaxed);
+    state.with_session_policy(policy).await;
 
     state
         .with_node_slots(Arc::new(crate::node_slots::NodeSlots::from_config(&config)))
@@ -302,7 +323,10 @@ async fn populated_state(stats_max_items: usize) -> Arc<AdminState> {
     {
         let now = chrono::Utc::now();
         let mut health = state.node_health.write().await;
-        for (address, lag) in [("db-a:5432", None), ("db-b:5432", Some(1024))] {
+        for (address, lag, p_lsn, r_lsn) in [
+            ("db-a:5432", None, Some(0x16B_3748), None),
+            ("db-b:5432", Some(1024), None, Some(0x16B_3348)),
+        ] {
             health.insert(
                 address.to_string(),
                 NodeHealth {
@@ -315,6 +339,9 @@ async fn populated_state(stats_max_items: usize) -> Arc<AdminState> {
                     latency_ms: 0.5,
                     replication_lag_bytes: lag,
                     lag_sampled_at: lag.map(|_| now),
+                    primary_lsn: p_lsn,
+                    replay_lsn: r_lsn,
+                    replay_lag_ms: None,
                 },
             );
         }
@@ -333,11 +360,28 @@ async fn populated_state(stats_max_items: usize) -> Arc<AdminState> {
     state
         .with_backend_pool(Arc::new(crate::pool::BackendIdlePool::new(2, 8)))
         .await;
+    #[cfg(feature = "rate-limiting")]
+    {
+        let limiter = Arc::new(crate::rate_limit::RateLimiter::new(
+            config.rate_limit.to_rate_limit_config(),
+        ));
+        let _ = limiter.check(&crate::rate_limit::LimiterKey::User("alice".to_string()), 1);
+        state.with_rate_limiter(limiter).await;
+    }
     #[cfg(feature = "circuit-breaker")]
     {
         let breakers = Arc::new(crate::circuit_breaker::CircuitBreakerManager::with_defaults());
         breakers.force_open("db-b:5432", None);
         state.with_circuit_breaker(breakers).await;
+    }
+    #[cfg(feature = "query-analytics")]
+    {
+        let analytics = Arc::new(crate::analytics::QueryAnalytics::with_defaults());
+        analytics.record_now(crate::analytics::QueryExecution::new(
+            "SELECT * FROM orders WHERE id = 1",
+            Duration::from_millis(4),
+        ));
+        state.with_analytics(analytics).await;
     }
     #[cfg(feature = "query-cache")]
     {
@@ -355,6 +399,30 @@ async fn populated_state(stats_max_items: usize) -> Arc<AdminState> {
             enabled: n.enabled,
         })
         .collect();
+    state
+        .with_switchover(Arc::new(crate::switchover_buffer::SwitchoverBuffer::new(
+            crate::switchover_buffer::BufferConfig::default(),
+        )))
+        .await;
+    state
+        .with_batch(Arc::new(crate::batch::Coalescer::new(
+            crate::batch::CoalesceConfig {
+                enabled: true,
+                tables: vec![crate::batch::TableName::parse("public.events").unwrap()],
+                ..Default::default()
+            },
+        )))
+        .await;
+    #[cfg(feature = "schema-routing")]
+    {
+        config.schema_routing.enabled = true;
+        state
+            .with_schema_routing(Arc::new(crate::schema_routing::SchemaRoutingService::new(
+                &config.schema_routing,
+                None,
+            )))
+            .await;
+    }
     state.set_proxy_config(config).await;
     state
 }
@@ -408,6 +476,30 @@ async fn every_section_is_present_on_a_bare_state() {
             "rate-limiting feature not compiled in"
         }
     );
+    assert_eq!(
+        reason("circuit_breaker"),
+        if cfg!(feature = "circuit-breaker") {
+            "[circuit_breaker] enabled = false"
+        } else {
+            "circuit-breaker feature not compiled in"
+        }
+    );
+    assert_eq!(
+        reason("analytics"),
+        if cfg!(feature = "query-analytics") {
+            "[analytics] enabled = false"
+        } else {
+            "query-analytics feature not compiled in"
+        }
+    );
+    assert_eq!(
+        reason("auth"),
+        if cfg!(feature = "auth-proxy") {
+            "[auth] identity proxy mode is off"
+        } else {
+            "auth-proxy feature not compiled in"
+        }
+    );
     for gateway in ["http", "graphql", "mcp"] {
         assert_eq!(doc["gateways"][gateway]["enabled"], false, "{gateway}");
     }
@@ -444,10 +536,18 @@ async fn attached_subsystems_fill_their_sections() {
     assert_eq!(a["address"], "db-a:5432");
     assert_eq!(a["role"], "primary");
     assert_eq!(a["write_leader"], true);
+    assert_eq!(a["primary_lsn"], "0/16B3748");
+    assert!(a["replay_lsn"].is_null());
     assert!(a["lag_bytes"].is_null() && a["lag_sampled_at"].is_null());
     assert!(a["backend_connections"].is_null(), "an uncapped node");
     assert_eq!(b["role"], "standby");
     assert_eq!(b["write_leader"], false);
+    assert!(b["primary_lsn"].is_null());
+    assert_eq!(b["replay_lsn"], "0/16B3348");
+    assert_eq!(doc["switchover"]["enabled"], true);
+    assert_eq!(doc["switchover"]["state"], "passthrough");
+    assert_eq!(doc["batch"]["enabled"], true);
+    assert_eq!(doc["batch"]["open_batches"], 0);
     assert_eq!(b["lag_bytes"], 1024);
     assert!(b["lag_sampled_at"].is_string());
     assert_eq!(b["backend_connections"]["limit"], 4);
@@ -481,9 +581,42 @@ async fn attached_subsystems_fill_their_sections() {
     if cfg!(feature = "rate-limiting") {
         assert_eq!(doc["rate_limit"]["enabled"], true);
         assert_eq!(doc["rate_limit"]["key_by"], "user");
+        assert_eq!(doc["rate_limit"]["on_limit"], "reject");
         assert_eq!(doc["rate_limit"]["concurrency_refused_total"], 4);
+        assert_eq!(doc["rate_limit"]["tracked_keys"], 1);
+        assert_eq!(doc["rate_limit"]["decisions_total"]["allowed"], 1);
     } else {
         assert_eq!(doc["rate_limit"]["enabled"], false);
+    }
+
+    if cfg!(feature = "circuit-breaker") {
+        assert_eq!(doc["circuit_breaker"]["enabled"], true);
+        assert_eq!(doc["circuit_breaker"]["open_nodes"], 1);
+        assert_eq!(doc["circuit_breaker"]["opens_total"], 1);
+    } else {
+        assert_eq!(doc["circuit_breaker"]["enabled"], false);
+    }
+
+    if cfg!(feature = "query-analytics") {
+        assert_eq!(doc["analytics"]["enabled"], true);
+        assert_eq!(doc["analytics"]["expose_query_text"], false);
+        assert_eq!(doc["analytics"]["fingerprints_tracked"], 1);
+        assert_eq!(doc["analytics"]["queries_total"], 1);
+        assert_eq!(doc["analytics"]["pattern_alerts_total"]["n_plus_one"], 0);
+    } else {
+        assert_eq!(doc["analytics"]["enabled"], false);
+    }
+
+    if cfg!(feature = "auth-proxy") {
+        assert_eq!(doc["auth"]["enabled"], true);
+        assert_eq!(doc["auth"]["mode"], "jwt");
+        assert_eq!(doc["auth"]["tenant_binding"], "from_claim");
+        assert_eq!(doc["auth"]["attempts_total"], 10);
+        assert_eq!(doc["auth"]["successes_total"], 9);
+        assert_eq!(doc["auth"]["rejections_total"], 1);
+        assert_eq!(doc["auth"]["cache_hits_total"], 7);
+    } else {
+        assert_eq!(doc["auth"]["enabled"], false);
     }
 
     let tr = &doc["transaction_replay"];

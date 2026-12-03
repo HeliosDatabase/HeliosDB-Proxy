@@ -86,6 +86,12 @@ pub struct ParkedSettings {
     /// The proof kept under `[cache] backend_context_immutable`, which holds
     /// for the physical connection's life.
     pub immutable_proof: Option<SettingsProof>,
+    /// Domain-separated SHA-256 digest of session-level `SET`s currently
+    /// applied on this parked connection (`[0; 32]` when at baseline).
+    pub guc_digest: [u8; 32],
+    /// Whether the applied session-level `SET`s changed `ROLE` or
+    /// `SESSION AUTHORIZATION` (which `RESET ALL` does not clear).
+    pub guc_role: bool,
 }
 
 /// A connection handed to or taken from the pool with what goes with it.
@@ -125,9 +131,76 @@ impl PooledConn {
     }
 }
 
+/// TLS-capable pooled backend connection carrying [`crate::backend::Stream`]
+/// and variable-length protocol v3.0/v3.2 `BackendKeyData`.
+pub struct PooledBackendConn {
+    /// The authenticated backend stream (plaintext TCP or rustls TLS).
+    pub stream: crate::backend::Stream,
+    /// The connection's node slot (H-05), kept while it is parked.
+    pub slot: crate::node_slots::Slot,
+    /// Handed back with the connection, so the borrower can cancel a
+    /// statement it abandons on it.
+    pub backend_key: Option<crate::protocol::CancelKeyData>,
+    /// What is known about its settings ([`ParkedSettings`]).
+    pub settings: ParkedSettings,
+    /// The connection's slot under its tenant's `pool_max_connections`.
+    pub tenant_slot: crate::node_slots::Slot,
+    /// When the backend connection was opened (its lifetime starts there).
+    pub opened_at: Instant,
+}
+
+impl PooledBackendConn {
+    /// A connection opened just now over any backend stream.
+    pub fn fresh(stream: impl Into<crate::backend::Stream>) -> Self {
+        Self {
+            stream: stream.into(),
+            slot: None,
+            backend_key: None,
+            settings: ParkedSettings::default(),
+            tenant_slot: None,
+            opened_at: Instant::now(),
+        }
+    }
+
+    /// Whether the connection outlived `max_lifetime` (`None`: no limit).
+    pub fn expired(&self, max_lifetime: Option<Duration>) -> bool {
+        max_lifetime.is_some_and(|max| self.opened_at.elapsed() >= max)
+    }
+
+    fn from_plain(conn: PooledConn) -> Self {
+        Self {
+            stream: crate::backend::Stream::Plain(conn.stream),
+            slot: conn.slot,
+            backend_key: conn
+                .backend_key
+                .map(|(pid, key)| crate::protocol::CancelKeyData::from_legacy(pid, key)),
+            settings: conn.settings,
+            tenant_slot: conn.tenant_slot,
+            opened_at: conn.opened_at,
+        }
+    }
+
+    fn into_plain(self) -> Option<PooledConn> {
+        match self.stream {
+            crate::backend::Stream::Plain(stream) => Some(PooledConn {
+                stream,
+                slot: self.slot,
+                backend_key: self
+                    .backend_key
+                    .as_ref()
+                    .and_then(crate::protocol::CancelKeyData::as_legacy),
+                settings: self.settings,
+                tenant_slot: self.tenant_slot,
+                opened_at: self.opened_at,
+            }),
+            crate::backend::Stream::Tls(_) => None,
+        }
+    }
+}
+
 /// One parked connection.
 struct Parked {
-    conn: PooledConn,
+    conn: PooledBackendConn,
     parked_at: Instant,
 }
 
@@ -306,27 +379,112 @@ impl BackendIdlePool {
         self.checkout_conn_with(key, LeaseOptions::PROBED)
     }
 
-    /// Take the newest parked connection of `key` that is usable under
-    /// `opts`: one past `opts.max_lifetime` is closed (counted in
-    /// [`Self::lifetime_expired`]); with `opts.probe`, one whose peer closed
-    /// it (or sent anything) while it was parked is closed too (counted in
-    /// [`Self::stale_evicted`]). `None` when nothing usable is parked.
+    /// Take the newest parked plain-TCP connection of `key` usable under `opts`.
     pub fn checkout_conn_with(&self, key: &str, opts: LeaseOptions) -> Option<PooledConn> {
+        self.checkout_parked(key, opts, None, true)?.into_plain()
+    }
+
+    /// Like [`Self::checkout_conn_with`], preferring the newest parked
+    /// connection of `key` whose [`ParkedSettings::guc_digest`] equals `wanted_guc_digest`.
+    pub fn checkout_conn_matching(
+        &self,
+        key: &str,
+        opts: LeaseOptions,
+        wanted_guc_digest: [u8; 32],
+    ) -> Option<PooledConn> {
+        self.checkout_parked(key, opts, Some(wanted_guc_digest), true)?
+            .into_plain()
+    }
+
+    /// TLS-capable and v3.2-capable counterpart to [`Self::checkout_conn_with`].
+    pub fn checkout_backend_with(
+        &self,
+        key: &str,
+        opts: LeaseOptions,
+    ) -> Option<PooledBackendConn> {
+        self.checkout_parked(key, opts, None, false)
+    }
+
+    /// TLS-capable and v3.2-capable counterpart to [`Self::checkout_conn_matching`].
+    pub fn checkout_backend_matching(
+        &self,
+        key: &str,
+        opts: LeaseOptions,
+        wanted_guc_digest: [u8; 32],
+    ) -> Option<PooledBackendConn> {
+        self.checkout_parked(key, opts, Some(wanted_guc_digest), false)
+    }
+
+    fn checkout_parked(
+        &self,
+        key: &str,
+        opts: LeaseOptions,
+        wanted_guc_digest: Option<[u8; 32]>,
+        plain_only: bool,
+    ) -> Option<PooledBackendConn> {
         let mut guard = self.idle.get_mut(key)?;
-        while let Some(Parked { conn, .. }) = guard.pop() {
+        if let Some(wanted) = wanted_guc_digest {
+            let mut idx = guard.len();
+            while idx > 0 {
+                idx -= 1;
+                if guard[idx].conn.settings.guc_digest != wanted
+                    || (plain_only && guard[idx].conn.stream.is_tls())
+                {
+                    continue;
+                }
+                let Parked { mut conn, .. } = guard.remove(idx);
+                self.total_idle.fetch_sub(1, Ordering::Relaxed);
+                if conn.expired(opts.max_lifetime) {
+                    self.lifetime_expired.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if !opts.probe || Self::probe_alive(&mut conn.stream) {
+                    self.reuses.fetch_add(1, Ordering::Relaxed);
+                    return Some(conn);
+                }
+                self.stale_evicted.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if plain_only {
+            let mut idx = guard.len();
+            while idx > 0 {
+                idx -= 1;
+                if guard[idx].conn.stream.is_tls() {
+                    continue;
+                }
+                let Parked { mut conn, .. } = guard.remove(idx);
+                self.total_idle.fetch_sub(1, Ordering::Relaxed);
+                if conn.expired(opts.max_lifetime) {
+                    self.lifetime_expired.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if !opts.probe || Self::probe_alive(&mut conn.stream) {
+                    self.reuses.fetch_add(1, Ordering::Relaxed);
+                    return Some(conn);
+                }
+                self.stale_evicted.fetch_add(1, Ordering::Relaxed);
+            }
+            return None;
+        }
+        while let Some(Parked { mut conn, .. }) = guard.pop() {
             self.total_idle.fetch_sub(1, Ordering::Relaxed);
             if conn.expired(opts.max_lifetime) {
                 self.lifetime_expired.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            if !opts.probe || Self::probe_alive(&conn.stream) {
+            if !opts.probe || Self::probe_alive(&mut conn.stream) {
                 self.reuses.fetch_add(1, Ordering::Relaxed);
                 return Some(conn);
             }
-            // Peer closed (or desynced) while idle — drop it and try the next.
             self.stale_evicted.fetch_add(1, Ordering::Relaxed);
         }
         None
+    }
+
+    /// Record that an unprobed pooled connection failed on first use before
+    /// delivering client work.
+    pub fn note_stale_evicted(&self) {
+        self.stale_evicted.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Park a (freshly reset) connection for reuse under `key`. Returns `false`
@@ -383,12 +541,16 @@ impl BackendIdlePool {
     /// least 1) and `max_total_idle` across all keys. `false` when a cap is
     /// reached: the connection, its slots with it, is dropped (closed).
     pub fn checkin_conn_capped(&self, key: &str, conn: PooledConn, max_idle: usize) -> bool {
-        // Global ceiling first — bounds total FDs across all identities. Reserve
-        // the slot atomically (fetch_add, inspect the prior value) rather than
-        // load-then-act: a plain load outside the lock lets N concurrent
-        // check-ins to distinct keys each observe `cap - 1` and all push,
-        // overshooting the ceiling. With a reservation only one racer sees a
-        // prior value below the cap; the rest roll their increment back.
+        self.checkin_backend_capped(key, PooledBackendConn::from_plain(conn), max_idle)
+    }
+
+    /// TLS-capable and v3.2-capable counterpart to [`Self::checkin_conn_capped`].
+    pub fn checkin_backend_capped(
+        &self,
+        key: &str,
+        conn: PooledBackendConn,
+        max_idle: usize,
+    ) -> bool {
         if self.total_idle.fetch_add(1, Ordering::Relaxed) >= self.max_total_idle {
             self.total_idle.fetch_sub(1, Ordering::Relaxed);
             self.over_capacity.fetch_add(1, Ordering::Relaxed);
@@ -483,7 +645,7 @@ impl BackendIdlePool {
     /// no pending bytes, so a non-blocking read should report `WouldBlock`.
     /// `Ok(0)` means the peer closed; `Ok(n>0)` means unexpected data (protocol
     /// desync) — both are treated as dead.
-    fn probe_alive(stream: &TcpStream) -> bool {
+    fn probe_alive(stream: &mut crate::backend::Stream) -> bool {
         let mut probe = [0u8; 1];
         matches!(
             stream.try_read(&mut probe),
@@ -883,6 +1045,8 @@ mod tests {
             baseline: true,
             proof: Some(proof),
             immutable_proof: None,
+            guc_digest: [0; 32],
+            guc_role: false,
         };
         assert!(pool.checkin_conn_capped(
             &key,

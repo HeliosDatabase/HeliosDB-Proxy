@@ -18,12 +18,83 @@ pub enum Stream {
     Tls(TlsStream<TcpStream>),
 }
 
+impl From<TcpStream> for Stream {
+    fn from(tcp: TcpStream) -> Self {
+        Self::Plain(tcp)
+    }
+}
+
 impl Stream {
     /// Expose the peer address if available (best-effort — TLS hides it).
     pub fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
         match self {
             Stream::Plain(s) => s.peer_addr(),
             Stream::Tls(s) => s.get_ref().0.peer_addr(),
+        }
+    }
+
+    /// Set `TCP_NODELAY` on the underlying TCP socket.
+    pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        match self {
+            Stream::Plain(s) => s.set_nodelay(nodelay),
+            Stream::Tls(s) => s.get_ref().0.set_nodelay(nodelay),
+        }
+    }
+
+    /// Wait for the underlying TCP socket to become readable.
+    pub async fn readable(&self) -> io::Result<()> {
+        match self {
+            Stream::Plain(s) => s.readable().await,
+            Stream::Tls(s) => s.get_ref().0.readable().await,
+        }
+    }
+
+    /// Non-blocking read into `buf`. Returns `WouldBlock` when no plaintext is
+    /// immediately available.
+    pub fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.try_read(buf),
+            Stream::Tls(s) => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let waker = std::task::Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                let mut rb = ReadBuf::new(buf);
+                match Pin::new(s).poll_read(&mut cx, &mut rb) {
+                    Poll::Ready(Ok(())) => Ok(rb.filled().len()),
+                    Poll::Ready(Err(e)) => Err(e),
+                    Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                }
+            }
+        }
+    }
+
+    /// Non-blocking read appending into `buf`. Returns `WouldBlock` when no
+    /// plaintext is immediately available.
+    pub fn try_read_buf<B: bytes::BufMut>(&mut self, buf: &mut B) -> io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.try_read_buf(buf),
+            Stream::Tls(s) => {
+                let cap = buf.remaining_mut();
+                if cap == 0 {
+                    return Ok(0);
+                }
+                let mut scratch = [0u8; 4096];
+                let limit = cap.min(scratch.len());
+                let waker = std::task::Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                let mut rb = ReadBuf::new(&mut scratch[..limit]);
+                match Pin::new(s).poll_read(&mut cx, &mut rb) {
+                    Poll::Ready(Ok(())) => {
+                        let filled = rb.filled();
+                        buf.put_slice(filled);
+                        Ok(filled.len())
+                    }
+                    Poll::Ready(Err(e)) => Err(e),
+                    Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                }
+            }
         }
     }
 

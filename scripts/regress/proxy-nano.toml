@@ -1,4 +1,4 @@
-# Regression harness — single-node primary = HeliosDB-Nano v3.57 (100.64.0.2:54320)
+# Regression harness — single-node primary = HeliosDB-Nano
 listen_address = "127.0.0.1:6432"
 admin_address  = "127.0.0.1:9099"
 tr_enabled = false
@@ -21,8 +21,8 @@ success_threshold = 2
 check_query = "SELECT 1"
 
 [[nodes]]
-host = "100.64.0.2"
-port = 54320
+host = "${NANO_BACKEND_HOST:-127.0.0.1}"
+port = ${NANO_BACKEND_PORT:-54320}
 role = "primary"
 weight = 100
 enabled = true

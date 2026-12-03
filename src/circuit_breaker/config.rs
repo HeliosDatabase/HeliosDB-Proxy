@@ -27,8 +27,17 @@ pub struct CircuitBreakerConfig {
     /// Conditions that count as failures
     pub failure_conditions: FailureConditions,
 
-    /// Enable adaptive thresholds based on historical data
+    /// Enable adaptive thresholds based on historical data: the breaker
+    /// trips at the threshold [`AdaptiveSettings`] learns instead of
+    /// `failure_threshold`.
     pub adaptive_enabled: bool,
+
+    /// How the adaptive threshold learns (with `adaptive_enabled`).
+    pub adaptive: AdaptiveSettings,
+
+    /// SQLSTATEs of backend errors that count as failures of the node
+    /// (empty: none; a backend error is the backend answering).
+    pub trip_on_sqlstates: HashSet<String>,
 
     /// Sync mode-specific thresholds
     pub sync_mode_thresholds: Option<SyncModeThresholds>,
@@ -44,7 +53,40 @@ impl Default for CircuitBreakerConfig {
             half_open_max_probes: 2,
             failure_conditions: FailureConditions::default(),
             adaptive_enabled: false,
+            adaptive: AdaptiveSettings::default(),
+            trip_on_sqlstates: HashSet::new(),
             sync_mode_thresholds: None,
+        }
+    }
+}
+
+/// How an adaptive threshold learns a node's normal failure level: one
+/// sample per `failure_window` period (the failures in it) over `window`,
+/// and a threshold of `mean + sigma * stddev`, between `min_threshold` and
+/// `max_threshold`, once `min_samples` periods are known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdaptiveSettings {
+    /// The history learned from.
+    pub window: Duration,
+    /// Lowest threshold; `0` = the breaker's `failure_threshold`.
+    pub min_threshold: u32,
+    /// Highest threshold.
+    pub max_threshold: u32,
+    /// Standard deviations above the mean.
+    pub sigma: f64,
+    /// Periods needed before the threshold adapts (`failure_threshold`
+    /// until then).
+    pub min_samples: usize,
+}
+
+impl Default for AdaptiveSettings {
+    fn default() -> Self {
+        Self {
+            window: Duration::from_secs(3600),
+            min_threshold: 0,
+            max_threshold: 100,
+            sigma: 3.0,
+            min_samples: 10,
         }
     }
 }
@@ -94,6 +136,8 @@ pub struct CircuitBreakerConfigBuilder {
     half_open_max_probes: Option<u32>,
     failure_conditions: Option<FailureConditions>,
     adaptive_enabled: Option<bool>,
+    adaptive: Option<AdaptiveSettings>,
+    trip_on_sqlstates: HashSet<String>,
     sync_mode_thresholds: Option<SyncModeThresholds>,
 }
 
@@ -140,6 +184,18 @@ impl CircuitBreakerConfigBuilder {
         self
     }
 
+    /// Set adaptive threshold settings
+    pub fn adaptive_settings(mut self, settings: AdaptiveSettings) -> Self {
+        self.adaptive = Some(settings);
+        self
+    }
+
+    /// Add a backend SQLSTATE that trips the circuit breaker
+    pub fn trip_on_sqlstate(mut self, code: impl Into<String>) -> Self {
+        self.trip_on_sqlstates.insert(code.into());
+        self
+    }
+
     /// Set sync mode-specific thresholds
     pub fn sync_mode_thresholds(mut self, thresholds: SyncModeThresholds) -> Self {
         self.sync_mode_thresholds = Some(thresholds);
@@ -150,6 +206,8 @@ impl CircuitBreakerConfigBuilder {
     pub fn build(self) -> CircuitBreakerConfig {
         let default = CircuitBreakerConfig::default();
         CircuitBreakerConfig {
+            adaptive: self.adaptive.unwrap_or(default.adaptive),
+            trip_on_sqlstates: self.trip_on_sqlstates,
             failure_threshold: self.failure_threshold.unwrap_or(default.failure_threshold),
             failure_window: self
                 .failure_window_secs
@@ -199,16 +257,15 @@ pub struct FailureConditions {
 impl Default for FailureConditions {
     fn default() -> Self {
         let mut error_codes = HashSet::new();
-        // PostgreSQL error codes for serious failures
-        error_codes.insert("08001".to_string()); // SQL client unable to establish SQL connection
-        error_codes.insert("08004".to_string()); // SQL server rejected establishment of SQL connection
-        error_codes.insert("08006".to_string()); // Connection failure
-        error_codes.insert("57P01".to_string()); // Admin shutdown
-        error_codes.insert("57P02".to_string()); // Crash shutdown
-        error_codes.insert("57P03".to_string()); // Cannot connect now
-        error_codes.insert("XX000".to_string()); // Internal error
-        error_codes.insert("XX001".to_string()); // Data corrupted
-        error_codes.insert("XX002".to_string()); // Index corrupted
+        error_codes.insert("08001".to_string());
+        error_codes.insert("08004".to_string());
+        error_codes.insert("08006".to_string());
+        error_codes.insert("57P01".to_string());
+        error_codes.insert("57P02".to_string());
+        error_codes.insert("57P03".to_string());
+        error_codes.insert("XX000".to_string());
+        error_codes.insert("XX001".to_string());
+        error_codes.insert("XX002".to_string());
 
         Self {
             timeout: Duration::from_secs(5),
@@ -336,10 +393,14 @@ pub struct NodeOverride {
     pub node_id: String,
     /// Override failure threshold
     pub failure_threshold: Option<u32>,
+    /// Override the window failures are counted in
+    pub failure_window: Option<Duration>,
     /// Override cooldown period
     pub cooldown: Option<Duration>,
     /// Override half-open success threshold
     pub half_open_success_threshold: Option<u32>,
+    /// Override the probes a half-open circuit admits at once
+    pub half_open_max_probes: Option<u32>,
 }
 
 impl NodeOverride {
@@ -348,14 +409,22 @@ impl NodeOverride {
         Self {
             node_id: node_id.into(),
             failure_threshold: None,
+            failure_window: None,
             cooldown: None,
             half_open_success_threshold: None,
+            half_open_max_probes: None,
         }
     }
 
     /// Set failure threshold override
     pub fn with_failure_threshold(mut self, threshold: u32) -> Self {
         self.failure_threshold = Some(threshold);
+        self
+    }
+
+    /// Set failure window override
+    pub fn with_failure_window(mut self, window: Duration) -> Self {
+        self.failure_window = Some(window);
         self
     }
 
@@ -371,14 +440,24 @@ impl NodeOverride {
         self
     }
 
+    /// Set half-open max probes override
+    pub fn with_half_open_max_probes(mut self, probes: u32) -> Self {
+        self.half_open_max_probes = Some(probes);
+        self
+    }
+
     /// Apply override to base config
     pub fn apply_to(&self, base: &CircuitBreakerConfig) -> CircuitBreakerConfig {
         CircuitBreakerConfig {
             failure_threshold: self.failure_threshold.unwrap_or(base.failure_threshold),
+            failure_window: self.failure_window.unwrap_or(base.failure_window),
             cooldown: self.cooldown.unwrap_or(base.cooldown),
             half_open_success_threshold: self
                 .half_open_success_threshold
                 .unwrap_or(base.half_open_success_threshold),
+            half_open_max_probes: self
+                .half_open_max_probes
+                .unwrap_or(base.half_open_max_probes),
             ..base.clone()
         }
     }
@@ -404,6 +483,7 @@ mod tests {
             .cooldown_secs(20)
             .half_open_success_threshold(5)
             .adaptive(true)
+            .trip_on_sqlstate("57P01")
             .build();
 
         assert_eq!(config.failure_threshold, 10);
@@ -411,6 +491,7 @@ mod tests {
         assert_eq!(config.cooldown, Duration::from_secs(20));
         assert_eq!(config.half_open_success_threshold, 5);
         assert!(config.adaptive_enabled);
+        assert!(config.trip_on_sqlstates.contains("57P01"));
     }
 
     #[test]
@@ -419,7 +500,7 @@ mod tests {
 
         assert!(conditions.is_failure_code("08001"));
         assert!(conditions.is_failure_code("57P01"));
-        assert!(!conditions.is_failure_code("42P01")); // Undefined table
+        assert!(!conditions.is_failure_code("42P01"));
 
         assert!(conditions.is_slow(Duration::from_secs(3)));
         assert!(!conditions.is_slow(Duration::from_secs(1)));

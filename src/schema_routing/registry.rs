@@ -202,6 +202,8 @@ impl Default for SchemaRegistry {
 pub struct TableSchema {
     /// Table name
     pub name: String,
+    /// The schema it belongs to, when known (discovery sets it).
+    pub schema: Option<String>,
     /// Columns
     pub columns: Vec<ColumnSchema>,
     /// Access pattern classification
@@ -229,6 +231,7 @@ impl TableSchema {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            schema: None,
             columns: Vec::new(),
             access_pattern: AccessPattern::Mixed,
             temperature: DataTemperature::Warm,

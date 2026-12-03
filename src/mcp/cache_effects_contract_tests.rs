@@ -81,6 +81,8 @@ async fn cache_effects_contract_mcp_run_tool_checks_vouch_after_manual_injection
             peer: None,
             tenant: None,
             principal: &principal,
+            backend_auth: None,
+            min_lsn: None,
             cache: Some(&cache),
             memory: None,
         };
@@ -120,6 +122,8 @@ async fn cache_effects_contract_mcp_advertisement_checks_vouch_after_manual_inje
             peer: None,
             tenant: None,
             principal: &principal,
+            backend_auth: None,
+            min_lsn: None,
             cache: Some(&cache),
             memory: None,
         };
@@ -244,6 +248,8 @@ async fn cache_effects_contract_mcp_default_fresh_never_consults_or_refills() {
         peer: None,
         tenant: None,
         principal: &principal,
+        backend_auth: None,
+        min_lsn: None,
         cache: Some(&cache),
         memory: None,
     };

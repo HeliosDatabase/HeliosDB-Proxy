@@ -16,7 +16,7 @@
 //!                     |     - User/Role                             |
 //!                     |     - Client IP                             |
 //!                     |     - Database                              |
-//!                     |     - Query pattern                         |
+//!                     |     - Tenant                                |
 //!                     |                                             |
 //!                     |  2. Check Rate Limits                       |
 //!                     |     - Token Bucket (queries/sec)            |
@@ -25,23 +25,6 @@
 //!                     |                                             |
 //!                     |  3. Decision: ALLOW / THROTTLE / DENY       |
 //!                     +---------------------------------------------+
-//! ```
-//!
-//! # Example
-//!
-//! ```rust,ignore
-//! use heliosdb::proxy::rate_limit::{RateLimiter, RateLimitConfig, LimiterKey};
-//!
-//! let config = RateLimitConfig::default();
-//! let limiter = RateLimiter::new(config);
-//!
-//! // Check rate limit for a user (synchronous — no `.await`)
-//! let key = LimiterKey::User("app_user".to_string());
-//! if limiter.check(&key, 1).is_allowed() {
-//!     println!("Query allowed");
-//! } else {
-//!     println!("Rate limited");
-//! }
 //! ```
 
 pub mod agent;
@@ -57,16 +40,18 @@ pub mod token_bucket;
 pub use agent::{AgentTokenBudget, BudgetExceeded, QuotaExceeded, WorkflowQuota, WorkflowToken};
 pub use concurrency::{ConcurrencyGuard, ConcurrencyLimiter};
 pub use config::{
-    ExceededAction, LimitOverride, PriorityLevel, RateLimitConfig, RateLimitConfigBuilder,
+    ExceededAction, LimitOverride, PriorityCostMultipliers, PriorityLevel, RateLimitConfig,
+    RateLimitConfigBuilder, SessionPriority, DEFAULT_MAX_BUCKETS,
 };
-pub use cost_estimator::{OperationType, QueryCostEstimator};
+pub use cost_estimator::{CostHints, CostWeights, OperationType, QueryCostEstimator};
 pub use limiter::{
-    BucketPermit, CachedLimiterKey, InFlightRefusal, LimiterKey, RateLimitExceeded,
-    RateLimitResult, RateLimiter,
+    Admission, Admitted, BucketPermit, CachedLimiterKey, CostScope, InFlightRefusal, KeySnapshot,
+    LimiterKey, LimiterSummary, PendingAdmission, PendingPace, RateLimitExceeded, RateLimitRefusal,
+    RateLimitResult, RateLimiter, OVERFLOW_KEY,
 };
-pub use metrics::{KeyStats, RateLimitMetrics, RateLimitStats};
-pub use sliding_window::SlidingWindow;
-pub use token_bucket::TokenBucket;
+pub use metrics::{DecisionKind, KeyStats, RateLimitMetrics, RateLimitStats};
+pub use sliding_window::{SlidingWindow, DEFAULT_SUB_WINDOWS};
+pub use token_bucket::{TokenBucket, MILLI};
 
 #[cfg(test)]
 mod tests {

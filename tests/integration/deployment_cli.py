@@ -16,7 +16,6 @@ import json
 import pathlib
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -45,8 +44,7 @@ def daemon(binary, config_file=False, token=None, insecure=False):
     backend = wire.Backend()
     process = None
     try:
-        with tempfile.TemporaryDirectory(prefix="proxy-deployment-cli-") as temporary:
-            directory = pathlib.Path(temporary)
+        with wire.private_tempdir() as directory:
             port, admin = wire.free_port(), wire.free_port()
             while admin == port:
                 admin = wire.free_port()
