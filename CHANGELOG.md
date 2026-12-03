@@ -7,14 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Minor release (`3.2.0`-ready): wires the remaining 3.x data-plane subsystems end to end
-(catalog-backed cache dependency resolution, single-flight miss coalescing, switchover hold
-gate, opt-in `INSERT` batching, JWT/OAuth/API-key/LDAP/mTLS client authentication with
-outbound backend TLS, tenant/cost/priority rate limiting, adaptive circuit breakers,
+## [3.2.0] - 2026-12-03
+
+Minor release: wires the full 3.x programmable data-plane end to end (catalog-backed
+cache dependency resolution, single-flight miss coalescing, switchover hold gate, opt-in
+`INSERT` batching, JWT/OAuth/API-key/LDAP/mTLS client authentication with outbound
+backend TLS, tenant/cost/priority rate limiting, adaptive circuit breakers,
 slow-query/pattern/intent analytics views, catalog-driven schema and vector routing,
 GraphQL introspection and mutations, causal LSN read-your-writes, transaction-mode
-session-GUC multiplexing, `EXPLAIN (HELIOS)`, MCP branch sandboxes, and `heliosdb-proxy
-check`). Draft release notes: [docs/releases/3.2.0.md](docs/releases/3.2.0.md).
+session-GUC multiplexing, `EXPLAIN (HELIOS)`, MCP branch sandboxes, `heliosdb-proxy check`,
+and 13-engine PostgreSQL-wire compatibility). Non-breaking for 3.1 configurations and
+library users. Notes: [docs/releases/3.2.0.md](docs/releases/3.2.0.md).
 
 ### Added
 
