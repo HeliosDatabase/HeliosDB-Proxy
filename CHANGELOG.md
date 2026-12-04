@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-04
+
+Minor feature release delivering Tracks 1–3 (intelligent sharding, multi-proxy fleet coordination, causal resume tokens, lock-free/striped cache contention optimizations, adaptive compression & TinyLFU admission, peer cache mesh, logical upgrade cutover fix, and HA fault drills) plus the `heliosdb-proxy shard` operator CLI. Non-breaking for 3.2 configurations and library users. Notes: [docs/releases/3.3.0.md](docs/releases/3.3.0.md).
+
 ### Added
 
 - **Intelligent Sharding (`PX-W09`, `[sharding]`, `S0`–`S5`).** Added zero-overhead opt-in sharded routing (`hdb_slot_v1` matching HeliosDB-Nano 16,384-slot hashing, PostgreSQL `PARTITION BY HASH` `pg_hash` parity, `list`, `range`, `schema`, `tenant`, and `residency_column`), Extended-protocol `Parse`/`Bind` binary/text key extraction, colocation and `keyless_write = "refuse"` enforcement, `EXPLAIN SHARD`, `/*helios:shard=...*/` & `SET helios.shard` overrides, automatic `HD001`/`HD002` retry, parallel scatter-gather merge (`ORDER BY`, `LIMIT/OFFSET`, `DISTINCT`, `GROUP BY`, `HAVING`, `AVG`->`(SUM,COUNT)`), `53200` merge memory cap, multi-row `INSERT` and streaming `COPY FROM STDIN` splits, durable CRC32+`fsync` Two-Phase Commit with startup `pg_prepared_xacts` recovery, `S4` slot-scoped `HoldScope::ShardRange` live handover pauses, and `S5` `/api/sharding/{status,map,skew,advisor,what_if}`, `/topology` (`sharding`), and `helios_shard_*` Prometheus metrics.

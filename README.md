@@ -130,6 +130,11 @@ TLS, tenant/cost/priority rate limiting, adaptive circuit breakers, slow-query/N
 analytics endpoints, catalog-driven schema and vector routing, GraphQL introspection and
 mutations, causal LSN read-your-writes, transaction-mode session-GUC multiplexing,
 `EXPLAIN (HELIOS)`, and `heliosdb-proxy check` ([3.2.0 release notes](docs/releases/3.2.0.md)).
+3.3.0 adds opt-in intelligent sharding (`[sharding]`, `heliosdb-proxy shard`), multi-proxy
+`[fleet]` coordination (`heliosdb-proxy cluster`), causal `ResumeToken` routing,
+16-way striped `EdgeCache` / adaptive L2 compression / TinyLFU admission, `[cache]` peer
+mesh sync, logical upgrade cutover fixes, and extended failover state restoration
+([3.3.0 release notes](docs/releases/3.3.0.md)).
 
 The query cache stays opt-in and conservative: entries are keyed by every startup parameter
 and by the backend's effective settings (`SHOW ALL`, proved per connection for
@@ -598,7 +603,7 @@ docker run -v /etc/heliosproxy:/config heliosdb-proxy --config /config/proxy.tom
 
 # or the published image (all-features,postgres-topology); allow the drain on stop
 docker run --stop-timeout 70 -v /etc/heliosproxy:/config \
-  ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.2.0 --config /config/proxy.toml
+  ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.0 --config /config/proxy.toml
 ```
 
 ### Kubernetes Sidecar
@@ -613,7 +618,7 @@ containers:
       - name: DATABASE_URL
         value: "postgres://user:pass@localhost:6432/mydb"
   - name: heliosproxy
-    image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.2.0
+    image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.0
     args: ["--config", "/config/proxy.toml"]
     ports:
       - containerPort: 6432
