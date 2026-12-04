@@ -293,6 +293,12 @@ pub struct ClientSession {
     /// True after a CockroachDB `USE <db>` database switch; keeps reads pinned and
     /// prevents returning the socket under its original startup database pool key.
     pub(crate) database_switched: std::sync::atomic::AtomicBool,
+    /// Explicit per-session shard override (`SET helios.shard = '<id|all>'`, `PX-W09`).
+    pub shard_override: parking_lot::Mutex<Option<String>>,
+    /// Buffered client `COPY FROM STDIN` stream awaiting shard split (`PX-W09` `S3`).
+    pub(crate) pending_sharded_copy: parking_lot::Mutex<Option<PendingShardedCopy>>,
+    /// Distinct shard addresses (`(addr, had_write)`) touched in the current explicit tx (`PX-W09` `S3`).
+    pub(crate) sharded_tx_participants: parking_lot::Mutex<Vec<(String, bool)>>,
     /// Packed SQLSTATE of the first `ErrorResponse` relayed since
     /// `ProxyServer::response_note_start` (`0` = none).
     #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
@@ -301,6 +307,16 @@ pub struct ClientSession {
     /// `ProxyServer::response_note_start`.
     #[cfg(feature = "query-analytics")]
     pub(super) response_rows: std::sync::atomic::AtomicU64,
+}
+
+/// Pending client-supplied `COPY ... FROM STDIN` buffered for shard splitting (`PX-W09` `S3`).
+#[derive(Clone, Debug)]
+pub(crate) struct PendingShardedCopy {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub delimiter: char,
+    pub has_header: bool,
+    pub buf: Vec<u8>,
 }
 
 /// Snapshot of a client session's committed session-level `SET`s (`TrSession::gucs`),
@@ -636,6 +652,9 @@ impl ClientSession {
             startup_serializable: std::sync::atomic::AtomicBool::new(false),
             startup_snapshot_sensitive: std::sync::atomic::AtomicBool::new(false),
             database_switched: std::sync::atomic::AtomicBool::new(false),
+            shard_override: parking_lot::Mutex::new(None),
+            pending_sharded_copy: parking_lot::Mutex::new(None),
+            sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
             #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
             response_error_code: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "query-analytics")]

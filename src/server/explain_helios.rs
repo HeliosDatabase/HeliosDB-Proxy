@@ -60,6 +60,15 @@ pub struct CacheReport {
     pub tables: Vec<String>,
 }
 
+/// Sharding planner diagnostic section of an `EXPLAIN (HELIOS)` report (`PX-W09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShardingExplainReport {
+    pub reason: &'static str,
+    pub target_shards: Vec<String>,
+    pub slot: Option<u16>,
+    pub summary: String,
+}
+
 /// Complete diagnostic report produced by `EXPLAIN (HELIOS)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExplainHeliosReport {
@@ -69,6 +78,8 @@ pub struct ExplainHeliosReport {
     pub rate_limit_cost: u64,
     pub tenant_isolation: TenantIsolationReport,
     pub cache: CacheReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharding: Option<ShardingExplainReport>,
 }
 
 /// Trait implemented by `ServerState` so `AdminServer` (`POST /api/route/explain`)
@@ -330,6 +341,9 @@ impl ExplainHeliosReport {
             self.cache.reason,
             self.cache.tables.join(", ")
         ));
+        if let Some(sh) = &self.sharding {
+            lines.push(format!("  Sharding: {}", sh.summary));
+        }
         lines
     }
 
@@ -766,6 +780,44 @@ fn explain_with_server_state(
     // 6. Cache eligibility & resolved dependencies
     let cache = evaluate_cache_report(state, config, &final_sql, &classification);
 
+    let sharding = state.sharding.as_ref().map(|sh| {
+        let snap = sh.map.snapshot();
+        let sess_override = session.and_then(|(_, s)| s.shard_override.lock().clone());
+        let plan = sh
+            .plans
+            .plan(&final_sql, &[], &snap, sess_override.as_deref(), req.tenant);
+        let summary =
+            crate::sharding::extractor::format_explain_shard_lines(&plan, &snap).join(" | ");
+        let (target_shards, slot) = match &plan {
+            crate::sharding::RoutePlan::SingleShard { shard_id, slot, .. } => {
+                (vec![shard_id.clone()], *slot)
+            }
+            crate::sharding::RoutePlan::ScatterRead { shard_indices, .. }
+            | crate::sharding::RoutePlan::BroadcastWrite { shard_indices, .. }
+            | crate::sharding::RoutePlan::DdlFanOut { shard_indices, .. } => (
+                shard_indices
+                    .iter()
+                    .filter_map(|&idx| snap.shards.get(idx).map(|s| s.id.clone()))
+                    .collect(),
+                None,
+            ),
+            crate::sharding::RoutePlan::MultiRowInsertSplit { per_shard_rows, .. } => (
+                per_shard_rows
+                    .keys()
+                    .filter_map(|&idx| snap.shards.get(idx).map(|s| s.id.clone()))
+                    .collect(),
+                None,
+            ),
+            _ => (Vec::new(), None),
+        };
+        ShardingExplainReport {
+            reason: plan.reason().as_str(),
+            target_shards,
+            slot,
+            summary,
+        }
+    });
+
     ExplainHeliosReport {
         classification,
         target_node,
@@ -773,6 +825,7 @@ fn explain_with_server_state(
         rate_limit_cost,
         tenant_isolation: tenant_report,
         cache,
+        sharding,
     }
 }
 
@@ -883,9 +936,7 @@ fn pick_tagged_node(
             }
             if let Some(bound) = max_lag {
                 let bound_ms = bound.as_millis() as u64;
-                if n.role != NodeRole::Primary
-                    && !h.replay_lag_ms.is_some_and(|lag| lag <= bound_ms)
-                {
+                if n.role != NodeRole::Primary && h.replay_lag_ms.is_none_or(|lag| lag > bound_ms) {
                     return false;
                 }
             }
@@ -916,12 +967,12 @@ fn pick_first_standby(
             }
             if let Some(bound) = max_lag {
                 let bound_ms = bound.as_millis() as u64;
-                if !h.replay_lag_ms.is_some_and(|lag| lag <= bound_ms) {
+                if h.replay_lag_ms.is_none_or(|lag| lag > bound_ms) {
                     return false;
                 }
             }
             if let Some(want_lsn) = min_lsn {
-                if !h.replay_lsn.is_some_and(|lsn| lsn >= want_lsn) {
+                if h.replay_lsn.is_none_or(|lsn| lsn < want_lsn) {
                     return false;
                 }
             }
@@ -1185,6 +1236,7 @@ pub fn explain_for_gateway(
             redacted: redact_sql,
         },
         cache,
+        sharding: None,
     }
 }
 

@@ -69,10 +69,12 @@ pub mod capabilities;
 pub mod catalog;
 pub mod check_cli;
 pub mod client_tls;
+pub mod cluster_cli;
 pub mod config;
 pub mod connection_pool;
 pub mod database_name;
 pub mod failover_controller;
+pub mod fleet;
 pub mod gateway_cache;
 pub mod gateway_drain;
 #[cfg(test)]
@@ -101,6 +103,8 @@ mod replay_sql;
 pub mod request;
 pub mod routing_snapshot;
 pub mod server;
+pub mod shard_cli;
+pub mod sharding;
 pub mod switchover_buffer;
 pub mod tenant_slots;
 #[cfg(test)]
@@ -135,13 +139,8 @@ pub mod cache;
 // it on every build; each feature-specific reader inside stays gated.
 pub(crate) mod sql_lex;
 
-// ── Quote-aware SQL text scanning shared by both result caches (and the
-//    plugin hooks' normalized statement text) ──────────────────────────
-#[cfg(any(
-    feature = "query-cache",
-    feature = "edge-proxy",
-    feature = "wasm-plugins"
-))]
+// ── Quote-aware SQL text scanning shared by result caches, TR volatile
+//    scan, and plugin hooks ──────────────────────────────────────────────
 pub mod sql_text;
 
 // ── The relations a statement names: both result caches, schema routing,

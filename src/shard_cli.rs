@@ -1,0 +1,3671 @@
+//! Zero-boilerplate Sharding CLI (`heliosdb-proxy shard`, `PX-W09`).
+//!
+//! Strictly follows HeliosProxy's architectural boundary: data movement and
+//! resharding belong to the underlying database (never the proxy). This CLI
+//! automates `[sharding]` TOML generation, PostgreSQL `pg_catalog` schema
+//! discovery, offline routing simulation (`explain` / `what-if`), live fleet
+//! observability (`status` / `skew` / `advisor`), and S4 write-hold handover
+//! signaling around database-driven migrations.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use clap::{Args, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::backend::{tls::default_client_config, BackendClient, BackendConfig, TlsMode};
+use crate::cluster_cli::parse_endpoints;
+use crate::config::{
+    KeyFamily, KeylessWritePolicy, ProxyConfig, ShardFunction, ShardGroupConfig, ShardKeyColumn,
+    ShardedTableConfig, ShardingConfig, TableShardClass,
+};
+use crate::sharding::advisor::CandidateKeyRecommendation;
+use crate::sharding::extractor::BindValue;
+use crate::sharding::hash::{
+    hdb_slot_v1, parse_datum_for_family, pg_hash_slot, KeyDatum, HDB_SLOT_COUNT,
+};
+use crate::sharding::map::normalize_ident;
+use crate::sharding::{RoutePlan, RoutingPlanCache, ShardAdvisor, ShardMap, ShardMapSnapshot};
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const TENANT_CANDIDATE_COLUMNS: &[&str] = &[
+    "tenant_id",
+    "org_id",
+    "organization_id",
+    "account_id",
+    "workspace_id",
+    "customer_id",
+    "user_id",
+];
+
+/// Top-level `heliosdb-proxy shard` arguments.
+#[derive(Args, Debug, Clone)]
+pub struct ShardArgs {
+    /// Single proxy admin URL or `host:port` (used when `--endpoints` is unset).
+    #[arg(long, default_value = "http://127.0.0.1:9090", global = true)]
+    pub admin: String,
+
+    /// Comma-separated admin endpoints (`HELIOS_CLUSTER_ENDPOINTS`).
+    #[arg(long, global = true)]
+    pub endpoints: Option<String>,
+
+    /// Admin bearer token (`HELIOS_ADMIN_TOKEN`).
+    #[arg(long, global = true)]
+    pub token: Option<String>,
+
+    /// HTTP timeout per endpoint in seconds.
+    #[arg(long, default_value_t = 10, global = true)]
+    pub timeout_secs: u64,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub action: ShardAction,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ShardAction {
+    /// Bootstrap a validated `proxy.toml` `[sharding]` topology with minimal input.
+    Init(InitArgs),
+    /// Interactive 4–5 prompt wizard generating a validated sharding config.
+    Wizard(WizardArgs),
+    /// Introspect PostgreSQL `pg_catalog` to recommend shard keys, colocations, and `[sharding]` TOML.
+    Discover(DiscoverArgs),
+    /// Register an empty shard node in `proxy.toml` (defaults to `slot_ranges = []`; DB moves data).
+    AddShard(AddShardArgs),
+    /// Remove a shard from `proxy.toml` (refuses while it owns slots unless `--force-clear-slots`).
+    RemoveShard(RemoveShardArgs),
+    /// Add (or replace) a table rule (`tbl:col[:family]`, `tbl:reference`, `tbl:local`) in `proxy.toml`.
+    AddTable(AddTableArgs),
+    /// Remove a table rule from `proxy.toml`.
+    RemoveTable(RemoveTableArgs),
+    /// Offline slot/shard explanation for a SQL query (`--sql`) or typed table key (`--table` + `--key`).
+    Explain(ExplainArgs),
+    /// Replay a workload file offline (or live via `--live`) against a `[sharding]` config.
+    WhatIf(WhatIfArgs),
+    /// Inspect `/api/sharding/status` across one or more proxies.
+    Status,
+    /// Inspect `/api/sharding/skew` slot histograms and skew ratio across proxies.
+    Skew,
+    /// Inspect `/api/sharding/advisor` recommendations and optionally merge into `proxy.toml`.
+    Advisor(AdvisorArgs),
+    /// Push `[sharding]` shards and tables from `proxy.toml` to live proxies (`POST /api/sharding/map`).
+    Apply(ApplyArgs),
+    /// Signal S4 handover write-hold (`begin` / `complete`) around database-driven slot moves.
+    Handover(HandoverArgs),
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardFunctionCli {
+    #[value(name = "hdb_slot_v1")]
+    HdbSlotV1,
+    #[value(name = "pg_hash")]
+    PgHash,
+    #[value(name = "list")]
+    List,
+    #[value(name = "range")]
+    Range,
+    #[value(name = "schema")]
+    Schema,
+    #[value(name = "tenant")]
+    Tenant,
+}
+
+impl From<ShardFunctionCli> for ShardFunction {
+    fn from(v: ShardFunctionCli) -> Self {
+        match v {
+            ShardFunctionCli::HdbSlotV1 => ShardFunction::HdbSlotV1,
+            ShardFunctionCli::PgHash => ShardFunction::PgHash,
+            ShardFunctionCli::List => ShardFunction::List,
+            ShardFunctionCli::Range => ShardFunction::Range,
+            ShardFunctionCli::Schema => ShardFunction::Schema,
+            ShardFunctionCli::Tenant => ShardFunction::Tenant,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeylessWriteCli {
+    #[value(name = "refuse")]
+    Refuse,
+    #[value(name = "fan_out")]
+    FanOut,
+}
+
+impl From<KeylessWriteCli> for KeylessWritePolicy {
+    fn from(v: KeylessWriteCli) -> Self {
+        match v {
+            KeylessWriteCli::Refuse => KeylessWritePolicy::Refuse,
+            KeylessWriteCli::FanOut => KeylessWritePolicy::FanOut,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableClassCli {
+    #[value(name = "sharded")]
+    Sharded,
+    #[value(name = "reference")]
+    Reference,
+    #[value(name = "local")]
+    Local,
+}
+
+impl From<TableClassCli> for TableShardClass {
+    fn from(v: TableClassCli) -> Self {
+        match v {
+            TableClassCli::Sharded => TableShardClass::Sharded,
+            TableClassCli::Reference => TableShardClass::Reference,
+            TableClassCli::Local => TableShardClass::Local,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct InitArgs {
+    /// Shard nodes (`host[:port]`, `id=host[:port]`, or `id=primary+rep1+rep2`), CSV or repeatable.
+    #[arg(long, value_delimiter = ',')]
+    pub nodes: Vec<String>,
+
+    /// Table specs (`tbl:col[:family]`, `tbl:c1:f1+c2:f2`, `tbl:col@coloc`, `tbl:reference`, `tbl:local`).
+    #[arg(long = "table")]
+    pub tables: Vec<String>,
+
+    /// Reference table names (broadcast writes, local reads), CSV or repeatable.
+    #[arg(long, value_delimiter = ',')]
+    pub reference: Vec<String>,
+
+    /// Local table names (bypass sharding / routed to primary shard), CSV or repeatable.
+    #[arg(long, value_delimiter = ',')]
+    pub local: Vec<String>,
+
+    /// PostgreSQL URL (`postgres://user:pass@host:port/db`) for `pg_catalog` schema discovery.
+    #[arg(long)]
+    pub from_db: Option<String>,
+
+    /// Schemas inspected by `--from-db` (default: `public`).
+    #[arg(long, value_delimiter = ',')]
+    pub schema: Vec<String>,
+
+    /// Preferred shard-key column name when auto-discovering via `--from-db`.
+    #[arg(long)]
+    pub shard_key: Option<String>,
+
+    /// Estimated row threshold at or below which un-linked PK tables classify as `reference`.
+    #[arg(long, default_value_t = 1000)]
+    pub reference_max_rows: i64,
+
+    /// Default shard hash/placement function.
+    #[arg(long = "function", value_enum, default_value_t = ShardFunctionCli::HdbSlotV1)]
+    pub function: ShardFunctionCli,
+
+    /// Policy when a write to a sharded table omits the shard key.
+    #[arg(long, value_enum, default_value_t = KeylessWriteCli::Refuse)]
+    pub keyless_write: KeylessWriteCli,
+
+    /// Enable durable two-phase commit for cross-shard / split writes.
+    #[arg(long)]
+    pub two_phase_commit: bool,
+
+    /// Directory for 2PC WAL journal segments.
+    #[arg(long)]
+    pub journal_dir: Option<PathBuf>,
+
+    /// Proxy PostgreSQL listen address written when creating a fresh config.
+    #[arg(long, default_value = "0.0.0.0:5432")]
+    pub listen: String,
+
+    /// Proxy admin HTTP listen address written when creating a fresh config.
+    #[arg(long, default_value = "127.0.0.1:9090")]
+    pub admin_listen: String,
+
+    /// Output TOML config path.
+    #[arg(short = 'o', long, default_value = "proxy.toml")]
+    pub out: PathBuf,
+
+    /// Update an existing `proxy.toml` in-place while preserving unrelated sections.
+    #[arg(long, conflicts_with = "force")]
+    pub in_place: bool,
+
+    /// Overwrite an existing output file from scratch.
+    #[arg(long, conflicts_with = "in_place")]
+    pub force: bool,
+
+    /// Print the generated TOML/JSON without writing to disk.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct WizardArgs {
+    /// Output TOML config path.
+    #[arg(short = 'o', long, default_value = "proxy.toml")]
+    pub out: PathBuf,
+
+    /// Overwrite an existing config file.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Print the generated config without writing to disk.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DiscoverArgs {
+    /// PostgreSQL connection URL (`postgres://[user[:pass]@]host[:port]/db`).
+    #[arg(long)]
+    pub from_db: String,
+
+    /// Schemas to introspect (default: `public`).
+    #[arg(long, value_delimiter = ',')]
+    pub schema: Vec<String>,
+
+    /// Preferred shard-key column name if present on tables.
+    #[arg(long)]
+    pub shard_key: Option<String>,
+
+    /// Estimated row threshold at or below which standalone lookup tables default to `reference`.
+    #[arg(long, default_value_t = 1000)]
+    pub reference_max_rows: i64,
+
+    /// Default shard function used in the emitted `[sharding]` snippet.
+    #[arg(long = "function", value_enum, default_value_t = ShardFunctionCli::HdbSlotV1)]
+    pub function: ShardFunctionCli,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct AddShardArgs {
+    /// Path to `proxy.toml`.
+    #[arg(short = 'c', long)]
+    pub config: PathBuf,
+
+    /// Primary backend `host[:port]` for this shard.
+    pub primary: String,
+
+    /// Explicit shard ID (defaults to next `sN`).
+    #[arg(long)]
+    pub id: Option<String>,
+
+    /// Replica `host[:port]` (repeatable).
+    #[arg(long = "replica")]
+    pub replicas: Vec<String>,
+
+    /// Explicit slot range `START..END` or `START..=END` (repeatable). Default empty.
+    #[arg(long = "slots", conflicts_with = "rebalance_bootstrap")]
+    pub slots: Vec<String>,
+
+    /// Re-partition `0..=16383` evenly across all shards (initial empty-cluster bootstrap only; never moves live data).
+    #[arg(long)]
+    pub rebalance_bootstrap: bool,
+
+    /// Also push updated shard map to live proxy(s) via `POST /api/sharding/map`.
+    #[arg(long)]
+    pub push: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RemoveShardArgs {
+    /// Path to `proxy.toml`.
+    #[arg(short = 'c', long)]
+    pub config: PathBuf,
+
+    /// Shard ID to remove.
+    pub id: String,
+
+    /// Allow removing a shard that still owns slot ranges or list/range/schema/tenant routes.
+    #[arg(long)]
+    pub force_clear_slots: bool,
+
+    /// Also push updated shard map to live proxy(s) via `POST /api/sharding/map`.
+    #[arg(long)]
+    pub push: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct AddTableArgs {
+    /// Path to `proxy.toml`.
+    #[arg(short = 'c', long)]
+    pub config: PathBuf,
+
+    /// Table spec (`tbl:col[:family]`, `tbl:c1:f1+c2:f2`, `tbl:col@coloc`, `tbl:reference`, `tbl:local`, or `tbl`).
+    pub spec: String,
+
+    /// Explicit table shard class override.
+    #[arg(long, value_enum)]
+    pub class: Option<TableClassCli>,
+
+    /// Per-table shard function override.
+    #[arg(long = "function", value_enum)]
+    pub function: Option<ShardFunctionCli>,
+
+    /// Explicit colocation group override.
+    #[arg(long)]
+    pub colocation: Option<String>,
+
+    /// Per-table keyless-write policy override.
+    #[arg(long, value_enum)]
+    pub keyless_write: Option<KeylessWriteCli>,
+
+    /// Optional data-residency column name.
+    #[arg(long)]
+    pub residency_column: Option<String>,
+
+    /// Replace existing table rule with the same normalized name instead of failing.
+    #[arg(long)]
+    pub replace: bool,
+
+    /// Also push updated tables to live proxy(s) via `POST /api/sharding/map`.
+    #[arg(long)]
+    pub push: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RemoveTableArgs {
+    /// Path to `proxy.toml`.
+    #[arg(short = 'c', long)]
+    pub config: PathBuf,
+
+    /// Table name to remove.
+    pub name: String,
+
+    /// Also push updated tables to live proxy(s) via `POST /api/sharding/map`.
+    #[arg(long)]
+    pub push: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ExplainArgs {
+    /// Path to `proxy.toml`.
+    #[arg(short = 'c', long)]
+    pub config: PathBuf,
+
+    /// SQL statement to route and explain offline.
+    #[arg(long, conflicts_with = "table")]
+    pub sql: Option<String>,
+
+    /// Bound parameter value for `$1..$N` (repeatable, used with `--sql`; `"NULL"` for SQL NULL).
+    #[arg(long = "bind")]
+    pub binds: Vec<String>,
+
+    /// Configured table name for direct key hashing/lookup.
+    #[arg(long, requires = "keys", conflicts_with = "sql")]
+    pub table: Option<String>,
+
+    /// Shard key column value (repeatable for composite keys; `"NULL"` for SQL NULL).
+    #[arg(long = "key")]
+    pub keys: Vec<String>,
+
+    /// Optional session tenant identifier for `function = "tenant"`.
+    #[arg(long)]
+    pub tenant: Option<String>,
+
+    /// Optional session `SET helios.shard = ...` override (`<id>` or `all`).
+    #[arg(long)]
+    pub shard_override: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct WhatIfArgs {
+    /// Path to `proxy.toml`.
+    #[arg(short = 'c', long)]
+    pub config: PathBuf,
+
+    /// Path to SQL file (one statement per line or `;`-delimited).
+    #[arg(long)]
+    pub queries: PathBuf,
+
+    /// Evaluate via `POST /api/sharding/what_if` on the live proxy instead of locally.
+    #[arg(long)]
+    pub live: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct AdvisorArgs {
+    /// Merge high-confidence advisor candidate keys and colocation groups into `proxy.toml`.
+    #[arg(long, requires = "config")]
+    pub apply: bool,
+
+    /// Path to `proxy.toml` when `--apply` is used.
+    #[arg(short = 'c', long)]
+    pub config: Option<PathBuf>,
+
+    /// Minimum `single_shard_ratio` (`0.0..=1.0`) required to adopt a candidate column.
+    #[arg(long, default_value_t = 0.8)]
+    pub min_ratio: f64,
+
+    /// Minimum observed query hits before adopting a candidate column.
+    #[arg(long, default_value_t = 1)]
+    pub min_hits: u64,
+
+    /// Show recommended config updates without writing `proxy.toml`.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ApplyArgs {
+    /// Path to validated `proxy.toml` whose `[sharding]` map will be pushed live.
+    #[arg(short = 'c', long)]
+    pub config: PathBuf,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct HandoverArgs {
+    #[command(subcommand)]
+    pub op: HandoverOp,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum HandoverOp {
+    /// Pause writes on a migrating slot range while the database exports/copies data (`S4`).
+    Begin {
+        /// Source shard ID currently owning the slot range.
+        #[arg(long)]
+        shard: String,
+        /// Inclusive slot range `START..END` (or `START..=END`).
+        #[arg(long)]
+        slots: String,
+    },
+    /// Cut traffic over to the destination shard after the database completes migration (`S4`).
+    Complete {
+        /// Source shard ID that previously owned the slot range.
+        #[arg(long)]
+        from: String,
+        /// Destination shard ID taking ownership.
+        #[arg(long)]
+        to: String,
+        /// Inclusive slot range `START..END` (or `START..=END`).
+        #[arg(long)]
+        slots: String,
+        /// Optional `proxy.toml` to keep local `slot_ranges` and `authority_epoch` in sync.
+        #[arg(short = 'c', long)]
+        config: Option<PathBuf>,
+    },
+}
+
+// =============================================================================
+// Parsers, Slot Partitioning, and PG URL Handling
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedPgUrl {
+    host: String,
+    port: u16,
+    user: String,
+    password: Option<String>,
+    database: Option<String>,
+    tls_mode: TlsMode,
+}
+
+fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(format!("incomplete percent-escape in URL: {input:?}"));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| format!("invalid UTF-8 escape in URL: {input:?}"))?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid hex escape %{hex} in URL"))?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "decoded URL component is not valid UTF-8".to_string())
+}
+
+fn parse_pg_url(raw: &str) -> Result<ParsedPgUrl, String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("postgresql://")
+        .or_else(|| trimmed.strip_prefix("postgres://"))
+        .ok_or_else(|| format!("expected postgres:// or postgresql:// URL, got {trimmed:?}"))?;
+
+    let (before_q, query) = match rest.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    let (authority, db_raw) = match before_q.split_once('/') {
+        Some((a, d)) => (a, Some(d)),
+        None => (before_q, None),
+    };
+    let (creds_opt, host_port) = match authority.rsplit_once('@') {
+        Some((c, h)) => (Some(c), h),
+        None => (None, authority),
+    };
+    let (user, password) = if let Some(creds) = creds_opt {
+        match creds.split_once(':') {
+            Some((u, p)) => (
+                percent_decode(u)?,
+                (!p.is_empty()).then(|| percent_decode(p)).transpose()?,
+            ),
+            None => (percent_decode(creds)?, None),
+        }
+    } else {
+        ("postgres".to_string(), None)
+    };
+    if user.is_empty() {
+        return Err("PostgreSQL URL user must be non-empty".to_string());
+    }
+
+    let (host, port) = parse_host_port(host_port, 5432)?;
+    let database = match db_raw {
+        Some(d) if !d.is_empty() => Some(percent_decode(d)?),
+        _ => None,
+    };
+
+    let mut tls_mode = TlsMode::Prefer;
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.eq_ignore_ascii_case("sslmode") {
+                    tls_mode = match v.to_ascii_lowercase().as_str() {
+                        "disable" => TlsMode::Disable,
+                        "allow" | "prefer" => TlsMode::Prefer,
+                        "require" | "verify-ca" | "verify-full" => TlsMode::Require,
+                        other => return Err(format!("unsupported sslmode {other:?}")),
+                    };
+                }
+            }
+        }
+    }
+
+    Ok(ParsedPgUrl {
+        host,
+        port,
+        user,
+        password,
+        database,
+        tls_mode,
+    })
+}
+
+fn parse_host_port(raw: &str, default_port: u16) -> Result<(String, u16), String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("host[:port] must be non-empty".to_string());
+    }
+    if let Some(inner) = s.strip_prefix('[') {
+        let (host, rest) = inner
+            .split_once(']')
+            .ok_or_else(|| format!("unclosed IPv6 bracket in {s:?}"))?;
+        if host.is_empty() {
+            return Err(format!("empty IPv6 host in {s:?}"));
+        }
+        let port = if let Some(port_str) = rest.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in {s:?}"))?
+        } else if rest.is_empty() {
+            default_port
+        } else {
+            return Err(format!("unexpected suffix in {s:?}"));
+        };
+        return Ok((format!("[{host}]"), port));
+    }
+    if let Some((host, port_str)) = s.rsplit_once(':') {
+        if !host.contains(':') {
+            if host.is_empty() {
+                return Err(format!("empty host in {s:?}"));
+            }
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in {s:?}"))?;
+            return Ok((host.to_string(), port));
+        }
+    }
+    Ok((s.to_string(), default_port))
+}
+
+fn normalize_host_port(raw: &str, default_port: u16) -> Result<String, String> {
+    let (h, p) = parse_host_port(raw, default_port)?;
+    Ok(format!("{h}:{p}"))
+}
+
+/// Partition `0..16384` evenly across `n` shards as contiguous inclusive ranges.
+pub fn partition_slots_evenly(n: usize) -> Result<Vec<(u16, u16)>, String> {
+    let total = HDB_SLOT_COUNT as usize;
+    if n == 0 || n > total {
+        return Err(format!("shard count {n} must be between 1 and {total}"));
+    }
+    let base = total / n;
+    let rem = total % n;
+    let mut out = Vec::with_capacity(n);
+    let mut cur = 0usize;
+    for i in 0..n {
+        let len = base + usize::from(i < rem);
+        let start = cur as u16;
+        let end = (cur + len - 1) as u16;
+        out.push((start, end));
+        cur += len;
+    }
+    Ok(out)
+}
+
+fn parse_slot_range(raw: &str) -> Result<(u16, u16), String> {
+    let s = raw.trim();
+    let (a, b) = if let Some((l, r)) = s.split_once("..=") {
+        (l, r)
+    } else if let Some((l, r)) = s.split_once("..") {
+        (l, r)
+    } else if let Some((l, r)) = s.split_once('-') {
+        (l, r)
+    } else {
+        let single = s
+            .parse::<u16>()
+            .map_err(|_| format!("invalid slot {raw:?}: expected START..END"))?;
+        if single as u64 >= HDB_SLOT_COUNT {
+            return Err(format!("slot {single} out of range 0..=16383"));
+        }
+        return Ok((single, single));
+    };
+    let start: u16 = a
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid start slot in {raw:?}"))?;
+    let end: u16 = b
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid end slot in {raw:?}"))?;
+    if start > end || (end as u64) >= HDB_SLOT_COUNT {
+        return Err(format!(
+            "invalid slot range ({start}, {end}) outside 0..=16383"
+        ));
+    }
+    Ok((start, end))
+}
+
+fn parse_node_spec(raw: &str, idx: usize) -> Result<ShardGroupConfig, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty node spec".to_string());
+    }
+    let (id, addrs_part) = if let Some((id_raw, rest)) = trimmed.split_once('=') {
+        let id = id_raw.trim();
+        if id.is_empty() {
+            return Err(format!("empty shard id in node spec {raw:?}"));
+        }
+        (id.to_string(), rest.trim())
+    } else {
+        (format!("s{idx}"), trimmed)
+    };
+
+    let mut parts = addrs_part
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let primary_raw = parts
+        .next()
+        .ok_or_else(|| format!("missing primary address in node spec {raw:?}"))?;
+    let primary = normalize_host_port(primary_raw, 5432)?;
+    let replicas = parts
+        .map(|r| normalize_host_port(r, 5432))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(ShardGroupConfig {
+        id,
+        primary,
+        replicas,
+        ..Default::default()
+    })
+}
+
+fn parse_key_family(raw: &str) -> Result<KeyFamily, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "null" => Ok(KeyFamily::Null),
+        "bool" | "boolean" => Ok(KeyFamily::Boolean),
+        "int" | "int2" | "int4" | "int8" | "bigint" | "smallint" | "integer" | "serial"
+        | "bigserial" => Ok(KeyFamily::Integer),
+        "float" | "float4" | "float8" | "real" | "double" => Ok(KeyFamily::Float),
+        "numeric" | "decimal" => Ok(KeyFamily::Numeric),
+        "text" | "varchar" | "char" | "string" | "str" => Ok(KeyFamily::Text),
+        "bytes" | "bytea" | "blob" => Ok(KeyFamily::Bytes),
+        "date" => Ok(KeyFamily::Date),
+        "timestamp" | "timestamptz" | "datetime" => Ok(KeyFamily::Timestamp),
+        "time" | "timetz" => Ok(KeyFamily::Time),
+        "uuid" => Ok(KeyFamily::Uuid),
+        other => Err(format!(
+            "unknown key family {other:?}; expected integer|text|uuid|boolean|float|numeric|bytes|date|timestamp|time"
+        )),
+    }
+}
+
+fn infer_key_family_from_col(col: &str) -> KeyFamily {
+    let lower = col.trim().to_ascii_lowercase();
+    if lower == "uuid" || lower == "guid" || lower.ends_with("_uuid") || lower.ends_with("_guid") {
+        KeyFamily::Uuid
+    } else if lower == "id" || lower.ends_with("_id") {
+        KeyFamily::Integer
+    } else if lower.ends_with("_at") || lower.ends_with("_ts") || lower.starts_with("timestamp") {
+        KeyFamily::Timestamp
+    } else if lower == "date" || lower.ends_with("_date") {
+        KeyFamily::Date
+    } else if lower.starts_with("is_") || lower.starts_with("has_") {
+        KeyFamily::Boolean
+    } else {
+        KeyFamily::Text
+    }
+}
+
+/// Parse table shorthand: `tbl:col`, `tbl:col:family`, `tbl:c1:f1+c2:f2`,
+/// `tbl:col@coloc_group`, `tbl:reference`, `tbl:local`.
+fn parse_table_spec(raw: &str) -> Result<ShardedTableConfig, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("table spec must be non-empty".to_string());
+    }
+    let (body, coloc) = match trimmed.rsplit_once('@') {
+        Some((left, grp)) => {
+            let g = grp.trim();
+            if g.is_empty() {
+                return Err(format!("empty colocation group after '@' in {raw:?}"));
+            }
+            (left.trim(), Some(g.to_string()))
+        }
+        None => (trimmed, None),
+    };
+
+    let (name_raw, rest) = body.split_once(':').ok_or_else(|| {
+        format!("table spec {raw:?} requires `:` (e.g. orders:tenant_id or currencies:reference)")
+    })?;
+    let name = name_raw.trim();
+    if name.is_empty() {
+        return Err(format!("missing table name in {raw:?}"));
+    }
+    let spec = rest.trim();
+    if spec.eq_ignore_ascii_case("reference") || spec.eq_ignore_ascii_case("ref") {
+        return Ok(ShardedTableConfig {
+            name: name.to_string(),
+            class: TableShardClass::Reference,
+            colocation_group: coloc,
+            ..Default::default()
+        });
+    }
+    if spec.eq_ignore_ascii_case("local") {
+        return Ok(ShardedTableConfig {
+            name: name.to_string(),
+            class: TableShardClass::Local,
+            colocation_group: coloc,
+            ..Default::default()
+        });
+    }
+
+    let mut key_columns = Vec::new();
+    for part in spec.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        let (col, fam) = match part.split_once(':') {
+            Some((c, f)) => (c.trim(), parse_key_family(f)?),
+            None => (part, infer_key_family_from_col(part)),
+        };
+        if col.is_empty() {
+            return Err(format!("empty shard key column in {raw:?}"));
+        }
+        key_columns.push(ShardKeyColumn {
+            name: col.to_string(),
+            family: fam,
+        });
+    }
+    if key_columns.is_empty() {
+        return Err(format!("no shard key columns parsed in {raw:?}"));
+    }
+
+    Ok(ShardedTableConfig {
+        name: name.to_string(),
+        class: TableShardClass::Sharded,
+        key_columns,
+        colocation_group: coloc,
+        ..Default::default()
+    })
+}
+
+fn pg_type_to_key_family(data_type: &str) -> KeyFamily {
+    let lower = data_type.trim().to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or(&lower).trim();
+    match base {
+        "smallint" | "integer" | "bigint" | "int2" | "int4" | "int8" | "smallserial" | "serial"
+        | "bigserial" => KeyFamily::Integer,
+        "uuid" => KeyFamily::Uuid,
+        "boolean" | "bool" => KeyFamily::Boolean,
+        "real" | "double precision" | "float4" | "float8" => KeyFamily::Float,
+        "numeric" | "decimal" => KeyFamily::Numeric,
+        "bytea" => KeyFamily::Bytes,
+        "date" => KeyFamily::Date,
+        t if t.starts_with("timestamp") => KeyFamily::Timestamp,
+        t if t.starts_with("time") => KeyFamily::Time,
+        _ => KeyFamily::Text,
+    }
+}
+
+// =============================================================================
+// PostgreSQL `pg_catalog` Schema Discovery & Heuristic Classification
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredColumn {
+    pub name: String,
+    pub pg_type: String,
+    pub family: KeyFamily,
+    pub is_pk: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredFk {
+    pub column: String,
+    pub target_schema: String,
+    pub target_table: String,
+    pub target_column: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredTable {
+    pub schema: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub est_rows: i64,
+    pub columns: Vec<DiscoveredColumn>,
+    pub foreign_keys: Vec<DiscoveredFk>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TableClassificationReason {
+    pub table: String,
+    pub class: TableShardClass,
+    pub key_columns: Vec<ShardKeyColumn>,
+    pub colocation_group: Option<String>,
+    pub est_rows: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveryReport {
+    pub schemas: Vec<String>,
+    pub table_count: usize,
+    pub sharded_count: usize,
+    pub reference_count: usize,
+    pub local_count: usize,
+    pub reasons: Vec<TableClassificationReason>,
+    pub tables: Vec<ShardedTableConfig>,
+}
+
+/// Deterministic, pure schema classifier mapping discovered PG tables/PKs/FKs
+/// into `ShardedTableConfig` entries with colocation inheritance.
+pub fn classify_discovered_schema(
+    discovered: &[DiscoveredTable],
+    preferred_shard_key: Option<&str>,
+    reference_max_rows: i64,
+) -> (Vec<ShardedTableConfig>, Vec<TableClassificationReason>) {
+    let pref = preferred_shard_key
+        .map(normalize_ident)
+        .filter(|s| !s.is_empty());
+
+    let mut by_qname: HashMap<String, &DiscoveredTable> = HashMap::new();
+    let mut by_short: HashMap<String, Vec<String>> = HashMap::new();
+    for t in discovered {
+        by_qname.insert(t.qualified_name.to_ascii_lowercase(), t);
+        by_short
+            .entry(t.name.to_ascii_lowercase())
+            .or_default()
+            .push(t.qualified_name.to_ascii_lowercase());
+    }
+
+    let use_qualified = by_short.values().any(|v| v.len() > 1);
+    let config_name = |t: &DiscoveredTable| -> String {
+        if use_qualified || t.schema != "public" {
+            t.qualified_name.clone()
+        } else {
+            t.name.clone()
+        }
+    };
+
+    // Pass 1: find direct root shard keys (`--shard-key` or common tenant columns).
+    #[derive(Clone)]
+    struct Decision {
+        class: TableShardClass,
+        key_cols: Vec<ShardKeyColumn>,
+        coloc: Option<String>,
+        reason: String,
+    }
+
+    let mut decisions: HashMap<String, Decision> = HashMap::new();
+
+    for t in discovered {
+        let qk = t.qualified_name.to_ascii_lowercase();
+        if let Some(ref pcol) = pref {
+            if let Some(col) = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(pcol)) {
+                decisions.insert(
+                    qk,
+                    Decision {
+                        class: TableShardClass::Sharded,
+                        key_cols: vec![ShardKeyColumn {
+                            name: col.name.clone(),
+                            family: col.family,
+                        }],
+                        coloc: Some(format!("{}_g", normalize_ident(&t.name))),
+                        reason: format!("matched explicit --shard-key `{}`", col.name),
+                    },
+                );
+                continue;
+            }
+        }
+        if let Some(col) = TENANT_CANDIDATE_COLUMNS
+            .iter()
+            .find_map(|cand| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(cand)))
+        {
+            decisions.insert(
+                qk,
+                Decision {
+                    class: TableShardClass::Sharded,
+                    key_cols: vec![ShardKeyColumn {
+                        name: col.name.clone(),
+                        family: col.family,
+                    }],
+                    coloc: Some("tenant_g".to_string()),
+                    reason: format!("detected tenant/owner column `{}`", col.name),
+                },
+            );
+        }
+    }
+
+    // Pass 2: assign PKs or classify small lookup tables so FK children can link to parents.
+    let mut fk_inbound: HashSet<String> = HashSet::new();
+    for t in discovered {
+        for fk in &t.foreign_keys {
+            fk_inbound
+                .insert(format!("{}.{}", fk.target_schema, fk.target_table).to_ascii_lowercase());
+        }
+    }
+
+    for t in discovered {
+        let qk = t.qualified_name.to_ascii_lowercase();
+        if decisions.contains_key(&qk) {
+            continue;
+        }
+        let pk_cols: Vec<&DiscoveredColumn> = t.columns.iter().filter(|c| c.is_pk).collect();
+        let has_fk = !t.foreign_keys.is_empty();
+        // Lookup heuristic: small table referenced by FKs (or tiny standalone table without FK parent).
+        if t.est_rows >= 0 && t.est_rows <= reference_max_rows && !has_fk {
+            decisions.insert(
+                qk,
+                Decision {
+                    class: TableShardClass::Reference,
+                    key_cols: Vec::new(),
+                    coloc: None,
+                    reason: if fk_inbound.contains(&t.qualified_name.to_ascii_lowercase()) {
+                        format!(
+                            "small lookup table (est_rows={}) referenced by FKs",
+                            t.est_rows
+                        )
+                    } else {
+                        format!(
+                            "small table (est_rows={} <= reference_max_rows={})",
+                            t.est_rows, reference_max_rows
+                        )
+                    },
+                },
+            );
+            continue;
+        }
+        if !has_fk {
+            if let Some(pk0) = pk_cols.first() {
+                if pk_cols.len() == 1 {
+                    decisions.insert(
+                        qk,
+                        Decision {
+                            class: TableShardClass::Sharded,
+                            key_cols: vec![ShardKeyColumn {
+                                name: pk0.name.clone(),
+                                family: pk0.family,
+                            }],
+                            coloc: Some(format!("{}_g", normalize_ident(&t.name))),
+                            reason: format!("single-column primary key `{}`", pk0.name),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // Pass 3: fixed-point propagation along FKs to sharded parents (`colocation_group` inheritance).
+    for _ in 0..=discovered.len() {
+        let mut changed = false;
+        for t in discovered {
+            let qk = t.qualified_name.to_ascii_lowercase();
+            if decisions.contains_key(&qk) {
+                continue;
+            }
+            for fk in &t.foreign_keys {
+                let target_qk =
+                    format!("{}.{}", fk.target_schema, fk.target_table).to_ascii_lowercase();
+                if let Some(parent_dec) = decisions.get(&target_qk).cloned() {
+                    if parent_dec.class == TableShardClass::Sharded {
+                        let parent_pk_matches = by_qname.get(&target_qk).is_some_and(|p| {
+                            p.columns.iter().any(|c| {
+                                c.name.eq_ignore_ascii_case(&fk.target_column)
+                                    && parent_dec
+                                        .key_cols
+                                        .first()
+                                        .is_some_and(|kc| kc.name.eq_ignore_ascii_case(&c.name))
+                            })
+                        });
+                        if parent_pk_matches || parent_dec.key_cols.len() == 1 {
+                            let fam = t
+                                .columns
+                                .iter()
+                                .find(|c| c.name.eq_ignore_ascii_case(&fk.column))
+                                .map(|c| c.family)
+                                .unwrap_or(KeyFamily::Integer);
+                            decisions.insert(
+                                qk.clone(),
+                                Decision {
+                                    class: TableShardClass::Sharded,
+                                    key_cols: vec![ShardKeyColumn {
+                                        name: fk.column.clone(),
+                                        family: fam,
+                                    }],
+                                    coloc: parent_dec.coloc.clone(),
+                                    reason: format!(
+                                        "FK `{}` -> `{}.{}` (colocated)",
+                                        fk.column, fk.target_table, fk.target_column
+                                    ),
+                                },
+                            );
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Pass 4: remaining tables (composite PK fallback, tiny lookup -> reference, keyless -> local).
+    let mut configs = Vec::with_capacity(discovered.len());
+    let mut reasons = Vec::with_capacity(discovered.len());
+
+    for t in discovered {
+        let qk = t.qualified_name.to_ascii_lowercase();
+        let dec = decisions.remove(&qk).unwrap_or_else(|| {
+            let pk_cols: Vec<&DiscoveredColumn> = t.columns.iter().filter(|c| c.is_pk).collect();
+            if let Some(pk0) = pk_cols.first() {
+                Decision {
+                    class: TableShardClass::Sharded,
+                    key_cols: vec![ShardKeyColumn {
+                        name: pk0.name.clone(),
+                        family: pk0.family,
+                    }],
+                    coloc: Some(format!("{}_g", normalize_ident(&t.name))),
+                    reason: format!("leading primary key column `{}`", pk0.name),
+                }
+            } else if t.est_rows >= 0 && t.est_rows <= reference_max_rows {
+                Decision {
+                    class: TableShardClass::Reference,
+                    key_cols: Vec::new(),
+                    coloc: None,
+                    reason: format!(
+                        "small keyless table (est_rows={} <= {}) -> reference",
+                        t.est_rows, reference_max_rows
+                    ),
+                }
+            } else {
+                Decision {
+                    class: TableShardClass::Local,
+                    key_cols: Vec::new(),
+                    coloc: None,
+                    reason: "no primary/FK/tenant key detected -> local".to_string(),
+                }
+            }
+        });
+
+        let name = config_name(t);
+        configs.push(ShardedTableConfig {
+            name: name.clone(),
+            class: dec.class,
+            key_columns: dec.key_cols.clone(),
+            colocation_group: dec.coloc.clone(),
+            ..Default::default()
+        });
+        reasons.push(TableClassificationReason {
+            table: name,
+            class: dec.class,
+            key_columns: dec.key_cols,
+            colocation_group: dec.coloc,
+            est_rows: t.est_rows,
+            reason: dec.reason,
+        });
+    }
+
+    (configs, reasons)
+}
+
+fn quote_sql_string_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+async fn introspect_postgres_schema(
+    pg_url: &str,
+    schemas: &[String],
+) -> Result<(Vec<String>, Vec<DiscoveredTable>), String> {
+    let parsed = parse_pg_url(pg_url)?;
+    let eff_schemas: Vec<String> = if schemas.is_empty() {
+        vec!["public".to_string()]
+    } else {
+        schemas
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    if eff_schemas.is_empty() {
+        return Err("schema list must be non-empty".to_string());
+    }
+    let schema_list_sql = eff_schemas
+        .iter()
+        .map(|s| quote_sql_string_literal(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let cfg = BackendConfig {
+        host: parsed.host.trim_matches(['[', ']']).to_string(),
+        port: parsed.port,
+        user: parsed.user,
+        password: parsed.password,
+        database: parsed.database,
+        application_name: Some("heliosdb-proxy-shard-discover".to_string()),
+        tls_mode: parsed.tls_mode,
+        connect_timeout: Duration::from_secs(10),
+        query_timeout: Duration::from_secs(15),
+        tls_config: default_client_config(),
+    };
+    let mut client = BackendClient::connect(&cfg)
+        .await
+        .map_err(|e| format!("failed to connect to {pg_url}: {e}"))?;
+
+    let tables_sql = format!(
+        "SELECT n.nspname::text, c.relname::text, COALESCE(c.reltuples::bigint, 0)::text \
+         FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition \
+         AND n.nspname IN ({schema_list_sql}) \
+         ORDER BY n.nspname, c.relname"
+    );
+    let tables_res = client
+        .simple_query(&tables_sql)
+        .await
+        .map_err(|e| format!("failed to list tables: {e}"))?;
+
+    let mut tables = Vec::with_capacity(tables_res.rows.len());
+    let mut index_by_qname = HashMap::new();
+    for row in &tables_res.rows {
+        let schema = row
+            .first()
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let name = row
+            .get(1)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let est_rows = row
+            .get(2)
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if schema.is_empty() || name.is_empty() {
+            continue;
+        }
+        let qualified_name = format!("{schema}.{name}");
+        index_by_qname.insert(qualified_name.to_ascii_lowercase(), tables.len());
+        tables.push(DiscoveredTable {
+            schema,
+            name,
+            qualified_name,
+            est_rows,
+            columns: Vec::new(),
+            foreign_keys: Vec::new(),
+        });
+    }
+
+    if tables.is_empty() {
+        return Ok((eff_schemas, tables));
+    }
+
+    let cols_sql = format!(
+        "SELECT n.nspname::text, c.relname::text, a.attname::text, \
+                pg_catalog.format_type(a.atttypid, a.atttypmod)::text, \
+                CASE WHEN i.indisprimary AND a.attnum = ANY(i.indkey) THEN 't' ELSE 'f' END \
+         FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
+         LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary \
+         WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition \
+           AND a.attnum > 0 AND NOT a.attisdropped \
+           AND n.nspname IN ({schema_list_sql}) \
+         ORDER BY n.nspname, c.relname, a.attnum"
+    );
+    let cols_res = client
+        .simple_query(&cols_sql)
+        .await
+        .map_err(|e| format!("failed to list columns: {e}"))?;
+    for row in &cols_res.rows {
+        let schema = row.first().and_then(|v| v.as_str()).unwrap_or("");
+        let tbl = row.get(1).and_then(|v| v.as_str()).unwrap_or("");
+        let col = row.get(2).and_then(|v| v.as_str()).unwrap_or("");
+        let pg_type = row.get(3).and_then(|v| v.as_str()).unwrap_or("text");
+        let is_pk = matches!(row.get(4).and_then(|v| v.as_str()), Some("t" | "true"));
+        let qk = format!("{schema}.{tbl}").to_ascii_lowercase();
+        if let Some(&idx) = index_by_qname.get(&qk) {
+            tables[idx].columns.push(DiscoveredColumn {
+                name: col.to_string(),
+                pg_type: pg_type.to_string(),
+                family: pg_type_to_key_family(pg_type),
+                is_pk,
+            });
+        }
+    }
+
+    let fk_sql = format!(
+        "SELECT ns_child.nspname::text, c_child.relname::text, a_child.attname::text, \
+                ns_parent.nspname::text, c_parent.relname::text, a_parent.attname::text \
+         FROM pg_catalog.pg_constraint con \
+         JOIN pg_catalog.pg_class c_child ON c_child.oid = con.conrelid \
+         JOIN pg_catalog.pg_namespace ns_child ON ns_child.oid = c_child.relnamespace \
+         JOIN pg_catalog.pg_class c_parent ON c_parent.oid = con.confrelid \
+         JOIN pg_catalog.pg_namespace ns_parent ON ns_parent.oid = c_parent.relnamespace \
+         JOIN pg_catalog.pg_attribute a_child ON a_child.attrelid = con.conrelid AND a_child.attnum = con.conkey[1] \
+         JOIN pg_catalog.pg_attribute a_parent ON a_parent.attrelid = con.confrelid AND a_parent.attnum = con.confkey[1] \
+         WHERE con.contype = 'f' AND pg_catalog.array_length(con.conkey, 1) = 1 \
+           AND ns_child.nspname IN ({schema_list_sql}) \
+         ORDER BY ns_child.nspname, c_child.relname, a_child.attname"
+    );
+    let fk_res = client
+        .simple_query(&fk_sql)
+        .await
+        .map_err(|e| format!("failed to list foreign keys: {e}"))?;
+    for row in &fk_res.rows {
+        let schema = row.first().and_then(|v| v.as_str()).unwrap_or("");
+        let tbl = row.get(1).and_then(|v| v.as_str()).unwrap_or("");
+        let col = row.get(2).and_then(|v| v.as_str()).unwrap_or("");
+        let t_schema = row.get(3).and_then(|v| v.as_str()).unwrap_or("");
+        let t_tbl = row.get(4).and_then(|v| v.as_str()).unwrap_or("");
+        let t_col = row.get(5).and_then(|v| v.as_str()).unwrap_or("");
+        let qk = format!("{schema}.{tbl}").to_ascii_lowercase();
+        if let Some(&idx) = index_by_qname.get(&qk) {
+            tables[idx].foreign_keys.push(DiscoveredFk {
+                column: col.to_string(),
+                target_schema: t_schema.to_string(),
+                target_table: t_tbl.to_string(),
+                target_column: t_col.to_string(),
+            });
+        }
+    }
+
+    Ok((eff_schemas, tables))
+}
+
+// =============================================================================
+// TOML Config Manipulation + Validation + Atomic Rename
+// =============================================================================
+
+fn load_toml_table(path: &Path) -> Result<toml::Table, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+    toml::from_str::<toml::Table>(&raw)
+        .map_err(|e| format!("failed to parse TOML in {}: {e}", path.display()))
+}
+
+fn sharding_from_table(doc: &toml::Table) -> Result<ShardingConfig, String> {
+    let Some(val) = doc.get("sharding") else {
+        return Ok(ShardingConfig::default());
+    };
+    val.clone()
+        .try_into::<ShardingConfig>()
+        .map_err(|e| format!("invalid [sharding] section: {e}"))
+}
+
+fn load_validated_sharding(path: &Path) -> Result<(toml::Table, ShardingConfig), String> {
+    let doc = load_toml_table(path)?;
+    let sh = sharding_from_table(&doc)?;
+    Ok((doc, sh))
+}
+
+fn sync_nodes_into_doc(doc: &mut toml::Table, shards: &[ShardGroupConfig]) -> Result<(), String> {
+    let entry = doc
+        .entry("nodes".to_string())
+        .or_insert_with(|| toml::Value::Array(Vec::new()));
+    let arr = entry
+        .as_array_mut()
+        .ok_or_else(|| "top-level `nodes` must be an array of tables".to_string())?;
+
+    let mut existing = HashSet::new();
+    for item in arr.iter() {
+        if let Some(tbl) = item.as_table() {
+            if let Some(h) = tbl.get("host").and_then(|v| v.as_str()) {
+                let p = tbl
+                    .get("port")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(5432)
+                    .clamp(1, u16::MAX as i64) as u16;
+                existing.insert(format!("{h}:{p}"));
+            }
+        }
+    }
+
+    for (idx, shard) in shards.iter().enumerate() {
+        let mut push_node = |addr: &str, role: &str, suffix: Option<usize>| -> Result<(), String> {
+            let (host, port) = parse_host_port(addr, 5432)?;
+            let clean_host = host.trim_matches(['[', ']']).to_string();
+            let norm = format!("{clean_host}:{port}");
+            if !existing.insert(norm) {
+                return Ok(());
+            }
+            let mut tbl = toml::Table::new();
+            let name = match suffix {
+                Some(ri) => format!("{}-replica-{}", shard.id, ri + 1),
+                None if !shard.id.is_empty() => shard.id.clone(),
+                None => format!("node-{idx}"),
+            };
+            tbl.insert("name".to_string(), toml::Value::String(name));
+            tbl.insert("host".to_string(), toml::Value::String(clean_host));
+            tbl.insert("port".to_string(), toml::Value::Integer(port as i64));
+            tbl.insert("role".to_string(), toml::Value::String(role.to_string()));
+            arr.push(toml::Value::Table(tbl));
+            Ok(())
+        };
+
+        push_node(&shard.primary, "primary", None)?;
+        for (ri, rep) in shard.replicas.iter().enumerate() {
+            push_node(rep, "standby", Some(ri))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn write_sharding_into_doc(doc: &mut toml::Table, sh: &ShardingConfig) -> Result<(), String> {
+    let val = toml::Value::try_from(sh)
+        .map_err(|e| format!("failed to serialize [sharding] section: {e}"))?;
+    doc.insert("sharding".to_string(), val);
+    Ok(())
+}
+
+fn render_validated_toml_str(
+    doc: &toml::Table,
+    existing_path: Option<&Path>,
+) -> Result<String, String> {
+    let sh = sharding_from_table(doc)?;
+    if sh.enabled {
+        sh.validate().map_err(|e| e.to_string())?;
+    }
+    let rendered =
+        toml::to_string_pretty(doc).map_err(|e| format!("failed to encode TOML: {e}"))?;
+    // Verify the exact serialized text passes strict ProxyConfig validation using a
+    // sibling file in the output directory (zero shared `/tmp` usage).
+    let parent = existing_path
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    validate_toml_via_sibling(parent, &rendered, false)?;
+    Ok(rendered)
+}
+
+fn sibling_temp_path(parent: &Path, target_name: &str) -> PathBuf {
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{target_name}.tmp.{pid}.{seq}"))
+}
+
+fn validate_toml_via_sibling(
+    parent: &Path,
+    rendered: &str,
+    keep_path: bool,
+) -> Result<Option<PathBuf>, String> {
+    if !parent.exists() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+    }
+    let tmp = sibling_temp_path(parent, "helios-shard-cfg");
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("failed to create temp config {}: {e}", tmp.display()))?;
+        f.write_all(rendered.as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("failed to write temp config {}: {e}", tmp.display())
+            })?;
+    }
+    let cfg_res = ProxyConfig::from_file(&tmp.to_string_lossy());
+    match cfg_res {
+        Ok(cfg) => {
+            if !cfg.ignored_keys.is_empty() {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!(
+                    "generated config contains unrecognized keys: {:?}",
+                    cfg.ignored_keys
+                ));
+            }
+            if keep_path {
+                Ok(Some(tmp))
+            } else {
+                let _ = fs::remove_file(&tmp);
+                Ok(None)
+            }
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(format!("config validation failed: {e}"))
+        }
+    }
+}
+
+fn write_config_atomic(
+    doc: &toml::Table,
+    out_path: &Path,
+    preserve_perms_from: Option<&Path>,
+) -> Result<(), String> {
+    let sh = sharding_from_table(doc)?;
+    if sh.enabled {
+        sh.validate().map_err(|e| e.to_string())?;
+    }
+    let rendered =
+        toml::to_string_pretty(doc).map_err(|e| format!("failed to encode TOML: {e}"))?;
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = validate_toml_via_sibling(parent, &rendered, true)?
+        .ok_or_else(|| "internal error: missing validated temp file".to_string())?;
+
+    #[cfg(unix)]
+    if let Some(src) = preserve_perms_from {
+        if let Ok(meta) = fs::metadata(src) {
+            let _ = fs::set_permissions(&tmp, meta.permissions());
+        }
+    }
+    let _ = preserve_perms_from;
+
+    fs::rename(&tmp, out_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed to replace {}: {e}", out_path.display())
+    })
+}
+
+// =============================================================================
+// HTTP / Admin Helpers (Reusing `parse_endpoints` from `cluster_cli`)
+// =============================================================================
+
+fn resolve_endpoints(args: &ShardArgs) -> Result<Vec<String>, String> {
+    let env_eps = std::env::var("HELIOS_CLUSTER_ENDPOINTS").ok();
+    let raw = args
+        .endpoints
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env_eps.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or(args.admin.as_str());
+    parse_endpoints(Some(raw))
+}
+
+fn build_http_client(timeout_secs: u64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs.max(1)))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AdminCallResult {
+    endpoint: String,
+    ok: bool,
+    status: Option<u16>,
+    body: Option<Value>,
+    error: Option<String>,
+}
+
+async fn call_admin(
+    client: &reqwest::Client,
+    base: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> AdminCallResult {
+    let url = format!("{base}{path}");
+    let mut builder = match method {
+        "POST" => client.post(&url),
+        _ => client.get(&url),
+    };
+    if let Some(tok) = token.filter(|t| !t.is_empty()) {
+        builder = builder.header("Authorization", format!("Bearer {tok}"));
+    }
+    if let Some(payload) = body {
+        builder = builder.json(&payload);
+    }
+    match builder.send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let ok = resp.status().is_success();
+            let text = resp.text().await.unwrap_or_default();
+            let parsed = serde_json::from_str::<Value>(&text)
+                .ok()
+                .or_else(|| (!text.is_empty()).then_some(Value::String(text)));
+            AdminCallResult {
+                endpoint: base.to_string(),
+                ok,
+                status: Some(status),
+                body: parsed,
+                error: (!ok).then(|| format!("HTTP {status}")),
+            }
+        }
+        Err(e) => AdminCallResult {
+            endpoint: base.to_string(),
+            ok: false,
+            status: None,
+            body: None,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+async fn fanout_admin(
+    args: &ShardArgs,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Vec<AdminCallResult>, String> {
+    let endpoints = resolve_endpoints(args)?;
+    let client = build_http_client(args.timeout_secs);
+    let env_tok = std::env::var("HELIOS_ADMIN_TOKEN").ok();
+    let tok = args
+        .token
+        .as_deref()
+        .or(env_tok.as_deref())
+        .filter(|s| !s.is_empty());
+    let mut results = Vec::with_capacity(endpoints.len());
+    for ep in &endpoints {
+        results.push(call_admin(&client, ep, method, path, body.clone(), tok).await);
+    }
+    Ok(results)
+}
+
+async fn push_sharding_map(
+    args: &ShardArgs,
+    sh: &ShardingConfig,
+) -> Result<Vec<AdminCallResult>, String> {
+    let payload = json!({
+        "shards": sh.shards,
+        "tables": sh.tables,
+    });
+    fanout_admin(args, "POST", "/api/sharding/map", Some(payload)).await
+}
+
+// =============================================================================
+// Subcommand Implementations
+// =============================================================================
+
+async fn build_init_config(
+    init: &InitArgs,
+) -> Result<(toml::Table, ShardingConfig, Option<DiscoveryReport>), String> {
+    if init.nodes.is_empty() {
+        return Err("`shard init` requires at least one node via `--nodes`".to_string());
+    }
+    let mut shards = Vec::with_capacity(init.nodes.len());
+    for (idx, spec) in init.nodes.iter().enumerate() {
+        shards.push(parse_node_spec(spec, idx)?);
+    }
+
+    let fn_mode: ShardFunction = init.function.into();
+    if matches!(fn_mode, ShardFunction::HdbSlotV1 | ShardFunction::PgHash) {
+        let ranges = partition_slots_evenly(shards.len())?;
+        for (s, range) in shards.iter_mut().zip(ranges) {
+            s.slot_ranges = vec![range];
+        }
+    }
+
+    let mut tables = Vec::new();
+    let mut discovery_report = None;
+
+    if let Some(ref url) = init.from_db {
+        let (eff_schemas, discovered) = introspect_postgres_schema(url, &init.schema).await?;
+        let (dtbls, reasons) = classify_discovered_schema(
+            &discovered,
+            init.shard_key.as_deref(),
+            init.reference_max_rows,
+        );
+        discovery_report = Some(DiscoveryReport {
+            schemas: eff_schemas,
+            table_count: reasons.len(),
+            sharded_count: reasons
+                .iter()
+                .filter(|r| r.class == TableShardClass::Sharded)
+                .count(),
+            reference_count: reasons
+                .iter()
+                .filter(|r| r.class == TableShardClass::Reference)
+                .count(),
+            local_count: reasons
+                .iter()
+                .filter(|r| r.class == TableShardClass::Local)
+                .count(),
+            reasons,
+            tables: dtbls.clone(),
+        });
+        tables.extend(dtbls);
+    }
+
+    // Apply explicit `--table`, `--reference`, and `--local` overrides after `--from-db`.
+    let mut explicit_tables = Vec::new();
+    for spec in &init.tables {
+        explicit_tables.push(parse_table_spec(spec)?);
+    }
+    for name in &init.reference {
+        let n = name.trim();
+        if !n.is_empty() {
+            explicit_tables.push(ShardedTableConfig {
+                name: n.to_string(),
+                class: TableShardClass::Reference,
+                ..Default::default()
+            });
+        }
+    }
+    for name in &init.local {
+        let n = name.trim();
+        if !n.is_empty() {
+            explicit_tables.push(ShardedTableConfig {
+                name: n.to_string(),
+                class: TableShardClass::Local,
+                ..Default::default()
+            });
+        }
+    }
+    for tbl in explicit_tables {
+        let norm = normalize_ident(&tbl.name);
+        if let Some(pos) = tables.iter().position(|t| normalize_ident(&t.name) == norm) {
+            tables[pos] = tbl;
+        } else {
+            tables.push(tbl);
+        }
+    }
+
+    let sharding = ShardingConfig {
+        enabled: true,
+        default_function: fn_mode,
+        keyless_write: init.keyless_write.into(),
+        two_phase_commit: init.two_phase_commit,
+        two_phase_journal_dir: init.journal_dir.clone(),
+        shards,
+        tables,
+        ..ShardingConfig::default()
+    };
+    sharding.validate().map_err(|e| e.to_string())?;
+
+    let mut doc = if init.in_place && init.out.exists() {
+        load_toml_table(&init.out)?
+    } else {
+        let mut fresh = toml::Table::new();
+        fresh.insert(
+            "listen_address".to_string(),
+            toml::Value::String(init.listen.clone()),
+        );
+        fresh.insert(
+            "admin_address".to_string(),
+            toml::Value::String(init.admin_listen.clone()),
+        );
+        fresh
+    };
+    sync_nodes_into_doc(&mut doc, &sharding.shards)?;
+    write_sharding_into_doc(&mut doc, &sharding)?;
+
+    Ok((doc, sharding, discovery_report))
+}
+
+async fn execute_init(init: &InitArgs, json_out: bool) -> (i32, String) {
+    if init.out.exists() && !init.in_place && !init.force && !init.dry_run {
+        return render_err(
+            json_out,
+            format!(
+                "refusing to overwrite existing {}: pass `--in-place` to merge or `--force` to replace",
+                init.out.display()
+            ),
+        );
+    }
+    if init.in_place && !init.out.exists() {
+        return render_err(
+            json_out,
+            format!(
+                "--in-place requires existing config file: {} not found",
+                init.out.display()
+            ),
+        );
+    }
+
+    let (doc, sharding, disc) = match build_init_config(init).await {
+        Ok(v) => v,
+        Err(e) => return render_err(json_out, e),
+    };
+
+    let preview = match render_validated_toml_str(&doc, Some(&init.out)) {
+        Ok(s) => s,
+        Err(e) => return render_err(json_out, e),
+    };
+
+    if !init.dry_run {
+        let preserve = init.in_place.then_some(init.out.as_path());
+        if let Err(e) = write_config_atomic(&doc, &init.out, preserve) {
+            return render_err(json_out, e);
+        }
+    }
+
+    if json_out {
+        return (
+            0,
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "dry_run": init.dry_run,
+                "out": init.out,
+                "shards": sharding.shards.len(),
+                "tables": sharding.tables.len(),
+                "discovery": disc,
+                "toml": preview,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+
+    let mut summary = String::new();
+    if init.dry_run {
+        summary.push_str(&format!("[dry-run] validated {}:\n", init.out.display()));
+    } else {
+        summary.push_str(&format!(
+            "wrote validated sharding config to {} ({} shards, {} tables)\n",
+            init.out.display(),
+            sharding.shards.len(),
+            sharding.tables.len()
+        ));
+    }
+    for s in &sharding.shards {
+        let slots = if s.slot_ranges.is_empty() {
+            "unassigned (managed externally)".to_string()
+        } else {
+            s.slot_ranges
+                .iter()
+                .map(|(a, b)| format!("{a}..={b}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        summary.push_str(&format!(
+            "  shard {} ({}) slots=[{}]\n",
+            s.id, s.primary, slots
+        ));
+    }
+    if init.dry_run {
+        summary.push('\n');
+        summary.push_str(&preview);
+    }
+    (0, summary.trim_end().to_string())
+}
+
+fn read_prompt_line<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+) -> io::Result<String> {
+    write!(writer, "{prompt}")?;
+    writer.flush()?;
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+/// Testable IO entrypoint for `heliosdb-proxy shard wizard`.
+pub async fn run_wizard_io<R: BufRead, W: Write>(
+    args: &WizardArgs,
+    json_out: bool,
+    reader: &mut R,
+    writer: &mut W,
+) -> (i32, String) {
+    let nodes_line = match read_prompt_line(
+        reader,
+        writer,
+        "Shard nodes (comma-separated host:port, id=host:port, or primary+replica): ",
+    ) {
+        Ok(s) => s,
+        Err(e) => return render_err(json_out, format!("failed reading nodes input: {e}")),
+    };
+    let nodes: Vec<String> = nodes_line
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if nodes.is_empty() {
+        return render_err(json_out, "at least one shard node is required".to_string());
+    }
+
+    let fn_line = match read_prompt_line(
+        reader,
+        writer,
+        "Shard function [hdb_slot_v1|pg_hash|list|range|schema|tenant] (hdb_slot_v1): ",
+    ) {
+        Ok(s) => s,
+        Err(e) => return render_err(json_out, format!("failed reading function input: {e}")),
+    };
+    let function = if fn_line.is_empty() {
+        ShardFunctionCli::HdbSlotV1
+    } else {
+        match ShardFunctionCli::from_str(&fn_line, true) {
+            Ok(f) => f,
+            Err(e) => return render_err(json_out, format!("invalid shard function: {e}")),
+        }
+    };
+
+    let db_line = match read_prompt_line(
+        reader,
+        writer,
+        "PostgreSQL URL to auto-discover tables (leave blank for manual specs): ",
+    ) {
+        Ok(s) => s,
+        Err(e) => return render_err(json_out, format!("failed reading URL input: {e}")),
+    };
+    let from_db = (!db_line.is_empty()).then_some(db_line);
+
+    let mut tables = Vec::new();
+    let mut reference_max_rows = 1000i64;
+    if from_db.is_none() {
+        let tbl_line = match read_prompt_line(
+            reader,
+            writer,
+            "Tables (`tbl:col[:family]` or `tbl:reference`, comma-separated): ",
+        ) {
+            Ok(s) => s,
+            Err(e) => return render_err(json_out, format!("failed reading tables input: {e}")),
+        };
+        tables = tbl_line
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+    } else {
+        let row_line = match read_prompt_line(
+            reader,
+            writer,
+            "Reference-table est_rows threshold (1000): ",
+        ) {
+            Ok(s) => s,
+            Err(e) => return render_err(json_out, format!("failed reading threshold input: {e}")),
+        };
+        if !row_line.is_empty() {
+            match row_line.parse::<i64>() {
+                Ok(v) => reference_max_rows = v,
+                Err(_) => {
+                    return render_err(json_out, format!("invalid integer threshold: {row_line:?}"))
+                }
+            }
+        }
+    }
+
+    let kw_line = match read_prompt_line(
+        reader,
+        writer,
+        "Keyless write policy [refuse|fan_out] (refuse): ",
+    ) {
+        Ok(s) => s,
+        Err(e) => return render_err(json_out, format!("failed reading keyless policy: {e}")),
+    };
+    let keyless_write = if kw_line.is_empty() {
+        KeylessWriteCli::Refuse
+    } else {
+        match KeylessWriteCli::from_str(&kw_line, true) {
+            Ok(k) => k,
+            Err(e) => return render_err(json_out, format!("invalid keyless policy: {e}")),
+        }
+    };
+
+    let tpc_line = match read_prompt_line(reader, writer, "Enable two-phase commit? [y/N]: ") {
+        Ok(s) => s,
+        Err(e) => return render_err(json_out, format!("failed reading 2PC choice: {e}")),
+    };
+    let two_phase_commit = matches!(
+        tpc_line.to_ascii_lowercase().as_str(),
+        "y" | "yes" | "true" | "1"
+    );
+
+    let init = InitArgs {
+        nodes,
+        tables,
+        reference: Vec::new(),
+        local: Vec::new(),
+        from_db,
+        schema: vec!["public".to_string()],
+        shard_key: None,
+        reference_max_rows,
+        function,
+        keyless_write,
+        two_phase_commit,
+        journal_dir: None,
+        listen: "0.0.0.0:5432".to_string(),
+        admin_listen: "127.0.0.1:9090".to_string(),
+        out: args.out.clone(),
+        in_place: false,
+        force: args.force,
+        dry_run: args.dry_run,
+    };
+    execute_init(&init, json_out).await
+}
+
+async fn execute_discover(args: &DiscoverArgs, json_out: bool) -> (i32, String) {
+    let (eff_schemas, discovered) =
+        match introspect_postgres_schema(&args.from_db, &args.schema).await {
+            Ok(v) => v,
+            Err(e) => return render_err(json_out, e),
+        };
+    let (tables, reasons) = classify_discovered_schema(
+        &discovered,
+        args.shard_key.as_deref(),
+        args.reference_max_rows,
+    );
+    let report = DiscoveryReport {
+        schemas: eff_schemas,
+        table_count: reasons.len(),
+        sharded_count: reasons
+            .iter()
+            .filter(|r| r.class == TableShardClass::Sharded)
+            .count(),
+        reference_count: reasons
+            .iter()
+            .filter(|r| r.class == TableShardClass::Reference)
+            .count(),
+        local_count: reasons
+            .iter()
+            .filter(|r| r.class == TableShardClass::Local)
+            .count(),
+        reasons,
+        tables: tables.clone(),
+    };
+
+    let snippet_cfg = ShardingConfig {
+        enabled: true,
+        default_function: args.function.into(),
+        tables,
+        ..ShardingConfig::default()
+    };
+    let mut snippet_doc = toml::Table::new();
+    let _ = write_sharding_into_doc(&mut snippet_doc, &snippet_cfg);
+    let snippet_toml = toml::to_string_pretty(&snippet_doc).unwrap_or_default();
+
+    if json_out {
+        return (
+            0,
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "report": report,
+                "toml": snippet_toml,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+
+    let mut out = format!(
+        "discovered {} tables across {:?} (sharded={}, reference={}, local={}):\n",
+        report.table_count,
+        report.schemas,
+        report.sharded_count,
+        report.reference_count,
+        report.local_count
+    );
+    for r in &report.reasons {
+        let keys = if r.key_columns.is_empty() {
+            "-".to_string()
+        } else {
+            r.key_columns
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        k.name,
+                        crate::sharding::map::key_family_label(k.family)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("+")
+        };
+        let coloc = r.colocation_group.as_deref().unwrap_or("-");
+        out.push_str(&format!(
+            "  {:<28} class={:?} key={} coloc={} est_rows={} ({})\n",
+            r.table, r.class, keys, coloc, r.est_rows, r.reason
+        ));
+    }
+    out.push_str("\n# Generated [sharding] table snippet:\n");
+    out.push_str(&snippet_toml);
+    (0, out.trim_end().to_string())
+}
+
+async fn execute_add_shard(top: &ShardArgs, args: &AddShardArgs) -> (i32, String) {
+    let (mut doc, mut sh) = match load_validated_sharding(&args.config) {
+        Ok(v) => v,
+        Err(e) => return render_err(top.json, e),
+    };
+    let primary = match normalize_host_port(&args.primary, 5432) {
+        Ok(p) => p,
+        Err(e) => return render_err(top.json, e),
+    };
+    let replicas = match args
+        .replicas
+        .iter()
+        .map(|r| normalize_host_port(r, 5432))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(r) => r,
+        Err(e) => return render_err(top.json, e),
+    };
+    let slot_ranges = match args
+        .slots
+        .iter()
+        .map(|s| parse_slot_range(s))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(r) => r,
+        Err(e) => return render_err(top.json, e),
+    };
+
+    let existing_ids: HashSet<String> = sh.shards.iter().map(|s| s.id.clone()).collect();
+    let shard_id = if let Some(ref id) = args.id {
+        let clean = id.trim();
+        if clean.is_empty() {
+            return render_err(top.json, "shard id must be non-empty".to_string());
+        }
+        if existing_ids.contains(clean) {
+            return render_err(top.json, format!("shard id {clean:?} already exists"));
+        }
+        clean.to_string()
+    } else {
+        let mut n = sh.shards.len();
+        loop {
+            let cand = format!("s{n}");
+            if !existing_ids.contains(&cand) {
+                break cand;
+            }
+            n += 1;
+        }
+    };
+
+    sh.shards.push(ShardGroupConfig {
+        id: shard_id.clone(),
+        primary,
+        replicas,
+        slot_ranges,
+        ..Default::default()
+    });
+    if args.rebalance_bootstrap {
+        let ranges = match partition_slots_evenly(sh.shards.len()) {
+            Ok(r) => r,
+            Err(e) => return render_err(top.json, e),
+        };
+        for (s, range) in sh.shards.iter_mut().zip(ranges) {
+            s.slot_ranges = vec![range];
+        }
+    }
+    sh.enabled = true;
+
+    if let Err(e) = sync_nodes_into_doc(&mut doc, &sh.shards)
+        .and_then(|()| write_sharding_into_doc(&mut doc, &sh))
+        .and_then(|()| write_config_atomic(&doc, &args.config, Some(&args.config)))
+    {
+        return render_err(top.json, e);
+    }
+
+    let push_res = if args.push {
+        match push_sharding_map(top, &sh).await {
+            Ok(v) => Some(v),
+            Err(e) => return render_err(top.json, e),
+        }
+    } else {
+        None
+    };
+
+    let push_ok = push_res
+        .as_ref()
+        .map(|v| !v.is_empty() && v.iter().all(|r| r.ok))
+        .unwrap_or(true);
+    let code = if push_ok { 0 } else { 1 };
+
+    if top.json {
+        return (
+            code,
+            serde_json::to_string_pretty(&json!({
+                "ok": push_ok,
+                "config": args.config,
+                "added_shard": shard_id,
+                "shards": sh.shards.len(),
+                "push_results": push_res,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+    let note = if args.rebalance_bootstrap {
+        "slot map evenly partitioned for fresh bootstrap (no live data copied)"
+    } else if args.slots.is_empty() {
+        "slot_ranges = [] (DB owns slot moves; use `shard handover` to follow)"
+    } else {
+        "explicit slot_ranges attached"
+    };
+    (
+        code,
+        format!(
+            "added shard `{shard_id}` to {}; {note}",
+            args.config.display()
+        ),
+    )
+}
+
+async fn execute_remove_shard(top: &ShardArgs, args: &RemoveShardArgs) -> (i32, String) {
+    let (mut doc, mut sh) = match load_validated_sharding(&args.config) {
+        Ok(v) => v,
+        Err(e) => return render_err(top.json, e),
+    };
+    let Some(pos) = sh.shards.iter().position(|s| s.id == args.id) else {
+        return render_err(
+            top.json,
+            format!("shard {:?} not found in {}", args.id, args.config.display()),
+        );
+    };
+    let target = &sh.shards[pos];
+    let has_routes = !target.slot_ranges.is_empty()
+        || !target.list_values.is_empty()
+        || target.range_bounds.is_some()
+        || !target.tenants.is_empty()
+        || !target.schemas.is_empty();
+    if has_routes && !args.force_clear_slots {
+        return render_err(
+            top.json,
+            format!(
+                "refusing to remove shard {:?}: still owns slots/routes ({} slot range(s)); drain via database move first or pass `--force-clear-slots`",
+                args.id,
+                target.slot_ranges.len()
+            ),
+        );
+    }
+    if sh.enabled && sh.shards.len() <= 1 {
+        return render_err(
+            top.json,
+            "cannot remove the last shard while `[sharding] enabled = true`".to_string(),
+        );
+    }
+    sh.shards.remove(pos);
+
+    if let Err(e) = write_sharding_into_doc(&mut doc, &sh)
+        .and_then(|()| write_config_atomic(&doc, &args.config, Some(&args.config)))
+    {
+        return render_err(top.json, e);
+    }
+
+    let push_res = if args.push {
+        match push_sharding_map(top, &sh).await {
+            Ok(v) => Some(v),
+            Err(e) => return render_err(top.json, e),
+        }
+    } else {
+        None
+    };
+    let push_ok = push_res
+        .as_ref()
+        .map(|v| !v.is_empty() && v.iter().all(|r| r.ok))
+        .unwrap_or(true);
+    let code = if push_ok { 0 } else { 1 };
+    if top.json {
+        return (
+            code,
+            serde_json::to_string_pretty(&json!({
+                "ok": push_ok,
+                "config": args.config,
+                "removed_shard": args.id,
+                "shards": sh.shards.len(),
+                "push_results": push_res,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+    (
+        code,
+        format!("removed shard `{}` from {}", args.id, args.config.display()),
+    )
+}
+
+async fn execute_add_table(top: &ShardArgs, args: &AddTableArgs) -> (i32, String) {
+    let (mut doc, mut sh) = match load_validated_sharding(&args.config) {
+        Ok(v) => v,
+        Err(e) => return render_err(top.json, e),
+    };
+
+    let mut tbl = if args.spec.contains(':') {
+        match parse_table_spec(&args.spec) {
+            Ok(t) => t,
+            Err(e) => return render_err(top.json, e),
+        }
+    } else {
+        let name = args.spec.trim();
+        if name.is_empty() {
+            return render_err(top.json, "table name must be non-empty".to_string());
+        }
+        ShardedTableConfig {
+            name: name.to_string(),
+            class: args
+                .class
+                .map(Into::into)
+                .unwrap_or(TableShardClass::Reference),
+            ..Default::default()
+        }
+    };
+    if let Some(c) = args.class {
+        tbl.class = c.into();
+    }
+    if let Some(f) = args.function {
+        tbl.function = Some(f.into());
+    }
+    if let Some(ref c) = args.colocation {
+        tbl.colocation_group = Some(c.clone());
+    }
+    if let Some(kw) = args.keyless_write {
+        tbl.keyless_write = Some(kw.into());
+    }
+    if let Some(ref r) = args.residency_column {
+        tbl.residency_column = Some(r.clone());
+    }
+
+    let norm = normalize_ident(&tbl.name);
+    let existing = sh
+        .tables
+        .iter()
+        .position(|t| normalize_ident(&t.name) == norm);
+    if let Some(pos) = existing {
+        if !args.replace {
+            return render_err(
+                top.json,
+                format!(
+                    "table {:?} already exists in {} (pass `--replace` to update)",
+                    tbl.name,
+                    args.config.display()
+                ),
+            );
+        }
+        sh.tables[pos] = tbl.clone();
+    } else {
+        sh.tables.push(tbl.clone());
+    }
+
+    if let Err(e) = write_sharding_into_doc(&mut doc, &sh)
+        .and_then(|()| write_config_atomic(&doc, &args.config, Some(&args.config)))
+    {
+        return render_err(top.json, e);
+    }
+
+    let push_res = if args.push {
+        match push_sharding_map(top, &sh).await {
+            Ok(v) => Some(v),
+            Err(e) => return render_err(top.json, e),
+        }
+    } else {
+        None
+    };
+    let push_ok = push_res
+        .as_ref()
+        .map(|v| !v.is_empty() && v.iter().all(|r| r.ok))
+        .unwrap_or(true);
+    let code = if push_ok { 0 } else { 1 };
+    if top.json {
+        return (
+            code,
+            serde_json::to_string_pretty(&json!({
+                "ok": push_ok,
+                "config": args.config,
+                "table": tbl,
+                "push_results": push_res,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+    (
+        code,
+        format!(
+            "{} table `{}` ({:?}) in {}",
+            if existing.is_some() {
+                "updated"
+            } else {
+                "added"
+            },
+            tbl.name,
+            tbl.class,
+            args.config.display()
+        ),
+    )
+}
+
+async fn execute_remove_table(top: &ShardArgs, args: &RemoveTableArgs) -> (i32, String) {
+    let (mut doc, mut sh) = match load_validated_sharding(&args.config) {
+        Ok(v) => v,
+        Err(e) => return render_err(top.json, e),
+    };
+    let norm = normalize_ident(&args.name);
+    let Some(pos) = sh
+        .tables
+        .iter()
+        .position(|t| normalize_ident(&t.name) == norm)
+    else {
+        return render_err(
+            top.json,
+            format!(
+                "table {:?} not found in {}",
+                args.name,
+                args.config.display()
+            ),
+        );
+    };
+    sh.tables.remove(pos);
+
+    if let Err(e) = write_sharding_into_doc(&mut doc, &sh)
+        .and_then(|()| write_config_atomic(&doc, &args.config, Some(&args.config)))
+    {
+        return render_err(top.json, e);
+    }
+
+    let push_res = if args.push {
+        match push_sharding_map(top, &sh).await {
+            Ok(v) => Some(v),
+            Err(e) => return render_err(top.json, e),
+        }
+    } else {
+        None
+    };
+    let push_ok = push_res
+        .as_ref()
+        .map(|v| !v.is_empty() && v.iter().all(|r| r.ok))
+        .unwrap_or(true);
+    let code = if push_ok { 0 } else { 1 };
+    if top.json {
+        return (
+            code,
+            serde_json::to_string_pretty(&json!({
+                "ok": push_ok,
+                "config": args.config,
+                "removed_table": args.name,
+                "tables": sh.tables.len(),
+                "push_results": push_res,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+    (
+        code,
+        format!(
+            "removed table `{}` from {}",
+            args.name,
+            args.config.display()
+        ),
+    )
+}
+
+fn strip_explain_shard_prefix(sql: &str) -> &str {
+    let trimmed = sql.trim();
+    if trimmed.len() >= 13 && trimmed[..7].eq_ignore_ascii_case("EXPLAIN") {
+        let after = trimmed[7..].trim_start();
+        if after.len() >= 6 && after[..5].eq_ignore_ascii_case("SHARD") {
+            let rest = &after[5..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return rest.trim_start();
+            }
+        }
+    }
+    trimmed
+}
+
+fn execute_explain(args: &ExplainArgs, json_out: bool) -> (i32, String) {
+    let (_doc, sh) = match load_validated_sharding(&args.config) {
+        Ok(v) => v,
+        Err(e) => return render_err(json_out, e),
+    };
+    let snap = ShardMapSnapshot::from_config(&sh);
+
+    if let Some(ref raw_sql) = args.sql {
+        let sql = strip_explain_shard_prefix(raw_sql);
+        let binds: Vec<BindValue> = args
+            .binds
+            .iter()
+            .map(|b| {
+                if b.eq_ignore_ascii_case("NULL") {
+                    BindValue::Null
+                } else {
+                    BindValue::Text(b.clone())
+                }
+            })
+            .collect();
+        let plan = RoutingPlanCache::new().plan(
+            sql,
+            &binds,
+            &snap,
+            args.shard_override.as_deref(),
+            args.tenant.as_deref(),
+        );
+        return render_route_plan(&plan, &snap, sql, json_out);
+    }
+
+    let Some(ref table_name) = args.table else {
+        return render_err(
+            json_out,
+            "`shard explain` requires either `--sql <SQL>` or `--table <T> --key <VAL>`"
+                .to_string(),
+        );
+    };
+    let Some(policy) = snap.table(table_name) else {
+        return render_err(
+            json_out,
+            format!(
+                "table {:?} is not configured in `[sharding]` of {}",
+                table_name,
+                args.config.display()
+            ),
+        );
+    };
+
+    if policy.class == TableShardClass::Reference {
+        return render_key_explain_json(
+            json_out,
+            table_name,
+            &format!("table `{table_name}` is class=reference (local read, 2PC broadcast write)"),
+            json!({
+                "ok": true,
+                "table": policy.name,
+                "class": "reference",
+                "read_target": snap.shards.first().map(|s| s.id.as_str()),
+                "write_shards": snap.shards.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            }),
+        );
+    }
+    if policy.class == TableShardClass::Local {
+        return render_key_explain_json(
+            json_out,
+            table_name,
+            &format!("table `{table_name}` is class=local (primary shard only)"),
+            json!({
+                "ok": true,
+                "table": policy.name,
+                "class": "local",
+                "shard": snap.shards.first().map(|s| s.id.as_str()),
+            }),
+        );
+    }
+
+    match policy.function {
+        ShardFunction::HdbSlotV1 | ShardFunction::PgHash => {
+            if args.keys.len() != policy.key_columns.len() {
+                return render_err(
+                    json_out,
+                    format!(
+                        "table {:?} requires {} key value(s) ({:?}), got {}",
+                        policy.name,
+                        policy.key_columns.len(),
+                        policy
+                            .key_columns
+                            .iter()
+                            .map(|k| k.name.as_str())
+                            .collect::<Vec<_>>(),
+                        args.keys.len()
+                    ),
+                );
+            }
+            let mut datums: Vec<KeyDatum> = Vec::with_capacity(args.keys.len());
+            for (raw_val, col) in args.keys.iter().zip(&policy.key_columns) {
+                match parse_datum_for_family(col.family, raw_val) {
+                    Ok(d) => datums.push(d),
+                    Err(e) => return render_err(json_out, e.to_string()),
+                }
+            }
+            let (hash_u64, slot) = match policy.function {
+                ShardFunction::HdbSlotV1 => match hdb_slot_v1(&datums) {
+                    Ok((h, s)) => (Some(h), s),
+                    Err(e) => return render_err(json_out, e.to_string()),
+                },
+                ShardFunction::PgHash => (None, pg_hash_slot(&datums)),
+                _ => unreachable!(),
+            };
+            let shard = snap
+                .shard_for_slot(slot)
+                .and_then(|idx| snap.shards.get(idx));
+            let msg = match shard {
+                Some(s) => format!(
+                    "table={} function={:?} slot={} hash={} -> shard={} ({})",
+                    policy.name,
+                    policy.function,
+                    slot,
+                    hash_u64
+                        .map(|h| format!("0x{h:016x}"))
+                        .unwrap_or_else(|| "pg_hash".to_string()),
+                    s.id,
+                    s.primary
+                ),
+                None => format!(
+                    "table={} function={:?} slot={} -> UNASSIGNED (no shard owns slot {slot})",
+                    policy.name, policy.function, slot
+                ),
+            };
+            render_key_explain_json(
+                json_out,
+                &policy.name,
+                &msg,
+                json!({
+                    "ok": true,
+                    "table": policy.name,
+                    "function": policy.function,
+                    "slot": slot,
+                    "hash": hash_u64.map(|h| format!("0x{h:016x}")),
+                    "shard_id": shard.map(|s| s.id.as_str()),
+                    "primary": shard.map(|s| s.primary.as_str()),
+                }),
+            )
+        }
+        ShardFunction::List => {
+            let key = args
+                .keys
+                .first()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let shard = snap
+                .list_map
+                .get(&key)
+                .and_then(|&idx| snap.shards.get(idx));
+            render_key_explain_json(
+                json_out,
+                &policy.name,
+                &format!(
+                    "table={} function=list key={:?} -> shard={:?}",
+                    policy.name,
+                    key,
+                    shard.map(|s| s.id.as_str())
+                ),
+                json!({
+                    "ok": true,
+                    "table": policy.name,
+                    "function": "list",
+                    "key": key,
+                    "shard_id": shard.map(|s| s.id.as_str()),
+                    "primary": shard.map(|s| s.primary.as_str()),
+                }),
+            )
+        }
+        ShardFunction::Range => {
+            let key = args.keys.first().map(|s| s.trim()).unwrap_or("");
+            let shard = snap
+                .shard_for_range_key(key)
+                .and_then(|idx| snap.shards.get(idx));
+            render_key_explain_json(
+                json_out,
+                &policy.name,
+                &format!(
+                    "table={} function=range key={:?} -> shard={:?}",
+                    policy.name,
+                    key,
+                    shard.map(|s| s.id.as_str())
+                ),
+                json!({
+                    "ok": true,
+                    "table": policy.name,
+                    "function": "range",
+                    "key": key,
+                    "shard_id": shard.map(|s| s.id.as_str()),
+                    "primary": shard.map(|s| s.primary.as_str()),
+                }),
+            )
+        }
+        ShardFunction::Schema => {
+            let schema_key = args
+                .keys
+                .first()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let shard = snap
+                .schema_map
+                .get(&schema_key)
+                .and_then(|&idx| snap.shards.get(idx));
+            render_key_explain_json(
+                json_out,
+                &policy.name,
+                &format!(
+                    "table={} function=schema key={:?} -> shard={:?}",
+                    policy.name,
+                    schema_key,
+                    shard.map(|s| s.id.as_str())
+                ),
+                json!({
+                    "ok": true,
+                    "table": policy.name,
+                    "function": "schema",
+                    "key": schema_key,
+                    "shard_id": shard.map(|s| s.id.as_str()),
+                    "primary": shard.map(|s| s.primary.as_str()),
+                }),
+            )
+        }
+        ShardFunction::Tenant => {
+            let tkey = args
+                .tenant
+                .as_deref()
+                .or_else(|| args.keys.first().map(String::as_str))
+                .map(str::trim)
+                .unwrap_or("");
+            let shard = snap
+                .tenant_map
+                .get(tkey)
+                .and_then(|&idx| snap.shards.get(idx));
+            render_key_explain_json(
+                json_out,
+                &policy.name,
+                &format!(
+                    "table={} function=tenant tenant={:?} -> shard={:?}",
+                    policy.name,
+                    tkey,
+                    shard.map(|s| s.id.as_str())
+                ),
+                json!({
+                    "ok": true,
+                    "table": policy.name,
+                    "function": "tenant",
+                    "tenant": tkey,
+                    "shard_id": shard.map(|s| s.id.as_str()),
+                    "primary": shard.map(|s| s.primary.as_str()),
+                }),
+            )
+        }
+    }
+}
+
+fn render_key_explain_json(
+    json_out: bool,
+    _label: &str,
+    human: &str,
+    payload: Value,
+) -> (i32, String) {
+    if json_out {
+        (
+            0,
+            serde_json::to_string_pretty(&payload).unwrap_or_default(),
+        )
+    } else {
+        (0, human.to_string())
+    }
+}
+
+fn shard_ids_for_indices(snap: &ShardMapSnapshot, indices: &[usize]) -> Vec<String> {
+    indices
+        .iter()
+        .filter_map(|&idx| snap.shards.get(idx).map(|s| s.id.clone()))
+        .collect()
+}
+
+fn render_route_plan(
+    plan: &RoutePlan,
+    snap: &ShardMapSnapshot,
+    sql: &str,
+    json_out: bool,
+) -> (i32, String) {
+    let reason = plan.reason().as_str();
+    let (human, payload) = match plan {
+        RoutePlan::SingleShard {
+            shard_id,
+            target_addr,
+            slot,
+            table,
+            is_write,
+            set_broadcaster_guc,
+            ..
+        } => (
+            format!(
+                "plan=single_shard shard={shard_id} target={target_addr} slot={} table={} write={is_write} reason={reason}",
+                slot.map(|s| s.to_string()).unwrap_or_else(|| "-".to_string()),
+                table.as_deref().unwrap_or("-"),
+            ),
+            json!({
+                "ok": true,
+                "sql": sql,
+                "plan": "single_shard",
+                "reason": reason,
+                "shard_id": shard_id,
+                "target_addr": target_addr,
+                "slot": slot,
+                "table": table,
+                "is_write": is_write,
+                "set_broadcaster_guc": set_broadcaster_guc,
+            }),
+        ),
+        RoutePlan::ScatterRead {
+            shard_indices,
+            table,
+            ..
+        } => {
+            let ids = shard_ids_for_indices(snap, shard_indices);
+            (
+                format!(
+                    "plan=scatter_read shards={ids:?} table={} reason={reason}",
+                    table.as_deref().unwrap_or("-")
+                ),
+                json!({
+                    "ok": true,
+                    "sql": sql,
+                    "plan": "scatter_read",
+                    "reason": reason,
+                    "shards": ids,
+                    "table": table,
+                }),
+            )
+        }
+        RoutePlan::BroadcastWrite {
+            shard_indices,
+            table,
+            set_broadcaster_guc,
+            ..
+        } => {
+            let ids = shard_ids_for_indices(snap, shard_indices);
+            (
+                format!(
+                    "plan=broadcast_write shards={ids:?} table={} guc={set_broadcaster_guc} reason={reason}",
+                    table.as_deref().unwrap_or("-")
+                ),
+                json!({
+                    "ok": true,
+                    "sql": sql,
+                    "plan": "broadcast_write",
+                    "reason": reason,
+                    "shards": ids,
+                    "table": table,
+                    "set_broadcaster_guc": set_broadcaster_guc,
+                }),
+            )
+        }
+        RoutePlan::MultiRowInsertSplit {
+            table,
+            per_shard_rows,
+            ..
+        } => {
+            let mut per_shard = BTreeMap::new();
+            for (&idx, rows) in per_shard_rows {
+                let id = snap
+                    .shards
+                    .get(idx)
+                    .map(|s| s.id.clone())
+                    .unwrap_or_else(|| format!("shard#{idx}"));
+                per_shard.insert(id, rows.len());
+            }
+            (
+                format!("plan=multi_row_insert_split table={table} per_shard={per_shard:?} reason={reason}"),
+                json!({
+                    "ok": true,
+                    "sql": sql,
+                    "plan": "multi_row_insert_split",
+                    "reason": reason,
+                    "table": table,
+                    "per_shard_row_counts": per_shard,
+                }),
+            )
+        }
+        RoutePlan::CopySplit {
+            table,
+            columns,
+            is_csv,
+            has_header,
+            ..
+        } => (
+            format!("plan=copy_split table={table} columns={columns:?} csv={is_csv} header={has_header} reason={reason}"),
+            json!({
+                "ok": true,
+                "sql": sql,
+                "plan": "copy_split",
+                "reason": reason,
+                "table": table,
+                "columns": columns,
+                "is_csv": is_csv,
+                "has_header": has_header,
+            }),
+        ),
+        RoutePlan::DdlFanOut {
+            shard_indices,
+            tables,
+            ..
+        } => {
+            let ids = shard_ids_for_indices(snap, shard_indices);
+            (
+                format!("plan=ddl_fan_out shards={ids:?} tables={tables:?} reason={reason}"),
+                json!({
+                    "ok": true,
+                    "sql": sql,
+                    "plan": "ddl_fan_out",
+                    "reason": reason,
+                    "shards": ids,
+                    "tables": tables,
+                }),
+            )
+        }
+        RoutePlan::Refuse {
+            sqlstate, message, ..
+        } => (
+            format!("plan=refuse sqlstate={sqlstate} reason={reason} message={message:?}"),
+            json!({
+                "ok": true,
+                "sql": sql,
+                "plan": "refuse",
+                "reason": reason,
+                "sqlstate": sqlstate,
+                "message": message,
+            }),
+        ),
+        RoutePlan::Passthrough => (
+            format!("plan=passthrough reason={reason}"),
+            json!({
+                "ok": true,
+                "sql": sql,
+                "plan": "passthrough",
+                "reason": reason,
+            }),
+        ),
+    };
+    render_key_explain_json(json_out, "explain", &human, payload)
+}
+
+fn read_queries_file(path: &Path) -> Result<Vec<String>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read queries file {}: {e}", path.display()))?;
+    let mut queries = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("--") {
+            continue;
+        }
+        queries.push(t.to_string());
+    }
+    if queries.is_empty() {
+        return Err(format!(
+            "queries file {} contains no SQL statements",
+            path.display()
+        ));
+    }
+    Ok(queries)
+}
+
+async fn execute_what_if(top: &ShardArgs, args: &WhatIfArgs) -> (i32, String) {
+    let (_doc, sh) = match load_validated_sharding(&args.config) {
+        Ok(v) => v,
+        Err(e) => return render_err(top.json, e),
+    };
+    let queries = match read_queries_file(&args.queries) {
+        Ok(q) => q,
+        Err(e) => return render_err(top.json, e),
+    };
+
+    if args.live {
+        let payload = json!({ "sharding": sh, "queries": queries });
+        match fanout_admin(top, "POST", "/api/sharding/what_if", Some(payload)).await {
+            Ok(results) => return render_admin_results(top.json, "what_if", results),
+            Err(e) => return render_err(top.json, e),
+        }
+    }
+
+    let report = ShardAdvisor::new().what_if(&sh, &queries);
+    if top.json {
+        return (
+            0,
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "mode": "offline",
+                "report": report,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+    (
+        0,
+        format!(
+            "what-if simulation ({} queries): single_shard={} ({:.1}%), scatter_fanout={}, refused={}, passthrough={}\n  per_shard={:?}\n  reasons={:?}",
+            report.total_queries,
+            report.single_shard,
+            report.single_shard_pct,
+            report.scatter_fanout,
+            report.refused,
+            report.passthrough,
+            report.per_shard,
+            report.reasons,
+        ),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct AdvisorJsonBody {
+    #[serde(default)]
+    candidate_keys: Vec<AdvisorCandidateJson>,
+    #[serde(default)]
+    colocation_recommendations: Vec<AdvisorColocJson>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdvisorCandidateJson {
+    table: String,
+    column: String,
+    single_shard_hits: u64,
+    total_hits: u64,
+    single_shard_ratio: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdvisorColocJson {
+    table_a: String,
+    table_b: String,
+    co_occurrences: u64,
+}
+
+async fn execute_advisor(top: &ShardArgs, args: &AdvisorArgs) -> (i32, String) {
+    let results = match fanout_admin(top, "GET", "/api/sharding/advisor", None).await {
+        Ok(v) => v,
+        Err(e) => return render_err(top.json, e),
+    };
+    if !args.apply {
+        return render_admin_results(top.json, "advisor", results);
+    }
+
+    let Some(ref cfg_path) = args.config else {
+        return render_err(top.json, "`--apply` requires `-c <PATH>`".to_string());
+    };
+    let Some(first_ok) = results.iter().find(|r| r.ok && r.body.is_some()) else {
+        return render_admin_results(top.json, "advisor", results);
+    };
+    let parsed: AdvisorJsonBody =
+        match serde_json::from_value(first_ok.body.clone().unwrap_or(Value::Null)) {
+            Ok(v) => v,
+            Err(e) => return render_err(top.json, format!("unexpected advisor payload: {e}")),
+        };
+
+    let (mut doc, mut sh) = match load_validated_sharding(cfg_path) {
+        Ok(v) => v,
+        Err(e) => return render_err(top.json, e),
+    };
+
+    // Pick top qualifying candidate column per table.
+    let mut best_by_table: HashMap<String, CandidateKeyRecommendation> = HashMap::new();
+    for c in &parsed.candidate_keys {
+        if c.total_hits < args.min_hits || c.single_shard_ratio < args.min_ratio {
+            continue;
+        }
+        let norm_t = normalize_ident(&c.table);
+        let replace = best_by_table.get(&norm_t).is_none_or(|cur| {
+            c.single_shard_hits > cur.single_shard_hits
+                || (c.single_shard_hits == cur.single_shard_hits
+                    && c.single_shard_ratio > cur.single_shard_ratio)
+        });
+        if replace {
+            best_by_table.insert(
+                norm_t,
+                CandidateKeyRecommendation {
+                    table: c.table.clone(),
+                    column: c.column.clone(),
+                    single_shard_hits: c.single_shard_hits,
+                    total_hits: c.total_hits,
+                    single_shard_ratio: c.single_shard_ratio,
+                },
+            );
+        }
+    }
+
+    let mut applied_tables = Vec::new();
+    let mut keys: Vec<String> = best_by_table.keys().cloned().collect();
+    keys.sort();
+    for tnorm in keys {
+        let rec = &best_by_table[&tnorm];
+        if sh.tables.iter().any(|t| normalize_ident(&t.name) == tnorm) {
+            continue;
+        }
+        sh.tables.push(ShardedTableConfig {
+            name: rec.table.clone(),
+            class: TableShardClass::Sharded,
+            key_columns: vec![ShardKeyColumn {
+                name: rec.column.clone(),
+                family: KeyFamily::Integer,
+            }],
+            ..Default::default()
+        });
+        applied_tables.push(format!("{}:{}", rec.table, rec.column));
+    }
+
+    // Apply colocation group links between pairs where one side already belongs to a group.
+    let mut applied_colocs = Vec::new();
+    for pair in &parsed.colocation_recommendations {
+        if pair.co_occurrences == 0 {
+            continue;
+        }
+        let na = normalize_ident(&pair.table_a);
+        let nb = normalize_ident(&pair.table_b);
+        let ia = sh
+            .tables
+            .iter()
+            .position(|t| normalize_ident(&t.name) == na);
+        let ib = sh
+            .tables
+            .iter()
+            .position(|t| normalize_ident(&t.name) == nb);
+        if let (Some(ia), Some(ib)) = (ia, ib) {
+            if sh.tables[ia].class == TableShardClass::Sharded
+                && sh.tables[ib].class == TableShardClass::Sharded
+            {
+                let grp = sh.tables[ia]
+                    .colocation_group
+                    .clone()
+                    .or_else(|| sh.tables[ib].colocation_group.clone())
+                    .unwrap_or_else(|| format!("{na}_g"));
+                if sh.tables[ia].colocation_group.is_none()
+                    || sh.tables[ib].colocation_group.is_none()
+                {
+                    sh.tables[ia].colocation_group = Some(grp.clone());
+                    sh.tables[ib].colocation_group = Some(grp.clone());
+                    applied_colocs.push(format!("{}<->{}@{grp}", pair.table_a, pair.table_b));
+                }
+            }
+        }
+    }
+
+    if let Err(e) = write_sharding_into_doc(&mut doc, &sh) {
+        return render_err(top.json, e);
+    }
+    if args.dry_run {
+        if let Err(e) = render_validated_toml_str(&doc, Some(cfg_path)) {
+            return render_err(top.json, e);
+        }
+    } else if let Err(e) = write_config_atomic(&doc, cfg_path, Some(cfg_path)) {
+        return render_err(top.json, e);
+    }
+
+    if top.json {
+        return (
+            0,
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "dry_run": args.dry_run,
+                "config": cfg_path,
+                "added_tables": applied_tables,
+                "colocations": applied_colocs,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+    (
+        0,
+        format!(
+            "{}advisor recommendations on {}: added_tables={applied_tables:?}, colocations={applied_colocs:?}",
+            if args.dry_run { "[dry-run] " } else { "" },
+            cfg_path.display()
+        ),
+    )
+}
+
+async fn execute_apply(top: &ShardArgs, args: &ApplyArgs) -> (i32, String) {
+    let (_doc, sh) = match load_validated_sharding(&args.config) {
+        Ok(v) => v,
+        Err(e) => return render_err(top.json, e),
+    };
+    if let Err(e) = sh.validate() {
+        return render_err(top.json, e.to_string());
+    }
+    match push_sharding_map(top, &sh).await {
+        Ok(res) => render_admin_results(top.json, "apply", res),
+        Err(e) => render_err(top.json, e),
+    }
+}
+
+async fn execute_handover(top: &ShardArgs, args: &HandoverArgs) -> (i32, String) {
+    match &args.op {
+        HandoverOp::Begin { shard, slots } => {
+            let (start_slot, end_slot) = match parse_slot_range(slots) {
+                Ok(r) => r,
+                Err(e) => return render_err(top.json, e),
+            };
+            let payload = json!({
+                "action": "begin_handover",
+                "shard_id": shard,
+                "start_slot": start_slot,
+                "end_slot": end_slot,
+            });
+            match fanout_admin(top, "POST", "/api/sharding/map", Some(payload)).await {
+                Ok(res) => render_admin_results(top.json, "handover.begin", res),
+                Err(e) => render_err(top.json, e),
+            }
+        }
+        HandoverOp::Complete {
+            from,
+            to,
+            slots,
+            config,
+        } => {
+            let (start_slot, end_slot) = match parse_slot_range(slots) {
+                Ok(r) => r,
+                Err(e) => return render_err(top.json, e),
+            };
+            let payload = json!({
+                "action": "complete_move",
+                "from_shard": from,
+                "to_shard": to,
+                "start_slot": start_slot,
+                "end_slot": end_slot,
+            });
+            let results = match fanout_admin(top, "POST", "/api/sharding/map", Some(payload)).await
+            {
+                Ok(r) => r,
+                Err(e) => return render_err(top.json, e),
+            };
+            let all_ok = !results.is_empty() && results.iter().all(|r| r.ok);
+            if !all_ok {
+                return render_admin_results(top.json, "handover.complete", results);
+            }
+
+            if let Some(cfg_path) = config {
+                let (mut doc, mut sh) = match load_validated_sharding(cfg_path) {
+                    Ok(v) => v,
+                    Err(e) => return render_err(top.json, e),
+                };
+                let map = ShardMap::from_config(&sh);
+                if let Err(e) = map.move_slot_range(from, to, start_slot, end_slot) {
+                    return render_err(top.json, e);
+                }
+                let snap = map.snapshot();
+                for s in &mut sh.shards {
+                    if let Some(&idx) = snap.by_id.get(&s.id) {
+                        s.slot_ranges = snap.shards[idx].slot_ranges.clone();
+                        s.authority_epoch = snap.shards[idx].authority_epoch;
+                    }
+                }
+                if let Err(e) = write_sharding_into_doc(&mut doc, &sh)
+                    .and_then(|()| write_config_atomic(&doc, cfg_path, Some(cfg_path)))
+                {
+                    return render_err(top.json, e);
+                }
+            }
+
+            render_admin_results(top.json, "handover.complete", results)
+        }
+    }
+}
+
+fn render_err(json_out: bool, msg: String) -> (i32, String) {
+    if json_out {
+        (
+            2,
+            serde_json::to_string_pretty(&json!({ "ok": false, "error": msg })).unwrap_or(msg),
+        )
+    } else {
+        (2, format!("error: {msg}"))
+    }
+}
+
+fn render_admin_results(
+    json_out: bool,
+    label: &str,
+    results: Vec<AdminCallResult>,
+) -> (i32, String) {
+    let all_ok = !results.is_empty() && results.iter().all(|r| r.ok);
+    let code = if all_ok { 0 } else { 1 };
+    if json_out {
+        return (
+            code,
+            serde_json::to_string_pretty(&json!({
+                "ok": all_ok,
+                "action": label,
+                "endpoints": results,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+    let out = results
+        .iter()
+        .map(|r| {
+            if r.ok {
+                let body_line = r
+                    .body
+                    .as_ref()
+                    .map(|b| serde_json::to_string(b).unwrap_or_default())
+                    .unwrap_or_default();
+                format!(
+                    "{}: ok ({}) {}",
+                    r.endpoint,
+                    r.status.map(|s| s.to_string()).unwrap_or_default(),
+                    body_line
+                )
+            } else {
+                let detail = r
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.get("error").and_then(|v| v.as_str()))
+                    .or(r.error.as_deref())
+                    .unwrap_or("request failed");
+                format!("{}: FAIL ({detail})", r.endpoint)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (code, out)
+}
+
+/// Dispatch a `heliosdb-proxy shard` command returning `(exit_code, stdout_text)`.
+pub async fn execute(args: &ShardArgs) -> (i32, String) {
+    match &args.action {
+        ShardAction::Init(init) => execute_init(init, args.json).await,
+        ShardAction::Wizard(wiz) => {
+            let stdin = io::stdin();
+            let mut reader = BufReader::new(stdin.lock());
+            let mut stderr = io::stderr();
+            run_wizard_io(wiz, args.json, &mut reader, &mut stderr).await
+        }
+        ShardAction::Discover(disc) => execute_discover(disc, args.json).await,
+        ShardAction::AddShard(add) => execute_add_shard(args, add).await,
+        ShardAction::RemoveShard(rm) => execute_remove_shard(args, rm).await,
+        ShardAction::AddTable(add) => execute_add_table(args, add).await,
+        ShardAction::RemoveTable(rm) => execute_remove_table(args, rm).await,
+        ShardAction::Explain(ex) => execute_explain(ex, args.json),
+        ShardAction::WhatIf(wif) => execute_what_if(args, wif).await,
+        ShardAction::Status => {
+            match fanout_admin(args, "GET", "/api/sharding/status", None).await {
+                Ok(res) => render_admin_results(args.json, "status", res),
+                Err(e) => render_err(args.json, e),
+            }
+        }
+        ShardAction::Skew => match fanout_admin(args, "GET", "/api/sharding/skew", None).await {
+            Ok(res) => render_admin_results(args.json, "skew", res),
+            Err(e) => render_err(args.json, e),
+        },
+        ShardAction::Advisor(adv) => execute_advisor(args, adv).await,
+        ShardAction::Apply(app) => execute_apply(args, app).await,
+        ShardAction::Handover(ho) => execute_handover(args, ho).await,
+    }
+}
+
+/// CLI entrypoint called by `main.rs`.
+pub async fn run_cli(args: ShardArgs) -> i32 {
+    let (code, output) = execute(&args).await;
+    if code == 0 {
+        println!("{output}");
+    } else {
+        eprintln!("{output}");
+    }
+    code
+}
+
+// =============================================================================
+// Unit Tests (no network/shared-temp dependencies)
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn top_args(action: ShardAction, json: bool) -> ShardArgs {
+        ShardArgs {
+            admin: "http://127.0.0.1:9090".into(),
+            endpoints: None,
+            token: None,
+            timeout_secs: 5,
+            json,
+            action,
+        }
+    }
+
+    #[test]
+    fn slot_partition_covers_16384_without_gaps_or_overlaps() {
+        for n in 1usize..=17 {
+            let ranges = partition_slots_evenly(n).unwrap();
+            assert_eq!(ranges.len(), n);
+            assert_eq!(ranges.first().unwrap().0, 0);
+            assert_eq!(ranges.last().unwrap().1, (HDB_SLOT_COUNT - 1) as u16);
+            let mut total = 0usize;
+            for w in ranges.windows(2) {
+                assert_eq!(w[0].1 + 1, w[1].0, "gap/overlap for n={n}");
+            }
+            for &(a, b) in &ranges {
+                assert!(a <= b);
+                total += (b - a + 1) as usize;
+            }
+            assert_eq!(total, HDB_SLOT_COUNT as usize);
+        }
+        assert!(partition_slots_evenly(0).is_err());
+    }
+
+    #[test]
+    fn node_table_url_and_slot_parsers_cover_shorthands() {
+        let s0 = parse_node_spec("db1.internal", 0).unwrap();
+        assert_eq!(s0.id, "s0");
+        assert_eq!(s0.primary, "db1.internal:5432");
+
+        let s1 = parse_node_spec("eu=10.0.0.1:6432+10.0.0.2+10.0.0.3:5433", 1).unwrap();
+        assert_eq!(s1.id, "eu");
+        assert_eq!(s1.primary, "10.0.0.1:6432");
+        assert_eq!(s1.replicas, vec!["10.0.0.2:5432", "10.0.0.3:5433"]);
+
+        let t1 = parse_table_spec("orders:tenant_id:text@orders_g").unwrap();
+        assert_eq!(t1.class, TableShardClass::Sharded);
+        assert_eq!(t1.colocation_group.as_deref(), Some("orders_g"));
+        assert_eq!(t1.key_columns[0].family, KeyFamily::Text);
+
+        let t2 = parse_table_spec("events:org_id:uuid+event_id:integer").unwrap();
+        assert_eq!(t2.key_columns.len(), 2);
+        assert_eq!(t2.key_columns[0].family, KeyFamily::Uuid);
+        assert_eq!(t2.key_columns[1].family, KeyFamily::Integer);
+
+        assert_eq!(
+            parse_table_spec("currencies:reference").unwrap().class,
+            TableShardClass::Reference
+        );
+        assert_eq!(
+            parse_table_spec("audit_local:local").unwrap().class,
+            TableShardClass::Local
+        );
+        assert_eq!(infer_key_family_from_col("org_uuid"), KeyFamily::Uuid);
+        assert_eq!(infer_key_family_from_col("account_id"), KeyFamily::Integer);
+        assert_eq!(
+            infer_key_family_from_col("created_at"),
+            KeyFamily::Timestamp
+        );
+        assert_eq!(infer_key_family_from_col("region"), KeyFamily::Text);
+        assert_eq!(parse_slot_range("0..8191").unwrap(), (0, 8191));
+        assert_eq!(parse_slot_range("8192..=16383").unwrap(), (8192, 16383));
+
+        let url =
+            parse_pg_url("postgresql://alice:p%40ss%3A1@[::1]:5433/appdb?sslmode=disable").unwrap();
+        assert_eq!(url.user, "alice");
+        assert_eq!(url.password.as_deref(), Some("p@ss:1"));
+        assert_eq!(url.host, "[::1]");
+        assert_eq!(url.port, 5433);
+        assert_eq!(url.database.as_deref(), Some("appdb"));
+        assert_eq!(url.tls_mode, TlsMode::Disable);
+    }
+
+    #[test]
+    fn classify_discovered_schema_infers_tenant_colocation_and_reference() {
+        let discovered = vec![
+            DiscoveredTable {
+                schema: "public".into(),
+                name: "currencies".into(),
+                qualified_name: "public.currencies".into(),
+                est_rows: 150,
+                columns: vec![DiscoveredColumn {
+                    name: "code".into(),
+                    pg_type: "text".into(),
+                    family: KeyFamily::Text,
+                    is_pk: true,
+                }],
+                foreign_keys: vec![],
+            },
+            DiscoveredTable {
+                schema: "public".into(),
+                name: "orders".into(),
+                qualified_name: "public.orders".into(),
+                est_rows: 500_000,
+                columns: vec![
+                    DiscoveredColumn {
+                        name: "id".into(),
+                        pg_type: "bigint".into(),
+                        family: KeyFamily::Integer,
+                        is_pk: true,
+                    },
+                    DiscoveredColumn {
+                        name: "tenant_id".into(),
+                        pg_type: "uuid".into(),
+                        family: KeyFamily::Uuid,
+                        is_pk: false,
+                    },
+                ],
+                foreign_keys: vec![DiscoveredFk {
+                    column: "currency_code".into(),
+                    target_schema: "public".into(),
+                    target_table: "currencies".into(),
+                    target_column: "code".into(),
+                }],
+            },
+            DiscoveredTable {
+                schema: "public".into(),
+                name: "order_items".into(),
+                qualified_name: "public.order_items".into(),
+                est_rows: 2_000_000,
+                columns: vec![
+                    DiscoveredColumn {
+                        name: "id".into(),
+                        pg_type: "bigint".into(),
+                        family: KeyFamily::Integer,
+                        is_pk: true,
+                    },
+                    DiscoveredColumn {
+                        name: "order_id".into(),
+                        pg_type: "bigint".into(),
+                        family: KeyFamily::Integer,
+                        is_pk: false,
+                    },
+                ],
+                foreign_keys: vec![DiscoveredFk {
+                    column: "order_id".into(),
+                    target_schema: "public".into(),
+                    target_table: "orders".into(),
+                    target_column: "id".into(),
+                }],
+            },
+        ];
+
+        let (tables, _) = classify_discovered_schema(&discovered, None, 1000);
+        assert_eq!(tables[0].class, TableShardClass::Reference);
+        assert_eq!(tables[1].class, TableShardClass::Sharded);
+        assert_eq!(tables[1].key_columns[0].name, "tenant_id");
+        assert_eq!(tables[1].key_columns[0].family, KeyFamily::Uuid);
+        assert_eq!(tables[2].class, TableShardClass::Sharded);
+        assert_eq!(tables[2].colocation_group, tables[1].colocation_group);
+    }
+
+    #[tokio::test]
+    async fn init_mutate_explain_what_if_and_wizard_roundtrip() {
+        let dir = crate::test_tmp::tempdir();
+        let cfg_path = dir.path().join("proxy.toml");
+        let q_path = dir.path().join("queries.sql");
+
+        // 1. Fresh `shard init`.
+        let (code, _) = execute(&top_args(
+            ShardAction::Init(InitArgs {
+                nodes: vec!["127.0.0.1:5431".into(), "127.0.0.1:5432".into()],
+                tables: vec!["orders:tenant_id:text@orders_g".into()],
+                reference: vec!["currencies".into()],
+                local: vec![],
+                from_db: None,
+                schema: vec![],
+                shard_key: None,
+                reference_max_rows: 1000,
+                function: ShardFunctionCli::HdbSlotV1,
+                keyless_write: KeylessWriteCli::Refuse,
+                two_phase_commit: true,
+                journal_dir: None,
+                listen: "127.0.0.1:6432".into(),
+                admin_listen: "127.0.0.1:9090".into(),
+                out: cfg_path.clone(),
+                in_place: false,
+                force: false,
+                dry_run: false,
+            }),
+            false,
+        ))
+        .await;
+        assert_eq!(code, 0);
+        let loaded = ProxyConfig::from_file(&cfg_path.to_string_lossy()).unwrap();
+        assert!(loaded.sharding.enabled);
+        assert_eq!(loaded.sharding.shards.len(), 2);
+        assert!(loaded.ignored_keys.is_empty());
+
+        // 2. Add an empty shard (no automatic slot steal), and verify RemoveShard succeeds on empty.
+        let (code, _) = execute(&top_args(
+            ShardAction::AddShard(AddShardArgs {
+                config: cfg_path.clone(),
+                primary: "127.0.0.1:5433".into(),
+                id: Some("s2".into()),
+                replicas: vec![],
+                slots: vec![],
+                rebalance_bootstrap: false,
+                push: false,
+            }),
+            false,
+        ))
+        .await;
+        assert_eq!(code, 0);
+        let after_add = ProxyConfig::from_file(&cfg_path.to_string_lossy()).unwrap();
+        assert_eq!(after_add.sharding.shards.len(), 3);
+        assert!(after_add.sharding.shards[2].slot_ranges.is_empty());
+
+        // Refuses removing `s0` while it owns slots without `--force-clear-slots`.
+        let (refuse_rm, _) = execute(&top_args(
+            ShardAction::RemoveShard(RemoveShardArgs {
+                config: cfg_path.clone(),
+                id: "s0".into(),
+                force_clear_slots: false,
+                push: false,
+            }),
+            false,
+        ))
+        .await;
+        assert_eq!(refuse_rm, 2);
+
+        // Removing empty `s2` succeeds cleanly.
+        let (ok_rm, _) = execute(&top_args(
+            ShardAction::RemoveShard(RemoveShardArgs {
+                config: cfg_path.clone(),
+                id: "s2".into(),
+                force_clear_slots: false,
+                push: false,
+            }),
+            false,
+        ))
+        .await;
+        assert_eq!(ok_rm, 0);
+
+        // 3. Add/Remove table preserving valid config.
+        let (code, _) = execute(&top_args(
+            ShardAction::AddTable(AddTableArgs {
+                config: cfg_path.clone(),
+                spec: "order_items:tenant_id:text@orders_g".into(),
+                class: None,
+                function: None,
+                colocation: None,
+                keyless_write: None,
+                residency_column: None,
+                replace: false,
+                push: false,
+            }),
+            false,
+        ))
+        .await;
+        assert_eq!(code, 0);
+
+        let (code, _) = execute(&top_args(
+            ShardAction::RemoveTable(RemoveTableArgs {
+                config: cfg_path.clone(),
+                name: "order_items".into(),
+                push: false,
+            }),
+            false,
+        ))
+        .await;
+        assert_eq!(code, 0);
+
+        // 4. Explain SQL & Explain Table+Key.
+        let (code, out_sql) = execute(&top_args(
+            ShardAction::Explain(ExplainArgs {
+                config: cfg_path.clone(),
+                sql: Some("SELECT * FROM orders WHERE tenant_id = 'acme'".into()),
+                binds: vec![],
+                table: None,
+                keys: vec![],
+                tenant: None,
+                shard_override: None,
+            }),
+            true,
+        ))
+        .await;
+        assert_eq!(code, 0);
+        let parsed: Value = serde_json::from_str(&out_sql).unwrap();
+        assert_eq!(parsed["plan"], "single_shard");
+
+        let (code, out_key) = execute(&top_args(
+            ShardAction::Explain(ExplainArgs {
+                config: cfg_path.clone(),
+                sql: None,
+                binds: vec![],
+                table: Some("orders".into()),
+                keys: vec!["acme".into()],
+                tenant: None,
+                shard_override: None,
+            }),
+            true,
+        ))
+        .await;
+        assert_eq!(code, 0);
+        let key_json: Value = serde_json::from_str(&out_key).unwrap();
+        assert_eq!(parsed["slot"], key_json["slot"]);
+        assert_eq!(parsed["shard_id"], key_json["shard_id"]);
+
+        // 5. Offline WhatIf replay.
+        fs::write(
+            &q_path,
+            "SELECT * FROM orders WHERE tenant_id = 'acme'\nSELECT * FROM orders\nUPDATE orders SET id = 1\n",
+        )
+        .unwrap();
+        let (code, wif_out) = execute(&top_args(
+            ShardAction::WhatIf(WhatIfArgs {
+                config: cfg_path.clone(),
+                queries: q_path,
+                live: false,
+            }),
+            true,
+        ))
+        .await;
+        assert_eq!(code, 0);
+        let wif_json: Value = serde_json::from_str(&wif_out).unwrap();
+        assert_eq!(wif_json["report"]["single_shard"], 1);
+        assert_eq!(wif_json["report"]["scatter_fanout"], 1);
+        assert_eq!(wif_json["report"]["refused"], 1);
+
+        // 6. Wizard prompt flow produces valid config on a new path.
+        let wiz_path = dir.path().join("wizard.toml");
+        let input = "127.0.0.1:5431,127.0.0.1:5432\npg_hash\n\norders:id:integer\nrefuse\ny\n";
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut writer = Vec::new();
+        let (code, _) = run_wizard_io(
+            &WizardArgs {
+                out: wiz_path.clone(),
+                force: false,
+                dry_run: false,
+            },
+            false,
+            &mut reader,
+            &mut writer,
+        )
+        .await;
+        assert_eq!(code, 0);
+        let wiz_cfg = ProxyConfig::from_file(&wiz_path.to_string_lossy()).unwrap();
+        assert_eq!(wiz_cfg.sharding.default_function, ShardFunction::PgHash);
+        assert!(wiz_cfg.sharding.two_phase_commit);
+    }
+}

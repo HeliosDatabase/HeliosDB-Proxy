@@ -521,6 +521,347 @@ pub struct ProxyConfig {
     /// Tenant-safe autocommit `INSERT` coalescing (`[batch]`): opt-in, per table.
     #[serde(default)]
     pub batch: BatchToml,
+    /// In-session Transaction Replay restoration options (`[tr]`): opt-in
+    /// schema-only temp-table and read-only cursor restoration (`PX-S01`).
+    #[serde(default)]
+    pub tr: TrConfig,
+    /// Multi-proxy fleet coordination (`[fleet]`, `PX-H01`): peer HMAC auth,
+    /// promotion quorum fencing, and invalidation fan-out. Default disabled.
+    #[serde(default)]
+    pub fleet: FleetConfig,
+    /// Intelligent database sharding (`[sharding]`, `PX-W09` Phases `S0`–`S5`).
+    /// Default disabled (`ServerState::sharding == None`, zero unsharded overhead).
+    #[serde(default)]
+    pub sharding: ShardingConfig,
+}
+
+/// Partition/hash strategy configured per table or cluster default (`PX-W09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardFunction {
+    /// HeliosDB Nano 5.0 `partition_hash_v1` (`XXH64(seed=0) % 16384`).
+    #[default]
+    HdbSlotV1,
+    /// PostgreSQL 18 `PARTITION BY HASH` compatible hashing.
+    PgHash,
+    List,
+    Range,
+    Schema,
+    Tenant,
+}
+
+/// Canonical type family for shard key encoding (`partition_hash_v1` tags `00..0a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyFamily {
+    Null,
+    Boolean,
+    #[default]
+    Integer,
+    Float,
+    Numeric,
+    Text,
+    Bytes,
+    Date,
+    Timestamp,
+    Time,
+    Uuid,
+}
+
+/// Table classification under `[sharding]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TableShardClass {
+    #[default]
+    Sharded,
+    Reference,
+    Local,
+}
+
+/// Behavior for writes on a sharded table lacking any shard key predicate (Owner decision 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeylessWritePolicy {
+    #[default]
+    Refuse,
+    FanOut,
+}
+
+/// Behavior when a scatter-gather shard fails or times out (`S2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PartialResultPolicy {
+    #[default]
+    Fail,
+    Warn,
+}
+
+/// One column of a declared shard key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardKeyColumn {
+    pub name: String,
+    #[serde(default)]
+    pub family: KeyFamily,
+}
+
+/// Physical/logical shard definition under `[[sharding.shards]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShardGroupConfig {
+    pub id: String,
+    pub primary: String,
+    pub replicas: Vec<String>,
+    pub slot_ranges: Vec<(u16, u16)>,
+    pub list_values: Vec<String>,
+    pub range_bounds: Option<(String, String)>,
+    pub region: Option<String>,
+    pub tenants: Vec<String>,
+    pub schemas: Vec<String>,
+    pub authority_epoch: u64,
+}
+
+impl Default for ShardGroupConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            primary: String::new(),
+            replicas: Vec::new(),
+            slot_ranges: Vec::new(),
+            list_values: Vec::new(),
+            range_bounds: None,
+            region: None,
+            tenants: Vec::new(),
+            schemas: Vec::new(),
+            authority_epoch: 1,
+        }
+    }
+}
+
+/// Per-table placement declaration under `[[sharding.tables]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ShardedTableConfig {
+    pub name: String,
+    pub class: TableShardClass,
+    pub key_columns: Vec<ShardKeyColumn>,
+    pub function: Option<ShardFunction>,
+    pub keyless_write: Option<KeylessWritePolicy>,
+    pub colocation_group: Option<String>,
+    pub residency_column: Option<String>,
+}
+
+/// `[sharding]` — Intelligent Sharding Engine (`PX-W09`). Disabled by default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShardingConfig {
+    pub enabled: bool,
+    pub default_function: ShardFunction,
+    pub keyless_write: KeylessWritePolicy,
+    pub two_phase_commit: bool,
+    pub two_phase_journal_dir: Option<std::path::PathBuf>,
+    pub max_scatter_wait_ms: u64,
+    pub max_merge_memory_bytes: usize,
+    pub partial_results: PartialResultPolicy,
+    pub epoch_pinning: bool,
+    pub reference_broadcast_guc: bool,
+    pub shards: Vec<ShardGroupConfig>,
+    pub tables: Vec<ShardedTableConfig>,
+}
+
+fn default_scatter_wait_ms() -> u64 {
+    5000
+}
+
+fn default_merge_memory_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
+impl Default for ShardingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            default_function: ShardFunction::HdbSlotV1,
+            keyless_write: KeylessWritePolicy::Refuse,
+            two_phase_commit: false,
+            two_phase_journal_dir: None,
+            max_scatter_wait_ms: default_scatter_wait_ms(),
+            max_merge_memory_bytes: default_merge_memory_bytes(),
+            partial_results: PartialResultPolicy::Fail,
+            epoch_pinning: false,
+            reference_broadcast_guc: true,
+            shards: Vec::new(),
+            tables: Vec::new(),
+        }
+    }
+}
+
+impl ShardingConfig {
+    /// Validate shard layout, slot ranges, table key policies, and limits.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_scatter_wait_ms == 0 {
+            return Err(ProxyError::Config(
+                "sharding.max_scatter_wait_ms must be >= 1".to_string(),
+            ));
+        }
+        if self.max_merge_memory_bytes < 4096 {
+            return Err(ProxyError::Config(
+                "sharding.max_merge_memory_bytes must be >= 4096".to_string(),
+            ));
+        }
+        if self.enabled && self.shards.is_empty() {
+            return Err(ProxyError::Config(
+                "sharding.enabled = true requires at least one entry in [[sharding.shards]]"
+                    .to_string(),
+            ));
+        }
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut slot_claims = vec![false; 16_384];
+        for s in &self.shards {
+            if s.id.trim().is_empty() || !seen_ids.insert(s.id.clone()) {
+                return Err(ProxyError::Config(format!(
+                    "sharding.shards: duplicate or empty shard id {:?}",
+                    s.id
+                )));
+            }
+            if s.primary.trim().is_empty() {
+                return Err(ProxyError::Config(format!(
+                    "sharding.shards ({:?}): primary address must be non-empty",
+                    s.id
+                )));
+            }
+            for &(start, end) in &s.slot_ranges {
+                if start > end || end >= 16_384 {
+                    return Err(ProxyError::Config(format!(
+                        "sharding.shards ({:?}): invalid slot range ({start}, {end}) outside 0..=16383",
+                        s.id
+                    )));
+                }
+                for slot in start..=end {
+                    if slot_claims[slot as usize] {
+                        return Err(ProxyError::Config(format!(
+                            "sharding.shards ({:?}): overlapping slot {slot}",
+                            s.id
+                        )));
+                    }
+                    slot_claims[slot as usize] = true;
+                }
+            }
+        }
+        for tbl in &self.tables {
+            if tbl.name.trim().is_empty() {
+                return Err(ProxyError::Config(
+                    "sharding.tables: name must be non-empty".to_string(),
+                ));
+            }
+            let eff_fn = tbl.function.unwrap_or(self.default_function);
+            if tbl.class == TableShardClass::Sharded
+                && tbl.key_columns.is_empty()
+                && !matches!(eff_fn, ShardFunction::Schema | ShardFunction::Tenant)
+            {
+                return Err(ProxyError::Config(format!(
+                    "sharding.tables ({:?}): sharded table requires at least one key_columns entry",
+                    tbl.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `[fleet]` — multi-proxy coordination (`PX-H01`). Disabled by default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetConfig {
+    /// Master switch. Default `false`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Unique identifier for this proxy instance inside the fleet.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// Peer admin base URLs (`http://host:port` or `https://host:port`).
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// Shared HMAC-SHA256 secret (inline). Prefer `secret_file` in production.
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// Path to file containing the shared HMAC-SHA256 secret.
+    #[serde(default)]
+    pub secret_file: Option<std::path::PathBuf>,
+    /// Require majority quorum across fleet peers before `[auto_promote]`
+    /// promotes a standby. Default `true`.
+    #[serde(default = "default_true")]
+    pub quorum_promote: bool,
+    /// Bound (ms) on peer fan-out / vote RPCs. Default `1500`.
+    #[serde(default = "default_fleet_fanout_timeout_ms")]
+    pub fanout_timeout_ms: u64,
+}
+
+fn default_fleet_fanout_timeout_ms() -> u64 {
+    1500
+}
+
+impl Default for FleetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_id: None,
+            peers: Vec::new(),
+            secret: None,
+            secret_file: None,
+            quorum_promote: true,
+            fanout_timeout_ms: default_fleet_fanout_timeout_ms(),
+        }
+    }
+}
+
+impl FleetConfig {
+    /// Resolve the shared HMAC secret from inline `secret` or trimmed `secret_file`.
+    pub fn resolved_secret(&self) -> Option<String> {
+        if let Some(s) = self
+            .secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+        let path = self.secret_file.as_ref()?;
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// `[tr]` — opt-in session state restoration overrides on failover (`PX-S01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrConfig {
+    /// Restore schema-only (unpopulated) temporary tables on failover by
+    /// replaying their `CREATE TEMP TABLE` DDL. Temp tables that have received
+    /// rows always fail closed (`08006`). Default `false`.
+    #[serde(default)]
+    pub restore_temp_tables: bool,
+    /// Restore read-only, non-volatile `WITH HOLD` cursors on failover by
+    /// re-declaring and positioning them (`MOVE ABSOLUTE`). Default `false`.
+    #[serde(default)]
+    pub restore_cursors: bool,
+    /// Maximum tracked cursors per session when `restore_cursors = true`.
+    /// Default `16`.
+    #[serde(default = "default_tr_max_cursors_per_session")]
+    pub max_cursors_per_session: usize,
+}
+
+fn default_tr_max_cursors_per_session() -> usize {
+    16
+}
+
+impl Default for TrConfig {
+    fn default() -> Self {
+        Self {
+            restore_temp_tables: false,
+            restore_cursors: false,
+            max_cursors_per_session: default_tr_max_cursors_per_session(),
+        }
+    }
 }
 
 /// `[switchover]` — the switchover hold gate and the reconnect waits.
@@ -2582,6 +2923,9 @@ pub enum TopologyProviderKind {
     /// `patroni_endpoints`) and treat its running leader as the primary.
     /// Requires the `postgres-topology` cargo feature.
     Patroni,
+    /// Poll HeliosDB endpoints (`/ready`) for primary discovery.
+    /// Requires the `heliosdb-topology` cargo feature.
+    Heliosdb,
 }
 
 /// `[topology]` — authoritative primary tracking (H-01).
@@ -2636,6 +2980,11 @@ pub struct TopologyConfig {
     /// When `false` (default), at most one primary is treated as active writer.
     #[serde(default)]
     pub multi_writer: bool,
+    /// HeliosDB REST `/ready` endpoints (`http(s)://host:port`), polled when
+    /// `provider = "heliosdb"`. Defaults to `http://{host}:{http_port}` for
+    /// configured `[[nodes]]` when omitted.
+    #[serde(default)]
+    pub heliosdb_endpoints: Vec<String>,
 }
 
 impl Default for TopologyConfig {
@@ -2653,6 +3002,7 @@ impl Default for TopologyConfig {
             patroni_ttl_secs: default_patroni_ttl_secs(),
             patroni_loop_wait_secs: default_patroni_loop_wait_secs(),
             multi_writer: false,
+            heliosdb_endpoints: Vec::new(),
         }
     }
 }
@@ -2727,6 +3077,10 @@ pub struct AutoPromoteConfig {
     /// Bound on `fence_command`. Must be >= 1.
     #[serde(default = "default_auto_promote_fence_timeout_secs")]
     pub fence_timeout_secs: u64,
+    /// Prefer `synchronous = true` standbys ahead of async standbys when
+    /// ranking promotion candidates (`failover_controller`). Default `true`.
+    #[serde(default = "default_true")]
+    pub prefer_sync_standby: bool,
 }
 
 fn default_auto_promote_down_after_secs() -> u64 {
@@ -2767,6 +3121,7 @@ impl Default for AutoPromoteConfig {
             promote_url: None,
             fence_command: Vec::new(),
             fence_timeout_secs: default_auto_promote_fence_timeout_secs(),
+            prefer_sync_standby: true,
         }
     }
 }
@@ -2778,10 +3133,13 @@ impl AutoPromoteConfig {
             return Ok(());
         }
         let bad = |m: &str| Err(ProxyError::Config(format!("auto_promote: {m}")));
-        if config.topology.provider != TopologyProviderKind::Postgres {
+        if !matches!(
+            config.topology.provider,
+            TopologyProviderKind::Postgres | TopologyProviderKind::Heliosdb
+        ) {
             return bad(
-                "requires [topology] provider = \"postgres\" (the proxy must rediscover the \
-                 promoted node; with Patroni, let Patroni promote)",
+                "requires [topology] provider = \"postgres\" or \"heliosdb\" (the proxy must \
+                 rediscover the promoted node; with Patroni, let Patroni promote)",
             );
         }
         if !config
@@ -3944,6 +4302,10 @@ pub enum CacheCompression {
     Lz4,
     /// zstd at `l2_zstd_level`: a better ratio, slower to compress.
     Zstd,
+    /// Size-tiered adaptive compression: LZ4 for `[l2_compression_min_bytes,
+    /// l2_adaptive_zstd_min_bytes)`, zstd at `l2_zstd_level` for larger payloads,
+    /// keeping raw whenever compression fails to shrink by at least ~5%.
+    Adaptive,
 }
 
 impl CacheCompression {
@@ -3953,6 +4315,29 @@ impl CacheCompression {
             CacheCompression::None => "none",
             CacheCompression::Lz4 => "lz4",
             CacheCompression::Zstd => "zstd",
+            CacheCompression::Adaptive => "adaptive",
+        }
+    }
+}
+
+/// Admission policy when L2 warm cache must admit an entry under pressure (`PX-P08` / `C-09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheAdmissionPolicy {
+    /// Admit every cacheable result (default, preserves 3.2 behavior).
+    #[default]
+    Always,
+    /// Frequency-filtered admission (4-bit Count-Min Sketch + Doorkeeper):
+    /// reject one-hit wonders when at capacity if an eviction victim is hotter.
+    Tinylfu,
+}
+
+impl CacheAdmissionPolicy {
+    /// The `admission_policy` value as written in `proxy.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CacheAdmissionPolicy::Always => "always",
+            CacheAdmissionPolicy::Tinylfu => "tinylfu",
         }
     }
 }
@@ -4268,18 +4653,44 @@ pub struct CacheToml {
     /// 1..=1099511627776 ([`CACHE_L2_MAX_BYTES_CEILING`]). Default 256 MiB.
     pub l2_max_bytes: usize,
     /// How L2 stores a payload of at least `l2_compression_min_bytes`:
-    /// `"none"` (default), `"lz4"` or `"zstd"`. Compression lets
-    /// `l2_max_bytes` hold more entries and costs a decompression on every
-    /// L2 hit (L1 keeps the raw bytes); it only pays when the hot set does
-    /// not fit `l2_max_bytes` uncompressed. A payload it does not shrink is
-    /// stored raw.
+    /// `"none"` (default), `"lz4"`, `"zstd"`, or `"adaptive"` (LZ4 below
+    /// `l2_adaptive_zstd_min_bytes`, zstd at/above it, keeping raw unless
+    /// compressed size shrinks meaningfully).
     pub l2_compression: CacheCompression,
     /// Smallest payload, in bytes, that `l2_compression` compresses. Range
     /// 1..=1073741824 ([`CACHE_ENTRY_BYTES_CEILING`]). Default 4096.
     pub l2_compression_min_bytes: usize,
-    /// zstd level of `l2_compression = "zstd"`. Range 1..=19
+    /// Payload threshold (bytes) above which `l2_compression = "adaptive"`
+    /// switches from LZ4 to zstd (`>= l2_compression_min_bytes` when adaptive).
+    /// Default 32768 (32 KiB).
+    pub l2_adaptive_zstd_min_bytes: usize,
+    /// zstd level of `l2_compression = "zstd"` / `"adaptive"`. Range 1..=19
     /// ([`CACHE_ZSTD_LEVELS`]). Default 3.
     pub l2_zstd_level: i32,
+    /// L2 admission filter at capacity (`"always"` default, or `"tinylfu"`
+    /// to filter cold one-hit wonders via a 4-bit frequency sketch).
+    pub admission_policy: CacheAdmissionPolicy,
+    /// Approximate number of 4-bit counters in the TinyLFU frequency sketch
+    /// (when `admission_policy = "tinylfu"`). Default 65536.
+    pub admission_sketch_counters: usize,
+    /// Read-only queries to pre-warm into the result cache on daemon startup
+    /// (`PX-P08` / `C-09`). Default empty.
+    pub warm_queries: Vec<String>,
+    /// Database name recorded in [`CacheContext`] when running startup
+    /// `warm_queries`. Defaults to the primary node's probe database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_database: Option<String>,
+    /// Replicate / invalidate L2 entries across peer proxy instances using the
+    /// `distribcache` L3 mesh (`PX-W09`). Off by default.
+    pub peer_mesh_enabled: bool,
+    /// Optional local TCP address (`host:port`) to serve peer `distribcache`
+    /// mesh requests when `peer_mesh_enabled = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_mesh_listen: Option<String>,
+    /// Peer TCP addresses (`host:port`) in the `distribcache` mesh.
+    pub peer_mesh_peers: Vec<String>,
+    /// Replication factor across `peer_mesh_peers` (`>= 1`, default `1`).
+    pub peer_mesh_replication_factor: u32,
     /// Turn on the semantic tier (L3) when `enabled = true`. Only
     /// simple-protocol reads whose cache hints carry `cache=semantic` (also
     /// `semantic`, `cache=l3`, `cache=vector`) use it, only after L1 and L2
@@ -4688,10 +5099,42 @@ impl CacheToml {
                 self.l2_compression_min_bytes as u64,
                 CACHE_ENTRY_BYTES_CEILING,
             ),
+            (
+                "cache.l2_adaptive_zstd_min_bytes",
+                self.l2_adaptive_zstd_min_bytes as u64,
+                CACHE_ENTRY_BYTES_CEILING,
+            ),
         ] {
             if !(1..=hi).contains(&value) {
                 return Err(ProxyError::Config(format!(
                     "{key} must be in 1..={hi}, got {value}"
+                )));
+            }
+        }
+        if self.l2_compression == CacheCompression::Adaptive
+            && self.l2_adaptive_zstd_min_bytes < self.l2_compression_min_bytes
+        {
+            return Err(ProxyError::Config(format!(
+                "cache.l2_adaptive_zstd_min_bytes ({}) must be >= cache.l2_compression_min_bytes ({}) when l2_compression = \"adaptive\"",
+                self.l2_adaptive_zstd_min_bytes,
+                self.l2_compression_min_bytes
+            )));
+        }
+        if self.admission_sketch_counters < 1024 {
+            return Err(ProxyError::Config(format!(
+                "cache.admission_sketch_counters must be >= 1024, got {}",
+                self.admission_sketch_counters
+            )));
+        }
+        if self.peer_mesh_replication_factor == 0 {
+            return Err(ProxyError::Config(
+                "cache.peer_mesh_replication_factor must be >= 1".to_string(),
+            ));
+        }
+        if let Some(addr) = self.peer_mesh_listen.as_deref() {
+            if addr.trim().parse::<std::net::SocketAddr>().is_err() {
+                return Err(ProxyError::Config(format!(
+                    "cache.peer_mesh_listen {addr:?} must be a valid host:port socket address"
                 )));
             }
         }
@@ -5085,7 +5528,10 @@ impl CacheToml {
                 max_bytes: self.l2_max_bytes,
                 compression: self.l2_compression,
                 compression_min_bytes: self.l2_compression_min_bytes,
+                adaptive_zstd_min_bytes: self.l2_adaptive_zstd_min_bytes,
                 zstd_level: self.l2_zstd_level,
+                admission_policy: self.admission_policy,
+                admission_sketch_counters: self.admission_sketch_counters,
                 shed_batch: self.l2_shed_batch,
                 shed_pause: Duration::from_micros(self.l2_shed_pause_us),
                 evict_headroom_pct: self.l2_evict_headroom_pct,
@@ -5123,6 +5569,10 @@ impl CacheToml {
             },
             single_flight: self.single_flight,
             single_flight_wait: Duration::from_millis(self.single_flight_wait_ms),
+            peer_mesh_enabled: self.peer_mesh_enabled,
+            peer_mesh_listen: self.peer_mesh_listen.clone(),
+            peer_mesh_peers: self.peer_mesh_peers.clone(),
+            peer_mesh_replication_factor: self.peer_mesh_replication_factor,
             ..Default::default()
         }
     }
@@ -5165,7 +5615,16 @@ impl Default for CacheToml {
             l2_max_bytes: 256 * 1024 * 1024,
             l2_compression: CacheCompression::None,
             l2_compression_min_bytes: 4096,
+            l2_adaptive_zstd_min_bytes: 32_768,
             l2_zstd_level: 3,
+            admission_policy: CacheAdmissionPolicy::Always,
+            admission_sketch_counters: 65_536,
+            warm_queries: Vec::new(),
+            warm_database: None,
+            peer_mesh_enabled: false,
+            peer_mesh_listen: None,
+            peer_mesh_peers: Vec::new(),
+            peer_mesh_replication_factor: 1,
             semantic_enabled: false,
             semantic_match: SemanticMatch::Verbatim,
             semantic_similarity_threshold: 1.0,
@@ -7012,6 +7471,9 @@ impl Default for ProxyConfig {
             admin: AdminToml::default(),
             switchover: SwitchoverToml::default(),
             batch: BatchToml::default(),
+            tr: TrConfig::default(),
+            fleet: FleetConfig::default(),
+            sharding: ShardingConfig::default(),
         }
     }
 }
@@ -7918,6 +8380,8 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "nodes.tags",
     "nodes.tls_sni",
     "nodes.multi_writer",
+    "nodes.priority",
+    "topology.heliosdb_endpoints",
     "load_balancer.write_strategy",
     "schema_routing.tables.name",
     "schema_routing.tables.workload",
@@ -7946,6 +8410,10 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "agent_contracts.max_rows",
     "agent_contracts.allow_branch_tools",
     "cache.dependency_resolution",
+    "cache.warm_queries",
+    "cache.warm_database",
+    "cache.peer_mesh_listen",
+    "cache.peer_mesh_peers",
     "cache.tables.name",
     "cache.tables.ttl_secs",
     "cache.tables.exclude",
@@ -8011,6 +8479,30 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "circuit_breaker.nodes.half_open_max_probes",
     "analytics.slow_query.threshold_ms",
     "analytics.slow_query.log_file",
+    "fleet.node_id",
+    "fleet.peers",
+    "fleet.secret",
+    "fleet.secret_file",
+    "sharding.two_phase_journal_dir",
+    "sharding.shards.id",
+    "sharding.shards.primary",
+    "sharding.shards.replicas",
+    "sharding.shards.slot_ranges",
+    "sharding.shards.list_values",
+    "sharding.shards.range_bounds",
+    "sharding.shards.region",
+    "sharding.shards.tenants",
+    "sharding.shards.schemas",
+    "sharding.shards.authority_epoch",
+    "sharding.tables.name",
+    "sharding.tables.class",
+    "sharding.tables.key_columns",
+    "sharding.tables.key_columns.name",
+    "sharding.tables.key_columns.family",
+    "sharding.tables.function",
+    "sharding.tables.keyless_write",
+    "sharding.tables.colocation_group",
+    "sharding.tables.residency_column",
 ];
 
 /// Every dotted key path `ProxyConfig` knows, taken from a serialised default
@@ -8440,6 +8932,7 @@ impl ProxyConfig {
             tags: Vec::new(),
             tls_sni: None,
             multi_writer,
+            priority: None,
             addr_cache: OnceLock::new(),
         });
 
@@ -8597,7 +9090,10 @@ impl ProxyConfig {
                 )));
             }
         }
-        if self.topology.provider != TopologyProviderKind::Static {
+        if matches!(
+            self.topology.provider,
+            TopologyProviderKind::Postgres | TopologyProviderKind::Patroni
+        ) {
             #[cfg(not(feature = "postgres-topology"))]
             {
                 return Err(ProxyError::Config(format!(
@@ -8607,6 +9103,62 @@ impl ProxyConfig {
                     self.topology.provider
                 )));
             }
+        }
+        if self.topology.provider == TopologyProviderKind::Heliosdb {
+            #[cfg(not(feature = "heliosdb-topology"))]
+            {
+                return Err(ProxyError::Config(format!(
+                    "topology.provider = {:?} requires the `heliosdb-topology` cargo \
+                     feature; rebuild with --features heliosdb-topology or set \
+                     topology.provider = \"static\"",
+                    self.topology.provider
+                )));
+            }
+            #[cfg(feature = "heliosdb-topology")]
+            {
+                for ep in &self.topology.heliosdb_endpoints {
+                    if !(ep.starts_with("http://") || ep.starts_with("https://")) {
+                        return Err(ProxyError::Config(format!(
+                            "topology.heliosdb_endpoints: {ep:?} must be an http:// or https:// URL"
+                        )));
+                    }
+                }
+                if self.topology.heliosdb_endpoints.is_empty() && self.nodes.is_empty() {
+                    return Err(ProxyError::Config(
+                        "topology.provider = \"heliosdb\" requires topology.heliosdb_endpoints or at least one [[nodes]] entry"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        if self.tr.restore_cursors && self.tr.max_cursors_per_session == 0 {
+            return Err(ProxyError::Config(
+                "tr.max_cursors_per_session must be >= 1 when tr.restore_cursors = true"
+                    .to_string(),
+            ));
+        }
+        if self.fleet.enabled {
+            if self.fleet.resolved_secret().is_none() {
+                return Err(ProxyError::Config(
+                    "fleet.enabled = true requires a non-empty fleet.secret or readable fleet.secret_file"
+                        .to_string(),
+                ));
+            }
+            if self.fleet.fanout_timeout_ms == 0 {
+                return Err(ProxyError::Config(
+                    "fleet.fanout_timeout_ms must be >= 1 when fleet.enabled = true".to_string(),
+                ));
+            }
+            for peer in &self.fleet.peers {
+                if !(peer.starts_with("http://") || peer.starts_with("https://")) {
+                    return Err(ProxyError::Config(format!(
+                        "fleet.peers: {peer:?} must start with http:// or https://"
+                    )));
+                }
+            }
+        }
+        if self.sharding.enabled {
+            self.sharding.validate()?;
         }
         if self.topology.provider == TopologyProviderKind::Patroni {
             if self.topology.patroni_endpoints.is_empty() {
@@ -9951,6 +10503,36 @@ impl ProxyConfig {
             .find(|n| n.role == NodeRole::Primary && n.enabled)
     }
 
+    /// Canonical SHA-256 fingerprint of this config for fleet drift detection
+    /// (`GET /config`, `GET /api/fleet/status`, `heliosdb-proxy cluster drift`).
+    /// Normalizes per-instance bind addresses, fleet node identity/peer list,
+    /// and secret material so healthy identical fleet peers compute the same
+    /// hash without leaking secrets.
+    pub fn canonical_sha256(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        let mut norm = self.clone();
+        norm.listen_address.clear();
+        norm.admin_address.clear();
+        norm.admin_token = None;
+        norm.fleet.node_id = None;
+        norm.fleet.peers.clear();
+        norm.fleet.secret = None;
+        norm.fleet.secret_file = None;
+        norm.lag_routing.causal_token_secret = None;
+        norm.health.password = None;
+        norm.topology.password = None;
+        let encoded = toml::to_string(&norm).unwrap_or_default();
+        let digest = Sha256::digest(encoded.as_bytes());
+        let mut out = String::with_capacity(64);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for &b in &digest {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
+        }
+        out
+    }
+
     /// Get standby nodes
     pub fn standby_nodes(&self) -> Vec<&NodeConfig> {
         self.nodes
@@ -10352,6 +10934,10 @@ pub struct NodeConfig {
     /// (set automatically for `role = "multi_writer" | "coordinator" | "router"`).
     #[serde(default)]
     pub multi_writer: bool,
+    /// Optional failover promotion priority override (`[auto_promote]`):
+    /// higher values are preferred among eligible standbys within `max_lag_bytes`.
+    #[serde(default)]
+    pub priority: Option<i32>,
     /// Lazily-computed `"host:port"` string, cached so the hot query path
     /// (looked up several times per read query — health, circuit-breaker,
     /// lag, and the winning node) doesn't `format!()` a fresh `String` on
@@ -10400,6 +10986,8 @@ struct NodeConfigWire {
     tls_sni: Option<String>,
     #[serde(default)]
     multi_writer: bool,
+    #[serde(default)]
+    priority: Option<i32>,
 }
 
 impl<'de> Deserialize<'de> for NodeConfig {
@@ -10427,6 +11015,7 @@ impl<'de> Deserialize<'de> for NodeConfig {
             tags: wire.tags,
             tls_sni: wire.tls_sni,
             multi_writer: wire.multi_writer || inferred_multi_writer,
+            priority: wire.priority,
             addr_cache: OnceLock::new(),
         })
     }
@@ -10474,6 +11063,7 @@ impl Default for NodeConfig {
             tags: Vec::new(),
             tls_sni: None,
             multi_writer: false,
+            priority: None,
             addr_cache: OnceLock::new(),
         }
     }
@@ -13391,6 +13981,7 @@ exclude = true
             CacheCompression::None,
             CacheCompression::Lz4,
             CacheCompression::Zstd,
+            CacheCompression::Adaptive,
         ] {
             let (config, ignored) = deserialize_reporting_ignored_paths(&format!(
                 "[cache]\nl2_compression = \"{}\"\n{node}",
@@ -13400,6 +13991,22 @@ exclude = true
             assert!(ignored.is_empty(), "{ignored:?}");
             assert_eq!(config.cache.l2_compression, want);
         }
+        // Adaptive requires l2_adaptive_zstd_min_bytes >= l2_compression_min_bytes,
+        // and TinyLFU + warming + peer_mesh keys round-trip with no ignored keys.
+        let (p8_cfg, p8_ignored) = deserialize_reporting_ignored_paths(&format!(
+            "[cache]\nl2_compression = \"adaptive\"\nl2_compression_min_bytes = 2048\n\
+             l2_adaptive_zstd_min_bytes = 16384\nadmission_policy = \"tinylfu\"\n\
+             admission_sketch_counters = 32768\nwarm_queries = [\"SELECT 1\"]\n\
+             warm_database = \"app\"\npeer_mesh_enabled = true\n\
+             peer_mesh_listen = \"127.0.0.1:19200\"\npeer_mesh_peers = [\"127.0.0.1:19201\"]\n\
+             peer_mesh_replication_factor = 2\n{node}"
+        ))
+        .unwrap();
+        assert!(p8_ignored.is_empty(), "{p8_ignored:?}");
+        assert_eq!(p8_cfg.cache.l2_compression, CacheCompression::Adaptive);
+        assert_eq!(p8_cfg.cache.admission_policy, CacheAdmissionPolicy::Tinylfu);
+        assert!(p8_cfg.cache.peer_mesh_enabled);
+        p8_cfg.validate().unwrap();
         for bad in ["gzip", "LZ4", ""] {
             let err = deserialize_reporting_ignored_paths(&format!(
                 "[cache]\nl2_compression = \"{bad}\"\n{node}"
@@ -15451,6 +16058,9 @@ exclude = true
         full.health.password = Some("p".into());
         full.health.database = Some("d".into());
         full.topology.password = Some("tp".into());
+        full.topology
+            .heliosdb_endpoints
+            .push("http://127.0.0.1:8080".into());
         full.auth.auth_file = Some("users.txt".into());
         full.auto_promote.promote_url = Some("http://localhost:8008/promote".into());
         full.plugins.trust_root = Some("/etc/helios/keys".into());
@@ -15458,6 +16068,7 @@ exclude = true
         let mut node = NodeConfig::new("db", 5432);
         node.role = NodeRole::Primary;
         node.name = Some("n1".into());
+        node.priority = Some(10);
         node.tags.push("vector".into());
         full.nodes.push(node);
         full.schema_routing.discovery_user = Some("disc".into());
@@ -15497,6 +16108,39 @@ exclude = true
                 allow_branch_tools: true,
             });
         full.cache.dependency_resolution = Some(DependencyResolution::Catalog);
+        full.cache.warm_queries.push("SELECT 1".into());
+        full.fleet.node_id = Some("proxy-1".into());
+        full.fleet.peers.push("http://127.0.0.1:9091".into());
+        full.fleet.secret = Some("s".into());
+        full.fleet.secret_file = Some("/etc/helios/fleet.key".into());
+        full.sharding.two_phase_journal_dir = Some("/var/lib/helios/2pc".into());
+        full.sharding.shards.push(ShardGroupConfig {
+            id: "s0".into(),
+            primary: "127.0.0.1:5432".into(),
+            replicas: vec!["127.0.0.1:5433".into()],
+            slot_ranges: vec![(0, 16383)],
+            list_values: vec!["free".into()],
+            range_bounds: Some(("a".into(), "z".into())),
+            region: Some("us-east".into()),
+            tenants: vec!["acme".into()],
+            schemas: vec!["public".into()],
+            authority_epoch: 1,
+        });
+        full.sharding.tables.push(ShardedTableConfig {
+            name: "orders".into(),
+            class: TableShardClass::Sharded,
+            key_columns: vec![ShardKeyColumn {
+                name: "id".into(),
+                family: KeyFamily::Integer,
+            }],
+            function: Some(ShardFunction::HdbSlotV1),
+            keyless_write: Some(KeylessWritePolicy::Refuse),
+            colocation_group: Some("core".into()),
+            residency_column: Some("region".into()),
+        });
+        full.cache.warm_database = Some("postgres".into());
+        full.cache.peer_mesh_listen = Some("127.0.0.1:19100".into());
+        full.cache.peer_mesh_peers.push("127.0.0.1:19101".into());
         full.cache.tables.push(CacheTableToml {
             name: "orders".into(),
             ttl_secs: Some(60),

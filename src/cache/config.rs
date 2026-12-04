@@ -59,6 +59,18 @@ pub struct CacheConfig {
     /// Maximum wait duration for followers of an active single-flight miss
     /// (`[cache] single_flight_wait_ms`). Default `250 ms`.
     pub single_flight_wait: Duration,
+
+    /// Opt-in peer L2 mesh via `distribcache` (`PX-W09`).
+    pub peer_mesh_enabled: bool,
+
+    /// Optional local TCP address to serve `distribcache` peer requests.
+    pub peer_mesh_listen: Option<String>,
+
+    /// Peer TCP addresses (`host:port`) for `distribcache` replication/invalidation.
+    pub peer_mesh_peers: Vec<String>,
+
+    /// Replication factor across `peer_mesh_peers` (`>= 1`).
+    pub peer_mesh_replication_factor: u32,
 }
 
 impl Default for CacheConfig {
@@ -78,6 +90,10 @@ impl Default for CacheConfig {
             heatmap: super::heatmap::HeatmapConfig::default(),
             single_flight: false,
             single_flight_wait: Duration::from_millis(250),
+            peer_mesh_enabled: false,
+            peer_mesh_listen: None,
+            peer_mesh_peers: Vec::new(),
+            peer_mesh_replication_factor: 1,
         }
     }
 }
@@ -163,8 +179,10 @@ impl CacheConfig {
             return Err("L2 cache max_bytes cannot be 0 when enabled".to_string());
         }
 
-        if self.l2.compression == crate::config::CacheCompression::Zstd
-            && !crate::config::CACHE_ZSTD_LEVELS.contains(&self.l2.zstd_level)
+        if matches!(
+            self.l2.compression,
+            crate::config::CacheCompression::Zstd | crate::config::CacheCompression::Adaptive
+        ) && !crate::config::CACHE_ZSTD_LEVELS.contains(&self.l2.zstd_level)
         {
             return Err(format!(
                 "L2 zstd_level must be in {}..={}",
@@ -283,8 +301,18 @@ pub struct L2Config {
     /// Smallest payload `compression` applies to, in bytes. Default 4096.
     pub compression_min_bytes: usize,
 
-    /// zstd level of `compression = Zstd` (1..=19). Default 3.
+    /// Threshold (bytes) where `compression = Adaptive` switches from LZ4 to
+    /// zstd. Default 32768.
+    pub adaptive_zstd_min_bytes: usize,
+
+    /// zstd level of `compression = Zstd` / `Adaptive` (1..=19). Default 3.
     pub zstd_level: i32,
+
+    /// L2 admission filter (`Always` default, or `Tinylfu`).
+    pub admission_policy: crate::config::CacheAdmissionPolicy,
+
+    /// Total 4-bit counter slots across TinyLFU's 4 hash rows. Default 65536.
+    pub admission_sketch_counters: usize,
 
     /// Time-to-live for cached entries
     pub ttl: Duration,
@@ -321,7 +349,10 @@ impl Default for L2Config {
             max_bytes: 256 * 1024 * 1024,
             compression: crate::config::CacheCompression::None,
             compression_min_bytes: 4096,
+            adaptive_zstd_min_bytes: 32_768,
             zstd_level: 3,
+            admission_policy: crate::config::CacheAdmissionPolicy::Always,
+            admission_sketch_counters: 65_536,
             ttl: Duration::from_secs(300),
             normalize_queries: true,
             storage: StorageBackend::Memory,

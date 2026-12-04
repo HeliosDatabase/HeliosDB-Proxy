@@ -85,6 +85,10 @@ enum Command {
     },
     /// Validate a proxy.toml configuration offline (HBA, auth files, TLS PEM + expiry, WASM plugin signatures).
     Check(CheckArgs),
+    /// Coordinate a fleet of HeliosProxy instances via admin APIs (`PX-H02`).
+    Cluster(heliosdb_proxy::cluster_cli::ClusterArgs),
+    /// Create, inspect, simulate and manage sharding topologies (`PX-W09`).
+    Shard(Box<heliosdb_proxy::shard_cli::ShardArgs>),
 }
 
 #[derive(Args, Debug)]
@@ -163,6 +167,20 @@ async fn main() -> Result<()> {
         }
         Some(Command::Check(args)) => {
             let exit_code = run_check_command(args, cli.config.as_deref());
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            return Ok(());
+        }
+        Some(Command::Cluster(args)) => {
+            let exit_code = heliosdb_proxy::cluster_cli::run_cli(args).await;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            return Ok(());
+        }
+        Some(Command::Shard(args)) => {
+            let exit_code = heliosdb_proxy::shard_cli::run_cli(*args).await;
             if exit_code != 0 {
                 std::process::exit(exit_code);
             }

@@ -601,6 +601,32 @@ pub enum RetryBehavior {
     Count(u32),
 }
 
+impl HintParser {
+    /// Fast SIMD check whether `query` contains any `helios:` hint marker.
+    #[inline]
+    pub fn has_hint_marker(query: &str) -> bool {
+        static FAST_MARKER_FINDER: Lazy<memchr::memmem::Finder<'static>> =
+            Lazy::new(|| memchr::memmem::Finder::new(HINT_MARKER.as_bytes()));
+        FAST_MARKER_FINDER.find(query.as_bytes()).is_some()
+    }
+
+    /// Extract the last non-empty `/*helios:resume_token=...*/` value from SQL
+    /// comments outside literals and quoted identifiers, borrowing from `query`.
+    pub fn extract_resume_token<'a>(&self, query: &'a str) -> Option<&'a str> {
+        let mut found = None;
+        for span in hint_spans(query) {
+            for kv in KV_REGEX.captures_iter(span.body) {
+                let key = kv.get(1).map(|m| m.as_str()).unwrap_or("");
+                let value = kv.get(2).map(|m| m.as_str()).unwrap_or("");
+                if !value.is_empty() && key.eq_ignore_ascii_case("resume_token") {
+                    found = Some(value);
+                }
+            }
+        }
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,5 +1099,20 @@ mod tests {
         let hints2 = parser.parse(multi);
         assert_eq!(hints2.min_lsn, Some(0xFF));
         assert_eq!(hints2.route, Some(RouteTarget::Standby));
+    }
+
+    #[test]
+    fn resume_token_hint_parses_last_non_empty_token() {
+        let parser = HintParser::new();
+        let query = "/*helios:resume_token=ht1.payload.sig*/ SELECT * FROM items";
+        assert_eq!(parser.extract_resume_token(query), Some("ht1.payload.sig"));
+        assert_eq!(parser.strip(query), "SELECT * FROM items");
+
+        let empty = "/*helios:resume_token=*/ SELECT 1";
+        assert_eq!(parser.extract_resume_token(empty), None);
+
+        let multi =
+            "/*helios:resume_token=ht1.first.sig*/ SELECT /*helios:resume_token=ht1.second.sig*/ 1";
+        assert_eq!(parser.extract_resume_token(multi), Some("ht1.second.sig"));
     }
 }

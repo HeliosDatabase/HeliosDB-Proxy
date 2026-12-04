@@ -753,8 +753,7 @@ impl ProxyServer {
     }
 }
 
-#[cfg(test)]
-pub(in crate::server) fn prove_show_all_for_test(
+pub(crate) fn prove_show_all_namespace(
     reply: &[u8],
     startup: &[u8; 32],
     node: &str,
@@ -774,6 +773,15 @@ pub(in crate::server) fn prove_show_all_for_test(
         return None;
     }
     proof.namespace(reply, startup, node)
+}
+
+#[cfg(test)]
+pub(in crate::server) fn prove_show_all_for_test(
+    reply: &[u8],
+    startup: &[u8; 32],
+    node: &str,
+) -> Option<[u8; 32]> {
+    prove_show_all_namespace(reply, startup, node)
 }
 
 #[cfg(test)]

@@ -382,6 +382,9 @@ struct Queue {
     hold_since: Option<std::time::Instant>,
 }
 
+/// Shorthand alias used by the sharding range-handover gate (`PX-W09` `S4`).
+pub type SwitchoverGate = SwitchoverBuffer;
+
 /// Switchover hold gate and query buffer.
 pub struct SwitchoverBuffer {
     /// Configuration

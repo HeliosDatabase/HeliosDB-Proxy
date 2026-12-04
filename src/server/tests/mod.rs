@@ -321,6 +321,9 @@ fn make_test_session_mode(tr_mode: crate::config::TrMode) -> Arc<ClientSession> 
         startup_serializable: std::sync::atomic::AtomicBool::new(false),
         startup_snapshot_sensitive: std::sync::atomic::AtomicBool::new(false),
         database_switched: std::sync::atomic::AtomicBool::new(false),
+        shard_override: parking_lot::Mutex::new(None),
+        pending_sharded_copy: parking_lot::Mutex::new(None),
+        sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
         #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
         response_error_code: std::sync::atomic::AtomicU64::new(0),
         #[cfg(feature = "query-analytics")]
@@ -583,6 +586,12 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
             &crate::metrics_hist::default_latency_buckets_ms(),
         )),
         promoter: Arc::new(parking_lot::Mutex::new(Default::default())),
+        upgrade_orchestrator: Arc::new(crate::upgrade_orchestrator::UpgradeOrchestrator::new(
+            Arc::new(crate::switchover_buffer::SwitchoverBuffer::new(
+                Default::default(),
+            )),
+            super::build_replay_backend_template(&ProxyConfig::default()),
+        )),
         topology_poller: TopologyPoller::Static,
         lb_state: LoadBalancerState {
             rr_counter: AtomicU64::new(0),
@@ -637,6 +646,10 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         heliosdb_backend: std::sync::atomic::AtomicBool::new(false),
         #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
         cache_deps: None,
+        fleet: Arc::new(crate::fleet::FleetCoordinator::new(Arc::new(
+            ProxyConfig::default(),
+        ))),
+        sharding: None,
     });
 
     let mut params = HashMap::new();

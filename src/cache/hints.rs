@@ -206,6 +206,12 @@ const FLAG_WORDS: &[&str] = &[
 static HINT_MARKER: Lazy<memchr::memmem::Finder<'static>> =
     Lazy::new(|| memchr::memmem::Finder::new(b"helios:"));
 
+/// Fast SIMD pre-check: `true` iff `sql` contains a `helios:` hint marker.
+#[inline]
+pub(super) fn may_have_hints(sql: &str) -> bool {
+    HINT_MARKER.find(sql.as_bytes()).is_some()
+}
+
 /// Parse cache hints from a SQL query.
 ///
 /// Each `helios:` comment outside quotes is split on `,`: a `key=value`

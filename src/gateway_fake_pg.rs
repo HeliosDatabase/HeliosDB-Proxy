@@ -339,10 +339,8 @@ where
                 }
                 ext_reply.extend_from_slice(&frame(b'2', &[]));
             }
-            b'D' => {
-                if body.first().copied() == Some(b'S') {
-                    ext_reply.extend_from_slice(&frame(b't', &0u16.to_be_bytes()));
-                }
+            b'D' if body.first().copied() == Some(b'S') => {
+                ext_reply.extend_from_slice(&frame(b't', &0u16.to_be_bytes()));
             }
             b'E' => {
                 let FakeResponse::Rows {
@@ -355,11 +353,9 @@ where
             b'C' => {
                 ext_reply.extend_from_slice(&frame(b'3', &[]));
             }
-            b'H' => {
-                if !ext_reply.is_empty() {
-                    stream.write_all(&ext_reply).await?;
-                    ext_reply.clear();
-                }
+            b'H' if !ext_reply.is_empty() => {
+                stream.write_all(&ext_reply).await?;
+                ext_reply.clear();
             }
             b'S' => {
                 ext_reply.extend_from_slice(&frame(b'Z', b"I"));

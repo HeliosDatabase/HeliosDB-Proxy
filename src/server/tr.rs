@@ -365,10 +365,43 @@ pub(super) struct TrSession {
     /// cursors, SQL prepared statements, LISTEN, advisory locks): a re-home
     /// that cannot recreate it is refused (see `session_bound`).
     pub(super) bound: super::session_bound::Bound,
+    /// Config policy (`[tr]`) controlling selective restoration of unpopulated
+    /// temporary tables and non-volatile `WITH HOLD` cursors (`PX-S01`).
+    pub(super) restore_temp_tables: bool,
+    pub(super) restore_cursors: bool,
+    pub(super) max_cursors_per_session: usize,
+    /// Tracked schema-only temp tables: `(lower_name, ddl, pending_in_tx)`.
+    pub(super) temp_tables: Vec<(String, String, bool)>,
+    pub(super) temp_seen_restorable: bool,
+    pub(super) temp_has_data: bool,
+    pub(super) temp_unrestorable: bool,
+    /// Tracked read-only non-volatile `WITH HOLD` cursors: `(state, pending_in_tx)`.
+    pub(super) held_cursors: Vec<(crate::cursor_restore::CursorState, bool)>,
+    pub(super) cursor_seen_restorable: bool,
+    pub(super) cursor_unrestorable: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct SessionObjTok {
+    ident: String,
+    quoted: bool,
+    start: usize,
+    end: usize,
+}
+
+impl SessionObjTok {
+    fn eq_ci(&self, kw: &str) -> bool {
+        !self.quoted && self.ident.eq_ignore_ascii_case(kw)
+    }
 }
 
 impl TrSession {
+    #[cfg(test)]
     pub(super) fn new(mode: TrMode) -> Self {
+        Self::with_tr_config(mode, &crate::config::TrConfig::default())
+    }
+
+    pub(super) fn with_tr_config(mode: TrMode, cfg: &crate::config::TrConfig) -> Self {
         Self {
             record_tx: matches!(mode, TrMode::Select | TrMode::Transaction),
             track_gucs: mode != TrMode::None,
@@ -395,6 +428,16 @@ impl TrSession {
             skip_settings: false,
             copy_query: None,
             bound: super::session_bound::Bound::default(),
+            restore_temp_tables: cfg.restore_temp_tables,
+            restore_cursors: cfg.restore_cursors,
+            max_cursors_per_session: cfg.max_cursors_per_session,
+            temp_tables: Vec::new(),
+            temp_seen_restorable: false,
+            temp_has_data: false,
+            temp_unrestorable: false,
+            held_cursors: Vec::new(),
+            cursor_seen_restorable: false,
+            cursor_unrestorable: false,
         }
     }
 }
@@ -2110,9 +2153,25 @@ impl ProxyServer {
     /// the client silently. Refuse the failover instead (surfaces as `08006`
     /// "session state could not be restored").
     pub(super) fn tr_restore_preflight(tr: &TrSession, replays_transaction: bool) -> Result<()> {
-        // Tracked settings are restored here; everything else must not be
-        // left behind.
-        let bound = tr.bound.blocking(replays_transaction, true);
+        // Tracked settings — plus, when configured and proven safe, schema-only
+        // temporary tables and read-only non-volatile WITH HOLD cursors — are
+        // restored here; everything else must not be left behind.
+        let mut bound = tr.bound.blocking(replays_transaction, true);
+        if (bound & super::session_bound::TEMP_OBJECTS) != 0
+            && tr.restore_temp_tables
+            && !tr.temp_has_data
+            && !tr.temp_unrestorable
+            && tr.temp_seen_restorable
+        {
+            bound &= !super::session_bound::TEMP_OBJECTS;
+        }
+        if (bound & super::session_bound::HELD_CURSOR) != 0
+            && tr.restore_cursors
+            && !tr.cursor_unrestorable
+            && tr.cursor_seen_restorable
+        {
+            bound &= !super::session_bound::HELD_CURSOR;
+        }
         if bound != 0 {
             return Err(ProxyError::Protocol(format!(
                 "the session held {} on the failed backend, which a replacement backend \
@@ -2137,6 +2196,632 @@ impl ProxyServer {
             ));
         }
         Ok(())
+    }
+
+    /// Volatile-function recognizer available regardless of cache features.
+    pub(super) fn tr_volatile_scan(state: &ServerState) -> &crate::sql_text::VolatileScan {
+        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+        {
+            &state.volatile_scan
+        }
+        #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+        {
+            let _ = state;
+            crate::sql_text::VolatileScan::builtin()
+        }
+    }
+
+    /// Generate backend DDL / cursor statements to restore session-bound
+    /// schema-only temp tables and held cursors before optional transaction
+    /// replay (`PX-S01`).
+    pub(super) fn tr_session_object_restore_statements(
+        tr: &TrSession,
+        replays_transaction: bool,
+    ) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        if tr.restore_temp_tables && !tr.temp_has_data && !tr.temp_unrestorable {
+            for (_, ddl, pending) in &tr.temp_tables {
+                if !(*pending && replays_transaction) {
+                    out.push(ddl.clone());
+                }
+            }
+        }
+        if tr.restore_cursors && !tr.cursor_unrestorable {
+            for (cursor, pending) in &tr.held_cursors {
+                if !(*pending && replays_transaction) {
+                    out.extend(crate::cursor_restore::restore_statements(
+                        cursor,
+                        replays_transaction && *pending,
+                    )?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Update tracked schema-only temp tables and `WITH HOLD` cursors after a
+    /// delivered client query/batch (`PX-S01`).
+    pub(super) fn tr_note_session_objects(
+        tr: &mut TrSession,
+        sql: &str,
+        volatile: &crate::sql_text::VolatileScan,
+        status_before: u8,
+        status_after: u8,
+        failed: bool,
+    ) {
+        if !tr.restore_temp_tables && !tr.restore_cursors {
+            return;
+        }
+        let in_tx = status_before != b'I' || status_after != b'I';
+        if failed {
+            if crate::protocol::contains_ci(sql, "temp")
+                || Self::sql_targets_any_temp(sql, &tr.temp_tables)
+            {
+                tr.temp_unrestorable = true;
+            }
+            if crate::protocol::contains_ci(sql, "hold")
+                || crate::protocol::contains_ci(sql, "fetch")
+                || crate::protocol::contains_ci(sql, "move")
+                || crate::protocol::contains_ci(sql, "close")
+            {
+                tr.cursor_unrestorable = true;
+            }
+            if status_before != b'I' && status_after == b'I' {
+                tr.temp_tables.retain(|(_, _, p)| !*p);
+                tr.held_cursors.retain(|(_, p)| !*p);
+            }
+            return;
+        }
+
+        let statements = match crate::replay_sql::split_statements(sql) {
+            Ok(v) => v,
+            Err(_) => {
+                if !tr.temp_tables.is_empty() || crate::protocol::contains_ci(sql, "temp") {
+                    tr.temp_unrestorable = true;
+                }
+                if !tr.held_cursors.is_empty() || crate::protocol::contains_ci(sql, "hold") {
+                    tr.cursor_unrestorable = true;
+                }
+                return;
+            }
+        };
+
+        for stmt in statements {
+            let trimmed = stmt.trim().trim_end_matches(';').trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            Self::tr_note_one_session_stmt(tr, trimmed, volatile, in_tx);
+        }
+
+        if status_after == b'I' {
+            for (_, _, pending) in &mut tr.temp_tables {
+                *pending = false;
+            }
+            for (_, pending) in &mut tr.held_cursors {
+                *pending = false;
+            }
+        }
+    }
+
+    fn tr_note_one_session_stmt(
+        tr: &mut TrSession,
+        stmt: &str,
+        volatile: &crate::sql_text::VolatileScan,
+        in_tx: bool,
+    ) {
+        let base = stmt.as_ptr() as usize;
+        let mut toks: Vec<SessionObjTok> = Vec::new();
+        let _ = crate::replay_sql::words(stmt, |w| {
+            let unquoted = if w.quoted {
+                w.text
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(w.text)
+                    .replace("\"\"", "\"")
+            } else {
+                w.text.to_ascii_lowercase()
+            };
+            let start = w.text.as_ptr() as usize - base;
+            toks.push(SessionObjTok {
+                ident: unquoted,
+                quoted: w.quoted,
+                start,
+                end: start + w.text.len(),
+            });
+            toks.len() < 256
+        });
+        if toks.is_empty() {
+            return;
+        }
+        let is_kw = |idx: usize, kw: &str| toks.get(idx).is_some_and(|t| t.eq_ci(kw));
+
+        if is_kw(0, "DISCARD") {
+            if is_kw(1, "ALL") && !in_tx {
+                tr.temp_tables.clear();
+                tr.temp_seen_restorable = false;
+                tr.temp_has_data = false;
+                tr.temp_unrestorable = false;
+                tr.held_cursors.clear();
+                tr.cursor_seen_restorable = false;
+                tr.cursor_unrestorable = false;
+            } else if (is_kw(1, "TEMP") || is_kw(1, "TEMPORARY")) && !in_tx {
+                tr.temp_tables.clear();
+                tr.temp_seen_restorable = false;
+                tr.temp_has_data = false;
+                tr.temp_unrestorable = false;
+            }
+            return;
+        }
+        if (is_kw(0, "ROLLBACK") && !is_kw(1, "TO")) || is_kw(0, "ABORT") {
+            tr.temp_tables.retain(|(_, _, p)| !*p);
+            tr.held_cursors.retain(|(_, p)| !*p);
+            return;
+        }
+
+        if tr.restore_temp_tables {
+            if is_kw(0, "CREATE") {
+                if let Some((is_temp, is_table, name, after_name_off)) =
+                    Self::parse_create_temp_header(&toks)
+                {
+                    if is_temp {
+                        if !is_table
+                            || Self::has_top_level_populate_or_commit(&stmt[after_name_off..])
+                        {
+                            tr.temp_has_data = true;
+                            tr.temp_unrestorable = true;
+                        } else {
+                            if let Some(slot) =
+                                tr.temp_tables.iter_mut().find(|(n, _, _)| n == &name)
+                            {
+                                slot.1 = stmt.to_string();
+                                slot.2 = in_tx;
+                            } else {
+                                tr.temp_tables.push((name, stmt.to_string(), in_tx));
+                            }
+                            tr.temp_seen_restorable = true;
+                        }
+                        return;
+                    }
+                }
+            }
+            if is_kw(0, "DROP") && is_kw(1, "TABLE") && !in_tx {
+                let mut i = 2;
+                if is_kw(i, "IF") && is_kw(i + 1, "EXISTS") {
+                    i += 2;
+                }
+                if is_kw(i, "pg_temp") && i + 1 < toks.len() {
+                    i += 1;
+                }
+                if let Some(tok) = toks.get(i) {
+                    tr.temp_tables.retain(|(n, _, _)| n != &tok.ident);
+                } else if !tr.temp_tables.is_empty() {
+                    tr.temp_unrestorable = true;
+                }
+                return;
+            }
+            if crate::server::session_bound::selects_into_temporary(stmt) {
+                tr.temp_has_data = true;
+                return;
+            }
+            if Self::sql_targets_any_temp(stmt, &tr.temp_tables) {
+                tr.temp_has_data = true;
+                return;
+            }
+        }
+
+        if tr.restore_cursors {
+            if is_kw(0, "CLOSE") && !in_tx {
+                if is_kw(1, "ALL") {
+                    tr.held_cursors.clear();
+                    tr.cursor_seen_restorable = false;
+                    tr.cursor_unrestorable = false;
+                } else if let Some(name) = toks.get(1) {
+                    tr.held_cursors
+                        .retain(|(c, _)| !c.name.eq_ignore_ascii_case(&name.ident));
+                }
+                return;
+            }
+            if is_kw(0, "DECLARE") {
+                Self::note_declare_cursor(tr, stmt, &toks, volatile, in_tx);
+                return;
+            }
+            if is_kw(0, "FETCH") || is_kw(0, "MOVE") {
+                Self::note_fetch_or_move(tr, stmt, &toks, is_kw(0, "MOVE"));
+            }
+        }
+    }
+
+    fn parse_create_temp_header(toks: &[SessionObjTok]) -> Option<(bool, bool, String, usize)> {
+        let mut i = 1;
+        if toks.get(i).is_some_and(|t| t.eq_ci("OR"))
+            && toks.get(i + 1).is_some_and(|t| t.eq_ci("REPLACE"))
+        {
+            i += 2;
+        }
+        if toks
+            .get(i)
+            .is_some_and(|t| t.eq_ci("LOCAL") || t.eq_ci("GLOBAL"))
+        {
+            i += 1;
+        }
+        let explicit_temp = toks
+            .get(i)
+            .is_some_and(|t| t.eq_ci("TEMP") || t.eq_ci("TEMPORARY"));
+        if explicit_temp {
+            i += 1;
+        }
+        let is_table = toks.get(i).is_some_and(|t| t.eq_ci("TABLE"));
+        if !is_table {
+            return if explicit_temp {
+                Some((
+                    true,
+                    false,
+                    String::new(),
+                    toks.get(i).map_or(0, |t| t.start),
+                ))
+            } else {
+                None
+            };
+        }
+        i += 1;
+        if toks.get(i).is_some_and(|t| t.eq_ci("IF"))
+            && toks.get(i + 1).is_some_and(|t| t.eq_ci("NOT"))
+            && toks.get(i + 2).is_some_and(|t| t.eq_ci("EXISTS"))
+        {
+            i += 3;
+        }
+        let schema_temp = toks.get(i).is_some_and(|t| {
+            let s = t.ident.as_str();
+            s == "pg_temp"
+                || (s.starts_with("pg_temp_") && s[8..].bytes().all(|b| b.is_ascii_digit()))
+        }) && toks.get(i + 1).is_some();
+        if schema_temp {
+            i += 1;
+        }
+        if !explicit_temp && !schema_temp {
+            return None;
+        }
+        let name_tok = toks.get(i)?;
+        Some((true, true, name_tok.ident.clone(), name_tok.end))
+    }
+
+    fn has_top_level_populate_or_commit(tail: &str) -> bool {
+        let mut depth = 0usize;
+        let bytes = tail.as_bytes();
+        let mut i = 0;
+        let mut saw_col_list = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\'' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            if i < bytes.len() && bytes[i] == b'\'' {
+                                i += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            if i < bytes.len() && bytes[i] == b'"' {
+                                i += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i += 2;
+                }
+                b'(' => {
+                    depth += 1;
+                    saw_col_list = true;
+                    i += 1;
+                }
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                b if depth == 0 && crate::replay_sql::ident_start(b) => {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() && crate::replay_sql::ident_cont(bytes[i]) {
+                        i += 1;
+                    }
+                    let word = &tail[start..i];
+                    if word.eq_ignore_ascii_case("AS")
+                        || word.eq_ignore_ascii_case("SELECT")
+                        || word.eq_ignore_ascii_case("VALUES")
+                        || word.eq_ignore_ascii_case("EXECUTE")
+                        || word.eq_ignore_ascii_case("ON")
+                    {
+                        return true;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        !saw_col_list
+    }
+
+    fn sql_targets_any_temp(sql: &str, temp_tables: &[(String, String, bool)]) -> bool {
+        if temp_tables.is_empty() {
+            return false;
+        }
+        let mut first_kw: Option<String> = None;
+        let mut expect_target = false;
+        let mut saw_with_dml = false;
+        let mut copy_from = false;
+        let mut hit = false;
+        let mut prev_pg_temp = false;
+        let _ = crate::replay_sql::words(sql, |w| {
+            let ident = if w.quoted {
+                w.text
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(w.text)
+                    .replace("\"\"", "\"")
+            } else {
+                w.text.to_ascii_lowercase()
+            };
+            if first_kw.is_none() {
+                first_kw = Some(ident.clone());
+                if !w.quoted && matches!(ident.as_str(), "update" | "copy" | "truncate") {
+                    expect_target = true;
+                }
+                return true;
+            }
+            if !w.quoted {
+                if matches!(ident.as_str(), "insert" | "update" | "delete" | "merge")
+                    && first_kw.as_deref() == Some("with")
+                {
+                    saw_with_dml = true;
+                }
+                if expect_target {
+                    if matches!(ident.as_str(), "only" | "table" | "into" | "from") {
+                        return true;
+                    }
+                } else if matches!(
+                    (first_kw.as_deref(), ident.as_str()),
+                    (Some("insert"), "into") | (Some("delete"), "from") | (Some("merge"), "into")
+                ) {
+                    expect_target = true;
+                    return true;
+                }
+                if first_kw.as_deref() == Some("copy") && ident == "from" {
+                    copy_from = true;
+                }
+                if ident == "pg_temp"
+                    || (ident.starts_with("pg_temp_")
+                        && ident[8..].bytes().all(|b| b.is_ascii_digit()))
+                {
+                    prev_pg_temp = true;
+                    return true;
+                }
+            }
+            let is_temp = temp_tables.iter().any(|(n, _, _)| n == &ident);
+            if expect_target {
+                if is_temp {
+                    hit = true;
+                    if first_kw.as_deref() != Some("copy") {
+                        return false;
+                    }
+                }
+                prev_pg_temp = false;
+                if !matches!(first_kw.as_deref(), Some("copy" | "truncate")) {
+                    expect_target = false;
+                }
+                return true;
+            }
+            if saw_with_dml && is_temp {
+                hit = true;
+                return false;
+            }
+            prev_pg_temp = false;
+            let _ = prev_pg_temp;
+            true
+        });
+        if first_kw.as_deref() == Some("copy") {
+            return hit && copy_from;
+        }
+        hit
+    }
+
+    fn note_declare_cursor(
+        tr: &mut TrSession,
+        stmt: &str,
+        toks: &[SessionObjTok],
+        volatile: &crate::sql_text::VolatileScan,
+        in_tx: bool,
+    ) {
+        let Some(name_tok) = toks.get(1) else {
+            return;
+        };
+        let mut cursor_idx = None;
+        let mut for_idx = None;
+        let mut has_with_hold = false;
+        let mut has_without_hold = false;
+        let mut scrollable = false;
+        for i in 2..toks.len() {
+            if toks[i].eq_ci("CURSOR") && cursor_idx.is_none() {
+                cursor_idx = Some(i);
+            }
+            if cursor_idx.is_none() && toks[i].eq_ci("SCROLL") {
+                let is_no_scroll = i > 0 && toks[i - 1].eq_ci("NO");
+                if !is_no_scroll {
+                    scrollable = true;
+                }
+            }
+            if let Some(ci) = cursor_idx {
+                if i > ci && toks[i].eq_ci("HOLD") {
+                    if toks[i - 1].eq_ci("WITHOUT") {
+                        has_without_hold = true;
+                    } else if toks[i - 1].eq_ci("WITH") {
+                        has_with_hold = true;
+                    }
+                }
+                if toks[i].eq_ci("FOR") {
+                    for_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        if !has_with_hold || has_without_hold {
+            return;
+        }
+        let Some(fi) = for_idx else {
+            tr.cursor_unrestorable = true;
+            return;
+        };
+        let query = stmt[toks[fi].end..].trim();
+        let existing = tr
+            .held_cursors
+            .iter()
+            .position(|(c, _)| c.name.eq_ignore_ascii_case(&name_tok.ident));
+        let at_cap = existing.is_none() && tr.held_cursors.len() >= tr.max_cursors_per_session;
+        if query.is_empty()
+            || query.contains('$')
+            || at_cap
+            || volatile.refuses(query)
+            || !crate::switchover_buffer::is_pure_readonly_single_statement(query)
+        {
+            tr.cursor_unrestorable = true;
+            return;
+        }
+        let st = crate::cursor_restore::CursorState {
+            name: name_tok.ident.clone(),
+            session_id: uuid::Uuid::nil(),
+            query: query.to_string(),
+            parameters: Vec::new(),
+            total_rows: None,
+            position: 0,
+            scrollable,
+            with_hold: true,
+            direction: if scrollable {
+                crate::cursor_restore::CursorDirection::Both
+            } else {
+                crate::cursor_restore::CursorDirection::Forward
+            },
+            fetch_size: 1,
+            created_at: chrono::Utc::now(),
+            last_fetch: None,
+            closed: false,
+        };
+        match existing {
+            Some(idx) => tr.held_cursors[idx] = (st, in_tx),
+            None => tr.held_cursors.push((st, in_tx)),
+        }
+        tr.cursor_seen_restorable = true;
+    }
+
+    fn note_fetch_or_move(tr: &mut TrSession, stmt: &str, toks: &[SessionObjTok], is_move: bool) {
+        if tr.held_cursors.is_empty() {
+            return;
+        }
+        let is_from_in = |i: usize| {
+            toks.get(i)
+                .is_some_and(|t| t.eq_ci("FROM") || t.eq_ci("IN"))
+        };
+        let gap_trimmed = |left_idx: usize, right_idx: usize| -> Option<&str> {
+            let l = toks.get(left_idx)?;
+            let r = toks.get(right_idx)?;
+            stmt.get(l.end..r.start).map(str::trim)
+        };
+        let mut absolute = false;
+        let delta: u64;
+        let name_idx: usize;
+
+        if toks.get(1).is_some_and(|t| t.eq_ci("NEXT")) {
+            if !gap_trimmed(0, 1).is_some_and(str::is_empty) {
+                tr.cursor_unrestorable = true;
+                return;
+            }
+            delta = 1;
+            name_idx = if is_from_in(2) { 3 } else { 2 };
+        } else if toks.get(1).is_some_and(|t| t.eq_ci("FORWARD")) {
+            let Some(gap) = gap_trimmed(1, 2) else {
+                tr.cursor_unrestorable = true;
+                return;
+            };
+            delta = if gap.is_empty() {
+                1
+            } else if let Ok(n) = gap.parse::<u64>() {
+                n
+            } else {
+                tr.cursor_unrestorable = true;
+                return;
+            };
+            name_idx = if is_from_in(2) { 3 } else { 2 };
+        } else if is_move && toks.get(1).is_some_and(|t| t.eq_ci("ABSOLUTE")) {
+            let Some(gap) = gap_trimmed(1, 2) else {
+                tr.cursor_unrestorable = true;
+                return;
+            };
+            let Ok(n) = gap.parse::<u64>() else {
+                tr.cursor_unrestorable = true;
+                return;
+            };
+            absolute = true;
+            delta = n;
+            name_idx = if is_from_in(2) { 3 } else { 2 };
+        } else {
+            // `FETCH [n] [FROM|IN] name`
+            let Some(gap) = gap_trimmed(0, 1) else {
+                tr.cursor_unrestorable = true;
+                return;
+            };
+            delta = if gap.is_empty() {
+                1
+            } else if let Ok(n) = gap.parse::<u64>() {
+                n
+            } else {
+                tr.cursor_unrestorable = true;
+                return;
+            };
+            name_idx = if is_from_in(1) { 2 } else { 1 };
+        }
+
+        let Some(name_tok) = toks.get(name_idx) else {
+            tr.cursor_unrestorable = true;
+            return;
+        };
+        if toks.len() > name_idx + 1 {
+            tr.cursor_unrestorable = true;
+            return;
+        }
+        let Some((cursor, _)) = tr
+            .held_cursors
+            .iter_mut()
+            .find(|(c, _)| c.name.eq_ignore_ascii_case(&name_tok.ident))
+        else {
+            tr.cursor_unrestorable = true;
+            return;
+        };
+        if absolute {
+            cursor.position = delta;
+        } else {
+            cursor.position = cursor.position.saturating_add(delta);
+        }
     }
 
     /// Append one tracked session `SET`, honouring the cap. The role and the
@@ -3112,6 +3797,10 @@ impl ProxyServer {
                 Ok(()) => {
                     let bc = conns.get_mut(&node).expect("just ensured");
                     Self::tr_restore_preflight(tr, replays_transaction)?;
+                    let extra_stmts =
+                        Self::tr_session_object_restore_statements(tr, replays_transaction)?;
+                    #[cfg(feature = "pool-modes")]
+                    let has_extra = !extra_stmts.is_empty();
                     #[cfg(feature = "pool-modes")]
                     let already_synced = !tr.gucs.is_empty()
                         && bc.applied_guc_digest
@@ -3128,13 +3817,19 @@ impl ProxyServer {
                     let mirrored = bc.gucs_synced.is_some();
                     let role = bc.gucs_role;
                     match tokio::time::timeout_at(deadline, async {
-                        if already_synced && !mirrored {
-                            return Ok(tr.gucs.len());
+                        let gucs_n = if already_synced && !mirrored {
+                            tr.gucs.len()
+                        } else {
+                            if mirrored {
+                                Self::tr_reset_mirrored(&mut bc.stream, role, wt, rt, mf).await?;
+                            }
+                            Self::tr_restore_session_state(&mut bc.stream, &tr.gucs, wt, rt, mf)
+                                .await?
+                        };
+                        for stmt in &extra_stmts {
+                            Self::tr_run_discard(&mut bc.stream, stmt, wt, rt, mf, None).await?;
                         }
-                        if mirrored {
-                            Self::tr_reset_mirrored(&mut bc.stream, role, wt, rt, mf).await?;
-                        }
-                        Self::tr_restore_session_state(&mut bc.stream, &tr.gucs, wt, rt, mf).await
+                        Ok(gucs_n)
                     })
                     .await
                     .unwrap_or_else(|_| Err(expired()))
@@ -3146,7 +3841,7 @@ impl ProxyServer {
                             bc.gucs_synced = None;
                             bc.gucs_role = false;
                             #[cfg(feature = "pool-modes")]
-                            if n > 0 {
+                            if n > 0 || has_extra {
                                 bc.dirty = true;
                             }
                             *session.current_node.write().await = Some(node.clone());
@@ -3996,6 +4691,8 @@ impl ProxyServer {
         tr.pending_tx_gucs.clear();
         tr.tx_savepoints.clear();
         tr.tx_gucs_unknown = false;
+        tr.temp_tables.retain(|(_, _, p)| !*p);
+        tr.held_cursors.retain(|(_, p)| !*p);
         // What the lost transaction made vanished with it (what survives a
         // rollback refused this re-home).
         tr.bound.transaction_lost();
@@ -4204,5 +4901,202 @@ mod tr_stage1b_tests {
             [wire(b'2', &[]), wire(b'C', b"SELECT 1\0"), wire(b'Z', b"I"),].concat()
         );
         backend_task.await.unwrap();
+    }
+
+    async fn read_simple_query(s: &mut TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut hdr = [0u8; 5];
+        s.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], b'Q');
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        s.read_exact(&mut body).await.unwrap();
+        String::from_utf8_lossy(&body[..body.len().saturating_sub(1)]).to_string()
+    }
+
+    #[tokio::test]
+    async fn px_s01_unpopulated_temp_table_restores_across_failover() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let repl_addr = listener.local_addr().unwrap().to_string();
+        let backend_task = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut len_buf = [0u8; 4];
+            s.read_exact(&mut len_buf).await.unwrap();
+            let startup_len = u32::from_be_bytes(len_buf) as usize;
+            let mut startup_body = vec![0u8; startup_len - 4];
+            s.read_exact(&mut startup_body).await.unwrap();
+            s.write_all(&[wire(b'R', &0u32.to_be_bytes()), wire(b'Z', b"I")].concat())
+                .await
+                .unwrap();
+
+            let q1 = read_simple_query(&mut s).await;
+            assert_eq!(q1, "CREATE TEMP TABLE tmp_items (id int)");
+            s.write_all(&[wire(b'C', b"CREATE TABLE\0"), wire(b'Z', b"I")].concat())
+                .await
+                .unwrap();
+
+            let q2 = read_simple_query(&mut s).await;
+            assert_eq!(q2, "SELECT 7");
+            s.write_all(&[wire(b'C', b"SELECT 1\0"), wire(b'Z', b"I")].concat())
+                .await
+                .unwrap();
+        });
+
+        let mut cfg = ProxyConfig::default();
+        cfg.add_node(&repl_addr, "primary").unwrap();
+        cfg.tr.restore_temp_tables = true;
+        let server = ProxyServer::new(cfg.clone()).unwrap();
+        let session = ClientSession::new_for_test();
+        let mut conns = ConnMap::default();
+        let mut current_node = Some("dead:5432".to_string());
+        let mut tr = TrSession::with_tr_config(TrMode::Select, &cfg.tr);
+        let registry = HashMap::new();
+
+        let ddl = "CREATE TEMP TABLE tmp_items (id int)";
+        tr.bound
+            .apply(super::session_bound::text_effect(ddl), b'I', b'I', false);
+        ProxyServer::tr_note_session_objects(
+            &mut tr,
+            ddl,
+            crate::sql_text::VolatileScan::builtin(),
+            b'I',
+            b'I',
+            false,
+        );
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let (accepted, connected) =
+            tokio::join!(client_listener.accept(), TcpStream::connect(client_addr));
+        let (client_sock, mut client_peer) = (accepted.unwrap().0, connected.unwrap());
+        let mut client = ClientStream::Plain(client_sock);
+
+        let q = Message::new(
+            MessageType::Query,
+            bytes::BytesMut::from(&b"SELECT 7\0"[..]),
+        );
+        let res = ProxyServer::tr_handle_fault(
+            TrRecovery {
+                client: &mut client,
+                conns: &mut conns,
+                current_node: &mut current_node,
+                tr: &mut tr,
+                cycle_node: None,
+                registry: &registry,
+                session: &session,
+                state: &server.state,
+                config: &cfg,
+            },
+            BackendFault {
+                node: "dead:5432".to_string(),
+                phase: FaultPhase::NotDelivered,
+                progress: ResponseProgress::default(),
+                kind: None,
+                error: "backend connection closed while the session was idle".to_string(),
+            },
+            InFlight::Simple(&q),
+        )
+        .await
+        .unwrap()
+        .expect("session continues via Reexecute after recreating empty temp table");
+
+        assert_eq!(res.0.as_deref(), Some(repl_addr.as_str()));
+        drop(client);
+        let mut received = Vec::new();
+        client_peer.read_to_end(&mut received).await.unwrap();
+        assert_eq!(
+            received,
+            [wire(b'C', b"SELECT 1\0"), wire(b'Z', b"I")].concat()
+        );
+        backend_task.await.unwrap();
+    }
+
+    #[test]
+    fn px_s01_populated_temp_table_and_volatile_cursor_fail_closed() {
+        let cfg = crate::config::TrConfig {
+            restore_temp_tables: true,
+            restore_cursors: true,
+            max_cursors_per_session: 16,
+        };
+
+        let mut tr_temp = TrSession::with_tr_config(TrMode::Transaction, &cfg);
+        let ddl = "CREATE TEMP TABLE tmp_items (id int)";
+        tr_temp
+            .bound
+            .apply(super::session_bound::text_effect(ddl), b'I', b'I', false);
+        ProxyServer::tr_note_session_objects(
+            &mut tr_temp,
+            ddl,
+            crate::sql_text::VolatileScan::builtin(),
+            b'I',
+            b'I',
+            false,
+        );
+        assert!(ProxyServer::tr_restore_preflight(&tr_temp, false).is_ok());
+
+        let ins = "INSERT INTO tmp_items VALUES (1)";
+        tr_temp
+            .bound
+            .apply(super::session_bound::text_effect(ins), b'I', b'I', false);
+        ProxyServer::tr_note_session_objects(
+            &mut tr_temp,
+            ins,
+            crate::sql_text::VolatileScan::builtin(),
+            b'I',
+            b'I',
+            false,
+        );
+        assert!(ProxyServer::tr_restore_preflight(&tr_temp, false).is_err());
+
+        let mut tr_cur = TrSession::with_tr_config(TrMode::Transaction, &cfg);
+        let decl = "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM items ORDER BY id";
+        tr_cur
+            .bound
+            .apply(super::session_bound::text_effect(decl), b'I', b'I', false);
+        ProxyServer::tr_note_session_objects(
+            &mut tr_cur,
+            decl,
+            crate::sql_text::VolatileScan::builtin(),
+            b'I',
+            b'I',
+            false,
+        );
+        ProxyServer::tr_note_session_objects(
+            &mut tr_cur,
+            "FETCH FORWARD 2 FROM c",
+            crate::sql_text::VolatileScan::builtin(),
+            b'I',
+            b'I',
+            false,
+        );
+        assert!(ProxyServer::tr_restore_preflight(&tr_cur, false).is_ok());
+        assert_eq!(
+            ProxyServer::tr_session_object_restore_statements(&tr_cur, false).unwrap(),
+            vec![
+                "DECLARE \"c\" NO SCROLL CURSOR WITH HOLD FOR SELECT id FROM items ORDER BY id",
+                "MOVE FORWARD 2 IN \"c\"",
+            ]
+        );
+
+        let mut tr_vol = TrSession::with_tr_config(TrMode::Transaction, &cfg);
+        let vol_decl = "DECLARE vc CURSOR WITH HOLD FOR SELECT random()";
+        tr_vol.bound.apply(
+            super::session_bound::text_effect(vol_decl),
+            b'I',
+            b'I',
+            false,
+        );
+        ProxyServer::tr_note_session_objects(
+            &mut tr_vol,
+            vol_decl,
+            crate::sql_text::VolatileScan::builtin(),
+            b'I',
+            b'I',
+            false,
+        );
+        assert!(ProxyServer::tr_restore_preflight(&tr_vol, false).is_err());
     }
 }

@@ -1201,3 +1201,42 @@ heatmap_min_samples = 100   # reads in the window before a recommendation
 # route_enabled    = false               # a branch= hint / route plugin answer moves the session (else 42000)
 # route_mode       = "database"          # "database" (PostgreSQL) or "nano" (<base>@<name>)
 # route_allow      = []                  # branch names sessions may move to; empty = any valid name
+
+# =============================================================================
+# FLEET & SHARDING (`PX-H01`, `PX-W09`, `PX-P08`)
+# =============================================================================
+
+# [fleet]
+# enabled           = false
+# node_id           = "proxy-1"
+# peers             = ["http://127.0.0.1:9092", "http://127.0.0.1:9093"]
+# secret_file       = "/etc/heliosproxy/fleet.secret"
+# quorum_promote    = true
+# fanout_timeout_ms = 1500
+
+# [cache] distribcache peer mesh (inside `[cache]` when compiled with `distribcache`)
+# peer_mesh_enabled            = false
+# peer_mesh_listen             = "127.0.0.1:9190"
+# peer_mesh_peers              = ["127.0.0.1:9191"]
+# peer_mesh_replication_factor = 1
+
+# [sharding]
+# enabled                 = false
+# default_function        = "hdb_slot_v1"   # hdb_slot_v1 | pg_hash | list | range | schema | tenant
+# keyless_write           = "refuse"        # refuse | fan_out
+# two_phase_commit        = true
+# # two_phase_journal_dir = "/var/lib/heliosproxy/2pc"
+# max_scatter_wait_ms     = 5000
+# max_merge_memory_bytes  = 67108864
+# partial_results         = "fail"          # fail | warn
+# epoch_pinning           = false
+# reference_broadcast_guc = true
+# [[sharding.shards]]
+# id          = "s0"
+# primary     = "127.0.0.1:5432"
+# slot_ranges = [[0, 8191]]
+# [[sharding.tables]]
+# name             = "orders"
+# class            = "sharded"
+# colocation_group = "orders_g"
+# key_columns      = [{ name = "tenant_id", family = "text" }]

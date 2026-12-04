@@ -1448,5 +1448,16 @@ Note: `/metrics/prometheus` wraps the exposition text in a JSON `text` field, so
 `GET /api/promotion` reports the `[auto_promote]` loop: `enabled`, `state`
 (`idle`, `primary_absent`, `promoting`, `cooldown`, `gave_up`),
 `primary_absent_secs`, `attempts_this_outage`, `promotions_total`,
-`last_attempt_at`, `last_target`, `last_result`. With the feature off it
+`last_attempt_at`, `last_target`, `last_result`, and `GET /api/promotion/{candidates,history}`. With the feature off it
 returns `{"enabled": false, ...}`.
+
+---
+
+## Sharding, Fleet & Upgrade Orchestration (`PX-W09`, `PX-H01`, `PX-W11`)
+
+- `GET /api/sharding/status` — active shard map version, shard epochs, handover ranges, in-doubt 2PC count, and query/fan-out totals.
+- `POST /api/sharding/map` — push shard map updates directly or coordinate S4 live slot range moves (`begin_handover` / `complete_move`).
+- `GET /api/sharding/skew` — per-shard request counters, 16,384-slot counts, and max-to-median skew ratio.
+- `GET /api/sharding/advisor` & `POST /api/sharding/what_if` — shard-key/colocation recommendations and candidate layout simulation (`docs/sharding.md`).
+- `GET /api/fleet/status`, `POST /api/fleet/{promote_claim,invalidate}`, and `POST /api/admin/{drain,undrain,reload}` — multi-proxy fleet state, quorum voting, cache invalidation fan-out, draining, and live reload (`docs/fleet-and-ha.md`).
+- `POST /api/upgrade`, `GET /api/upgrade`, `GET /api/upgrade/{id}`, `POST /api/upgrade/{id}/{tick,cancel}` — zero-downtime upgrade orchestration (`physical_standby` and `logical_subscriber`).

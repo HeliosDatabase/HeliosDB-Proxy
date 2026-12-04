@@ -145,9 +145,12 @@ impl MapState {
 }
 
 struct EdgeCacheInner {
-    /// Single lock over the LRU map + table index. Entries are
-    /// `Arc`-wrapped so a hit clones a pointer, not the response bytes.
-    map: Mutex<MapState>,
+    /// Striped locks over independent LRU shards (`16` shards in production so
+    /// concurrent hits scale cleanly without single-mutex contention; `1`
+    /// shard for tiny test capacities that assert exact global eviction).
+    shards: Box<[Mutex<MapState>]>,
+    /// Per-shard retained-byte cap (C-01). `usize::MAX` = disabled.
+    shard_max_bytes: usize,
     next_version: AtomicU64,
     /// Highest home version observed (edge role) — SSE invalidations
     /// and the hello frame feed it. Edge-role reads are stamped with
@@ -168,9 +171,9 @@ struct EdgeCacheInner {
     hits: AtomicU64,
     misses: AtomicU64,
     inserts: AtomicU64,
-    /// Also serves as the store-race "epoch": bumped BEFORE the map
+    /// Also serves as the store-race "epoch": bumped BEFORE any shard
     /// lock is taken by `invalidate`/`flush_all`, and re-checked under
-    /// the map lock by `insert_if_epoch`.
+    /// the target shard lock by `insert_if_epoch`.
     invalidations: AtomicU64,
     evictions: AtomicU64,
     oversize_rejected: AtomicU64,
@@ -179,8 +182,6 @@ struct EdgeCacheInner {
     /// giant entry blows the whole memory budget on its own. A SIGHUP reload
     /// moves it with the capture ceiling ([`EdgeCache::set_max_entry_bytes`]).
     max_entry_bytes: AtomicUsize,
-    /// Aggregate retained-byte budget (C-01). `usize::MAX` = disabled.
-    max_total_bytes: usize,
     /// Count of gap flushes (C-03).
     gap_flushes: AtomicU64,
     /// Whole-cache wildcard invalidations (empty-table `invalidate`,
@@ -223,6 +224,30 @@ fn mint_process_epoch() -> u64 {
     (nanos ^ pid).max(1)
 }
 
+/// Fast FNV-1a stripe selector across the cache shards.
+#[inline]
+fn key_shard_index(key: &CacheKey, num_shards: usize) -> usize {
+    if num_shards == 1 {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [
+        key.fingerprint.as_bytes(),
+        key.params_hash.as_bytes(),
+        key.database.as_bytes(),
+        key.user.as_bytes(),
+    ] {
+        for &b in part {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    // Mix upper bits into the low 4 bits before masking by `num_shards` (power of 2).
+    ((h ^ (h >> 32)) as usize) & (num_shards - 1)
+}
+
 impl EdgeCache {
     /// Entry-count bound only; no per-entry byte ceiling. Kept for
     /// tests/tools — production wiring uses [`EdgeCache::with_limits`].
@@ -240,14 +265,34 @@ impl EdgeCache {
     /// budget (C-01). The budget is enforced on insert by evicting LRU
     /// entries until the retained payload fits; `usize::MAX` disables it.
     pub fn with_budget(max_entries: usize, max_entry_bytes: usize, max_total_bytes: usize) -> Self {
-        let cap = NonZeroUsize::new(max_entries).expect("max_entries must be > 0");
-        Self {
-            inner: Arc::new(EdgeCacheInner {
-                map: Mutex::new(MapState {
-                    lru: LruCache::new(cap),
+        assert!(max_entries > 0, "max_entries must be > 0");
+        let num_shards = if max_entries >= 32
+            && (max_total_bytes == usize::MAX || max_total_bytes >= 32 * 1024)
+        {
+            16
+        } else {
+            1
+        };
+        let cap_per_shard = NonZeroUsize::new((max_entries / num_shards).max(1)).unwrap();
+        let shard_max_bytes = if max_total_bytes == usize::MAX {
+            usize::MAX
+        } else {
+            (max_total_bytes / num_shards).max(1)
+        };
+        let shards = (0..num_shards)
+            .map(|_| {
+                Mutex::new(MapState {
+                    lru: LruCache::new(cap_per_shard),
                     by_table: HashMap::new(),
                     total_bytes: 0,
-                }),
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            inner: Arc::new(EdgeCacheInner {
+                shards,
+                shard_max_bytes,
                 next_version: AtomicU64::new(1),
                 observed_home: AtomicU64::new(0),
                 home_epoch: AtomicU64::new(0),
@@ -260,17 +305,18 @@ impl EdgeCache {
                 evictions: AtomicU64::new(0),
                 oversize_rejected: AtomicU64::new(0),
                 max_entry_bytes: AtomicUsize::new(max_entry_bytes),
-                max_total_bytes,
                 gap_flushes: AtomicU64::new(0),
                 wildcards: AtomicU64::new(0),
             }),
         }
     }
 
-    /// Lock the map (`parking_lot::Mutex` never poisons and avoids futex
-    /// overhead on uncontended hits).
-    fn lock(&self) -> MutexGuard<'_, MapState> {
-        self.inner.map.lock()
+    /// Lock the stripe owning `key` (`parking_lot::Mutex` never poisons and avoids
+    /// futex overhead on uncontended hits).
+    #[inline]
+    fn lock_key(&self, key: &CacheKey) -> MutexGuard<'_, MapState> {
+        let idx = key_shard_index(key, self.inner.shards.len());
+        self.inner.shards[idx].lock()
     }
 
     /// Move the per-entry body ceiling (`[cache]
@@ -345,11 +391,14 @@ impl EdgeCache {
     pub fn flush_all(&self) -> usize {
         self.inner.invalidations.fetch_add(1, Ordering::Relaxed);
         self.inner.wildcards.fetch_add(1, Ordering::Relaxed);
-        let mut map = self.lock();
-        let n = map.lru.len();
-        map.lru.clear();
-        map.by_table.clear();
-        map.total_bytes = 0;
+        let mut n = 0usize;
+        for shard in &self.inner.shards {
+            let mut map = shard.lock();
+            n += map.lru.len();
+            map.lru.clear();
+            map.by_table.clear();
+            map.total_bytes = 0;
+        }
         if n > 0 {
             self.inner.gap_flushes.fetch_add(1, Ordering::Relaxed);
         }
@@ -379,7 +428,7 @@ impl EdgeCache {
     /// either way. Expired entries are removed lazily here.
     pub fn get(&self, key: &CacheKey) -> Option<Arc<CacheEntry>> {
         let now = Instant::now();
-        let mut map = self.lock();
+        let mut map = self.lock_key(key);
         match map.lru.get(key) {
             Some(e) if e.expires_at > now => {
                 let out = Arc::clone(e);
@@ -408,7 +457,7 @@ impl EdgeCache {
     /// when at capacity (O(1)). Prefer the race-checked variants on
     /// production store paths.
     pub fn insert(&self, key: CacheKey, entry: CacheEntry) {
-        let mut map = self.lock();
+        let mut map = self.lock_key(&key);
         self.insert_locked(&mut map, key, entry);
     }
 
@@ -435,7 +484,7 @@ impl EdgeCache {
         if self.oversize(&entry) {
             return false;
         }
-        let mut map = self.lock();
+        let mut map = self.lock_key(&key);
         if entry.version <= self.inner.invalidated_hwm.load(Ordering::Relaxed) {
             return false;
         }
@@ -454,7 +503,7 @@ impl EdgeCache {
         if self.oversize(&entry) {
             return false;
         }
-        let mut map = self.lock();
+        let mut map = self.lock_key(&key);
         if self.inner.invalidations.load(Ordering::Relaxed) != epoch {
             return false;
         }
@@ -480,7 +529,7 @@ impl EdgeCache {
         }
         // C-01: aggregate budget — evict LRU entries until the retained
         // payload fits (a single over-budget entry is evicted too).
-        while map.total_bytes > self.inner.max_total_bytes {
+        while map.total_bytes > self.inner.shard_max_bytes {
             let victim = map.lru.pop_lru();
             match victim {
                 Some((_k, v)) => {
@@ -513,17 +562,10 @@ impl EdgeCache {
         }
     }
 
-    /// Drop every entry whose version <= `up_to_version` AND whose
-    /// `tables` overlaps with `tables` (empty `tables` invalidates
-    /// every entry meeting the version bound). Also raises the
-    /// high-water mark consulted by `should_cache` and bumps the
-    /// invalidation epoch — both BEFORE the map lock is taken, which
-    /// the `insert_if_*` race checks rely on. Returns the count
-    /// dropped.
-    ///
-    /// Table-targeted sweeps walk only the keys registered under the
-    /// written tables (reverse index) — O(matching entries). Only the
-    /// empty-table wildcard falls back to a full scan.
+    /// Remove every entry referencing ANY of `tables` (or everything if
+    /// `tables` is empty) whose version `<= up_to_version`.
+    /// Bumps the invalidation epoch BEFORE acquiring the map lock so any
+    /// concurrent `insert_if_fresh`/`insert_if_epoch` sees the new epoch.
     pub fn invalidate(&self, up_to_version: u64, tables: &[String]) -> usize {
         self.inner.invalidations.fetch_add(1, Ordering::Relaxed);
         if tables.is_empty() {
@@ -532,35 +574,39 @@ impl EdgeCache {
         self.inner
             .invalidated_hwm
             .fetch_max(up_to_version, Ordering::Relaxed);
-        let mut map = self.lock();
-        let drop_keys: Vec<CacheKey> = if tables.is_empty() {
-            map.lru
-                .iter()
-                .filter(|(_, e)| e.version <= up_to_version)
-                .map(|(k, _)| k.clone())
-                .collect()
-        } else {
-            let mut keys: HashSet<CacheKey> = HashSet::new();
-            for t in tables {
-                if let Some(set) = map.by_table.get(t) {
-                    for k in set {
-                        keys.insert(k.clone());
+        let mut dropped = 0usize;
+        for shard in &self.inner.shards {
+            let mut map = shard.lock();
+            let drop_keys: Vec<CacheKey> = if tables.is_empty() {
+                map.lru
+                    .iter()
+                    .filter(|(_, e)| e.version <= up_to_version)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            } else {
+                let mut keys: HashSet<CacheKey> = HashSet::new();
+                for t in tables {
+                    if let Some(set) = map.by_table.get(t) {
+                        for k in set {
+                            keys.insert(k.clone());
+                        }
                     }
                 }
+                keys.into_iter()
+                    .filter(|k| {
+                        map.lru
+                            .peek(k)
+                            .map(|e| e.version <= up_to_version)
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            };
+            for k in &drop_keys {
+                map.pop(k);
             }
-            keys.into_iter()
-                .filter(|k| {
-                    map.lru
-                        .peek(k)
-                        .map(|e| e.version <= up_to_version)
-                        .unwrap_or(false)
-                })
-                .collect()
-        };
-        for k in &drop_keys {
-            map.pop(k);
+            dropped += drop_keys.len();
         }
-        drop_keys.len()
+        dropped
     }
 
     /// Drop every entry WITHOUT raising the invalidation high-water mark
@@ -569,11 +615,14 @@ impl EdgeCache {
     /// state is a cold cache. Returns the number of entries dropped.
     pub fn flush(&self) -> usize {
         self.inner.wildcards.fetch_add(1, Ordering::Relaxed);
-        let mut map = self.lock();
-        let dropped = map.lru.len();
-        map.lru.clear();
-        map.by_table.clear();
-        map.total_bytes = 0;
+        let mut dropped = 0usize;
+        for shard in &self.inner.shards {
+            let mut map = shard.lock();
+            dropped += map.lru.len();
+            map.lru.clear();
+            map.by_table.clear();
+            map.total_bytes = 0;
+        }
         if dropped > 0 {
             self.inner.gap_flushes.fetch_add(1, Ordering::Relaxed);
         }
@@ -588,17 +637,18 @@ impl EdgeCache {
 
     /// Aggregate retained payload bytes, including per-entry overhead (C-01).
     pub fn retained_bytes(&self) -> usize {
-        self.lock().total_bytes
+        self.inner.shards.iter().map(|s| s.lock().total_bytes).sum()
     }
 
     pub fn stats(&self) -> EdgeCacheStats {
+        let current_entries: usize = self.inner.shards.iter().map(|s| s.lock().lru.len()).sum();
         EdgeCacheStats {
             hits: self.inner.hits.load(Ordering::Relaxed),
             misses: self.inner.misses.load(Ordering::Relaxed),
             inserts: self.inner.inserts.load(Ordering::Relaxed),
             invalidations_received: self.inner.invalidations.load(Ordering::Relaxed),
             entries_evicted: self.inner.evictions.load(Ordering::Relaxed),
-            current_entries: self.lock().lru.len(),
+            current_entries,
             oversize_rejected: self.inner.oversize_rejected.load(Ordering::Relaxed),
             gap_flushes: self.inner.gap_flushes.load(Ordering::Relaxed),
         }

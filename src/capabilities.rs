@@ -158,26 +158,26 @@ pub fn manifest(config: &ProxyConfig) -> Vec<Capability> {
         c(
             "distribcache",
             cfg!(feature = "distribcache"),
-            false,
-            false,
-            Some(
-                "library-only; not wired into the daemon (the daemon's semantic tier is [cache] \
-                 semantic_*)",
-            ),
+            config.cache.enabled && config.cache.peer_mesh_enabled,
+            cfg!(feature = "distribcache"),
+            Some("peer cache mesh ([cache] peer_mesh_enabled = true; uses L2 peer wire sync)"),
         ),
         c(
             "postgres-topology",
             cfg!(feature = "postgres-topology"),
-            config.topology.provider != TopologyProviderKind::Static,
+            matches!(
+                config.topology.provider,
+                TopologyProviderKind::Postgres | TopologyProviderKind::Patroni
+            ),
             cfg!(feature = "postgres-topology"),
             None,
         ),
         c(
             "heliosdb-topology",
             cfg!(feature = "heliosdb-topology"),
-            false,
-            false,
-            Some("bridge only; no daemon config selector yet"),
+            config.topology.provider == TopologyProviderKind::Heliosdb,
+            cfg!(feature = "heliosdb-topology"),
+            Some("native HeliosDB endpoint topology polling ([topology] provider = \"heliosdb\")"),
         ),
         c("mcp", true, config.mcp.enabled, true, None),
         c(
@@ -202,6 +202,20 @@ pub fn manifest(config: &ProxyConfig) -> Vec<Capability> {
             None,
         ),
         c(
+            "fleet",
+            true,
+            config.fleet.enabled,
+            true,
+            None,
+        ),
+        c(
+            "sharding",
+            true,
+            config.sharding.enabled,
+            true,
+            None,
+        ),
+        c(
             "observability",
             cfg!(feature = "observability"),
             false,
@@ -222,7 +236,7 @@ pub fn manifest(config: &ProxyConfig) -> Vec<Capability> {
 /// config key path whose promise the binary cannot keep.
 pub fn unavailable_enabled(config: &ProxyConfig) -> Vec<&'static str> {
     // (config key path, enabled now, compiled into this build)
-    let checks: [(&'static str, bool, bool); 21] = [
+    let checks: [(&'static str, bool, bool); 23] = [
         (
             "cache.enabled",
             config.cache.enabled,
@@ -310,14 +324,27 @@ pub fn unavailable_enabled(config: &ProxyConfig) -> Vec<&'static str> {
             cfg!(feature = "schema-routing"),
         ),
         (
+            "cache.peer_mesh_enabled",
+            config.cache.enabled && config.cache.peer_mesh_enabled,
+            cfg!(feature = "distribcache"),
+        ),
+        (
             "edge.enabled",
             config.edge.enabled,
             cfg!(feature = "edge-proxy"),
         ),
         (
             "topology.provider",
-            config.topology.provider != TopologyProviderKind::Static,
+            matches!(
+                config.topology.provider,
+                TopologyProviderKind::Postgres | TopologyProviderKind::Patroni
+            ),
             cfg!(feature = "postgres-topology"),
+        ),
+        (
+            "topology.provider",
+            config.topology.provider == TopologyProviderKind::Heliosdb,
+            cfg!(feature = "heliosdb-topology"),
         ),
         (
             "auth.mode",
@@ -453,12 +480,16 @@ mod tests {
         let m = manifest(&config);
         let get = |name: &str| m.iter().find(|c| c.name == name).expect(name);
 
-        // Bridge-only features keep `wired = false`, while `auth-proxy` and
-        // `ldap-auth` are wired when their cargo features are compiled in.
+        // `distribcache`, `heliosdb-topology`, `auth-proxy`, and `ldap-auth`
+        // are wired when their cargo features are compiled in.
         assert_eq!(get("ldap-auth").wired, cfg!(feature = "ldap-auth"));
         assert!(!get("ldap-auth").enabled);
-        assert!(!get("heliosdb-topology").wired);
+        assert_eq!(
+            get("heliosdb-topology").wired,
+            cfg!(feature = "heliosdb-topology")
+        );
         assert!(!get("heliosdb-topology").enabled);
+        assert_eq!(get("distribcache").wired, cfg!(feature = "distribcache"));
         assert_eq!(get("auth-proxy").wired, cfg!(feature = "auth-proxy"));
         assert!(!get("auth-proxy").enabled);
 
@@ -530,7 +561,7 @@ mod tests {
     #[test]
     fn manifest_exhaustively_matches_expected_wired_truth() {
         let m = manifest(&ProxyConfig::default());
-        assert_eq!(m.len(), 25, "expected 25 capability rows in manifest");
+        assert_eq!(m.len(), 27, "expected 27 capability rows in manifest");
         for cap in &m {
             let expected_wired = match cap.name {
                 "pool-modes" => cfg!(feature = "pool-modes"),
@@ -550,9 +581,11 @@ mod tests {
                 "schema-routing" => cfg!(feature = "schema-routing"),
                 "edge-proxy" => cfg!(feature = "edge-proxy"),
                 "postgres-topology" => cfg!(feature = "postgres-topology"),
+                "heliosdb-topology" => cfg!(feature = "heliosdb-topology"),
+                "distribcache" => cfg!(feature = "distribcache"),
                 "mcp-tool-cache" => cfg!(feature = "query-cache"),
-                "mcp" | "mcp-memory" | "http-gateway" | "ha-tr" => true,
-                "distribcache" | "heliosdb-topology" | "observability" => false,
+                "mcp" | "mcp-memory" | "http-gateway" | "fleet" | "ha-tr" | "sharding" => true,
+                "observability" => false,
                 other => panic!("unexpected capability in manifest: {other}"),
             };
             assert_eq!(

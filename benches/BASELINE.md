@@ -17,6 +17,21 @@ stay under 3%.
   candidate's CI does not overlap the baseline CI (Criterion's own change report says
   "regressed" / "improved" / "within noise").
 
+## 2026-12-04 — Adaptive L2 compression & contended Edge hit cases (`PX-P05`, `PX-P04`, 3 new cases)
+
+`benches/cache.rs`: adaptive L2 compression/hit benchmarks (`cache/l2/compress_adaptive_64k`,
+`cache/l2/hit_adaptive_64k`) and 8-thread contended Edge cache hit lookup
+(`cache/edge/get_hit_contended_8`). Reported as `NEW` against `v3.2.0` by
+`scripts/bench-gate.sh` (3-round medians of Criterion median point estimates from
+`rel-3.3.0-dev-admin-20261204-bench`, host `gpc001ca`, governor `performance`,
+`rustc 1.95.0`):
+
+| Benchmark | Metric | Value | Date | Host | Features | Commit |
+|---|---|---:|---|---|---|---|
+| `cache/edge/get_hit_contended_8` | median ns | 299,652.2 | 2026-12-04 | gpc001ca | `all-features` | 4c6f74c + 3.3.0-dev |
+| `cache/l2/compress_adaptive_64k` | median ns | 86,326.6 | 2026-12-04 | gpc001ca | `all-features` | 4c6f74c + 3.3.0-dev |
+| `cache/l2/hit_adaptive_64k` | median ns | 27,403.6 | 2026-12-04 | gpc001ca | `all-features` | 4c6f74c + 3.3.0-dev |
+
 ## 2026-11-30 — Extended-protocol L1/L2 & single-flight cache cases (`PX-P06`, `PX-P03`, 5 new cases)
 
 `benches/cache.rs` `bench_extended_cache` (`cache/ext/*`): exercises the extended-protocol

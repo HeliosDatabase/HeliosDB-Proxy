@@ -117,9 +117,9 @@ observability = []
 
 # ── Bundle features ─────────────────────────────────────────────────
 
-# All proxy features (no topology provider — choose one separately)
+# All proxy features (includes HeliosDB native topology; enable postgres-topology too as needed)
 all-features = [
-    "pool-modes", "ha-tr",
+    "pool-modes", "ha-tr", "heliosdb-topology",
     "query-cache", "routing-hints", "lag-routing",
     "rate-limiting", "circuit-breaker", "query-analytics",
     "multi-tenancy", "auth-proxy", "ldap-auth", "query-rewriting",
@@ -130,7 +130,7 @@ all-features = [
 # MSRV verification bundle: same as all-features but excludes wasm-plugins
 # so the MSRV CI step compiles in reasonable time (wasmtime adds ~30s).
 msrv-features = [
-    "pool-modes", "ha-tr",
+    "pool-modes", "ha-tr", "heliosdb-topology",
     "query-cache", "routing-hints", "lag-routing",
     "rate-limiting", "circuit-breaker", "query-analytics",
     "multi-tenancy", "auth-proxy", "query-rewriting",

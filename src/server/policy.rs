@@ -979,16 +979,14 @@ impl ProxyServer {
     }
 
     #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-    pub(super) async fn cache_startup_namespace(session: &ClientSession) -> &[u8; 32] {
-        if let Some(namespace) = session.cache_startup_namespace.get() {
-            return namespace;
-        }
+    pub(crate) fn startup_namespace_from_vars<'a>(
+        vars: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> [u8; 32] {
         use sha2::{Digest, Sha256};
-        let vars = session.variables.read().await;
-        if vars.is_empty() {
-            return session.cache_startup_namespace.get_or_init(|| [0; 32]);
+        let mut sorted: Vec<(&'a str, &'a str)> = vars.into_iter().collect();
+        if sorted.is_empty() {
+            return [0; 32];
         }
-        let mut sorted: Vec<_> = vars.iter().collect();
         sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
         let mut hash = Sha256::new();
         hash.update(b"helios-query-cache-startup-v1");
@@ -998,9 +996,18 @@ impl ProxyServer {
                 hash.update(part.as_bytes());
             }
         }
-        session
-            .cache_startup_namespace
-            .get_or_init(|| hash.finalize().into())
+        hash.finalize().into()
+    }
+
+    #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+    pub(super) async fn cache_startup_namespace(session: &ClientSession) -> &[u8; 32] {
+        if let Some(namespace) = session.cache_startup_namespace.get() {
+            return namespace;
+        }
+        let vars = session.variables.read().await;
+        let digest =
+            Self::startup_namespace_from_vars(vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        session.cache_startup_namespace.get_or_init(|| digest)
     }
 
     /// L1 uses raw SQL within a client connection; retire it before changing

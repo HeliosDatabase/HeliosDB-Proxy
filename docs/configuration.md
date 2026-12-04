@@ -3625,6 +3625,13 @@ use `[auth] mode = "scram"` with an `auth_file`, or backends that trust the prox
 
 ---
 
+## Intelligent Sharding (`[sharding]`) and Fleet Coordination (`[fleet]`)
+
+- `[sharding]` enables zero-overhead key/hash routing (`hdb_slot_v1`, `pg_hash`, `list`, `range`, `schema`, `tenant`), Extended `Parse`/`Bind` extraction, colocation & `keyless_write = "refuse"`, `EXPLAIN SHARD`, parallel scatter-gather merging (`max_merge_memory_bytes`, `partial_results = "fail"|"warn"`), multi-row `INSERT` & `COPY FROM STDIN` splitting, durable `fsync` Two-Phase Commit (`two_phase_commit`, `two_phase_journal_dir`), and `S4` slot-range live handovers. See [docs/sharding.md](sharding.md).
+- `[fleet]` configures HMAC-SHA256 authenticated multi-proxy peers (`node_id`, `peers`, `secret`/`secret_file`, `quorum_promote`, `fanout_timeout_ms`), cluster cache invalidation, `heliosdb-proxy cluster` CLI, signed `helios.resume_token` causal tokens, and `/api/upgrade*` orchestration. See [docs/fleet-and-ha.md](fleet-and-ha.md).
+
+---
+
 ## Configuration Validation
 
 At startup the proxy validates the loaded config and refuses to start if:

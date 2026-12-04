@@ -2595,7 +2595,7 @@ fn enabled_capabilities_are_actually_wired() {
     assert!(state.sessions.is_empty(), "fresh server has sessions");
 
     let manifest = crate::capabilities::manifest(&server.config);
-    assert_eq!(manifest.len(), 25, "expected all 25 manifest entries");
+    assert_eq!(manifest.len(), 27, "expected all 27 manifest entries");
 
     for cap in &manifest {
         match cap.name {
@@ -2802,12 +2802,70 @@ fn enabled_capabilities_are_actually_wired() {
                     .iter()
                     .any(|(name, _)| *name == "http"));
             }
+            "fleet" => {
+                assert!(cap.compiled && cap.wired);
+            }
+            "sharding" => {
+                assert!(cap.compiled && cap.wired);
+                assert!(
+                    state.sharding.is_none(),
+                    "unsharded default leaves runtime None"
+                );
+                let mut sh_cfg = test_config();
+                sh_cfg.sharding.enabled = true;
+                sh_cfg
+                    .sharding
+                    .shards
+                    .push(crate::config::ShardGroupConfig {
+                        id: "s0".into(),
+                        primary: "pg-a:5432".into(),
+                        slot_ranges: vec![(0, 16383)],
+                        ..Default::default()
+                    });
+                let sh_server = ProxyServer::new(sh_cfg).unwrap();
+                assert!(sh_server.state.sharding.is_some());
+            }
             "ha-tr" => {
                 assert!(cap.enabled && cap.wired);
                 assert!(std::sync::Arc::strong_count(&state.transaction_journal) >= 1);
                 assert!(std::sync::Arc::strong_count(&state.tr_read_policy) >= 1);
             }
-            "distribcache" | "heliosdb-topology" | "observability" => {
+            "distribcache" => {
+                assert_eq!(cap.wired, cfg!(feature = "distribcache"));
+                #[cfg(feature = "distribcache")]
+                {
+                    let mut dist_cfg = test_config();
+                    dist_cfg.cache.enabled = true;
+                    dist_cfg.cache.peer_mesh_enabled = true;
+                    let dist_server = ProxyServer::new(dist_cfg).unwrap();
+                    let dist_cap = crate::capabilities::manifest(&dist_server.config)
+                        .into_iter()
+                        .find(|c| c.name == "distribcache")
+                        .unwrap();
+                    assert!(dist_cap.compiled && dist_cap.enabled && dist_cap.wired);
+                    assert!(dist_server.state.live_config.load().cache.peer_mesh_enabled);
+                }
+            }
+            "heliosdb-topology" => {
+                assert_eq!(cap.wired, cfg!(feature = "heliosdb-topology"));
+                #[cfg(feature = "heliosdb-topology")]
+                {
+                    let mut hdb_cfg = test_config();
+                    hdb_cfg.topology.provider = crate::config::TopologyProviderKind::Heliosdb;
+                    hdb_cfg.topology.heliosdb_endpoints = vec!["http://127.0.0.1:8080".to_string()];
+                    let hdb_server = ProxyServer::new(hdb_cfg).unwrap();
+                    let hdb_cap = crate::capabilities::manifest(&hdb_server.config)
+                        .into_iter()
+                        .find(|c| c.name == "heliosdb-topology")
+                        .unwrap();
+                    assert!(hdb_cap.compiled && hdb_cap.enabled && hdb_cap.wired);
+                    assert!(matches!(
+                        hdb_server.state.topology_poller,
+                        crate::server::TopologyPoller::Heliosdb(_)
+                    ));
+                }
+            }
+            "observability" => {
                 assert!(
                     !cap.wired && !cap.enabled,
                     "{} is library-only / reserved and must report wired=false, enabled=false",

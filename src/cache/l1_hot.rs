@@ -82,7 +82,10 @@ impl L1HotCache {
         let mut entries = self.entries.write();
         let entry = entries.get(query)?;
         if entry.is_expired() {
-            entries.pop(query);
+            if let Some(old) = entries.pop(query) {
+                self.retained_bytes
+                    .fetch_sub(entry_charge(&old), Ordering::Relaxed);
+            }
             return None;
         }
         entry.touch();

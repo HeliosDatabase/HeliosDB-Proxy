@@ -54,6 +54,7 @@
 //! cache.put(&query, &context, result.clone()).await;
 //! ```
 
+pub mod admission;
 pub(crate) mod canonical;
 pub mod codec;
 pub mod config;
@@ -122,28 +123,17 @@ impl Default for CacheContext {
     }
 }
 
-/// The per-query lexical work a cache lookup performs before it can consult
-/// the cache levels: the parsed cache hints and — when the lookup got as far
-/// as L2/L3 — the normalized query (fingerprint + extracted tables).
-///
-/// [`QueryCache::get_with_prep`] hands it back so a miss followed by the
-/// crate-internal `QueryCache::put_prepared` reuses that work instead of
-/// re-parsing the hints and re-running the normalizer's regex pass over the
-/// same SQL a second time (one normalization per miss+store, not two).
+/// Cold miss/refresh state allocated only when a cache lookup proceeds past L1
+/// without skipping. Boxing this keeps [`QueryPrep`] small (`48` bytes instead of
+/// `~240` bytes) and eliminates `[u8; 32]` zeroing and large stack copies on every
+/// L1 hit and skip (`PX-P04`).
 #[derive(Debug, Clone)]
-pub struct QueryPrep {
-    /// Hints parsed from the query's `helios:` comments.
-    hints: CacheHint,
+struct PrepExtra {
     /// Complete daemon startup identity; public cache APIs use the zero namespace.
     namespace: [u8; 32],
     /// Normalized form — present only when the lookup reached the levels that
-    /// need it. Absent on a hint-skip or an L1 exact hit (neither normalizes);
-    /// `put_prepared` then normalizes lazily, exactly as `put` always did.
+    /// need it.
     normalized: Option<NormalizedQuery>,
-    /// Whether `normalized` keeps whitespace and comments (a HeliosDB
-    /// backend had been seen when it was made, [`QueryCache::heliosdb_backend`]):
-    /// `put_prepared` stores nothing under a key made in the other mode.
-    keyed_verbatim: bool,
     /// Cache generation of the query's tables when the lookup missed, i.e.
     /// before the backend fetch (C-02). `put_prepared` refuses to store a
     /// result whose tables were written while it was being fetched.
@@ -151,9 +141,7 @@ pub struct QueryPrep {
     /// What the semantic tier made of the query, so it is parsed once.
     semantic: SemanticPrep,
     /// Refresh-ahead: this read claimed the refill of an entry past its
-    /// refresh point. `put_prepared` ends the claim after its store (or
-    /// refusal); dropping the prep without one (an error response, an
-    /// oversized capture, a standby's answer, a lost client) abandons it.
+    /// refresh point.
     refresh_claim: Option<Arc<refresh::RefreshClaim>>,
     /// Distinct L1 key used for an extended-protocol read (`"\0" + hex`), or
     /// `None` when L1 keys by raw `query` text.
@@ -165,20 +153,53 @@ pub struct QueryPrep {
     follow: Option<flight::FlightWait>,
 }
 
-impl QueryPrep {
-    fn skipped(mut hints: CacheHint) -> Self {
-        hints.skip = true;
+impl Default for PrepExtra {
+    fn default() -> Self {
         Self {
-            hints,
             namespace: [0; 32],
             normalized: None,
-            keyed_verbatim: false,
             generation: None,
             semantic: SemanticPrep::NotConsulted,
             refresh_claim: None,
             l1_key: None,
             flight: None,
             follow: None,
+        }
+    }
+}
+
+/// The per-query lexical work a cache lookup performs before it can consult
+/// the cache levels: the parsed cache hints and — when the lookup got as far
+/// as L2/L3 — the normalized query (fingerprint + extracted tables).
+#[derive(Debug, Clone)]
+pub struct QueryPrep {
+    /// Hints parsed from the query's `helios:` comments.
+    hints: CacheHint,
+    /// Whether `normalized` keeps whitespace and comments (a HeliosDB
+    /// backend had been seen when it was made, [`QueryCache::heliosdb_backend`]).
+    keyed_verbatim: bool,
+    /// Heap-boxed state allocated only on misses/refreshes/L3 lookups (`None`
+    /// on skips and L1/L2 hits).
+    extra: Option<Box<PrepExtra>>,
+}
+
+impl QueryPrep {
+    #[inline]
+    fn skipped(mut hints: CacheHint) -> Self {
+        hints.skip = true;
+        Self {
+            hints,
+            keyed_verbatim: false,
+            extra: None,
+        }
+    }
+
+    #[inline]
+    fn hit_empty(hints: CacheHint) -> Self {
+        Self {
+            hints,
+            keyed_verbatim: false,
+            extra: None,
         }
     }
 
@@ -197,14 +218,53 @@ impl QueryPrep {
 
     /// Take the follower wait handle when this miss joined an in-flight leader.
     pub(crate) fn take_flight_wait(&mut self) -> Option<flight::FlightWait> {
-        self.follow.take()
+        self.extra.as_mut().and_then(|ex| ex.follow.take())
     }
 
     /// End this miss's single-flight leadership immediately (waking followers).
     pub(crate) fn end_flight(&self) {
-        if let Some(lead) = &self.flight {
+        if let Some(lead) = self.extra.as_ref().and_then(|ex| ex.flight.as_ref()) {
             lead.end();
         }
+    }
+
+    #[inline]
+    fn extra(&self) -> Option<&PrepExtra> {
+        self.extra.as_deref()
+    }
+
+    #[inline]
+    fn extra_mut(&mut self) -> &mut PrepExtra {
+        self.extra
+            .get_or_insert_with(|| Box::new(PrepExtra::default()))
+    }
+
+    #[inline]
+    pub(crate) fn normalized(&self) -> Option<&NormalizedQuery> {
+        self.extra.as_ref().and_then(|ex| ex.normalized.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.extra.as_ref().and_then(|ex| ex.generation)
+    }
+
+    #[inline]
+    pub(crate) fn refresh_claim(&self) -> Option<&Arc<refresh::RefreshClaim>> {
+        self.extra.as_ref().and_then(|ex| ex.refresh_claim.as_ref())
+    }
+
+    #[inline]
+    fn namespace(&self) -> &[u8; 32] {
+        const ZERO: [u8; 32] = [0; 32];
+        self.extra.as_ref().map_or(&ZERO, |ex| &ex.namespace)
+    }
+
+    #[inline]
+    fn semantic(&self) -> &SemanticPrep {
+        self.extra
+            .as_ref()
+            .map_or(&SemanticPrep::NotConsulted, |ex| &ex.semantic)
     }
 
     /// The prep of a read served past L1 (L2, or its own L1 copy after the
@@ -213,15 +273,11 @@ impl QueryPrep {
     fn served(hints: CacheHint, normalized: NormalizedQuery, keyed_verbatim: bool) -> Self {
         Self {
             hints,
-            namespace: [0; 32],
-            normalized: Some(normalized),
             keyed_verbatim,
-            generation: None,
-            semantic: SemanticPrep::NotConsulted,
-            refresh_claim: None,
-            l1_key: None,
-            flight: None,
-            follow: None,
+            extra: Some(Box::new(PrepExtra {
+                normalized: Some(normalized),
+                ..Default::default()
+            })),
         }
     }
 }
@@ -390,6 +446,10 @@ pub struct QueryCache {
     /// The per-table heatmap (`[cache] heatmap_enabled`); with it off,
     /// every record below is one branch.
     heat: HeatRecorder,
+
+    /// Opt-in peer L2 mesh via `distribcache` (`[cache] peer_mesh_enabled`).
+    #[cfg(feature = "distribcache")]
+    peer_mesh: Option<Arc<crate::distribcache::DistributedCache>>,
 }
 
 #[derive(Clone, Copy)]
@@ -401,6 +461,163 @@ struct LookupRead<'a> {
     namespace: &'a [u8; 32],
     repeats: bool,
     single_flight: bool,
+}
+
+#[cfg(feature = "distribcache")]
+type PeerLookupBox<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = (CacheLookup, QueryPrep)> + Send + 'a>>;
+
+#[cfg(feature = "distribcache")]
+fn needs_peer_mesh_probe(cache: &QueryCache, hit: &CacheLookup, prep: &QueryPrep) -> bool {
+    matches!(hit, CacheLookup::Miss)
+        && cache.peer_mesh.is_some()
+        && prep.storable()
+        && prep.hints.allows_l2()
+        && prep.extra().is_some_and(|ex| ex.follow.is_none())
+}
+
+/// Zero-overhead future for public `QueryCache::get*` entry points (`PX-P04`):
+/// synchronous lookups return immediately without an async state machine frame
+/// beyond their borrowed arguments, and peer-mesh fallback only allocates if a
+/// configured `distribcache` mesh actually experiences a storable miss.
+enum PublicLookupFuture<'a> {
+    Ready {
+        cache: &'a QueryCache,
+        query: &'a str,
+        client_sql: Option<&'a str>,
+        context: &'a CacheContext,
+    },
+    #[cfg(feature = "distribcache")]
+    Remote(PeerLookupBox<'a>),
+    Done,
+}
+
+impl std::future::Future for PublicLookupFuture<'_> {
+    type Output = (CacheLookup, QueryPrep);
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        match std::mem::replace(this, Self::Done) {
+            Self::Ready {
+                cache,
+                query,
+                client_sql,
+                context,
+            } => {
+                let (hit, prep) = cache.lookup(query, client_sql, context, Instant::now);
+                #[cfg(feature = "distribcache")]
+                if needs_peer_mesh_probe(cache, &hit, &prep) {
+                    *this = Self::Remote(Box::pin(
+                        cache.finish_miss_with_peer_mesh(query, context, hit, prep),
+                    ));
+                    return self.poll(cx);
+                }
+                let _ = cx;
+                std::task::Poll::Ready((hit, prep))
+            }
+            #[cfg(feature = "distribcache")]
+            Self::Remote(mut fut) => {
+                let polled = fut.as_mut().poll(cx);
+                if polled.is_pending() {
+                    *this = Self::Remote(fut);
+                }
+                polled
+            }
+            Self::Done => panic!("PublicLookupFuture polled after completion"),
+        }
+    }
+}
+
+struct PublicHitFuture<'a>(PublicLookupFuture<'a>);
+
+impl std::future::Future for PublicHitFuture<'_> {
+    type Output = CacheLookup;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.as_mut().get_mut().0)
+            .poll(cx)
+            .map(|(hit, _)| hit)
+    }
+}
+
+/// Zero-overhead future for daemon `get_scoped` / `get_extended` entry points.
+enum ScopedLookupFuture<'a> {
+    Ready {
+        cache: &'a QueryCache,
+        query: &'a str,
+        client_sql: Option<&'a str>,
+        l1_key: Option<&'a str>,
+        context: &'a CacheContext,
+        namespace: &'a [u8; 32],
+        repeats: bool,
+    },
+    #[cfg(feature = "distribcache")]
+    Remote(PeerLookupBox<'a>),
+    Done,
+}
+
+impl std::future::Future for ScopedLookupFuture<'_> {
+    type Output = (CacheLookup, QueryPrep);
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        match std::mem::replace(this, Self::Done) {
+            Self::Ready {
+                cache,
+                query,
+                client_sql,
+                l1_key,
+                context,
+                namespace,
+                repeats,
+            } => {
+                let (hit, prep) = if client_sql.is_none() && l1_key.is_none() && repeats {
+                    cache.get_scoped_statement(query, context, namespace)
+                } else {
+                    cache.lookup_scoped(
+                        LookupRead {
+                            query,
+                            client_sql,
+                            l1_key,
+                            context,
+                            namespace,
+                            repeats,
+                            single_flight: true,
+                        },
+                        Instant::now,
+                    )
+                };
+                #[cfg(feature = "distribcache")]
+                if needs_peer_mesh_probe(cache, &hit, &prep) {
+                    let l1_text = l1_key.unwrap_or(query);
+                    *this = Self::Remote(Box::pin(
+                        cache.finish_miss_with_peer_mesh(l1_text, context, hit, prep),
+                    ));
+                    return self.poll(cx);
+                }
+                let _ = cx;
+                std::task::Poll::Ready((hit, prep))
+            }
+            #[cfg(feature = "distribcache")]
+            Self::Remote(mut fut) => {
+                let polled = fut.as_mut().poll(cx);
+                if polled.is_pending() {
+                    *this = Self::Remote(fut);
+                }
+                polled
+            }
+            Self::Done => panic!("ScopedLookupFuture polled after completion"),
+        }
+    }
 }
 
 /// A job for the `cache-reclaim` thread.
@@ -500,6 +717,26 @@ impl QueryCache {
                 .map(|_| tx)
         };
 
+        #[cfg(feature = "distribcache")]
+        let peer_mesh = if config.enabled && config.peer_mesh_enabled {
+            let addrs: Vec<std::net::SocketAddr> = config
+                .peer_mesh_peers
+                .iter()
+                .filter_map(|p| p.trim().parse().ok())
+                .collect();
+            let mesh = Arc::new(crate::distribcache::DistributedCache::new(
+                config.peer_mesh_replication_factor.max(1),
+                addrs,
+            ));
+            let gens = Arc::clone(&generations);
+            mesh.set_on_invalidate_table(Arc::new(move |table| {
+                gens.mark_written(&[table.to_string()]);
+            }));
+            Some(mesh)
+        } else {
+            None
+        };
+
         Self {
             shorter_ttls: ShorterTtls::new(
                 config.table_configs.iter().map(|(name, c)| (name, c.ttl)),
@@ -531,6 +768,8 @@ impl QueryCache {
             flights: (config.l2.enabled && !config.effective_single_flight_wait().is_zero())
                 .then(|| Arc::new(flight::Flights::default())),
             heat: HeatRecorder::new(&config.heatmap),
+            #[cfg(feature = "distribcache")]
+            peer_mesh,
         }
     }
 
@@ -578,7 +817,11 @@ impl QueryCache {
     }
 
     /// Get or create L1 cache for a connection
+    #[inline]
     pub fn get_l1_cache(&self, connection_id: u64) -> Arc<L1HotCache> {
+        if let Some(existing) = self.l1_caches.get(&connection_id) {
+            return Arc::clone(&existing);
+        }
         self.l1_caches
             .entry(connection_id)
             .or_insert_with(|| Arc::new(L1HotCache::new(self.config.l1.clone())))
@@ -671,9 +914,118 @@ impl QueryCache {
         self.metrics.single_flight()
     }
 
+    /// Cold L2 candidates rejected by TinyLFU admission filtering (`PX-P08`).
+    pub fn admission_rejected(&self) -> u64 {
+        self.l2_cache
+            .as_ref()
+            .map_or(0, |l2| l2.admission_rejected())
+    }
+
+    /// Record a cache warming outcome (`PX-P08`).
+    pub fn record_warm_result(&self, succeeded: bool) {
+        self.metrics.record_warm_result(succeeded);
+    }
+
+    /// Cache warming counters: `(completed, failed)`.
+    pub fn warm_stats(&self) -> (u64, u64) {
+        self.metrics.warm_stats()
+    }
+
+    /// Peer cache mesh handle (`distribcache`) when `[cache] peer_mesh_enabled = true`.
+    #[cfg(feature = "distribcache")]
+    pub fn peer_mesh(&self) -> Option<&Arc<crate::distribcache::DistributedCache>> {
+        self.peer_mesh.as_ref()
+    }
+
+    #[cfg(feature = "distribcache")]
+    async fn try_peer_mesh_get(
+        &self,
+        l1_text: &str,
+        context: &CacheContext,
+        prep: &mut QueryPrep,
+    ) -> Option<CacheLookup> {
+        let mesh = self.peer_mesh.as_ref()?;
+        let normalized = prep.normalized()?.clone();
+        let cache_key = CacheKey::namespaced(&normalized, context, *prep.namespace());
+        let fp = crate::distribcache::QueryFingerprint {
+            template: normalized.fingerprint.clone(),
+            tables: normalized.tables.clone(),
+            param_hash: Some(cache_key.hash_value()),
+        };
+        let gen_before = prep
+            .generation()
+            .unwrap_or_else(|| self.generation_of(&normalized.tables));
+        let entry = mesh.get(&fp).await?;
+        let gen_after = self.generation_of(&normalized.tables);
+        if gen_after != gen_before {
+            return None;
+        }
+        let max_age = prep.hints.ttl;
+        let ttl = max_age.map_or_else(
+            || std::time::Duration::from_secs(entry.ttl_secs.max(1)),
+            |h| h.min(std::time::Duration::from_secs(entry.ttl_secs.max(1))),
+        );
+        let result = CachedResult {
+            data: Bytes::from(entry.data),
+            row_count: entry.row_count,
+            cached_at: Instant::now(),
+            ttl,
+            tables: normalized.tables.clone(),
+            execution_time: Duration::ZERO,
+            generation: gen_after,
+        };
+        if self.config.l1.enabled && prep.hints.allows_l1() {
+            if let Some(conn_id) = context.connection_id {
+                let l1 = self.get_l1_cache(conn_id);
+                self.l1_store(&l1, l1_text, result.clone());
+            }
+        }
+        if let Some(l2) = &self.l2_cache {
+            let payload = l2.encode_payload(&result.data);
+            l2.put_payload_now(cache_key, result.clone(), payload, |_| false, Err);
+        }
+        self.metrics.record_hit(CacheLevel::L2Warm, Duration::ZERO);
+        self.heat.record_hit(&result.tables, Instant::now());
+        Some(CacheLookup::Hit {
+            result,
+            level: CacheLevel::L2Warm,
+        })
+    }
+
+    #[cfg(feature = "distribcache")]
+    async fn finish_miss_with_peer_mesh(
+        &self,
+        l1_text: &str,
+        context: &CacheContext,
+        hit: CacheLookup,
+        mut prep: QueryPrep,
+    ) -> (CacheLookup, QueryPrep) {
+        if matches!(hit, CacheLookup::Miss)
+            && self.peer_mesh.is_some()
+            && prep.storable()
+            && prep.hints.allows_l2()
+            && prep.extra().is_some_and(|ex| ex.follow.is_none())
+        {
+            if let Some(remote_hit) = self.try_peer_mesh_get(l1_text, context, &mut prep).await {
+                prep.end_flight();
+                return (remote_hit, QueryPrep::hit_empty(prep.hints));
+            }
+        }
+        (hit, prep)
+    }
+
     /// Look up a query in the cache hierarchy
-    pub async fn get(&self, query: &str, context: &CacheContext) -> CacheLookup {
-        self.lookup(query, None, context, Instant::now).0
+    pub fn get<'a>(
+        &'a self,
+        query: &'a str,
+        context: &'a CacheContext,
+    ) -> impl std::future::Future<Output = CacheLookup> + Send + 'a {
+        PublicHitFuture(PublicLookupFuture::Ready {
+            cache: self,
+            query,
+            client_sql: None,
+            context,
+        })
     }
 
     /// Look up a query in the cache hierarchy, also returning the [`QueryPrep`]
@@ -681,12 +1033,17 @@ impl QueryCache {
     /// `put_prepared` so the hint parse and query normalization are not
     /// repeated for the store.
     /// Behaviour is identical to [`Self::get`] in every other respect.
-    pub async fn get_with_prep(
-        &self,
-        query: &str,
-        context: &CacheContext,
-    ) -> (CacheLookup, QueryPrep) {
-        self.lookup(query, None, context, Instant::now)
+    pub fn get_with_prep<'a>(
+        &'a self,
+        query: &'a str,
+        context: &'a CacheContext,
+    ) -> impl std::future::Future<Output = (CacheLookup, QueryPrep)> + Send + 'a {
+        PublicLookupFuture::Ready {
+            cache: self,
+            query,
+            client_sql: None,
+            context,
+        }
     }
 
     /// [`Self::get_with_prep`] for a `query` that is not the text the client
@@ -694,30 +1051,26 @@ impl QueryCache {
     /// the tenant filter may have removed the client's cache hints from it.
     /// `client_sql`, when given, is the client's own text; its hints are
     /// merged into the query's ([`CacheHint::merge`]).
-    pub async fn get_with_prep_hinted(
-        &self,
-        query: &str,
-        client_sql: Option<&str>,
-        context: &CacheContext,
-    ) -> (CacheLookup, QueryPrep) {
-        self.lookup(query, client_sql, context, Instant::now)
+    pub fn get_with_prep_hinted<'a>(
+        &'a self,
+        query: &'a str,
+        client_sql: Option<&'a str>,
+        context: &'a CacheContext,
+    ) -> impl std::future::Future<Output = (CacheLookup, QueryPrep)> + Send + 'a {
+        PublicLookupFuture::Ready {
+            cache: self,
+            query,
+            client_sql,
+            context,
+        }
     }
 
-    /// [`Self::get_with_prep_hinted`] with the time read from `clock`, once,
-    /// past the hint checks (where the lookup takes its start time).
-    /// Refresh-ahead decides on it whether an entry is past its refresh
-    /// point and whether a claim timed out, so tests move it instead of
-    /// sleeping.
-    ///
-    /// A plain call, as is every tier lookup it makes (none waits): the
-    /// async entry points above then carry only their arguments, not the
-    /// lookup's state, which their callers would copy at every await.
     fn lookup(
         &self,
         query: &str,
         client_sql: Option<&str>,
         context: &CacheContext,
-        clock: impl FnOnce() -> Instant,
+        clock: impl Fn() -> Instant,
     ) -> (CacheLookup, QueryPrep) {
         self.lookup_scoped(
             LookupRead {
@@ -734,52 +1087,43 @@ impl QueryCache {
     }
 
     /// Daemon lookup with the complete, immutable startup & settings identity.
-    pub async fn get_scoped(
-        &self,
-        query: &str,
-        client_sql: Option<&str>,
-        context: &CacheContext,
-        namespace: &[u8; 32],
-    ) -> (CacheLookup, QueryPrep) {
-        self.lookup_scoped(
-            LookupRead {
-                query,
-                client_sql,
-                l1_key: None,
-                context,
-                namespace,
-                repeats: false,
-                single_flight: true,
-            },
-            Instant::now,
-        )
+    pub fn get_scoped<'a>(
+        &'a self,
+        query: &'a str,
+        client_sql: Option<&'a str>,
+        context: &'a CacheContext,
+        namespace: &'a [u8; 32],
+    ) -> impl std::future::Future<Output = (CacheLookup, QueryPrep)> + Send + 'a {
+        ScopedLookupFuture::Ready {
+            cache: self,
+            query,
+            client_sql,
+            l1_key: None,
+            context,
+            namespace,
+            repeats: false,
+        }
     }
 
     /// Extended-protocol lookup supporting both per-connection L1 (`l1_key`)
     /// and thread-local `NormalizedQuery` memoization (`repeats`).
-    pub async fn get_extended(
-        &self,
-        query: &str,
-        l1_key: Option<&str>,
-        context: &CacheContext,
-        namespace: &[u8; 32],
+    pub fn get_extended<'a>(
+        &'a self,
+        query: &'a str,
+        l1_key: Option<&'a str>,
+        context: &'a CacheContext,
+        namespace: &'a [u8; 32],
         repeats: bool,
-    ) -> (CacheLookup, QueryPrep) {
-        if l1_key.is_none() && repeats {
-            return self.get_scoped_statement(query, context, namespace);
+    ) -> impl std::future::Future<Output = (CacheLookup, QueryPrep)> + Send + 'a {
+        ScopedLookupFuture::Ready {
+            cache: self,
+            query,
+            client_sql: None,
+            l1_key,
+            context,
+            namespace,
+            repeats,
         }
-        self.lookup_scoped(
-            LookupRead {
-                query,
-                client_sql: None,
-                l1_key,
-                context,
-                namespace,
-                repeats,
-                single_flight: true,
-            },
-            Instant::now,
-        )
     }
 
     /// [`Self::get_scoped`] for a repeating statement without an L1 key.
@@ -829,6 +1173,13 @@ impl QueryCache {
         );
         self.metrics
             .record_single_flight(matches!(lookup, CacheLookup::Hit { .. }), in_time);
+        #[cfg(feature = "distribcache")]
+        if self.peer_mesh.is_some() {
+            let l1_text = l1_key.unwrap_or(query);
+            return self
+                .finish_miss_with_peer_mesh(l1_text, context, lookup, prep)
+                .await;
+        }
         (lookup, prep)
     }
 
@@ -859,14 +1210,17 @@ impl QueryCache {
     fn lookup_scoped(
         &self,
         read: LookupRead<'_>,
-        clock: impl FnOnce() -> Instant,
+        clock: impl Fn() -> Instant,
     ) -> (CacheLookup, QueryPrep) {
         let l1_key = read.l1_key;
         let namespace = *read.namespace;
         let (hit, mut prep) = self.lookup_inner(read, clock);
-        prep.namespace = namespace;
-        if let (CacheLookup::Miss, Some(key)) = (&hit, l1_key) {
-            prep.l1_key = Some(Box::from(key));
+        if matches!(hit, CacheLookup::Miss) && prep.storable() {
+            let ex = prep.extra_mut();
+            ex.namespace = namespace;
+            if let Some(key) = l1_key {
+                ex.l1_key = Some(Box::from(key));
+            }
         }
         (hit, prep)
     }
@@ -911,7 +1265,7 @@ impl QueryCache {
     fn lookup_inner(
         &self,
         read: LookupRead<'_>,
-        clock: impl FnOnce() -> Instant,
+        clock: impl Fn() -> Instant,
     ) -> (CacheLookup, QueryPrep) {
         let LookupRead {
             query,
@@ -923,52 +1277,85 @@ impl QueryCache {
             single_flight,
         } = read;
         let l1_text = l1_key.unwrap_or(query);
-        // Parse cache hints
-        let mut hints = parse_cache_hints(query);
-        if let Some(client_sql) = client_sql {
-            hints.merge(parse_cache_hints(client_sql));
-        }
+        let mut l1_due = None;
+        let mut hints = CacheHint::default();
+        let mut additional = Vec::new();
+        let mut fast_checked_l1 = false;
+        let mut start_opt = None;
 
-        if hints
-            .tables
-            .as_ref()
-            .is_some_and(|tables| tables.len() > self.max_dependency_tables)
-        {
-            hints.skip = true;
-        }
-        let additional = if hints.skip {
-            Vec::new()
-        } else {
-            match hints.additional_tables() {
-                Ok(tables) => tables,
-                Err(()) => {
-                    hints.skip = true;
-                    Vec::new()
+        // PX-P04 fast path: unhinted reads skip `parse_cache_hints`,
+        // `additional_tables` Vec allocation, and `PrepExtra` heap allocation on L1 hits.
+        if client_sql.is_none() && !hints::may_have_hints(query) {
+            fast_checked_l1 = true;
+            if self.config.l1.enabled {
+                let start = clock();
+                start_opt = Some(start);
+                if let Some(conn_id) = context.connection_id {
+                    let l1 = self.get_l1_cache(conn_id);
+                    let hit = match l1.get(l1_text) {
+                        Some(result) if self.is_current(&result) => {
+                            (result.tables.len() <= self.max_dependency_tables).then_some(result)
+                        }
+                        Some(stale) => {
+                            l1.remove(l1_text);
+                            self.metrics.record_stale_rejected();
+                            self.heat.record_stale_rejected(&stale.tables, start);
+                            None
+                        }
+                        None => None,
+                    };
+                    if let Some(result) = hit {
+                        match &self.refresh_ahead {
+                            Some(ra) if ra.due(&result, start) => l1_due = Some(result),
+                            _ => {
+                                self.metrics.record_hit(CacheLevel::L1Hot, start.elapsed());
+                                self.heat.record_hit(&result.tables, start);
+                                return (
+                                    CacheLookup::Hit {
+                                        result,
+                                        level: CacheLevel::L1Hot,
+                                    },
+                                    QueryPrep::hit_empty(hints),
+                                );
+                            }
+                        }
+                    }
                 }
             }
-        };
-        if !self.hint_has_tier(&hints, context) {
-            hints.skip = true;
-        }
+        } else {
+            // Parse cache hints
+            hints = parse_cache_hints(query);
+            if let Some(client_sql) = client_sql {
+                hints.merge(parse_cache_hints(client_sql));
+            }
 
-        // Skip cache if hint says so
-        if hints.skip {
-            self.metrics.record_skip();
-            return (
-                CacheLookup::Miss,
-                QueryPrep {
-                    hints,
-                    namespace: [0; 32],
-                    normalized: None,
-                    keyed_verbatim: false,
-                    generation: None,
-                    semantic: SemanticPrep::NotConsulted,
-                    refresh_claim: None,
-                    l1_key: None,
-                    flight: None,
-                    follow: None,
-                },
-            );
+            if hints
+                .tables
+                .as_ref()
+                .is_some_and(|tables| tables.len() > self.max_dependency_tables)
+            {
+                hints.skip = true;
+            }
+            additional = if hints.skip {
+                Vec::new()
+            } else {
+                match hints.additional_tables() {
+                    Ok(tables) => tables,
+                    Err(()) => {
+                        hints.skip = true;
+                        Vec::new()
+                    }
+                }
+            };
+            if !self.hint_has_tier(&hints, context) {
+                hints.skip = true;
+            }
+
+            // Skip cache if hint says so
+            if hints.skip {
+                self.metrics.record_skip();
+                return (CacheLookup::Miss, QueryPrep::skipped(hints));
+            }
         }
 
         // `cache_refresh` (also `refresh`, `nocache_read`, `cache=refresh`,
@@ -995,7 +1382,7 @@ impl QueryCache {
             return (CacheLookup::Miss, prep);
         }
 
-        let start = clock();
+        let start = start_opt.unwrap_or_else(clock);
 
         // A TTL hint bounds what the read is served too: an entry older than
         // it (stored by an unhinted read, or under a longer hint) is a miss
@@ -1007,13 +1394,8 @@ impl QueryCache {
                 && Self::covers_dependencies(r, &additional)
         };
 
-        // Refresh-ahead: an L1 copy past its refresh point is not served
-        // yet; the shared tier decides below (another connection's refill may
-        // have landed, or this read claims the refill and bypasses the copy).
-        let mut l1_due = None;
-
-        // L1: Check hot cache (exact match, or extended-protocol `l1_key`)
-        if self.config.l1.enabled && hints.allows_l1() {
+        // L1: Check hot cache when not already checked on the unhinted fast path.
+        if !fast_checked_l1 && self.config.l1.enabled && hints.allows_l1() {
             if let Some(conn_id) = context.connection_id {
                 let l1 = self.get_l1_cache(conn_id);
                 let hit = match l1.get(l1_text) {
@@ -1039,18 +1421,7 @@ impl QueryCache {
                                     result,
                                     level: CacheLevel::L1Hot,
                                 },
-                                QueryPrep {
-                                    hints,
-                                    namespace: [0; 32],
-                                    normalized: None,
-                                    keyed_verbatim: false,
-                                    generation: None,
-                                    semantic: SemanticPrep::NotConsulted,
-                                    refresh_claim: None,
-                                    l1_key: None,
-                                    flight: None,
-                                    follow: None,
-                                },
+                                QueryPrep::hit_empty(hints),
                             );
                         }
                     }
@@ -1168,15 +1539,12 @@ impl QueryCache {
                                     },
                                     QueryPrep {
                                         hints,
-                                        namespace: [0; 32],
-                                        normalized: Some(normalized),
                                         keyed_verbatim,
-                                        generation: None,
-                                        semantic,
-                                        refresh_claim: None,
-                                        l1_key: None,
-                                        flight: None,
-                                        follow: None,
+                                        extra: Some(Box::new(PrepExtra {
+                                            normalized: Some(normalized),
+                                            semantic,
+                                            ..Default::default()
+                                        })),
                                     },
                                 );
                             }
@@ -1200,15 +1568,17 @@ impl QueryCache {
         if let Some(flights) = self.flights.as_ref().filter(|_| single_flight) {
             if prep.hints.allows_l2() {
                 match flights.join(cache_key.hash_value()) {
-                    flight::Join::Lead(lead) => prep.flight = Some(lead),
+                    flight::Join::Lead(lead) => {
+                        prep.extra_mut().flight = Some(lead);
+                    }
                     flight::Join::Follow(wait) => {
-                        prep.follow = Some(wait);
+                        prep.extra_mut().follow = Some(wait);
                         return (CacheLookup::Miss, prep);
                     }
                 }
             }
         }
-        if let Some(tables) = prep.normalized.as_ref().map(|n| n.tables.as_slice()) {
+        if let Some(tables) = prep.normalized().map(|n| n.tables.as_slice()) {
             self.metrics.record_miss(start.elapsed());
             self.heat.record_miss(tables, expired, start);
         }
@@ -1230,15 +1600,14 @@ impl QueryCache {
         let generation = Some(self.generation_of(&normalized.tables));
         QueryPrep {
             hints,
-            namespace: [0; 32],
-            normalized: Some(normalized),
             keyed_verbatim,
-            generation,
-            semantic,
-            refresh_claim,
-            l1_key: None,
-            flight: None,
-            follow: None,
+            extra: Some(Box::new(PrepExtra {
+                normalized: Some(normalized),
+                generation,
+                semantic,
+                refresh_claim,
+                ..Default::default()
+            })),
         }
     }
 
@@ -1336,15 +1705,8 @@ impl QueryCache {
     ) {
         let prep = QueryPrep {
             hints: parse_cache_hints(query),
-            namespace: [0; 32],
-            normalized: None,
             keyed_verbatim: false,
-            generation: None,
-            semantic: SemanticPrep::NotConsulted,
-            refresh_claim: None,
-            l1_key: None,
-            flight: None,
-            follow: None,
+            extra: None,
         };
         self.put_prepared(query, context, &prep, data, row_count, execution_time)
             .await
@@ -1366,17 +1728,19 @@ impl QueryCache {
     }
 
     fn build_unprepared(namespace: &[u8; 32], l1_key: Option<&str>, query: &str) -> QueryPrep {
+        let extra = if *namespace != [0; 32] || l1_key.is_some() {
+            Some(Box::new(PrepExtra {
+                namespace: *namespace,
+                l1_key: l1_key.map(Box::from),
+                ..Default::default()
+            }))
+        } else {
+            None
+        };
         QueryPrep {
             hints: parse_cache_hints(query),
-            namespace: *namespace,
-            normalized: None,
             keyed_verbatim: false,
-            generation: None,
-            semantic: SemanticPrep::NotConsulted,
-            refresh_claim: None,
-            l1_key: l1_key.map(Box::from),
-            flight: None,
-            follow: None,
+            extra,
         }
     }
 
@@ -1401,13 +1765,20 @@ impl QueryCache {
         if deps.is_empty() {
             return true;
         }
-        let Some(normalized) = prep.normalized.as_mut() else {
+        let tables_opt = prep
+            .extra
+            .as_deref_mut()
+            .and_then(|ex| ex.normalized.as_mut());
+        let Some(normalized) = tables_opt else {
             return false;
         };
         if !self.add_dependencies(normalized, deps) {
             return false;
         }
-        prep.generation = Some(self.generation_of(&normalized.tables));
+        let gen = self.generation_of(&normalized.tables);
+        if let Some(ex) = prep.extra.as_deref_mut() {
+            ex.generation = Some(gen);
+        }
         true
     }
 
@@ -1416,8 +1787,7 @@ impl QueryCache {
     pub(crate) fn prep_covers(&self, prep: &QueryPrep, deps: &[String]) -> bool {
         deps.is_empty()
             || prep
-                .normalized
-                .as_ref()
+                .normalized()
                 .is_some_and(|n| deps.iter().all(|d| n.tables.contains(d)))
     }
 
@@ -1448,7 +1818,7 @@ impl QueryCache {
         let stored = self
             .store_prepared(query, context, prep, data, row_count, execution_time)
             .await;
-        if let Some(claim) = &prep.refresh_claim {
+        if let Some(claim) = prep.refresh_claim() {
             claim.end(stored);
         }
     }
@@ -1478,7 +1848,7 @@ impl QueryCache {
         // below whether or not the snapshot already included the
         // `invalidate_all` that came with the switch.
         let mut owned_normalized;
-        let (normalized, keyed_verbatim) = match prep.normalized.as_ref() {
+        let (normalized, keyed_verbatim) = match prep.normalized() {
             Some(n) => (n, prep.keyed_verbatim),
             None => {
                 let verbatim = self.heliosdb_backend();
@@ -1508,7 +1878,7 @@ impl QueryCache {
         // The semantic tier's parse: the lookup's, or (a plain `put` of a
         // hinted read) made here, once, for both the TTL and the L3 store.
         let computed;
-        let semantic = match &prep.semantic {
+        let semantic = match prep.semantic() {
             SemanticPrep::NotConsulted if hints.allows_l3() && self.l3_cache.is_some() => {
                 computed = SemanticPrep::of(query, &normalized.tables, &self.config.l3);
                 &computed
@@ -1559,7 +1929,7 @@ impl QueryCache {
         // was set: the flag is checked after the snapshot, so a switch either
         // shows here or retires the entry with its `invalidate_all`.
         let current = self.generation_of(&normalized.tables);
-        let generation = prep.generation.unwrap_or(current);
+        let generation = prep.generation().unwrap_or(current);
         if generation != current || self.heliosdb_backend() != keyed_verbatim {
             self.metrics.record_fill_raced();
             self.heat.record_fill_raced(&normalized.tables);
@@ -1578,21 +1948,28 @@ impl QueryCache {
         };
 
         // Store in L1 (exact match, or extended-protocol `l1_key`), raw
+        let l1_key = prep.extra().and_then(|ex| ex.l1_key.as_deref());
         if self.config.l1.enabled && hints.allows_l1() {
             if let Some(conn_id) = context.connection_id {
                 let l1 = self.get_l1_cache(conn_id);
-                self.l1_store(&l1, prep.l1_key.as_deref().unwrap_or(query), result.clone());
+                self.l1_store(&l1, l1_key.unwrap_or(query), result.clone());
             }
         }
 
+        let ns = *prep.namespace();
+
         // Store in L2 (normalized), in the form made above
         if let (Some(l2), Some(payload)) = (&self.l2_cache, l2_payload) {
-            let cache_key = CacheKey::namespaced(normalized, context, prep.namespace);
+            let cache_key = CacheKey::namespaced(normalized, context, ns);
+            let before_rej = l2.admission_rejected();
             // When L2 must make room, one pass sheds every write-retired
             // entry, on the reclaim thread; so does the pass itself once
             // the map is large enough for its scans to hold this store.
-            let evicted =
-                l2.put_payload_with(cache_key, result.clone(), payload, |l2, entry_size| {
+            let evicted = l2.put_payload_with(
+                cache_key.clone(),
+                result.clone(),
+                payload,
+                |l2, entry_size| {
                     let offloaded = l2.len() > l2_warm::OFFLOAD_SCAN_ENTRIES
                         && self
                             .reclaim_tx
@@ -1606,11 +1983,36 @@ impl QueryCache {
                         |r| !self.is_current(r),
                         |hashes| self.hand_off_shed(hashes),
                     )
-                });
+                },
+            );
+            if l2.admission_rejected() > before_rej {
+                self.metrics.record_admission_rejected();
+            }
             self.metrics.record_evictions(CacheLevel::L2Warm, evicted);
             // Wake single-flight followers immediately now that L2 holds the
             // entry, without waiting for optional L3 semantic work below!
             prep.end_flight();
+
+            #[cfg(feature = "distribcache")]
+            if let Some(mesh) = &self.peer_mesh {
+                let mesh = Arc::clone(mesh);
+                let fp = crate::distribcache::QueryFingerprint {
+                    template: normalized.fingerprint.clone(),
+                    tables: normalized.tables.clone(),
+                    param_hash: Some(cache_key.hash_value()),
+                };
+                let entry = crate::distribcache::CacheEntry::new(
+                    result.data.to_vec(),
+                    normalized.tables.clone(),
+                    result.row_count,
+                )
+                .with_ttl(result.ttl);
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _ = mesh.insert(fp, entry).await;
+                    });
+                }
+            }
             // The entry is not registered in the invalidation index: a
             // write retires it through its tables' generations, and nothing
             // read the per-table key sets, which only a write to the table
@@ -1626,8 +2028,7 @@ impl QueryCache {
         // backend may have been dialed for this very read).
         if hints.allows_l3() && !self.canonical_tier_off() {
             if let (Some(l3), SemanticPrep::Canonical(c)) = (&self.l3_cache, semantic) {
-                let evicted =
-                    l3.store_scoped(c, context, &prep.namespace, result, &|r| self.is_current(r));
+                let evicted = l3.store_scoped(c, context, &ns, result, &|r| self.is_current(r));
                 self.metrics
                     .record_evictions(CacheLevel::L3Semantic, evicted);
             }
@@ -1671,6 +2072,20 @@ impl QueryCache {
     pub fn mark_written(&self, tables: &[String]) {
         self.heat.record_invalidation(tables);
         self.generations.mark_written(tables);
+        #[cfg(feature = "distribcache")]
+        if let Some(mesh) = &self.peer_mesh {
+            if !tables.is_empty() {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let mesh = Arc::clone(mesh);
+                    let tables = tables.to_vec();
+                    rt.spawn(async move {
+                        for t in &tables {
+                            let _ = mesh.invalidate_table(t).await;
+                        }
+                    });
+                }
+            }
+        }
     }
 
     /// The write generations this cache reads ([`Self::with_generations`]).
@@ -2638,7 +3053,7 @@ mod tests {
         let (lookup, prep) = cache.get_with_prep(sql, &ctx).await;
         assert!(matches!(lookup, CacheLookup::Miss));
         assert!(!prep.hints.skip);
-        let normalized = prep.normalized.as_ref().expect("miss normalizes once");
+        let normalized = prep.normalized().expect("miss normalizes once");
         let fresh = cache.normalizer.normalize(sql);
         assert_eq!(normalized.fingerprint, fresh.fingerprint);
         assert_eq!(normalized.hash, fresh.hash);
@@ -2961,7 +3376,7 @@ mod tests {
         ] {
             let (lookup, prep) = cache.get_with_prep(sql, &ctx(1)).await;
             assert!(matches!(lookup, CacheLookup::Miss));
-            assert!(matches!(prep.semantic, SemanticPrep::Ineligible), "{sql}");
+            assert!(matches!(prep.semantic(), SemanticPrep::Ineligible), "{sql}");
         }
         // Unhinted reads never count.
         let _ = cache.get("SELECT 1", &ctx(1)).await;
@@ -2983,9 +3398,9 @@ mod tests {
         config.l3.max_statement_bytes = short.len();
         let cache = QueryCache::new(config);
         let (_, prep) = cache.get_with_prep(short, &ctx(1)).await;
-        assert!(matches!(prep.semantic, SemanticPrep::Canonical(_)));
+        assert!(matches!(prep.semantic(), SemanticPrep::Canonical(_)));
         let (_, prep) = cache.get_with_prep(long, &ctx(1)).await;
-        assert!(matches!(prep.semantic, SemanticPrep::Ineligible));
+        assert!(matches!(prep.semantic(), SemanticPrep::Ineligible));
         fill(&cache, long, 2, b"v").await;
         let health = cache.semantic_health().unwrap();
         assert_eq!((health.ineligible, health.entries), (2, 0), "{health:?}");
@@ -3039,7 +3454,7 @@ mod tests {
             .get_with_prep_hinted(forwarded, Some(client), &ctx(1))
             .await;
         assert!(matches!(lookup, CacheLookup::Miss));
-        assert!(matches!(prep.semantic, SemanticPrep::Canonical(_)));
+        assert!(matches!(prep.semantic(), SemanticPrep::Canonical(_)));
         cache
             .put_prepared(
                 forwarded,
@@ -3151,7 +3566,7 @@ mod tests {
         let (lookup, prep) = cache.get_with_prep(sql, &ctx).await;
         assert!(matches!(lookup, CacheLookup::Miss));
         assert!(prep.hints.skip);
-        assert!(prep.normalized.is_none(), "skip must not normalize");
+        assert!(prep.normalized().is_none(), "skip must not normalize");
 
         cache
             .put_prepared(
@@ -3514,10 +3929,10 @@ mod tests {
         assert!(matches!(lookup, CacheLookup::Miss));
         assert!(cache.note_heliosdb_backend());
         // The snapshot taken after the switch.
-        let tables = prep.normalized.as_ref().expect("normalized").tables.clone();
-        prep.generation = Some(cache.generation_of(&tables));
+        let tables = prep.normalized().expect("normalized").tables.clone();
+        prep.extra_mut().generation = Some(cache.generation_of(&tables));
         assert_eq!(
-            prep.normalized.as_ref().unwrap().fingerprint,
+            prep.normalized().unwrap().fingerprint,
             cache.normalizer.normalize_with(plain, true).fingerprint,
             "the collapsed key of one is the verbatim key of the other"
         );

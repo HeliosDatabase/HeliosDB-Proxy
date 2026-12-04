@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use dashmap::DashMap;
 
+use super::admission::TinyLfuSketch;
 use super::codec::{self, L2Codec, L2Payload};
 use super::config::{L2Config, StorageBackend};
 use super::result::{CacheKey, CachedResult, L2Entry};
-use crate::config::CacheCompression;
+use crate::config::CacheAdmissionPolicy;
 
 /// L2 warm cache (shared across connections)
 ///
@@ -55,6 +56,12 @@ pub struct L2WarmCache {
     /// Bytes compression saves on the entries in memory: their raw minus
     /// their stored payload sizes.
     compression_saved: AtomicUsize,
+
+    /// Optional TinyLFU frequency sketch for admission filtering at capacity (`PX-P08`).
+    admission: Option<TinyLfuSketch>,
+
+    /// Candidate entries rejected by TinyLFU admission filtering.
+    admission_rejected: AtomicUsize,
 
     /// Set while an eviction pass runs. When L2 fills up, every concurrent
     /// put would otherwise scan and shed the same entries — a herd that
@@ -116,10 +123,18 @@ impl L2WarmCache {
             None
         };
 
+        let admission = match config.admission_policy {
+            CacheAdmissionPolicy::Always => None,
+            CacheAdmissionPolicy::Tinylfu => {
+                Some(TinyLfuSketch::new(config.admission_sketch_counters))
+            }
+        };
+
         Self {
             codec: L2Codec {
                 compression: config.compression,
                 min_bytes: config.compression_min_bytes,
+                adaptive_zstd_min_bytes: config.adaptive_zstd_min_bytes,
                 zstd_level: config.zstd_level,
             },
             config,
@@ -127,6 +142,8 @@ impl L2WarmCache {
             mmap_storage,
             memory_usage: AtomicUsize::new(0),
             compression_saved: AtomicUsize::new(0),
+            admission,
+            admission_rejected: AtomicUsize::new(0),
             evicting: AtomicBool::new(false),
         }
     }
@@ -143,9 +160,7 @@ impl L2WarmCache {
     /// cache does on the blocking thread pool rather than the async worker
     /// (LZ4 is fast enough to run inline).
     pub fn compresses_off_worker(&self, len: usize) -> bool {
-        self.config.enabled
-            && self.codec.compression == CacheCompression::Zstd
-            && self.codec.applies(len)
+        self.config.enabled && self.codec.uses_zstd(len)
     }
 
     /// Look up a cache key
@@ -175,6 +190,9 @@ impl L2WarmCache {
         }
 
         let hash = key.hash_value();
+        if let Some(sketch) = &self.admission {
+            sketch.record(hash);
+        }
 
         // Try memory storage first. A raw entry is served under the shard's
         // lock; a compressed one is copied out (a reference count) and
@@ -336,6 +354,34 @@ impl L2WarmCache {
             .get(&hash)
             .map(|e| e.memory_size)
             .unwrap_or(0);
+
+        if replacing == 0 && current_usage + entry_size > max_bytes {
+            if let Some(sketch) = &self.admission {
+                if sketch.estimate(hash) == 0 {
+                    sketch.record(hash);
+                }
+                // Match TinyLFU's candidate comparison against the LRU eviction
+                // candidate (`evict_to_fit` evicts expired entries first, then
+                // oldest `last_access`) rather than an arbitrary hash bucket.
+                let mut oldest_expired = false;
+                let mut oldest_access: Option<Instant> = None;
+                let mut victim_hash: Option<u64> = None;
+                for e in self.memory_entries.iter() {
+                    if e.is_expired() {
+                        oldest_expired = true;
+                        break;
+                    }
+                    if oldest_access.is_none_or(|prev| e.last_access < prev) {
+                        oldest_access = Some(e.last_access);
+                        victim_hash = Some(*e.key());
+                    }
+                }
+                if !oldest_expired && !sketch.admit(hash, victim_hash) {
+                    self.admission_rejected.fetch_add(1, Ordering::Relaxed);
+                    return 0;
+                }
+            }
+        }
 
         if current_usage.saturating_sub(replacing) + entry_size > max_bytes
             && self
@@ -526,6 +572,11 @@ impl L2WarmCache {
     /// stored size of their payloads (`0` without compression).
     pub fn compression_saved_bytes(&self) -> usize {
         self.compression_saved.load(Ordering::Relaxed)
+    }
+
+    /// Number of cold L2 puts rejected by TinyLFU admission filtering.
+    pub fn admission_rejected(&self) -> u64 {
+        self.admission_rejected.load(Ordering::Relaxed) as u64
     }
 
     /// Get cache statistics
@@ -945,6 +996,7 @@ pub struct L2CacheStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::CacheCompression;
     use std::time::Duration;
 
     fn create_result(data: &str) -> CachedResult {
@@ -1581,6 +1633,16 @@ mod tests {
         let zstd = codec_cache(CacheCompression::Zstd, 1024 * 1024);
         assert!(zstd.compresses_off_worker(4096));
         assert!(!zstd.compresses_off_worker(4095));
+        let adaptive = L2WarmCache::new(L2Config {
+            max_bytes: 1024 * 1024,
+            compression: CacheCompression::Adaptive,
+            compression_min_bytes: 4096,
+            adaptive_zstd_min_bytes: 16384,
+            ..L2Config::default()
+        });
+        assert!(!adaptive.compresses_off_worker(4096));
+        assert!(!adaptive.compresses_off_worker(16383));
+        assert!(adaptive.compresses_off_worker(16384));
         assert!(!codec_cache(CacheCompression::Lz4, 1024 * 1024).compresses_off_worker(1 << 20));
         assert!(!codec_cache(CacheCompression::None, 1024 * 1024).compresses_off_worker(1 << 20));
         let off = L2WarmCache::new(L2Config {
@@ -1838,6 +1900,62 @@ mod tests {
         assert_eq!(back.data, result.data, "from the file");
         assert!(cache.compression_saved_bytes() > 0, "promoted compressed");
         assert_eq!(cache.get(&key).await.unwrap().data, result.data);
+    }
+
+    #[tokio::test]
+    async fn tinylfu_protects_hot_working_set_against_cold_scan() {
+        let entry_size = sized(1024).size() + std::mem::size_of::<L2Entry>();
+        let budget = entry_size * 25;
+        let lru_only = L2WarmCache::new(L2Config {
+            max_bytes: budget,
+            evict_headroom_pct: 0,
+            admission_policy: CacheAdmissionPolicy::Always,
+            ..L2Config::default()
+        });
+        let tinylfu = L2WarmCache::new(L2Config {
+            max_bytes: budget,
+            evict_headroom_pct: 0,
+            admission_policy: CacheAdmissionPolicy::Tinylfu,
+            admission_sketch_counters: 4096,
+            ..L2Config::default()
+        });
+
+        for cache in [&lru_only, &tinylfu] {
+            for k in 0..20u64 {
+                cache.put(create_key(k), sized(1024)).await;
+            }
+            for _ in 0..8 {
+                for k in 0..20u64 {
+                    assert!(cache.get(&create_key(k)).await.is_some());
+                }
+            }
+            // Now bombard with a 10x stream of one-hit-wonder cold keys.
+            for c in 10_000..10_200u64 {
+                let k = create_key(c);
+                let _ = cache.get(&k).await;
+                cache.put(k, sized(1024)).await;
+            }
+        }
+
+        let mut lru_hits = 0usize;
+        let mut lfu_hits = 0usize;
+        for k in 0..20u64 {
+            if lru_only.get(&create_key(k)).await.is_some() {
+                lru_hits += 1;
+            }
+            if tinylfu.get(&create_key(k)).await.is_some() {
+                lfu_hits += 1;
+            }
+        }
+        assert_eq!(
+            lru_hits, 0,
+            "baseline LRU gets completely washed out by scan"
+        );
+        assert!(
+            lfu_hits >= 17,
+            "expected >= 85% (17/20) hot working set survival under TinyLFU, got {lfu_hits}/20"
+        );
+        assert!(tinylfu.admission_rejected() > 0);
     }
 
     #[test]

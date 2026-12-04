@@ -263,6 +263,16 @@ impl ProxyServer {
         if !(may_write || sw.hold_reads) || session.in_transaction.load(Ordering::Relaxed) {
             return None;
         }
+        if state.sharding.is_some()
+            && matches!(
+                sw.gate.hold_status().scope,
+                Some(crate::switchover_buffer::HoldScope::ShardRange { .. })
+            )
+        {
+            // Defer slot-scoped S4 handover holds until `sharding_relay` resolves `(shard_id, slot)`,
+            // so queries on disjoint slots/shards are never blocked by `gate.hold(deadline)`.
+            return None;
+        }
         let deadline = tokio::time::Instant::now() + config.write_timeout();
         let mut permit = match sw.gate.hold(deadline) {
             Ok(permit) => permit,
@@ -299,6 +309,64 @@ impl ProxyServer {
                 HOLD_TIMEOUT_SQLSTATE,
                 "a switchover hold did not end within write_timeout_secs; the statement was \
                  not run",
+            )),
+        }
+    }
+
+    /// Slot-scoped variant of [`Self::switchover_gate`] for `PX-W09` `S4` handover holds:
+    /// holds ONLY when the target `(shard_id, slot)` falls inside the active `HoldScope::ShardRange`.
+    /// Returns `Ok(true)` if the request was held and released (caller should re-snapshot map),
+    /// `Ok(false)` if not held, or `Err(error_response_bytes)` if full/timed out.
+    pub(super) async fn switchover_gate_for_slot(
+        may_write: bool,
+        shard_id: Option<&str>,
+        slot: Option<u16>,
+        session: &ClientSession,
+        state: &ServerState,
+        config: &ProxyConfig,
+    ) -> std::result::Result<bool, Vec<u8>> {
+        let sw = &state.switchover;
+        if !(may_write || sw.hold_reads) || session.in_transaction.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let deadline = tokio::time::Instant::now() + config.write_timeout();
+        let mut permit = match sw.gate.hold_for_slot(deadline, shard_id, slot) {
+            Ok(permit) => permit,
+            Err(HoldError::NotHolding) => return Ok(false),
+            Err(HoldError::Full) => {
+                tracing::warn!(
+                    client = %session.client_addr,
+                    "switchover slot hold full ([switchover] max_held_requests): request refused"
+                );
+                return Err(Self::create_error_response(
+                    HOLD_FULL_SQLSTATE,
+                    "too many requests are held for a shard range handover \
+                     ([switchover] max_held_requests); the statement was not run",
+                ));
+            }
+        };
+        match permit.wait().await {
+            HoldOutcome::Released => {
+                let held_for = permit.held_for();
+                drop(permit);
+                tracing::debug!(
+                    target: "helios::switchover",
+                    shard = shard_id.unwrap_or("-"),
+                    slot = slot.unwrap_or(u16::MAX),
+                    held_ms = held_for.as_millis() as u64,
+                    "held shard-range request released"
+                );
+                let jitter = sw.jitter(session.id.as_u128() as u64, held_for.as_nanos() as u64);
+                if !jitter.is_zero() {
+                    tokio::time::sleep_until((tokio::time::Instant::now() + jitter).min(deadline))
+                        .await;
+                }
+                Ok(true)
+            }
+            HoldOutcome::TimedOut => Err(Self::create_error_response(
+                HOLD_TIMEOUT_SQLSTATE,
+                "a shard range handover hold did not end within write_timeout_secs; the \
+                 statement was not run",
             )),
         }
     }

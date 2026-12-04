@@ -71,10 +71,25 @@ pub(crate) use read_relations::{
 use std::borrow::Cow;
 
 /// Kind byte of a `'…'` string literal in [`Fingerprint::kinds`].
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 pub(crate) const KIND_STRING: u8 = b's';
 /// Kind byte of a `$tag$…$tag$` literal in [`Fingerprint::kinds`].
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 pub(crate) const KIND_DOLLAR: u8 = b'd';
 /// Kind byte of a numeric literal in [`Fingerprint::kinds`].
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 pub(crate) const KIND_NUMBER: u8 = b'n';
 
 /// Whether HeliosDB-Nano's time-travel rewrite may fire on the words `before`
@@ -88,6 +103,11 @@ pub(crate) const KIND_NUMBER: u8 = b'n';
 /// that end in `as` and start with `of` (`AS office`), or end in `versions`
 /// and start with `between` (`conversions BETWEEN 1 AND 5`), compared the
 /// way it upper-cases them.
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 pub(crate) fn nano_time_travel_words(before: &str, after: &str) -> bool {
     // No character but `o`/`O` (`b`/`B`) upper-cases to a string that starts
     // with `O` (`B`): a cheap exact filter.
@@ -119,6 +139,11 @@ pub(crate) fn nano_time_travel_words(before: &str, after: &str) -> bool {
 /// has its own: on a HeliosDB backend the L2 and edge keys therefore keep
 /// every run of whitespace and every comment ([`fingerprint_verbatim`]); this
 /// check only narrows the collapsed fingerprint used for other backends.
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 pub(crate) fn nano_rewrite_words(before: &str, after: &str) -> bool {
     // No character but `d`/`D` upper-cases to a string that starts with `D`,
     // and none but `i`/`I` and `ı` (U+0131, UTF-8 0xC4 0xB1) with `I`: a cheap
@@ -137,6 +162,11 @@ pub(crate) fn nano_rewrite_words(before: &str, after: &str) -> bool {
 
 /// Whether `word` upper-cased (as Rust and HeliosDB-Nano do it, Unicode
 /// included) starts with the upper-case ASCII `prefix`.
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 fn upper_starts_with(word: &str, prefix: &str) -> bool {
     if word.is_ascii() {
         word.len() >= prefix.len()
@@ -147,6 +177,11 @@ fn upper_starts_with(word: &str, prefix: &str) -> bool {
 }
 
 /// Whether `word` upper-cased ends with the upper-case ASCII `suffix`.
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 fn upper_ends_with(word: &str, suffix: &str) -> bool {
     if word.is_ascii() {
         word.len() >= suffix.len()
@@ -2266,6 +2301,11 @@ mod read_relations {
 /// or dollar quote it ends elsewhere ([`Piece::Rest`]), and throughout a
 /// statement one of its spacing-exact rewrites (time travel, `SECURITY
 /// DEFINER`, `AS IDENTITY`) may fire on ([`fingerprint`]).
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Fingerprint {
     /// The normalized text.
@@ -2281,6 +2321,11 @@ pub(crate) struct Fingerprint {
     pub(crate) marks: Vec<u32>,
 }
 
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 impl Fingerprint {
     /// Replace one literal with `?`.
     fn mask(&mut self, kind: u8, value: &str) {
@@ -2313,6 +2358,11 @@ impl Fingerprint {
 /// whitespace collapses to a space, and every piece starts with a byte that
 /// is not whitespace (a fingerprint kept verbatim, see [`fingerprint`], is
 /// one whose words make every statement sharing it keep it verbatim too).
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 const STRING_CONTINUATION: char = '\n';
 
 /// What HeliosDB-Nano's and HeliosDB-Lite's spacing-exact text rewrites
@@ -2325,6 +2375,11 @@ const STRING_CONTINUATION: char = '\n';
 /// HeliosDB-Lite cuts such a clause out of the raw text before parsing,
 /// across the end of a comment (`-- as of now` newline `WHERE id = 1` loses
 /// its `WHERE`). Each holds a space.
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 pub(crate) const NANO_REWRITE_TEXTS: &[&str] = &[
     "AS OF",
     "VERSIONS BETWEEN",
@@ -2338,6 +2393,11 @@ pub(crate) const NANO_REWRITE_TEXTS: &[&str] = &[
 /// `to_uppercase`, so `aſ of` is `AS OF`), holds one of
 /// [`NANO_REWRITE_TEXTS`]. No character upper-cases to a space, so a text
 /// without one never does (no scan, no allocation).
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 pub(crate) fn holds_nano_rewrite_text(text: &str) -> bool {
     if memchr::memchr(b' ', text.as_bytes()).is_none() {
         return false;
@@ -2361,6 +2421,11 @@ pub(crate) fn holds_nano_rewrite_text(text: &str) -> bool {
 /// `pg_tables` with five columns and `tablename='x'` with eight. Every
 /// catalog name and psql signature it matches holds one of the two, its
 /// psql signatures in literals too. One pass over the `_` bytes.
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 pub(crate) fn names_nano_catalog(sql: &[u8]) -> bool {
     memchr::memchr_iter(b'_', sql).any(|i| {
         (i >= 2 && sql[i - 2..i].eq_ignore_ascii_case(b"pg"))
@@ -2474,6 +2539,11 @@ fn holds_time_travel_words(text: &str) -> bool {
 /// HeliosDB-Nano's point-lookup fast path declines any statement holding a
 /// comment and looks its table up as written while its planner folds the
 /// name, and its empty-projection rewrite matches `select from ` exactly.
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 pub(crate) fn fingerprint_verbatim(sql: &str) -> Fingerprint {
     fingerprint_with(sql, true).unwrap_or_default()
 }
@@ -2486,6 +2556,11 @@ pub(crate) fn fingerprint_verbatim(sql: &str) -> Fingerprint {
 /// HeliosDB-Nano answers by matching the raw text ([`names_nano_catalog`]),
 /// since what the backend reads depends on them. On a HeliosDB backend the
 /// caches use [`fingerprint_verbatim`] for every statement.
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 pub(crate) fn fingerprint(sql: &str) -> Fingerprint {
     fingerprint_with(sql, false).unwrap_or_else(|| fingerprint_verbatim(sql))
 }
@@ -2497,6 +2572,11 @@ pub(crate) fn fingerprint(sql: &str) -> Fingerprint {
 /// statement names a catalog it emulates), or with them all kept
 /// `verbatim`: then two statements share a fingerprint only if they differ
 /// in literal values alone.
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "wasm-plugins"
+))]
 fn fingerprint_with(sql: &str, verbatim: bool) -> Option<Fingerprint> {
     if !verbatim && names_nano_catalog(sql.as_bytes()) {
         return None;

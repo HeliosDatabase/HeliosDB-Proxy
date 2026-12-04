@@ -133,6 +133,11 @@ pub trait NodeControl: Send + Sync {
 
     /// The current overrides.
     fn overrides(&self) -> HashMap<String, NodeOverride>;
+
+    /// Promote `addr` as the active primary target after an orchestration cutover.
+    fn promote_primary(&self, _addr: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -17,6 +17,12 @@
 #[path = "../common_tmp.rs"]
 mod common_tmp;
 mod fixture;
+#[cfg(all(feature = "query-cache", feature = "lag-routing"))]
+mod fleet_cluster_cli;
+#[cfg(feature = "postgres-topology")]
+mod ha_fault_drills;
+mod shard_cli;
+mod sharding_e2e;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers kept from the original file

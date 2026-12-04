@@ -870,6 +870,26 @@ impl ProxyServer {
                 .fetch_max(min_lsn, Ordering::AcqRel);
             session.explicit_min_lsn.store(true, Ordering::Release);
         }
+        if let Some(raw_tok) = params.get("helios.resume_token") {
+            match crate::lsn::ResumeToken::decode_and_verify(
+                raw_tok,
+                state.causal_secret().as_deref(),
+            ) {
+                Ok(tok) => {
+                    if tok.min_lsn > 0 {
+                        session
+                            .required_min_lsn
+                            .fetch_max(tok.min_lsn, Ordering::AcqRel);
+                        session.explicit_min_lsn.store(true, Ordering::Release);
+                    }
+                }
+                Err(err) => {
+                    return Err(ProxyError::Protocol(format!(
+                        "invalid helios.resume_token startup parameter: {err}"
+                    )));
+                }
+            }
+        }
         session.invalidate_journal_identity();
         // What plugin hook calls of this session carry (the client's own
         // startup parameters, not a cutover's substitutes).

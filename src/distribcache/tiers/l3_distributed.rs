@@ -482,7 +482,11 @@ pub struct DistributedCache {
     replication_failures: AtomicU64,
     /// Peer invalidations that were not acknowledged
     invalidation_failures: AtomicU64,
+    /// Optional hook notified whenever a remote peer invalidates a table.
+    on_invalidate_table: std::sync::RwLock<Option<InvalidateTableHook>>,
 }
+
+type InvalidateTableHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl DistributedCache {
     /// Create a new distributed cache
@@ -511,6 +515,14 @@ impl DistributedCache {
             healthy_peers: AtomicU32::new(peer_addrs.len() as u32),
             replication_failures: AtomicU64::new(0),
             invalidation_failures: AtomicU64::new(0),
+            on_invalidate_table: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// Register a local hook fired when an inbound peer message invalidates a table.
+    pub fn set_on_invalidate_table(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        if let Ok(mut guard) = self.on_invalidate_table.write() {
+            *guard = Some(hook);
         }
     }
 
@@ -938,6 +950,11 @@ impl DistributedCache {
                     Err(_) => return Ok(()),
                 };
                 let removed = self.remove_local_table(&table);
+                if let Ok(guard) = self.on_invalidate_table.read() {
+                    if let Some(hook) = guard.as_ref() {
+                        hook(&table);
+                    }
+                }
                 let mut out = vec![MessageType::InvalidateResponse as u8];
                 out.extend_from_slice(&removed.to_le_bytes());
                 writer.write_all(&out).await?;

@@ -65,6 +65,15 @@ pub struct CacheMetrics {
     /// Single-flight followers woken in time where the leader did not populate L2.
     single_flight_unfilled: AtomicU64,
 
+    /// Cold L2 candidates rejected by TinyLFU admission filter at capacity.
+    admission_rejected: AtomicU64,
+
+    /// Cache warm queries populated cleanly (`PX-P08`).
+    warm_completed: AtomicU64,
+
+    /// Cache warm queries that failed (`PX-P08`).
+    warm_failed: AtomicU64,
+
     /// Creation time
     created_at: Instant,
 }
@@ -186,6 +195,9 @@ impl CacheMetrics {
             single_flight_collapsed: AtomicU64::new(0),
             single_flight_timeouts: AtomicU64::new(0),
             single_flight_unfilled: AtomicU64::new(0),
+            admission_rejected: AtomicU64::new(0),
+            warm_completed: AtomicU64::new(0),
+            warm_failed: AtomicU64::new(0),
             created_at: Instant::now(),
         }
     }
@@ -292,6 +304,33 @@ impl CacheMetrics {
         self.size_exceeded.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record a cold entry rejected by TinyLFU L2 admission control.
+    pub fn record_admission_rejected(&self) {
+        self.admission_rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Cold entries rejected by TinyLFU L2 admission control.
+    pub fn admission_rejected(&self) -> u64 {
+        self.admission_rejected.load(Ordering::Relaxed)
+    }
+
+    /// Record a cache warming outcome (`PX-P08`).
+    pub fn record_warm_result(&self, succeeded: bool) {
+        if succeeded {
+            self.warm_completed.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.warm_failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Cache warming outcome counters: `(completed, failed)`.
+    pub fn warm_stats(&self) -> (u64, u64) {
+        (
+            self.warm_completed.load(Ordering::Relaxed),
+            self.warm_failed.load(Ordering::Relaxed),
+        )
+    }
+
     /// Record eviction for a cache level
     pub fn record_eviction(&self, level: CacheLevel) {
         self.record_evictions(level, 1);
@@ -359,6 +398,7 @@ impl CacheMetrics {
             tables_invalidated: self.tables_invalidated.load(Ordering::Relaxed),
             clears: self.clears.load(Ordering::Relaxed),
             size_exceeded: self.size_exceeded.load(Ordering::Relaxed),
+            admission_rejected: self.admission_rejected.load(Ordering::Relaxed),
             uptime_secs: self.created_at.elapsed().as_secs(),
         }
     }
@@ -458,6 +498,9 @@ pub struct CacheStatsSnapshot {
 
     /// Requests rejected due to size limits
     pub size_exceeded: u64,
+
+    /// Cold entries rejected by TinyLFU L2 admission control
+    pub admission_rejected: u64,
 
     /// Uptime in seconds
     pub uptime_secs: u64,

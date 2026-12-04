@@ -72,6 +72,21 @@ pub(crate) enum AdminResponse {
     Html(u16, &'static str),
 }
 
+/// Shared live cutover override switch type alias.
+pub type CutoverSwitch = Arc<arc_swap::ArcSwap<Option<Arc<crate::mirror::CutoverTarget>>>>;
+/// Drain callback wired from `ProxyServer` (`POST /api/admin/{drain,undrain}`).
+pub type DrainControlFn = Arc<dyn Fn(bool) + Send + Sync>;
+/// Live reload callback wired from `ProxyServer` (`POST /api/admin/reload`).
+pub type ReloadControlFn = Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = std::result::Result<(bool, String), String>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
 /// Shared admin state
 pub struct AdminState {
     /// Node health status
@@ -200,6 +215,19 @@ pub struct AdminState {
     /// Attached at startup; `None` in session mode.
     #[cfg(feature = "pool-modes")]
     pub backend_pool: RwLock<Option<Arc<crate::pool::BackendIdlePool>>>,
+    /// Zero-downtime major-version upgrade orchestrator (`PX-W11`).
+    pub upgrade_orchestrator: RwLock<Option<Arc<crate::upgrade_orchestrator::UpgradeOrchestrator>>>,
+    /// Proxy-wide cutover override shared with `/api/migration/cutover` &
+    /// `/api/upgrade/{id}/tick`.
+    pub cutover: RwLock<Option<CutoverSwitch>>,
+    /// Multi-proxy fleet coordinator (`PX-H01`).
+    pub fleet: RwLock<Option<Arc<crate::fleet::FleetCoordinator>>>,
+    /// Intelligent sharding coordinator (`PX-W09`).
+    pub sharding: RwLock<Option<Arc<crate::sharding::ShardRuntime>>>,
+    /// Callback toggling server-wide drain mode (`POST /api/admin/{drain,undrain}`).
+    pub drain_control: RwLock<Option<DrainControlFn>>,
+    /// Callback running disk config reload (`POST /api/admin/reload`).
+    pub reload_control: RwLock<Option<ReloadControlFn>>,
     /// When this state was created (daemon startup): `/api/stats`
     /// `uptime_secs`.
     started_at: std::time::Instant,
@@ -215,7 +243,7 @@ pub struct MigrationInfo {
     /// Mirror config (source + target) for snapshot bootstrap.
     pub config: crate::config::MirrorConfig,
     /// The proxy's cutover switch and the target to promote to.
-    pub cutover: Arc<arc_swap::ArcSwap<Option<Arc<crate::mirror::CutoverTarget>>>>,
+    pub cutover: CutoverSwitch,
     pub cutover_target: crate::mirror::CutoverTarget,
 }
 
@@ -251,6 +279,9 @@ pub struct ConfigSnapshot {
     /// SIGHUP reload. Empty when the config came from CLI flags.
     #[serde(default)]
     pub ignored_config_keys: Vec<String>,
+    /// Canonical SHA-256 fingerprint of this config for fleet drift detection.
+    #[serde(default)]
+    pub config_sha256: String,
 }
 
 /// Node configuration snapshot
@@ -512,21 +543,41 @@ impl AdminServer {
         // dashboard shell (`/`, `/ui`) also stays open so operators can load
         // the UI without first knowing the token. Everything else is rejected
         // with 401 JSON unless `Authorization: Bearer <token>` matches.
+        let mut fleet_hmac_candidate = false;
+        let mut bearer_ok = false;
         {
             let required = state.auth_token.read().await.clone();
+            let has_fleet_sig = method == "POST"
+                && matches!(
+                    path_only,
+                    "/api/fleet/promote_claim" | "/api/fleet/invalidate"
+                )
+                && headers.iter().any(|h| {
+                    h.split_once(':').is_some_and(|(k, _)| {
+                        k.trim()
+                            .eq_ignore_ascii_case(crate::fleet::FLEET_SIGNATURE_HEADER)
+                    })
+                });
             if let Some(token) = required {
                 let is_open = method == "GET"
                     && (Self::is_probe_path(path_only)
                         || matches!(path_only, "/" | "/ui" | "/ui/"));
-                if !is_open && !Self::admin_authorized(&headers, &token) {
-                    Self::send_json_response(
-                        &mut writer,
-                        401,
-                        &serde_json::json!({ "error": "missing or invalid admin bearer token" }),
-                    )
-                    .await?;
-                    return Ok(());
+                bearer_ok = Self::admin_authorized(&headers, &token);
+                if !is_open && !bearer_ok {
+                    if has_fleet_sig {
+                        fleet_hmac_candidate = true;
+                    } else {
+                        Self::send_json_response(
+                            &mut writer,
+                            401,
+                            &serde_json::json!({ "error": "missing or invalid admin bearer token" }),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
                 }
+            } else if has_fleet_sig {
+                fleet_hmac_candidate = true;
             }
         }
 
@@ -578,6 +629,33 @@ impl AdminServer {
         } else {
             None
         };
+
+        if method == "POST"
+            && matches!(
+                path_only,
+                "/api/fleet/promote_claim" | "/api/fleet/invalidate"
+            )
+            && !bearer_ok
+        {
+            let fleet_guard = state.fleet.read().await.clone();
+            let has_secret = fleet_guard.as_ref().and_then(|f| f.secret()).is_some();
+            if fleet_hmac_candidate || has_secret {
+                let raw_bytes = body.as_deref().unwrap_or("").as_bytes();
+                let verified = match fleet_guard.as_ref() {
+                    Some(f) => f.verify_request(method, path_only, raw_bytes, &headers),
+                    None => Err("fleet coordinator not attached"),
+                };
+                if let Err(msg) = verified {
+                    Self::send_json_response(
+                        &mut writer,
+                        401,
+                        &serde_json::json!({ "error": msg }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+        }
 
         match Self::dispatch_request(method, path, body.as_deref(), &state).await {
             Ok(AdminResponse::Json(status, body)) => {
@@ -1141,6 +1219,8 @@ impl AdminServer {
             ("GET", p) if p == "/api/cache/heatmap" || p.starts_with("/api/cache/heatmap?") => {
                 Self::handle_cache_heatmap(state).await
             }
+            #[cfg(feature = "query-cache")]
+            ("POST", "/api/cache/warm") => Self::handle_cache_warm(body, state).await,
             #[cfg(not(feature = "query-cache"))]
             ("GET", p) if p == "/api/cache/heatmap" || p.starts_with("/api/cache/heatmap?") => {
                 Ok((
@@ -1148,6 +1228,30 @@ impl AdminServer {
                     serde_json::json!({ "error": "query-cache feature not compiled in" }),
                 ))
             }
+            #[cfg(not(feature = "query-cache"))]
+            ("POST", "/api/cache/warm") => Ok((
+                503,
+                serde_json::json!({ "error": "query-cache feature not compiled in" }),
+            )),
+            ("POST", "/api/cache/invalidate") => Self::handle_cache_invalidate(body, state).await,
+            ("POST", "/api/cache/flush") => Self::handle_cache_invalidate(None, state).await,
+
+            // Fleet coordination & live admin lifecycle (`PX-H01` / `PX-H02`).
+            ("GET", "/api/fleet/status") => Self::handle_fleet_status(state).await,
+            ("POST", "/api/fleet/promote_claim") => {
+                Self::handle_fleet_promote_claim(body, state).await
+            }
+            ("POST", "/api/fleet/invalidate") => Self::handle_fleet_invalidate(body, state).await,
+            ("POST", "/api/admin/drain") => Self::handle_admin_drain(true, state).await,
+            ("POST", "/api/admin/undrain") => Self::handle_admin_drain(false, state).await,
+            ("POST", "/api/admin/reload") => Self::handle_admin_reload(state).await,
+
+            // Intelligent sharding (`PX-W09` `S1`–`S5`).
+            ("GET", "/api/sharding/status") => Self::handle_sharding_status(state).await,
+            ("POST", "/api/sharding/map") => Self::handle_sharding_map_update(body, state).await,
+            ("GET", "/api/sharding/skew") => Self::handle_sharding_skew(state).await,
+            ("GET", "/api/sharding/advisor") => Self::handle_sharding_advisor(state).await,
+            ("POST", "/api/sharding/what_if") => Self::handle_sharding_what_if(body, state).await,
 
             // Edge mode (T3.2). Stats panel for the home; the home's
             // registered edges + cache stats; and a manual
@@ -1215,6 +1319,21 @@ impl AdminServer {
                     None => Default::default(),
                 };
                 Ok((200, serde_json::to_value(st)?))
+            }
+            ("GET", "/api/promotion/candidates") => Self::handle_promotion_candidates(state).await,
+            ("GET", "/api/promotion/history") => Self::handle_promotion_history(state).await,
+
+            // Zero-downtime PostgreSQL major-version upgrade orchestrator (`PX-W11`).
+            ("GET", "/api/upgrade") => Self::handle_upgrade_list(state).await,
+            ("POST", "/api/upgrade/start") => Self::handle_upgrade_start(body, state).await,
+            ("GET", p) if p.starts_with("/api/upgrade/") => {
+                Self::handle_upgrade_get(p, state).await
+            }
+            ("POST", p) if p.starts_with("/api/upgrade/") && p.ends_with("/tick") => {
+                Self::handle_upgrade_tick(p, state).await
+            }
+            ("POST", p) if p.starts_with("/api/upgrade/") && p.ends_with("/cancel") => {
+                Self::handle_upgrade_cancel(p, body, state).await
             }
 
             // Migration / traffic-mirror status
@@ -1887,6 +2006,9 @@ impl AdminServer {
                 e.retained_bytes() as u64,
                 e.stats().gap_flushes,
             );
+        }
+        if let Some(sh) = state.sharding.read().await.as_ref() {
+            sh.format_prometheus(&mut prometheus);
         }
         prometheus
     }
@@ -2636,6 +2758,245 @@ impl AdminServer {
         ))
     }
 
+    /// `GET /api/promotion/candidates`: ranked promotion candidates for `[auto_promote]`.
+    async fn handle_promotion_candidates(
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let st = match state.promoter.read().await.as_ref() {
+            Some(p) => p.lock().clone(),
+            None => Default::default(),
+        };
+        Ok((
+            200,
+            serde_json::json!({
+                "enabled": st.enabled,
+                "candidates": st.candidates,
+            }),
+        ))
+    }
+
+    /// `GET /api/promotion/history`: bounded recent promotion outcomes for `[auto_promote]`.
+    async fn handle_promotion_history(state: &Arc<AdminState>) -> Result<(u16, serde_json::Value)> {
+        let st = match state.promoter.read().await.as_ref() {
+            Some(p) => p.lock().clone(),
+            None => Default::default(),
+        };
+        Ok((
+            200,
+            serde_json::json!({
+                "enabled": st.enabled,
+                "history": st.history,
+            }),
+        ))
+    }
+
+    fn parse_upgrade_job_id(path: &str, suffix: Option<&str>) -> Option<uuid::Uuid> {
+        let path_only = path.split('?').next().unwrap_or(path);
+        let rest = path_only.strip_prefix("/api/upgrade/")?;
+        let raw = match suffix {
+            Some(sfx) => rest.strip_suffix(sfx)?,
+            None => rest,
+        };
+        if raw.contains('/') || raw.is_empty() {
+            return None;
+        }
+        uuid::Uuid::parse_str(raw).ok()
+    }
+
+    /// `GET /api/upgrade`: list all known major-version upgrade jobs (`PX-W11`).
+    async fn handle_upgrade_list(state: &Arc<AdminState>) -> Result<(u16, serde_json::Value)> {
+        let jobs = match state.upgrade_orchestrator.read().await.as_ref() {
+            Some(orch) => orch.list(),
+            None => Vec::new(),
+        };
+        Ok((200, serde_json::json!({ "jobs": jobs })))
+    }
+
+    /// `POST /api/upgrade/start`: create a pending major-version upgrade job.
+    async fn handle_upgrade_start(
+        body: Option<&str>,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let Some(orch) = state.upgrade_orchestrator.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({ "error": "upgrade orchestrator not attached" }),
+            ));
+        };
+        let mut req: crate::upgrade_orchestrator::PlanRequest =
+            match serde_json::from_str(body.unwrap_or("")) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": format!("invalid upgrade request: {e}") }),
+                    ));
+                }
+            };
+        if req.from_address.trim().is_empty() {
+            let routing_primary = state
+                .routing
+                .read()
+                .await
+                .as_ref()
+                .and_then(|rv| rv.load().leader.clone());
+            let cfg_primary = state
+                .proxy_config
+                .read()
+                .await
+                .as_ref()
+                .and_then(|c| c.primary_node().map(|n| n.address().to_string()));
+            if let Some(addr) = routing_primary.or(cfg_primary) {
+                req.from_address = addr;
+            }
+        }
+        let id = match orch.start(req) {
+            Ok(id) => id,
+            Err(e) => {
+                return Ok((400, serde_json::json!({ "error": e.to_string() })));
+            }
+        };
+        let job = orch.get(id);
+        Ok((200, serde_json::json!({ "id": id, "job": job })))
+    }
+
+    /// `GET /api/upgrade/{id}`: fetch one upgrade job snapshot.
+    async fn handle_upgrade_get(
+        path: &str,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let Some(orch) = state.upgrade_orchestrator.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({ "error": "upgrade orchestrator not attached" }),
+            ));
+        };
+        let Some(id) = Self::parse_upgrade_job_id(path, None) else {
+            return Ok((
+                400,
+                serde_json::json!({ "error": "invalid upgrade job id" }),
+            ));
+        };
+        match orch.get(id) {
+            Some(job) => Ok((200, serde_json::to_value(job)?)),
+            None => Ok((404, serde_json::json!({ "error": "upgrade job not found" }))),
+        }
+    }
+
+    /// `POST /api/upgrade/{id}/tick`: advance one step of the upgrade state machine.
+    async fn handle_upgrade_tick(
+        path: &str,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let Some(orch) = state.upgrade_orchestrator.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({ "error": "upgrade orchestrator not attached" }),
+            ));
+        };
+        let Some(id) = Self::parse_upgrade_job_id(path, Some("/tick")) else {
+            return Ok((
+                400,
+                serde_json::json!({ "error": "invalid upgrade job id" }),
+            ));
+        };
+        let Some(pre_job) = orch.get(id) else {
+            return Ok((404, serde_json::json!({ "error": "upgrade job not found" })));
+        };
+        let retiring = pre_job.state == crate::upgrade_orchestrator::UpgradeState::Draining;
+        if retiring {
+            let tmpl = orch.backend_template();
+            if let Some(cutover) = state.cutover.read().await.as_ref() {
+                cutover.store(Arc::new(Some(Arc::new(crate::mirror::CutoverTarget {
+                    addr: pre_job.to_address.clone(),
+                    user: tmpl.user.clone(),
+                    password: tmpl.password.clone(),
+                    database: tmpl.database.clone(),
+                }))));
+            }
+            if let Some(nc) = state.node_control.read().await.as_ref() {
+                if let Err(e) = nc.promote_primary(&pre_job.to_address) {
+                    tracing::warn!(target = %pre_job.to_address, error = %e, "upgrade cutover pre-promotion failed");
+                }
+            }
+        }
+        let job = match orch.tick(id).await {
+            Ok(job) => job,
+            Err(e) => {
+                if retiring {
+                    if let Some(cutover) = state.cutover.read().await.as_ref() {
+                        cutover.store(Arc::new(None));
+                    }
+                    if let Some(nc) = state.node_control.read().await.as_ref() {
+                        let _ = nc.promote_primary(&pre_job.from_address);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        if retiring && job.state != crate::upgrade_orchestrator::UpgradeState::Complete {
+            if let Some(cutover) = state.cutover.read().await.as_ref() {
+                cutover.store(Arc::new(None));
+            }
+            if let Some(nc) = state.node_control.read().await.as_ref() {
+                let _ = nc.promote_primary(&pre_job.from_address);
+            }
+        }
+        if !retiring && job.state == crate::upgrade_orchestrator::UpgradeState::Complete {
+            let tmpl = orch.backend_template();
+            if let Some(cutover) = state.cutover.read().await.as_ref() {
+                cutover.store(Arc::new(Some(Arc::new(crate::mirror::CutoverTarget {
+                    addr: job.to_address.clone(),
+                    user: tmpl.user.clone(),
+                    password: tmpl.password.clone(),
+                    database: tmpl.database.clone(),
+                }))));
+            }
+            if let Some(nc) = state.node_control.read().await.as_ref() {
+                if let Err(e) = nc.promote_primary(&job.to_address) {
+                    tracing::warn!(target = %job.to_address, error = %e, "upgrade completed but live primary promotion failed");
+                }
+            }
+        }
+        Ok((200, serde_json::to_value(job)?))
+    }
+
+    /// `POST /api/upgrade/{id}/cancel`: abort an in-progress upgrade and fail safe.
+    async fn handle_upgrade_cancel(
+        path: &str,
+        body: Option<&str>,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let Some(orch) = state.upgrade_orchestrator.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({ "error": "upgrade orchestrator not attached" }),
+            ));
+        };
+        let Some(id) = Self::parse_upgrade_job_id(path, Some("/cancel")) else {
+            return Ok((
+                400,
+                serde_json::json!({ "error": "invalid upgrade job id" }),
+            ));
+        };
+        if orch.get(id).is_none() {
+            return Ok((404, serde_json::json!({ "error": "upgrade job not found" })));
+        }
+        let raw_body = body.unwrap_or("");
+        let reason_owned = if raw_body.trim().is_empty() {
+            None
+        } else {
+            serde_json::from_str::<serde_json::Value>(raw_body)
+                .ok()
+                .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(str::to_string))
+        };
+        let reason = reason_owned.as_deref().unwrap_or("operator requested");
+        match orch.cancel(id, reason) {
+            Ok(job) => Ok((200, serde_json::to_value(job)?)),
+            Err(e) => Ok((409, serde_json::json!({ "error": e.to_string() }))),
+        }
+    }
+
     /// Handle `POST /api/shadow`. Body is a JSON `ShadowRequestBody`.
     /// Connects to both source and shadow backends, runs the SQL on
     /// each, returns a `ShadowExecuteReport` with the diff.
@@ -2980,6 +3341,15 @@ impl AdminServer {
                 serde_json::json!({ "path": path.display().to_string(), "error": error })
             })
             .collect();
+        if let Some(fleet) = state.fleet.read().await.clone() {
+            let _ = fleet
+                .fanout_invalidate(&crate::fleet::FleetInvalidatePayload {
+                    tables: Vec::new(),
+                    flush_all: false,
+                    reload_plugins: true,
+                })
+                .await;
+        }
         Ok((
             200,
             serde_json::json!({
@@ -3228,6 +3598,13 @@ impl AdminServer {
             }
         });
 
+        let sharding = state
+            .sharding
+            .read()
+            .await
+            .as_ref()
+            .map(|sh| sh.map.status_json());
+
         TopologyResponse {
             current_primary,
             healthy_nodes,
@@ -3239,6 +3616,7 @@ impl AdminServer {
             routing,
             members,
             shard_nodes,
+            sharding,
         }
     }
 
@@ -4116,6 +4494,524 @@ impl AdminServer {
         Ok((200, body))
     }
 
+    /// `POST /api/cache/warm`: pre-populate `QueryCache` by executing SELECT queries
+    /// against the configured primary backend (`PX-P08`).
+    #[cfg(feature = "query-cache")]
+    async fn handle_cache_warm(
+        body: Option<&str>,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let Some(cache) = state.query_cache.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({
+                    "error": "the query cache is off ([cache] enabled = false)",
+                }),
+            ));
+        };
+        let Some(cfg) = state.proxy_config.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({
+                    "error": "proxy config not attached to admin state",
+                }),
+            ));
+        };
+        #[derive(Deserialize, Default)]
+        struct WarmReq {
+            #[serde(default)]
+            queries: Vec<String>,
+            database: Option<String>,
+            user: Option<String>,
+            password: Option<String>,
+        }
+        let req: WarmReq = match body.map(str::trim).filter(|s| !s.is_empty()) {
+            None => WarmReq::default(),
+            Some(text) => match serde_json::from_str(text) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": format!("invalid warm JSON: {e}") }),
+                    ));
+                }
+            },
+        };
+        let queries = if req.queries.is_empty() {
+            cfg.cache.warm_queries.clone()
+        } else {
+            req.queries
+        };
+        if queries.is_empty() {
+            return Ok((200, serde_json::json!({ "warmed": 0, "failed": 0 })));
+        }
+        match crate::server::warm_query_cache(
+            &cfg,
+            &cache,
+            &queries,
+            req.database.as_deref(),
+            req.user.as_deref(),
+            req.password.as_deref(),
+        )
+        .await
+        {
+            Ok((warmed, failed)) => Ok((
+                200,
+                serde_json::json!({
+                    "warmed": warmed,
+                    "failed": failed,
+                }),
+            )),
+            Err(e) => Ok((
+                502,
+                serde_json::json!({ "error": format!("cache warm failed: {e}") }),
+            )),
+        }
+    }
+
+    /// `POST /api/cache/invalidate`: invalidate named tables or all cached entries
+    /// across query cache (`L1`/`L2`/`L3` + `distribcache` peers) and `EdgeCache`.
+    async fn apply_local_invalidation(
+        state: &Arc<AdminState>,
+        clear_all: bool,
+        tables: &[String],
+        reload_plugins: bool,
+    ) -> (bool, usize, bool) {
+        let _ = (state, clear_all, tables, reload_plugins);
+        #[cfg_attr(not(feature = "query-cache"), allow(unused_mut))]
+        let mut invalidated_query_cache = false;
+        #[cfg_attr(not(feature = "edge-proxy"), allow(unused_mut))]
+        let mut edge_dropped = 0usize;
+        #[cfg(feature = "query-cache")]
+        if let Some(cache) = state.query_cache.read().await.clone() {
+            invalidated_query_cache = true;
+            if clear_all {
+                cache.invalidate_all();
+                cache
+                    .clear(&[
+                        crate::cache::CacheLevel::L1Hot,
+                        crate::cache::CacheLevel::L2Warm,
+                        crate::cache::CacheLevel::L3Semantic,
+                    ])
+                    .await;
+            } else if !tables.is_empty() {
+                cache.mark_written(tables);
+            }
+        }
+        #[cfg(feature = "edge-proxy")]
+        if let Some(edge) = state.edge_cache.read().await.clone() {
+            if clear_all || !tables.is_empty() {
+                let v = edge.next_version();
+                edge_dropped = if clear_all {
+                    edge.invalidate(v, &[])
+                } else {
+                    edge.invalidate(v, tables)
+                };
+            }
+        }
+        #[cfg(feature = "wasm-plugins")]
+        let plugins_reloaded = if reload_plugins {
+            if let Some(pm) = state.plugin_manager.read().await.clone() {
+                tokio::task::spawn_blocking(move || pm.rescan(true))
+                    .await
+                    .is_ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(feature = "wasm-plugins"))]
+        let plugins_reloaded = false;
+        (invalidated_query_cache, edge_dropped, plugins_reloaded)
+    }
+
+    async fn handle_cache_invalidate(
+        body: Option<&str>,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        #[derive(Deserialize, Default)]
+        struct InvalidateReq {
+            #[serde(default)]
+            tables: Vec<String>,
+            all: Option<bool>,
+        }
+        let req: InvalidateReq = match body.map(str::trim).filter(|s| !s.is_empty()) {
+            None => InvalidateReq {
+                tables: Vec::new(),
+                all: Some(true),
+            },
+            Some(text) => match serde_json::from_str(text) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": format!("invalid invalidate JSON: {e}") }),
+                    ));
+                }
+            },
+        };
+        let clear_all = req.all.unwrap_or(req.tables.is_empty());
+
+        let (invalidated_query_cache, edge_dropped, _) =
+            Self::apply_local_invalidation(state, clear_all, &req.tables, false).await;
+        if let Some(fleet) = state.fleet.read().await.clone() {
+            let _ = fleet
+                .fanout_invalidate(&crate::fleet::FleetInvalidatePayload {
+                    tables: req.tables.clone(),
+                    flush_all: clear_all,
+                    reload_plugins: false,
+                })
+                .await;
+        }
+        if !invalidated_query_cache && edge_dropped == 0 {
+            #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+            return Ok((
+                503,
+                serde_json::json!({ "error": "cache features not compiled in" }),
+            ));
+            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+            {
+                let edge_on = {
+                    #[cfg(feature = "edge-proxy")]
+                    {
+                        state.edge_cache.read().await.is_some()
+                    }
+                    #[cfg(not(feature = "edge-proxy"))]
+                    {
+                        false
+                    }
+                };
+                if !edge_on {
+                    return Ok((
+                        503,
+                        serde_json::json!({ "error": "no query or edge cache is enabled" }),
+                    ));
+                }
+            }
+        }
+        Ok((
+            200,
+            serde_json::json!({
+                "ok": true,
+                "all": clear_all,
+                "tables": req.tables,
+                "edge_dropped": edge_dropped,
+            }),
+        ))
+    }
+
+    async fn handle_fleet_status(state: &Arc<AdminState>) -> Result<(u16, serde_json::Value)> {
+        let draining = state
+            .session_policy
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|p| p.draining.load(Ordering::Relaxed));
+        if let Some(fleet) = state.fleet.read().await.as_ref() {
+            return Ok((200, serde_json::to_value(fleet.status(draining))?));
+        }
+        let cfg_sha = state.config_snapshot.read().await.config_sha256.clone();
+        Ok((
+            200,
+            serde_json::json!({
+                "enabled": false,
+                "node_id": "standalone",
+                "config_sha256": cfg_sha,
+                "draining": draining,
+                "primary": serde_json::Value::Null,
+                "peers": [],
+                "last_voted_term": 0,
+                "quorum_size": 1,
+            }),
+        ))
+    }
+
+    async fn handle_fleet_promote_claim(
+        body: Option<&str>,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let Some(fleet) = state.fleet.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({ "error": "fleet coordinator not attached" }),
+            ));
+        };
+        let req: crate::fleet::PromoteClaimRequest = match serde_json::from_str(body.unwrap_or(""))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": format!("invalid promote_claim JSON: {e}") }),
+                ));
+            }
+        };
+        let resp = fleet.evaluate_promote_claim(&req);
+        Ok((200, serde_json::to_value(resp)?))
+    }
+
+    async fn handle_fleet_invalidate(
+        body: Option<&str>,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let payload: crate::fleet::FleetInvalidatePayload = match serde_json::from_str(
+            body.unwrap_or("{}"),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": format!("invalid fleet invalidate JSON: {e}") }),
+                ));
+            }
+        };
+        let (qc, edge_dropped, plugins_reloaded) = Self::apply_local_invalidation(
+            state,
+            payload.flush_all,
+            &payload.tables,
+            payload.reload_plugins,
+        )
+        .await;
+        Ok((
+            200,
+            serde_json::json!({
+                "ok": true,
+                "query_cache": qc,
+                "edge_dropped": edge_dropped,
+                "plugins_reloaded": plugins_reloaded,
+            }),
+        ))
+    }
+
+    async fn handle_admin_drain(
+        draining: bool,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        if let Some(policy) = state.session_policy.read().await.as_ref() {
+            policy.draining.store(draining, Ordering::SeqCst);
+        }
+        if let Some(cb) = state.drain_control.read().await.as_ref() {
+            cb(draining);
+        }
+        Ok((200, serde_json::json!({ "ok": true, "draining": draining })))
+    }
+
+    async fn handle_admin_reload(state: &Arc<AdminState>) -> Result<(u16, serde_json::Value)> {
+        if let Some(cb) = state.reload_control.read().await.clone() {
+            return match cb().await {
+                Ok((reloaded, config_sha256)) => Ok((
+                    200,
+                    serde_json::json!({
+                        "ok": true,
+                        "reloaded": reloaded,
+                        "config_sha256": config_sha256,
+                    }),
+                )),
+                Err(e) => Ok((400, serde_json::json!({ "error": e }))),
+            };
+        }
+        let cfg_sha = state.config_snapshot.read().await.config_sha256.clone();
+        Ok((
+            200,
+            serde_json::json!({
+                "ok": true,
+                "reloaded": false,
+                "config_sha256": cfg_sha,
+            }),
+        ))
+    }
+
+    /// `GET /api/sharding/status`: active shard map, node epochs, handover ranges, and 2PC count.
+    async fn handle_sharding_status(state: &Arc<AdminState>) -> Result<(u16, serde_json::Value)> {
+        let Some(sh) = state.sharding.read().await.clone() else {
+            return Ok((200, serde_json::json!({ "enabled": false })));
+        };
+        let mut status = sh.map.status_json();
+        if let Some(obj) = status.as_object_mut() {
+            obj.insert("enabled".to_string(), serde_json::json!(true));
+            obj.insert(
+                "in_doubt_2pc".to_string(),
+                serde_json::json!(sh.two_phase.in_doubt_count()),
+            );
+            obj.insert(
+                "requests_total".to_string(),
+                serde_json::json!(sh.metrics.requests_total.load(Ordering::Relaxed)),
+            );
+            obj.insert(
+                "fanout_queries_total".to_string(),
+                serde_json::json!(sh.metrics.fanout_queries_total.load(Ordering::Relaxed)),
+            );
+        }
+        Ok((200, status))
+    }
+
+    /// `POST /api/sharding/map`: push a shard map update or drive S4 `begin_handover`/`complete_move`.
+    async fn handle_sharding_map_update(
+        body: Option<&str>,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        #[derive(Deserialize)]
+        struct ShardingMapRequest {
+            #[serde(default)]
+            action: Option<String>,
+            #[serde(default)]
+            shard_id: Option<String>,
+            #[serde(default)]
+            from_shard: Option<String>,
+            #[serde(default)]
+            to_shard: Option<String>,
+            #[serde(default)]
+            start_slot: Option<u16>,
+            #[serde(default)]
+            end_slot: Option<u16>,
+            #[serde(default)]
+            version: Option<u64>,
+            #[serde(default)]
+            shards: Option<Vec<crate::config::ShardGroupConfig>>,
+            #[serde(default)]
+            handover_ranges: Vec<(String, u16, u16)>,
+            #[serde(default)]
+            tables: Option<Vec<crate::config::ShardedTableConfig>>,
+        }
+
+        let Some(sh) = state.sharding.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({ "error": "sharding is not enabled" }),
+            ));
+        };
+        let req: ShardingMapRequest = match serde_json::from_str(body.unwrap_or("{}")) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": format!("invalid sharding map JSON: {e}") }),
+                ));
+            }
+        };
+
+        match req.action.as_deref() {
+            Some("begin_handover") => {
+                let (Some(shard_id), Some(start), Some(end)) =
+                    (req.shard_id.as_deref(), req.start_slot, req.end_slot)
+                else {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": "begin_handover requires shard_id, start_slot, end_slot" }),
+                    ));
+                };
+                let Some(gate) = state.switchover.read().await.clone() else {
+                    return Ok((
+                        503,
+                        serde_json::json!({ "error": "switchover gate not attached" }),
+                    ));
+                };
+                let generation = sh.begin_handover(&gate, shard_id, start, end);
+                Ok((
+                    200,
+                    serde_json::json!({
+                        "ok": generation.is_some(),
+                        "generation": generation,
+                        "shard_map_version": sh.map.version(),
+                    }),
+                ))
+            }
+            Some("complete_move") => {
+                let (Some(from_shard), Some(to_shard), Some(start), Some(end)) = (
+                    req.from_shard.as_deref(),
+                    req.to_shard.as_deref(),
+                    req.start_slot,
+                    req.end_slot,
+                ) else {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": "complete_move requires from_shard, to_shard, start_slot, end_slot" }),
+                    ));
+                };
+                let Some(gate) = state.switchover.read().await.clone() else {
+                    return Ok((
+                        503,
+                        serde_json::json!({ "error": "switchover gate not attached" }),
+                    ));
+                };
+                match sh.complete_move(&gate, from_shard, to_shard, start, end) {
+                    Ok(version) => Ok((200, serde_json::json!({ "ok": true, "version": version }))),
+                    Err(e) => Ok((400, serde_json::json!({ "error": e }))),
+                }
+            }
+            Some(other) => Ok((
+                400,
+                serde_json::json!({ "error": format!("unknown sharding map action: {other:?}") }),
+            )),
+            None => {
+                let version =
+                    sh.map
+                        .apply_update(req.version, req.shards, req.handover_ranges, req.tables);
+                sh.invalidate_caches();
+                Ok((200, serde_json::json!({ "ok": true, "version": version })))
+            }
+        }
+    }
+
+    /// `GET /api/sharding/skew`: live slot histogram + max-to-median skew ratio (`S5`).
+    async fn handle_sharding_skew(state: &Arc<AdminState>) -> Result<(u16, serde_json::Value)> {
+        let Some(sh) = state.sharding.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({ "error": "sharding is not enabled" }),
+            ));
+        };
+        let report = sh.advisor.skew_report(&sh.map.snapshot());
+        Ok((200, serde_json::to_value(report)?))
+    }
+
+    /// `GET /api/sharding/advisor`: candidate shard-key & colocation recommendations (`S5`).
+    async fn handle_sharding_advisor(state: &Arc<AdminState>) -> Result<(u16, serde_json::Value)> {
+        let Some(sh) = state.sharding.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({ "error": "sharding is not enabled" }),
+            ));
+        };
+        let report = sh.advisor.advisor_report();
+        Ok((200, serde_json::to_value(report)?))
+    }
+
+    /// `POST /api/sharding/what_if`: simulate candidate `[sharding]` config over captured queries (`S5`).
+    async fn handle_sharding_what_if(
+        body: Option<&str>,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        #[derive(Deserialize)]
+        struct WhatIfRequest {
+            sharding: crate::config::ShardingConfig,
+            #[serde(default)]
+            queries: Vec<String>,
+        }
+
+        let Some(sh) = state.sharding.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({ "error": "sharding is not enabled" }),
+            ));
+        };
+        let req: WhatIfRequest = match serde_json::from_str(body.unwrap_or("{}")) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": format!("invalid what_if JSON: {e}") }),
+                ));
+            }
+        };
+        if let Err(e) = req.sharding.validate() {
+            return Ok((400, serde_json::json!({ "error": e.to_string() })));
+        }
+        let report = sh.advisor.what_if(&req.sharding, &req.queries);
+        Ok((200, serde_json::to_value(report)?))
+    }
+
     /// `GET /api/mcp/cache`: the MCP tool cache's counters, totals and
     /// per-owner (principal, tenant) entries and bytes. 200 with
     /// `{"enabled": false}` while it is off.
@@ -4199,6 +5095,7 @@ impl AdminServer {
     fn query_cache_json(cache: &crate::cache::QueryCache) -> serde_json::Value {
         let s = cache.stats();
         let (collapsed, timeouts, unfilled) = cache.single_flight_stats();
+        let (warm_completed, warm_failed) = cache.warm_stats();
         serde_json::json!({
             "hits": {"l1": s.l1.hits, "l2": s.l2.hits, "l3": s.l3.hits},
             "misses": s.total_misses,
@@ -4207,6 +5104,11 @@ impl AdminServer {
             "stale_rejected": cache.stale_rejected(),
             "fills_raced": cache.fills_raced(),
             "unseen_write_invalidations": cache.unseen_write_invalidations(),
+            "admission_rejected": cache.admission_rejected(),
+            "warm": {
+                "completed": warm_completed,
+                "failed": warm_failed,
+            },
             "refresh_hint": cache.refresh_hints(),
             "refresh_ahead": cache.refresh_ahead_stats(),
             "single_flight": {
@@ -4334,6 +5236,7 @@ impl AdminServer {
             retained.l1, retained.l2, retained.l3
         );
         let entries = cache.entry_counts();
+        let (warm_completed, warm_failed) = cache.warm_stats();
         let _ = writeln!(
             output,
             "# HELP heliosdb_proxy_cache_evictions_total Entries the query cache dropped to stay within a tier's entry or byte bounds, by tier\n\
@@ -4348,14 +5251,26 @@ impl AdminServer {
              heliosdb_proxy_cache_entries{{tier=\"l3\"}} {}\n\
              # HELP heliosdb_proxy_cache_compression_saved_bytes Bytes L2 compression saves on the entries L2 retains (raw minus stored payload size)\n\
              # TYPE heliosdb_proxy_cache_compression_saved_bytes gauge\n\
-             heliosdb_proxy_cache_compression_saved_bytes {}",
+             heliosdb_proxy_cache_compression_saved_bytes {}\n\
+             # HELP heliosdb_proxy_cache_admission_rejected_total Cold L2 candidates rejected by TinyLFU admission control\n\
+             # TYPE heliosdb_proxy_cache_admission_rejected_total counter\n\
+             heliosdb_proxy_cache_admission_rejected_total {}\n\
+             # HELP heliosdb_proxy_cache_warm_completed_total Cache warm queries populated cleanly\n\
+             # TYPE heliosdb_proxy_cache_warm_completed_total counter\n\
+             heliosdb_proxy_cache_warm_completed_total {}\n\
+             # HELP heliosdb_proxy_cache_warm_failed_total Cache warm queries that failed\n\
+             # TYPE heliosdb_proxy_cache_warm_failed_total counter\n\
+             heliosdb_proxy_cache_warm_failed_total {}",
             s.l1.evictions,
             s.l2.evictions,
             s.l3.evictions,
             entries.l1,
             entries.l2,
             entries.l3,
-            cache.compression_saved_bytes()
+            cache.compression_saved_bytes(),
+            cache.admission_rejected(),
+            warm_completed,
+            warm_failed,
         );
         if let Some(h) = cache.semantic_health() {
             let _ = writeln!(
@@ -4887,6 +5802,7 @@ impl AdminState {
             pool_min_connections: config.pool.min_connections,
             pool_max_connections: config.pool.max_connections,
             ignored_config_keys: config.ignored_keys.clone(),
+            config_sha256: config.canonical_sha256(),
             nodes: config
                 .nodes
                 .iter()
@@ -4965,6 +5881,7 @@ impl AdminState {
             active_sessions: RwLock::new(0),
             config_snapshot: RwLock::new(ConfigSnapshot {
                 ignored_config_keys: Vec::new(),
+                config_sha256: String::new(),
                 listen_address: String::new(),
                 admin_address: String::new(),
                 tr_enabled: false,
@@ -5015,8 +5932,34 @@ impl AdminState {
             route_explainer: RwLock::new(None),
             #[cfg(feature = "pool-modes")]
             backend_pool: RwLock::new(None),
+            upgrade_orchestrator: RwLock::new(None),
+            cutover: RwLock::new(None),
+            fleet: RwLock::new(None),
+            sharding: RwLock::new(None),
+            drain_control: RwLock::new(None),
+            reload_control: RwLock::new(None),
             started_at: std::time::Instant::now(),
         }
+    }
+
+    /// Attach the intelligent sharding runtime (`PX-W09`).
+    pub async fn with_sharding(&self, sharding: Option<Arc<crate::sharding::ShardRuntime>>) {
+        *self.sharding.write().await = sharding;
+    }
+
+    /// Attach the multi-proxy fleet coordinator (`PX-H01`).
+    pub async fn with_fleet(&self, fleet: Arc<crate::fleet::FleetCoordinator>) {
+        *self.fleet.write().await = Some(fleet);
+    }
+
+    /// Attach the drain callback (`POST /api/admin/{drain,undrain}`).
+    pub async fn with_drain_control(&self, cb: DrainControlFn) {
+        *self.drain_control.write().await = Some(cb);
+    }
+
+    /// Attach the config reload callback (`POST /api/admin/reload`).
+    pub async fn with_reload_control(&self, cb: ReloadControlFn) {
+        *self.reload_control.write().await = Some(cb);
     }
 
     /// Set the admin Bearer token (wired by the server at startup).
@@ -5115,6 +6058,19 @@ impl AdminState {
     /// write path uses, including the authority epoch.
     pub async fn with_primary_tracker(&self, tracker: Arc<crate::primary_tracker::PrimaryTracker>) {
         *self.primary_tracker.write().await = Some(tracker);
+    }
+
+    /// Attach the upgrade orchestrator (`PX-W11`) so `/api/upgrade*` is live.
+    pub async fn with_upgrade_orchestrator(
+        &self,
+        orchestrator: Arc<crate::upgrade_orchestrator::UpgradeOrchestrator>,
+    ) {
+        *self.upgrade_orchestrator.write().await = Some(orchestrator);
+    }
+
+    /// Attach the proxy's live `cutover` switch so completed upgrades promote routing.
+    pub async fn with_cutover(&self, cutover: CutoverSwitch) {
+        *self.cutover.write().await = Some(cutover);
     }
 
     /// Attach the daemon's routing view (H-01 step 3), so `/topology`
@@ -5681,6 +6637,9 @@ struct TopologyResponse {
     /// Distributed shard / engine metadata captured from `server_version` and `hdb_*` parameters.
     #[serde(rename = "shardNodes", skip_serializing_if = "Option::is_none")]
     shard_nodes: Option<std::collections::BTreeMap<String, crate::server::ShardNodeIdentity>>,
+    /// Intelligent sharding topology summary when `[sharding]` is enabled (`PX-W09`).
+    #[serde(rename = "sharding", skip_serializing_if = "Option::is_none")]
+    sharding: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -7151,6 +8110,185 @@ mod tests {
         let allowed = request(state, "Authorization: Bearer s3cret\r\n").await;
         assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
         assert!(allowed.contains("\"table\":\"orders\""), "{allowed}");
+    }
+
+    #[cfg(feature = "query-cache")]
+    #[tokio::test]
+    async fn cache_warm_and_invalidate_endpoints_populate_and_retire_entries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pg_port = pg_listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = pg_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            // AuthOk + ReadyForQuery
+            let mut hello = vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'];
+            sock.write_all(&hello).await.unwrap();
+            hello.clear();
+
+            loop {
+                let mut hdr = [0u8; 5];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut body = vec![0u8; len.saturating_sub(4)];
+                if sock.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                if hdr[0] == b'X' {
+                    break;
+                }
+                if hdr[0] == b'Q' {
+                    let sql = String::from_utf8_lossy(&body);
+                    if sql.contains("SHOW ALL") {
+                        let err = b"SERROR\0VERROR\0C0A000\0Munsupported\0\0";
+                        let mut out = vec![b'E'];
+                        out.extend_from_slice(&((err.len() + 4) as u32).to_be_bytes());
+                        out.extend_from_slice(err);
+                        out.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                        sock.write_all(&out).await.unwrap();
+                    } else {
+                        // RowDescription (1 col 'val'), DataRow ('42'), CommandComplete 'SELECT 1', ReadyForQuery 'I'
+                        let mut out = Vec::new();
+                        let mut rd = vec![0, 1];
+                        rd.extend_from_slice(b"val\0");
+                        rd.extend_from_slice(&[0; 18]);
+                        out.push(b'T');
+                        out.extend_from_slice(&((rd.len() + 4) as u32).to_be_bytes());
+                        out.extend_from_slice(&rd);
+                        let mut dr = vec![0, 1];
+                        dr.extend_from_slice(&2i32.to_be_bytes());
+                        dr.extend_from_slice(b"42");
+                        out.push(b'D');
+                        out.extend_from_slice(&((dr.len() + 4) as u32).to_be_bytes());
+                        out.extend_from_slice(&dr);
+                        let cc = b"SELECT 1\0";
+                        out.push(b'C');
+                        out.extend_from_slice(&((cc.len() + 4) as u32).to_be_bytes());
+                        out.extend_from_slice(cc);
+                        out.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                        sock.write_all(&out).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let mut cfg = crate::config::ProxyConfig::default();
+        let mut primary_node = crate::config::NodeConfig::new("127.0.0.1", pg_port);
+        primary_node.role = crate::config::NodeRole::Primary;
+        primary_node.enabled = true;
+        cfg.nodes = vec![primary_node];
+        cfg.topology.database = "appdb".to_string();
+        cfg.cache.enabled = true;
+        let cache = Arc::new(crate::cache::QueryCache::new(cfg.cache.to_cache_config()));
+        let state = Arc::new(AdminState::new());
+        state.set_proxy_config(cfg).await;
+        state.with_query_cache(cache.clone()).await;
+
+        let (st, warm_body) = AdminServer::route_request(
+            "POST",
+            "/api/cache/warm",
+            Some(r#"{"queries":["SELECT val FROM items WHERE id = 1"],"database":"appdb"}"#),
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(warm_body["warmed"], 1);
+        assert_eq!(warm_body["failed"], 0);
+        assert_eq!(cache.warm_stats(), (1, 0));
+
+        let ctx = crate::cache::CacheContext {
+            database: "appdb".to_string(),
+            user: Some("postgres".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            cache.get("SELECT val FROM items WHERE id = 1", &ctx).await,
+            crate::cache::CacheLookup::Hit { .. }
+        ));
+
+        let (st_inv, inv_body) = AdminServer::route_request(
+            "POST",
+            "/api/cache/invalidate",
+            Some(r#"{"tables":["items"]}"#),
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_inv, 200);
+        assert_eq!(inv_body["ok"], true);
+        assert!(matches!(
+            cache.get("SELECT val FROM items WHERE id = 1", &ctx).await,
+            crate::cache::CacheLookup::Miss
+        ));
+
+        let _ = server_task.await;
+    }
+
+    #[cfg(all(feature = "distribcache", feature = "query-cache"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn distribcache_peer_mesh_serves_and_invalidates_across_nodes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+
+        let mut c1 = crate::cache::CacheConfig::default();
+        c1.l1.enabled = false;
+        c1.peer_mesh_enabled = true;
+        c1.peer_mesh_replication_factor = 1;
+        c1.peer_mesh_listen = Some(peer_addr.to_string());
+        let cache1 = Arc::new(crate::cache::QueryCache::new(c1));
+        let mesh1 = cache1.peer_mesh().unwrap().clone();
+        let mesh_task = tokio::spawn(async move { mesh1.serve_on(listener).await });
+
+        let mut c2 = crate::cache::CacheConfig::default();
+        c2.l1.enabled = false;
+        c2.l2.enabled = false;
+        c2.peer_mesh_enabled = true;
+        // Cover both local and remote owners on the 2-node ring deterministically.
+        c2.peer_mesh_replication_factor = 2;
+        c2.peer_mesh_peers = vec![peer_addr.to_string()];
+        let cache2 = Arc::new(crate::cache::QueryCache::new(c2));
+
+        let ctx = crate::cache::CacheContext::default();
+        let sql = "SELECT v FROM widgets WHERE id = 77";
+        cache1
+            .put(
+                sql,
+                &ctx,
+                bytes::Bytes::from_static(b"mesh_payload"),
+                1,
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+
+        let mut fetched = false;
+        for _ in 0..100 {
+            if let crate::cache::CacheLookup::Hit { result, .. } = cache2.get(sql, &ctx).await {
+                assert_eq!(result.data.as_ref(), b"mesh_payload");
+                fetched = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(fetched, "cache2 should hit peer mesh populated by cache1");
+
+        // Local mutation on peer 2 invalidates peer 1 as well.
+        cache2.mark_written(&["widgets".to_string()]);
+        let mut invalidated = false;
+        for _ in 0..100 {
+            if matches!(cache1.get(sql, &ctx).await, crate::cache::CacheLookup::Miss) {
+                invalidated = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(invalidated, "mark_written on cache2 should retire cache1");
+
+        mesh_task.abort();
     }
 
     /// With the semantic tier on and its endpoint down (closed port), the
@@ -8967,5 +10105,129 @@ mod session_policy_counter_tests {
             .expect("AdminServer::run returns on shutdown()")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn promotion_candidates_and_history_endpoints_return_ranked_views() {
+        let state = Arc::new(AdminState::new());
+        let status = Arc::new(parking_lot::Mutex::new(
+            crate::auto_promote::PromoterStatus {
+                enabled: true,
+                state: "idle".to_string(),
+                candidates: vec![crate::auto_promote::PromotionCandidateView {
+                    address: "10.0.0.2:5432".to_string(),
+                    priority: 100,
+                    synchronous: true,
+                    lag_bytes: Some(0),
+                    eligible: true,
+                    index: 0,
+                }],
+                history: vec![crate::auto_promote::PromotionHistoryEntry {
+                    at: chrono::Utc::now(),
+                    old_primary: "10.0.0.1:5432".to_string(),
+                    target: Some("10.0.0.2:5432".to_string()),
+                    outcome: "promoted".to_string(),
+                    fenced: false,
+                }],
+                ..Default::default()
+            },
+        ));
+        *state.promoter.write().await = Some(status);
+
+        let c_resp = admin_http_exchange(
+            state.clone(),
+            false,
+            "GET /api/promotion/candidates HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(c_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{c_resp}");
+        assert!(c_resp.contains("10.0.0.2:5432"), "{c_resp}");
+        assert!(c_resp.contains("\"synchronous\":true"), "{c_resp}");
+
+        let h_resp = admin_http_exchange(
+            state,
+            false,
+            "GET /api/promotion/history HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(h_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{h_resp}");
+        assert!(h_resp.contains("\"outcome\":\"promoted\""), "{h_resp}");
+    }
+
+    #[tokio::test]
+    async fn upgrade_endpoints_start_list_get_and_cancel_job() {
+        let state = Arc::new(AdminState::new());
+        let gate = Arc::new(crate::switchover_buffer::SwitchoverBuffer::new(
+            Default::default(),
+        ));
+        let tmpl = crate::backend::BackendConfig {
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+            user: "postgres".to_string(),
+            password: None,
+            database: None,
+            application_name: None,
+            tls_mode: crate::backend::TlsMode::Disable,
+            connect_timeout: std::time::Duration::from_secs(2),
+            query_timeout: std::time::Duration::from_secs(5),
+            tls_config: crate::backend::tls::default_client_config(),
+        };
+        let orch = Arc::new(crate::upgrade_orchestrator::UpgradeOrchestrator::new(
+            gate, tmpl,
+        ));
+        state.with_upgrade_orchestrator(orch).await;
+        let mut cfg = ProxyConfig::default();
+        cfg.add_node("127.0.0.1:15432", "primary").unwrap();
+        *state.proxy_config.write().await = Some(cfg);
+
+        let body = serde_json::json!({
+            "from_version": 17,
+            "to_version": 18,
+            "from_address": "",
+            "to_address": "127.0.0.1:15439"
+        })
+        .to_string();
+        let start_req = format!(
+            "POST /api/upgrade/start HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let start_resp = admin_http_exchange(state.clone(), false, &start_req).await;
+        assert!(
+            start_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{start_resp}"
+        );
+        let start_json: serde_json::Value =
+            serde_json::from_str(start_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let id = start_json["id"].as_str().unwrap();
+        assert_eq!(start_json["job"]["from_address"], "127.0.0.1:15432");
+
+        let get_resp = admin_http_exchange(
+            state.clone(),
+            false,
+            &format!("GET /api/upgrade/{id} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        )
+        .await;
+        assert!(get_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{get_resp}");
+        assert!(get_resp.contains("127.0.0.1:15439"), "{get_resp}");
+
+        let list_resp = admin_http_exchange(
+            state.clone(),
+            false,
+            "GET /api/upgrade HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(list_resp.contains(id), "{list_resp}");
+
+        let cancel_body = r#"{"reason":"drill"}"#;
+        let cancel_req = format!(
+            "POST /api/upgrade/{id}/cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cancel_body}",
+            cancel_body.len()
+        );
+        let cancel_resp = admin_http_exchange(state, false, &cancel_req).await;
+        assert!(
+            cancel_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{cancel_resp}"
+        );
+        assert!(cancel_resp.contains("cancelled: drill"), "{cancel_resp}");
     }
 }

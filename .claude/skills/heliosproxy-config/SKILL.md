@@ -39,11 +39,12 @@ Logging is `--log-level` / `--json-logs` / `RUST_LOG`, not TOML.
 | `[load_balancer]`, `[health]` | Read strategy, `standby_reads`, latency gate; health/LSN probes | core |
 | `[lag_routing]` | Replica lag ceiling + causal LSN read-your-writes (`causal_lsn = true`, `causal_token_secret`) | `lag-routing` |
 | `[routing_hints]` | SQL-comment hints (`/*helios:route=primary\|standby\|vector*/`, `vector_fallback`) | `routing-hints` |
-| `[topology]`, `[auto_promote]` | `static` (default), `postgres`, `patroni`; single-proxy standby promotion | `postgres-topology` (for `postgres`/`patroni`) |
+| `[topology]`, `[auto_promote]` | `static` (default), `postgres`, `patroni`, `heliosdb`; quorum-fenced single-proxy standby promotion | `postgres-topology` / `heliosdb-topology` |
+| `[fleet]`, `[sharding]` | Multi-proxy HMAC peer mesh + quorum promotion; `hdb_slot_v1`/`pg_hash` sharding, scatter-gather, 2PC, S4 handovers | core |
 | `[switchover]`, `[batch]` | Switchover hold gate (`/api/switchover`) + reconnect backoffs; opt-in autocommit `INSERT` coalescing | core |
 | `[tls]` | Client TLS termination + outbound `backend_tls_mode` / `backend_ca_path` | core |
 | `[auth]`, `[[hba]]` | `mode = "passthrough" \| "scram" \| "jwt" \| "oauth" \| "api_key" \| "ldap" \| "cert"`, `[[auth.role_map]]`, `tenant_binding`; HBA rules | core (`scram`), `auth-proxy`, `ldap-auth` |
-| `[cache]` | L1/L2/L3 result cache, catalog `dependency_resolution`, `single_flight`, `extended_protocol`, `logical` invalidation | `query-cache` |
+| `[cache]` | L1/L2/L3 result cache, catalog `dependency_resolution`, `single_flight`, `extended_protocol`, `logical` invalidation, `peer_mesh_*` | `query-cache`, `distribcache` |
 | `[rate_limit]` | `key_by` (`user`/`client_ip`/`database`/`global`/`tenant`), `[rate_limit.costs]`, `[rate_limit.priority]`, `on_limit` (`reject`/`queue`/`throttle`), `[[rate_limit.overrides]]` | `rate-limiting` |
 | `[circuit_breaker]` | Sliding-window breaker, `trip_on_sqlstates`, `adaptive_*`, `[[circuit_breaker.nodes]]` | `circuit-breaker` |
 | `[analytics]` | Query fingerprinting, `[analytics.slow_query]`, `[analytics.patterns]`, `[analytics.sampling]` | `query-analytics` |

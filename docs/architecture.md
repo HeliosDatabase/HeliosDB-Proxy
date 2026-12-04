@@ -376,6 +376,8 @@ The admin server runs on a separate TCP listener (default port 9090) and exposes
 ## See Also
 
 - [Configuration Reference](configuration.md)
+- [Intelligent Sharding](sharding.md)
+- [Fleet Coordination & HA](fleet-and-ha.md)
 - [Feature Flags](feature-flags.md)
 - [Admin API Reference](admin-api.md)
 - [Topology Providers](topology-providers.md)

@@ -98,6 +98,9 @@ If your verb isn't here, start with [`heliosproxy-overview`](../heliosproxy-over
 | `GET /topology`, `/nodes`, `/nodes/{addr}`, `/config` | `heliosproxy-topology` |
 | `POST /nodes/{addr}/{enable,disable}` | `heliosproxy-topology` |
 | `GET /api/schema_routing` (+`/tables`, `POST /analyze`, `POST /refresh`) | `heliosproxy-topology` |
+| `GET /api/sharding/{status,skew,advisor}`, `POST /api/sharding/{map,what_if}` | `heliosproxy-topology` |
+| `GET /api/fleet/status`, `POST /api/fleet/{promote_claim,invalidate}`, `POST /api/admin/{drain,undrain,reload}` | `heliosproxy-switchover` |
+| `POST /api/upgrade`, `GET /api/upgrade/{id}`, `POST /api/upgrade/{id}/{tick,cancel}` | `heliosproxy-switchover` |
 | `GET /api/chaos`, `POST /api/chaos` | `heliosproxy-chaos` |
 | `GET /api/switchover`, `POST /api/switchover`, `GET /api/promotion` | `heliosproxy-switchover` |
 | `POST /api/replay` | `heliosproxy-time-travel` |

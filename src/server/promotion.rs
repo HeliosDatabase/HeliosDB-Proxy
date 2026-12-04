@@ -76,8 +76,20 @@ impl ProxyServer {
                         lag_bytes: health
                             .get(n.address())
                             .and_then(|h| h.replication_lag_bytes),
+                        priority: n.priority.unwrap_or(0),
+                        synchronous: n.synchronous,
                     })
                     .collect();
+                let candidates = auto_promote::rank_candidates(
+                    &nodes,
+                    ap.prefer_sync_standby,
+                    ap.max_lag_bytes,
+                    ap.allow_unknown_lag,
+                );
+                {
+                    let mut st = state.promoter.lock();
+                    st.candidates = candidates;
+                }
                 let old_primary = last_leader.clone().unwrap_or_else(|| {
                     config
                         .nodes
@@ -100,6 +112,39 @@ impl ProxyServer {
                     old_primary = %old_primary,
                     "auto_promote: primary absent past down_after_secs, attempting promotion"
                 );
+                let live_cfg = state.live_config.load_full();
+                if live_cfg.fleet.enabled
+                    && live_cfg.fleet.quorum_promote
+                    && !live_cfg.fleet.peers.is_empty()
+                {
+                    let candidate_hint = nodes
+                        .iter()
+                        .find(|n| n.role == NodeRole::Standby && n.enabled)
+                        .map(|n| n.address())
+                        .unwrap_or_default();
+                    let quorum = state
+                        .fleet
+                        .request_promote_quorum(&candidate_hint, &old_primary)
+                        .await;
+                    if !quorum.granted {
+                        let msg = format!(
+                            "fleet quorum not reached ({}/{} votes, need {})",
+                            quorum.votes_for, quorum.total_members, quorum.quorum_needed
+                        );
+                        tracing::warn!(reason = %msg, "auto_promote: promotion fenced by fleet quorum");
+                        let mut st = state.promoter.lock();
+                        st.last_result = Some(msg.clone());
+                        st.record_history(crate::auto_promote::PromotionHistoryEntry {
+                            at: chrono::Utc::now(),
+                            old_primary: old_primary.clone(),
+                            target: None,
+                            outcome: msg,
+                            fenced: true,
+                        });
+                        st.state = "primary_absent".into();
+                        continue;
+                    }
+                }
                 let hold_gen = state
                     .switchover
                     .gate
@@ -125,8 +170,15 @@ impl ProxyServer {
                     Ok(p) => {
                         tracing::warn!(target = %p.target, fenced = p.fenced, "auto_promote: standby promoted");
                         st.promotions_total += 1;
-                        st.last_target = Some(p.target);
+                        st.last_target = Some(p.target.clone());
                         st.last_result = Some("promoted".into());
+                        st.record_history(crate::auto_promote::PromotionHistoryEntry {
+                            at: chrono::Utc::now(),
+                            old_primary: old_primary.clone(),
+                            target: Some(p.target),
+                            outcome: "promoted".into(),
+                            fenced: p.fenced,
+                        });
                         st.state = "cooldown".into();
                         cooldown_until = Some(
                             tokio::time::Instant::now() + Duration::from_secs(ap.cooldown_secs),
@@ -143,6 +195,15 @@ impl ProxyServer {
                         }
                         tracing::error!(refusal = %r, "auto_promote: promotion refused");
                         st.last_result = Some(r.to_string());
+                        if !matches!(r, Refusal::PrimaryAlive(_)) {
+                            st.record_history(crate::auto_promote::PromotionHistoryEntry {
+                                at: chrono::Utc::now(),
+                                old_primary: old_primary.clone(),
+                                target: None,
+                                outcome: r.to_string(),
+                                fenced: matches!(r, Refusal::FenceFailed(_)),
+                            });
+                        }
                         st.state = "primary_absent".into();
                     }
                 }

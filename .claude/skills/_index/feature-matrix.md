@@ -55,8 +55,9 @@ branch sandbox tools), `heliosdb-proxy check`, and Prometheus metrics
 
 Note: `ha-tr` and `observability` are retained as compatibility no-ops
 for downstream Cargo manifests (Transaction Replay and `/metrics/prometheus`
-are always compiled in). `distribcache` and `heliosdb-topology` are
-library-only modules (`wired: false` in `GET /capabilities`).
+are always compiled in). `distribcache` (`[cache] peer_mesh_enabled = true`)
+and `heliosdb-topology` (`[topology] provider = "heliosdb"`) are wired into
+the daemon alongside the core `[sharding]` and `[fleet]` subsystems.
 
 ## All daemon features at once
 

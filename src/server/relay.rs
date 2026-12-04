@@ -58,6 +58,18 @@ impl ProxyServer {
             .iter()
             .find(|n| n.name.as_deref() == Some(target) || n.address() == target)
             .map(|n| n.address().to_string())
+            .or_else(|| {
+                if !config.sharding.enabled {
+                    return None;
+                }
+                config.sharding.shards.iter().find_map(|s| {
+                    if s.id == target || s.primary == target {
+                        Some(s.primary.clone())
+                    } else {
+                        s.replicas.iter().find(|r| r.as_str() == target).cloned()
+                    }
+                })
+            })
             .ok_or_else(|| {
                 format!(
                     "routing target {target:?} is not a configured node (a hint, plugin or \
@@ -172,6 +184,147 @@ impl ProxyServer {
         }
     }
 
+    async fn maybe_handle_resume_token_sql(
+        sql: &str,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+    ) -> Option<std::result::Result<Vec<u8>, String>> {
+        let trimmed = crate::protocol::skip_leading_comments(sql).trim();
+        let first = *trimmed.as_bytes().first()?;
+        if !matches!(first, b's' | b'S') {
+            return None;
+        }
+        let stmt = trimmed.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
+
+        if stmt.len() > 4
+            && stmt[..4].eq_ignore_ascii_case("SHOW")
+            && stmt[4..].starts_with(|c: char| c.is_ascii_whitespace())
+            && stmt[4..].trim().eq_ignore_ascii_case("helios.resume_token")
+        {
+            let lsn = session
+                .required_min_lsn
+                .load(Ordering::Acquire)
+                .max(state.latest_primary_lsn.load(Ordering::Acquire));
+            let db = session
+                .variables
+                .read()
+                .await
+                .get("database")
+                .cloned()
+                .unwrap_or_default();
+            let secret = state.causal_secret();
+            let token = crate::lsn::ResumeToken::new(lsn, db).encode(secret.as_deref());
+
+            let mut reply = Vec::with_capacity(128);
+            let mut rd = BytesMut::new();
+            rd.put_u16(1);
+            rd.extend_from_slice(b"helios.resume_token\0");
+            rd.put_i32(0); // tableOID
+            rd.put_i16(0); // columnNumber
+            rd.put_u32(25); // TEXTOID
+            rd.put_i16(-1); // typeLen
+            rd.put_i32(-1); // typeMod
+            rd.put_i16(0); // text format
+            reply.extend_from_slice(&Message::new(MessageType::RowDescription, rd).encode());
+
+            let mut dr = BytesMut::new();
+            dr.put_u16(1);
+            dr.put_i32(token.len() as i32);
+            dr.extend_from_slice(token.as_bytes());
+            reply.extend_from_slice(&Message::new(MessageType::DataRow, dr).encode());
+
+            let mut cc = BytesMut::new();
+            cc.extend_from_slice(b"SHOW\0");
+            reply.extend_from_slice(&Message::new(MessageType::CommandComplete, cc).encode());
+            reply.extend_from_slice(&Self::create_ready_for_query(
+                session.last_rfq_status.load(Ordering::Relaxed),
+            ));
+            return Some(Ok(reply));
+        }
+
+        if stmt.len() > 3
+            && stmt[..3].eq_ignore_ascii_case("SET")
+            && stmt[3..].starts_with(|c: char| c.is_ascii_whitespace())
+        {
+            let mut rest = stmt[3..].trim_start();
+            for scope in ["SESSION", "LOCAL"] {
+                if rest.len() > scope.len()
+                    && rest[..scope.len()].eq_ignore_ascii_case(scope)
+                    && rest[scope.len()..].starts_with(|c: char| c.is_ascii_whitespace())
+                {
+                    rest = rest[scope.len()..].trim_start();
+                    break;
+                }
+            }
+            let target = "helios.resume_token";
+            if rest.len() > target.len() && rest[..target.len()].eq_ignore_ascii_case(target) {
+                let after_name = &rest[target.len()..];
+                let rhs = if let Some(s) = after_name.trim_start().strip_prefix('=') {
+                    Some(s.trim())
+                } else if after_name.starts_with(|c: char| c.is_ascii_whitespace()) {
+                    let s = after_name.trim_start();
+                    if s.len() > 2
+                        && s[..2].eq_ignore_ascii_case("TO")
+                        && s[2..].starts_with(|c: char| c.is_ascii_whitespace())
+                    {
+                        Some(s[2..].trim())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(raw_val) = rhs {
+                    let unquoted = if raw_val.len() >= 2
+                        && raw_val.starts_with('\'')
+                        && raw_val.ends_with('\'')
+                    {
+                        Some(raw_val[1..raw_val.len() - 1].replace("''", "'"))
+                    } else {
+                        None
+                    };
+                    let is_default_reset = match &unquoted {
+                        Some(s) => s.is_empty(),
+                        None => raw_val.eq_ignore_ascii_case("DEFAULT"),
+                    };
+                    if is_default_reset {
+                        session.required_min_lsn.store(0, Ordering::Release);
+                        session.explicit_min_lsn.store(false, Ordering::Release);
+                    } else {
+                        let token_str = unquoted.as_deref().unwrap_or(raw_val);
+                        let secret = state.causal_secret();
+                        match crate::lsn::ResumeToken::decode_and_verify(
+                            token_str,
+                            secret.as_deref(),
+                        ) {
+                            Ok(tok) => {
+                                session
+                                    .required_min_lsn
+                                    .fetch_max(tok.min_lsn, Ordering::AcqRel);
+                                session.explicit_min_lsn.store(true, Ordering::Release);
+                            }
+                            Err(e) => {
+                                return Some(Err(format!("invalid helios.resume_token: {e}")));
+                            }
+                        }
+                    }
+                    let mut reply = Vec::with_capacity(32);
+                    let mut cc = BytesMut::new();
+                    cc.extend_from_slice(b"SET\0");
+                    reply.extend_from_slice(
+                        &Message::new(MessageType::CommandComplete, cc).encode(),
+                    );
+                    reply.extend_from_slice(&Self::create_ready_for_query(
+                        session.last_rfq_status.load(Ordering::Relaxed),
+                    ));
+                    return Some(Ok(reply));
+                }
+            }
+        }
+
+        None
+    }
+
     async fn forward_simple_query_inner(
         fwd: ForwardCtx<'_>,
         msg: &Message,
@@ -223,6 +376,21 @@ impl ProxyServer {
                     return Ok((None, wire.len() as u64));
                 }
             }
+            if let Some(res) = Self::maybe_handle_resume_token_sql(raw_sql, session, state).await {
+                match res {
+                    Ok(wire) => {
+                        client.write_all(&wire).await.map_err(|e| {
+                            ProxyError::Network(format!("Client write error: {}", e))
+                        })?;
+                        return Ok((None, wire.len() as u64));
+                    }
+                    Err(reason) => {
+                        let sent = Self::write_statement_refusal(client, session, "22023", &reason)
+                            .await?;
+                        return Ok((None, sent));
+                    }
+                }
+            }
         }
         // Without the limiter nothing charges a continuation.
         #[cfg(not(feature = "rate-limiting"))]
@@ -268,6 +436,22 @@ impl ProxyServer {
             return Ok((None, resp.len() as u64));
         }
 
+        if state.sharding.is_some() && continues_cycle.is_none() {
+            if let Some(res) = Self::handle_sharded_simple(
+                client,
+                conns,
+                current_node,
+                &facts,
+                session,
+                state,
+                config,
+            )
+            .await?
+            {
+                return Ok(res);
+            }
+        }
+
         let default_is_write = facts.is_write();
         let plugin_override = Self::apply_route_hook(msg, state, session);
 
@@ -303,15 +487,34 @@ impl ProxyServer {
             branch: hint_branch,
             max_lag: hint_max_lag,
             min_lsn: hint_min_lsn,
+            resume_token_err,
         } = Self::resolve_simple_route(msg, plugin_override, default_is_write, state, config);
         #[cfg(not(feature = "routing-hints"))]
-        let (route_override, stripped_msg, hint_branch, hint_max_lag, hint_min_lsn): (
-            RouteOverride,
-            Option<Message>,
-            Option<String>,
-            Option<Duration>,
-            Option<u64>,
-        ) = (plugin_override, None, None, None, None);
+        let (
+            route_override,
+            stripped_msg,
+            hint_branch,
+            hint_max_lag,
+            hint_min_lsn,
+            resume_token_err,
+        ) = (
+            plugin_override,
+            Option::<Message>::None,
+            Option::<String>::None,
+            Option::<Duration>::None,
+            Option::<u64>::None,
+            Option::<crate::lsn::CausalTokenError>::None,
+        );
+        if let Some(err) = resume_token_err {
+            let sent = Self::write_statement_refusal(
+                client,
+                session,
+                "22023",
+                &format!("invalid helios.resume_token hint: {err}"),
+            )
+            .await?;
+            return Ok((None, sent));
+        }
         let _query_lsn_guard = QueryMinLsnGuard::arm(session, hint_min_lsn);
 
         // A branch request (a `branch=` hint, else the route plugin's answer)
@@ -1823,6 +2026,18 @@ impl ProxyServer {
             return Ok((None, resp.len() as u64));
         }
 
+        let sharded_forced = if state.sharding.is_some() && starts_cycle {
+            match Self::handle_sharded_extended(client, &ext, registry, session, state, config)
+                .await?
+            {
+                super::sharding_relay::ShardedExtOutcome::Handled(res) => return Ok(res),
+                super::sharding_relay::ShardedExtOutcome::ForceTarget(addr) => Some(addr),
+                super::sharding_relay::ShardedExtOutcome::NotApplicable => None,
+            }
+        } else {
+            None
+        };
+
         // Analytics: the routable SQL (first Parse, or bound prepared/unnamed
         // statement on Parse-less cycles) + latency timer, strictly gated so
         // disabled analytics pays zero hot-path work.
@@ -2000,94 +2215,40 @@ impl ProxyServer {
                 return Ok((None, reply.len() as u64));
             }
         }
-        let (mut target, mut offloaded) = match routed {
-            Some((stmt_route, _, _)) => {
-                let placement = stmt_route.placement(config).filter(|_| reads.batch_whole);
-                let StmtRoute {
-                    is_write,
-                    forced,
-                    standby_hint,
-                    ..
-                } = stmt_route;
-                #[cfg(feature = "schema-routing")]
-                let placement = match state.schema_analyzer.as_ref() {
-                    Some(schema)
-                        if forced.is_none() && !is_write && reads.batch_whole && starts_cycle =>
-                    {
-                        Self::batch_schema_placement(
-                            schema, placement, batch, unnamed, registry, config,
-                        )
-                    }
-                    _ => placement,
-                };
-                // Only a configured node is ever a target (see the simple
-                // path).
-                let forced = match forced.map(|f| Self::resolve_forced_target(config, &f)) {
-                    None => None,
-                    Some(Ok(address)) => Some(address),
-                    Some(Err(reason)) => {
-                        let mut resp =
-                            Self::create_error_response(UNKNOWN_TARGET_SQLSTATE, &reason);
-                        if wait_ready {
-                            resp.extend_from_slice(&Self::create_ready_for_query(
-                                session.last_rfq_status.load(Ordering::Relaxed),
-                            ));
-                        }
-                        client.write_all(&resp).await.map_err(|e| {
-                            ProxyError::Network(format!("Client write error: {}", e))
-                        })?;
-                        return Ok((None, resp.len() as u64));
-                    }
-                };
-                #[cfg(feature = "lag-routing")]
-                if is_write && config.lag_routing.enabled {
-                    *session.last_write_at.write().await = Some(std::time::Instant::now());
-                }
-                if is_write {
-                    reads.note_write(session);
-                    if config.lag_routing.causal_lsn
-                        && state.latest_primary_lsn.load(Ordering::Relaxed) > 0
-                        && !(reads.batch_whole
-                            && !cycle_route.has_write
-                            && route_sql.is_some_and(Self::is_pure_control_sql))
-                    {
-                        Self::note_write_lsn(session, state, config);
-                    }
+        let (mut target, mut offloaded) = if let Some(addr) = sharded_forced {
+            (addr, false)
+        } else {
+            match routed {
+                Some((stmt_route, _, _)) => {
+                    let placement = stmt_route.placement(config).filter(|_| reads.batch_whole);
+                    let StmtRoute {
+                        is_write,
+                        forced,
+                        standby_hint,
+                        ..
+                    } = stmt_route;
                     #[cfg(feature = "schema-routing")]
-                    if let Some(schema) = state.schema_analyzer.as_ref() {
-                        Self::note_batch_ddl(schema, batch, unnamed, registry);
-                    }
-                }
-                if let Some(node) = pinned {
-                    (node.to_string(), false)
-                } else if let Some(placement) = placement.filter(|_| !is_write && forced.is_none())
-                {
-                    match Self::choose_placed_target(
-                        &placement,
-                        || match reads.route_causal(session, state, config, standby_hint, || {
-                            reads.batch_reads
-                        }) {
-                            ReadRoute::Offload if !reads.batch_whole && !standby_hint => {
-                                ReadRoute::Home
-                            }
-                            route => route,
-                        },
-                        PlacedContext {
-                            reads,
-                            current_node,
-                            session,
-                            state,
-                            config,
-                        },
-                    )
-                    .await?
-                    {
-                        Placed::Target(target, offloaded) => (target, offloaded),
-                        Placed::Refused(reason) => {
-                            let mut resp = Self::create_error_response(
-                                super::routing::NO_TAGGED_NODE_SQLSTATE,
-                                &reason,
-                            );
+                    let placement = match state.schema_analyzer.as_ref() {
+                        Some(schema)
+                            if forced.is_none()
+                                && !is_write
+                                && reads.batch_whole
+                                && starts_cycle =>
+                        {
+                            Self::batch_schema_placement(
+                                schema, placement, batch, unnamed, registry, config,
+                            )
+                        }
+                        _ => placement,
+                    };
+                    // Only a configured node is ever a target (see the simple
+                    // path).
+                    let forced = match forced.map(|f| Self::resolve_forced_target(config, &f)) {
+                        None => None,
+                        Some(Ok(address)) => Some(address),
+                        Some(Err(reason)) => {
+                            let mut resp =
+                                Self::create_error_response(UNKNOWN_TARGET_SQLSTATE, &reason);
                             if wait_ready {
                                 resp.extend_from_slice(&Self::create_ready_for_query(
                                     session.last_rfq_status.load(Ordering::Relaxed),
@@ -2098,44 +2259,110 @@ impl ProxyServer {
                             })?;
                             return Ok((None, resp.len() as u64));
                         }
-                    }
-                } else {
-                    let read_route = if is_write || forced.is_some() {
-                        ReadRoute::Stay
-                    } else {
-                        match reads.route_causal(session, state, config, standby_hint, || {
-                            reads.batch_reads
-                        }) {
-                            // Part of a Flush-split cycle: the rest of it may write,
-                            // so the whole cycle stays on the home node.
-                            ReadRoute::Offload if !reads.batch_whole && !standby_hint => {
-                                ReadRoute::Home
-                            }
-                            route => route,
-                        }
                     };
-                    Self::choose_target_node(
-                        is_write,
-                        forced,
-                        current_node,
-                        read_route,
-                        session,
-                        state,
-                        config,
-                    )
-                    .await?
+                    #[cfg(feature = "lag-routing")]
+                    if is_write && config.lag_routing.enabled {
+                        *session.last_write_at.write().await = Some(std::time::Instant::now());
+                    }
+                    if is_write {
+                        reads.note_write(session);
+                        if config.lag_routing.causal_lsn
+                            && state.latest_primary_lsn.load(Ordering::Relaxed) > 0
+                            && !(reads.batch_whole
+                                && !cycle_route.has_write
+                                && route_sql.is_some_and(Self::is_pure_control_sql))
+                        {
+                            Self::note_write_lsn(session, state, config);
+                        }
+                        #[cfg(feature = "schema-routing")]
+                        if let Some(schema) = state.schema_analyzer.as_ref() {
+                            Self::note_batch_ddl(schema, batch, unnamed, registry);
+                        }
+                    }
+                    if let Some(node) = pinned {
+                        (node.to_string(), false)
+                    } else if let Some(placement) =
+                        placement.filter(|_| !is_write && forced.is_none())
+                    {
+                        match Self::choose_placed_target(
+                            &placement,
+                            || match reads.route_causal(
+                                session,
+                                state,
+                                config,
+                                standby_hint,
+                                || reads.batch_reads,
+                            ) {
+                                ReadRoute::Offload if !reads.batch_whole && !standby_hint => {
+                                    ReadRoute::Home
+                                }
+                                route => route,
+                            },
+                            PlacedContext {
+                                reads,
+                                current_node,
+                                session,
+                                state,
+                                config,
+                            },
+                        )
+                        .await?
+                        {
+                            Placed::Target(target, offloaded) => (target, offloaded),
+                            Placed::Refused(reason) => {
+                                let mut resp = Self::create_error_response(
+                                    super::routing::NO_TAGGED_NODE_SQLSTATE,
+                                    &reason,
+                                );
+                                if wait_ready {
+                                    resp.extend_from_slice(&Self::create_ready_for_query(
+                                        session.last_rfq_status.load(Ordering::Relaxed),
+                                    ));
+                                }
+                                client.write_all(&resp).await.map_err(|e| {
+                                    ProxyError::Network(format!("Client write error: {}", e))
+                                })?;
+                                return Ok((None, resp.len() as u64));
+                            }
+                        }
+                    } else {
+                        let read_route = if is_write || forced.is_some() {
+                            ReadRoute::Stay
+                        } else {
+                            match reads.route_causal(session, state, config, standby_hint, || {
+                                reads.batch_reads
+                            }) {
+                                // Part of a Flush-split cycle: the rest of it may write,
+                                // so the whole cycle stays on the home node.
+                                ReadRoute::Offload if !reads.batch_whole && !standby_hint => {
+                                    ReadRoute::Home
+                                }
+                                route => route,
+                            }
+                        };
+                        Self::choose_target_node(
+                            is_write,
+                            forced,
+                            current_node,
+                            read_route,
+                            session,
+                            state,
+                            config,
+                        )
+                        .await?
+                    }
                 }
+                // No Parse in this batch: stay on the open cycle's, else the
+                // prepared-statement / portal connection. Fall back to a read
+                // node only if the session has no current connection yet.
+                None => (
+                    match pinned.or(current_node) {
+                        Some(c) => c.to_string(),
+                        None => Self::select_read_node(session, state, config).await?,
+                    },
+                    false,
+                ),
             }
-            // No Parse in this batch: stay on the open cycle's, else the
-            // prepared-statement / portal connection. Fall back to a read
-            // node only if the session has no current connection yet.
-            None => (
-                match pinned.or(current_node) {
-                    Some(c) => c.to_string(),
-                    None => Self::select_read_node(session, state, config).await?,
-                },
-                false,
-            ),
         };
 
         if offloaded {
@@ -4355,5 +4582,77 @@ mod relay_coalesce_tests {
             "early fault must not emit orphaned ParseComplete"
         );
         assert_eq!(err.progress.bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn resume_token_sql_show_set_and_tamper_rejection() {
+        let mut cfg = ProxyConfig {
+            listen_address: "127.0.0.1:0".to_string(),
+            ..Default::default()
+        };
+        cfg.add_node("127.0.0.1:5432", "primary").unwrap();
+        cfg.fleet.enabled = true;
+        cfg.fleet.secret = Some("relay-test-fleet-secret".to_string());
+        let server = ProxyServer::new(cfg).unwrap();
+        server
+            .state
+            .latest_primary_lsn
+            .store(0xABCD_1234, Ordering::Release);
+
+        let s1 = ClientSession::new_for_test();
+        {
+            let mut vars = s1.variables.write().await;
+            vars.insert("database".to_string(), "appdb".to_string());
+        }
+        let show_wire = ProxyServer::maybe_handle_resume_token_sql(
+            "SHOW helios.resume_token;",
+            &s1,
+            &server.state,
+        )
+        .await
+        .expect("SHOW intercepted")
+        .expect("SHOW ok");
+        // Parse token out of DataRow ('D' length-prefixed payload).
+        let mut pos = 0usize;
+        let mut token = String::new();
+        while pos + 5 <= show_wire.len() {
+            let tag = show_wire[pos];
+            let len = i32::from_be_bytes(show_wire[pos + 1..pos + 5].try_into().unwrap()) as usize;
+            let body = &show_wire[pos + 5..pos + 1 + len];
+            if tag == b'D' {
+                let col_len = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                token = std::str::from_utf8(&body[6..6 + col_len])
+                    .unwrap()
+                    .to_string();
+            }
+            pos += 1 + len;
+        }
+        assert!(token.starts_with("ht1."), "unexpected token {token:?}");
+
+        // Valid SET on a fresh session sets required_min_lsn & explicit_min_lsn.
+        let s2 = ClientSession::new_for_test();
+        let set_sql = format!("SET LOCAL helios.resume_token = '{token}'");
+        ProxyServer::maybe_handle_resume_token_sql(&set_sql, &s2, &server.state)
+            .await
+            .expect("SET intercepted")
+            .expect("SET ok");
+        assert_eq!(s2.required_min_lsn.load(Ordering::Acquire), 0xABCD_1234);
+        assert!(s2.explicit_min_lsn.load(Ordering::Acquire));
+
+        // Tampered token returns Err.
+        let tampered = format!("{token}x");
+        let bad_sql = format!("SET helios.resume_token TO '{tampered}'");
+        let err = ProxyServer::maybe_handle_resume_token_sql(&bad_sql, &s2, &server.state)
+            .await
+            .expect("bad SET intercepted")
+            .unwrap_err();
+        assert!(err.contains("invalid helios.resume_token"), "{err}");
+
+        // Normal query is untouched.
+        assert!(
+            ProxyServer::maybe_handle_resume_token_sql("SELECT 1", &s2, &server.state)
+                .await
+                .is_none()
+        );
     }
 }

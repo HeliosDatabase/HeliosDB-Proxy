@@ -15,7 +15,7 @@ impl ProxyServer {
             )
             .with_causal_lsn(
                 self.state.latest_primary_lsn.clone(),
-                self.config.lag_routing.causal_token_secret.clone(),
+                self.state.causal_secret(),
             );
         #[cfg(feature = "rate-limiting")]
         let policy = match self.state.rate_limiter.as_ref() {

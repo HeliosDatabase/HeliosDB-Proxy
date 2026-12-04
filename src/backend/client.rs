@@ -82,6 +82,11 @@ pub struct BackendClient {
 }
 
 impl BackendClient {
+    /// Borrow the underlying backend stream (used by split COPY streaming).
+    pub(crate) fn stream_mut(&mut self) -> &mut Stream {
+        &mut self.stream
+    }
+
     /// Connect, TLS-negotiate, authenticate, and drain server-initialisation
     /// frames through `ReadyForQuery`. On success the client is idle and
     /// ready to run SQL.
@@ -187,6 +192,35 @@ impl BackendClient {
     /// carries the completion string.
     pub async fn simple_query(&mut self, sql: &str) -> BackendResult<QueryResult> {
         self.run_query(sql).await
+    }
+
+    /// Run a simple-query and capture the raw PostgreSQL wire response frames
+    /// (`RowDescription` + `DataRow` + `CommandComplete` + `ReadyForQuery`) up
+    /// to `max_bytes`. Returns `Ok(None)` if the response exceeded `max_bytes`
+    /// while cleanly draining to `ReadyForQuery`, or `Some((wire_bytes, row_count))`.
+    pub async fn simple_query_wire(
+        &mut self,
+        sql: &str,
+        max_bytes: usize,
+    ) -> BackendResult<Option<(Vec<u8>, usize)>> {
+        self.last_error_sqlstate = None;
+        let t = self.stream_query_timeout();
+        tokio::time::timeout(
+            t,
+            Self::run_query_wire_inner(
+                &mut self.stream,
+                sql,
+                max_bytes,
+                &mut self.last_error_sqlstate,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            BackendError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("query exceeded {:?}: {}", t, truncate(sql, 64)),
+            ))
+        })?
     }
 
     /// Like `simple_query`, but stores at most `max_rows` rows and at most
@@ -593,6 +627,81 @@ impl BackendClient {
         let frame = Message::new(MessageType::Query, payload).encode();
         stream.write_all(&frame).await?;
         Self::read_result(stream, bounds, last_sqlstate).await
+    }
+
+    async fn run_query_wire_inner(
+        stream: &mut Stream,
+        sql: &str,
+        max_bytes: usize,
+        last_sqlstate: &mut Option<String>,
+    ) -> BackendResult<Option<(Vec<u8>, usize)>> {
+        let mut payload = BytesMut::with_capacity(sql.len() + 1);
+        payload.extend_from_slice(sql.as_bytes());
+        payload.put_u8(0);
+        let frame = Message::new(MessageType::Query, payload).encode();
+        stream.write_all(&frame).await?;
+
+        let mut buffer = BytesMut::with_capacity(8192);
+        let codec = ProtocolCodec::new();
+        let mut out = Vec::with_capacity(4096.min(max_bytes));
+        let mut oversize = max_bytes == 0;
+        let mut data_rows: usize = 0;
+        let mut command_rows: Option<usize> = None;
+        let mut last_error: Option<String> = None;
+
+        loop {
+            let msg = read_one(stream, &mut buffer, &codec).await?;
+            match msg.msg_type {
+                MessageType::RowDescription
+                | MessageType::DataRow
+                | MessageType::CommandComplete
+                | MessageType::Close
+                | MessageType::EmptyQueryResponse
+                | MessageType::ReadyForQuery => {
+                    if msg.msg_type == MessageType::DataRow {
+                        data_rows += 1;
+                    } else if matches!(
+                        msg.msg_type,
+                        MessageType::CommandComplete | MessageType::Close
+                    ) {
+                        let tag = parse_cstring(&msg.payload);
+                        if let Some(n) =
+                            tag.rsplit(' ').next().and_then(|s| s.parse::<usize>().ok())
+                        {
+                            command_rows = Some(n);
+                        }
+                    }
+                    if !oversize {
+                        let encoded = msg.encode();
+                        if out.len().saturating_add(encoded.len()) <= max_bytes {
+                            out.extend_from_slice(&encoded);
+                        } else {
+                            oversize = true;
+                            out = Vec::new();
+                        }
+                    }
+                    if msg.msg_type == MessageType::ReadyForQuery {
+                        if let Some(e) = last_error {
+                            return Err(BackendError::BackendError(e));
+                        }
+                        return Ok(if oversize {
+                            None
+                        } else {
+                            Some((out, command_rows.unwrap_or(data_rows)))
+                        });
+                    }
+                }
+                MessageType::ErrorResponse => {
+                    if last_sqlstate.is_none() {
+                        *last_sqlstate = crate::catalog::error_sqlstate(&msg.payload)
+                            .and_then(|c| std::str::from_utf8(c).ok())
+                            .map(str::to_owned);
+                    }
+                    last_error = Some(error_message(&msg.payload));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Run `sql` through the extended protocol with `params` bound as text

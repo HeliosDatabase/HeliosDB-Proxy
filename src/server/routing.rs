@@ -313,6 +313,39 @@ impl ProxyServer {
                 return (tracker, true, TopologyPoller::Postgres(provider));
             }
         }
+        #[cfg(feature = "heliosdb-topology")]
+        {
+            if config.topology.provider == crate::config::TopologyProviderKind::Heliosdb {
+                let endpoints = if config.topology.heliosdb_endpoints.is_empty() {
+                    config
+                        .nodes
+                        .iter()
+                        .map(|n| format!("http://{}:{}", n.host, n.http_port))
+                        .collect()
+                } else {
+                    config.topology.heliosdb_endpoints.clone()
+                };
+                let nodes = config
+                    .nodes
+                    .iter()
+                    .map(|n| (uuid::Uuid::new_v4(), n.address().to_string()))
+                    .collect();
+                let provider = Arc::new(
+                    crate::primary_tracker::heliosdb_provider::HeliosdbEndpointProvider::new(
+                        endpoints,
+                        nodes,
+                        Duration::from_millis(config.topology.patroni_request_timeout_ms.max(1)),
+                        Duration::from_secs(config.topology.poll_interval_secs.max(1)),
+                    ),
+                );
+                let tracker = Arc::new(
+                    PrimaryTracker::with_provider(provider.clone()).with_lease_timeout(
+                        Duration::from_secs(config.topology.lease_timeout_secs.max(1)),
+                    ),
+                );
+                return (tracker, true, TopologyPoller::Heliosdb(provider));
+            }
+        }
         let _ = config;
         (
             Arc::new(PrimaryTracker::new_standalone()),

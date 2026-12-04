@@ -204,6 +204,39 @@ async fn d1_cross_proxy_sql_hint_session_set_and_gateway_causal_headers() {
         }
         assert_eq!(standby_lag.count("SELECT name FROM items"), 0);
         assert_eq!(standby_ok.count("SELECT name FROM items"), 4);
+
+        // Standalone signed `/*helios:resume_token=...*/` SQL comment hint (sole hint)
+        // must strip cleanly, enforce causal LSN routing, and fail closed on tampering.
+        standby_lag.clear_log();
+        standby_ok.clear_log();
+        let solo_tok = crate::lsn::ResumeToken::new(target_lsn + 0x08, "appdb".into())
+            .encode(Some("s3cr3t-key"));
+        for _ in 0..2 {
+            assert_eq!(
+                tag_of(
+                    &c_hint
+                        .query(&format!(
+                            "/*helios:resume_token={solo_tok}*/ SELECT title FROM items"
+                        ))
+                        .await
+                )
+                .as_deref(),
+                Some("SELECT 1")
+            );
+        }
+        assert_eq!(standby_lag.count("SELECT title FROM items"), 0);
+        assert_eq!(standby_ok.count("SELECT title FROM items"), 2);
+        assert!(
+            tag_of(
+                &c_hint
+                    .query(&format!(
+                        "/*helios:resume_token={solo_tok}bad*/ SELECT title FROM items"
+                    ))
+                    .await
+            )
+            .is_none(),
+            "tampered standalone resume_token hint must fail closed"
+        );
     }
 
     // 3. Gateway headers: `X-Helios-Commit-LSN` + HMAC-verified `X-Helios-Min-LSN`!
@@ -218,23 +251,43 @@ async fn d1_cross_proxy_sql_hint_session_set_and_gateway_causal_headers() {
         "configured causal_token_secret must HMAC-sign X-Helios-Commit-LSN: {commit_hdr}"
     );
     assert_eq!(
-        policy.request_min_lsn(|_| Some(&commit_hdr)).unwrap(),
+        policy
+            .request_min_lsn(|h| (h == crate::gateway_policy::MIN_LSN_HEADER).then_some(&commit_hdr))
+            .unwrap(),
+        Some(target_lsn + 0x100)
+    );
+    let resume_tok =
+        crate::lsn::ResumeToken::new(target_lsn + 0x100, "appdb".into()).encode(Some("s3cr3t-key"));
+    assert_eq!(
+        policy
+            .request_min_lsn(|h| {
+                (h == crate::gateway_policy::RESUME_TOKEN_HEADER).then_some(resume_tok.as_str())
+            })
+            .unwrap(),
         Some(target_lsn + 0x100)
     );
     assert!(
         policy
-            .request_min_lsn(|_| Some(
-                "0/16B3848.0000000000000000000000000000000000000000000000000000000000000000"
-            ))
+            .request_min_lsn(|h| {
+                (h == crate::gateway_policy::MIN_LSN_HEADER).then_some(
+                    "0/16B3848.0000000000000000000000000000000000000000000000000000000000000000",
+                )
+            })
             .is_err(),
         "forged HMAC must be rejected"
     );
     assert!(
-        policy.request_min_lsn(|_| Some("0/16B3748")).is_err(),
+        policy
+            .request_min_lsn(|h| (h == crate::gateway_policy::MIN_LSN_HEADER).then_some("0/16B3748"))
+            .is_err(),
         "unsigned header must be rejected when causal_token_secret is set"
     );
     assert!(
-        policy.request_min_lsn(|_| Some("not-an-lsn")).is_err(),
+        policy
+            .request_min_lsn(
+                |h| (h == crate::gateway_policy::MIN_LSN_HEADER).then_some("not-an-lsn")
+            )
+            .is_err(),
         "malformed header must be rejected with 400"
     );
 }

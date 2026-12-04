@@ -24,16 +24,29 @@ const MARKER_LZ4: u8 = 0x01;
 /// Marker byte of a zstd frame blob.
 const MARKER_ZSTD: u8 = 0x02;
 
-/// How L2 stores payloads: the codec, the smallest payload it applies to and
-/// the zstd level.
+/// How L2 stores payloads: the codec, size thresholds, and zstd level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct L2Codec {
     /// The codec; `None` keeps every payload raw.
     pub compression: CacheCompression,
     /// Smallest payload, in bytes, that is compressed.
     pub min_bytes: usize,
-    /// zstd level of [`CacheCompression::Zstd`].
+    /// Threshold (bytes) where [`CacheCompression::Adaptive`] switches from
+    /// LZ4 to zstd (`>= min_bytes`).
+    pub adaptive_zstd_min_bytes: usize,
+    /// zstd level of [`CacheCompression::Zstd`] / [`CacheCompression::Adaptive`].
     pub zstd_level: i32,
+}
+
+impl Default for L2Codec {
+    fn default() -> Self {
+        Self {
+            compression: CacheCompression::None,
+            min_bytes: 4096,
+            adaptive_zstd_min_bytes: 32_768,
+            zstd_level: 3,
+        }
+    }
 }
 
 /// A payload in the form L2 retains it: the raw bytes, or a blob (marker
@@ -82,20 +95,46 @@ impl L2Codec {
         self.compression != CacheCompression::None && len >= self.min_bytes
     }
 
+    /// Whether encoding a payload of `len` bytes selects zstd (CPU-intensive).
+    pub fn uses_zstd(&self, len: usize) -> bool {
+        match self.compression {
+            CacheCompression::Zstd => len >= self.min_bytes,
+            CacheCompression::Adaptive => {
+                len >= self.min_bytes && len >= self.adaptive_zstd_min_bytes
+            }
+            CacheCompression::None | CacheCompression::Lz4 => false,
+        }
+    }
+
     /// The form L2 keeps `data` in: a compressed blob when the codec applies
-    /// and the blob is smaller than `data`, else `data` itself (no copy).
+    /// and shrinks `data`, else `data` itself (zero-copy). Under
+    /// [`CacheCompression::Adaptive`], requires at least ~5% space savings to
+    /// justify decompression cost on reads.
     /// CPU-bound: zstd of a large payload takes milliseconds.
     pub fn encode(&self, data: &Bytes) -> L2Payload {
         if !self.applies(data.len()) {
             return L2Payload::raw(data.clone());
         }
+        let adaptive = self.compression == CacheCompression::Adaptive;
         let blob = match self.compression {
             CacheCompression::None => None,
             CacheCompression::Lz4 => lz4_blob(data),
             CacheCompression::Zstd => zstd_blob(data, self.zstd_level),
+            CacheCompression::Adaptive => {
+                if data.len() >= self.adaptive_zstd_min_bytes {
+                    zstd_blob(data, self.zstd_level)
+                } else {
+                    lz4_blob(data)
+                }
+            }
+        };
+        let min_saved = if adaptive {
+            (data.len() / 20).max(1)
+        } else {
+            1
         };
         match blob {
-            Some(blob) if blob.len() < data.len() => L2Payload {
+            Some(blob) if blob.len().saturating_add(min_saved) <= data.len() => L2Payload {
                 bytes: Bytes::from(blob),
                 raw_len: Some(data.len()),
             },
@@ -216,8 +255,28 @@ mod tests {
         L2Codec {
             compression,
             min_bytes: 4096,
+            adaptive_zstd_min_bytes: 32_768,
             zstd_level: 3,
         }
+    }
+
+    #[test]
+    fn adaptive_codec_uses_lz4_below_threshold_and_zstd_above() {
+        let c = codec(CacheCompression::Adaptive);
+        let small = data_rows(2048).slice(..2048);
+        assert!(!c.encode(&small).is_compressed());
+        let mid = data_rows(8192);
+        let mid_p = c.encode(&mid);
+        assert!(mid_p.is_compressed());
+        assert_eq!(mid_p.stored()[0], MARKER_LZ4);
+        assert!(!c.uses_zstd(mid.len()));
+        let big = data_rows(64 * 1024);
+        let big_p = c.encode(&big);
+        assert!(big_p.is_compressed());
+        assert_eq!(big_p.stored()[0], MARKER_ZSTD);
+        assert!(c.uses_zstd(big.len()));
+        assert_eq!(decode(mid_p.stored(), mid.len()).unwrap(), mid);
+        assert_eq!(decode(big_p.stored(), big.len()).unwrap(), big);
     }
 
     #[test]

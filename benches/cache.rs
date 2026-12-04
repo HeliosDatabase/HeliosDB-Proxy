@@ -99,8 +99,12 @@ fn bench_l2_cache(c: &mut Criterion) {
     for (name, compression) in [
         ("lz4", CacheCompression::Lz4),
         ("zstd", CacheCompression::Zstd),
+        ("adaptive", CacheCompression::Adaptive),
     ] {
         for (size, bytes) in [("4k", 4096), ("64k", 64 * 1024), ("1m", 1024 * 1024)] {
+            if compression == CacheCompression::Adaptive && size != "64k" {
+                continue;
+            }
             let cache = codec_cache(compression);
             let result = rows(bytes);
             rt.block_on(cache.put(key.clone(), result.clone()));
@@ -443,6 +447,48 @@ fn bench_edge_fingerprint(c: &mut Criterion) {
     group.bench_function("write_tables_insert_1m", |b| {
         b.iter(|| black_box(write_tables(black_box(&insert))))
     });
+
+    // PX-P04: 8-thread contended hit benchmark on the 16-way striped EdgeCache.
+    {
+        use heliosdb_proxy::edge::{CacheEntry, CacheKey, EdgeCache};
+        let edge = EdgeCache::with_budget(1024, 1024 * 1024, 16 * 1024 * 1024);
+        let keys: Vec<CacheKey> = (0..64u64)
+            .map(|i| {
+                let k = CacheKey {
+                    fingerprint: format!("fp_{i:04}"),
+                    params_hash: i.to_string(),
+                    database: "bench".to_string(),
+                    user: "bench".to_string(),
+                };
+                edge.insert_if_fresh(
+                    k.clone(),
+                    CacheEntry {
+                        version: 1,
+                        response_bytes: bytes::Bytes::from_static(b"rowpayload"),
+                        tables: vec!["users".to_string()],
+                        expires_at: std::time::Instant::now() + Duration::from_secs(3600),
+                    },
+                );
+                k
+            })
+            .collect();
+        group.bench_function("get_hit_contended_8", |b| {
+            b.iter(|| {
+                std::thread::scope(|s| {
+                    for tid in 0..8usize {
+                        let edge = &edge;
+                        let keys = &keys;
+                        s.spawn(move || {
+                            for i in 0..64usize {
+                                let key = &keys[(i + tid * 7) % keys.len()];
+                                black_box(edge.get(black_box(key)));
+                            }
+                        });
+                    }
+                });
+            })
+        });
+    }
     group.finish();
 }
 

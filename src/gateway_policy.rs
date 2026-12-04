@@ -252,6 +252,10 @@ pub const TENANT_METADATA_KEY: &str = "helios.gateway_tenant";
 
 /// Request header carrying a cross-proxy / cross-gateway causal LSN watermark (`D1`).
 pub const MIN_LSN_HEADER: &str = "x-helios-min-lsn";
+/// Request/response header carrying a signed causal `ResumeToken` (`PX-H01`).
+pub const RESUME_TOKEN_HEADER: &str = "x-helios-resume-token";
+/// Response casing for `ResumeToken` header (`PX-H01`).
+pub const RESUME_TOKEN_RESPONSE_HEADER: &str = "X-Helios-Resume-Token";
 
 /// Response header advertising the latest known primary commit LSN watermark (`D1`).
 pub const COMMIT_LSN_HEADER: &str = "X-Helios-Commit-LSN";
@@ -782,20 +786,28 @@ impl GatewayPolicy {
             .filter(|&v| v > 0)
     }
 
-    /// Parse and validate an optional `X-Helios-Min-LSN` request header.
+    /// Parse and validate optional `X-Helios-Min-LSN` and `X-Helios-Resume-Token` request headers.
     pub fn request_min_lsn<'h>(
         &self,
-        header: impl FnOnce(&str) -> Option<&'h str>,
+        header: impl Fn(&str) -> Option<&'h str>,
     ) -> Result<Option<u64>, crate::lsn::CausalTokenError> {
-        let Some(raw) = header(MIN_LSN_HEADER) else {
-            return Ok(None);
-        };
-        crate::lsn::parse_and_verify_causal_header(
-            raw,
-            self.causal_token_secret.as_deref(),
-            self.current_primary_lsn(),
-        )
-        .map(Some)
+        let mut out: Option<u64> = None;
+        if let Some(raw) = header(MIN_LSN_HEADER) {
+            let lsn = crate::lsn::parse_and_verify_causal_header(
+                raw,
+                self.causal_token_secret.as_deref(),
+                self.current_primary_lsn(),
+            )?;
+            out = Some(out.map_or(lsn, |cur| cur.max(lsn)));
+        }
+        if let Some(tok_raw) = header(RESUME_TOKEN_HEADER) {
+            let tok = crate::lsn::ResumeToken::decode_and_verify(
+                tok_raw,
+                self.causal_token_secret.as_deref(),
+            )?;
+            out = Some(out.map_or(tok.min_lsn, |cur| cur.max(tok.min_lsn)));
+        }
+        Ok(out)
     }
 
     /// Formatted `X-Helios-Commit-LSN` header value (`None` when primary LSN is unknown).
@@ -807,10 +819,19 @@ impl GatewayPolicy {
         ))
     }
 
-    /// Ready-to-splice HTTP header line `X-Helios-Commit-LSN: <val>\r\n`, or `""` when unknown.
+    /// Ready-to-splice HTTP header lines (`X-Helios-Commit-LSN` and `X-Helios-Resume-Token`),
+    /// or `""` when primary LSN is unknown.
     pub fn commit_lsn_extra_header(&self) -> String {
-        match self.commit_lsn_header_value() {
-            Some(val) => format!("{COMMIT_LSN_HEADER}: {val}\r\n"),
+        match self.current_primary_lsn() {
+            Some(lsn) => {
+                let commit =
+                    crate::lsn::format_commit_lsn_header(lsn, self.causal_token_secret.as_deref());
+                let resume = crate::lsn::ResumeToken::new(lsn, String::new())
+                    .encode(self.causal_token_secret.as_deref());
+                format!(
+                    "{COMMIT_LSN_HEADER}: {commit}\r\n{RESUME_TOKEN_RESPONSE_HEADER}: {resume}\r\n"
+                )
+            }
             None => String::new(),
         }
     }

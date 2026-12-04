@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Intelligent Sharding (`PX-W09`, `[sharding]`, `S0`–`S5`).** Added zero-overhead opt-in sharded routing (`hdb_slot_v1` matching HeliosDB-Nano 16,384-slot hashing, PostgreSQL `PARTITION BY HASH` `pg_hash` parity, `list`, `range`, `schema`, `tenant`, and `residency_column`), Extended-protocol `Parse`/`Bind` binary/text key extraction, colocation and `keyless_write = "refuse"` enforcement, `EXPLAIN SHARD`, `/*helios:shard=...*/` & `SET helios.shard` overrides, automatic `HD001`/`HD002` retry, parallel scatter-gather merge (`ORDER BY`, `LIMIT/OFFSET`, `DISTINCT`, `GROUP BY`, `HAVING`, `AVG`->`(SUM,COUNT)`), `53200` merge memory cap, multi-row `INSERT` and streaming `COPY FROM STDIN` splits, durable CRC32+`fsync` Two-Phase Commit with startup `pg_prepared_xacts` recovery, `S4` slot-scoped `HoldScope::ShardRange` live handover pauses, and `S5` `/api/sharding/{status,map,skew,advisor,what_if}`, `/topology` (`sharding`), and `helios_shard_*` Prometheus metrics.
+- **Multi-Proxy Fleet Coordination, Causal Resume Tokens & `cluster` CLI (`PX-H01`, `PX-H02`).** Added `[fleet]` HMAC-SHA256 authenticated peer coordination (`/api/fleet/{status,promote_claim,invalidate}`), quorum-fenced `[auto_promote]`, cluster cache invalidation fan-out, `/api/admin/{drain,undrain,reload}`, signed `SHOW`/`SET helios.resume_token` causal watermarks (`X-Helios-Resume-Token` on HTTP `/sql`), and the `heliosdb-proxy cluster` CLI (`status`, `drift`, `reload`, `cache-flush`, `drain`, `undrain`).
+- **Daemon Wiring, Upgrade Orchestrator, Peer Mesh Cache, and Promotion Diagnostics (`PX-P08`, `PX-S01`, `PX-S05`, `PX-W11`).** Wired `distribcache` into `[cache] peer_mesh_*`, `[topology] provider = "heliosdb"` (`heliosdb-topology`), zero-downtime upgrade orchestration (`/api/upgrade*`), promotion candidate/history inspection (`/api/promotion/{candidates,history}`), and `PX-P04` hot-path lock/contention elimination.
+- **CI & Offline Supply-Chain Gates.** Added `scripts/check-licenses.py` offline SPDX gate, `scripts/regress/bench-competitors.sh` PgBouncer competitor benchmark, and `all-features,postgres-topology,heliosdb-topology` CI leg coverage.
+
 ## [3.2.0] - 2026-12-03
 
 Minor release: wires the full 3.x programmable data-plane end to end (catalog-backed

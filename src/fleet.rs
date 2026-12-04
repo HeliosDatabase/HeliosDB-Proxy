@@ -1,0 +1,504 @@
+//! Multi-proxy fleet coordination (`PX-H01` `[fleet]`):
+//!
+//! - Constant-time HMAC-SHA256 peer authentication (`X-Helios-Fleet-Timestamp`,
+//!   `X-Helios-Fleet-Signature`) with a bounded ±60s replay window.
+//! - Majority-quorum promotion claim voting (`/api/fleet/promote_claim`) so at
+//!   most one proxy in a fleet promotes during an outage or partition.
+//! - Asynchronous invalidation fan-out (`/api/fleet/invalidate`) for query cache
+//!   tables/flushes, EdgeCache, and plugin reloads.
+//! - Fleet status inspection (`/api/fleet/status`) carrying canonical config SHA-256.
+
+use crate::config::ProxyConfig;
+use crate::routing_snapshot::RoutingView;
+use hmac::{Hmac, Mac};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// HTTP header carrying UNIX seconds when the peer signed a fleet request.
+pub const FLEET_TIMESTAMP_HEADER: &str = "X-Helios-Fleet-Timestamp";
+/// HTTP header carrying the lowercase hex HMAC-SHA256 tag over the fleet request.
+pub const FLEET_SIGNATURE_HEADER: &str = "X-Helios-Fleet-Signature";
+/// Maximum allowed clock skew (seconds) on incoming signed fleet requests.
+pub const FLEET_MAX_SKEW_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoteClaimRequest {
+    pub term: u64,
+    pub proposer: String,
+    pub candidate: String,
+    pub old_primary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoteClaimResponse {
+    pub granted: bool,
+    pub responder: String,
+    pub term: u64,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FleetInvalidatePayload {
+    #[serde(default)]
+    pub tables: Vec<String>,
+    #[serde(default)]
+    pub flush_all: bool,
+    #[serde(default)]
+    pub reload_plugins: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetStatusResponse {
+    pub enabled: bool,
+    pub node_id: String,
+    pub config_sha256: String,
+    pub draining: bool,
+    pub primary: Option<String>,
+    pub peers: Vec<String>,
+    pub last_voted_term: u64,
+    pub quorum_size: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuorumOutcome {
+    pub granted: bool,
+    pub votes_for: usize,
+    pub quorum_needed: usize,
+    pub total_members: usize,
+    pub term: u64,
+    pub responders: Vec<PromoteClaimResponse>,
+}
+
+#[derive(Default)]
+struct VoteState {
+    last_voted_term: u64,
+}
+
+type NodeHealthProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Shared fleet coordinator bound into a proxy instance.
+pub struct FleetCoordinator {
+    config: parking_lot::RwLock<Arc<ProxyConfig>>,
+    node_id: String,
+    secret: parking_lot::RwLock<Option<String>>,
+    peers: parking_lot::RwLock<Vec<String>>,
+    fanout_timeout: Duration,
+    routing: parking_lot::RwLock<Option<Arc<RoutingView>>>,
+    health_probe: parking_lot::RwLock<Option<NodeHealthProbe>>,
+    votes: Mutex<VoteState>,
+    term_seq: AtomicU64,
+    client: reqwest::Client,
+}
+
+impl FleetCoordinator {
+    /// Construct a fleet coordinator from `config`.
+    pub fn new(config: Arc<ProxyConfig>) -> Self {
+        let node_id = config
+            .fleet
+            .node_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("proxy-{}", config.admin_address));
+        let secret = config.fleet.resolved_secret();
+        let peers = config.fleet.peers.clone();
+        let timeout = Duration::from_millis(config.fleet.fanout_timeout_ms.max(100));
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            config: parking_lot::RwLock::new(config),
+            node_id,
+            secret: parking_lot::RwLock::new(secret),
+            peers: parking_lot::RwLock::new(peers),
+            fanout_timeout: timeout,
+            routing: parking_lot::RwLock::new(None),
+            health_probe: parking_lot::RwLock::new(None),
+            votes: Mutex::new(VoteState::default()),
+            term_seq: AtomicU64::new(1),
+            client,
+        }
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    pub fn secret(&self) -> Option<String> {
+        self.secret.read().clone()
+    }
+
+    pub fn peers(&self) -> Vec<String> {
+        self.peers.read().clone()
+    }
+
+    pub fn attach_runtime(&self, routing: Arc<RoutingView>, health_probe: NodeHealthProbe) {
+        *self.routing.write() = Some(routing);
+        *self.health_probe.write() = Some(health_probe);
+    }
+
+    /// Refresh live config / peers / secret after an admin reload.
+    pub fn update_config(&self, config: Arc<ProxyConfig>) {
+        *self.secret.write() = config.fleet.resolved_secret();
+        *self.peers.write() = config.fleet.peers.clone();
+        *self.config.write() = config;
+    }
+
+    pub fn config_sha256(&self) -> String {
+        self.config.read().canonical_sha256()
+    }
+
+    pub fn status(&self, draining: bool) -> FleetStatusResponse {
+        let cfg = self.config.read().clone();
+        let peers = self.peers.read().clone();
+        let total = 1 + peers.len();
+        let quorum_size = (total / 2) + 1;
+        let primary = self
+            .routing
+            .read()
+            .as_ref()
+            .and_then(|r| r.load().leader.clone())
+            .or_else(|| cfg.primary_node().map(|n| n.address().to_string()));
+        let last_voted_term = self.votes.lock().last_voted_term;
+        FleetStatusResponse {
+            enabled: cfg.fleet.enabled,
+            node_id: self.node_id.clone(),
+            config_sha256: cfg.canonical_sha256(),
+            draining,
+            primary,
+            peers,
+            last_voted_term,
+            quorum_size,
+        }
+    }
+
+    /// Compute `(timestamp_secs, lowercase_hex_hmac)` for an outgoing request.
+    pub fn sign_request(secret: &str, method: &str, path: &str, body: &[u8]) -> (String, String) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let ts = now.to_string();
+        let sig = Self::compute_hmac(secret, &ts, method, path, body);
+        (ts, sig)
+    }
+
+    fn compute_hmac(secret: &str, ts: &str, method: &str, path: &str, body: &[u8]) -> String {
+        let mut mac =
+            HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts arbitrary key len");
+        mac.update(ts.as_bytes());
+        mac.update(b"\n");
+        mac.update(method.as_bytes());
+        mac.update(b"\n");
+        mac.update(path.as_bytes());
+        mac.update(b"\n");
+        mac.update(body);
+        let bytes = mac.finalize().into_bytes();
+        let mut out = String::with_capacity(bytes.len() * 2);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for &b in &bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
+        }
+        out
+    }
+
+    /// Verify HMAC-SHA256 headers on an incoming fleet HTTP request in constant time.
+    pub fn verify_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        headers: &[String],
+    ) -> std::result::Result<(), &'static str> {
+        let secret = self.secret.read();
+        let Some(sec) = secret.as_deref().filter(|s| !s.is_empty()) else {
+            return Err("fleet secret not configured");
+        };
+        let mut ts_hdr = None;
+        let mut sig_hdr = None;
+        for h in headers {
+            if let Some((k, v)) = h.split_once(':') {
+                let name = k.trim();
+                let val = v.trim();
+                if name.eq_ignore_ascii_case(FLEET_TIMESTAMP_HEADER) {
+                    ts_hdr = Some(val);
+                } else if name.eq_ignore_ascii_case(FLEET_SIGNATURE_HEADER) {
+                    sig_hdr = Some(val);
+                }
+            }
+        }
+        let ts_str = ts_hdr.ok_or("missing X-Helios-Fleet-Timestamp")?;
+        let sig_str = sig_hdr.ok_or("missing X-Helios-Fleet-Signature")?;
+        let ts: u64 = ts_str.parse().map_err(|_| "invalid fleet timestamp")?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now.abs_diff(ts) > FLEET_MAX_SKEW_SECS {
+            return Err("fleet signature expired outside clock skew window");
+        }
+        let mut sig_bytes = [0u8; 32];
+        if sig_str.len() != 64 {
+            return Err("malformed fleet signature");
+        }
+        for (i, pair) in sig_str.as_bytes().chunks_exact(2).enumerate() {
+            let s = std::str::from_utf8(pair).map_err(|_| "malformed fleet signature")?;
+            sig_bytes[i] = u8::from_str_radix(s, 16).map_err(|_| "malformed fleet signature")?;
+        }
+        let mut mac =
+            HmacSha256::new_from_slice(sec.as_bytes()).expect("HMAC accepts arbitrary key len");
+        mac.update(ts_str.as_bytes());
+        mac.update(b"\n");
+        mac.update(method.as_bytes());
+        mac.update(b"\n");
+        mac.update(path.as_bytes());
+        mac.update(b"\n");
+        mac.update(body);
+        mac.verify_slice(&sig_bytes)
+            .map_err(|_| "invalid fleet HMAC signature")
+    }
+
+    /// Evaluate an incoming peer promotion claim (`POST /api/fleet/promote_claim`).
+    pub fn evaluate_promote_claim(&self, req: &PromoteClaimRequest) -> PromoteClaimResponse {
+        if !req.old_primary.is_empty() {
+            let local_old_healthy = self
+                .health_probe
+                .read()
+                .as_ref()
+                .is_some_and(|probe| probe(&req.old_primary));
+            if local_old_healthy {
+                return PromoteClaimResponse {
+                    granted: false,
+                    responder: self.node_id.clone(),
+                    term: req.term,
+                    reason: Some(format!(
+                        "{} still healthy on {}",
+                        req.old_primary, self.node_id
+                    )),
+                };
+            }
+        }
+        let mut st = self.votes.lock();
+        if req.term <= st.last_voted_term {
+            return PromoteClaimResponse {
+                granted: false,
+                responder: self.node_id.clone(),
+                term: st.last_voted_term,
+                reason: Some(format!("stale term {} <= {}", req.term, st.last_voted_term)),
+            };
+        }
+        st.last_voted_term = req.term;
+        PromoteClaimResponse {
+            granted: true,
+            responder: self.node_id.clone(),
+            term: req.term,
+            reason: None,
+        }
+    }
+
+    /// Collect promotion quorum votes across configured `fleet.peers`.
+    pub async fn request_promote_quorum(
+        &self,
+        candidate: &str,
+        old_primary: &str,
+    ) -> QuorumOutcome {
+        let peers = self.peers();
+        let total_members = 1 + peers.len();
+        let quorum_needed = (total_members / 2) + 1;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let seq = self.term_seq.fetch_add(1, Ordering::Relaxed);
+        let term = (now_ms << 12) ^ seq;
+        {
+            let mut st = self.votes.lock();
+            if term <= st.last_voted_term {
+                return QuorumOutcome {
+                    granted: false,
+                    votes_for: 0,
+                    quorum_needed,
+                    total_members,
+                    term,
+                    responders: Vec::new(),
+                };
+            }
+            st.last_voted_term = term;
+        }
+        let req = PromoteClaimRequest {
+            term,
+            proposer: self.node_id.clone(),
+            candidate: candidate.to_string(),
+            old_primary: old_primary.to_string(),
+        };
+        let body = serde_json::to_vec(&req).unwrap_or_default();
+        let secret = self.secret();
+
+        let mut handles = Vec::with_capacity(peers.len());
+        for peer in peers {
+            let client = self.client.clone();
+            let body = body.clone();
+            let sec = secret.clone();
+            let timeout = self.fanout_timeout;
+            handles.push(tokio::spawn(async move {
+                let url = format!("{}/api/fleet/promote_claim", peer.trim_end_matches('/'));
+                let mut builder = client
+                    .post(&url)
+                    .header("content-type", "application/json")
+                    .body(body.clone());
+                if let Some(s) = sec.as_deref() {
+                    let (ts, sig) =
+                        Self::sign_request(s, "POST", "/api/fleet/promote_claim", &body);
+                    builder = builder
+                        .header(FLEET_TIMESTAMP_HEADER, ts)
+                        .header(FLEET_SIGNATURE_HEADER, sig);
+                }
+                match tokio::time::timeout(timeout, builder.send()).await {
+                    Ok(Ok(resp)) if resp.status().is_success() => {
+                        resp.json::<PromoteClaimResponse>().await.ok()
+                    }
+                    _ => None,
+                }
+            }));
+        }
+
+        let mut votes_for = 1usize; // self vote
+        let mut responders = Vec::new();
+        for h in handles {
+            if let Ok(Some(r)) = h.await {
+                if r.granted {
+                    votes_for += 1;
+                }
+                responders.push(r);
+            }
+        }
+        QuorumOutcome {
+            granted: votes_for >= quorum_needed,
+            votes_for,
+            quorum_needed,
+            total_members,
+            term,
+            responders,
+        }
+    }
+
+    /// Best-effort bounded invalidation fan-out across configured `fleet.peers`.
+    pub async fn fanout_invalidate(&self, payload: &FleetInvalidatePayload) -> Vec<(String, bool)> {
+        let peers = self.peers();
+        if peers.is_empty() {
+            return Vec::new();
+        }
+        let body = serde_json::to_vec(payload).unwrap_or_default();
+        let secret = self.secret();
+        let mut tasks = Vec::with_capacity(peers.len());
+        for peer in peers {
+            let client = self.client.clone();
+            let body = body.clone();
+            let sec = secret.clone();
+            let timeout = self.fanout_timeout;
+            tasks.push(tokio::spawn(async move {
+                let url = format!("{}/api/fleet/invalidate", peer.trim_end_matches('/'));
+                let mut builder = client
+                    .post(&url)
+                    .header("content-type", "application/json")
+                    .body(body.clone());
+                if let Some(s) = sec.as_deref() {
+                    let (ts, sig) = Self::sign_request(s, "POST", "/api/fleet/invalidate", &body);
+                    builder = builder
+                        .header(FLEET_TIMESTAMP_HEADER, ts)
+                        .header(FLEET_SIGNATURE_HEADER, sig);
+                }
+                let ok = matches!(
+                    tokio::time::timeout(timeout, builder.send()).await,
+                    Ok(Ok(r)) if r.status().is_success()
+                );
+                (peer, ok)
+            }));
+        }
+        let mut results = Vec::with_capacity(tasks.len());
+        for t in tasks {
+            if let Ok(pair) = t.await {
+                results.push(pair);
+            }
+        }
+        results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_signing_verifies_valid_and_rejects_tampered_requests() {
+        let mut cfg = ProxyConfig::default();
+        cfg.fleet.enabled = true;
+        cfg.fleet.node_id = Some("proxy-a".into());
+        cfg.fleet.secret = Some("fleet-test-secret".into());
+        let coord = FleetCoordinator::new(Arc::new(cfg));
+
+        let body = br#"{"tables":["items"]}"#;
+        let (ts, sig) = FleetCoordinator::sign_request(
+            "fleet-test-secret",
+            "POST",
+            "/api/fleet/invalidate",
+            body,
+        );
+        let headers = vec![
+            format!("{FLEET_TIMESTAMP_HEADER}: {ts}"),
+            format!("{FLEET_SIGNATURE_HEADER}: {sig}"),
+        ];
+        assert!(coord
+            .verify_request("POST", "/api/fleet/invalidate", body, &headers)
+            .is_ok());
+
+        // Tampered body or stale timestamp must fail closed.
+        assert!(coord
+            .verify_request(
+                "POST",
+                "/api/fleet/invalidate",
+                br#"{"tables":["other"]}"#,
+                &headers
+            )
+            .is_err());
+        let old_headers = vec![
+            format!("{FLEET_TIMESTAMP_HEADER}: 1000"),
+            format!("{FLEET_SIGNATURE_HEADER}: {sig}"),
+        ];
+        assert!(coord
+            .verify_request("POST", "/api/fleet/invalidate", body, &old_headers)
+            .is_err());
+    }
+
+    #[test]
+    fn promote_claim_rejects_stale_terms() {
+        let mut cfg = ProxyConfig::default();
+        cfg.fleet.enabled = true;
+        cfg.fleet.node_id = Some("proxy-b".into());
+        cfg.fleet.secret = Some("s".into());
+        let coord = FleetCoordinator::new(Arc::new(cfg));
+
+        let first = coord.evaluate_promote_claim(&PromoteClaimRequest {
+            term: 10,
+            proposer: "proxy-a".into(),
+            candidate: "db2:5432".into(),
+            old_primary: "db1:5432".into(),
+        });
+        assert!(first.granted);
+
+        let stale = coord.evaluate_promote_claim(&PromoteClaimRequest {
+            term: 10,
+            proposer: "proxy-c".into(),
+            candidate: "db3:5432".into(),
+            old_primary: "db1:5432".into(),
+        });
+        assert!(!stale.granted);
+    }
+}

@@ -1,0 +1,807 @@
+//! Versioned shard map, Nano `hdb_*` identity tracking, and `HD001`/`HD002`/`HD003` handling (`PX-W09` `S1`, `S4`).
+
+use crate::config::{
+    KeyFamily, KeylessWritePolicy, ShardFunction, ShardGroupConfig, ShardKeyColumn,
+    ShardedTableConfig, ShardingConfig, TableShardClass,
+};
+use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use super::hash::HDB_SLOT_COUNT;
+
+/// Sentinel slot owner indicating no shard owns this slot (`16384` virtual slots).
+pub const UNASSIGNED_SHARD: u16 = u16::MAX;
+
+/// Runtime descriptor for a logical shard group (`D-01` `ShardAuthority`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShardGroupState {
+    pub id: String,
+    pub primary: String,
+    pub replicas: Vec<String>,
+    pub slot_ranges: Vec<(u16, u16)>,
+    pub list_values: Vec<String>,
+    pub range_bounds: Option<(String, String)>,
+    pub region: Option<String>,
+    pub tenants: Vec<String>,
+    pub schemas: Vec<String>,
+    pub authority_epoch: u64,
+    pub writable: bool,
+    pub capabilities: Vec<String>,
+}
+
+impl From<&ShardGroupConfig> for ShardGroupState {
+    fn from(c: &ShardGroupConfig) -> Self {
+        Self {
+            id: c.id.clone(),
+            primary: c.primary.clone(),
+            replicas: c.replicas.clone(),
+            slot_ranges: c.slot_ranges.clone(),
+            list_values: c.list_values.clone(),
+            range_bounds: c.range_bounds.clone(),
+            region: c.region.clone(),
+            tenants: c.tenants.clone(),
+            schemas: c.schemas.clone(),
+            authority_epoch: c.authority_epoch.max(1),
+            writable: true,
+            capabilities: Vec::new(),
+        }
+    }
+}
+
+/// Normalized table placement policy compiled from config / backend `hdb_shard_keys`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TablePlacement {
+    pub name: String,
+    pub class: TableShardClass,
+    pub key_columns: Vec<ShardKeyColumn>,
+    pub function: ShardFunction,
+    pub keyless_write: KeylessWritePolicy,
+    pub colocation_group: Option<String>,
+    pub residency_column: Option<String>,
+}
+
+impl TablePlacement {
+    pub fn from_config(
+        t: &ShardedTableConfig,
+        default_fn: ShardFunction,
+        default_kw: KeylessWritePolicy,
+    ) -> Self {
+        Self {
+            name: normalize_ident(&t.name),
+            class: t.class,
+            key_columns: t.key_columns.clone(),
+            function: t.function.unwrap_or(default_fn),
+            keyless_write: t.keyless_write.unwrap_or(default_kw),
+            colocation_group: t.colocation_group.as_ref().map(|s| s.to_ascii_lowercase()),
+            residency_column: t.residency_column.as_ref().map(|s| normalize_ident(s)),
+        }
+    }
+}
+
+/// Normalize schema-qualified or quoted SQL table/column identifiers into lowercase unquoted form.
+pub fn normalize_ident(raw: &str) -> String {
+    let stripped = raw.trim();
+    let base = if let Some((_schema, tbl)) = stripped.rsplit_once('.') {
+        tbl
+    } else {
+        stripped
+    };
+    base.trim().trim_matches('"').to_ascii_lowercase()
+}
+
+/// Normalize optional schema name out of `schema.table` (or `None`).
+pub fn extract_schema_name(raw: &str) -> Option<String> {
+    let (schema, _tbl) = raw.trim().split_once('.')?;
+    let clean = schema.trim().trim_matches('"').to_ascii_lowercase();
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Immutable point-in-time snapshot of shard ownership and table placement rules.
+#[derive(Debug, Clone)]
+pub struct ShardMapSnapshot {
+    pub version: u64,
+    pub cluster_id: Option<String>,
+    pub shards: Vec<ShardGroupState>,
+    pub by_id: HashMap<String, usize>,
+    pub addr_to_shard: HashMap<String, usize>,
+    pub slot_owner: Box<[u16; HDB_SLOT_COUNT as usize]>,
+    pub list_map: HashMap<String, usize>,
+    pub tenant_map: HashMap<String, usize>,
+    pub schema_map: HashMap<String, usize>,
+    pub region_shards: HashMap<String, Vec<usize>>,
+    pub tables: HashMap<String, TablePlacement>,
+    pub handover_ranges: Vec<(String, u16, u16)>,
+}
+
+impl ShardMapSnapshot {
+    pub fn compile(
+        version: u64,
+        cluster_id: Option<String>,
+        shards: Vec<ShardGroupState>,
+        tables: HashMap<String, TablePlacement>,
+        handover_ranges: Vec<(String, u16, u16)>,
+    ) -> Self {
+        let mut by_id = HashMap::with_capacity(shards.len());
+        let mut addr_to_shard = HashMap::with_capacity(shards.len() * 2);
+        let mut slot_owner = Box::new([UNASSIGNED_SHARD; HDB_SLOT_COUNT as usize]);
+        let mut list_map = HashMap::new();
+        let mut tenant_map = HashMap::new();
+        let mut schema_map = HashMap::new();
+        let mut region_shards: HashMap<String, Vec<usize>> = HashMap::new();
+
+        for (idx, shard) in shards.iter().enumerate() {
+            by_id.insert(shard.id.clone(), idx);
+            addr_to_shard.insert(shard.primary.clone(), idx);
+            for rep in &shard.replicas {
+                addr_to_shard.insert(rep.clone(), idx);
+            }
+            for &(start, end) in &shard.slot_ranges {
+                let hi = end.min((HDB_SLOT_COUNT - 1) as u16);
+                for slot in start..=hi {
+                    slot_owner[slot as usize] = idx as u16;
+                }
+            }
+            for v in &shard.list_values {
+                list_map.insert(v.trim().to_ascii_lowercase(), idx);
+            }
+            for t in &shard.tenants {
+                tenant_map.insert(t.trim().to_string(), idx);
+            }
+            for sc in &shard.schemas {
+                schema_map.insert(sc.trim().to_ascii_lowercase(), idx);
+            }
+            if let Some(reg) = &shard.region {
+                region_shards
+                    .entry(reg.trim().to_ascii_lowercase())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+
+        // If shards exist with empty slot_ranges and list/range/schema/tenant wasn't exclusively
+        // partitioning them, also leave unassigned slots detectable cleanly; callers check `owner`.
+        Self {
+            version,
+            cluster_id,
+            shards,
+            by_id,
+            addr_to_shard,
+            slot_owner,
+            list_map,
+            tenant_map,
+            schema_map,
+            region_shards,
+            tables,
+            handover_ranges,
+        }
+    }
+
+    pub fn from_config(cfg: &ShardingConfig) -> Self {
+        let shards: Vec<ShardGroupState> = cfg.shards.iter().map(ShardGroupState::from).collect();
+        let mut tables = HashMap::with_capacity(cfg.tables.len());
+        for t in &cfg.tables {
+            let p = TablePlacement::from_config(t, cfg.default_function, cfg.keyless_write);
+            tables.insert(p.name.clone(), p);
+        }
+        Self::compile(1, None, shards, tables, Vec::new())
+    }
+
+    /// Resolve a hash slot `0..16384` into shard index.
+    #[inline]
+    pub fn shard_for_slot(&self, slot: u16) -> Option<usize> {
+        let owner = *self.slot_owner.get(slot as usize)?;
+        if owner == UNASSIGNED_SHARD {
+            None
+        } else {
+            Some(owner as usize)
+        }
+    }
+
+    /// Resolve lexicographic range key against shard `range_bounds = Some((incl_start, excl_end))`.
+    pub fn shard_for_range_key(&self, key: &str) -> Option<usize> {
+        let k = key.trim();
+        for (idx, shard) in self.shards.iter().enumerate() {
+            if let Some((start, end)) = &shard.range_bounds {
+                if !start.is_empty() && k < start.as_str() {
+                    continue;
+                }
+                if !end.is_empty() && k >= end.as_str() {
+                    continue;
+                }
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Whether a slot falls in an active database-driven S4 handover hold range.
+    pub fn slot_in_handover(&self, slot: u16) -> Option<&str> {
+        self.handover_ranges
+            .iter()
+            .find(|(_, s, e)| slot >= *s && slot <= *e)
+            .map(|(id, _, _)| id.as_str())
+    }
+
+    /// Lookup table placement policy (`None` if unconfigured table).
+    pub fn table(&self, raw_name: &str) -> Option<&TablePlacement> {
+        self.tables.get(&normalize_ident(raw_name))
+    }
+
+    /// True if all sharded tables share identical colocation or only 1 table / reference tables participate.
+    pub fn check_colocated_join(&self, tables: &[String]) -> Result<(), (String, String, String)> {
+        let mut first_group: Option<(String, String)> = None;
+        let mut prev_sharded_without_group: Option<String> = None;
+        for raw in tables {
+            let norm = normalize_ident(raw);
+            let Some(policy) = self.tables.get(&norm) else {
+                continue;
+            };
+            if policy.class != TableShardClass::Sharded {
+                continue;
+            }
+            match &policy.colocation_group {
+                Some(grp) => {
+                    if let Some(other) = &prev_sharded_without_group {
+                        return Err((
+                            other.clone(),
+                            policy.name.clone(),
+                            format!("table {other:?} has no colocation_group while {norm:?} is in {grp:?}"),
+                        ));
+                    }
+                    match &first_group {
+                        Some((g0, t0)) if g0 != grp => {
+                            return Err((
+                                t0.clone(),
+                                policy.name.clone(),
+                                format!(
+                                    "cross-shard non-colocated join between {t0:?} (group {g0:?}) and {norm:?} (group {grp:?})"
+                                ),
+                            ));
+                        }
+                        None => first_group = Some((grp.clone(), policy.name.clone())),
+                        _ => {}
+                    }
+                }
+                None => {
+                    if let Some((_, t0)) = &first_group {
+                        return Err((
+                            t0.clone(),
+                            policy.name.clone(),
+                            format!(
+                                "cross-shard join between colocated table {t0:?} and standalone table {norm:?}"
+                            ),
+                        ));
+                    }
+                    if let Some(prev) = &prev_sharded_without_group {
+                        if prev != &policy.name {
+                            return Err((
+                                prev.clone(),
+                                policy.name.clone(),
+                                format!(
+                                    "cross-shard join between {prev:?} and {norm:?} without matching colocation_group"
+                                ),
+                            ));
+                        }
+                    } else {
+                        prev_sharded_without_group = Some(policy.name.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reason token extracted from Nano `HD001` `DETAIL` or message (`S4` handover awareness).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hd001Reason {
+    NotOwned,
+    Handover,
+    Importing,
+    MapUnset,
+    MapUnconfirmed,
+}
+
+/// Parsed `HD001` / `HD002` / `HD003` backend error payload (`ErrorResponse` fields).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShardBackendError {
+    SlotRefused {
+        slot: Option<u16>,
+        shard_map_version: Option<u64>,
+        reason: Hd001Reason,
+        table: Option<String>,
+        detail: String,
+    },
+    PinMismatch {
+        shard_map_version: Option<u64>,
+        authority_epoch: Option<u64>,
+        detail: String,
+    },
+    ReferenceBroadcastRequired {
+        reference_version: Option<u64>,
+        table: Option<String>,
+        detail: String,
+    },
+}
+
+/// Live Nano/PG node identity learned from startup/async `ParameterStatus` `hdb_*`.
+#[derive(Debug, Default)]
+pub struct NodeIdentityAtomic {
+    pub authority_epoch: AtomicU64,
+    pub shard_map_version: AtomicU64,
+    pub writable: AtomicBool,
+}
+
+/// Atomic shard map holder shared across sessions and admin endpoints.
+pub struct ShardMap {
+    current: ArcSwap<ShardMapSnapshot>,
+    serialize_update: parking_lot::Mutex<()>,
+    default_fn: ShardFunction,
+    default_kw: KeylessWritePolicy,
+    node_identities: dashmap::DashMap<String, Arc<NodeIdentityAtomic>>,
+}
+
+impl ShardMap {
+    pub fn from_config(cfg: &ShardingConfig) -> Self {
+        let snap = ShardMapSnapshot::from_config(cfg);
+        Self {
+            current: ArcSwap::from_pointee(snap),
+            serialize_update: parking_lot::Mutex::new(()),
+            default_fn: cfg.default_function,
+            default_kw: cfg.keyless_write,
+            node_identities: dashmap::DashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn snapshot(&self) -> Arc<ShardMapSnapshot> {
+        self.current.load_full()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.current.load().version
+    }
+
+    /// Observe Nano `hdb_*` startup or async `ParameterStatus` updates without locking the hot path.
+    pub fn observe_parameter_status(&self, node_addr: &str, name: &str, value: &str) {
+        let lower = name.trim().to_ascii_lowercase();
+        if !lower.starts_with("hdb_") {
+            return;
+        }
+        let id = self
+            .node_identities
+            .entry(node_addr.to_string())
+            .or_insert_with(|| Arc::new(NodeIdentityAtomic::default()))
+            .clone();
+        match lower.as_str() {
+            "hdb_authority_epoch" => {
+                if let Ok(ep) = value.trim().parse::<u64>() {
+                    id.authority_epoch.fetch_max(ep, Ordering::AcqRel);
+                    self.bump_shard_epoch(node_addr, ep);
+                }
+            }
+            "hdb_shard_map_version" => {
+                if let Ok(ver) = value.trim().parse::<u64>() {
+                    id.shard_map_version.fetch_max(ver, Ordering::AcqRel);
+                    self.bump_map_version(ver);
+                }
+            }
+            "hdb_writable" => {
+                let w = matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "true" | "t" | "1" | "on"
+                );
+                id.writable.store(w, Ordering::Release);
+                self.set_shard_writable(node_addr, w);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn bump_map_version(&self, min_version: u64) -> u64 {
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load();
+        if snap.version >= min_version {
+            return snap.version;
+        }
+        let next = ShardMapSnapshot::compile(
+            min_version,
+            snap.cluster_id.clone(),
+            snap.shards.clone(),
+            snap.tables.clone(),
+            snap.handover_ranges.clone(),
+        );
+        self.current.store(Arc::new(next));
+        min_version
+    }
+
+    fn bump_shard_epoch(&self, node_addr: &str, epoch: u64) {
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load();
+        let Some(&idx) = snap.addr_to_shard.get(node_addr) else {
+            return;
+        };
+        if snap.shards[idx].authority_epoch >= epoch {
+            return;
+        }
+        let mut shards = snap.shards.clone();
+        shards[idx].authority_epoch = epoch;
+        let next = ShardMapSnapshot::compile(
+            snap.version,
+            snap.cluster_id.clone(),
+            shards,
+            snap.tables.clone(),
+            snap.handover_ranges.clone(),
+        );
+        self.current.store(Arc::new(next));
+    }
+
+    fn set_shard_writable(&self, node_addr: &str, writable: bool) {
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load();
+        let Some(&idx) = snap.addr_to_shard.get(node_addr) else {
+            return;
+        };
+        if snap.shards[idx].writable == writable {
+            return;
+        }
+        let mut shards = snap.shards.clone();
+        shards[idx].writable = writable;
+        let next = ShardMapSnapshot::compile(
+            snap.version,
+            snap.cluster_id.clone(),
+            shards,
+            snap.tables.clone(),
+            snap.handover_ranges.clone(),
+        );
+        self.current.store(Arc::new(next));
+    }
+
+    /// Publish a new shard ownership map (`POST /api/sharding/map` or database move follower `S4`).
+    pub fn apply_update(
+        &self,
+        new_version: Option<u64>,
+        new_shards: Option<Vec<ShardGroupConfig>>,
+        handover_ranges: Vec<(String, u16, u16)>,
+        new_tables: Option<Vec<ShardedTableConfig>>,
+    ) -> u64 {
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load();
+        let version = new_version
+            .unwrap_or(snap.version + 1)
+            .max(snap.version + 1);
+        let shards = match new_shards {
+            Some(cfgs) => cfgs.iter().map(ShardGroupState::from).collect(),
+            None => snap.shards.clone(),
+        };
+        let tables = match new_tables {
+            Some(tlist) => {
+                let mut m = HashMap::with_capacity(tlist.len());
+                for t in &tlist {
+                    let p = TablePlacement::from_config(t, self.default_fn, self.default_kw);
+                    m.insert(p.name.clone(), p);
+                }
+                m
+            }
+            None => snap.tables.clone(),
+        };
+        let next = ShardMapSnapshot::compile(
+            version,
+            snap.cluster_id.clone(),
+            shards,
+            tables,
+            handover_ranges,
+        );
+        self.current.store(Arc::new(next));
+        version
+    }
+
+    /// Atomically move a slot range `start..=end` from `from_shard` to `to_shard` (`S4` final step).
+    pub fn move_slot_range(
+        &self,
+        from_shard: &str,
+        to_shard: &str,
+        start: u16,
+        end: u16,
+    ) -> Result<u64, String> {
+        if start > end || end >= HDB_SLOT_COUNT as u16 {
+            return Err(format!("invalid slot range {start}..={end}"));
+        }
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load();
+        if !snap.by_id.contains_key(from_shard) || !snap.by_id.contains_key(to_shard) {
+            return Err(format!(
+                "unknown shard in move {from_shard:?} -> {to_shard:?}"
+            ));
+        }
+        let mut per_shard: Vec<Vec<(u16, u16)>> = vec![Vec::new(); snap.shards.len()];
+        let to_idx = snap.by_id[to_shard];
+        let mut s = 0usize;
+        while s < HDB_SLOT_COUNT as usize {
+            let owner = if (start as usize..=end as usize).contains(&s) {
+                to_idx as u16
+            } else {
+                snap.slot_owner[s]
+            };
+            let mut e = s;
+            while e + 1 < HDB_SLOT_COUNT as usize {
+                let next_owner = if (start as usize..=end as usize).contains(&(e + 1)) {
+                    to_idx as u16
+                } else {
+                    snap.slot_owner[e + 1]
+                };
+                if next_owner != owner {
+                    break;
+                }
+                e += 1;
+            }
+            if owner != UNASSIGNED_SHARD && (owner as usize) < per_shard.len() {
+                per_shard[owner as usize].push((s as u16, e as u16));
+            }
+            s = e + 1;
+        }
+        let mut shards = snap.shards.clone();
+        for (idx, ranges) in per_shard.into_iter().enumerate() {
+            shards[idx].slot_ranges = ranges;
+            if idx == to_idx || shards[idx].id == from_shard {
+                shards[idx].authority_epoch += 1;
+            }
+        }
+        let handover: Vec<(String, u16, u16)> = snap
+            .handover_ranges
+            .iter()
+            .filter(|(id, a, b)| !(id == from_shard && *a == start && *b == end))
+            .cloned()
+            .collect();
+        let version = snap.version + 1;
+        let next = ShardMapSnapshot::compile(
+            version,
+            snap.cluster_id.clone(),
+            shards,
+            snap.tables.clone(),
+            handover,
+        );
+        self.current.store(Arc::new(next));
+        Ok(version)
+    }
+
+    /// Record backend `HD001`/`HD002` signal into map version/epoch metadata.
+    pub fn record_backend_error(&self, err: &ShardBackendError) -> (Option<u64>, bool) {
+        match err {
+            ShardBackendError::SlotRefused {
+                shard_map_version,
+                reason,
+                ..
+            } => {
+                if let Some(v) = shard_map_version {
+                    self.bump_map_version(*v);
+                }
+                (*shard_map_version, *reason == Hd001Reason::Handover)
+            }
+            ShardBackendError::PinMismatch {
+                shard_map_version, ..
+            } => {
+                if let Some(v) = shard_map_version {
+                    self.bump_map_version(*v);
+                }
+                (*shard_map_version, false)
+            }
+            ShardBackendError::ReferenceBroadcastRequired { .. } => (None, false),
+        }
+    }
+
+    /// JSON topology view for `/topology` & `/api/sharding/status`.
+    pub fn status_json(&self) -> serde_json::Value {
+        let snap = self.snapshot();
+        let shards: Vec<serde_json::Value> = snap
+            .shards
+            .iter()
+            .map(|s| {
+                let total_slots: u32 = s
+                    .slot_ranges
+                    .iter()
+                    .map(|&(a, b)| (b as u32).saturating_sub(a as u32) + 1)
+                    .sum();
+                serde_json::json!({
+                    "id": s.id,
+                    "primary": s.primary,
+                    "replicas": s.replicas,
+                    "slot_ranges": s.slot_ranges,
+                    "slot_count": total_slots,
+                    "list_values": s.list_values,
+                    "range_bounds": s.range_bounds,
+                    "region": s.region,
+                    "tenants": s.tenants,
+                    "schemas": s.schemas,
+                    "authority_epoch": s.authority_epoch,
+                    "writable": s.writable,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "shard_map_version": snap.version,
+            "cluster_id": snap.cluster_id,
+            "shards": shards,
+            "handover_ranges": snap.handover_ranges,
+            "table_count": snap.tables.len(),
+        })
+    }
+}
+
+/// Parse PG wire `ErrorResponse` body (`[code_byte + cstring]... + \0`) for `HD001`/`HD002`/`HD003`.
+pub fn parse_shard_error_fields(body: &[u8]) -> Option<ShardBackendError> {
+    let mut pos = 0usize;
+    let mut code = None;
+    let mut detail = String::new();
+    let mut table = None;
+    let mut message = String::new();
+    while pos < body.len() && body[pos] != 0 {
+        let ftype = body[pos];
+        pos += 1;
+        let end = body[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|i| pos + i)
+            .unwrap_or(body.len());
+        let val = String::from_utf8_lossy(&body[pos..end]);
+        pos = (end + 1).min(body.len());
+        match ftype {
+            b'C' => code = Some(val.to_string()),
+            b'D' => detail = val.to_string(),
+            b't' => table = Some(val.to_string()),
+            b'M' => message = val.to_string(),
+            _ => {}
+        }
+    }
+    let code = code?;
+    if !matches!(code.as_str(), "HD001" | "HD002" | "HD003") {
+        return None;
+    }
+    let pairs = parse_kv_pairs(&detail);
+    match code.as_str() {
+        "HD001" => {
+            let slot = pairs.get("slot").and_then(|v| v.parse::<u16>().ok());
+            let ver = pairs
+                .get("shard_map_version")
+                .and_then(|v| v.parse::<u64>().ok());
+            let reason = match pairs.get("reason").map(String::as_str) {
+                Some("handover") => Hd001Reason::Handover,
+                Some("importing") => Hd001Reason::Importing,
+                Some("map_unset") => Hd001Reason::MapUnset,
+                Some("map_unconfirmed") => Hd001Reason::MapUnconfirmed,
+                _ if message.contains("handover") || message.contains("hand-over") => {
+                    Hd001Reason::Handover
+                }
+                _ => Hd001Reason::NotOwned,
+            };
+            Some(ShardBackendError::SlotRefused {
+                slot,
+                shard_map_version: ver,
+                reason,
+                table,
+                detail,
+            })
+        }
+        "HD002" => Some(ShardBackendError::PinMismatch {
+            shard_map_version: pairs
+                .get("shard_map_version")
+                .and_then(|v| v.parse::<u64>().ok()),
+            authority_epoch: pairs
+                .get("authority_epoch")
+                .and_then(|v| v.parse::<u64>().ok()),
+            detail,
+        }),
+        "HD003" => Some(ShardBackendError::ReferenceBroadcastRequired {
+            reference_version: pairs
+                .get("reference_version")
+                .and_then(|v| v.parse::<u64>().ok()),
+            table,
+            detail,
+        }),
+        _ => None,
+    }
+}
+
+/// Parse `new_shard` / `owner` redirect fields from `HD001` `DETAIL` when present.
+pub fn parse_hd001_redirect(detail: &str) -> (Option<String>, Option<String>) {
+    let pairs = parse_kv_pairs(detail);
+    let shard = pairs
+        .get("new_shard")
+        .or_else(|| pairs.get("owner_shard"))
+        .or_else(|| pairs.get("target_shard"))
+        .cloned();
+    let owner = pairs
+        .get("owner")
+        .or_else(|| pairs.get("new_owner"))
+        .or_else(|| pairs.get("target"))
+        .cloned();
+    (shard, owner)
+}
+
+fn parse_kv_pairs(detail: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for tok in detail.split_whitespace() {
+        if let Some((k, v)) = tok.split_once('=') {
+            map.insert(k.to_ascii_lowercase(), v.to_string());
+        }
+    }
+    map
+}
+
+/// Map a [`KeyFamily`] default string helper cleanly.
+pub fn key_family_label(f: KeyFamily) -> &'static str {
+    match f {
+        KeyFamily::Null => "null",
+        KeyFamily::Boolean => "boolean",
+        KeyFamily::Integer => "integer",
+        KeyFamily::Float => "float",
+        KeyFamily::Numeric => "numeric",
+        KeyFamily::Text => "text",
+        KeyFamily::Bytes => "bytes",
+        KeyFamily::Date => "date",
+        KeyFamily::Timestamp => "timestamp",
+        KeyFamily::Time => "time",
+        KeyFamily::Uuid => "uuid",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hd001_hd002_hd003_wire_errors_and_updates_map() {
+        let cfg = ShardingConfig {
+            enabled: true,
+            shards: vec![
+                ShardGroupConfig {
+                    id: "s0".into(),
+                    primary: "127.0.0.1:5431".into(),
+                    slot_ranges: vec![(0, 8191)],
+                    ..Default::default()
+                },
+                ShardGroupConfig {
+                    id: "s1".into(),
+                    primary: "127.0.0.1:5432".into(),
+                    slot_ranges: vec![(8192, 16383)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let map = ShardMap::from_config(&cfg);
+        assert_eq!(map.version(), 1);
+        assert_eq!(map.snapshot().shard_for_slot(500), Some(0));
+        assert_eq!(map.snapshot().shard_for_slot(10000), Some(1));
+
+        // Simulate S4 move of slots 0..=999 from s0 to s1.
+        let v2 = map.move_slot_range("s0", "s1", 0, 999).unwrap();
+        assert_eq!(v2, 2);
+        assert_eq!(map.snapshot().shard_for_slot(500), Some(1));
+        assert_eq!(map.snapshot().shard_for_slot(1000), Some(0));
+
+        // Parse HD001 ErrorResponse bytes.
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            b"SERROR\0CHD001\0Dslot=500 shard_map_version=7 reason=handover\0torders\0\0",
+        );
+        let parsed = parse_shard_error_fields(&body).expect("hd001 parsed");
+        assert_eq!(
+            parsed,
+            ShardBackendError::SlotRefused {
+                slot: Some(500),
+                shard_map_version: Some(7),
+                reason: Hd001Reason::Handover,
+                table: Some("orders".into()),
+                detail: "slot=500 shard_map_version=7 reason=handover".into(),
+            }
+        );
+        let (ver, handover) = map.record_backend_error(&parsed);
+        assert_eq!((ver, handover), (Some(7), true));
+        assert_eq!(map.version(), 7);
+    }
+}

@@ -187,6 +187,12 @@ impl UpgradeOrchestrator {
         }
     }
 
+    /// Backend template (user/password/database) used for connecting to
+    /// source/target backends and constructing a post-upgrade `CutoverTarget`.
+    pub fn backend_template(&self) -> &BackendConfig {
+        &self.backend_template
+    }
+
     /// Register a new upgrade job. Returns the assigned job id; the
     /// job is created in `Pending` state. The state machine
     /// progresses on subsequent `tick()` calls.
@@ -581,28 +587,29 @@ impl UpgradeOrchestrator {
     /// on `target` so logical replication stops cleanly before cutover writes
     /// execute on `target`.
     async fn finalize_logical_cutover(&self, job: &UpgradeJob) -> Result<()> {
+        struct SequenceSync {
+            schema: String,
+            name: String,
+            qualified: String,
+            last_val: i64,
+            is_called: bool,
+        }
+
         let source_cfg = self.backend_for(&job.from_address)?;
         let target_cfg = self.backend_for(&job.to_address)?;
         let mut source = BackendClient::connect(&source_cfg).await.map_err(|e| {
             ProxyError::FailoverFailed(format!("connect source for sequence sync: {}", e))
         })?;
-        let seq_res = source
-            .simple_query(
-                "SELECT schemaname, sequencename, last_value, is_called FROM pg_sequences",
-            )
-            .await
-            .map_err(|e| ProxyError::FailoverFailed(format!("query pg_sequences: {}", e)));
-        source.close().await;
-        let seq_rows = seq_res?.rows;
-
-        let mut target = BackendClient::connect(&target_cfg).await.map_err(|e| {
-            ProxyError::FailoverFailed(format!("connect target for cutover finalization: {}", e))
-        })?;
-        let apply = async {
-            for row in &seq_rows {
-                if row.len() < 4 {
+        let seq_updates_res: Result<Vec<SequenceSync>> = async {
+            let seq_res = source
+                .simple_query("SELECT schemaname, sequencename, start_value FROM pg_sequences")
+                .await
+                .map_err(|e| ProxyError::FailoverFailed(format!("query pg_sequences: {}", e)))?;
+            let mut updates = Vec::new();
+            for row in &seq_res.rows {
+                if row.len() < 3 {
                     return Err(ProxyError::FailoverFailed(format!(
-                        "pg_sequences returned {} columns (expected 4)",
+                        "pg_sequences returned {} columns (expected 3)",
                         row.len()
                     )));
                 }
@@ -612,9 +619,35 @@ impl UpgradeOrchestrator {
                 let seq_name = row[1].as_str().ok_or_else(|| {
                     ProxyError::FailoverFailed("pg_sequences.sequencename is NULL".into())
                 })?;
-                // Uncalled sequences report `last_value IS NULL` in `pg_sequences`;
-                // leave them in their initial uncalled state on target.
-                let Some(last_val_str) = row[2].as_str() else {
+                let start_val_opt = match row[2].as_str() {
+                    Some(s) => Some(s.parse::<i64>().map_err(|e| {
+                        ProxyError::FailoverFailed(format!(
+                            "sequence {}.{} invalid start_value {:?}: {}",
+                            schema, seq_name, s, e
+                        ))
+                    })?),
+                    None => None,
+                };
+                let qualified = format!("{}.{}", quote_ident(schema), quote_ident(seq_name));
+                let state_sql = format!("SELECT last_value, is_called FROM {}", qualified);
+                let state_res = source.simple_query(&state_sql).await.map_err(|e| {
+                    ProxyError::FailoverFailed(format!(
+                        "query sequence {}.{} state: {}",
+                        schema, seq_name, e
+                    ))
+                })?;
+                let Some(st_row) = state_res.rows.first() else {
+                    continue;
+                };
+                if st_row.len() < 2 {
+                    return Err(ProxyError::FailoverFailed(format!(
+                        "sequence {}.{} state returned {} columns (expected 2)",
+                        schema,
+                        seq_name,
+                        st_row.len()
+                    )));
+                }
+                let Some(last_val_str) = st_row[0].as_str() else {
                     continue;
                 };
                 let last_val = last_val_str.parse::<i64>().map_err(|e| {
@@ -623,7 +656,7 @@ impl UpgradeOrchestrator {
                         schema, seq_name, last_val_str, e
                     ))
                 })?;
-                let is_called = row[3]
+                let is_called = st_row[1]
                     .as_bool("is_called")
                     .map_err(|e| {
                         ProxyError::FailoverFailed(format!(
@@ -632,18 +665,40 @@ impl UpgradeOrchestrator {
                         ))
                     })?
                     .unwrap_or(true);
-                let qualified = format!("{}.{}", quote_ident(schema), quote_ident(seq_name));
-                let sql_lit = qualified.replace('\'', "''");
+                // Uncalled sequences at their initial `start_value` need no `setval`.
+                if !is_called && start_val_opt == Some(last_val) {
+                    continue;
+                }
+                updates.push(SequenceSync {
+                    schema: schema.to_string(),
+                    name: seq_name.to_string(),
+                    qualified,
+                    last_val,
+                    is_called,
+                });
+            }
+            Ok(updates)
+        }
+        .await;
+        source.close().await;
+        let seq_updates = seq_updates_res?;
+
+        let mut target = BackendClient::connect(&target_cfg).await.map_err(|e| {
+            ProxyError::FailoverFailed(format!("connect target for cutover finalization: {}", e))
+        })?;
+        let apply = async {
+            for seq in &seq_updates {
+                let sql_lit = seq.qualified.replace('\'', "''");
                 let setval_sql = format!(
                     "SELECT pg_catalog.setval('{}', {}, {})",
                     sql_lit,
-                    last_val,
-                    if is_called { "true" } else { "false" }
+                    seq.last_val,
+                    if seq.is_called { "true" } else { "false" }
                 );
                 target.simple_query(&setval_sql).await.map_err(|e| {
                     ProxyError::FailoverFailed(format!(
                         "setval on target for {}.{}: {}",
-                        schema, seq_name, e
+                        seq.schema, seq.name, e
                     ))
                 })?;
             }
@@ -1090,7 +1145,7 @@ mod tests {
                 Reply::Rows(vec![Some(lsn.into())])
             } else if q.contains("FROM pg_sequences") {
                 Reply::Table {
-                    columns: vec!["schemaname", "sequencename", "last_value", "is_called"],
+                    columns: vec!["schemaname", "sequencename", "start_value"],
                     rows: vec![],
                 }
             } else if q.starts_with("ALTER SUBSCRIPTION") {
@@ -1316,27 +1371,36 @@ mod tests {
                 Reply::Rows(vec![Some(lsn.into())])
             } else if q.contains("FROM pg_sequences") {
                 Reply::Table {
-                    columns: vec!["schemaname", "sequencename", "last_value", "is_called"],
+                    columns: vec!["schemaname", "sequencename", "start_value"],
                     rows: vec![
                         vec![
                             Some("public".into()),
                             Some("orders_id_seq".into()),
-                            Some("42".into()),
-                            Some("t".into()),
+                            Some("1".into()),
                         ],
                         vec![
                             Some("app".into()),
                             Some("odd\"seq".into()),
-                            Some("1".into()),
-                            Some("f".into()),
+                            Some("10".into()),
                         ],
                         vec![
                             Some("public".into()),
                             Some("uncalled_seq".into()),
-                            None,
-                            Some("f".into()),
+                            Some("1".into()),
                         ],
                     ],
+                }
+            } else if q == "SELECT last_value, is_called FROM \"public\".\"orders_id_seq\"" {
+                Reply::Table {
+                    columns: vec!["last_value", "is_called"],
+                    rows: vec![vec![Some("42".into()), Some("t".into())]],
+                }
+            } else if q == "SELECT last_value, is_called FROM \"app\".\"odd\"\"seq\""
+                || q == "SELECT last_value, is_called FROM \"public\".\"uncalled_seq\""
+            {
+                Reply::Table {
+                    columns: vec!["last_value", "is_called"],
+                    rows: vec![vec![Some("1".into()), Some("f".into())]],
                 }
             } else if q.starts_with("DROP PUBLICATION") {
                 Reply::Command("DROP PUBLICATION")
@@ -1483,7 +1547,7 @@ mod tests {
                 Reply::Rows(vec![Some("0/900".into())])
             } else if q.contains("FROM pg_sequences") {
                 Reply::Table {
-                    columns: vec!["schemaname", "sequencename", "last_value", "is_called"],
+                    columns: vec!["schemaname", "sequencename", "start_value"],
                     rows: vec![],
                 }
             } else {

@@ -583,6 +583,7 @@ impl ProxyServer {
             branch: None,
             max_lag: None,
             min_lsn: None,
+            resume_token_err: None,
         };
         let parser = match state.hint_parser.as_ref() {
             Some(p) => p,
@@ -592,8 +593,12 @@ impl ProxyServer {
             Some(s) => s,
             None => return unhinted(plugin_override),
         };
+        if !crate::routing::HintParser::has_hint_marker(sql) {
+            return unhinted(plugin_override);
+        }
         let hints = parser.parse(sql);
-        if hints.is_empty() {
+        let raw_resume_tok = parser.extract_resume_token(sql);
+        if hints.is_empty() && raw_resume_tok.is_none() {
             return unhinted(plugin_override);
         }
         let stripped = parser.strip(sql);
@@ -616,13 +621,29 @@ impl ProxyServer {
             &hints,
             Duration::from_millis(config.routing_hints.bounded_max_lag_ms),
         );
+        let mut min_lsn = hints.min_lsn;
+        let mut resume_token_err = None;
+        if let Some(raw_tok) = raw_resume_tok {
+            match crate::lsn::ResumeToken::decode_and_verify(
+                raw_tok,
+                state.causal_secret().as_deref(),
+            ) {
+                Ok(tok) => {
+                    min_lsn = Some(min_lsn.map_or(tok.min_lsn, |cur| cur.max(tok.min_lsn)));
+                }
+                Err(e) => {
+                    resume_token_err = Some(e);
+                }
+            }
+        }
         SimpleRoute {
             route: effective,
             is_write,
             forward,
             branch: hints.branch,
             max_lag,
-            min_lsn: hints.min_lsn,
+            min_lsn,
+            resume_token_err,
         }
     }
 
@@ -634,8 +655,12 @@ impl ProxyServer {
         bounded: Duration,
     ) -> Option<(StmtRoute, Option<String>, Option<u64>)> {
         let parser = state.hint_parser.as_ref()?;
+        if !crate::routing::HintParser::has_hint_marker(sql) {
+            return None;
+        }
         let hints = parser.parse(sql);
-        if hints.is_empty() {
+        let raw_resume_tok = parser.extract_resume_token(sql);
+        if hints.is_empty() && raw_resume_tok.is_none() {
             return None;
         }
         let stripped = parser.strip(sql);
@@ -645,7 +670,16 @@ impl ProxyServer {
             hinted => Self::route_by_override(&hinted, is_write),
         };
         route.max_lag = Self::hint_max_lag(&hints, bounded).filter(|_| !route.is_write);
-        Some((route, hints.branch, hints.min_lsn))
+        let mut min_lsn = hints.min_lsn;
+        if let Some(raw_tok) = raw_resume_tok {
+            if let Ok(tok) = crate::lsn::ResumeToken::decode_and_verify(
+                raw_tok,
+                state.causal_secret().as_deref(),
+            ) {
+                min_lsn = Some(min_lsn.map_or(tok.min_lsn, |cur| cur.max(tok.min_lsn)));
+            }
+        }
+        Some((route, hints.branch, min_lsn))
     }
 
     /// Fire post-query hooks after a message has been forwarded (or failed

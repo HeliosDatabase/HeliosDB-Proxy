@@ -34,6 +34,9 @@ enabled.
 | `GET /api/schema_routing` (or `/tables`) | Discovered & configured table registry (`oltp`/`olap`/`htap`/`vector`/`mixed`, row estimates, vector columns) |
 | `POST /api/schema_routing/analyze` | Classify `{"sql": "..."}` and preview its workload / target |
 | `POST /api/schema_routing/refresh` | Trigger an immediate background catalog discovery pass |
+| `GET /api/sharding/{status,skew,advisor}` | Inspect shard map, 16,384-slot skew histogram, and shard-key recommendations |
+| `POST /api/sharding/{map,what_if}` | Push shard map updates / drive S4 slot-range handovers, or simulate candidate layouts |
+| `GET /api/fleet/status`, `GET /api/promotion/{candidates,history}` | Inspect fleet peers, quorum terms, promotion candidates, and failover history |
 
 ## Recipes
 

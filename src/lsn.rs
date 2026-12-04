@@ -6,6 +6,7 @@
 //! - Cross-proxy / multi-gateway `X-Helios-Min-LSN` & `X-Helios-Commit-LSN`
 //!   headers, optionally authenticated with HMAC-SHA256.
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::fmt;
@@ -193,6 +194,84 @@ fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Signed cross-instance causal resume token (`PX-H01`):
+/// `ht1.<base64url(json{v,min_lsn,db,issued_ms})>.<64-char hex HMAC-SHA256>`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResumeToken {
+    pub min_lsn: u64,
+    #[serde(default)]
+    pub db: String,
+    #[serde(default)]
+    pub issued_ms: u64,
+}
+
+const RESUME_TOKEN_PREFIX: &str = "ht1";
+
+impl ResumeToken {
+    /// Construct a `ResumeToken` stamped with the current UNIX millisecond clock.
+    pub fn new(min_lsn: u64, db: String) -> Self {
+        let issued_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        Self {
+            min_lsn,
+            db,
+            issued_ms,
+        }
+    }
+
+    /// Encode this token; attaches an HMAC-SHA256 signature when `secret` is non-empty.
+    pub fn encode(&self, secret: Option<&str>) -> String {
+        let json = serde_json::to_vec(self).unwrap_or_default();
+        let payload = URL_SAFE_NO_PAD.encode(json);
+        let signing_bytes = format!("{RESUME_TOKEN_PREFIX}.{payload}");
+        match secret.filter(|s| !s.is_empty()) {
+            Some(sec) => {
+                let tag = compute_tag(signing_bytes.as_bytes(), sec.as_bytes());
+                format!("{signing_bytes}.{}", hex_encode(&tag))
+            }
+            None => signing_bytes,
+        }
+    }
+
+    /// Parse and verify a `ResumeToken`. Fails closed when `secret` is configured.
+    pub fn decode_and_verify(raw: &str, secret: Option<&str>) -> Result<Self, CausalTokenError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CausalTokenError::Empty);
+        }
+        let mut parts = trimmed.split('.');
+        let prefix = parts.next().ok_or(CausalTokenError::MalformedLsn)?;
+        if prefix != RESUME_TOKEN_PREFIX {
+            return Err(CausalTokenError::MalformedLsn);
+        }
+        let payload = parts.next().ok_or(CausalTokenError::MalformedLsn)?;
+        let sig_opt = parts.next();
+        if parts.next().is_some() {
+            return Err(CausalTokenError::MalformedLsn);
+        }
+
+        if let Some(sec) = secret.filter(|s| !s.is_empty()) {
+            let sig_str = sig_opt.ok_or(CausalTokenError::MissingSignature)?;
+            let sig_bytes = hex_decode_32(sig_str).ok_or(CausalTokenError::InvalidSignature)?;
+            let signing_bytes = format!("{RESUME_TOKEN_PREFIX}.{payload}");
+            if !verify_tag(signing_bytes.as_bytes(), sec.as_bytes(), &sig_bytes) {
+                return Err(CausalTokenError::InvalidSignature);
+            }
+        } else if let Some(sig_str) = sig_opt {
+            if hex_decode_32(sig_str).is_none() {
+                return Err(CausalTokenError::MalformedLsn);
+            }
+        }
+
+        let json_bytes = URL_SAFE_NO_PAD
+            .decode(payload.as_bytes())
+            .map_err(|_| CausalTokenError::MalformedLsn)?;
+        serde_json::from_slice::<Self>(&json_bytes).map_err(|_| CausalTokenError::MalformedLsn)
+    }
+}
+
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -251,6 +330,30 @@ mod tests {
         assert_eq!(
             parse_and_verify_causal_header("garbage", None, Some(100)),
             Err(CausalTokenError::MalformedLsn)
+        );
+    }
+
+    #[test]
+    fn resume_token_roundtrip_and_tamper_rejection() {
+        let tok = ResumeToken::new(0x16B_3748, "appdb".into());
+        let signed = tok.encode(Some("fleet-secret"));
+        assert!(signed.starts_with("ht1."));
+        let decoded = ResumeToken::decode_and_verify(&signed, Some("fleet-secret")).unwrap();
+        assert_eq!(decoded.min_lsn, 0x16B_3748);
+        assert_eq!(decoded.db, "appdb");
+
+        // Wrong secret or tampered character must fail closed.
+        assert_eq!(
+            ResumeToken::decode_and_verify(&signed, Some("wrong-secret")),
+            Err(CausalTokenError::InvalidSignature)
+        );
+        let mut tampered = signed.into_bytes();
+        let last = tampered.len() - 1;
+        tampered[last] = if tampered[last] == b'a' { b'b' } else { b'a' };
+        let tampered = String::from_utf8(tampered).unwrap();
+        assert_eq!(
+            ResumeToken::decode_and_verify(&tampered, Some("fleet-secret")),
+            Err(CausalTokenError::InvalidSignature)
         );
     }
 }

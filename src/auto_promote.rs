@@ -29,6 +29,10 @@ pub struct PromoNode {
     pub enabled: bool,
     /// Last health-sampled replication lag in bytes (`None` = unknown).
     pub lag_bytes: Option<u64>,
+    /// Operator priority override (higher wins among eligible standbys).
+    pub priority: i32,
+    /// True when marked `synchronous = true` in `[[nodes]]`.
+    pub synchronous: bool,
 }
 
 impl PromoNode {
@@ -121,17 +125,27 @@ impl OutageClock {
     }
 }
 
-/// Choose the standby with the highest replay LSN (ties: configured order)
-/// and apply the lag gate to it. Pure.
-pub fn pick_candidate(
+/// Choose the best eligible standby candidate (`prefer_sync_standby` -> higher
+/// `priority` -> higher `replay_lsn` -> configured order) and apply the lag gate.
+pub fn pick_candidate_with_policy(
     nodes: &[PromoNode],
     cands: &[Candidate],
     max_lag_bytes: u64,
     allow_unknown_lag: bool,
+    prefer_sync_standby: bool,
 ) -> Result<Candidate, Refusal> {
+    let rank = |c: &Candidate| {
+        let n = &nodes[c.index];
+        (
+            prefer_sync_standby && n.synchronous,
+            n.priority,
+            c.replay_lsn,
+            std::cmp::Reverse(c.index),
+        )
+    };
     let best = cands
         .iter()
-        .max_by(|a, b| a.replay_lsn.cmp(&b.replay_lsn).then(b.index.cmp(&a.index)))
+        .max_by(|a, b| rank(a).cmp(&rank(b)))
         .ok_or(Refusal::NoCandidate)?;
     let node = nodes[best.index].address();
     match best.lag_bytes {
@@ -139,6 +153,62 @@ pub fn pick_candidate(
         None if !allow_unknown_lag => Err(Refusal::LagUnknown { node }),
         _ => Ok(best.clone()),
     }
+}
+
+/// Choose the standby with the highest replay LSN (preferring sync standbys and
+/// higher operator `priority`, ties: configured order) and apply the lag gate.
+pub fn pick_candidate(
+    nodes: &[PromoNode],
+    cands: &[Candidate],
+    max_lag_bytes: u64,
+    allow_unknown_lag: bool,
+) -> Result<Candidate, Refusal> {
+    pick_candidate_with_policy(nodes, cands, max_lag_bytes, allow_unknown_lag, true)
+}
+
+/// Snapshot view of one promotion candidate sorted best-first.
+pub fn rank_candidates(
+    nodes: &[PromoNode],
+    prefer_sync_standby: bool,
+    max_lag_bytes: u64,
+    allow_unknown_lag: bool,
+) -> Vec<PromotionCandidateView> {
+    let mut ranked: Vec<PromotionCandidateView> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.enabled && n.role == NodeRole::Standby)
+        .map(|(idx, n)| {
+            let lag_ok = match n.lag_bytes {
+                Some(l) => l <= max_lag_bytes,
+                None => allow_unknown_lag,
+            };
+            PromotionCandidateView {
+                address: n.address(),
+                priority: n.priority,
+                synchronous: n.synchronous,
+                lag_bytes: n.lag_bytes,
+                eligible: lag_ok,
+                index: idx,
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        (
+            b.eligible,
+            prefer_sync_standby && b.synchronous,
+            b.priority,
+            a.lag_bytes.unwrap_or(u64::MAX),
+            a.index,
+        )
+            .cmp(&(
+                a.eligible,
+                prefer_sync_standby && a.synchronous,
+                a.priority,
+                b.lag_bytes.unwrap_or(u64::MAX),
+                b.index,
+            ))
+    });
+    ranked
 }
 
 fn backend_cfg(topo: &TopologyConfig, host: &str, port: u16, timeout: Duration) -> BackendConfig {
@@ -299,7 +369,13 @@ pub async fn attempt(
             _ => {}
         }
     }
-    let best = pick_candidate(nodes, &cands, cfg.max_lag_bytes, cfg.allow_unknown_lag)?;
+    let best = pick_candidate_with_policy(
+        nodes,
+        &cands,
+        cfg.max_lag_bytes,
+        cfg.allow_unknown_lag,
+        cfg.prefer_sync_standby,
+    )?;
     let target = &nodes[best.index];
     let addr = target.address();
 
@@ -338,6 +414,28 @@ pub async fn attempt(
     }
 }
 
+/// One standby candidate's ranking for `GET /api/promotion/candidates`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PromotionCandidateView {
+    pub address: String,
+    pub priority: i32,
+    pub synchronous: bool,
+    pub lag_bytes: Option<u64>,
+    pub eligible: bool,
+    #[serde(skip_serializing)]
+    pub index: usize,
+}
+
+/// Bounded promotion history entry for `GET /api/promotion/history`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PromotionHistoryEntry {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub old_primary: String,
+    pub target: Option<String>,
+    pub outcome: String,
+    pub fenced: bool,
+}
+
 /// Live promoter state for `GET /api/promotion`.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct PromoterStatus {
@@ -350,6 +448,23 @@ pub struct PromoterStatus {
     pub last_attempt_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_target: Option<String>,
     pub last_result: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<PromotionCandidateView>,
+    #[serde(default)]
+    pub history: Vec<PromotionHistoryEntry>,
+}
+
+impl PromoterStatus {
+    /// Append one promotion outcome to `history`, retaining at most
+    /// [`crate::failover_controller::DEFAULT_MAX_HISTORY`] recent entries.
+    pub fn record_history(&mut self, entry: PromotionHistoryEntry) {
+        self.history.push(entry);
+        let cap = crate::failover_controller::DEFAULT_MAX_HISTORY;
+        if self.history.len() > cap {
+            let excess = self.history.len() - cap;
+            self.history.drain(0..excess);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +478,8 @@ mod tests {
             role,
             enabled: true,
             lag_bytes: Some(0),
+            priority: 0,
+            synchronous: false,
         }
     }
 

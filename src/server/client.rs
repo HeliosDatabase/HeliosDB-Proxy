@@ -1540,6 +1540,9 @@ impl ProxyServer {
             startup_serializable: std::sync::atomic::AtomicBool::new(false),
             startup_snapshot_sensitive: std::sync::atomic::AtomicBool::new(false),
             database_switched: std::sync::atomic::AtomicBool::new(false),
+            shard_override: parking_lot::Mutex::new(None),
+            pending_sharded_copy: parking_lot::Mutex::new(None),
+            sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
             #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
             response_error_code: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "query-analytics")]
@@ -2247,7 +2250,7 @@ impl ProxyServer {
     ) -> Result<()> {
         let mut held = SessionHeld {
             conns: ConnMap::default(),
-            tr: TrSession::new(session.tr_mode),
+            tr: TrSession::with_tr_config(session.tr_mode, &config.tr),
             cycle_node: None,
             hold: session
                 .tenant_budget()
@@ -3972,6 +3975,20 @@ impl ProxyServer {
                                     .last_response_error
                                     .load(std::sync::atomic::Ordering::Relaxed),
                             );
+                            if let Some(sql) = query_sql {
+                                Self::tr_note_session_objects(
+                                    tr,
+                                    sql,
+                                    Self::tr_volatile_scan(state),
+                                    status_before_request,
+                                    session
+                                        .last_rfq_status
+                                        .load(std::sync::atomic::Ordering::Relaxed),
+                                    session
+                                        .last_response_error
+                                        .load(std::sync::atomic::Ordering::Relaxed),
+                                );
+                            }
                         }
                         // Transaction/Statement pooling: park the connection
                         // back to the shared pool once the session is idle
@@ -5142,18 +5159,37 @@ impl ProxyServer {
                                         .store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
                             }
+                            let ext_status_after = if wait_ready {
+                                session
+                                    .last_rfq_status
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                            } else {
+                                b'T'
+                            };
+                            let ext_failed = session.cycle_errored.load(Ordering::Relaxed);
                             tr.bound.apply(
                                 bound_effect,
                                 status_before,
-                                if wait_ready {
-                                    session
-                                        .last_rfq_status
-                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                } else {
-                                    b'T'
-                                },
-                                session.cycle_errored.load(Ordering::Relaxed),
+                                ext_status_after,
+                                ext_failed,
                             );
+                            if tr.restore_temp_tables || tr.restore_cursors {
+                                let executed = super::sql_prepared::executed_texts(
+                                    &batch,
+                                    held_unnamed.as_ref().map(|(parse, _)| &parse[..]),
+                                    &stmt_registry,
+                                );
+                                for stmt in executed {
+                                    Self::tr_note_session_objects(
+                                        tr,
+                                        &stmt,
+                                        Self::tr_volatile_scan(state),
+                                        status_before,
+                                        ext_status_after,
+                                        ext_failed,
+                                    );
+                                }
+                            }
                         }
                         // A session-level advisory lock the batch takes is
                         // held by the connection it reached (one refused or
@@ -5491,6 +5527,11 @@ impl ProxyServer {
 
                     // ---- COPY sub-protocol (client -> backend) ----
                     MessageType::CopyData | MessageType::CopyDone | MessageType::CopyFail => {
+                        if state.sharding.is_some() && Self::has_pending_sharded_copy(session) {
+                            Self::handle_sharded_copy_msg(stream, &msg, session, state, config)
+                                .await?;
+                            continue;
+                        }
                         let is_copy_end =
                             matches!(msg.msg_type, MessageType::CopyDone | MessageType::CopyFail);
                         // Only a COPY in progress ends: PostgreSQL ignores a

@@ -3,7 +3,7 @@
 //! Main server that accepts client connections and routes them to backends.
 //! Implements PostgreSQL wire protocol forwarding with TWR (Transparent Write Routing).
 
-use crate::admin::{AdminServer, AdminState, ConfigSnapshot, NodeSnapshot};
+use crate::admin::{AdminServer, AdminState};
 use crate::backend::{tls::default_client_config, BackendConfig, TlsMode};
 use crate::client_tls::{build_tls_acceptor, ClientStream};
 use crate::config::{HbaAction, HbaRule, NodeConfig, NodeRole, ProxyConfig, Strategy, TrMode};
@@ -174,6 +174,7 @@ pub use cache_deps::{dependency_metrics_snapshot, DependencyMetricsSnapshot};
 pub(crate) use cache_deps::{dependency_stats_json, write_dependency_prometheus};
 
 mod gateway;
+mod sharding_relay;
 
 /// Proxy server
 pub struct ProxyServer {
@@ -227,6 +228,115 @@ impl HangupNever {
 /// `_config` is kept in the signature so future iterations can pull
 /// shared TLS / timeout settings from the proxy config without
 /// changing the call site.
+/// Warm `cache` by connecting to the primary backend and executing `queries`
+/// via PostgreSQL simple-query wire capture (`PX-P08`). Best-effort per query:
+/// returns `(warmed_count, failed_count)` or an error if the backend connection
+/// itself could not be opened.
+#[cfg(feature = "query-cache")]
+pub(crate) async fn warm_query_cache(
+    config: &ProxyConfig,
+    cache: &crate::cache::QueryCache,
+    queries: &[String],
+    database_override: Option<&str>,
+    user_override: Option<&str>,
+    password_override: Option<&str>,
+) -> Result<(usize, usize)> {
+    if queries.is_empty() {
+        return Ok((0, 0));
+    }
+    let primary = config
+        .nodes
+        .iter()
+        .find(|n| n.enabled && n.role == NodeRole::Primary)
+        .or_else(|| config.nodes.iter().find(|n| n.enabled))
+        .ok_or_else(|| ProxyError::Config("no enabled backend node for cache warming".into()))?;
+
+    let mut cfg = build_replay_backend_template(config);
+    cfg.host = primary.host.clone();
+    cfg.port = primary.port;
+    cfg.user = user_override
+        .map(str::to_string)
+        .unwrap_or_else(|| config.topology.user.clone());
+    cfg.password = password_override
+        .map(str::to_string)
+        .or_else(|| config.topology.password.clone());
+    cfg.database = database_override
+        .map(str::to_string)
+        .or_else(|| config.cache.warm_database.clone())
+        .or_else(|| {
+            (!config.topology.database.trim().is_empty()).then(|| config.topology.database.clone())
+        });
+    cfg.application_name = Some("heliosdb-proxy-warm".to_string());
+
+    let mut client = crate::backend::BackendClient::connect(&cfg)
+        .await
+        .map_err(|e| ProxyError::Connection(format!("cache warm backend connect: {e}")))?;
+
+    let node_addr = primary.address().to_string();
+    let db_name = cfg.database.clone().unwrap_or_else(|| cfg.user.clone());
+    let mut vars = vec![("user", cfg.user.as_str())];
+    if let Some(db) = cfg.database.as_deref() {
+        vars.push(("database", db));
+    }
+    let startup_ns = ProxyServer::startup_namespace_from_vars(vars);
+    let mut effective_ns = [0u8; 32];
+    if let Ok(Some((show_wire, _))) = client
+        .simple_query_wire("SHOW ALL", config.cache.max_backend_context_bytes)
+        .await
+    {
+        // Strip the trailing 6-byte ReadyForQuery frame (`'Z' + len(5) + status`)
+        // because `prove_show_all_namespace` expects the frames before ReadyForQuery.
+        let show_body = if show_wire.len() >= 6 && show_wire[show_wire.len() - 6] == b'Z' {
+            &show_wire[..show_wire.len() - 6]
+        } else {
+            &show_wire[..]
+        };
+        if let Some(ns) = cache_scope::prove_show_all_namespace(show_body, &startup_ns, &node_addr)
+        {
+            effective_ns = ns;
+        }
+    }
+
+    let ctx = crate::cache::CacheContext {
+        database: db_name,
+        user: Some(cfg.user.clone()),
+        branch: None,
+        connection_id: None,
+    };
+    let max_bytes = config.cache.max_cacheable_response_bytes;
+    let mut warmed = 0usize;
+    let mut failed = 0usize;
+    for sql in queries {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let started = std::time::Instant::now();
+        match client.simple_query_wire(trimmed, max_bytes).await {
+            Ok(Some((wire_bytes, row_count))) => {
+                cache
+                    .put_scoped(
+                        trimmed,
+                        &ctx,
+                        &effective_ns,
+                        bytes::Bytes::from(wire_bytes),
+                        row_count,
+                        started.elapsed(),
+                    )
+                    .await;
+                cache.record_warm_result(true);
+                warmed += 1;
+            }
+            Ok(None) | Err(_) => {
+                cache.record_warm_result(false);
+                failed += 1;
+            }
+        }
+    }
+    client.close().await;
+    Ok((warmed, failed))
+}
+
 fn build_replay_backend_template(config: &ProxyConfig) -> BackendConfig {
     let tls_mode = if config.tls.is_some() {
         config.backend_tls_mode()
@@ -335,6 +445,8 @@ enum TopologyPoller {
     Postgres(Arc<crate::primary_tracker::PostgresTopologyProvider>),
     #[cfg(feature = "postgres-topology")]
     Patroni(Arc<crate::primary_tracker::PatroniTopologyProvider>),
+    #[cfg(feature = "heliosdb-topology")]
+    Heliosdb(Arc<crate::primary_tracker::heliosdb_provider::HeliosdbEndpointProvider>),
 }
 
 /// Deterministic 64-bit mix (splitmix64), used for jitter and sampling
@@ -503,6 +615,9 @@ struct ServerState {
     latency: Arc<crate::metrics_hist::ProxyLatency>,
     /// Live `[auto_promote]` status, shared with `GET /api/promotion`.
     promoter: Arc<parking_lot::Mutex<crate::auto_promote::PromoterStatus>>,
+    /// Zero-downtime PostgreSQL major-version upgrade orchestrator (`PX-W11`),
+    /// shared with `/api/upgrade*`.
+    upgrade_orchestrator: Arc<crate::upgrade_orchestrator::UpgradeOrchestrator>,
     /// Provider poll task (H-01): `static` has none; `postgres` polls in
     /// `run()` and feeds the tracker.
     topology_poller: TopologyPoller,
@@ -617,9 +732,29 @@ struct ServerState {
     /// `PX-F05`), shared by the query cache and the edge cache.
     #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
     cache_deps: Option<Arc<cache_deps::DependencyMap>>,
+    /// Multi-proxy fleet coordinator (`[fleet]`, `PX-H01`).
+    fleet: Arc<crate::fleet::FleetCoordinator>,
+    /// Intelligent sharding runtime (`[sharding]`, `PX-W09`). `None` when disabled
+    /// so unsharded configs pay zero overhead.
+    pub(crate) sharding: Option<Arc<crate::sharding::ShardRuntime>>,
 }
 
 impl ServerState {
+    /// Causal token signing/verification secret (`[fleet]` secret falls back to
+    /// `[lag_routing] causal_token_secret`).
+    pub(crate) fn causal_secret(&self) -> Option<String> {
+        self.fleet.secret().or_else(|| {
+            self.live_config
+                .load()
+                .lag_routing
+                .causal_token_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    }
+
     /// True when the proxy terminates client authentication itself (`scram`
     /// or `[auth]` identity modes) rather than relaying credentials in `passthrough`.
     pub(super) fn is_proxy_auth_boundary(&self) -> bool {
@@ -804,6 +939,7 @@ struct SimpleRoute {
     branch: Option<String>,
     max_lag: Option<Duration>,
     min_lsn: Option<u64>,
+    resume_token_err: Option<crate::lsn::CausalTokenError>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1555,6 +1691,11 @@ impl ProxyServer {
                 "[multi_tenancy] enabled = true but this build lacks the `multi-tenancy` feature: row isolation, tenant client caps, request budgets and per-tenant pool settings are inactive"
             );
         }
+        let switchover = switchover::Switchover::from_config(
+            &config.switchover,
+            &config.limits.latency_buckets_ms,
+        );
+        let upgrade_switchover_gate = switchover.gate.clone();
         let state = Arc::new(ServerState {
             limits: resolved_limits,
             client_slots,
@@ -1579,10 +1720,19 @@ impl ProxyServer {
             routing: Arc::new(crate::routing_snapshot::RoutingView::new(
                 authoritative_topology,
             )),
-            switchover: switchover::Switchover::from_config(
-                &config.switchover,
-                &config.limits.latency_buckets_ms,
-            ),
+            switchover,
+            upgrade_orchestrator: {
+                let mut upgrade_tpl = build_replay_backend_template(&config);
+                upgrade_tpl.user = config.topology.user.clone();
+                upgrade_tpl.password = config.topology.password.clone();
+                upgrade_tpl.database = (!config.topology.database.trim().is_empty())
+                    .then(|| config.topology.database.clone());
+                upgrade_tpl.application_name = Some("heliosdb-proxy-upgrade".to_string());
+                Arc::new(crate::upgrade_orchestrator::UpgradeOrchestrator::new(
+                    upgrade_switchover_gate,
+                    upgrade_tpl,
+                ))
+            },
             batcher,
             latest_primary_lsn: Arc::new(AtomicU64::new(0)),
             gateway_pools,
@@ -1668,6 +1818,17 @@ impl ProxyServer {
             heliosdb_backend: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
             cache_deps,
+            fleet: Arc::new(crate::fleet::FleetCoordinator::new(Arc::new(
+                config.clone(),
+            ))),
+            sharding: if config.sharding.enabled {
+                Some(Arc::new(
+                    crate::sharding::ShardRuntime::new(config.sharding.clone())
+                        .map_err(ProxyError::Config)?,
+                ))
+            } else {
+                None
+            },
         });
         Self::publish_routing(&state);
         let admin_state = Arc::new(AdminState::from_initial_config_with_policy(
@@ -1818,21 +1979,32 @@ impl ProxyServer {
     /// not applied. The node set is reconciled into the health map so routing
     /// sees additions/removals at once.
     async fn reload_config(&self) {
-        let Some(path) = self.config_path.as_deref() else {
+        let _ =
+            Self::reload_config_from(&self.state, &self.admin_state, self.config_path.as_deref())
+                .await;
+    }
+
+    async fn reload_config_from(
+        state: &Arc<ServerState>,
+        admin_state: &Arc<AdminState>,
+        config_path: Option<&str>,
+    ) -> std::result::Result<(bool, String), String> {
+        let Some(path) = config_path else {
             tracing::warn!(
-                "SIGHUP received but config was not loaded from a file — nothing to reload"
+                "config reload requested but proxy was not started with a config file — keeping current config"
             );
-            return;
+            return Ok((false, state.live_config.load().canonical_sha256()));
         };
-        tracing::info!(path, "SIGHUP: reloading configuration");
+        tracing::info!(path, "reloading configuration");
         let mut new_config = match ProxyConfig::from_file(path) {
             Ok(c) => c,
             Err(e) => {
-                tracing::error!(path, error = %e, "SIGHUP reload failed to parse — keeping current config");
-                return;
+                let msg = format!("reload failed to parse {path}: {e}");
+                tracing::error!(path, error = %e, "reload failed to parse — keeping current config");
+                return Err(msg);
             }
         };
-        let old = self.state.live_config.load_full();
+        let old = state.live_config.load_full();
         // [edge] is applied at startup only: the EdgeClient subscription and
         // the registry GC task are spawned once in run() from the boot
         // config. Letting the per-connection data path follow a reloaded
@@ -1858,8 +2030,7 @@ impl ProxyServer {
         // the running tenants already have; any other change is refused
         // whole: warn and keep the running section, like [edge].
         if new_config.multi_tenancy != old.multi_tenancy {
-            match self
-                .state
+            match state
                 .tenant_slots
                 .reload_caps(&old.multi_tenancy, &new_config.multi_tenancy)
             {
@@ -1888,7 +2059,7 @@ impl ProxyServer {
         // tr_mode follows a reload for new sessions; the tenant replay-byte
         // budgets apply only to sessions that record their transactions.
         let records = |m: TrMode| matches!(m, TrMode::Select | TrMode::Transaction);
-        if self.state.tenant_slots.has_replay_budgets()
+        if state.tenant_slots.has_replay_budgets()
             && records(new_config.effective_tr_mode()) != records(old.effective_tr_mode())
         {
             tracing::warn!(
@@ -1964,7 +2135,7 @@ impl ProxyServer {
             new_config.plugins = old.plugins.clone();
         }
         #[cfg(feature = "wasm-plugins")]
-        if let Some(pm) = self.state.plugin_manager.clone() {
+        if let Some(pm) = state.plugin_manager.clone() {
             match tokio::task::spawn_blocking(move || pm.rescan(true)).await {
                 Ok(report) => tracing::info!(
                     loaded = ?report.loaded,
@@ -2005,7 +2176,7 @@ impl ProxyServer {
         }
         if new_config.admin_token != old.admin_token {
             tracing::warn!("admin_token changed on SIGHUP — updating live admin bearer token");
-            self.admin_state
+            admin_state
                 .with_auth_token(new_config.admin_token.clone())
                 .await;
         }
@@ -2113,54 +2284,59 @@ impl ProxyServer {
             new_config.pool_mode.mode = old.pool_mode.mode;
             new_config.pool_mode.max_pool_size = old.pool_mode.max_pool_size;
         }
-        Self::reload_rate_limit(&self.state, &old, &mut new_config);
-        Self::reload_circuit_breaker(&self.state, &old, &mut new_config);
-        Self::reload_analytics(&self.state, &old, &mut new_config);
-        Self::reload_auth(&self.state, &old, &mut new_config);
+        Self::reload_rate_limit(state, &old, &mut new_config);
+        Self::reload_circuit_breaker(state, &old, &mut new_config);
+        Self::reload_analytics(state, &old, &mut new_config);
+        Self::reload_auth(state, &old, &mut new_config);
         // Register any newly added nodes in `node_slots` with their configured
         // connection caps before reconciling health and publishing the config.
-        self.state.node_slots.register_configured_nodes(&new_config);
+        state.node_slots.register_configured_nodes(&new_config);
         // Reconcile node health to the new node set before publishing the
         // config, so the first connection on the new config can route to it.
-        Self::reconcile_health(&self.state, &new_config);
+        Self::reconcile_health(state, &new_config);
         let nodes = new_config.nodes.len();
         let hba_rules = new_config.hba.len();
         // Standbys that refused password-less logins get another try: their
         // auth may have changed along with the config.
-        self.state.offload_refusals.clear();
+        state.offload_refusals.clear();
         // Certificate rotation: a changed cert/key on disk is picked up here
         // even when the [tls] section itself is unchanged.
-        Self::reload_client_tls(&self.state, &new_config);
-        Self::reload_backend_tls(&self.state, &new_config);
+        Self::reload_client_tls(state, &new_config);
+        Self::reload_backend_tls(state, &new_config);
         // The relay's capture takes max_cacheable_response_bytes from the
         // live config; the [edge] cache's per-entry ceiling follows it, or a
         // response between the old and the new value would be buffered and
         // then refused as oversize.
         #[cfg(feature = "edge-proxy")]
-        self.state
+        state
             .edge_cache
             .set_max_entry_bytes(new_config.cache.max_cacheable_response_bytes);
         // Sync AdminState immediately so `/config`, `/capabilities`, `/nodes`,
         // `/topology`, `/health/ready`, and `/api/sql` reflect the reload at
         // once rather than keeping boot-time snapshots.
         {
-            *self.admin_state.config_snapshot.write().await =
+            *admin_state.config_snapshot.write().await =
                 AdminState::config_snapshot_from(&new_config);
-            self.admin_state.set_proxy_config(new_config.clone()).await;
-            let current_health = self.state.health.load_full();
-            *self.admin_state.node_health.write().await = (*current_health).clone();
+            admin_state.set_proxy_config(new_config.clone()).await;
+            let current_health = state.health.load_full();
+            *admin_state.node_health.write().await = (*current_health).clone();
         }
-        self.state
+        state
             .metrics
             .policy
             .forward_hdb_params
             .store(new_config.pool.forward_hdb_params, Ordering::Relaxed);
-        self.state.live_config.store(Arc::new(new_config));
+        let sha256 = new_config.canonical_sha256();
+        let arc_cfg = Arc::new(new_config);
+        state.fleet.update_config(arc_cfg.clone());
+        state.live_config.store(arc_cfg);
         tracing::info!(
             nodes,
             hba_rules,
-            "SIGHUP: configuration reloaded — applies to new connections (the idle reaper's pool settings at its next tick)"
+            sha256 = %sha256,
+            "configuration reloaded — applies to new connections"
         );
+        Ok((true, sha256))
     }
 
     /// Apply a reloaded `[rate_limit]` live (resizing live buckets in place on
@@ -2569,6 +2745,54 @@ impl ProxyServer {
         let cache_source_task = self.spawn_cache_logical_source().await?;
         #[cfg(feature = "query-cache")]
         let _semantic_probe = self.spawn_semantic_probe();
+        #[cfg(all(feature = "distribcache", feature = "query-cache"))]
+        let peer_mesh_task = if self.config.cache.peer_mesh_enabled {
+            if let (Some(addr_str), Some(mesh)) = (
+                self.config.cache.peer_mesh_listen.as_deref(),
+                self.state
+                    .query_cache
+                    .as_ref()
+                    .and_then(|c| c.peer_mesh().cloned()),
+            ) {
+                let addr: SocketAddr = addr_str.parse().map_err(|e| {
+                    ProxyError::Config(format!(
+                        "[cache] invalid peer_mesh_listen '{addr_str}': {e}"
+                    ))
+                })?;
+                let mesh_listener = TcpListener::bind(addr).await.map_err(|e| {
+                    ProxyError::Network(format!(
+                        "failed to bind distribcache peer_mesh listener on {addr}: {e}"
+                    ))
+                })?;
+                tracing::info!(%addr, "distribcache peer mesh listening");
+                Some(tokio::spawn(
+                    async move { mesh.serve_on(mesh_listener).await },
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(feature = "query-cache")]
+        let cache_warm_task =
+            if self.config.cache.enabled && !self.config.cache.warm_queries.is_empty() {
+                self.state.query_cache.as_ref().map(|cache| {
+                    let cfg = self.state.live_config.load_full();
+                    let cache = cache.clone();
+                    let queries = cfg.cache.warm_queries.clone();
+                    tokio::spawn(async move {
+                        match warm_query_cache(&cfg, &cache, &queries, None, None, None).await {
+                            Ok((warmed, failed)) => {
+                                tracing::info!(warmed, failed, "startup cache warming completed")
+                            }
+                            Err(e) => tracing::warn!("startup cache warming failed: {e}"),
+                        }
+                    })
+                })
+            } else {
+                None
+            };
         let pool_task = self.spawn_pool_manager();
         // H-01: authoritative topology loop. Only spawned when a provider is
         // configured; static configs keep the historical routing path. Two
@@ -2585,6 +2809,11 @@ impl ProxyServer {
                 }
                 #[cfg(feature = "postgres-topology")]
                 TopologyPoller::Patroni(p) => {
+                    let p = p.clone();
+                    Some(tokio::spawn(async move { p.start().await }))
+                }
+                #[cfg(feature = "heliosdb-topology")]
+                TopologyPoller::Heliosdb(p) => {
                     let p = p.clone();
                     Some(tokio::spawn(async move { p.start().await }))
                 }
@@ -2640,6 +2869,48 @@ impl ProxyServer {
 
         // Start admin server
         let admin_task = self.spawn_admin_server(gateway_drain.clone());
+
+        if let Some(ref sh) = self.state.sharding {
+            if sh.config.two_phase_commit {
+                let sh = sh.clone();
+                let user = self
+                    .config
+                    .health
+                    .user
+                    .clone()
+                    .unwrap_or_else(|| "postgres".to_string());
+                let pass = self.config.health.password.clone();
+                let db = self
+                    .config
+                    .health
+                    .database
+                    .clone()
+                    .unwrap_or_else(|| "postgres".to_string());
+                tokio::spawn(async move {
+                    let snap = sh.map.snapshot();
+                    let indices: Vec<usize> = (0..snap.shards.len()).collect();
+                    let cfg_map = sh.shard_backend_configs(
+                        &indices,
+                        &user,
+                        pass.as_deref(),
+                        Some(db.as_str()),
+                        TlsMode::Disable,
+                        default_client_config(),
+                    );
+                    let list: Vec<(String, BackendConfig)> = indices
+                        .into_iter()
+                        .filter_map(|idx| cfg_map.get(&idx).cloned())
+                        .collect();
+                    match sh.two_phase.recover_in_doubt(&list).await {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            tracing::info!(recovered = n, "sharding 2PC startup recovery finished")
+                        }
+                        Err(e) => tracing::debug!("sharding 2PC startup recovery deferred: {e}"),
+                    }
+                });
+            }
+        }
 
         // H-06: per-gateway idle pools for the non-PG-wire gateways, so the
         // HTTP, MCP and GraphQL gateways reuse authenticated backend
@@ -2990,6 +3261,14 @@ impl ProxyServer {
         if let Some(t) = cache_source_task {
             t.abort();
         }
+        #[cfg(all(feature = "distribcache", feature = "query-cache"))]
+        if let Some(t) = peer_mesh_task {
+            t.abort();
+        }
+        #[cfg(feature = "query-cache")]
+        if let Some(t) = cache_warm_task {
+            t.abort();
+        }
         if let Some(t) = promoter_task {
             t.abort();
         }
@@ -3056,6 +3335,7 @@ impl ProxyServer {
         let config = self.state.live_config.load_full();
         let state = self.state.clone();
         let admin_state = self.admin_state.clone();
+        let config_path = self.config_path.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         tokio::spawn(async move {
@@ -3079,29 +3359,64 @@ impl ProxyServer {
                 .with_node_control(Self::node_control_for(&state))
                 .await;
             admin_state.with_route_explainer(state.clone()).await;
+            state.fleet.attach_runtime(
+                state.routing.clone(),
+                Arc::new({
+                    let weak = Arc::downgrade(&state);
+                    move |addr: &str| {
+                        weak.upgrade()
+                            .is_some_and(|st| st.health.load().get(addr).is_some_and(|h| h.healthy))
+                    }
+                }),
+            );
+            admin_state.with_fleet(state.fleet.clone()).await;
+            if let Some(ref sh) = state.sharding {
+                let weak_cache = Arc::downgrade(&state);
+                sh.attach_cache_invalidator(Arc::new(move || {
+                    if let Some(st) = weak_cache.upgrade() {
+                        #[cfg(feature = "query-cache")]
+                        if let Some(qc) = st.query_cache.as_ref() {
+                            qc.invalidate_all();
+                        }
+                        #[cfg(feature = "edge-proxy")]
+                        {
+                            let _ = st.edge_cache.flush();
+                        }
+                        let _ = &st;
+                    }
+                }));
+                admin_state.with_sharding(Some(sh.clone())).await;
+            }
+            admin_state
+                .with_drain_control(Arc::new({
+                    let s = Arc::downgrade(&state);
+                    move |draining: bool| {
+                        if let Some(st) = s.upgrade() {
+                            st.draining.store(draining, Ordering::SeqCst);
+                        }
+                    }
+                }))
+                .await;
+            admin_state
+                .with_reload_control(Arc::new({
+                    let s = state.clone();
+                    let a = admin_state.clone();
+                    let p = config_path.clone();
+                    move || {
+                        let s = s.clone();
+                        let a = a.clone();
+                        let p = p.clone();
+                        Box::pin(async move {
+                            ProxyServer::reload_config_from(&s, &a, p.as_deref()).await
+                        })
+                    }
+                }))
+                .await;
 
             // Initialize config snapshot
             {
                 let mut snapshot = admin_state.config_snapshot.write().await;
-                *snapshot = ConfigSnapshot {
-                    listen_address: config.listen_address.clone(),
-                    admin_address: config.admin_address.clone(),
-                    tr_enabled: config.tr_enabled,
-                    tr_mode: format!("{:?}", config.effective_tr_mode()),
-                    pool_min_connections: config.pool.min_connections,
-                    pool_max_connections: config.pool.max_connections,
-                    ignored_config_keys: config.ignored_keys.clone(),
-                    nodes: config
-                        .nodes
-                        .iter()
-                        .map(|n| NodeSnapshot {
-                            address: n.address().to_string(),
-                            role: format!("{:?}", n.role),
-                            weight: n.weight,
-                            enabled: n.enabled,
-                        })
-                        .collect(),
-                };
+                *snapshot = AdminState::config_snapshot_from(&config);
             }
 
             // P-03: latency histograms and the query cache's counters.
@@ -3143,6 +3458,10 @@ impl ProxyServer {
             }
 
             // Surface traffic-mirror / migration status when mirroring is on.
+            admin_state.with_cutover(state.cutover.clone()).await;
+            admin_state
+                .with_upgrade_orchestrator(state.upgrade_orchestrator.clone())
+                .await;
             if let Some(ref mirror) = state.mirror {
                 admin_state
                     .with_migration(crate::admin::MigrationInfo {

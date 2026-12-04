@@ -597,7 +597,7 @@ mod lookup_tests {
             matches!(lookup, CacheLookup::Miss),
             "the claimant bypasses its own L1 copy"
         );
-        assert!(claimant.refresh_claim.is_some() && claimant.storable());
+        assert!(claimant.refresh_claim().is_some() && claimant.storable());
         for conn in [2, 3] {
             assert_eq!(
                 served(&lookup_at(&cache, SQL, conn, now).await.0),
@@ -664,7 +664,7 @@ mod lookup_tests {
             store_aged(&cache, SQL, &[], DUE, b"old").await;
             let (lookup, prep) = lookup_at(&cache, SQL, 1, Instant::now()).await;
             assert!(matches!(lookup, CacheLookup::Miss));
-            assert!(prep.refresh_claim.is_some());
+            assert!(prep.refresh_claim().is_some());
             (cache, prep)
         }
         async fn reclaimable(cache: &QueryCache) {
@@ -679,7 +679,7 @@ mod lookup_tests {
             assert_eq!(ra(cache).in_flight(), 0);
             let (lookup, prep) = lookup_at(cache, SQL, 2, Instant::now()).await;
             assert!(matches!(lookup, CacheLookup::Miss), "claimed again");
-            assert!(prep.refresh_claim.is_some());
+            assert!(prep.refresh_claim().is_some());
         }
 
         let (cache, prep) = claimed().await;
@@ -695,7 +695,7 @@ mod lookup_tests {
         assert_eq!(cache.refresh_ahead_stats().abandoned, 1);
         // The write retired the entry itself: the next read is a plain miss.
         let (lookup, prep) = lookup_at(&cache, SQL, 2, Instant::now()).await;
-        assert!(matches!(lookup, CacheLookup::Miss) && prep.refresh_claim.is_none());
+        assert!(matches!(lookup, CacheLookup::Miss) && prep.refresh_claim().is_none());
 
         let (cache, prep) = claimed().await;
         assert!(cache.note_heliosdb_backend());
@@ -729,7 +729,7 @@ mod lookup_tests {
         );
         let (lookup, taker) = lookup_at(&cache, SQL, 3, t + Duration::from_secs(5)).await;
         assert!(matches!(lookup, CacheLookup::Miss), "taken over");
-        assert!(taker.refresh_claim.is_some());
+        assert!(taker.refresh_claim().is_some());
         assert_eq!(
             cache.refresh_ahead_stats(),
             RefreshAheadStats {
@@ -808,7 +808,7 @@ mod lookup_tests {
         assert_eq!(misses, 1);
         assert_eq!(cache.refresh_ahead_stats().claims, 1);
         assert_eq!(
-            preps.iter().filter(|p| p.refresh_claim.is_some()).count(),
+            preps.iter().filter(|p| p.refresh_claim().is_some()).count(),
             1
         );
     }
@@ -854,8 +854,8 @@ mod lookup_tests {
         for conn in [1, 2] {
             let (lookup, prep) = lookup_at(&cache, hinted, conn, later).await;
             assert!(matches!(lookup, CacheLookup::Miss), "conn {conn}");
-            assert!(prep.storable() && prep.refresh_claim.is_none());
-            assert!(prep.normalized.is_some() && prep.generation.is_some());
+            assert!(prep.storable() && prep.refresh_claim().is_none());
+            assert!(prep.normalized().is_some() && prep.generation().is_some());
         }
         assert_eq!(cache.refresh_hints(), 2);
         assert_eq!(cache.stats().total_misses, misses, "not counted as misses");

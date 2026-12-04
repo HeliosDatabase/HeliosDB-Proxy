@@ -36,14 +36,15 @@ step() { # name cmd...
   [ $rc = 0 ] || failed=$((failed + 1))
 }
 features_of() { case $1 in "") echo "";; *) echo "--features $1";; esac; }
-job_fmt()    { step fmt cargo +"$STABLE" fmt --check; }
-job_check()  { for f in "" ha-tr all-features all-features,postgres-topology; do
-                 step "check-${f:-default}" cargo +"$STABLE" check $(features_of "$f"); done; }
-job_clippy() { for f in "" ha-tr all-features all-features,postgres-topology msrv-features; do
-                 step "clippy-${f:-default}" cargo +"$STABLE" clippy $(features_of "$f") --tests -- -D warnings; done
-               step clippy-wasm-plugins cargo +"$STABLE" clippy --no-default-features --features wasm-plugins --tests -- -D warnings; }
-job_test()   { for f in "" ha-tr all-features all-features,postgres-topology; do
-                 step "test-${f:-default}" cargo +"$STABLE" test $(features_of "$f"); done; }
+job_fmt()     { step fmt cargo +"$STABLE" fmt --check; }
+job_license() { step license python3 scripts/check-licenses.py; }
+job_check()   { for f in "" ha-tr all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology; do
+                  step "check-${f:-default}" cargo +"$STABLE" check $(features_of "$f"); done; }
+job_clippy()  { for f in "" ha-tr all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology msrv-features; do
+                  step "clippy-${f:-default}" cargo +"$STABLE" clippy $(features_of "$f") --tests -- -D warnings; done
+                step clippy-wasm-plugins cargo +"$STABLE" clippy --no-default-features --features wasm-plugins --tests -- -D warnings; }
+job_test()    { for f in "" ha-tr all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology; do
+                  step "test-${f:-default}" cargo +"$STABLE" test $(features_of "$f"); done; }
 job_msrv()   { step msrv cargo +"$MSRV" check --locked --features msrv-features; }
 job_bench()  { step bench-compile cargo +"$STABLE" bench --features all-features --no-run
                step gate-comparators bash -c 'python3 scripts/tests/bench_gate_compare_test.py && python3 scripts/tests/bench_gate_confirm_test.py && python3 scripts/tests/bench_gate_hot_test.py && python3 scripts/tests/bench_gate_paired_test.py && python3 scripts/tests/compare_usertp_test.py'; }
@@ -59,7 +60,7 @@ job_plugins() {
   step plugins-e2e env HELIOS_PLUGINS_DIR="$dir/target/wasm32-unknown-unknown/release" HELIOS_PLUGINS_REQUIRED=1 \
     cargo +"$STABLE" test --features wasm-plugins --test wasm_plugin_e2e
 }
-jobs=("$@"); [ ${#jobs[@]} = 0 ] && jobs=(fmt check clippy test msrv bench plugins)
+jobs=("$@"); [ ${#jobs[@]} = 0 ] && jobs=(fmt license check clippy test msrv bench plugins)
 for j in "${jobs[@]}"; do "job_$j"; done
 echo "[$(date -u +%FT%TZ)] done failed=$failed" >> "$STATUS"
 [ $failed -gt 100 ] && failed=100

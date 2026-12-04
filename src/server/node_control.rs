@@ -115,4 +115,54 @@ impl NodeControl for NodeControlHandle {
     fn overrides(&self) -> HashMap<String, NodeOverride> {
         self.state.node_overrides.snapshot()
     }
+
+    fn promote_primary(&self, addr: &str) -> Result<()> {
+        let (host, port_str) = addr.rsplit_once(':').ok_or_else(|| {
+            ProxyError::Configuration(format!(
+                "invalid primary address '{addr}' (expected host:port)"
+            ))
+        })?;
+        let port: u16 = port_str.parse().map_err(|_| {
+            ProxyError::Configuration(format!("invalid port in primary address '{addr}'"))
+        })?;
+        let _writers = self.state.health_write.lock();
+        let mut cfg = (*self.state.live_config.load_full()).clone();
+        let mut found = false;
+        for n in &mut cfg.nodes {
+            if n.address() == addr {
+                n.role = crate::config::NodeRole::Primary;
+                n.enabled = true;
+                found = true;
+            } else if n.role == crate::config::NodeRole::Primary {
+                n.role = crate::config::NodeRole::Standby;
+            }
+        }
+        if !found {
+            let mut node = crate::config::NodeConfig::new(host, port);
+            node.role = crate::config::NodeRole::Primary;
+            node.weight = 100;
+            node.enabled = true;
+            cfg.nodes.push(node);
+        }
+        let mut next = (*self.state.health.load_full()).clone();
+        next.entry(addr.to_string()).or_insert_with(|| NodeHealth {
+            address: addr.to_string(),
+            healthy: true,
+            last_check: chrono::Utc::now(),
+            failure_count: 0,
+            success_count: cfg.health.success_threshold.max(1),
+            last_error: None,
+            latency_ms: 0.0,
+            replication_lag_bytes: Some(0),
+            lag_sampled_at: Some(chrono::Utc::now()),
+            primary_lsn: None,
+            replay_lsn: None,
+            replay_lag_ms: None,
+        });
+        ProxyServer::apply_node_overrides(&self.state.node_overrides, &mut next);
+        self.state.live_config.store(Arc::new(cfg));
+        self.state.health.store(Arc::new(next));
+        ProxyServer::publish_routing(&self.state);
+        Ok(())
+    }
 }

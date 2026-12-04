@@ -1484,6 +1484,9 @@ impl ProxyServer {
         if is_hdb {
             let key = String::from_utf8_lossy(name).into_owned();
             let val = String::from_utf8_lossy(value).into_owned();
+            if let Some(sh) = state.sharding.as_ref() {
+                sh.map.observe_parameter_status(node, &key, &val);
+            }
             let mut entry = state
                 .metrics
                 .policy
@@ -1502,6 +1505,10 @@ impl ProxyServer {
         }
         if name == b"server_version" {
             let version = String::from_utf8_lossy(value).into_owned();
+            if let Some(sh) = state.sharding.as_ref() {
+                sh.map
+                    .observe_parameter_status(node, "server_version", &version);
+            }
             let should_update = state
                 .metrics
                 .policy

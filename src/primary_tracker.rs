@@ -877,6 +877,203 @@ pub mod heliosdb_provider {
             self.inner.get_node(id)
         }
     }
+
+    /// HTTP `/ready` topology provider for HeliosDB endpoints
+    /// (`[topology] provider = "heliosdb"`, `heliosdb_endpoints`).
+    pub struct HeliosdbEndpointProvider {
+        endpoints: Vec<String>,
+        nodes: Vec<(Uuid, String)>,
+        client: reqwest::Client,
+        poll_interval: Duration,
+        current: parking_lot::RwLock<Option<TopologyNodeInfo>>,
+        confirmed_at: parking_lot::RwLock<Option<Instant>>,
+        members: parking_lot::RwLock<Vec<TopologyMember>>,
+        event_tx: broadcast::Sender<TopologyEvent>,
+    }
+
+    impl HeliosdbEndpointProvider {
+        pub fn new(
+            endpoints: Vec<String>,
+            nodes: Vec<(Uuid, String)>,
+            request_timeout: Duration,
+            poll_interval: Duration,
+        ) -> Self {
+            let (event_tx, _) = broadcast::channel(64);
+            let client = reqwest::Client::builder()
+                .timeout(request_timeout.max(Duration::from_millis(50)))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            Self {
+                endpoints,
+                nodes,
+                client,
+                poll_interval: poll_interval.max(Duration::from_millis(100)),
+                current: parking_lot::RwLock::new(None),
+                confirmed_at: parking_lot::RwLock::new(None),
+                members: parking_lot::RwLock::new(Vec::new()),
+                event_tx,
+            }
+        }
+
+        fn match_node(&self, ep: &str, v: &serde_json::Value) -> Option<(Uuid, String)> {
+            if let Some(addr) = v
+                .get("client_addr")
+                .or_else(|| v.get("address"))
+                .and_then(|s| s.as_str())
+            {
+                if let Some(found) = self.nodes.iter().find(|(_, a)| a == addr) {
+                    return Some(found.clone());
+                }
+            }
+            if let Some(host) = ep
+                .strip_prefix("http://")
+                .or_else(|| ep.strip_prefix("https://"))
+                .map(|s| s.split('/').next().unwrap_or(s))
+                .and_then(|hp| hp.rsplit_once(':').map(|(h, _)| h).or(Some(hp)))
+            {
+                let matches: Vec<_> = self
+                    .nodes
+                    .iter()
+                    .filter(|(_, a)| a.split(':').next() == Some(host))
+                    .collect();
+                if matches.len() == 1 {
+                    return Some(matches[0].clone());
+                }
+            }
+            self.nodes.first().cloned()
+        }
+
+        pub async fn poll_once(&self) {
+            let mut next_primary: Option<TopologyNodeInfo> = None;
+            let mut members = Vec::new();
+            let mut any_ok = false;
+
+            for ep in &self.endpoints {
+                let base = ep.trim_end_matches('/');
+                let resp = if base.ends_with("/ready") || base.ends_with("/health") {
+                    let Ok(r) = self.client.get(base).send().await else {
+                        continue;
+                    };
+                    if !r.status().is_success() {
+                        continue;
+                    }
+                    r
+                } else {
+                    let Ok(r) = self.client.get(format!("{base}/ready")).send().await else {
+                        continue;
+                    };
+                    if r.status().is_success() {
+                        r
+                    } else if r.status() == reqwest::StatusCode::NOT_FOUND {
+                        let Ok(hr) = self.client.get(format!("{base}/health")).send().await else {
+                            continue;
+                        };
+                        if !hr.status().is_success() {
+                            continue;
+                        }
+                        hr
+                    } else {
+                        continue;
+                    }
+                };
+                let Ok(v) = resp.json::<serde_json::Value>().await else {
+                    continue;
+                };
+                any_ok = true;
+                let role = v
+                    .get("role")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("standalone")
+                    .to_ascii_lowercase();
+                let status_ok = v.get("status").and_then(|s| s.as_str()).is_none_or(|s| {
+                    s.eq_ignore_ascii_case("ok") || s.eq_ignore_ascii_case("healthy")
+                });
+                let writable = v
+                    .get("writable")
+                    .and_then(|w| w.as_bool())
+                    .unwrap_or(status_ok);
+                let Some((node_id, client_addr)) = self.match_node(base, &v) else {
+                    continue;
+                };
+                let lag_bytes = v.get("lag_bytes").and_then(|l| l.as_u64());
+                let is_leader =
+                    matches!(role.as_str(), "primary" | "leader" | "standalone") && writable;
+                members.push(TopologyMember {
+                    name: v
+                        .get("node_id")
+                        .and_then(|n| n.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| client_addr.clone()),
+                    address: client_addr.clone(),
+                    role: role.clone(),
+                    state: if writable { "running" } else { "read_only" }.to_string(),
+                    lag_bytes,
+                });
+                if is_leader && next_primary.is_none() {
+                    next_primary = Some(TopologyNodeInfo {
+                        node_id,
+                        client_addr,
+                        is_healthy: true,
+                    });
+                }
+            }
+
+            if !any_ok {
+                return;
+            }
+            let now = Instant::now();
+            *self.confirmed_at.write() = next_primary.as_ref().map(|_| now);
+            *self.members.write() = members;
+            let old = self.current.read().as_ref().map(|n| n.node_id);
+            let new = next_primary.as_ref().map(|n| n.node_id);
+            *self.current.write() = next_primary;
+            if old != new {
+                if let Some(new_primary) = new {
+                    let _ = self.event_tx.send(TopologyEvent::PrimaryChanged {
+                        old_primary: old,
+                        new_primary,
+                    });
+                }
+            }
+        }
+
+        pub async fn start(&self) {
+            self.poll_once().await;
+            let mut interval = tokio::time::interval(self.poll_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                self.poll_once().await;
+            }
+        }
+    }
+
+    impl TopologyProvider for HeliosdbEndpointProvider {
+        fn subscribe(&self) -> broadcast::Receiver<TopologyEvent> {
+            self.event_tx.subscribe()
+        }
+
+        fn get_primary(&self) -> Option<TopologyNodeInfo> {
+            self.current.read().clone()
+        }
+
+        fn get_node(&self, id: Uuid) -> Option<TopologyNodeInfo> {
+            let n = self.nodes.iter().find(|(nid, _)| *nid == id)?;
+            Some(TopologyNodeInfo {
+                node_id: n.0,
+                client_addr: n.1.clone(),
+                is_healthy: true,
+            })
+        }
+
+        fn confirmed_at(&self) -> Option<Instant> {
+            *self.confirmed_at.read()
+        }
+
+        fn members(&self) -> Vec<TopologyMember> {
+            self.members.read().clone()
+        }
+    }
 }
 
 // ── Primary info & events ───────────────────────────────────────────
@@ -2047,5 +2244,130 @@ mod tests {
         primary_status.store(200, Ordering::Relaxed);
         p.poll().await;
         assert_eq!(p.get_primary().map(|n| n.node_id), Some(a_id));
+    }
+
+    #[cfg(feature = "heliosdb-topology")]
+    #[tokio::test]
+    async fn heliosdb_endpoint_provider_tracks_primary_and_standby() {
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mode = Arc::new(AtomicU64::new(1));
+        let mode_srv = mode.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let (role, writable, epoch) = match mode_srv.load(Ordering::Relaxed) {
+                    1 => ("primary", true, 7_u64),
+                    _ => ("standby", false, 8_u64),
+                };
+                let body = serde_json::json!({
+                    "role": role,
+                    "writable": writable,
+                    "authority_epoch": epoch,
+                    "client_addr": "127.0.0.1:15433",
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let a_id = Uuid::new_v4();
+        let provider = super::heliosdb_provider::HeliosdbEndpointProvider::new(
+            vec![format!("http://{addr}")],
+            vec![(a_id, "127.0.0.1:15433".into())],
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+        );
+        provider.poll_once().await;
+        assert_eq!(provider.get_primary().map(|n| n.node_id), Some(a_id));
+        assert_eq!(provider.members().len(), 1);
+        assert_eq!(provider.members()[0].state, "running");
+
+        mode.store(2, Ordering::Relaxed);
+        provider.poll_once().await;
+        assert!(provider.get_primary().is_none());
+        assert_eq!(provider.members()[0].role, "standby");
+    }
+
+    #[cfg(feature = "heliosdb-topology")]
+    #[tokio::test]
+    async fn heliosdb_endpoint_provider_falls_back_to_health_only_on_404() {
+        use std::sync::atomic::{AtomicU16, AtomicUsize};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ready_code = Arc::new(AtomicU16::new(404));
+        let ready_code_srv = ready_code.clone();
+        let health_hits = Arc::new(AtomicUsize::new(0));
+        let health_hits_srv = health_hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_line = std::str::from_utf8(&buf[..n])
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("");
+                let resp = if req_line.contains("GET /health ") {
+                    health_hits_srv.fetch_add(1, Ordering::Relaxed);
+                    let body = r#"{"status":"ok"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let code = ready_code_srv.load(Ordering::Relaxed);
+                    let status = if code == 404 {
+                        "404 Not Found"
+                    } else {
+                        "503 Service Unavailable"
+                    };
+                    format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let a_id = Uuid::new_v4();
+        let provider = super::heliosdb_provider::HeliosdbEndpointProvider::new(
+            vec![format!("http://{addr}")],
+            vec![(a_id, "127.0.0.1:15434".into())],
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+        );
+        provider.poll_once().await;
+        assert_eq!(health_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(provider.get_primary().map(|n| n.node_id), Some(a_id));
+        assert_eq!(provider.members().len(), 1);
+        assert_eq!(provider.members()[0].role, "standalone");
+        assert_eq!(provider.members()[0].state, "running");
+
+        // `/ready` 503 must NOT fall back to `/health` (preserves HA fencing).
+        ready_code.store(503, Ordering::Relaxed);
+        let provider_503 = super::heliosdb_provider::HeliosdbEndpointProvider::new(
+            vec![format!("http://{addr}")],
+            vec![(a_id, "127.0.0.1:15434".into())],
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+        );
+        provider_503.poll_once().await;
+        assert_eq!(health_hits.load(Ordering::Relaxed), 1);
+        assert!(provider_503.get_primary().is_none());
     }
 }
