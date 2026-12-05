@@ -299,12 +299,48 @@ async fn live_multi_proxy_shard_cli_apply_advisor_what_if_and_handover() {
 #[tokio::test]
 #[ignore = "requires live PostgreSQL backend"]
 async fn live_postgres_shard_discover_and_init_from_db() {
+    use heliosdb_proxy::backend::{BackendClient, BackendConfig, TlsMode};
+
+    if std::env::var("HELIOS_TEST_BACKEND")
+        .map(|v| v.eq_ignore_ascii_case("nano"))
+        .unwrap_or(false)
+    {
+        eprintln!(
+            "[shard_cli] skipped on Nano: pg_catalog shard discovery targets PostgreSQL catalogs"
+        );
+        return;
+    }
+
     let host = std::env::var("HELIOS_TEST_PG_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port = std::env::var("HELIOS_TEST_PG_PORT").unwrap_or_else(|_| "25433".into());
+    let port_str = std::env::var("HELIOS_TEST_PG_PORT").unwrap_or_else(|_| "25433".into());
+    let port_num: u16 = port_str.parse().unwrap_or(25433);
     let user = std::env::var("HELIOS_TEST_PG_USER").unwrap_or_else(|_| "bench".into());
     let pass = std::env::var("HELIOS_TEST_PG_PASSWORD").unwrap_or_else(|_| "benchpass".into());
     let db = std::env::var("HELIOS_TEST_PG_DB").unwrap_or_else(|_| "benchdb".into());
-    let url = format!("postgres://{user}:{pass}@{host}:{port}/{db}?sslmode=disable");
+    let url = format!("postgres://{user}:{pass}@{host}:{port_str}/{db}?sslmode=disable");
+
+    // Ensure at least one user table exists (CI PostgreSQL starts with an empty database).
+    let mut setup_client = BackendClient::connect(&BackendConfig {
+        host: host.clone(),
+        port: port_num,
+        user: user.clone(),
+        password: Some(pass.clone()),
+        database: Some(db.clone()),
+        application_name: Some("shard-cli-test".into()),
+        tls_mode: TlsMode::Disable,
+        connect_timeout: Duration::from_secs(5),
+        query_timeout: Duration::from_secs(5),
+        tls_config: heliosdb_proxy::backend::tls::default_client_config(),
+    })
+    .await
+    .expect("connect to PostgreSQL for shard_cli test setup");
+    setup_client
+        .simple_query(
+            "CREATE TABLE IF NOT EXISTS _shard_cli_probe \
+             (id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, payload TEXT)",
+        )
+        .await
+        .expect("create _shard_cli_probe");
 
     let (code, disc_out) = shard_cli::execute(&cli_args(
         None,
@@ -328,7 +364,7 @@ async fn live_postgres_shard_discover_and_init_from_db() {
     let (code, init_out) = shard_cli::execute(&cli_args(
         None,
         ShardAction::Init(InitArgs {
-            nodes: vec![format!("{host}:{port}"), "127.0.0.1:25434".into()],
+            nodes: vec![format!("{host}:{port_str}"), "127.0.0.1:25434".into()],
             tables: vec![],
             reference: vec![],
             local: vec![],
@@ -349,6 +385,9 @@ async fn live_postgres_shard_discover_and_init_from_db() {
         }),
     ))
     .await;
+    let _ = setup_client
+        .simple_query("DROP TABLE IF EXISTS _shard_cli_probe")
+        .await;
     assert_eq!(code, 0, "{init_out}");
     let loaded = ProxyConfig::from_file(&cfg_path.to_string_lossy()).unwrap();
     assert!(loaded.ignored_keys.is_empty());
