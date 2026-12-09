@@ -23,6 +23,7 @@ mod fleet_cluster_cli;
 mod ha_fault_drills;
 mod shard_cli;
 mod sharding_e2e;
+mod top_cli;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers kept from the original file

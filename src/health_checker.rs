@@ -19,6 +19,29 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch, RwLock};
 use tokio::task::{JoinHandle, JoinSet};
 
+/// Resolve `[health] check_query` against backend `ParameterStatus` values:
+/// when set to `"auto"` (ASCII case-insensitive), HeliosDB backends reporting
+/// `"HeliosDB"` in `server_version` run `SELECT heliosdb_require_ready()` so fenced
+/// primaries and unready standbys (`55000`) fail the readiness check cleanly,
+/// while standard PostgreSQL backends run `SELECT 1`.
+pub(crate) fn effective_health_query<'a>(
+    configured: &'a str,
+    server_parameters: &HashMap<String, String>,
+) -> &'a str {
+    if configured.trim().eq_ignore_ascii_case("auto") {
+        let is_helios = server_parameters
+            .get("server_version")
+            .is_some_and(|v| crate::protocol::contains_ci(v, "heliosdb"));
+        if is_helios {
+            "SELECT heliosdb_require_ready()"
+        } else {
+            "SELECT 1"
+        }
+    } else {
+        configured
+    }
+}
+
 /// Health checker configuration
 #[derive(Debug, Clone)]
 pub struct HealthConfig {
@@ -551,8 +574,10 @@ impl HealthChecker {
             let mut client = BackendClient::connect(&cfg)
                 .await
                 .map_err(|e| format!("connect: {}", e))?;
+            let probe_query =
+                effective_health_query(&config.check_query, &client.server_parameters);
             let _scalar = client
-                .query_scalar(&config.check_query)
+                .query_scalar(probe_query)
                 .await
                 .map_err(|e| format!("query: {}", e))?;
             client.close().await;

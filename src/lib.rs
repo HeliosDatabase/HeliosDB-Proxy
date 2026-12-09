@@ -109,6 +109,7 @@ pub mod switchover_buffer;
 pub mod tenant_slots;
 #[cfg(test)]
 pub(crate) mod test_tmp;
+pub mod top;
 pub mod x509_leaf;
 
 // ── Connection pooling modes (Session/Transaction/Statement) ─────────

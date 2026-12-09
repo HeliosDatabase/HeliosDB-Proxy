@@ -29,11 +29,15 @@ use tokio::sync::{broadcast, RwLock};
 /// serving or asset bundling. Served at `GET /` and `GET /ui`.
 const ADMIN_UI_HTML: &str = include_str!("admin_ui.html");
 
+/// On-demand underlying database vitals collector (`GET /api/db/vitals`).
+pub mod db_vitals;
 /// Policy endpoints (`/api/rate_limit`, `/api/circuit`, `/api/analytics/*`) and
 /// their Prometheus series.
 mod policies;
 /// `GET /api/stats` (schema_version 1) for external pollers.
 mod stats;
+/// Live hot-tuning endpoints (`GET/POST /api/admin/tune`, `POST /api/admin/tune/undo`).
+pub mod tune;
 
 /// Admin API server
 /// Constant-time string comparison (admin token check).
@@ -79,6 +83,18 @@ pub type DrainControlFn = Arc<dyn Fn(bool) + Send + Sync>;
 /// Live reload callback wired from `ProxyServer` (`POST /api/admin/reload`).
 pub type ReloadControlFn = Arc<
     dyn Fn() -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = std::result::Result<(bool, String), String>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+/// Live hot-tune callback wired from `ProxyServer` (`POST /api/admin/tune`).
+pub type TuneControlFn = Arc<
+    dyn Fn(
+            ProxyConfig,
+        ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<Output = std::result::Result<(bool, String), String>>
                     + Send,
@@ -228,6 +244,14 @@ pub struct AdminState {
     pub drain_control: RwLock<Option<DrainControlFn>>,
     /// Callback running disk config reload (`POST /api/admin/reload`).
     pub reload_control: RwLock<Option<ReloadControlFn>>,
+    /// Callback applying live in-memory config patches (`POST /api/admin/tune`).
+    pub tune_control: RwLock<Option<TuneControlFn>>,
+    /// Config file path attached when daemon started with `-c/--config`.
+    pub config_path: RwLock<Option<std::path::PathBuf>>,
+    /// Single-flight TTL cache for `GET /api/db/vitals`.
+    pub db_vitals_cache: db_vitals::DbVitalsCache,
+    /// Bounded undo stack for live `POST /api/admin/tune` patches.
+    pub tune_history: tune::TuneHistory,
     /// When this state was created (daemon startup): `/api/stats`
     /// `uptime_secs`.
     started_at: std::time::Instant,
@@ -1245,6 +1269,12 @@ impl AdminServer {
             ("POST", "/api/admin/drain") => Self::handle_admin_drain(true, state).await,
             ("POST", "/api/admin/undrain") => Self::handle_admin_drain(false, state).await,
             ("POST", "/api/admin/reload") => Self::handle_admin_reload(state).await,
+            ("GET", "/api/admin/tune") => Ok(tune::handle_tune_get(state).await),
+            ("POST", "/api/admin/tune") => Ok(tune::handle_tune_post(body, state).await),
+            ("POST", "/api/admin/tune/undo") => Ok(tune::handle_tune_undo(state).await),
+            ("GET", p) if p == "/api/db/vitals" || p.starts_with("/api/db/vitals?") => {
+                Ok(state.db_vitals_cache.get_or_refresh(state).await)
+            }
 
             // Intelligent sharding (`PX-W09` `S1`–`S5`).
             ("GET", "/api/sharding/status") => Self::handle_sharding_status(state).await,
@@ -4828,8 +4858,26 @@ impl AdminServer {
             return Ok((200, serde_json::json!({ "enabled": false })));
         };
         let mut status = sh.map.status_json();
+        let snap = sh.map.snapshot();
+        let backend_engine = if snap.shards.is_empty() {
+            "postgresql"
+        } else if snap.shards.iter().all(|s| s.is_nano) {
+            "heliosdb-nano"
+        } else if snap.shards.iter().any(|s| s.is_nano) {
+            "mixed"
+        } else {
+            "postgresql"
+        };
         if let Some(obj) = status.as_object_mut() {
             obj.insert("enabled".to_string(), serde_json::json!(true));
+            obj.insert(
+                "backend_engine".to_string(),
+                serde_json::json!(backend_engine),
+            );
+            obj.insert(
+                "two_phase_commit_mode".to_string(),
+                serde_json::json!(sh.effective_two_phase_label()),
+            );
             obj.insert(
                 "in_doubt_2pc".to_string(),
                 serde_json::json!(sh.two_phase.in_doubt_count()),
@@ -4841,6 +4889,18 @@ impl AdminServer {
             obj.insert(
                 "fanout_queries_total".to_string(),
                 serde_json::json!(sh.metrics.fanout_queries_total.load(Ordering::Relaxed)),
+            );
+            obj.insert(
+                "replica_reads_total".to_string(),
+                serde_json::json!(sh.metrics.replica_reads_total.load(Ordering::Relaxed)),
+            );
+            obj.insert(
+                "hd001_retries_total".to_string(),
+                serde_json::json!(sh.metrics.hd001_retries_total.load(Ordering::Relaxed)),
+            );
+            obj.insert(
+                "handover_holds_total".to_string(),
+                serde_json::json!(sh.metrics.handover_holds_total.load(Ordering::Relaxed)),
             );
         }
         Ok((200, status))
@@ -5938,6 +5998,10 @@ impl AdminState {
             sharding: RwLock::new(None),
             drain_control: RwLock::new(None),
             reload_control: RwLock::new(None),
+            tune_control: RwLock::new(None),
+            config_path: RwLock::new(None),
+            db_vitals_cache: db_vitals::DbVitalsCache::new(),
+            tune_history: tune::TuneHistory::new(),
             started_at: std::time::Instant::now(),
         }
     }
@@ -5960,6 +6024,16 @@ impl AdminState {
     /// Attach the config reload callback (`POST /api/admin/reload`).
     pub async fn with_reload_control(&self, cb: ReloadControlFn) {
         *self.reload_control.write().await = Some(cb);
+    }
+
+    /// Attach the live hot-tune callback (`POST /api/admin/tune`).
+    pub async fn with_tune_control(&self, cb: TuneControlFn) {
+        *self.tune_control.write().await = Some(cb);
+    }
+
+    /// Attach the config file path for optional `persist = true` live tuning.
+    pub async fn with_config_path(&self, path: Option<std::path::PathBuf>) {
+        *self.config_path.write().await = path;
     }
 
     /// Set the admin Bearer token (wired by the server at startup).

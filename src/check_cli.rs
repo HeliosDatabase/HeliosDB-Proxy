@@ -220,8 +220,30 @@ pub fn run_check_at(opts: &CheckOptions, now_epoch: i64) -> CheckReport {
     // 7. `[plugins]` directory artefacts (`.tar.gz`, `.wasm`) and Ed25519 `trust_root` signatures.
     check_plugins(&config, &mut report);
 
+    // 8. `[sharding]` 2PC compatibility diagnostics.
+    check_sharding(&config, effective_strict, &mut report);
+
     report.valid = report.errors.is_empty();
     report
+}
+
+fn check_sharding(config: &ProxyConfig, strict: bool, report: &mut CheckReport) {
+    if !config.sharding.enabled {
+        return;
+    }
+    if config.sharding.resolved_two_phase_mode() == crate::config::TwoPhaseCommitMode::On
+        && config.sharding.two_phase_journal_dir.is_none()
+    {
+        let msg = "sharding.two_phase_commit_mode = \"on\" without sharding.two_phase_journal_dir: \
+                   multi-shard PREPARE TRANSACTION requires backend 2PC support (use \"auto\" for HeliosDB-Nano) \
+                   and a persistent journal directory for crash recovery"
+            .to_string();
+        if strict {
+            report.error("sharding", msg);
+        } else {
+            report.warn("sharding", msg);
+        }
+    }
 }
 
 fn check_hba(config: &ProxyConfig, report: &mut CheckReport) {

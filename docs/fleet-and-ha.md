@@ -46,3 +46,31 @@ When `[lag_routing] causal_lsn = true` and `causal_token_secret` (or `[fleet] se
 - `GET /api/upgrade` / `GET /api/upgrade/{id}` — inspect progress across `Prepare`, `Catchup`, `Drain`, `Cutover`, `Retire`, `Validate`, `Done`.
 - `POST /api/upgrade/{id}/tick` — drive the next deterministic phase transition (arms `SwitchoverBuffer` during `Drain`/`Cutover`, syncs sequences & disables subscription for `logical_subscriber`, and verifies live row counts).
 - `POST /api/upgrade/{id}/cancel` — abort safely and fail or drain buffered requests.
+
+## Live Terminal Monitor & Hot Control Plane (`heliosdb-proxy top`)
+
+Monitor a single instance or a fleet of HeliosProxy nodes plus underlying database engine vitals in real time:
+
+```bash
+# Single proxy + automatic DB vitals (/api/db/vitals)
+heliosdb-proxy top --admin http://127.0.0.1:9090 --token "$HELIOS_ADMIN_TOKEN"
+
+# Multi-proxy cluster + optional direct PostgreSQL probe
+heliosdb-proxy top \
+  --endpoints http://p1:9090,http://p2:9090,http://p3:9090 \
+  --db-url postgres://monitor:secret@10.0.1.10:5432/postgres
+
+# Headless snapshot / CI output (7-bit ASCII or JSON)
+heliosdb-proxy top --endpoints http://127.0.0.1:9090 --once --ascii
+heliosdb-proxy top --endpoints http://127.0.0.1:9090 --once --json
+```
+
+### Interactive Controls
+- **`F1`–`F6` / `1`–`6` (or mouse click):** Switch views (`Topology`, `Cluster/Shards`, `Sessions&Locks`, `SlowSQL`, `Cache`, `Pools&HA`).
+- **`Tab` / `←` / `→`:** Cycle focus across `[ALL FLEET]` or individual cluster proxies.
+- **`Space` / `[` / `]` / `{` / `}` / `L`:** Pause and scrub backward/forward through the 15-minute in-memory DVR ring buffer.
+- **`t`:** Open the **Live Hot Control Plane** modal:
+  - **`Enter`:** Apply changes **ephemerally in RAM** (`POST /api/admin/tune` with `persist: false`).
+  - **`Ctrl+S`:** Apply live AND atomically **persist** touched keys to `proxy.toml` (`persist: true`, keeping secrets & `${VAR}` intact).
+  - **`u`:** Revert the last patch via `POST /api/admin/tune/undo`.
+  - **`s`:** Toggle target scope (`[Focused Proxy]` vs `[Entire Fleet]`).

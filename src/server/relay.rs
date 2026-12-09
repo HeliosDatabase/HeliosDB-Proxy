@@ -2027,11 +2027,24 @@ impl ProxyServer {
         }
 
         let sharded_forced = if state.sharding.is_some() && starts_cycle {
-            match Self::handle_sharded_extended(client, &ext, registry, session, state, config)
-                .await?
+            match Self::handle_sharded_extended(
+                client,
+                conns,
+                current_node,
+                &ext,
+                registry,
+                session,
+                state,
+                config,
+            )
+            .await?
             {
                 super::sharding_relay::ShardedExtOutcome::Handled(res) => return Ok(res),
-                super::sharding_relay::ShardedExtOutcome::ForceTarget(addr) => Some(addr),
+                super::sharding_relay::ShardedExtOutcome::ForceTarget {
+                    addr,
+                    offloaded,
+                    fallback_primary,
+                } => Some((addr, offloaded, fallback_primary)),
                 super::sharding_relay::ShardedExtOutcome::NotApplicable => None,
             }
         } else {
@@ -2215,8 +2228,10 @@ impl ProxyServer {
                 return Ok((None, reply.len() as u64));
             }
         }
-        let (mut target, mut offloaded) = if let Some(addr) = sharded_forced {
-            (addr, false)
+        let mut sharded_fallback_primary: Option<String> = None;
+        let (mut target, mut offloaded) = if let Some((addr, sh_offloaded, fb)) = sharded_forced {
+            sharded_fallback_primary = fb;
+            (addr, sh_offloaded)
         } else {
             match routed {
                 Some((stmt_route, _, _)) => {
@@ -2399,20 +2414,24 @@ impl ProxyServer {
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 return Err(e);
             }
-            // The standby cannot take this session: the home serves the batch.
+            // The standby cannot take this session: the home (or owning shard primary) serves the batch.
             Self::offload_refused(state, session, &target, &e).await;
             offloaded = false;
-            target = Self::choose_target_node(
-                false,
-                None,
-                current_node,
-                ReadRoute::Home,
-                session,
-                state,
-                config,
-            )
-            .await?
-            .0;
+            target = if let Some(primary) = sharded_fallback_primary.take() {
+                primary
+            } else {
+                Self::choose_target_node(
+                    false,
+                    None,
+                    current_node,
+                    ReadRoute::Home,
+                    session,
+                    state,
+                    config,
+                )
+                .await?
+                .0
+            };
             if let Err(e) = Self::ensure_conn(conns, &target, session, config, state).await {
                 Self::record_backend_failure(state, &target, &e.to_string());
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
@@ -2433,17 +2452,21 @@ impl ProxyServer {
         if (offloaded || stale_mirror)
             && !Self::mirror_read_gucs(client, conns, &target, reads, session, state, config).await
         {
-            target = Self::choose_target_node(
-                false,
-                None,
-                current_node,
-                ReadRoute::Home,
-                session,
-                state,
-                config,
-            )
-            .await?
-            .0;
+            target = if let Some(primary) = sharded_fallback_primary.take() {
+                primary
+            } else {
+                Self::choose_target_node(
+                    false,
+                    None,
+                    current_node,
+                    ReadRoute::Home,
+                    session,
+                    state,
+                    config,
+                )
+                .await?
+                .0
+            };
             if let Err(e) = Self::ensure_conn(conns, &target, session, config, state).await {
                 Self::record_backend_failure(state, &target, &e.to_string());
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);

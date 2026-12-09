@@ -1,0 +1,324 @@
+name: helios-top-arena
+
+networks:
+  arena-net:
+    name: helios-top-arena
+    driver: bridge
+
+volumes:
+  nano_shard_0_data:
+  nano_shard_1_data:
+  nano_shard_2_data:
+  pg_primary_data:
+  pg_replica_1_data:
+  pg_replica_2_data:
+  citus_coord_data:
+  citus_worker_1_data:
+  citus_worker_2_data:
+
+services:
+  # =========================================================================
+  # CLUSTER 1: Sharded HeliosDB-Nano 5.0 (3 Shards, 16,384 hdb_slot_v1 slots)
+  # =========================================================================
+  nano-shard-0:
+    image: helios-top-arena-runtime:local
+    container_name: arena-nano-shard-0
+    hostname: nano-shard-0
+    init: true
+    networks: [arena-net]
+    environment:
+      CLUSTER_ID: "00000000-0000-4000-8000-000000000001"
+      SHARD_ID: "shard-0"
+      OWNED_RANGE: "0-5461"
+      NANO_PROFILE: "${NANO_PROFILE:-default}"
+      NANO_STATEMENT_OFFLOAD: "${NANO_STATEMENT_OFFLOAD:-}"
+    volumes:
+      - nano_shard_0_data:/var/lib/helios
+      - ./scripts/nano-shard-entrypoint.sh:/entrypoint.sh:ro
+    entrypoint: ["/bin/bash", "/entrypoint.sh"]
+    healthcheck:
+      test: ["CMD", "heliosdb-nano", "shard", "identity", "--data-dir", "/var/lib/helios/data"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    restart: unless-stopped
+
+  nano-shard-1:
+    image: helios-top-arena-runtime:local
+    container_name: arena-nano-shard-1
+    hostname: nano-shard-1
+    init: true
+    networks: [arena-net]
+    environment:
+      CLUSTER_ID: "00000000-0000-4000-8000-000000000001"
+      SHARD_ID: "shard-1"
+      OWNED_RANGE: "5462-10922"
+      NANO_PROFILE: "${NANO_PROFILE:-default}"
+      NANO_STATEMENT_OFFLOAD: "${NANO_STATEMENT_OFFLOAD:-}"
+    volumes:
+      - nano_shard_1_data:/var/lib/helios
+      - ./scripts/nano-shard-entrypoint.sh:/entrypoint.sh:ro
+    entrypoint: ["/bin/bash", "/entrypoint.sh"]
+    healthcheck:
+      test: ["CMD", "heliosdb-nano", "shard", "identity", "--data-dir", "/var/lib/helios/data"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    restart: unless-stopped
+
+  nano-shard-2:
+    image: helios-top-arena-runtime:local
+    container_name: arena-nano-shard-2
+    hostname: nano-shard-2
+    init: true
+    networks: [arena-net]
+    environment:
+      CLUSTER_ID: "00000000-0000-4000-8000-000000000001"
+      SHARD_ID: "shard-2"
+      OWNED_RANGE: "10923-16383"
+      NANO_PROFILE: "${NANO_PROFILE:-default}"
+      NANO_STATEMENT_OFFLOAD: "${NANO_STATEMENT_OFFLOAD:-}"
+    volumes:
+      - nano_shard_2_data:/var/lib/helios
+      - ./scripts/nano-shard-entrypoint.sh:/entrypoint.sh:ro
+    entrypoint: ["/bin/bash", "/entrypoint.sh"]
+    healthcheck:
+      test: ["CMD", "heliosdb-nano", "shard", "identity", "--data-dir", "/var/lib/helios/data"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    restart: unless-stopped
+
+  nano-proxy:
+    image: helios-top-arena-runtime:local
+    container_name: arena-nano-proxy
+    hostname: nano-proxy
+    networks: [arena-net]
+    ports:
+      - "127.0.0.1:16432:5432"
+      - "127.0.0.1:19090:9090"
+    depends_on: [nano-shard-0, nano-shard-1, nano-shard-2]
+    volumes:
+      - ./configs/nano-proxy.toml:/etc/helios-ro/proxy.toml:ro
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        cp /etc/helios-ro/proxy.toml /etc/helios/proxy.toml
+        chmod 0600 /etc/helios/proxy.toml
+        exec /usr/local/bin/heliosdb-proxy --config /etc/helios/proxy.toml --log-level info
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/health/live >/dev/null"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    restart: unless-stopped
+
+  # =========================================================================
+  # CLUSTER 2: PostgreSQL 18.4 HA Cluster (Primary + 2 Streaming Replicas)
+  # =========================================================================
+  pg-primary:
+    image: postgres:18.4-bookworm
+    container_name: arena-pg-primary
+    hostname: pg-primary
+    networks: [arena-net]
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app_demo_pw
+      POSTGRES_DB: arenadb
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - hot_standby=on
+      - -c
+      - max_connections=256
+      - -c
+      - listen_addresses=*
+    volumes:
+      - pg_primary_data:/var/lib/postgresql
+      - ./scripts/pg-primary-init.sh:/docker-entrypoint-initdb.d/01-rep.sh:ro
+    restart: unless-stopped
+
+  pg-replica-1:
+    image: postgres:18.4-bookworm
+    container_name: arena-pg-replica-1
+    hostname: pg-replica-1
+    user: postgres
+    networks: [arena-net]
+    depends_on: [pg-primary]
+    environment:
+      REPLICA_NAME: pg-replica-1
+      PGPASSWORD: app_demo_pw
+    volumes:
+      - pg_replica_1_data:/var/lib/postgresql
+      - ./scripts/pg-replica-entrypoint.sh:/replica-entrypoint.sh:ro
+    entrypoint: ["/bin/bash", "/replica-entrypoint.sh"]
+    restart: unless-stopped
+
+  pg-replica-2:
+    image: postgres:18.4-bookworm
+    container_name: arena-pg-replica-2
+    hostname: pg-replica-2
+    user: postgres
+    networks: [arena-net]
+    depends_on: [pg-primary]
+    environment:
+      REPLICA_NAME: pg-replica-2
+      PGPASSWORD: app_demo_pw
+    volumes:
+      - pg_replica_2_data:/var/lib/postgresql
+      - ./scripts/pg-replica-entrypoint.sh:/replica-entrypoint.sh:ro
+    entrypoint: ["/bin/bash", "/replica-entrypoint.sh"]
+    restart: unless-stopped
+
+  pg-proxy:
+    image: helios-top-arena-runtime:local
+    container_name: arena-pg-proxy
+    hostname: pg-proxy
+    networks: [arena-net]
+    ports:
+      - "127.0.0.1:27432:5432"
+      - "127.0.0.1:29190:9090"
+    depends_on: [pg-primary, pg-replica-1, pg-replica-2]
+    volumes:
+      - ./configs/pg-proxy.toml:/etc/helios-ro/proxy.toml:ro
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        cp /etc/helios-ro/proxy.toml /etc/helios/proxy.toml
+        chmod 0600 /etc/helios/proxy.toml
+        exec /usr/local/bin/heliosdb-proxy --config /etc/helios/proxy.toml --log-level info
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/health/live >/dev/null"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    restart: unless-stopped
+
+  # =========================================================================
+  # CLUSTER 3: Citus 13 Sharded Database Cluster (Coordinator + 2 Workers)
+  # =========================================================================
+  citus-coord:
+    image: citusdata/citus:13.0.1
+    container_name: arena-citus-coord
+    hostname: citus-coord
+    networks: [arena-net]
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app_demo_pw
+      POSTGRES_DB: arenadb
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command:
+      - postgres
+      - -c
+      - max_connections=256
+      - -c
+      - listen_addresses=*
+    volumes:
+      - citus_coord_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  citus-worker-1:
+    image: citusdata/citus:13.0.1
+    container_name: arena-citus-worker-1
+    hostname: citus-worker-1
+    networks: [arena-net]
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app_demo_pw
+      POSTGRES_DB: arenadb
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command:
+      - postgres
+      - -c
+      - max_connections=256
+      - -c
+      - listen_addresses=*
+    volumes:
+      - citus_worker_1_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  citus-worker-2:
+    image: citusdata/citus:13.0.1
+    container_name: arena-citus-worker-2
+    hostname: citus-worker-2
+    networks: [arena-net]
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app_demo_pw
+      POSTGRES_DB: arenadb
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command:
+      - postgres
+      - -c
+      - max_connections=256
+      - -c
+      - listen_addresses=*
+    volumes:
+      - citus_worker_2_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  citus-proxy:
+    image: helios-top-arena-runtime:local
+    container_name: arena-citus-proxy
+    hostname: citus-proxy
+    networks: [arena-net]
+    ports:
+      - "127.0.0.1:37432:5432"
+      - "127.0.0.1:39190:9090"
+    depends_on: [citus-coord, citus-worker-1, citus-worker-2]
+    volumes:
+      - ./configs/citus-proxy.toml:/etc/helios-ro/proxy.toml:ro
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        cp /etc/helios-ro/proxy.toml /etc/helios/proxy.toml
+        chmod 0600 /etc/helios/proxy.toml
+        exec /usr/local/bin/heliosdb-proxy --config /etc/helios/proxy.toml --log-level info
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/health/live >/dev/null"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+    restart: unless-stopped
+
+  # =========================================================================
+  # CONTROL PLANE & IDENTICAL WORKLOAD RUNNER CONTAINERS (zero host leakage)
+  # =========================================================================
+  top-console:
+    image: helios-top-arena-runtime:local
+    container_name: arena-top-console
+    hostname: top-console
+    networks: [arena-net]
+    environment:
+      HELIOS_ADMIN_TOKEN: arena-demo-token
+      TERM: xterm-256color
+    entrypoint: ["/bin/bash", "-c", "trap 'exit 0' TERM INT; sleep infinity & wait $!"]
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
+  workload-runner:
+    image: postgres:18.4-bookworm
+    container_name: arena-workload-runner
+    hostname: workload-runner
+    networks: [arena-net]
+    environment:
+      PGPASSWORD: app_demo_pw
+    volumes:
+      - ./sql/workload.sql:/arena/workload.sql:ro
+      - ./scripts/bootstrap-clusters.sh:/arena/bootstrap-clusters.sh:ro
+      - ./scripts/reset-clusters.sh:/arena/reset-clusters.sh:ro
+    entrypoint: ["/bin/bash", "-c", "trap 'exit 0' TERM INT; sleep infinity & wait $!"]
+    healthcheck:
+      disable: true
+    restart: unless-stopped

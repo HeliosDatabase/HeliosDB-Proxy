@@ -1,0 +1,82 @@
+# Cluster 3: Citus 13 Distributed Database (1 Coordinator + 2 Workers) + HeliosProxy
+listen_address = "0.0.0.0:5432"
+admin_address = "0.0.0.0:9090"
+admin_token = "arena-demo-token"
+tr_enabled = false
+tr_mode = "none"
+write_timeout_secs = 15
+
+[fleet]
+enabled = true
+node_id = "citus-proxy"
+secret = "arena-fleet-hmac-secret"
+
+[pool]
+min_connections = 0
+max_connections = 128
+acquire_timeout_secs = 5
+test_on_acquire = true
+
+[pool_mode]
+mode = "transaction"
+max_pool_size = 64
+prepared_statement_mode = "track"
+
+[load_balancer]
+read_strategy = "round_robin"
+read_write_split = false
+
+[tls]
+backend_tls_mode = "disable"
+
+[topology]
+provider = "postgres"
+poll_interval_secs = 2
+lease_timeout_secs = 10
+user = "app"
+password = "app_demo_pw"
+database = "arenadb"
+
+[health]
+check_interval_secs = 2
+check_timeout_secs = 1
+failure_threshold = 2
+success_threshold = 1
+check_query = "SELECT 1"
+user = "app"
+password = "app_demo_pw"
+database = "arenadb"
+
+[admin.db_vitals]
+enabled = true
+cache_ttl_ms = 800
+query_timeout_ms = 1200
+user = "app"
+password = "app_demo_pw"
+database = "arenadb"
+
+[cache]
+enabled = true
+trust_backend_read_effects = true
+proof_ttl_ms = 2000
+single_flight = true
+extended_protocol = "on"
+ttl_secs = 15
+l1_max_bytes = 33554432
+l2_max_bytes = 67108864
+heatmap_enabled = true
+heatmap_min_samples = 10
+
+[analytics]
+enabled = true
+slow_query_ms = 5
+expose_query_text = true
+max_fingerprints = 5000
+
+[[nodes]]
+name = "citus-coord"
+host = "citus-coord"
+port = 5432
+role = "primary"
+weight = 100
+enabled = true

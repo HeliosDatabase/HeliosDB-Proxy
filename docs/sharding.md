@@ -24,6 +24,7 @@ partial_results = "fail"           # fail | warn (NoticeResponse 01000)
 max_merge_memory_bytes = 67108864  # SQLSTATE 53200 cap for scatter-gather buffers
 max_scatter_wait_ms = 5000
 two_phase_commit = true
+two_phase_commit_mode = "auto"     # auto (2PC on PG, 1PC on Nano) | off | on (strict)
 # two_phase_journal_dir = "/var/lib/heliosproxy/2pc"
 epoch_pinning = false
 reference_broadcast_guc = true
@@ -31,6 +32,7 @@ reference_broadcast_guc = true
 [[sharding.shards]]
 id = "s0"
 primary = "127.0.0.1:5432"
+# replicas = ["127.0.0.1:5442"]     # Optional per-shard standbys when [load_balancer] read_write_split = true
 slot_ranges = [[0, 8191]]
 
 [[sharding.shards]]
@@ -61,8 +63,9 @@ class = "reference"
 
 - **Scatter-Gather Merge**: Parallel `JoinSet` reads across shards merge `ORDER BY`, `LIMIT` + `OFFSET`, `DISTINCT`, `GROUP BY`, `HAVING`, `COUNT`, `SUM`, `MIN`, `MAX`, `BOOL_AND`/`BOOL_OR`, `STRING_AGG`, `ARRAY_AGG`, and rewrites `AVG(x)` into partial `(SUM, COUNT)` pairs to guarantee exact global averages. Exceeding `max_merge_memory_bytes` fails closed with `53200`.
 - **Multi-Row `INSERT` & `COPY FROM STDIN`**: Splits multi-tuple `INSERT INTO ... VALUES ...` and streaming `COPY ... FROM STDIN` rows per owning shard under `two_phase_commit`, aborting cleanly on invalid rows before commit.
-- **Durable 2PC & Recovery**: Explicit multi-shard transactions (`BEGIN; ... COMMIT;`) and multi-shard fan-out writes log `Preparing -> Committing -> Completed` via CRC32+`fsync` WAL; `TwoPhaseCoordinator::recover_in_doubt` reconciles `pg_prepared_xacts` at proxy startup. Read-only participants in explicit transactions commit cleanly without creating unused prepared entries.
-- **Reference Broadcast**: Writes to `class = "reference"` tables fan out under 2PC with `SET LOCAL hdb.reference_broadcast = 'on'`.
+- **Durable 2PC, Auto-Negotiation & Recovery**: Explicit multi-shard transactions (`BEGIN; ... COMMIT;`) and multi-shard fan-out writes log `Preparing -> Committing -> Completed` via CRC32+`fsync` WAL; `TwoPhaseCoordinator::recover_in_doubt` reconciles `pg_prepared_xacts` at proxy startup. Setting `two_phase_commit_mode = "auto"` (default when `two_phase_commit = true`) automatically negotiates atomic-per-shard 1PC execution against HeliosDB-Nano shards without SQL 2PC while keeping full `PREPARE TRANSACTION` on PostgreSQL shards (`"on"` enforces strict fail-fast `0A000` refusal). Read-only participants in explicit transactions commit cleanly without creating unused prepared entries.
+- **Reference Broadcast**: Writes to `class = "reference"` tables fan out concurrently across pooled shard connections inside `BEGIN; SET LOCAL hdb.reference_broadcast = 'on'; ...; COMMIT`, supporting both Simple and Extended (`-M prepared`) protocols.
+- **Per-Shard Standby Read Offload**: When `[load_balancer] read_write_split = true`, autocommit `SingleShard` reads and `ScatterRead` queries distribute across healthy, lag-checked `[[sharding.shards]] replicas` (with WAL LSN lag compared strictly against each shard's own primary, RYW protection, and automatic primary fallback), incrementing `reads_offloaded_total` and `helios_shard_replica_reads_total`. With `[health] check_query = "auto"`, HeliosDB primaries/standbys run `SELECT heliosdb_require_ready()`.
 
 ## Live Slot Range Moves (`S4`) & Advisor (`S5`)
 

@@ -95,6 +95,28 @@ impl LatencyGate {
         self.excluded.load().contains(addr)
     }
 
+    /// Re-evaluate exclusion status across all observed nodes after a live
+    /// `[load_balancer]` config change (`latency_threshold_ms` / ratio).
+    pub(super) fn re_evaluate(&self, lb: &LoadBalancerConfig) {
+        let mut nodes = self.nodes.lock();
+        let mut changed = false;
+        for node in nodes.values_mut() {
+            let excluded = lb.latency_excludes(node.excluded, node.smoothed);
+            if excluded != node.excluded {
+                node.excluded = excluded;
+                changed = true;
+            }
+        }
+        if changed {
+            let set: HashSet<String> = nodes
+                .iter()
+                .filter(|(_, n)| n.excluded)
+                .map(|(addr, _)| addr.clone())
+                .collect();
+            self.excluded.store(Arc::new(set));
+        }
+    }
+
     /// The smoothed latency of `addr`, if it was probed.
     pub(super) fn smoothed_ms(&self, addr: &str) -> Option<f64> {
         self.nodes.lock().get(addr).and_then(|n| n.smoothed)

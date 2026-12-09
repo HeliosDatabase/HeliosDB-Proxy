@@ -12,6 +12,10 @@ use std::sync::Arc;
 
 use super::hash::HDB_SLOT_COUNT;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Sentinel slot owner indicating no shard owns this slot (`16384` virtual slots).
 pub const UNASSIGNED_SHARD: u16 = u16::MAX;
 
@@ -30,6 +34,12 @@ pub struct ShardGroupState {
     pub authority_epoch: u64,
     pub writable: bool,
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub is_nano: bool,
+    #[serde(default = "default_true")]
+    pub supports_2pc: bool,
+    #[serde(default)]
+    pub server_version: Option<String>,
 }
 
 impl From<&ShardGroupConfig> for ShardGroupState {
@@ -47,6 +57,9 @@ impl From<&ShardGroupConfig> for ShardGroupState {
             authority_epoch: c.authority_epoch.max(1),
             writable: true,
             capabilities: Vec::new(),
+            is_nano: false,
+            supports_2pc: true,
+            server_version: None,
         }
     }
 }
@@ -329,11 +342,27 @@ pub enum ShardBackendError {
 }
 
 /// Live Nano/PG node identity learned from startup/async `ParameterStatus` `hdb_*`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct NodeIdentityAtomic {
     pub authority_epoch: AtomicU64,
     pub shard_map_version: AtomicU64,
     pub writable: AtomicBool,
+    pub is_nano: AtomicBool,
+    pub supports_2pc: AtomicBool,
+    pub move_holds_observed: AtomicU64,
+}
+
+impl Default for NodeIdentityAtomic {
+    fn default() -> Self {
+        Self {
+            authority_epoch: AtomicU64::new(0),
+            shard_map_version: AtomicU64::new(0),
+            writable: AtomicBool::new(true),
+            is_nano: AtomicBool::new(false),
+            supports_2pc: AtomicBool::new(true),
+            move_holds_observed: AtomicU64::new(0),
+        }
+    }
 }
 
 /// Atomic shard map holder shared across sessions and admin endpoints.
@@ -366,17 +395,60 @@ impl ShardMap {
         self.current.load().version
     }
 
-    /// Observe Nano `hdb_*` startup or async `ParameterStatus` updates without locking the hot path.
+    /// Whether `node_addr` is currently writable according to observed `hdb_writable`
+    /// (`true` when never observed as `off`/`false`).
+    pub fn is_node_writable(&self, node_addr: &str) -> bool {
+        self.node_identities
+            .get(node_addr)
+            .map(|id| id.writable.load(Ordering::Acquire))
+            .unwrap_or(true)
+    }
+
+    /// True when any shard in the current snapshot has been identified as HeliosDB-Nano.
+    pub fn any_nano_shards(&self) -> bool {
+        self.snapshot().shards.iter().any(|s| s.is_nano)
+    }
+
+    /// Observe Nano `hdb_*` or `server_version` startup/async `ParameterStatus` updates
+    /// without locking the unsharded hot path.
     pub fn observe_parameter_status(&self, node_addr: &str, name: &str, value: &str) {
         let lower = name.trim().to_ascii_lowercase();
-        if !lower.starts_with("hdb_") {
+        let is_hdb = lower.starts_with("hdb_");
+        let is_sv = lower == "server_version";
+        if !is_hdb && !is_sv {
             return;
         }
         let id = self
             .node_identities
             .entry(node_addr.to_string())
-            .or_insert_with(|| Arc::new(NodeIdentityAtomic::default()))
+            .or_default()
             .clone();
+
+        if is_sv {
+            let trimmed = value.trim();
+            let nano_detected = crate::protocol::contains_ci(trimmed, "heliosdb");
+            if nano_detected {
+                id.is_nano.store(true, Ordering::Release);
+                let has_2pc = id.supports_2pc.load(Ordering::Acquire)
+                    && self
+                        .snapshot()
+                        .addr_to_shard
+                        .get(node_addr)
+                        .and_then(|&idx| self.snapshot().shards.get(idx).cloned())
+                        .is_some_and(|s| {
+                            s.capabilities.iter().any(|c| c.eq_ignore_ascii_case("2pc"))
+                        });
+                id.supports_2pc.store(has_2pc, Ordering::Release);
+            }
+            self.update_shard_backend_meta(
+                node_addr,
+                Some(trimmed.to_string()),
+                nano_detected.then_some(true),
+                None,
+            );
+            return;
+        }
+
         match lower.as_str() {
             "hdb_authority_epoch" => {
                 if let Ok(ep) = value.trim().parse::<u64>() {
@@ -397,6 +469,51 @@ impl ShardMap {
                 );
                 id.writable.store(w, Ordering::Release);
                 self.set_shard_writable(node_addr, w);
+            }
+            "hdb_engine" => {
+                let is_n = crate::protocol::contains_ci(value, "heliosdb")
+                    || crate::protocol::contains_ci(value, "nano");
+                if is_n {
+                    id.is_nano.store(true, Ordering::Release);
+                    let has_2pc = self
+                        .snapshot()
+                        .addr_to_shard
+                        .get(node_addr)
+                        .and_then(|&idx| self.snapshot().shards.get(idx).cloned())
+                        .is_some_and(|s| {
+                            s.capabilities.iter().any(|c| c.eq_ignore_ascii_case("2pc"))
+                        });
+                    id.supports_2pc.store(has_2pc, Ordering::Release);
+                    self.update_shard_backend_meta(node_addr, None, Some(true), None);
+                }
+            }
+            "hdb_capabilities" => {
+                let caps: Vec<String> = value
+                    .split([',', ' ', ';'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                let has_2pc = caps.iter().any(|c| c == "2pc");
+                let has_nano_cap = caps
+                    .iter()
+                    .any(|c| c == "reference_broadcast_v1" || c == "shard_pins_v1");
+                if has_nano_cap {
+                    id.is_nano.store(true, Ordering::Release);
+                }
+                id.supports_2pc.store(has_2pc, Ordering::Release);
+                self.update_shard_backend_meta(
+                    node_addr,
+                    None,
+                    has_nano_cap.then_some(true),
+                    Some(caps),
+                );
+            }
+            "hdb_move_state" | "hdb_handover_state" => {
+                let st = value.trim().to_ascii_lowercase();
+                if matches!(st.as_str(), "holding" | "handover" | "moving") {
+                    id.move_holds_observed.fetch_add(1, Ordering::Relaxed);
+                }
             }
             _ => {}
         }
@@ -446,11 +563,62 @@ impl ShardMap {
         let Some(&idx) = snap.addr_to_shard.get(node_addr) else {
             return;
         };
-        if snap.shards[idx].writable == writable {
+        // Only the shard's primary determines whether the shard accepts writes;
+        // replicas report `hdb_writable = off` by design and must not mark the
+        // primary unwritable.
+        if snap.shards[idx].primary != node_addr || snap.shards[idx].writable == writable {
             return;
         }
         let mut shards = snap.shards.clone();
         shards[idx].writable = writable;
+        let next = ShardMapSnapshot::compile(
+            snap.version,
+            snap.cluster_id.clone(),
+            shards,
+            snap.tables.clone(),
+            snap.handover_ranges.clone(),
+        );
+        self.current.store(Arc::new(next));
+    }
+
+    fn update_shard_backend_meta(
+        &self,
+        node_addr: &str,
+        server_version: Option<String>,
+        is_nano: Option<bool>,
+        capabilities: Option<Vec<String>>,
+    ) {
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load();
+        let Some(&idx) = snap.addr_to_shard.get(node_addr) else {
+            return;
+        };
+        let cur = &snap.shards[idx];
+        let is_primary = cur.primary == node_addr;
+        let next_is_nano = is_nano.map_or(cur.is_nano, |v| cur.is_nano || v);
+        let next_caps = capabilities.unwrap_or_else(|| cur.capabilities.clone());
+        let next_supports_2pc = if next_is_nano {
+            next_caps.iter().any(|c| c.eq_ignore_ascii_case("2pc"))
+        } else {
+            cur.supports_2pc
+        };
+        let next_sv = if is_primary {
+            server_version.or_else(|| cur.server_version.clone())
+        } else {
+            cur.server_version.clone().or(server_version)
+        };
+        if cur.is_nano == next_is_nano
+            && cur.supports_2pc == next_supports_2pc
+            && cur.capabilities == next_caps
+            && cur.server_version == next_sv
+        {
+            return;
+        }
+        let mut shards = snap.shards.clone();
+        shards[idx].is_nano = next_is_nano;
+        shards[idx].supports_2pc = next_supports_2pc;
+        shards[idx].capabilities = next_caps;
+        shards[idx].server_version = next_sv;
         let next = ShardMapSnapshot::compile(
             snap.version,
             snap.cluster_id.clone(),
@@ -619,6 +787,9 @@ impl ShardMap {
                     "schemas": s.schemas,
                     "authority_epoch": s.authority_epoch,
                     "writable": s.writable,
+                    "is_nano": s.is_nano,
+                    "supports_2pc": s.supports_2pc,
+                    "server_version": s.server_version,
                 })
             })
             .collect();
@@ -803,5 +974,40 @@ mod tests {
         let (ver, handover) = map.record_backend_error(&parsed);
         assert_eq!((ver, handover), (Some(7), true));
         assert_eq!(map.version(), 7);
+    }
+
+    #[test]
+    fn nano_detection_and_replica_writability_isolation() {
+        let cfg = ShardingConfig {
+            enabled: true,
+            shards: vec![ShardGroupConfig {
+                id: "s0".into(),
+                primary: "127.0.0.1:5431".into(),
+                replicas: vec!["127.0.0.1:5439".into()],
+                slot_ranges: vec![(0, 16383)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let map = ShardMap::from_config(&cfg);
+        assert!(!map.snapshot().shards[0].is_nano);
+        assert!(map.snapshot().shards[0].supports_2pc);
+        assert!(map.snapshot().shards[0].writable);
+
+        map.observe_parameter_status(
+            "127.0.0.1:5431",
+            "server_version",
+            "16.0 (HeliosDB-Nano 5.0.0)",
+        );
+        map.observe_parameter_status("127.0.0.1:5439", "hdb_writable", "off");
+        let snap = map.snapshot();
+        assert!(snap.shards[0].is_nano);
+        assert!(!snap.shards[0].supports_2pc);
+        assert!(
+            snap.shards[0].writable,
+            "replica hdb_writable=off must not mark primary unwritable"
+        );
+        assert!(!map.is_node_writable("127.0.0.1:5439"));
+        assert!(map.is_node_writable("127.0.0.1:5431"));
     }
 }

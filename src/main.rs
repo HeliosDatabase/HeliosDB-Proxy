@@ -89,6 +89,8 @@ enum Command {
     Cluster(heliosdb_proxy::cluster_cli::ClusterArgs),
     /// Create, inspect, simulate and manage sharding topologies (`PX-W09`).
     Shard(Box<heliosdb_proxy::shard_cli::ShardArgs>),
+    /// Live terminal topology monitor & hot control plane.
+    Top(Box<heliosdb_proxy::top::TopArgs>),
 }
 
 #[derive(Args, Debug)]
@@ -181,6 +183,13 @@ async fn main() -> Result<()> {
         }
         Some(Command::Shard(args)) => {
             let exit_code = heliosdb_proxy::shard_cli::run_cli(*args).await;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            return Ok(());
+        }
+        Some(Command::Top(args)) => {
+            let exit_code = heliosdb_proxy::top::run_cli(*args).await;
             if exit_code != 0 {
                 std::process::exit(exit_code);
             }
@@ -544,5 +553,35 @@ mod tests {
     #[test]
     fn rejects_unknown_flag() {
         assert!(Cli::try_parse_from(["heliosdb-proxy", "--not-a-real-flag"]).is_err());
+    }
+
+    #[test]
+    fn parses_top_subcommand_and_rejects_spotlight() {
+        let cli = Cli::try_parse_from([
+            "heliosdb-proxy",
+            "top",
+            "--endpoints",
+            "http://127.0.0.1:9090,http://127.0.0.1:9091",
+            "--once",
+            "--ascii",
+            "--json",
+            "--view",
+            "2",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Top(args)) => {
+                assert_eq!(
+                    args.endpoints.as_deref(),
+                    Some("http://127.0.0.1:9090,http://127.0.0.1:9091")
+                );
+                assert!(args.once);
+                assert!(args.ascii);
+                assert!(args.json);
+                assert_eq!(args.view, 2);
+            }
+            other => panic!("expected Top subcommand, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["heliosdb-proxy", "spotlight"]).is_err());
     }
 }

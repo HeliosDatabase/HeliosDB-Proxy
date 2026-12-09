@@ -1188,7 +1188,7 @@ impl ProxyServer {
     /// circuit is not open, it does not lag beyond `[lag_routing]`, and its
     /// smoothed probe latency does not hold it out (`[load_balancer]
     /// latency_threshold_ms`).
-    fn read_eligible(
+    pub(super) fn read_eligible(
         state: &Arc<ServerState>,
         config: &ProxyConfig,
         addr: &str,
@@ -1263,7 +1263,7 @@ impl ProxyServer {
         )
     }
 
-    fn choose_read_index<C>(
+    pub(super) fn choose_read_index<C>(
         state: &Arc<ServerState>,
         config: &ProxyConfig,
         candidates: &[C],

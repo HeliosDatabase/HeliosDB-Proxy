@@ -437,6 +437,7 @@ impl AdminServer {
                 }
             },
         };
+        let snap = a.get_metrics();
         let top: Vec<serde_json::Value> = a
             .top_queries(order_by, limit)
             .into_iter()
@@ -444,13 +445,48 @@ impl AdminServer {
                 serde_json::json!({
                     "fingerprint": s.fingerprint_hash,
                     "normalized":  s.normalized,
+                    "operation":   format!("{}", s.operation),
                     "calls":       s.calls,
                     "total_ms":    s.total_time.as_secs_f64() * 1000.0,
                     "avg_ms":      s.avg_time.as_secs_f64() * 1000.0,
+                    "p50_ms":      s.p50.as_secs_f64() * 1000.0,
+                    "p90_ms":      s.p90.as_secs_f64() * 1000.0,
                     "p99_ms":      s.p99.as_secs_f64() * 1000.0,
+                    "max_ms":      s.max_time.as_secs_f64() * 1000.0,
                     "rows":        s.rows,
                     "errors":      s.errors,
                 })
+            })
+            .collect();
+        let by_operation: serde_json::Map<String, serde_json::Value> = snap
+            .by_operation
+            .iter()
+            .map(|(op, m)| {
+                (
+                    format!("{op}"),
+                    serde_json::json!({
+                        "calls":    m.count,
+                        "total_ms": m.total_time.as_secs_f64() * 1000.0,
+                        "avg_ms":   m.avg_time.as_secs_f64() * 1000.0,
+                        "errors":   m.errors,
+                        "rows":     m.rows,
+                    }),
+                )
+            })
+            .collect();
+        let by_node: serde_json::Map<String, serde_json::Value> = snap
+            .by_node
+            .iter()
+            .map(|(node, m)| {
+                (
+                    node.clone(),
+                    serde_json::json!({
+                        "calls":    m.count,
+                        "total_ms": m.total_time.as_secs_f64() * 1000.0,
+                        "avg_ms":   m.avg_time.as_secs_f64() * 1000.0,
+                        "errors":   m.errors,
+                    }),
+                )
             })
             .collect();
         Ok((
@@ -461,6 +497,14 @@ impl AdminServer {
                 "top_queries":               top,
                 "slow_query_count":          a.slow_query_total(),
                 "analytics_dropped_total":   a.dropped_total(),
+                "summary": {
+                    "total_queries": snap.total_queries,
+                    "total_time_us": snap.total_time.as_micros() as u64,
+                    "avg_ms":        snap.avg_time.as_secs_f64() * 1000.0,
+                    "total_errors":  snap.total_errors,
+                    "by_operation":  by_operation,
+                    "by_node":       by_node,
+                },
             }),
         ))
     }

@@ -57,6 +57,7 @@ pub mod stream;
 pub mod tls;
 pub mod types;
 
+pub(crate) use client::decode_wire_simple_query_result;
 pub use client::{BackendClient, BackendConfig, ColumnMeta, QueryResult};
 pub use error::{BackendError, BackendResult};
 pub use stream::Stream;

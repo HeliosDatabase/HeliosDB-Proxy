@@ -25,11 +25,11 @@ pub use write_coord::{
 };
 
 use crate::backend::{BackendConfig, TlsMode};
-use crate::config::ShardingConfig;
+use crate::config::{ShardingConfig, TwoPhaseCommitMode};
 use crate::switchover_buffer::SwitchoverGate;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +38,7 @@ use std::time::Duration;
 pub struct ShardMetrics {
     pub requests_total: AtomicU64,
     pub fanout_queries_total: AtomicU64,
+    pub replica_reads_total: AtomicU64,
     pub hd001_retries_total: AtomicU64,
     pub hd002_retries_total: AtomicU64,
     pub hd003_broadcast_retries_total: AtomicU64,
@@ -54,6 +55,7 @@ pub struct ShardRuntime {
     pub metrics: ShardMetrics,
     handover_gen: Mutex<Option<(String, u16, u16, u64)>>,
     invalidate_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    logged_nano_1pc_negotiation: AtomicBool,
 }
 
 impl ShardRuntime {
@@ -70,7 +72,88 @@ impl ShardRuntime {
             metrics: ShardMetrics::default(),
             handover_gen: Mutex::new(None),
             invalidate_cb: Mutex::new(None),
+            logged_nano_1pc_negotiation: AtomicBool::new(false),
         })
+    }
+
+    fn note_nano_1pc_negotiation(&self) {
+        if !self
+            .logged_nano_1pc_negotiation
+            .swap(true, Ordering::Relaxed)
+        {
+            tracing::info!(
+                "[sharding] HeliosDB-Nano shards detected without SQL PREPARE TRANSACTION; \
+                 auto-negotiating atomic-per-shard 1PC execution (set two_phase_commit_mode = \"on\" \
+                 to fail fast instead)"
+            );
+        }
+    }
+
+    /// Resolve whether 2PC (`PREPARE TRANSACTION`) should be used for target shard indices.
+    pub fn resolve_two_phase_for_shards(
+        &self,
+        indices: &[usize],
+    ) -> Result<bool, (&'static str, String)> {
+        match self.config.resolved_two_phase_mode() {
+            TwoPhaseCommitMode::Off => Ok(false),
+            TwoPhaseCommitMode::Auto => {
+                let snap = self.map.snapshot();
+                let lacks_2pc = indices
+                    .iter()
+                    .filter_map(|&idx| snap.shards.get(idx))
+                    .any(|s| s.is_nano && !s.supports_2pc);
+                if lacks_2pc {
+                    self.note_nano_1pc_negotiation();
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
+            }
+            TwoPhaseCommitMode::On => {
+                let snap = self.map.snapshot();
+                if let Some(shard) = indices
+                    .iter()
+                    .filter_map(|&idx| snap.shards.get(idx))
+                    .find(|s| s.is_nano && !s.supports_2pc)
+                {
+                    Err((
+                        "0A000",
+                        format!(
+                            "HeliosDB-Nano shard {:?} does not support SQL PREPARE TRANSACTION; \
+                             set [sharding] two_phase_commit_mode = \"auto\" or two_phase_commit = false",
+                            shard.id
+                        ),
+                    ))
+                } else {
+                    Ok(true)
+                }
+            }
+        }
+    }
+
+    /// Resolve whether 2PC (`PREPARE TRANSACTION`) should be used for target shard addresses.
+    pub fn resolve_two_phase_for_addrs(
+        &self,
+        addrs: &[String],
+    ) -> Result<bool, (&'static str, String)> {
+        let snap = self.map.snapshot();
+        let indices: Vec<usize> = addrs
+            .iter()
+            .filter_map(|addr| snap.addr_to_shard.get(addr).copied())
+            .collect();
+        self.resolve_two_phase_for_shards(&indices)
+    }
+
+    /// Effective 2PC status string surfaced by `/api/sharding/status` and `top`.
+    pub fn effective_two_phase_label(&self) -> &'static str {
+        let snap = self.map.snapshot();
+        let any_lacks_2pc = snap.shards.iter().any(|s| s.is_nano && !s.supports_2pc);
+        match self.config.resolved_two_phase_mode() {
+            TwoPhaseCommitMode::Off => "off",
+            TwoPhaseCommitMode::Auto if any_lacks_2pc => "auto_1pc_nano",
+            TwoPhaseCommitMode::Auto => "2pc",
+            TwoPhaseCommitMode::On => "strict_2pc",
+        }
     }
 
     /// Attach a cache-invalidation callback used when `S4` completes a range move.
@@ -198,6 +281,16 @@ impl ShardRuntime {
         );
         let _ = writeln!(
             out,
+            "# HELP helios_shard_replica_reads_total Sharded reads offloaded to shard standbys/replicas"
+        );
+        let _ = writeln!(out, "# TYPE helios_shard_replica_reads_total counter");
+        let _ = writeln!(
+            out,
+            "helios_shard_replica_reads_total {}",
+            self.metrics.replica_reads_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
             "# HELP helios_shard_2pc_in_doubt Active in-doubt 2PC transactions"
         );
         let _ = writeln!(out, "# TYPE helios_shard_2pc_in_doubt gauge");
@@ -245,5 +338,63 @@ impl ShardRuntime {
                 .hd003_broadcast_retries_total
                 .load(Ordering::Relaxed)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ShardGroupConfig;
+
+    fn mk_runtime(two_phase: bool, mode: Option<TwoPhaseCommitMode>) -> ShardRuntime {
+        let cfg = ShardingConfig {
+            enabled: true,
+            two_phase_commit: two_phase,
+            two_phase_commit_mode: mode,
+            shards: vec![ShardGroupConfig {
+                id: "s0".into(),
+                primary: "127.0.0.1:5431".into(),
+                slot_ranges: vec![(0, 16383)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        ShardRuntime::new(cfg).unwrap()
+    }
+
+    #[test]
+    fn resolve_two_phase_negotiates_nano_auto_and_strict_on() {
+        let rt_auto = mk_runtime(true, None);
+        // PG backend with hdb_shard_id mock param keeps 2PC enabled.
+        rt_auto
+            .map
+            .observe_parameter_status("127.0.0.1:5431", "server_version", "18.4");
+        rt_auto
+            .map
+            .observe_parameter_status("127.0.0.1:5431", "hdb_shard_id", "s0");
+        assert_eq!(rt_auto.resolve_two_phase_for_shards(&[0]), Ok(true));
+        assert_eq!(rt_auto.effective_two_phase_label(), "2pc");
+
+        // Real HeliosDB-Nano backend auto-negotiates 1PC atomic-per-shard.
+        rt_auto.map.observe_parameter_status(
+            "127.0.0.1:5431",
+            "server_version",
+            "16.0 (HeliosDB Nano 5.0.0)",
+        );
+        assert_eq!(rt_auto.resolve_two_phase_for_shards(&[0]), Ok(false));
+        assert_eq!(rt_auto.effective_two_phase_label(), "auto_1pc_nano");
+
+        let rt_strict = mk_runtime(true, Some(TwoPhaseCommitMode::On));
+        rt_strict.map.observe_parameter_status(
+            "127.0.0.1:5431",
+            "server_version",
+            "16.0 (HeliosDB Nano 5.0.0)",
+        );
+        let err = rt_strict.resolve_two_phase_for_shards(&[0]).unwrap_err();
+        assert_eq!(err.0, "0A000");
+
+        let rt_off = mk_runtime(false, Some(TwoPhaseCommitMode::Off));
+        assert_eq!(rt_off.resolve_two_phase_for_shards(&[0]), Ok(false));
+        assert_eq!(rt_off.effective_two_phase_label(), "off");
     }
 }

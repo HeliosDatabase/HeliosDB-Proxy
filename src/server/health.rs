@@ -1,14 +1,15 @@
 use super::*;
 
 /// One node's probe result: its latency, optional replication lag in bytes,
-/// and raw WAL LSN / commit positions (`PX-S02`).
-#[derive(Debug, Clone, Copy, Default)]
+/// raw WAL LSN / commit positions (`PX-S02`), and server parameters.
+#[derive(Debug, Clone, Default)]
 pub(super) struct NodeProbeSample {
     pub(super) latency_ms: f64,
     pub(super) lag_bytes: Option<u64>,
     pub(super) replay_lag_ms: Option<u64>,
     pub(super) primary_lsn: Option<u64>,
     pub(super) replay_lsn: Option<u64>,
+    pub(super) server_params: Vec<(String, String)>,
 }
 
 /// Standby-side lag probe: replay LSN plus age in milliseconds of the last
@@ -67,6 +68,76 @@ impl ProxyServer {
     /// Launch non-blocking per-node probes for one health-checker tick (`PX-P02`).
     fn launch_health_tick(state: &Arc<ServerState>, config: &Arc<ProxyConfig>) {
         let timeout = Duration::from_secs(config.health.check_timeout_secs);
+        let mut sharded_handled = std::collections::HashSet::new();
+        if let Some(sh) = state.sharding.as_ref() {
+            let snap = sh.map.snapshot();
+            let measure_shard_lag = config.health.user.is_some()
+                && (Self::measures_lag(config) || config.lag_routing.max_lag_bytes > 0);
+            for shard in &snap.shards {
+                sharded_handled.insert(shard.primary.clone());
+                for rep in &shard.replicas {
+                    sharded_handled.insert(rep.clone());
+                }
+                let primary_addr = shard.primary.clone();
+                let replicas = shard.replicas.clone();
+                let sample_pri_lsn = measure_shard_lag && !replicas.is_empty();
+                let Some(guard) = state.latency_gate.try_acquire_probe(&primary_addr) else {
+                    continue;
+                };
+                let st = Arc::clone(state);
+                let cfg = Arc::clone(config);
+                let tls_cfg = state.backend_tls_config.load_full();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let res = Self::probe_node_with_tls(
+                        &cfg,
+                        tls_cfg.clone(),
+                        &primary_addr,
+                        false,
+                        sample_pri_lsn,
+                        None,
+                        Some(&st.metrics.policy),
+                        timeout,
+                    )
+                    .await;
+                    let shard_pri_lsn = res.as_ref().ok().and_then(|s| s.primary_lsn);
+                    Self::apply_probe_results(&st, &cfg, vec![(primary_addr.clone(), res)]);
+                    for rep in replicas {
+                        let Some(rguard) = st.latency_gate.try_acquire_probe(&rep) else {
+                            continue;
+                        };
+                        let st2 = Arc::clone(&st);
+                        let cfg2 = Arc::clone(&cfg);
+                        let tls2 = tls_cfg.clone();
+                        tokio::spawn(async move {
+                            let _rguard = rguard;
+                            let r = Self::probe_node_with_tls(
+                                &cfg2,
+                                tls2,
+                                &rep,
+                                measure_shard_lag,
+                                false,
+                                shard_pri_lsn,
+                                Some(&st2.metrics.policy),
+                                timeout,
+                            )
+                            .await;
+                            Self::apply_probe_results(&st2, &cfg2, vec![(rep, r)]);
+                        });
+                    }
+                });
+            }
+        }
+
+        let remaining_nodes: Vec<&NodeConfig> = config
+            .nodes
+            .iter()
+            .filter(|n| !sharded_handled.contains(n.address()))
+            .collect();
+        if remaining_nodes.is_empty() {
+            return;
+        }
+
         let lag_source = Self::lag_source(state, config).cloned();
         let source_addr = lag_source.as_ref().map(|s| s.address().to_string());
         let needs_primary_lsn = lag_source.is_some() && Self::measures_lag(config);
@@ -76,7 +147,7 @@ impl ProxyServer {
             // wait on LSN sampling; lag-sampled replicas run right after the
             // bounded primary LSN sample without blocking the ticker loop.
             let mut lag_nodes = Vec::new();
-            for node in &config.nodes {
+            for node in &remaining_nodes {
                 if Self::samples_lag(state, node, lag_source.as_ref()) {
                     lag_nodes.push(node.address().to_string());
                     continue;
@@ -152,7 +223,7 @@ impl ProxyServer {
             return;
         }
 
-        for node in &config.nodes {
+        for node in remaining_nodes {
             let addr = node.address().to_string();
             let is_primary = source_addr.as_deref() == Some(addr.as_str());
             let Some(guard) = state.latency_gate.try_acquire_probe(&addr) else {
@@ -238,6 +309,51 @@ impl ProxyServer {
         while let Some(joined) = set.join_next().await {
             if let Ok(pair) = joined {
                 results.push(pair);
+            }
+        }
+        if let Some(sh) = state.sharding.as_ref() {
+            let snap = sh.map.snapshot();
+            let measure_shard_lag = config.health.user.is_some()
+                && (Self::measures_lag(config) || config.lag_routing.max_lag_bytes > 0);
+            for shard in &snap.shards {
+                if !results.iter().any(|(a, _)| a == &shard.primary) {
+                    if let Some(_guard) = state.latency_gate.try_acquire_probe(&shard.primary) {
+                        let r = Self::probe_node_with_tls(
+                            config,
+                            state.backend_tls_config.load_full(),
+                            &shard.primary,
+                            false,
+                            measure_shard_lag && !shard.replicas.is_empty(),
+                            None,
+                            Some(&state.metrics.policy),
+                            timeout,
+                        )
+                        .await;
+                        results.push((shard.primary.clone(), r));
+                    }
+                }
+                let pri_lsn = results
+                    .iter()
+                    .find(|(a, _)| a == &shard.primary)
+                    .and_then(|(_, r)| r.as_ref().ok().and_then(|s| s.primary_lsn));
+                for rep in &shard.replicas {
+                    if !results.iter().any(|(a, _)| a == rep) {
+                        if let Some(_guard) = state.latency_gate.try_acquire_probe(rep) {
+                            let r = Self::probe_node_with_tls(
+                                config,
+                                state.backend_tls_config.load_full(),
+                                rep,
+                                measure_shard_lag,
+                                false,
+                                pri_lsn,
+                                Some(&state.metrics.policy),
+                                timeout,
+                            )
+                            .await;
+                            results.push((rep.clone(), r));
+                        }
+                    }
+                }
             }
         }
         if !results.is_empty() {
@@ -342,6 +458,37 @@ impl ProxyServer {
                     }
                     if let Some(r_lsn) = sample.replay_lsn {
                         node_health.replay_lsn = Some(r_lsn);
+                    }
+                    for (k, v) in &sample.server_params {
+                        if let Some(sh) = state.sharding.as_ref() {
+                            sh.map.observe_parameter_status(&addr, k, v);
+                        }
+                        if k.eq_ignore_ascii_case("server_version") {
+                            let mut entry = state
+                                .metrics
+                                .policy
+                                .shard_nodes
+                                .entry(addr.clone())
+                                .or_default();
+                            if entry.server_version.as_deref() != Some(v.as_str()) {
+                                entry.server_version = Some(v.clone());
+                            }
+                        } else if k.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("hdb_")) {
+                            let mut entry = state
+                                .metrics
+                                .policy
+                                .shard_nodes
+                                .entry(addr.clone())
+                                .or_default();
+                            if k.eq_ignore_ascii_case("hdb_shard_id") {
+                                entry.shard_id = Some(v.clone());
+                            } else if k.eq_ignore_ascii_case("hdb_shard_epoch") {
+                                entry.shard_epoch = Some(v.clone());
+                            } else if k.eq_ignore_ascii_case("hdb_node_id") {
+                                entry.node_id = Some(v.clone());
+                            }
+                            entry.hdb_params.insert(k.clone(), v.clone());
+                        }
                     }
                 }
                 if was_healthy && !healthy {
@@ -609,7 +756,20 @@ impl ProxyServer {
                 .await
                 .map_err(|_| ProxyError::HealthCheck(format!("Timeout connecting to {}", addr)))?
                 .map_err(|e| ProxyError::HealthCheck(format!("connect {}: {}", addr, e)))?;
-        tokio::time::timeout(timeout, client.simple_query(&health.check_query))
+        let server_params: Vec<(String, String)> = client
+            .server_parameters
+            .iter()
+            .filter(|(k, _)| {
+                k.eq_ignore_ascii_case("server_version")
+                    || k.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("hdb_"))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let probe_query = crate::health_checker::effective_health_query(
+            &health.check_query,
+            &client.server_parameters,
+        );
+        tokio::time::timeout(timeout, client.simple_query(probe_query))
             .await
             .map_err(|_| ProxyError::HealthCheck(format!("{} check_query timed out", addr)))?
             .map_err(|e| ProxyError::HealthCheck(format!("{} check_query: {}", addr, e)))?;
@@ -730,6 +890,7 @@ impl ProxyServer {
             replay_lag_ms,
             primary_lsn: sampled_primary_lsn,
             replay_lsn,
+            server_params,
         })
     }
 
@@ -968,5 +1129,23 @@ mod health_tests {
         );
         drop(held);
         drop(stalled_listener);
+    }
+
+    #[test]
+    fn effective_health_query_auto_detects_heliosdb_vs_postgres() {
+        let mut p = HashMap::new();
+        assert_eq!(
+            crate::health_checker::effective_health_query("auto", &p),
+            "SELECT 1"
+        );
+        p.insert("server_version".into(), "16.0 (HeliosDB Nano 5.0.0)".into());
+        assert_eq!(
+            crate::health_checker::effective_health_query("auto", &p),
+            "SELECT heliosdb_require_ready()"
+        );
+        assert_eq!(
+            crate::health_checker::effective_health_query("SELECT 42", &p),
+            "SELECT 42"
+        );
     }
 }

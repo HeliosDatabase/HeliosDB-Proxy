@@ -299,6 +299,8 @@ pub struct ClientSession {
     pub(crate) pending_sharded_copy: parking_lot::Mutex<Option<PendingShardedCopy>>,
     /// Distinct shard addresses (`(addr, had_write)`) touched in the current explicit tx (`PX-W09` `S3`).
     pub(crate) sharded_tx_participants: parking_lot::Mutex<Vec<(String, bool)>>,
+    /// Shard addresses where `SET LOCAL hdb.reference_broadcast = 'on'` has been issued in the current tx.
+    pub(crate) sharded_tx_ref_guc: parking_lot::Mutex<std::collections::HashSet<String>>,
     /// Packed SQLSTATE of the first `ErrorResponse` relayed since
     /// `ProxyServer::response_note_start` (`0` = none).
     #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
@@ -655,6 +657,7 @@ impl ClientSession {
             shard_override: parking_lot::Mutex::new(None),
             pending_sharded_copy: parking_lot::Mutex::new(None),
             sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
+            sharded_tx_ref_guc: parking_lot::Mutex::new(std::collections::HashSet::new()),
             #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
             response_error_code: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "query-analytics")]

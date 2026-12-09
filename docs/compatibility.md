@@ -1,0 +1,32 @@
+# Supported Backends & Compatibility Matrix
+
+HeliosProxy operates at the PostgreSQL wire protocol level (`v3.0` and PostgreSQL 18 `v3.2`). Any client driver that speaks the PostgreSQL protocol connects to HeliosProxy without application changes.
+
+## Verification Scope
+
+- **PR CI (`.github/workflows/ci.yml`):** runs `cargo test --test integration --features "all-features,postgres-topology" -- --include-ignored` against live primary + standby instances of PostgreSQL 18 (blocking) and HeliosDB-Nano (non-blocking).
+- **Live Sharded & Standby Drills (`3.3.1` + `HeliosDB-Nano v5.0.0`):** verified 3-primary sharding (`hdb_slot_v1`, `auto_1pc_nano`, `COPY FROM STDIN`, native `-M prepared` fan-out) and 3-primary + 3-standby read offload (`SELECT heliosdb_require_ready()`, `100%` autocommit read offload, `0`-error standby-kill failover). See [docs/benchmarks/top-arena-durability-parity-2026-12.md](benchmarks/top-arena-durability-parity-2026-12.md).
+- **Multi-Engine Live Matrix (`tests/integration/engine_compat_matrix.py`):** verifies every capability row end-to-end against live containerized instances of 13 targets (`PostgreSQL 14–18`, `HeliosDB-Nano 4.42.1`, `HeliosDB-Lite 2.0`, 3-node `CockroachDB v24.3.2`, `YugabyteDB 2024.2.1.0`, `Citus 13.0.1`, `PgBouncer` transaction pooler, `CrateDB 6.5.2`, and `QuestDB 8.2.1`).
+
+## Capability Matrix
+
+| Capability | **PostgreSQL 14–18** | **HeliosDB-Nano 4.42+ / v5.0** | **HeliosDB-Lite 2.0** | **CockroachDB v24.3 / YugabyteDB 2024.2 / Citus 13.0** | **PgBouncer (tx pooler)** | **CrateDB 6.5 / QuestDB 8.2** |
+|---|---|---|---|---|---|---|
+| Verification | PR CI (PG 18, blocking, primary + standby); live matrix (PG 14–18) | PR CI (primary + standby); live matrix (TLS + SNI); `v5.0.0` sharded & standby drills | Live matrix (primary + standby) | Live matrix (3-node CRDB `multi_writer`, YB `multi_writer`, Citus `coordinator`) | Live matrix (transaction pooler + PG 18) | Live matrix (primary + standby) |
+| Authentication, simple & extended protocol, pooling | Tested | Tested (incl. `-M prepared` sharded fan-out in `3.3.1`) | Tested | Tested | Tested | Tested |
+| Read/write split & routing | Tested | Tested (incl. per-shard physical standbys in `3.3.1`) | Tested | Tested (`multi_writer` / `coordinator`) | Tested (single-endpoint pooler + `options` isolation) | Tested |
+| Routing hints (`/*helios:route=...*/`) & `EXPLAIN (HELIOS)` | Tested | Tested (Nano 4.42.0+) | Tested | Tested | Tested | Tested |
+| Lag-aware routing | Tested | Tested (`heliosdb_require_ready()` + per-shard LSN) | Tested | Tested (LSN probes suppressed cleanly) | Tested | Tested (`00000`/`XX000` probe survival) |
+| Query cache with commit-aware invalidation | Tested | Tested (Nano 4.42.1+) | Tested (native fail-closed bypass: `SHOW ALL` lacks PG GUCs) | Tested (YB/Citus `pg_depend` view invalidation; CRDB view bypass by default) | Tested | Tested (native fail-closed bypass: `SHOW ALL` lacks PG GUCs) |
+| Transaction journal | Tested | Tested | Tested | Tested | Tested | Tested (autocommit writes; engines have no `BEGIN`) |
+| Committed-history replay (`/api/replay`) | Tested | Tested (scalar & `bytea`; Nano does not describe array parameters) | Tested | Tested | Tested | Tested (including CrateDB `COMMIT <n>` tags) |
+| Session restore on another connection | Tested | Not available (engine lacks SQL `PREPARE`/`EXECUTE` and `RESET ALL`) | Not available (engine lacks SQL `PREPARE`/`EXECUTE`, `set_config`, and `RESET ALL`) | Tested (backend `set_config` / `PREPARE` / `RESET ALL` primitives) | Tested (backend `set_config` / `PREPARE` / `RESET ALL` primitives) | Not available (engine lacks SQL `PREPARE`/`EXECUTE`, `set_config`, and `RESET ALL`) |
+| Admin UI, REST, HTTP `/sql`, GraphQL, and MCP | Tested | Tested (Admin, HTTP `/sql`, MCP; GraphQL requires `pg_catalog`) | Tested (Admin, HTTP `/sql`, MCP; GraphQL requires `pg_catalog`) | Tested | Tested | Tested (Admin, HTTP `/sql`, MCP; GraphQL requires `pg_catalog`) |
+
+## Engine-Specific Notes
+
+- **PostgreSQL 14–18 & Managed Services:** Supports PostgreSQL 18 Protocol v3.2 negotiation (variable 4–256-byte `CancelKeyData`, automatic v3.0 fallback on `0A000`, `GSSENCRequest` decline), `uuidv7()` / `uuidv4()` cache-volatility detection, case-insensitive `options` canonicalization, AWS RDS/Aurora, Aurora Limitless (`role = "router"` and `pg_last_xact_replay_timestamp()` standby lag fallback), and Cloud SQL.
+- **HeliosDB (Nano 4.42+ / v5.0, Lite 2.0, Full):** Serves PG-wire queries natively. `hdb_*` `ParameterStatus` frames (`hdb_shard_id`, `hdb_shard_epoch`, `hdb_node_id`, ...) are captured into `GET /topology` `shardNodes` and stripped from PostgreSQL client connections by default (`[pool] forward_hdb_params = false`). `HD001`–`HD003` shard-routing notices increment observability counters without tripping circuit breakers. In `3.3.1`, `[sharding] two_phase_commit_mode = "auto"` auto-negotiates `auto_1pc_nano`, and `[health] check_query = "auto"` probes `SELECT heliosdb_require_ready()`. `HeliosDB-Lite 2.0` uses `DISCARD ALL` (`XX000`) -> `RESET ALL; DEALLOCATE ALL` reset fallback and automatic `ROLLBACK` cleanup on abandoned transactions.
+- **CockroachDB, YugabyteDB (YSQL), and Citus / Cosmos DB for PostgreSQL:** Supports multi-writer routing (`[topology] multi_writer = true`, `[load_balancer] write_strategy`, `role = "multi_writer" | "coordinator"`), generalized 2–8 column `SHOW ALL` scoping (`crdb_version`), CockroachDB startup `SERIALIZABLE` / `SET CLUSTER` / `USE <db>` handling, `AS OF SYSTEM TIME` / `unique_rowid()` volatility guards, `yb_*` / `citus_*` / `crdb_internal` catalog exclusions, suppressed unsupported LSN probes, and resilient catalog discovery (`generate_subscripts`, `u64` OIDs, stats-free fallbacks).
+- **Neon and Upstream Poolers (`PgBouncer`, `Supavisor`):** Supports explicit per-node TLS SNI (`[[nodes]] tls_sni` with `[tls] backend_tls_mode`), case-insensitive `options` canonicalization and pool identity keys, and automatic `DISCARD ALL` -> `RESET ALL; DEALLOCATE ALL` fallback when upstream engines reject `DISCARD ALL` (`0A000`, `42601`, or `XX000`).
+- **CrateDB, QuestDB, and Partial-SQL PG-Wire Engines:** Supports generalized 2–8 column `(variable, value)` / `(name, setting)` `SHOW ALL` scoping, fail-closed native query-cache bypass, `00000`/`XX000` unsupported-SQLSTATE probe survival, `COMMIT <n>` replay completion-tag handling, and partial-catalog survival during background metadata discovery.

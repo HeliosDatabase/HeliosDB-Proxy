@@ -1543,6 +1543,7 @@ impl ProxyServer {
             shard_override: parking_lot::Mutex::new(None),
             pending_sharded_copy: parking_lot::Mutex::new(None),
             sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
+            sharded_tx_ref_guc: parking_lot::Mutex::new(std::collections::HashSet::new()),
             #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
             response_error_code: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "query-analytics")]

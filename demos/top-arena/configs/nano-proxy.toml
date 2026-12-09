@@ -1,0 +1,133 @@
+# Cluster 1: HeliosDB-Nano 5.0 (3-Shard 16,384-Slot Architecture) + HeliosProxy
+listen_address = "0.0.0.0:5432"
+admin_address = "0.0.0.0:9090"
+admin_token = "arena-demo-token"
+tr_enabled = true
+tr_mode = "session"
+write_timeout_secs = 15
+
+[fleet]
+enabled = true
+node_id = "nano-proxy"
+secret = "arena-fleet-hmac-secret"
+
+[pool]
+min_connections = 0
+max_connections = 128
+acquire_timeout_secs = 5
+test_on_acquire = true
+
+[pool_mode]
+mode = "transaction"
+max_pool_size = 64
+prepared_statement_mode = "track"
+
+[load_balancer]
+read_strategy = "round_robin"
+read_write_split = false
+
+[tls]
+backend_tls_mode = "disable"
+
+[health]
+check_interval_secs = 2
+check_timeout_secs = 1
+failure_threshold = 2
+success_threshold = 1
+check_query = "auto"
+user = "postgres"
+database = "postgres"
+
+[admin.db_vitals]
+enabled = true
+cache_ttl_ms = 800
+query_timeout_ms = 1200
+user = "postgres"
+database = "postgres"
+
+[cache]
+enabled = true
+trust_backend_read_effects = true
+proof_ttl_ms = 2000
+single_flight = true
+extended_protocol = "on"
+ttl_secs = 15
+l1_max_bytes = 33554432
+l2_max_bytes = 67108864
+heatmap_enabled = true
+heatmap_min_samples = 10
+
+[analytics]
+enabled = true
+slow_query_ms = 5
+expose_query_text = true
+max_fingerprints = 5000
+
+[[nodes]]
+name = "nano-shard-0"
+host = "nano-shard-0"
+port = 5432
+role = "primary"
+weight = 100
+enabled = true
+
+[[nodes]]
+name = "nano-shard-1"
+host = "nano-shard-1"
+port = 5432
+role = "primary"
+weight = 100
+enabled = true
+
+[[nodes]]
+name = "nano-shard-2"
+host = "nano-shard-2"
+port = 5432
+role = "primary"
+weight = 100
+enabled = true
+
+[sharding]
+enabled = true
+default_function = "hdb_slot_v1"
+keyless_write = "refuse"
+two_phase_commit = true
+two_phase_commit_mode = "auto"
+max_scatter_wait_ms = 5000
+partial_results = "fail"
+epoch_pinning = true
+reference_broadcast_guc = true
+
+[[sharding.shards]]
+id = "shard-0"
+primary = "nano-shard-0:5432"
+slot_ranges = [[0, 5461]]
+authority_epoch = 1
+
+[[sharding.shards]]
+id = "shard-1"
+primary = "nano-shard-1:5432"
+slot_ranges = [[5462, 10922]]
+authority_epoch = 1
+
+[[sharding.shards]]
+id = "shard-2"
+primary = "nano-shard-2:5432"
+slot_ranges = [[10923, 16383]]
+authority_epoch = 1
+
+[[sharding.tables]]
+name = "currencies"
+class = "reference"
+
+[[sharding.tables]]
+name = "accounts"
+class = "sharded"
+key_columns = [{ name = "tenant_id", family = "integer" }]
+colocation_group = "core"
+
+[[sharding.tables]]
+name = "ledger_entries"
+class = "sharded"
+key_columns = [{ name = "tenant_id", family = "integer" }]
+colocation_group = "core"

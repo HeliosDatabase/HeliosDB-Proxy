@@ -1162,6 +1162,27 @@ impl ProxyServer {
                 },
             );
         }
+        if config.sharding.enabled {
+            let now = chrono::Utc::now();
+            for shard in &config.sharding.shards {
+                for addr in std::iter::once(&shard.primary).chain(shard.replicas.iter()) {
+                    health.entry(addr.clone()).or_insert_with(|| NodeHealth {
+                        address: addr.clone(),
+                        healthy: true,
+                        last_check: now,
+                        failure_count: 0,
+                        success_count: 0,
+                        last_error: None,
+                        latency_ms: 0.0,
+                        replication_lag_bytes: None,
+                        lag_sampled_at: None,
+                        primary_lsn: None,
+                        replay_lsn: None,
+                        replay_lag_ms: None,
+                    });
+                }
+            }
+        }
 
         // The raw-stream data-path pool is only built when pooling is active
         // (Transaction/Statement). Session mode leaves it `None` so the hot
@@ -1996,7 +2017,7 @@ impl ProxyServer {
             return Ok((false, state.live_config.load().canonical_sha256()));
         };
         tracing::info!(path, "reloading configuration");
-        let mut new_config = match ProxyConfig::from_file(path) {
+        let new_config = match ProxyConfig::from_file(path) {
             Ok(c) => c,
             Err(e) => {
                 let msg = format!("reload failed to parse {path}: {e}");
@@ -2004,6 +2025,16 @@ impl ProxyServer {
                 return Err(msg);
             }
         };
+        Self::apply_live_config(state, admin_state, new_config, false).await
+    }
+
+    async fn apply_live_config(
+        state: &Arc<ServerState>,
+        admin_state: &Arc<AdminState>,
+        mut new_config: ProxyConfig,
+        strict_tune: bool,
+    ) -> std::result::Result<(bool, String), String> {
+        new_config.validate().map_err(|e| e.to_string())?;
         let old = state.live_config.load_full();
         // [edge] is applied at startup only: the EdgeClient subscription and
         // the registry GC task are spawned once in run() from the boot
@@ -2046,6 +2077,9 @@ impl ProxyServer {
                     }
                 }
                 Err(reason) => {
+                    if strict_tune {
+                        return Err(reason);
+                    }
                     tracing::warn!(
                         %reason,
                         old = ?old.multi_tenancy,
@@ -2240,9 +2274,9 @@ impl ProxyServer {
                 startup_only_changed.push("[schema_routing]");
                 new_config.schema_routing = old.schema_routing.clone();
             }
-            if differs(&new_config.admin, &old.admin) {
-                startup_only_changed.push("[admin]");
-                new_config.admin = old.admin.clone();
+            if new_config.admin.stats_max_items != old.admin.stats_max_items {
+                startup_only_changed.push("[admin] stats_max_items");
+                new_config.admin.stats_max_items = old.admin.stats_max_items;
             }
             if new_config.limits.max_concurrent_reconnects_per_node
                 != old.limits.max_concurrent_reconnects_per_node
@@ -2327,9 +2361,13 @@ impl ProxyServer {
             .forward_hdb_params
             .store(new_config.pool.forward_hdb_params, Ordering::Relaxed);
         let sha256 = new_config.canonical_sha256();
+        let lb_for_gate = new_config.load_balancer.clone();
         let arc_cfg = Arc::new(new_config);
         state.fleet.update_config(arc_cfg.clone());
         state.live_config.store(arc_cfg);
+        state.latency_gate.re_evaluate(&lb_for_gate);
+        Self::publish_routing(state);
+        admin_state.db_vitals_cache.invalidate().await;
         tracing::info!(
             nodes,
             hba_rules,
@@ -2694,6 +2732,37 @@ impl ProxyServer {
                             replay_lag_ms: None,
                         },
                     );
+                }
+            }
+        }
+        if config.sharding.enabled {
+            let now = chrono::Utc::now();
+            for shard in &config.sharding.shards {
+                for addr in std::iter::once(&shard.primary).chain(shard.replicas.iter()) {
+                    if next.contains_key(addr) {
+                        continue;
+                    }
+                    if let Some(existing) = current.get(addr) {
+                        next.insert(addr.clone(), existing.clone());
+                    } else {
+                        next.insert(
+                            addr.clone(),
+                            NodeHealth {
+                                address: addr.clone(),
+                                healthy: true,
+                                last_check: now,
+                                failure_count: 0,
+                                success_count: 0,
+                                last_error: None,
+                                latency_ms: 0.0,
+                                replication_lag_bytes: None,
+                                lag_sampled_at: None,
+                                primary_lsn: None,
+                                replay_lsn: None,
+                                replay_lag_ms: None,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -3412,6 +3481,22 @@ impl ProxyServer {
                     }
                 }))
                 .await;
+            admin_state
+                .with_config_path(config_path.as_deref().map(std::path::PathBuf::from))
+                .await;
+            admin_state
+                .with_tune_control(Arc::new({
+                    let s = state.clone();
+                    let a = admin_state.clone();
+                    move |next_cfg| {
+                        let s = s.clone();
+                        let a = a.clone();
+                        Box::pin(async move {
+                            ProxyServer::apply_live_config(&s, &a, next_cfg, true).await
+                        })
+                    }
+                }))
+                .await;
 
             // Initialize config snapshot
             {
@@ -3556,7 +3641,7 @@ impl ProxyServer {
             let admin_state_sync = admin_state.clone();
             let server_state = state.clone();
             let sync_task = tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
                 loop {
                     interval.tick().await;
 

@@ -596,6 +596,21 @@ pub enum PartialResultPolicy {
     Warn,
 }
 
+/// Cross-shard / fan-out write commit protocol policy (`[sharding] two_phase_commit_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TwoPhaseCommitMode {
+    /// Use 2PC (`PREPARE TRANSACTION`) on backends that support it; automatically
+    /// negotiate atomic per-shard 1PC execution when a target shard is HeliosDB-Nano
+    /// without SQL 2PC support.
+    Auto,
+    /// Always use single-phase per-shard execution.
+    Off,
+    /// Require SQL `PREPARE TRANSACTION` across all multi-shard write participants;
+    /// fail fast if a target shard is HeliosDB-Nano without 2PC support.
+    On,
+}
+
 /// One column of a declared shard key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardKeyColumn {
@@ -658,6 +673,11 @@ pub struct ShardingConfig {
     pub default_function: ShardFunction,
     pub keyless_write: KeylessWritePolicy,
     pub two_phase_commit: bool,
+    /// Explicit cross-shard commit mode (`auto`, `off`, `on`). When omitted,
+    /// `two_phase_commit = true` resolves to `auto` (2PC on PostgreSQL, automatic
+    /// 1PC atomic-per-shard negotiation on HeliosDB-Nano) and `false` resolves to `off`.
+    #[serde(default)]
+    pub two_phase_commit_mode: Option<TwoPhaseCommitMode>,
     pub two_phase_journal_dir: Option<std::path::PathBuf>,
     pub max_scatter_wait_ms: u64,
     pub max_merge_memory_bytes: usize,
@@ -683,6 +703,7 @@ impl Default for ShardingConfig {
             default_function: ShardFunction::HdbSlotV1,
             keyless_write: KeylessWritePolicy::Refuse,
             two_phase_commit: false,
+            two_phase_commit_mode: None,
             two_phase_journal_dir: None,
             max_scatter_wait_ms: default_scatter_wait_ms(),
             max_merge_memory_bytes: default_merge_memory_bytes(),
@@ -696,6 +717,16 @@ impl Default for ShardingConfig {
 }
 
 impl ShardingConfig {
+    /// Effective cross-shard commit protocol mode combining `two_phase_commit_mode`
+    /// and legacy `two_phase_commit`.
+    pub fn resolved_two_phase_mode(&self) -> TwoPhaseCommitMode {
+        match self.two_phase_commit_mode {
+            Some(mode) => mode,
+            None if self.two_phase_commit => TwoPhaseCommitMode::Auto,
+            None => TwoPhaseCommitMode::Off,
+        }
+    }
+
     /// Validate shard layout, slot ranges, table key policies, and limits.
     pub fn validate(&self) -> Result<()> {
         if self.max_scatter_wait_ms == 0 {
@@ -1027,8 +1058,54 @@ impl BatchToml {
     }
 }
 
+/// `[admin.db_vitals]` — on-demand underlying database vitals probing (`GET /api/db/vitals`).
+///
+/// Passive: opens zero backend connections unless `GET /api/db/vitals` is polled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DbVitalsToml {
+    /// Enable on-demand `GET /api/db/vitals` probing. Default `true`.
+    pub enabled: bool,
+    /// Minimum TTL (milliseconds) for cached backend vitals snapshots so
+    /// concurrent `heliosdb-proxy top` operators never stampede the database.
+    /// Must be >= 100.
+    pub cache_ttl_ms: u64,
+    /// Per-node connect + query ceiling (milliseconds) for vitals probes.
+    /// Must be >= 100.
+    pub query_timeout_ms: u64,
+    /// Optional PostgreSQL user override (falls back to `[health]`, `[topology]`, etc.).
+    pub user: Option<String>,
+    /// Optional password override (never serialized back on `/config`).
+    #[serde(default, skip_serializing)]
+    pub password: Option<String>,
+    /// Optional database override (falls back to `[health]`, `[topology]`, etc.).
+    pub database: Option<String>,
+}
+
+fn default_db_vitals_cache_ttl_ms() -> u64 {
+    1000
+}
+
+fn default_db_vitals_query_timeout_ms() -> u64 {
+    1500
+}
+
+impl Default for DbVitalsToml {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cache_ttl_ms: default_db_vitals_cache_ttl_ms(),
+            query_timeout_ms: default_db_vitals_query_timeout_ms(),
+            user: None,
+            password: None,
+            database: None,
+        }
+    }
+}
+
 /// `[admin]` — admin API tunables.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AdminToml {
     /// Most entries `GET /api/stats` reports in one list (`nodes.items`,
     /// `tenants.items`). A longer list is sorted, cut to this many, and
@@ -1036,6 +1113,9 @@ pub struct AdminToml {
     /// >= 1. Read at startup.
     #[serde(default = "default_admin_stats_max_items")]
     pub stats_max_items: usize,
+    /// `[admin.db_vitals]` — on-demand underlying database vitals settings.
+    #[serde(default)]
+    pub db_vitals: DbVitalsToml,
 }
 
 fn default_admin_stats_max_items() -> usize {
@@ -1046,6 +1126,7 @@ impl Default for AdminToml {
     fn default() -> Self {
         Self {
             stats_max_items: default_admin_stats_max_items(),
+            db_vitals: DbVitalsToml::default(),
         }
     }
 }
@@ -8483,6 +8564,7 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "fleet.peers",
     "fleet.secret",
     "fleet.secret_file",
+    "sharding.two_phase_commit_mode",
     "sharding.two_phase_journal_dir",
     "sharding.shards.id",
     "sharding.shards.primary",
@@ -8503,6 +8585,9 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "sharding.tables.keyless_write",
     "sharding.tables.colocation_group",
     "sharding.tables.residency_column",
+    "admin.db_vitals.user",
+    "admin.db_vitals.password",
+    "admin.db_vitals.database",
 ];
 
 /// Every dotted key path `ProxyConfig` knows, taken from a serialised default
@@ -8790,11 +8875,16 @@ impl ProxyConfig {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| ProxyError::Config(format!("Failed to read config: {}", e)))?;
 
+        Self::from_toml_str(&raw)
+    }
+
+    /// Parse, env-expand (`${VAR}`), check ignored keys, and validate TOML text.
+    pub fn from_toml_str(raw: &str) -> Result<Self> {
         // Expand `${VAR}` / `${VAR:-default}` references before parsing — the
         // 12-factor substitution the shipped example configs advertise and use.
         // Fails fast (naming the variable) if a bare `${VAR}` has no value and
         // no `:-default` fallback.
-        let contents = substitute_env(&raw)?;
+        let contents = substitute_env(raw)?;
 
         let (mut config, ignored) = deserialize_reporting_ignored_paths(&contents)?;
 
@@ -9321,6 +9411,16 @@ impl ProxyConfig {
         if self.admin.stats_max_items == 0 {
             return Err(ProxyError::Config(
                 "admin.stats_max_items must be >= 1".to_string(),
+            ));
+        }
+        if self.admin.db_vitals.cache_ttl_ms < 100 {
+            return Err(ProxyError::Config(
+                "admin.db_vitals.cache_ttl_ms must be >= 100".to_string(),
+            ));
+        }
+        if self.admin.db_vitals.query_timeout_ms < 100 {
+            return Err(ProxyError::Config(
+                "admin.db_vitals.query_timeout_ms must be >= 100".to_string(),
             ));
         }
         self.switchover.validate()?;
@@ -10522,6 +10622,7 @@ impl ProxyConfig {
         norm.lag_routing.causal_token_secret = None;
         norm.health.password = None;
         norm.topology.password = None;
+        norm.admin.db_vitals.password = None;
         let encoded = toml::to_string(&norm).unwrap_or_default();
         let digest = Sha256::digest(encoded.as_bytes());
         let mut out = String::with_capacity(64);
@@ -11296,6 +11397,42 @@ mod tests {
             err.contains("admin.stats_max_items"),
             "unexpected error: {err}"
         );
+
+        let (dv_parsed, dv_ignored) = deserialize_reporting_ignored_paths(&format!(
+            "{base}[admin.db_vitals]\nenabled = true\ncache_ttl_ms = 250\nquery_timeout_ms = 500\nuser = \"u\"\npassword = \"secret\"\ndatabase = \"app\"\n"
+        ))
+        .unwrap();
+        assert!(
+            dv_ignored.is_empty(),
+            "unexpected ignored keys: {dv_ignored:?}"
+        );
+        assert!(dv_parsed.validate().is_ok());
+        assert_eq!(dv_parsed.admin.db_vitals.cache_ttl_ms, 250);
+        assert_eq!(dv_parsed.admin.db_vitals.query_timeout_ms, 500);
+        assert_eq!(dv_parsed.admin.db_vitals.user.as_deref(), Some("u"));
+        assert_eq!(
+            dv_parsed.admin.db_vitals.password.as_deref(),
+            Some("secret")
+        );
+        assert_eq!(dv_parsed.admin.db_vitals.database.as_deref(), Some("app"));
+        let dv_toml = toml::to_string(&dv_parsed).unwrap();
+        assert!(!dv_toml.contains("secret"), "password must never serialize");
+
+        let mut bad_ttl = dv_parsed.clone();
+        bad_ttl.admin.db_vitals.cache_ttl_ms = 99;
+        assert!(bad_ttl
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("admin.db_vitals.cache_ttl_ms"));
+
+        let mut bad_timeout = dv_parsed;
+        bad_timeout.admin.db_vitals.query_timeout_ms = 50;
+        assert!(bad_timeout
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("admin.db_vitals.query_timeout_ms"));
     }
 
     /// `scripts/regress/*.toml` are the live regression-harness configs (not
@@ -16057,6 +16194,9 @@ exclude = true
         full.health.user = Some("u".into());
         full.health.password = Some("p".into());
         full.health.database = Some("d".into());
+        full.admin.db_vitals.user = Some("vu".into());
+        full.admin.db_vitals.password = Some("vp".into());
+        full.admin.db_vitals.database = Some("vd".into());
         full.topology.password = Some("tp".into());
         full.topology
             .heliosdb_endpoints
@@ -16113,6 +16253,7 @@ exclude = true
         full.fleet.peers.push("http://127.0.0.1:9091".into());
         full.fleet.secret = Some("s".into());
         full.fleet.secret_file = Some("/etc/helios/fleet.key".into());
+        full.sharding.two_phase_commit_mode = Some(TwoPhaseCommitMode::Auto);
         full.sharding.two_phase_journal_dir = Some("/var/lib/helios/2pc".into());
         full.sharding.shards.push(ShardGroupConfig {
             id: "s0".into(),
@@ -16243,6 +16384,7 @@ exclude = true
         populated_paths.insert("mcp.principals.token".into());
         populated_paths.insert("mcp.memory_backend_password".into());
         populated_paths.insert("lag_routing.causal_token_secret".into());
+        populated_paths.insert("admin.db_vitals.password".into());
 
         let known = known_config_keys();
         let missing: Vec<&String> = populated_paths.difference(&known).collect();

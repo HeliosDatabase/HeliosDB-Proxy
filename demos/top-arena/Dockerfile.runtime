@@ -1,0 +1,8 @@
+FROM ghcr.io/heliosdatabase/heliosdb-nano:4.42.1
+USER root
+COPY bin/heliosdb-nano /usr/local/bin/heliosdb-nano
+COPY bin/heliosdb-proxy /usr/local/bin/heliosdb-proxy
+RUN chmod 0755 /usr/local/bin/heliosdb-nano /usr/local/bin/heliosdb-proxy \
+    && mkdir -p /var/lib/helios /etc/helios /etc/helios-ro \
+    && chown -R heliosdb:heliosdb /var/lib/helios /etc/helios
+USER heliosdb

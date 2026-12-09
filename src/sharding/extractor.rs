@@ -296,6 +296,13 @@ pub fn parse_pg_bind_result_formats(payload: &[u8]) -> Vec<i16> {
 /// Safely inline `$1..$N` bound parameter literals into SQL outside quoted strings/comments
 /// (used for Extended-protocol scatter-gather and fan-out execution).
 pub fn substitute_pg_binds(sql: &str, binds: &[BindValue]) -> String {
+    substitute_pg_binds_typed(sql, binds, &[])
+}
+
+/// Safely inline `$1..$N` bound parameter literals into SQL outside quoted strings/comments,
+/// preserving numeric/boolean unquoted literals when parameter OIDs or arithmetic/LIMIT/OFFSET
+/// SQL context indicate numeric operands (`P0-2`).
+pub fn substitute_pg_binds_typed(sql: &str, binds: &[BindValue], param_oids: &[u32]) -> String {
     if binds.is_empty() {
         return sql.to_string();
     }
@@ -334,6 +341,29 @@ pub fn substitute_pg_binds(sql: &str, binds: &[BindValue]) -> String {
             }
             continue;
         }
+        if b[i] == b'-' && b.get(i + 1) == Some(&b'-') {
+            while i < b.len() && b[i] != b'\n' {
+                let ch = sql[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            out.push_str("/*");
+            i += 2;
+            while i < b.len() {
+                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    out.push_str("*/");
+                    i += 2;
+                    break;
+                }
+                let ch = sql[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
         if b[i] == b'$' {
             let start = i + 1;
             let mut end = start;
@@ -343,7 +373,13 @@ pub fn substitute_pg_binds(sql: &str, binds: &[BindValue]) -> String {
             if end > start {
                 if let Ok(idx1) = sql[start..end].parse::<usize>() {
                     if idx1 >= 1 && idx1 <= binds.len() {
-                        out.push_str(&format_bind_literal(&binds[idx1 - 1]));
+                        let oid = param_oids.get(idx1 - 1).copied().filter(|&o| o != 0);
+                        let numeric_ctx = preceding_numeric_context(&out);
+                        out.push_str(&format_bind_literal_typed(
+                            &binds[idx1 - 1],
+                            oid,
+                            numeric_ctx,
+                        ));
                         i = end;
                         continue;
                     }
@@ -357,17 +393,100 @@ pub fn substitute_pg_binds(sql: &str, binds: &[BindValue]) -> String {
     out
 }
 
-fn format_bind_literal(val: &BindValue) -> String {
+fn preceding_numeric_context(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.ends_with("->") || trimmed.ends_with("->>") {
+        return false;
+    }
+    if trimmed.ends_with(['+', '-', '*', '/', '%']) {
+        return true;
+    }
+    let word_start = trimmed
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(0, |p| p + 1);
+    let last_word = &trimmed[word_start..];
+    last_word.eq_ignore_ascii_case("LIMIT") || last_word.eq_ignore_ascii_case("OFFSET")
+}
+
+fn is_strict_numeric_literal(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let mut chars = t.as_bytes();
+    if matches!(chars.first(), Some(b'+' | b'-')) {
+        chars = &chars[1..];
+    }
+    if chars.is_empty() {
+        return false;
+    }
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            b'0'..=b'9' => seen_digit = true,
+            b'.' if !seen_dot => seen_dot = true,
+            b'e' | b'E' if seen_digit => {
+                i += 1;
+                if matches!(chars.get(i), Some(b'+' | b'-')) {
+                    i += 1;
+                }
+                return i < chars.len() && chars[i..].iter().all(|c| c.is_ascii_digit());
+            }
+            _ => return false,
+        }
+        i += 1;
+    }
+    seen_digit
+}
+
+fn format_bind_literal_typed(val: &BindValue, param_oid: Option<u32>, numeric_ctx: bool) -> String {
     match val {
         BindValue::Null => "NULL".to_string(),
-        BindValue::Text(s) => format!("'{}'", s.replace('\'', "''")),
-        BindValue::Binary { oid, bytes } => match *oid {
+        BindValue::Text(s) => {
+            let trimmed = s.trim();
+            let oid_numeric = matches!(param_oid, Some(20 | 21 | 23 | 26 | 700 | 701 | 1700));
+            if (oid_numeric || (param_oid.is_none() && numeric_ctx))
+                && is_strict_numeric_literal(trimmed)
+            {
+                return trimmed.to_string();
+            }
+            if param_oid == Some(16) {
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "t" | "true" | "1" | "yes" | "y" | "on" => return "TRUE".to_string(),
+                    "f" | "false" | "0" | "no" | "n" | "off" => return "FALSE".to_string(),
+                    _ => {}
+                }
+            }
+            format!("'{}'", s.replace('\'', "''"))
+        }
+        BindValue::Binary { oid, bytes } => match (*oid).or(param_oid) {
             Some(21) if bytes.len() == 2 => i16::from_be_bytes([bytes[0], bytes[1]]).to_string(),
             Some(23) if bytes.len() == 4 => {
                 i32::from_be_bytes(bytes[..4].try_into().unwrap_or([0; 4])).to_string()
             }
             Some(20) if bytes.len() == 8 => {
                 i64::from_be_bytes(bytes[..8].try_into().unwrap_or([0; 8])).to_string()
+            }
+            Some(700) if bytes.len() == 4 => {
+                let v = f32::from_be_bytes(bytes[..4].try_into().unwrap_or([0; 4]));
+                if v.is_finite() {
+                    v.to_string()
+                } else {
+                    format!("'{v}'")
+                }
+            }
+            Some(701) if bytes.len() == 8 => {
+                let v = f64::from_be_bytes(bytes[..8].try_into().unwrap_or([0; 8]));
+                if v.is_finite() {
+                    v.to_string()
+                } else {
+                    format!("'{v}'")
+                }
             }
             Some(16) if bytes.len() == 1 => {
                 if bytes[0] != 0 { "TRUE" } else { "FALSE" }.to_string()
@@ -2234,5 +2353,28 @@ mod tests {
             }
             other => panic!("expected multi-row insert split: {other:?}"),
         }
+    }
+
+    #[test]
+    fn substitute_pg_binds_typed_handles_numeric_oids_and_arithmetic_context() {
+        let binds = vec![
+            BindValue::Text("-13543".into()),
+            BindValue::Text("1077".into()),
+        ];
+        // With explicit int4 OIDs: both emitted unquoted.
+        assert_eq!(
+            substitute_pg_binds_typed(
+                "UPDATE pgbench_tellers SET tbalance = tbalance + $1 WHERE tid = $2",
+                &binds,
+                &[23, 23]
+            ),
+            "UPDATE pgbench_tellers SET tbalance = tbalance + -13543 WHERE tid = 1077"
+        );
+        // Without explicit OIDs (`oid = 0` from PQprepare): `+ $1` is unquoted numeric,
+        // while `WHERE name = $2` keeps `'1077'` quoted for text safety.
+        assert_eq!(
+            substitute_pg_binds_typed("UPDATE t SET bal = bal + $1 WHERE name = $2", &binds, &[]),
+            "UPDATE t SET bal = bal + -13543 WHERE name = '1077'"
+        );
     }
 }

@@ -63,6 +63,111 @@ fn ieee_crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+/// Poll a heterogeneous batch of shard futures concurrently on the current task without
+/// requiring `'static` lifetimes or external `futures` crate dependencies.
+pub(crate) async fn join_all_futures<F, T>(futs: Vec<F>) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if futs.is_empty() {
+        return Vec::new();
+    }
+    let mut pinned: Vec<std::pin::Pin<Box<F>>> = futs.into_iter().map(Box::pin).collect();
+    let mut results: Vec<Option<T>> = (0..pinned.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (i, fut) in pinned.iter_mut().enumerate() {
+            if results[i].is_none() {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(val) => results[i] = Some(val),
+                    std::task::Poll::Pending => all_done = false,
+                }
+            }
+        }
+        if all_done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    results
+        .into_iter()
+        .map(|r| r.expect("future completed before poll_fn returned"))
+        .collect()
+}
+
+fn map_backend_sqlstate(code: Option<&str>) -> Option<&'static str> {
+    match code? {
+        "HD001" => Some("HD001"),
+        "HD002" => Some("HD002"),
+        "HD003" => Some("HD003"),
+        "23505" => Some("23505"),
+        "23503" => Some("23503"),
+        "23502" => Some("23502"),
+        "23514" => Some("23514"),
+        "22P02" => Some("22P02"),
+        "42P01" => Some("42P01"),
+        "42703" => Some("42703"),
+        "42601" => Some("42601"),
+        "40001" => Some("40001"),
+        "25006" => Some("25006"),
+        "55000" => Some("55000"),
+        "0A000" => Some("0A000"),
+        "08006" => Some("08006"),
+        _ => None,
+    }
+}
+
+/// Execute per-shard SQL statements for one non-2PC participant, wrapping multi-statement
+/// batches (e.g. `SET LOCAL hdb.reference_broadcast = 'on'` + DML) in `BEGIN ... COMMIT`.
+async fn execute_one_phase_participant(
+    sid: String,
+    cfg: BackendConfig,
+    stmts: Vec<String>,
+) -> Result<u64, (Option<&'static str>, String)> {
+    let mut cli = BackendClient::connect(&cfg)
+        .await
+        .map_err(|e| (Some("08006"), format!("shard {sid} connect error: {e}")))?;
+    let multi = stmts.len() > 1;
+    if multi {
+        if let Err(e) = cli.simple_query("BEGIN").await {
+            let code = map_backend_sqlstate(cli.last_error_sqlstate());
+            cli.close().await;
+            return Err((
+                code.or(Some("08006")),
+                format!("shard {sid} BEGIN error: {e}"),
+            ));
+        }
+    }
+    let mut rows = 0u64;
+    for sql in stmts {
+        match cli.simple_query(&sql).await {
+            Ok(res) => {
+                rows = rows.saturating_add(parse_affected_rows(&res.command_tag));
+            }
+            Err(e) => {
+                let code = map_backend_sqlstate(cli.last_error_sqlstate());
+                if multi {
+                    let _ = cli.simple_query("ROLLBACK").await;
+                }
+                cli.close().await;
+                return Err((code, e.to_string()));
+            }
+        }
+    }
+    if multi {
+        if let Err(e) = cli.simple_query("COMMIT").await {
+            let code = map_backend_sqlstate(cli.last_error_sqlstate());
+            let _ = cli.simple_query("ROLLBACK").await;
+            cli.close().await;
+            return Err((code, format!("shard {sid} COMMIT error: {e}")));
+        }
+    }
+    cli.close().await;
+    Ok(rows)
+}
+
 /// Append-only CRC32-checksummed, `fsync`-enforced 2PC coordinator log.
 pub struct TwoPhaseCoordinator {
     log_path: Option<PathBuf>,
@@ -142,7 +247,8 @@ impl TwoPhaseCoordinator {
         Ok(latest)
     }
 
-    /// Execute per-shard SQL statements under 2PC (`PREPARE TRANSACTION` -> `fsync` log -> `COMMIT PREPARED`).
+    /// Execute per-shard SQL statements under 2PC (`PREPARE TRANSACTION` -> `fsync` log -> `COMMIT PREPARED`),
+    /// or parallel transactional 1PC when `participants.len() == 1 || !two_phase`.
     /// Returns affected command rows summed across shards when applicable.
     pub async fn execute_2pc(
         &self,
@@ -153,21 +259,17 @@ impl TwoPhaseCoordinator {
         if participants.is_empty() {
             return Ok(0);
         }
-        // Single-shard fast path if only 1 shard or 2PC disabled for single execution:
+        // Single-shard or non-2PC fast path: execute all participants concurrently, wrapping
+        // multi-statement batches (`SET LOCAL hdb.reference_broadcast = 'on'` + DML) in BEGIN..COMMIT.
         if participants.len() == 1 || !two_phase {
+            let futs: Vec<_> = participants
+                .into_iter()
+                .map(|(sid, cfg, stmts)| execute_one_phase_participant(sid, cfg, stmts))
+                .collect();
+            let outcomes = join_all_futures(futs).await;
             let mut total_rows = 0u64;
-            for (_shard_id, cfg, stmts) in participants {
-                let mut cli = BackendClient::connect(&cfg)
-                    .await
-                    .map_err(|e| (Some("08006"), e.to_string()))?;
-                for sql in stmts {
-                    let res = cli.simple_query(&sql).await.map_err(|e| {
-                        let code = cli.last_error_sqlstate().map(|_| "23505");
-                        (code, e.to_string())
-                    })?;
-                    total_rows = total_rows.saturating_add(parse_affected_rows(&res.command_tag));
-                }
-                cli.close().await;
+            for outcome in outcomes {
+                total_rows = total_rows.saturating_add(outcome?);
             }
             return Ok(total_rows);
         }
@@ -271,19 +373,26 @@ impl TwoPhaseCoordinator {
             ));
         }
 
-        for (sid, cfg, gid) in &prepared {
-            let mut cli = BackendClient::connect(cfg)
-                .await
-                .map_err(|e| (Some("08006"), format!("2PC commit connect {sid}: {e}")))?;
-            cli.simple_query(&format!("COMMIT PREPARED '{}'", gid.replace('\'', "''")))
-                .await
-                .map_err(|e| {
-                    (
-                        Some("58000"),
-                        format!("2PC COMMIT PREPARED {gid} on {sid}: {e}"),
-                    )
-                })?;
-            cli.close().await;
+        let commit_futs: Vec<_> = prepared
+            .iter()
+            .map(|(sid, cfg, gid)| async move {
+                let mut cli = BackendClient::connect(cfg)
+                    .await
+                    .map_err(|e| (Some("08006"), format!("2PC commit connect {sid}: {e}")))?;
+                cli.simple_query(&format!("COMMIT PREPARED '{}'", gid.replace('\'', "''")))
+                    .await
+                    .map_err(|e| {
+                        (
+                            Some("58000"),
+                            format!("2PC COMMIT PREPARED {gid} on {sid}: {e}"),
+                        )
+                    })?;
+                cli.close().await;
+                Ok::<(), (Option<&'static str>, String)>(())
+            })
+            .collect();
+        for res in join_all_futures(commit_futs).await {
+            res?;
         }
 
         let _ = self.append_fsync(&TwoPhaseJournalRecord {
@@ -295,14 +404,18 @@ impl TwoPhaseCoordinator {
     }
 
     async fn rollback_prepared(&self, prepared: &[(String, BackendConfig, String)]) {
-        for (_sid, cfg, gid) in prepared {
-            if let Ok(mut cli) = BackendClient::connect(cfg).await {
-                let _ = cli
-                    .simple_query(&format!("ROLLBACK PREPARED '{}'", gid.replace('\'', "''")))
-                    .await;
-                cli.close().await;
-            }
-        }
+        let rb_futs: Vec<_> = prepared
+            .iter()
+            .map(|(_sid, cfg, gid)| async move {
+                if let Ok(mut cli) = BackendClient::connect(cfg).await {
+                    let _ = cli
+                        .simple_query(&format!("ROLLBACK PREPARED '{}'", gid.replace('\'', "''")))
+                        .await;
+                    cli.close().await;
+                }
+            })
+            .collect();
+        let _ = join_all_futures(rb_futs).await;
     }
 
     /// Reconcile `pg_prepared_xacts` across all shards against the durable coordinator WAL.
@@ -498,14 +611,14 @@ pub async fn execute_copy_split(
     } else {
         format!(" ({})", columns.join(", "))
     };
-    let copy_stmt = format!(
-        "COPY {table}{col_list} FROM STDIN WITH (DELIMITER '{}')",
-        if delimiter == '\t' {
-            "\\t".to_string()
-        } else {
-            delimiter.to_string()
-        }
-    );
+    let copy_stmt = if delimiter == '\t' {
+        format!("COPY {table}{col_list} FROM STDIN")
+    } else {
+        format!(
+            "COPY {table}{col_list} FROM STDIN WITH (DELIMITER '{}')",
+            delimiter.to_string().replace('\'', "''")
+        )
+    };
 
     if by_shard.len() <= 1 || !two_phase {
         let mut total = 0u64;
@@ -857,5 +970,170 @@ mod tests {
             split[&1],
             vec![(2, "9223372036854775807\tbeta".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn execute_2pc_one_phase_wraps_multi_stmt_in_begin_commit_and_runs_in_parallel() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        async fn spawn_one_phase_mock(
+            fail_dml: bool,
+        ) -> (
+            u16,
+            std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let log = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let log_bg = log.clone();
+            let h = tokio::spawn(async move {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                // Read startup packet:
+                let mut len_buf = [0u8; 4];
+                if sock.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let len = i32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len.saturating_sub(4)];
+                if sock.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let mut g = Vec::new();
+                g.extend_from_slice(b"R\0\0\0\x08\0\0\0\0");
+                g.extend_from_slice(b"Z\0\0\0\x05I");
+                let _ = sock.write_all(&g).await;
+
+                let mut in_tx = false;
+                loop {
+                    let mut hdr = [0u8; 5];
+                    if sock.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    let mlen = i32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+                    let mut mbuf = vec![0u8; mlen.saturating_sub(4)];
+                    if !mbuf.is_empty() && sock.read_exact(&mut mbuf).await.is_err() {
+                        break;
+                    }
+                    if hdr[0] == b'X' {
+                        break;
+                    }
+                    if hdr[0] == b'Q' {
+                        let sql = String::from_utf8_lossy(
+                            mbuf.split(|&b| b == 0).next().unwrap_or(&mbuf),
+                        )
+                        .to_string();
+                        log_bg.lock().push(sql.clone());
+                        let upper = sql.trim().to_ascii_uppercase();
+                        if upper == "BEGIN" {
+                            in_tx = true;
+                            let _ = sock.write_all(b"C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T").await;
+                        } else if upper == "COMMIT" || upper == "ROLLBACK" {
+                            in_tx = false;
+                            let tag = if upper == "COMMIT" {
+                                &b"C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I"[..]
+                            } else {
+                                &b"C\0\0\0\x0dROLLBACK\0Z\0\0\0\x05I"[..]
+                            };
+                            let _ = sock.write_all(tag).await;
+                        } else if upper.starts_with("SET ") {
+                            let rfq = if in_tx { b'T' } else { b'I' };
+                            let _ = sock
+                                .write_all(&[
+                                    b'C', 0, 0, 0, 8, b'S', b'E', b'T', 0, b'Z', 0, 0, 0, 5, rfq,
+                                ])
+                                .await;
+                        } else if fail_dml {
+                            let mut err = b"SERROR\0CHD003\0Mreference write failed\0\0".to_vec();
+                            let l = (err.len() + 4) as i32;
+                            let mut f = vec![b'E'];
+                            f.extend_from_slice(&l.to_be_bytes());
+                            f.append(&mut err);
+                            f.extend_from_slice(&[
+                                b'Z',
+                                0,
+                                0,
+                                0,
+                                5,
+                                if in_tx { b'E' } else { b'I' },
+                            ]);
+                            let _ = sock.write_all(&f).await;
+                        } else {
+                            let mut cc = b"UPDATE 1\0".to_vec();
+                            let l = (cc.len() + 4) as i32;
+                            let mut f = vec![b'C'];
+                            f.extend_from_slice(&l.to_be_bytes());
+                            f.append(&mut cc);
+                            f.extend_from_slice(&[
+                                b'Z',
+                                0,
+                                0,
+                                0,
+                                5,
+                                if in_tx { b'T' } else { b'I' },
+                            ]);
+                            let _ = sock.write_all(&f).await;
+                        }
+                    }
+                }
+            });
+            (port, log, h)
+        }
+
+        let (p0, log0, h0) = spawn_one_phase_mock(false).await;
+        let (p1, log1, h1) = spawn_one_phase_mock(false).await;
+        let coord = TwoPhaseCoordinator::new(None).unwrap();
+        let mk_cfg = |port| BackendConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "postgres".into(),
+            password: None,
+            database: Some("postgres".into()),
+            application_name: None,
+            tls_mode: crate::backend::TlsMode::Disable,
+            connect_timeout: std::time::Duration::from_secs(2),
+            query_timeout: std::time::Duration::from_secs(2),
+            tls_config: crate::backend::tls::default_client_config(),
+        };
+        let stmts = vec![
+            "SET LOCAL hdb.reference_broadcast = 'on'".to_string(),
+            "UPDATE pgbench_tellers SET tbalance = tbalance + 1 WHERE tid = 1".to_string(),
+        ];
+        let rows = coord
+            .execute_2pc(
+                vec![
+                    ("s0".into(), mk_cfg(p0), stmts.clone()),
+                    ("s1".into(), mk_cfg(p1), stmts.clone()),
+                ],
+                false,
+                TwoPhaseFaultPoint::None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows, 2);
+        assert_eq!(*log0.lock(), vec!["BEGIN", &stmts[0], &stmts[1], "COMMIT"]);
+        assert_eq!(*log1.lock(), vec!["BEGIN", &stmts[0], &stmts[1], "COMMIT"]);
+        h0.abort();
+        h1.abort();
+
+        // Error case rolls back BEGIN cleanly and preserves HD003 sqlstate.
+        let (p2, log2, h2) = spawn_one_phase_mock(true).await;
+        let err = coord
+            .execute_2pc(
+                vec![("s2".into(), mk_cfg(p2), stmts.clone())],
+                false,
+                TwoPhaseFaultPoint::None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, Some("HD003"));
+        assert_eq!(
+            *log2.lock(),
+            vec!["BEGIN", &stmts[0], &stmts[1], "ROLLBACK"]
+        );
+        h2.abort();
     }
 }

@@ -165,16 +165,28 @@ struct MockShard {
     addr: SocketAddr,
     state: Arc<Mutex<ShardMockState>>,
     abort: AbortHandle,
+    conn_aborts: Arc<Mutex<Vec<AbortHandle>>>,
 }
 
 impl Drop for MockShard {
     fn drop(&mut self) {
         self.abort.abort();
+        for h in self.conn_aborts.lock().drain(..) {
+            h.abort();
+        }
     }
 }
 
 async fn spawn_mock_shard(
     shard_label: &'static str,
+    rows: Vec<(&str, &str, &str, &str)>,
+) -> MockShard {
+    spawn_mock_shard_with_version(shard_label, "18.4", rows).await
+}
+
+async fn spawn_mock_shard_with_version(
+    shard_label: &'static str,
+    server_version: &'static str,
     rows: Vec<(&str, &str, &str, &str)>,
 ) -> MockShard {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -187,6 +199,8 @@ async fn spawn_mock_shard(
         ..Default::default()
     }));
     let st_bg = st.clone();
+    let conn_aborts: Arc<Mutex<Vec<AbortHandle>>> = Arc::new(Mutex::new(Vec::new()));
+    let conn_aborts_bg = conn_aborts.clone();
 
     let handle = tokio::spawn(async move {
         let mut pid = 2000i32;
@@ -197,13 +211,13 @@ async fn spawn_mock_shard(
             pid += 1;
             let my_pid = pid;
             let st_conn = st_bg.clone();
-            tokio::spawn(async move {
+            let conn_handle = tokio::spawn(async move {
                 if !matches!(read_startup(&mut sock).await, Ok(true)) {
                     return;
                 }
                 let mut g = Vec::new();
                 g.extend_from_slice(&encode_msg(b'R', &0i32.to_be_bytes()));
-                g.extend_from_slice(&encode_param_status("server_version", "18.4"));
+                g.extend_from_slice(&encode_param_status("server_version", server_version));
                 g.extend_from_slice(&encode_param_status("server_encoding", "UTF8"));
                 g.extend_from_slice(&encode_param_status("client_encoding", "UTF8"));
                 g.extend_from_slice(&encode_param_status("DateStyle", "ISO, MDY"));
@@ -223,8 +237,11 @@ async fn spawn_mock_shard(
                 let _ = sock.flush().await;
 
                 let mut in_tx = false;
+                let mut ref_guc = false;
                 let mut copy_active = false;
-                let mut last_parsed_sql = String::new();
+                let mut prepared_stmts: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                let mut bound_sql = String::new();
 
                 loop {
                     let mut hdr = [0u8; 5];
@@ -244,14 +261,25 @@ async fn spawn_mock_shard(
                     match tag {
                         b'X' => break,
                         b'P' => {
-                            if let Some((_, sql, _)) =
+                            if let Some((name, sql, _)) =
                                 heliosdb_proxy::sharding::extractor::parse_pg_parse_payload(&body)
                             {
-                                last_parsed_sql = sql.to_string();
+                                prepared_stmts.insert(name.to_string(), sql.to_string());
+                                bound_sql = sql.to_string();
                             }
                             let _ = sock.write_all(&encode_msg(b'1', &[])).await;
                         }
                         b'B' => {
+                            if let Some((_, stmt_name, _)) =
+                                heliosdb_proxy::sharding::extractor::parse_pg_bind_payload(
+                                    &body,
+                                    &[],
+                                )
+                            {
+                                if let Some(s) = prepared_stmts.get(&stmt_name) {
+                                    bound_sql = s.clone();
+                                }
+                            }
                             let _ = sock.write_all(&encode_msg(b'2', &[])).await;
                         }
                         b'D' => {
@@ -260,24 +288,72 @@ async fn spawn_mock_shard(
                                 let _ =
                                     sock.write_all(&encode_msg(b't', &0u16.to_be_bytes())).await;
                             }
-                            let reply = encode_typed_rows(&[("shard", 25)], &[], "SELECT 0");
-                            // Strip CommandComplete+ReadyForQuery; send RowDescription only:
-                            let rd_len = 1
-                                + 4
-                                + i32::from_be_bytes(reply[1..5].try_into().unwrap()) as usize;
-                            let _ = sock.write_all(&reply[..rd_len]).await;
+                            let upper = bound_sql.trim().to_ascii_uppercase();
+                            if upper.starts_with("SELECT") {
+                                let reply = encode_typed_rows(&[("shard", 25)], &[], "SELECT 0");
+                                let rd_len = 1
+                                    + 4
+                                    + i32::from_be_bytes(reply[1..5].try_into().unwrap()) as usize;
+                                let _ = sock.write_all(&reply[..rd_len]).await;
+                            } else {
+                                let _ = sock.write_all(&encode_msg(b'n', &[])).await;
+                            }
                         }
                         b'E' => {
-                            st_conn.lock().queries.push(last_parsed_sql.clone());
-                            let mut dr = BytesMut::new();
-                            dr.put_u16(1);
-                            dr.put_i32(shard_label.len() as i32);
-                            dr.extend_from_slice(shard_label.as_bytes());
-                            let mut out = encode_msg(b'D', &dr);
-                            let mut cc = Vec::from(b"SELECT 1\0".as_slice());
-                            out.extend_from_slice(&encode_msg(b'C', &cc));
-                            cc.clear();
-                            let _ = sock.write_all(&out).await;
+                            st_conn.lock().queries.push(bound_sql.clone());
+                            let trim = bound_sql
+                                .trim()
+                                .trim_end_matches(';')
+                                .trim()
+                                .to_ascii_lowercase();
+                            if trim == "begin" {
+                                in_tx = true;
+                                let mut out = Vec::new();
+                                let mut cc = Vec::from(b"BEGIN\0".as_slice());
+                                out.extend_from_slice(&encode_msg(b'C', &cc));
+                                cc.clear();
+                                let _ = sock.write_all(&out).await;
+                            } else if trim == "commit" || trim == "end" || trim == "rollback" {
+                                in_tx = false;
+                                ref_guc = false;
+                                let tag = if trim == "rollback" {
+                                    b"ROLLBACK\0".as_slice()
+                                } else {
+                                    b"COMMIT\0".as_slice()
+                                };
+                                let _ = sock.write_all(&encode_msg(b'C', tag)).await;
+                            } else if trim.contains("currencies") && !ref_guc {
+                                let mut p = Vec::new();
+                                for (k, v) in [
+                                    ('S', "ERROR"),
+                                    ('V', "ERROR"),
+                                    ('C', "HD003"),
+                                    ('M', "reference broadcast GUC required"),
+                                ] {
+                                    p.push(k as u8);
+                                    p.extend_from_slice(v.as_bytes());
+                                    p.push(0);
+                                }
+                                p.push(0);
+                                let _ = sock.write_all(&encode_msg(b'E', &p)).await;
+                            } else if trim.starts_with("update") || trim.starts_with("insert") {
+                                let tag = if trim.starts_with("insert") {
+                                    b"INSERT 0 1\0".as_slice()
+                                } else {
+                                    b"UPDATE 1\0".as_slice()
+                                };
+                                let _ = sock.write_all(&encode_msg(b'C', tag)).await;
+                            } else {
+                                let mut dr = BytesMut::new();
+                                dr.put_u16(1);
+                                dr.put_i32(shard_label.len() as i32);
+                                dr.extend_from_slice(shard_label.as_bytes());
+                                let mut out = encode_msg(b'D', &dr);
+                                let mut cc = Vec::from(b"SELECT 1\0".as_slice());
+                                out.extend_from_slice(&encode_msg(b'C', &cc));
+                                cc.clear();
+                                let _ = sock.write_all(&out).await;
+                            }
                         }
                         b'C' => {
                             let _ = sock.write_all(&encode_msg(b'3', &[])).await;
@@ -313,6 +389,7 @@ async fn spawn_mock_shard(
                             let lower = sql.to_ascii_lowercase();
                             let trim = lower.trim();
                             let is_internal = trim == "select 1"
+                                || trim.starts_with("select heliosdb_require_ready()")
                                 || trim.starts_with("show ")
                                 || trim.starts_with("set local ")
                                 || trim.contains("pg_is_in_recovery");
@@ -329,11 +406,13 @@ async fn spawn_mock_shard(
                                 }
                             }
 
-                            if trim == "select 1" {
+                            if trim == "select 1"
+                                || trim.starts_with("select heliosdb_require_ready()")
+                            {
                                 let _ = sock
                                     .write_all(&encode_typed_rows(
-                                        &[("?column?", 23)],
-                                        &[&["1"]],
+                                        &[("?column?", 16)],
+                                        &[&["t"]],
                                         "SELECT 1",
                                     ))
                                     .await;
@@ -348,12 +427,14 @@ async fn spawn_mock_shard(
                             }
                             if trim.starts_with("begin; set local") {
                                 in_tx = true;
+                                ref_guc = true;
                                 st_conn.lock().queries.push(sql);
                                 let _ = sock.write_all(&encode_tag("SET", b'T')).await;
                                 continue;
                             }
                             if trim == "commit" || trim == "rollback" {
                                 in_tx = false;
+                                ref_guc = false;
                                 st_conn.lock().queries.push(sql.clone());
                                 let tag = if trim == "commit" {
                                     "COMMIT"
@@ -364,6 +445,7 @@ async fn spawn_mock_shard(
                                 continue;
                             }
                             if trim.starts_with("set local hdb.reference_broadcast") {
+                                ref_guc = true;
                                 st_conn.lock().queries.push(sql);
                                 let _ = sock
                                     .write_all(&encode_tag("SET", if in_tx { b'T' } else { b'I' }))
@@ -576,6 +658,7 @@ async fn spawn_mock_shard(
                     let _ = sock.flush().await;
                 }
             });
+            conn_aborts_bg.lock().push(conn_handle.abort_handle());
         }
     });
 
@@ -583,6 +666,7 @@ async fn spawn_mock_shard(
         addr,
         state: st,
         abort: handle.abort_handle(),
+        conn_aborts,
     }
 }
 
@@ -755,6 +839,7 @@ fn build_sharding_cfg(
             default_function: ShardFunction::HdbSlotV1,
             keyless_write: KeylessWritePolicy::Refuse,
             two_phase_commit: true,
+            two_phase_commit_mode: None,
             two_phase_journal_dir: Some(journal_dir.to_path_buf()),
             max_scatter_wait_ms: 800,
             max_merge_memory_bytes,
@@ -1397,4 +1482,241 @@ async fn sharding_2pc_crash_recovery_reconciles_prepared_xacts() {
     assert!(s0.state.lock().prepared_xids.is_empty());
     assert_eq!(s0.state.lock().committed_xids.len(), 1);
     assert_eq!(s1.state.lock().committed_xids.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sharding_prepared_protocol_nano_auto_1pc_and_replica_read_offload() {
+    let dir = common_tmp::tempdir();
+    let s0 = spawn_mock_shard_with_version("s0", "16.0 (HeliosDB Nano 5.0.0)", vec![]).await;
+    let r0 = spawn_mock_shard_with_version("s0-ro", "16.0 (HeliosDB Nano 5.0.0)", vec![]).await;
+    let s1 = spawn_mock_shard_with_version("s1", "16.0 (HeliosDB Nano 5.0.0)", vec![]).await;
+
+    let proxy_port = free_port();
+    let admin_port = free_port();
+    let mut cfg = build_sharding_cfg(
+        s0.addr.to_string(),
+        s1.addr.to_string(),
+        proxy_port,
+        admin_port,
+        dir.path(),
+        PartialResultPolicy::Fail,
+        64 * 1024 * 1024,
+    );
+    cfg.sharding.shards[0].replicas = vec![r0.addr.to_string()];
+    cfg.load_balancer.read_write_split = true;
+    cfg.health.check_query = "auto".to_string();
+    cfg.health.user = Some("postgres".to_string());
+    cfg.health.database = Some("postgres".to_string());
+    cfg.pool_mode.mode = heliosdb_proxy::config::PoolingMode::Transaction;
+    cfg.pool_mode.max_pool_size = 16;
+
+    let (_pp, _ap, abort_proxy) = start_sharded_proxy(cfg).await;
+    let http = reqwest::Client::new();
+    let admin_base = format!("http://127.0.0.1:{admin_port}");
+
+    let (key_s0, _) = find_key_for_shard(0);
+    let (key_s1, _) = find_key_for_shard(1);
+    let mut cli = connect_pg(proxy_port).await;
+
+    // 1. Trigger a simple write so Nano ParameterStatus is observed immediately on s0/s1.
+    let init_r = query_simple(&mut cli, "INSERT INTO currencies (code) VALUES ('USD')").await;
+    assert_eq!(
+        init_r.error_code, None,
+        "ref insert err: {:?}",
+        init_r.error_msg
+    );
+    assert!(
+        s0.state.lock().prepared_xids.is_empty(),
+        "Nano should auto-negotiate 1PC"
+    );
+    assert!(
+        s1.state.lock().prepared_xids.is_empty(),
+        "Nano should auto-negotiate 1PC"
+    );
+
+    let st: serde_json::Value = http
+        .get(format!("{admin_base}/api/sharding/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["backend_engine"], "heliosdb-nano");
+    assert_eq!(st["two_phase_commit_mode"], "auto_1pc_nano");
+
+    // 2. Two-cycle -M prepared simulation (`PQprepare` then `Bind`+`Execute`+`Sync`).
+    let send_prepare = |name: &str, sql: &str| {
+        let mut parse_b = Vec::new();
+        parse_b.extend_from_slice(name.as_bytes());
+        parse_b.push(0);
+        parse_b.extend_from_slice(sql.as_bytes());
+        parse_b.push(0);
+        parse_b.extend_from_slice(&0i16.to_be_bytes());
+        let mut desc_b = Vec::new();
+        desc_b.push(b'S');
+        desc_b.extend_from_slice(name.as_bytes());
+        desc_b.push(0);
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&encode_msg(b'P', &parse_b));
+        batch.extend_from_slice(&encode_msg(b'D', &desc_b));
+        batch.extend_from_slice(&encode_msg(b'S', &[]));
+        batch
+    };
+    let send_exec_prepared = |name: &str, params: &[&str]| {
+        let mut bind_b = Vec::new();
+        bind_b.push(0); // unnamed portal
+        bind_b.extend_from_slice(name.as_bytes());
+        bind_b.push(0);
+        bind_b.extend_from_slice(&0i16.to_be_bytes()); // text param formats
+        bind_b.extend_from_slice(&(params.len() as i16).to_be_bytes());
+        for p in params {
+            bind_b.extend_from_slice(&(p.len() as i32).to_be_bytes());
+            bind_b.extend_from_slice(p.as_bytes());
+        }
+        bind_b.extend_from_slice(&0i16.to_be_bytes());
+        let mut exec_b = Vec::new();
+        exec_b.push(0);
+        exec_b.extend_from_slice(&0i32.to_be_bytes());
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&encode_msg(b'B', &bind_b));
+        batch.extend_from_slice(&encode_msg(b'E', &exec_b));
+        batch.extend_from_slice(&encode_msg(b'S', &[]));
+        batch
+    };
+
+    for (name, sql) in [
+        ("p_beg", "BEGIN"),
+        (
+            "p_upd_s",
+            "UPDATE orders SET total = total + $1 WHERE tenant_id = $2",
+        ),
+        (
+            "p_upd_ref",
+            "UPDATE currencies SET rate = rate + $1 WHERE cid = $2",
+        ),
+        ("p_end", "END"),
+    ] {
+        let w = send_prepare(name, sql);
+        cli.write_all(&w).await.unwrap();
+        let r = read_until_rfq(&mut cli).await;
+        assert_eq!(
+            r.error_code, None,
+            "PQprepare {name} failed: {:?}",
+            r.error_msg
+        );
+    }
+
+    // Transaction spanning s1 SingleShard write + BroadcastWrite SHARD REFERENCE + END.
+    for (name, params) in [
+        ("p_beg", vec![]),
+        ("p_upd_s", vec!["-15", key_s1.as_str()]),
+        ("p_upd_ref", vec!["15", "3"]),
+        ("p_end", vec![]),
+    ] {
+        let w = send_exec_prepared(name, &params);
+        cli.write_all(&w).await.unwrap();
+        let r = read_until_rfq(&mut cli).await;
+        assert_eq!(
+            r.error_code, None,
+            "exec prepared {name} failed: {:?}",
+            r.error_msg
+        );
+    }
+    assert!(
+        s0.state
+            .lock()
+            .queries
+            .iter()
+            .any(|q| q.contains("currencies")),
+        "s0 missed prepared reference broadcast"
+    );
+    assert!(
+        s1.state
+            .lock()
+            .queries
+            .iter()
+            .any(|q| q.contains("currencies")),
+        "s1 missed prepared reference broadcast"
+    );
+    assert!(
+        s0.state.lock().committed_xids.is_empty() && s1.state.lock().committed_xids.is_empty(),
+        "auto_1pc_nano must not issue PREPARE/COMMIT PREPARED"
+    );
+
+    // 3. Per-shard replica read offload + fallback when replica drops.
+    r0.state.lock().queries.clear();
+    let ro_read = query_simple(
+        &mut cli,
+        &format!("SELECT * FROM orders WHERE tenant_id = '{key_s0}'"),
+    )
+    .await;
+    assert_eq!(ro_read.rows, vec![vec!["s0-ro".to_string()]]);
+
+    // `/api/stats` syncs from `ServerState::metrics` on a 250ms interval, so poll briefly.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let stats = loop {
+        let stats: serde_json::Value = http
+            .get(format!("{admin_base}/api/stats"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if stats["traffic"]["reads_offloaded_total"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+            || tokio::time::Instant::now() >= deadline
+        {
+            break stats;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    assert!(
+        stats["traffic"]["reads_offloaded_total"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected reads_offloaded_total >= 1: {stats}"
+    );
+    let st2: serde_json::Value = http
+        .get(format!("{admin_base}/api/sharding/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        st2["replica_reads_total"].as_u64().unwrap_or(0) >= 1,
+        "expected replica_reads_total >= 1: {st2}"
+    );
+
+    // Replica write must NOT land on replica; write goes to primary s0.
+    r0.state.lock().queries.clear();
+    let pri_wr = query_simple(
+        &mut cli,
+        &format!("INSERT INTO orders (tenant_id, id) VALUES ('{key_s0}', 5)"),
+    )
+    .await;
+    assert_eq!(pri_wr.error_code, None);
+    assert!(
+        r0.state.lock().queries.is_empty(),
+        "write leaked to shard replica"
+    );
+
+    // Stop replica and verify transparent fallback to s0 primary with zero error.
+    drop(r0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let fb_read = query_simple(
+        &mut cli,
+        &format!("SELECT * FROM orders WHERE tenant_id = '{key_s0}'"),
+    )
+    .await;
+    assert_eq!(fb_read.error_code, None);
+    assert_eq!(fb_read.rows, vec![vec!["s0".to_string()]]);
+
+    abort_proxy.abort();
 }

@@ -21,6 +21,7 @@ authority and a compatible topology provider for promotion-based recovery.
 | 3 | [Bank Ledger](bank-ledger/) | 3 minutes | Developers, auditors | Check balance conservation during primary restarts; conservation alone cannot detect a lost or duplicated whole transfer. |
 | 4 | [vs PgBouncer](vs-pgbouncer/) | 5 minutes | Technical evaluators | Record client errors and recovery for the actual HA configuration; neither proxy promotes a database in this setup. |
 | 5 | [Lag-Aware Routing](lag-aware-routing/) | 5 minutes | Developers, DBAs | Induce replication lag and watch reads automatically reroute to healthy standbys. Read-your-writes consistency guaranteed. |
+| 6 | [`top` 3-Cluster Live Arena](top-arena/) | 2 minutes | Operators, DBAs | Run an identical concurrent workload across sharded HeliosDB-Nano, PostgreSQL HA (primary + 2 replicas), and Citus (coordinator + 2 workers) while monitoring & hot-tuning with `heliosdb-proxy top`. |
 
 ## Quick Start
 

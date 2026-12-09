@@ -611,7 +611,7 @@ check_query = "SELECT 1"
 | `check_timeout_secs` | u64 | `3` | Max wait for a probe response. |
 | `failure_threshold` | u32 | `3` | Consecutive failures before marking a node unhealthy. |
 | `success_threshold` | u32 | `2` | Consecutive successes before a node marked unhealthy is considered healthy again. |
-| `check_query` | string | `"SELECT 1"` | Health-check query. Used by the daemon only when `[health] user` is set; the default credential-less probe is a PostgreSQL `SSLRequest` liveness check. |
+| `check_query` | string | `"SELECT 1"` | Health-check query. Set `"auto"` to run `SELECT heliosdb_require_ready()` on HeliosDB backends and `SELECT 1` on PostgreSQL. Used only when `[health] user` is set; default credential-less probes use `SSLRequest`. |
 | `user` / `password` / `database` | string / string / string | *(none)* | Optional credentials for the daemon's health and lag probes (H-03/H-04). When set, the daemon connects and runs `check_query` (and, for standbys, WAL-position lag probes) instead of the credential-less protocol probe. |
 
 ---
@@ -3627,7 +3627,7 @@ use `[auth] mode = "scram"` with an `auth_file`, or backends that trust the prox
 
 ## Intelligent Sharding (`[sharding]`) and Fleet Coordination (`[fleet]`)
 
-- `[sharding]` enables zero-overhead key/hash routing (`hdb_slot_v1`, `pg_hash`, `list`, `range`, `schema`, `tenant`), Extended `Parse`/`Bind` extraction, colocation & `keyless_write = "refuse"`, `EXPLAIN SHARD`, parallel scatter-gather merging (`max_merge_memory_bytes`, `partial_results = "fail"|"warn"`), multi-row `INSERT` & `COPY FROM STDIN` splitting, durable `fsync` Two-Phase Commit (`two_phase_commit`, `two_phase_journal_dir`), and `S4` slot-range live handovers. See [docs/sharding.md](sharding.md).
+- `[sharding]` enables zero-overhead key/hash routing (`hdb_slot_v1`, `pg_hash`, `list`, `range`, `schema`, `tenant`), Extended `Parse`/`Bind` extraction, colocation & `keyless_write = "refuse"`, `EXPLAIN SHARD`, parallel scatter-gather merging (`max_merge_memory_bytes`, `partial_results = "fail"|"warn"`), multi-row `INSERT` & `COPY FROM STDIN` splitting, durable `fsync` Two-Phase Commit (`two_phase_commit`, `two_phase_commit_mode = "auto"|"off"|"on"`, `two_phase_journal_dir`), per-shard `replicas` read offload (`[load_balancer] read_write_split = true`), and `S4` slot-range live handovers. See [docs/sharding.md](sharding.md).
 - `[fleet]` configures HMAC-SHA256 authenticated multi-proxy peers (`node_id`, `peers`, `secret`/`secret_file`, `quorum_promote`, `fanout_timeout_ms`), cluster cache invalidation, `heliosdb-proxy cluster` CLI, signed `helios.resume_token` causal tokens, and `/api/upgrade*` orchestration. See [docs/fleet-and-ha.md](fleet-and-ha.md).
 
 ---
@@ -3842,3 +3842,22 @@ terminate the session with `08P01`: a terminal refusal closes the connection and
 lets the backend roll back any uncommitted work, and never sends a synthetic
 ReadyForQuery. The OIDs above are PostgreSQL's; a backend that numbers its
 functions differently needs `"any"`.
+
+### Admin Database Vitals (`[admin.db_vitals]`)
+
+`GET /api/db/vitals` (used by `heliosdb-proxy top`) opens zero backend connections
+unless polled and caches each sweep for `cache_ttl_ms` behind a single-flight lock.
+Credentials default to `[health]` -> `[topology]` -> `[schema_routing]` -> `[http_gateway]`:
+
+```toml
+[admin]
+stats_max_items = 1000
+
+[admin.db_vitals]
+enabled = true
+cache_ttl_ms = 1000     # minimum 100 ms
+query_timeout_ms = 1500 # minimum 100 ms
+# user = "monitor"
+# password = "${MONITOR_PASSWORD}"
+# database = "postgres"
+```

@@ -1199,6 +1199,70 @@ fn error_message(payload: &[u8]) -> String {
     msg_field.unwrap_or_else(|| "<no message>".to_string())
 }
 
+/// Decode concatenated PostgreSQL backend wire frames from a completed simple
+/// query into a [`QueryResult`], enforcing the per-shard byte budget `max_bytes`.
+pub(crate) fn decode_wire_simple_query_result(
+    raw: &[u8],
+    max_bytes: usize,
+) -> std::result::Result<QueryResult, String> {
+    let mut columns: Vec<ColumnMeta> = Vec::new();
+    let mut rows: Vec<Vec<TextValue>> = Vec::new();
+    let mut command_tag = String::new();
+    let mut last_error: Option<String> = None;
+    let mut stored_bytes: usize = 0;
+
+    let mut pos = 0usize;
+    while pos + 5 <= raw.len() {
+        let tag = raw[pos];
+        let body_len =
+            u32::from_be_bytes([raw[pos + 1], raw[pos + 2], raw[pos + 3], raw[pos + 4]]) as usize;
+        if body_len < 4 {
+            return Err("truncated wire frame".to_string());
+        }
+        let total = 1 + body_len;
+        if pos + total > raw.len() {
+            return Err("incomplete wire frame".to_string());
+        }
+        let payload = &raw[pos + 5..pos + total];
+        pos += total;
+
+        match tag {
+            b'T' => columns = parse_row_description(payload),
+            b'D' => {
+                let row = parse_data_row(payload, columns.len()).map_err(|e| e.to_string())?;
+                stored_bytes = stored_bytes.saturating_add(row_text_bytes(&row));
+                if stored_bytes > max_bytes {
+                    return Err("53200: shard result exceeded max_merge_memory_bytes".to_string());
+                }
+                rows.push(row);
+            }
+            b'C' => command_tag = parse_cstring(payload),
+            b'I' => command_tag.clear(),
+            b'E' => last_error = Some(error_message(payload)),
+            b'Z' => {
+                if let Some(err) = last_error {
+                    return Err(err);
+                }
+                return Ok(QueryResult {
+                    columns,
+                    rows,
+                    command_tag,
+                });
+            }
+            _ => {}
+        }
+    }
+    if let Some(err) = last_error {
+        Err(err)
+    } else {
+        Ok(QueryResult {
+            columns,
+            rows,
+            command_tag,
+        })
+    }
+}
+
 async fn read_one(
     stream: &mut Stream,
     buffer: &mut BytesMut,
