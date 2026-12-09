@@ -604,7 +604,7 @@ Useful for watching a single-node drain complete.
 ### GET /version
 
 ```json
-{ "version": "3.3.0", "build_time": "3.3.0" }
+{ "version": "3.3.1", "build_time": "3.3.1" }
 ```
 
 > Both fields derive from the crate version (`CARGO_PKG_VERSION`); `build_time` is the version string, not a wall-clock timestamp.
@@ -664,7 +664,7 @@ Example (abridged; the example fixture has every field):
 ```json
 {
   "schema_version": 1,
-  "proxy_version": "3.3.0",
+  "proxy_version": "3.3.1",
   "generated_at": "2026-11-06T10:15:02.123Z",
   "uptime_secs": 86400,
   "nodes": {
@@ -1461,3 +1461,26 @@ returns `{"enabled": false, ...}`.
 - `GET /api/sharding/advisor` & `POST /api/sharding/what_if` — shard-key/colocation recommendations and candidate layout simulation (`docs/sharding.md`).
 - `GET /api/fleet/status`, `POST /api/fleet/{promote_claim,invalidate}`, and `POST /api/admin/{drain,undrain,reload}` — multi-proxy fleet state, quorum voting, cache invalidation fan-out, draining, and live reload (`docs/fleet-and-ha.md`).
 - `POST /api/upgrade`, `GET /api/upgrade`, `GET /api/upgrade/{id}`, `POST /api/upgrade/{id}/{tick,cancel}` — zero-downtime upgrade orchestration (`physical_standby` and `logical_subscriber`).
+
+---
+
+## Database Engine Vitals & Live Hot Control Plane
+
+### `GET /api/db/vitals`
+
+Returns a read-only, single-flight TTL-cached (`[admin.db_vitals] cache_ttl_ms`, default `1000` ms) engine vitals snapshot across all enabled backend nodes (including shard nodes when `[sharding]` is enabled):
+- `pg_stat_database`: live `commit_tps`, `rollback_tps`, `tup_read_per_sec`, `tup_write_per_sec`, `buffer_hit_ratio`, `deadlocks_total`, `temp_bytes_total`.
+- `pg_stat_activity`: active, idle, `idle in transaction`, lock-waiting, and IO-waiting session counts, `max_query_age_ms`, plus top 15 active/blocked sessions (`pg_blocking_pids`, query text redacted unless `[analytics] expose_query_text = true`).
+- `pg_stat_replication` / standby WAL receive-to-replay delta and checkpointer/bgwriter statistics.
+
+Returns `503` when `[admin.db_vitals] enabled = false`. Opens zero backend connections when unpolled.
+
+### `GET /api/admin/tune`, `POST /api/admin/tune`, `POST /api/admin/tune/undo`
+
+Inspect and hot-patch runtime configuration parameters in-memory (ephemeral by default, `"persist": false`) or atomically persist touched keys to the running `proxy.toml` (`"persist": true`, preserving secrets and `${VAR}` placeholders), backed by a bounded 32-entry undo ring (`POST /api/admin/tune/undo`).
+
+Supported `POST /api/admin/tune` keys:
+- **Routing & HA:** `read_write_split`, `read_strategy`, `standby_reads`, `read_your_writes_ms`, `latency_threshold_ms`, `lag_routing_enabled`, `max_lag_bytes`, `ryw_window_ms`, `write_timeout_secs`, `tr_enabled`, `tr_mode`, `health_check_interval_secs`.
+- **Rate Limiting & Tenancy:** `rate_limit_qps`, `rate_limit_burst`, `rate_limit_max_concurrent`, `rate_limit_on_limit` (`reject` | `queue` | `throttle`), `tenant_caps` (`[{id, max_clients, max_active_queries, max_replay_bytes}]`).
+- **Circuit Breaker:** `circuit_failure_threshold`, `circuit_open_secs`, `circuit_adaptive_enabled`, `circuit_adaptive_sigma`.
+- **Cache & Analytics:** `max_cacheable_response_bytes`, `slow_query_ms`, `analytics_sample_rate`, `expose_query_text`.

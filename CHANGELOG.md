@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.1] - 2026-12-09
+
+Patch release hardening sharded `SHARD REFERENCE` fan-out batching, Extended Protocol (`-M prepared`) sharded execution, HeliosDB-Nano 2PC capability negotiation, per-shard physical standby read offload, `"auto"` `heliosdb_require_ready()` health probing, and Nano-native telemetry in `heliosdb-proxy top`. Notes: [docs/releases/3.3.1.md](docs/releases/3.3.1.md).
+
+### Fixed & Added
+
+- **`SHARD REFERENCE` Atomic Fan-Out Batching & Parallel Pooled Execution (`P0-1`).** Multi-statement 1PC/broadcast participant batches (`SET LOCAL hdb.reference_broadcast = 'on'` + DML) now wrap in `BEGIN ... COMMIT` (rolling back on error) and execute across target shards concurrently on pooled shard connections instead of serial unpooled TCP connects, preserving the session GUC across the DML statement and eliminating fan-out handshake latency.
+- **Native Extended Protocol (`-M prepared`) for Sharded & Reference Writes (`P0-2`).** Pure prepare/describe Extended cycles (`Parse` + `Describe` + `Sync` with zero bound parameters) now forward cleanly to a healthy shard primary without premature key-extraction refusal; `BroadcastWrite`, `DdlFanOut`, and single-shard reference writes execute native Extended frames in parallel over pooled shard connections (`reprepare_statement` on demand); explicit multi-shard `COMMIT`/`ROLLBACK` in Extended mode commits/rolls back all touched shards concurrently; and `substitute_pg_binds_typed` preserves unquoted numeric/boolean literals via parameter OIDs and arithmetic/`LIMIT`/`OFFSET` SQL context.
+- **Nano-Aware `two_phase_commit_mode` Negotiation (`P1-3`).** Added additive `[sharding] two_phase_commit_mode = "auto" | "off" | "on"` (defaulting `two_phase_commit = true` to `"auto"`). Detected HeliosDB-Nano shards (`server_version` / `hdb_capabilities`) automatically negotiate atomic-per-shard 1PC execution under `"auto"` or fail fast with SQLSTATE `0A000` under strict `"on"`, surfacing `backend_engine` and `two_phase_commit_mode` on `GET /api/sharding/status`.
+- **Per-Shard Standby Read Offload & `check_query = "auto"` (`P1-4`).** Sharded read-only queries outside explicit transactions (`SingleShard` and `ScatterRead`) now honor `[load_balancer] read_write_split = true`, per-shard `[[sharding.shards]] replicas`, `[lag_routing]` RYW / causal LSN / `max_lag_bytes` (measured strictly against each shard's own primary WAL LSN), circuit breakers, and fallback to the shard primary, incrementing `reads_offloaded_total` (`helios_shard_replica_reads_total`). Setting `[health] check_query = "auto"` automatically runs `SELECT heliosdb_require_ready()` on HeliosDB backends and `SELECT 1` on PostgreSQL backends.
+- **Nano-Native Telemetry in `heliosdb-proxy top` & `c=64` Durability Parity (`S-1`, `S-3`).** `heliosdb-proxy top` now renders `1-hop NANO SHARD`, `2PC:auto(1PC)`, `Ep:<epoch>`, `+Nro` standby badges, per-shard standby cards, `RO Offload`, and `NSHRD001` move-hold counts; `docs/benchmarks/scripts/reproduce-durability-parity.sh` adds the `option-a-c64` (`c=64`) strict sync scaling suite.
+
 ## [3.3.0] - 2026-12-04
 
 Minor feature release delivering Tracks 1–3 (intelligent sharding, multi-proxy fleet coordination, causal resume tokens, lock-free/striped cache contention optimizations, adaptive compression & TinyLFU admission, peer cache mesh, logical upgrade cutover fix, and HA fault drills) plus the `heliosdb-proxy shard` operator CLI. Non-breaking for 3.2 configurations and library users. Notes: [docs/releases/3.3.0.md](docs/releases/3.3.0.md).

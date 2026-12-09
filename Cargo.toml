@@ -1,6 +1,6 @@
 [package]
 name = "heliosdb-proxy"
-version = "3.3.0"
+version = "3.3.1"
 edition = "2021"
 rust-version = "1.86"
 description = "HeliosProxy - PostgreSQL wire-protocol connection router: pooling, read/write routing, transaction replay across failover, caching, auth, rate limiting, WASM plugins and HTTP/MCP/GraphQL gateways for HeliosDB and PostgreSQL"
@@ -257,6 +257,11 @@ include_dir = "0.7"
 # backend is the JIT; we strip wasi/component-model since the plugin
 # ABI is bare extern "C" exports against linear memory.
 wasmtime = { version = "36.0.16", default-features = false, features = ["cranelift", "runtime", "parallel-compilation"], optional = true }
+
+# POSIX raw-mode terminal & TIOCGWINSZ control for `heliosdb-proxy top`.
+# Reuses `libc` already in Cargo.lock (zero new third-party crates).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # Deterministic reqwest response chunks for cursor checkpoint regressions.
