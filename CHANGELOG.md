@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.2] - 2026-12-10
+
+Patch release hardening HeliosDB-Nano MCP/`/api/branch` branch sandboxes, `[health] user` causal LSN diagnostics and replica-less sharded WAL LSN sampling, columnless sharded `INSERT`/`COPY` resolution, `KeyFamily::Auto` default inference, and `SET helios.tenant` single-shard read pinning. Notes: [docs/releases/3.3.2.md](docs/releases/3.3.2.md).
+
 ### Fixed & Added
 
 - **MCP & `/api/branch` Support for HeliosDB-Nano Backends (`P1`, plus `branch_list` & `branch_drop` sibling fixes).** Added additive `[branch] base_branch` (default `"main"`) and automatic HeliosDB-Nano detection (`route_mode = "nano"` or live `hdb_*` / `HeliosDB` handshake). On Nano backends, `branch_create`, `branch_list`, `branch_switch`, `branch_drop`, and `/api/branch` now emit unquoted `CREATE DATABASE BRANCH <name> FROM <parent>` (mapping omitted/`base_database` targets to `base_branch`), query `SHOW BRANCHES` filtered to `state = 'Active'`, protect `"main"` / `base_branch`, switch `<base_db>@<branch>` sandboxes cleanly, and emit unquoted `DROP DATABASE BRANCH IF EXISTS <name>`.
