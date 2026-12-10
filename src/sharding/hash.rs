@@ -575,6 +575,16 @@ pub fn parse_datum_for_family(family: KeyFamily, raw: &str) -> Result<KeyDatum, 
         return Ok(KeyDatum::Null);
     }
     match family {
+        KeyFamily::Auto => {
+            if let Ok(v) = t.parse::<i64>() {
+                Ok(KeyDatum::Int8(v))
+            } else {
+                Ok(KeyDatum::Text {
+                    value: t.to_string(),
+                    char_trimmed: false,
+                })
+            }
+        }
         KeyFamily::Null => Ok(KeyDatum::Null),
         KeyFamily::Boolean => {
             let lower = t.to_ascii_lowercase();

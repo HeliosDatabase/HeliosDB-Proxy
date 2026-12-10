@@ -24,6 +24,11 @@ impl ProxyServer {
     pub(super) fn spawn_health_checker(&self) -> tokio::task::JoinHandle<()> {
         let state = self.state.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
+        if let Some(msg) =
+            crate::check_cli::lag_or_causal_lsn_health_user_warning(&state.live_config.load())
+        {
+            tracing::warn!("{msg}");
+        }
 
         tokio::spawn(async move {
             // Clamp to a 1s floor: `tokio::time::interval` panics on a zero
@@ -73,6 +78,7 @@ impl ProxyServer {
             let snap = sh.map.snapshot();
             let measure_shard_lag = config.health.user.is_some()
                 && (Self::measures_lag(config) || config.lag_routing.max_lag_bytes > 0);
+            let lag_source_addr = Self::lag_source(state, config).map(|s| s.address().to_string());
             for shard in &snap.shards {
                 sharded_handled.insert(shard.primary.clone());
                 for rep in &shard.replicas {
@@ -80,7 +86,9 @@ impl ProxyServer {
                 }
                 let primary_addr = shard.primary.clone();
                 let replicas = shard.replicas.clone();
-                let sample_pri_lsn = measure_shard_lag && !replicas.is_empty();
+                let sample_pri_lsn = measure_shard_lag
+                    && (!replicas.is_empty()
+                        || lag_source_addr.as_deref() == Some(primary_addr.as_str()));
                 let Some(guard) = state.latency_gate.try_acquire_probe(&primary_addr) else {
                     continue;
                 };
@@ -323,7 +331,9 @@ impl ProxyServer {
                             state.backend_tls_config.load_full(),
                             &shard.primary,
                             false,
-                            measure_shard_lag && !shard.replicas.is_empty(),
+                            measure_shard_lag
+                                && (!shard.replicas.is_empty()
+                                    || source_addr.as_deref() == Some(shard.primary.as_str())),
                             None,
                             Some(&state.metrics.policy),
                             timeout,
@@ -454,7 +464,13 @@ impl ProxyServer {
                     }
                     if let Some(p_lsn) = sample.primary_lsn {
                         node_health.primary_lsn = Some(p_lsn);
-                        state.latest_primary_lsn.fetch_max(p_lsn, Ordering::AcqRel);
+                        if state.sharding.is_none()
+                            || Self::lag_source(state, config)
+                                .map(|s| s.address() == addr)
+                                .unwrap_or(true)
+                        {
+                            state.latest_primary_lsn.fetch_max(p_lsn, Ordering::AcqRel);
+                        }
                     }
                     if let Some(r_lsn) = sample.replay_lsn {
                         node_health.replay_lsn = Some(r_lsn);

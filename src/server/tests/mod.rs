@@ -322,6 +322,7 @@ fn make_test_session_mode(tr_mode: crate::config::TrMode) -> Arc<ClientSession> 
         startup_snapshot_sensitive: std::sync::atomic::AtomicBool::new(false),
         database_switched: std::sync::atomic::AtomicBool::new(false),
         shard_override: parking_lot::Mutex::new(None),
+        tenant_override: parking_lot::Mutex::new(None),
         pending_sharded_copy: parking_lot::Mutex::new(None),
         sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
         sharded_tx_ref_guc: parking_lot::Mutex::new(std::collections::HashSet::new()),

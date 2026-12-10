@@ -16,14 +16,15 @@ use super::common_tmp;
 use bytes::{BufMut, BytesMut};
 use heliosdb_proxy::backend::{BackendConfig, TlsMode};
 use heliosdb_proxy::config::{
-    KeylessWritePolicy, NodeConfig, NodeRole, PartialResultPolicy, ProxyConfig, ShardFunction,
-    ShardGroupConfig, ShardKeyColumn, ShardedTableConfig, ShardingConfig, TableShardClass,
+    KeyFamily, KeylessWritePolicy, NodeConfig, NodeRole, PartialResultPolicy, ProxyConfig,
+    ShardFunction, ShardGroupConfig, ShardKeyColumn, ShardedTableConfig, ShardingConfig,
+    TableShardClass,
 };
 use heliosdb_proxy::server::ProxyServer;
 use heliosdb_proxy::sharding::hash::{hdb_slot_v1, KeyDatum};
 use heliosdb_proxy::sharding::write_coord::{TwoPhaseCoordinator, TwoPhaseFaultPoint};
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
@@ -159,6 +160,8 @@ struct ShardMockState {
     hd002_once: bool,
     drop_next_query: bool,
     scatter_rows: Vec<(String, String, String, String)>, // (tenant_id, sum_amt, cnt, amt)
+    table_schemas: HashMap<String, Vec<(&'static str, u32)>>,
+    schema_probes: Vec<String>,
 }
 
 struct MockShard {
@@ -388,11 +391,31 @@ async fn spawn_mock_shard_with_version(
                             .to_string();
                             let lower = sql.to_ascii_lowercase();
                             let trim = lower.trim();
+
+                            if let Some(tbl) = trim
+                                .strip_prefix("select * from ")
+                                .and_then(|rest| rest.strip_suffix(" limit 0"))
+                            {
+                                let key = tbl.trim().trim_matches('"').to_ascii_lowercase();
+                                let cols = st_conn.lock().table_schemas.get(&key).cloned();
+                                if let Some(cols) = cols {
+                                    st_conn.lock().schema_probes.push(sql.clone());
+                                    let _ = sock
+                                        .write_all(&encode_typed_rows(&cols, &[], "SELECT 0"))
+                                        .await;
+                                    let _ = sock.flush().await;
+                                    continue;
+                                }
+                            }
+
                             let is_internal = trim == "select 1"
                                 || trim.starts_with("select heliosdb_require_ready()")
                                 || trim.starts_with("show ")
                                 || trim.starts_with("set local ")
-                                || trim.contains("pg_is_in_recovery");
+                                || trim.contains("pg_is_in_recovery")
+                                || trim.contains("pg_current_wal_lsn")
+                                || trim.contains("pg_last_wal_replay_lsn")
+                                || trim.contains("pg_last_xact_replay_timestamp");
 
                             if !is_internal {
                                 let drop_it = {
@@ -404,6 +427,52 @@ async fn spawn_mock_shard_with_version(
                                 if drop_it {
                                     break;
                                 }
+                            }
+
+                            if trim.contains("pg_current_wal_lsn") {
+                                let _ = sock
+                                    .write_all(&encode_typed_rows(
+                                        &[("pg_current_wal_lsn", 25)],
+                                        &[&["0/1000000"]],
+                                        "SELECT 1",
+                                    ))
+                                    .await;
+                                continue;
+                            }
+
+                            if trim.contains("pg_last_wal_replay_lsn") {
+                                if trim.contains("replay_timestamp") {
+                                    let _ = sock
+                                        .write_all(&encode_typed_rows(
+                                            &[
+                                                ("pg_last_wal_replay_lsn", 25),
+                                                ("replay_lag_ms", 20),
+                                            ],
+                                            &[&["0/1000000", "0"]],
+                                            "SELECT 1",
+                                        ))
+                                        .await;
+                                } else {
+                                    let _ = sock
+                                        .write_all(&encode_typed_rows(
+                                            &[("pg_last_wal_replay_lsn", 25)],
+                                            &[&["0/1000000"]],
+                                            "SELECT 1",
+                                        ))
+                                        .await;
+                                }
+                                continue;
+                            }
+
+                            if trim.contains("pg_last_xact_replay_timestamp") {
+                                let _ = sock
+                                    .write_all(&encode_typed_rows(
+                                        &[("replay_lag_ms", 20)],
+                                        &[&["0"]],
+                                        "SELECT 1",
+                                    ))
+                                    .await;
+                                continue;
                             }
 
                             if trim == "select 1"
@@ -880,6 +949,7 @@ fn build_sharding_cfg(
                         name: "tenant_id".into(),
                         family: heliosdb_proxy::config::KeyFamily::Text,
                     }],
+                    columns: Vec::new(),
                     function: Some(ShardFunction::HdbSlotV1),
                     keyless_write: None,
                     colocation_group: Some("orders_g".into()),
@@ -892,6 +962,7 @@ fn build_sharding_cfg(
                         name: "user_id".into(),
                         family: heliosdb_proxy::config::KeyFamily::Integer,
                     }],
+                    columns: Vec::new(),
                     function: Some(ShardFunction::HdbSlotV1),
                     keyless_write: None,
                     colocation_group: Some("users_g".into()),
@@ -901,6 +972,7 @@ fn build_sharding_cfg(
                     name: "currencies".into(),
                     class: TableShardClass::Reference,
                     key_columns: Vec::new(),
+                    columns: Vec::new(),
                     function: None,
                     keyless_write: None,
                     colocation_group: None,
@@ -1717,6 +1789,182 @@ async fn sharding_prepared_protocol_nano_auto_1pc_and_replica_read_offload() {
     .await;
     assert_eq!(fb_read.error_code, None);
     assert_eq!(fb_read.rows, vec![vec!["s0".to_string()]]);
+
+    abort_proxy.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sharding_e2e_tenant_reads_auto_family_and_columnless_insert() {
+    let dir = common_tmp::tempdir();
+    let s0 = spawn_mock_shard("s0", vec![]).await;
+    let s1 = spawn_mock_shard("s1", vec![]).await;
+
+    s0.state.lock().table_schemas.insert(
+        "events_probe".into(),
+        vec![("seq_id", 23), ("tenant_key", 25), ("note", 25)],
+    );
+
+    let proxy_port = free_port();
+    let admin_port = free_port();
+    let mut cfg = build_sharding_cfg(
+        s0.addr.to_string(),
+        s1.addr.to_string(),
+        proxy_port,
+        admin_port,
+        dir.path(),
+        PartialResultPolicy::Fail,
+        64 * 1024 * 1024,
+    );
+    // P5 setup: pinned tenant "vip" -> s0; unpinned tenants hash via hdb_slot_v1.
+    cfg.sharding.shards[0].tenants = vec!["vip".into()];
+    // P4 setup: omitted `family` -> defaults to `KeyFamily::Auto`.
+    cfg.sharding.tables = vec![
+        ShardedTableConfig {
+            name: "text_hashed".into(),
+            class: TableShardClass::Sharded,
+            key_columns: vec![ShardKeyColumn {
+                name: "k".into(),
+                family: KeyFamily::Auto,
+            }],
+            columns: Vec::new(),
+            function: Some(ShardFunction::HdbSlotV1),
+            keyless_write: None,
+            colocation_group: None,
+            residency_column: None,
+        },
+        ShardedTableConfig {
+            name: "tenant_items".into(),
+            class: TableShardClass::Sharded,
+            key_columns: vec![ShardKeyColumn {
+                name: "tenant_id".into(),
+                family: KeyFamily::Auto,
+            }],
+            columns: Vec::new(),
+            function: Some(ShardFunction::Tenant),
+            keyless_write: None,
+            colocation_group: None,
+            residency_column: None,
+        },
+        ShardedTableConfig {
+            name: "events_probe".into(),
+            class: TableShardClass::Sharded,
+            key_columns: vec![ShardKeyColumn {
+                name: "tenant_key".into(),
+                family: KeyFamily::Auto,
+            }],
+            columns: Vec::new(),
+            function: Some(ShardFunction::HdbSlotV1),
+            keyless_write: None,
+            colocation_group: None,
+            residency_column: None,
+        },
+    ];
+    let (_pp, _ap, abort_proxy) = start_sharded_proxy(cfg).await;
+
+    let (key_s0, _) = find_key_for_shard(0);
+    let (key_s1, _) = find_key_for_shard(1);
+    let id_s0: i64 = (1i64..500)
+        .find(|&v| hdb_slot_v1(&[KeyDatum::Int8(v)]).unwrap().1 < 8192)
+        .expect("int hashing to s0");
+
+    let mut cli = connect_pg(proxy_port).await;
+
+    // ── P4: Omitted `family` (`KeyFamily::Auto`) routes text keys cleanly ───────
+    let r_auto = query_simple(
+        &mut cli,
+        &format!("SELECT * FROM text_hashed WHERE k = '{key_s1}'"),
+    )
+    .await;
+    assert_eq!(r_auto.error_code, None);
+    assert_eq!(r_auto.rows, vec![vec!["s1".to_string()]]);
+
+    // ── P5: SET / SHOW / RESET helios.tenant pins reads & honors scatter ───────
+    let r_set_vip = query_simple(&mut cli, "SET helios.tenant = 'vip'").await;
+    assert_eq!(r_set_vip.error_code, None);
+    let r_show_vip = query_simple(&mut cli, "SHOW helios.tenant").await;
+    assert_eq!(r_show_vip.error_code, None);
+    assert_eq!(r_show_vip.rows, vec![vec!["vip".to_string()]]);
+
+    s0.state.lock().queries.clear();
+    s1.state.lock().queries.clear();
+    let r_pin1 = query_simple(&mut cli, "SELECT * FROM tenant_items").await;
+    assert_eq!(r_pin1.error_code, None);
+    assert_eq!(r_pin1.rows, vec![vec!["s0".to_string()]]);
+    let r_pin2 = query_simple(&mut cli, "SELECT * FROM tenant_items WHERE active = true").await;
+    assert_eq!(r_pin2.error_code, None);
+    assert_eq!(r_pin2.rows, vec![vec!["s0".to_string()]]);
+    assert_eq!(s0.state.lock().queries.len(), 2);
+    assert!(
+        s1.state.lock().queries.is_empty(),
+        "pinned tenant read leaked to s1"
+    );
+
+    // Unpinned tenant hashes to s1 via hdb_slot_v1 fallback.
+    let unpinned_s1 = &key_s1;
+    let r_set_hash = query_simple(&mut cli, &format!("SET helios.tenant = '{unpinned_s1}'")).await;
+    assert_eq!(r_set_hash.error_code, None);
+    let r_show_hash = query_simple(&mut cli, "SHOW helios.tenant").await;
+    assert_eq!(r_show_hash.rows, vec![vec![unpinned_s1.clone()]]);
+
+    s0.state.lock().queries.clear();
+    s1.state.lock().queries.clear();
+    let r_hash_read = query_simple(&mut cli, "SELECT * FROM tenant_items").await;
+    assert_eq!(r_hash_read.error_code, None);
+    assert_eq!(r_hash_read.rows, vec![vec!["s1".to_string()]]);
+    assert!(
+        s0.state.lock().queries.is_empty(),
+        "unpinned hashed tenant read leaked to s0"
+    );
+    assert_eq!(s1.state.lock().queries.len(), 1);
+
+    // RESET helios.tenant returns to scatter across both shards.
+    let r_reset = query_simple(&mut cli, "RESET helios.tenant").await;
+    assert_eq!(r_reset.error_code, None);
+    s0.state.lock().queries.clear();
+    s1.state.lock().queries.clear();
+    let r_scatter = query_simple(&mut cli, "SELECT * FROM tenant_items").await;
+    assert_eq!(r_scatter.error_code, None);
+    assert_eq!(s0.state.lock().queries.len(), 1);
+    assert_eq!(s1.state.lock().queries.len(), 1);
+    let _ = key_s0;
+
+    // ── P3: Columnless INSERT triggers one-time LIMIT 0 probe & routes by 2nd column ─
+    s0.state.lock().queries.clear();
+    s1.state.lock().queries.clear();
+    s0.state.lock().schema_probes.clear();
+
+    // col 0 (`id_s0`) hashes to s0, col 1 (`key_s1`) hashes to s1.
+    let r_ins1 = query_simple(
+        &mut cli,
+        &format!("INSERT INTO events_probe VALUES ({id_s0}, '{key_s1}', 'hello')"),
+    )
+    .await;
+    assert_eq!(
+        r_ins1.error_code, None,
+        "columnless INSERT failed: {:?}",
+        r_ins1.error_msg
+    );
+    assert_eq!(
+        s0.state.lock().schema_probes,
+        vec![r#"SELECT * FROM "events_probe" LIMIT 0"#.to_string()],
+        "expected one-time LIMIT 0 schema probe on s0"
+    );
+    assert!(
+        s0.state.lock().queries.is_empty(),
+        "columnless INSERT misrouted to column 0 (s0): {:?}",
+        s0.state.lock().queries
+    );
+    assert_eq!(s1.state.lock().queries.len(), 1);
+
+    // Second columnless INSERT reuses cached columns without re-probing.
+    let r_ins2 = query_simple(
+        &mut cli,
+        &format!("INSERT INTO events_probe VALUES ({id_s0}, '{key_s1}', 'second')"),
+    )
+    .await;
+    assert_eq!(r_ins2.error_code, None);
+    assert_eq!(s0.state.lock().schema_probes.len(), 1);
+    assert_eq!(s1.state.lock().queries.len(), 2);
 
     abort_proxy.abort();
 }

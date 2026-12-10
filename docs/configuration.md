@@ -1855,6 +1855,8 @@ causal_lsn = true
 | `causal_lsn` | bool | `true` | Causal read-your-writes: records the primary's latest `primary_lsn` on a session write (or accepts an explicit `SET [LOCAL] helios.min_lsn = '0/...'`, `/*helios:min_lsn=0/...*/`, or gateway `X-Helios-Min-LSN` header) and admits standbys whose sampled `replay_lsn >= min_lsn`, falling back to the primary when no standby has caught up. |
 | `causal_token_secret` | string | *(none)* | Optional HMAC-SHA256 secret signing and verifying `X-Helios-Commit-LSN` / `X-Helios-Min-LSN` tokens on the HTTP SQL and GraphQL gateways so untrusted clients cannot forge LSN floors. |
 
+> **Requirement for WAL LSN & `X-Helios-Commit-LSN` measurement:** Primary/standby WAL positions (`primary_lsn` / `replay_lsn`), byte lag, causal LSN routing, and HTTP `/sql` `X-Helios-Commit-LSN` emission are measured only when `[health] user` is set (e.g., `user = "postgres"`; trust backends need no password). Without `[health] user`, health probes send a credential-less SSLRequest, WAL LSN stays unknown (`X-Helios-Commit-LSN` is omitted), and both daemon startup and `heliosdb-proxy check` emit a warning.
+
 ---
 
 ## Routing Hints (`[routing_hints]`) and `EXPLAIN (HELIOS)`
@@ -3343,7 +3345,7 @@ max_concurrent_requests = 64
 | `allow_insecure` | bool | `false` | Explicit opt-in to bind a non-loopback `listen_address` without authentication. |
 | `use_proxy_tls` | bool | `false` | Serve HTTPS using `[tls]` `cert_path` / `key_path`. |
 | `enforce_hba` | bool | `true` | Enforce `[[hba]]` rules against client IP, role, and database. |
-| `cache_enabled` | bool | `true` | Serve eligible `SELECT` requests through `[cache]` when `[cache] enabled = true`, setting `X-Helios-Cache: hit \| miss \| bypass`. Writes return `X-Helios-Commit-LSN` and reads honor `X-Helios-Min-LSN` (HMAC-verified when `[lag_routing] causal_token_secret` is set). |
+| `cache_enabled` | bool | `true` | Serve eligible `SELECT` requests through `[cache]` when `[cache] enabled = true`, setting `X-Helios-Cache: hit \| miss \| bypass`. Writes return `X-Helios-Commit-LSN` (when `[health] user` is configured so the health checker samples the primary WAL LSN) and reads honor `X-Helios-Min-LSN` (HMAC-verified when `[lag_routing] causal_token_secret` is set). |
 | `query_timeout_ms` | u64 | `30000` | Per-request backend execution timeout, milliseconds. Must be > 0. |
 | `max_concurrent_requests` | usize | `64` | Maximum `/sql` requests admitted concurrently; beyond this the gateway answers `503 Service Unavailable` with `Retry-After` (`/health` is never gated). Must be > 0. |
 | `tenant_header` | string | `""` | With `[multi_tenancy]`: request header naming the tenant (e.g. `X-Helios-Tenant`), verified or overridden by `[auth] tenant_binding` when `use_proxy_auth = true`. |
@@ -3560,14 +3562,18 @@ refuses the copy while any other session is connected to the base database, so k
 the base idle (no open connections) when creating a branch. Once created, a branch is
 an ordinary database: clients connect to it by database name.
 
-**HeliosDB-Nano.** `[branch]` provisioning is not how Nano branches are created. Nano
-branches are created on the Nano server with `CREATE DATABASE BRANCH <name> FROM <parent>
-[AS OF ...]`, and a client selects a branch per connection with the startup parameter
-`database=<db>@<branch>`. The proxy relays that parameter unchanged, and pooling, the
-query cache and transaction-replay re-homing all key on `database`, so each branch is
-kept separate. Names of the form `<db>@<branch>` are subject to the `[[hba]]` rules
-described in [Authentication (`[auth]`) and HBA Rules](#authentication-auth-and-hba-rules-hba).
-This requires a Nano build with per-connection branch support.
+**HeliosDB-Nano.** When `route_mode = "nano"` or connecting to `[branch]` detects a
+HeliosDB-Nano backend (`hdb_*` startup parameters or `HeliosDB` in `server_version`),
+MCP `branch_*` sandbox tools (`branch_create`, `branch_list`, `branch_switch`,
+`branch_drop`) and `/api/branch` translate operations natively: `CREATE DATABASE BRANCH
+<name> FROM <parent>` (resolving omitted `base` or `base_database` to `base_branch`,
+default `"main"`, while keeping explicit `<db>@<parent>` parents), `SHOW BRANCHES`
+filtered to `Active` branches, `<base>@<branch>` session routing, and `DROP DATABASE
+BRANCH IF EXISTS <name>` (protecting `"main"` and `base_branch`). Clients can also
+connect directly using `database=<db>@<branch>`; pooling, query cache, and
+transaction-replay re-homing all key on `database`, keeping each branch isolated and
+subject to `[[hba]]` rules as described in
+[Authentication (`[auth]`) and HBA Rules](#authentication-auth-and-hba-rules-hba).
 
 ```toml
 [branch]
@@ -3578,6 +3584,7 @@ admin_user = "postgres"          # a role with CREATEDB
 admin_password = "${PGPASSWORD}"
 admin_database = "postgres"      # maintenance DB for CREATE/DROP DATABASE
 base_database = "postgres"       # default template when a request omits `base`
+base_branch = "main"             # default parent branch on HeliosDB-Nano backends
 route_enabled = false            # let branch= hints / route plugins move sessions
 route_mode = "database"          # "database" (PostgreSQL) or "nano" (<base>@<name>)
 route_allow = []                 # branch names sessions may move to; empty = any
@@ -3591,9 +3598,10 @@ route_allow = []                 # branch names sessions may move to; empty = an
 | `admin_user` | string | `"postgres"` | Role with CREATEDB privilege. |
 | `admin_password` | string | *(none)* | Password for `admin_user`. |
 | `admin_database` | string | `"postgres"` | Maintenance database to issue CREATE/DROP DATABASE against. |
-| `base_database` | string | `"postgres"` | Default template database when a request omits `base`. |
+| `base_database` | string | `"postgres"` | Default template database when a PostgreSQL branch request omits `base`. |
+| `base_branch` | string | `"main"` | Default parent branch when creating branches on HeliosDB-Nano (used when `base` is omitted or equals `base_database`; also protected from deletion). |
 | `route_enabled` | bool | `false` | Let a `/*helios:branch=<name>*/` routing hint or a route plugin's `branch` answer move a session to a branch (below). Off: such a statement is refused with `42000`, never run on the session's own database. Independent of `enabled`. |
-| `route_mode` | string | `"database"` | How a branch name becomes the database the session connects to: `"database"` (PostgreSQL: the database of that name) or `"nano"` (HeliosDB-Nano: `<base>@<name>`, `<base>` being the database the session started on, without its own `@` part). |
+| `route_mode` | string | `"database"` | How a branch name becomes the database the session connects to: `"database"` (PostgreSQL: the database of that name) or `"nano"` (HeliosDB-Nano: `<base>@<name>`, `<base>` being the database the session started on, without its own `@` part). Also hints MCP/`/api/branch` provisioning to use Nano branch DDL when backends are not yet inspected. |
 | `route_allow` | list of strings | `[]` | Branch names a session may be moved to (`42501` otherwise); empty: any valid name (letters, digits and `_`, not starting with a digit, at most 63; `42602` otherwise). |
 
 ### Branch routing
@@ -3627,7 +3635,7 @@ use `[auth] mode = "scram"` with an `auth_file`, or backends that trust the prox
 
 ## Intelligent Sharding (`[sharding]`) and Fleet Coordination (`[fleet]`)
 
-- `[sharding]` enables zero-overhead key/hash routing (`hdb_slot_v1`, `pg_hash`, `list`, `range`, `schema`, `tenant`), Extended `Parse`/`Bind` extraction, colocation & `keyless_write = "refuse"`, `EXPLAIN SHARD`, parallel scatter-gather merging (`max_merge_memory_bytes`, `partial_results = "fail"|"warn"`), multi-row `INSERT` & `COPY FROM STDIN` splitting, durable `fsync` Two-Phase Commit (`two_phase_commit`, `two_phase_commit_mode = "auto"|"off"|"on"`, `two_phase_journal_dir`), per-shard `replicas` read offload (`[load_balancer] read_write_split = true`), and `S4` slot-range live handovers. See [docs/sharding.md](sharding.md).
+- `[sharding]` enables zero-overhead key/hash routing (`hdb_slot_v1`, `pg_hash`, `list`, `range`, `schema`, `tenant`), Extended `Parse`/`Bind` extraction, automatic `key_columns` `family = "auto"` type inference, `[[sharding.tables]] columns` / `CREATE TABLE` / lazy `LIMIT 0` column resolution for columnless `INSERT` & `COPY FROM STDIN`, `SET`/`SHOW`/`RESET helios.tenant` session read/write pinning, colocation & fail-closed `keyless_write = "refuse"`, `EXPLAIN SHARD`, parallel scatter-gather merging (`max_merge_memory_bytes`, `partial_results = "fail"|"warn"`), multi-row `INSERT` & `COPY FROM STDIN` splitting, durable `fsync` Two-Phase Commit (`two_phase_commit`, `two_phase_commit_mode = "auto"|"off"|"on"`, `two_phase_journal_dir`), per-shard `replicas` read offload (`[load_balancer] read_write_split = true`), and `S4` slot-range live handovers. See [docs/sharding.md](sharding.md).
 - `[fleet]` configures HMAC-SHA256 authenticated multi-proxy peers (`node_id`, `peers`, `secret`/`secret_file`, `quorum_promote`, `fanout_timeout_ms`), cluster cache invalidation, `heliosdb-proxy cluster` CLI, signed `helios.resume_token` causal tokens, and `/api/upgrade*` orchestration. See [docs/fleet-and-ha.md](fleet-and-ha.md).
 
 ---

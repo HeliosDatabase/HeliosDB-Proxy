@@ -70,6 +70,8 @@ pub struct TablePlacement {
     pub name: String,
     pub class: TableShardClass,
     pub key_columns: Vec<ShardKeyColumn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<String>,
     pub function: ShardFunction,
     pub keyless_write: KeylessWritePolicy,
     pub colocation_group: Option<String>,
@@ -82,11 +84,38 @@ impl TablePlacement {
         default_fn: ShardFunction,
         default_kw: KeylessWritePolicy,
     ) -> Self {
+        let function = t.function.unwrap_or(default_fn);
+        let key_columns = t
+            .key_columns
+            .iter()
+            .map(|kc| {
+                let mut kc = kc.clone();
+                if kc.family == KeyFamily::Auto
+                    && matches!(
+                        function,
+                        ShardFunction::Tenant
+                            | ShardFunction::List
+                            | ShardFunction::Range
+                            | ShardFunction::Schema
+                    )
+                {
+                    kc.family = KeyFamily::Text;
+                }
+                kc
+            })
+            .collect();
+        let columns = t
+            .columns
+            .iter()
+            .map(|c| normalize_ident(c))
+            .filter(|c| !c.is_empty())
+            .collect();
         Self {
             name: normalize_ident(&t.name),
             class: t.class,
-            key_columns: t.key_columns.clone(),
-            function: t.function.unwrap_or(default_fn),
+            key_columns,
+            columns,
+            function,
             keyless_write: t.keyless_write.unwrap_or(default_kw),
             colocation_group: t.colocation_group.as_ref().map(|s| s.to_ascii_lowercase()),
             residency_column: t.residency_column.as_ref().map(|s| normalize_ident(s)),
@@ -650,7 +679,12 @@ impl ShardMap {
             Some(tlist) => {
                 let mut m = HashMap::with_capacity(tlist.len());
                 for t in &tlist {
-                    let p = TablePlacement::from_config(t, self.default_fn, self.default_kw);
+                    let mut p = TablePlacement::from_config(t, self.default_fn, self.default_kw);
+                    if p.columns.is_empty() {
+                        if let Some(prev) = snap.tables.get(&p.name) {
+                            p.columns = prev.columns.clone();
+                        }
+                    }
                     m.insert(p.name.clone(), p);
                 }
                 m
@@ -666,6 +700,64 @@ impl ShardMap {
         );
         self.current.store(Arc::new(next));
         version
+    }
+
+    /// Cache ordered column names for `raw_table` (learned from `CREATE TABLE` DDL or `LIMIT 0` probe).
+    pub fn set_table_columns(&self, raw_table: &str, cols: Vec<String>) {
+        let norm_tbl = normalize_ident(raw_table);
+        let cleaned: Vec<String> = cols
+            .into_iter()
+            .map(|c| normalize_ident(&c))
+            .filter(|c| !c.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return;
+        }
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load();
+        let Some(existing) = snap.tables.get(&norm_tbl) else {
+            return;
+        };
+        if existing.columns == cleaned {
+            return;
+        }
+        let mut tables = snap.tables.clone();
+        if let Some(entry) = tables.get_mut(&norm_tbl) {
+            entry.columns = cleaned;
+        }
+        let next = ShardMapSnapshot::compile(
+            snap.version + 1,
+            snap.cluster_id.clone(),
+            snap.shards.clone(),
+            tables,
+            snap.handover_ranges.clone(),
+        );
+        self.current.store(Arc::new(next));
+    }
+
+    /// Clear cached column positions for `raw_table` after `ALTER TABLE` / `DROP TABLE`.
+    pub fn clear_table_columns(&self, raw_table: &str) {
+        let norm_tbl = normalize_ident(raw_table);
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load();
+        let Some(existing) = snap.tables.get(&norm_tbl) else {
+            return;
+        };
+        if existing.columns.is_empty() {
+            return;
+        }
+        let mut tables = snap.tables.clone();
+        if let Some(entry) = tables.get_mut(&norm_tbl) {
+            entry.columns.clear();
+        }
+        let next = ShardMapSnapshot::compile(
+            snap.version + 1,
+            snap.cluster_id.clone(),
+            snap.shards.clone(),
+            tables,
+            snap.handover_ranges.clone(),
+        );
+        self.current.store(Arc::new(next));
     }
 
     /// Atomically move a slot range `start..=end` from `from_shard` to `to_shard` (`S4` final step).
@@ -906,6 +998,7 @@ fn parse_kv_pairs(detail: &str) -> BTreeMap<String, String> {
 /// Map a [`KeyFamily`] default string helper cleanly.
 pub fn key_family_label(f: KeyFamily) -> &'static str {
     match f {
+        KeyFamily::Auto => "auto",
         KeyFamily::Null => "null",
         KeyFamily::Boolean => "boolean",
         KeyFamily::Integer => "integer",

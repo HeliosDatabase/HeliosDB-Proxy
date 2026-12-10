@@ -554,9 +554,12 @@ pub enum ShardFunction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyFamily {
+    /// Automatically infer integer vs text from the shard function and literal/bind shape
+    /// (`text` for `tenant`/`list`/`range`/`schema`, `i64` then `text` fallback for hashes).
+    #[default]
+    Auto,
     Null,
     Boolean,
-    #[default]
     Integer,
     Float,
     Numeric,
@@ -659,6 +662,10 @@ pub struct ShardedTableConfig {
     pub name: String,
     pub class: TableShardClass,
     pub key_columns: Vec<ShardKeyColumn>,
+    /// Optional ordered table column names used to resolve columnless
+    /// `INSERT INTO <table> VALUES (...)` and `COPY <table> FROM STDIN`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<String>,
     pub function: Option<ShardFunction>,
     pub keyless_write: Option<KeylessWritePolicy>,
     pub colocation_group: Option<String>,
@@ -1294,6 +1301,10 @@ pub struct BranchConfig {
     /// Default template database to branch from when a request omits `base`.
     #[serde(default = "default_admin_db")]
     pub base_database: String,
+    /// Default parent branch name on HeliosDB-Nano when creating a branch without
+    /// specifying an explicit parent branch. Defaults to `"main"`.
+    #[serde(default = "default_base_branch")]
+    pub base_branch: String,
     /// Let a `/*helios:branch=<name>*/` routing hint or a route plugin's
     /// `branch` answer move a session to a branch database before its
     /// statement runs (see `route_mode`); `branch=` with no name moves it
@@ -1333,6 +1344,7 @@ impl Default for BranchConfig {
             admin_password: None,
             admin_database: default_admin_db(),
             base_database: default_admin_db(),
+            base_branch: default_base_branch(),
             route_enabled: false,
             route_mode: BranchRouteMode::Database,
             route_allow: Vec::new(),
@@ -1342,6 +1354,10 @@ impl Default for BranchConfig {
 
 fn default_admin_db() -> String {
     "postgres".to_string()
+}
+
+fn default_base_branch() -> String {
+    "main".to_string()
 }
 
 /// Traffic-mirror configuration: replay a sampled share of live (simple-query)
@@ -8581,6 +8597,7 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "sharding.tables.key_columns",
     "sharding.tables.key_columns.name",
     "sharding.tables.key_columns.family",
+    "sharding.tables.columns",
     "sharding.tables.function",
     "sharding.tables.keyless_write",
     "sharding.tables.colocation_group",
@@ -16274,6 +16291,7 @@ exclude = true
                 name: "id".into(),
                 family: KeyFamily::Integer,
             }],
+            columns: vec!["id".into(), "region".into()],
             function: Some(ShardFunction::HdbSlotV1),
             keyless_write: Some(KeylessWritePolicy::Refuse),
             colocation_group: Some("core".into()),

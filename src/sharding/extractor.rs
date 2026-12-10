@@ -84,7 +84,31 @@ impl BindValue {
         match self {
             Self::Null => Ok(KeyDatum::Null),
             Self::Text(s) => parse_datum_for_family(family, s).map_err(|e| e.to_string()),
-            Self::Binary { bytes, .. } => match family {
+            Self::Binary { oid, bytes } => match family {
+                KeyFamily::Auto => match *oid {
+                    Some(16) => self.to_datum(KeyFamily::Boolean),
+                    Some(20 | 21 | 23) => self.to_datum(KeyFamily::Integer),
+                    Some(700 | 701) => self.to_datum(KeyFamily::Float),
+                    Some(2950) => self.to_datum(KeyFamily::Uuid),
+                    Some(1082) => self.to_datum(KeyFamily::Date),
+                    Some(1114 | 1184) => self.to_datum(KeyFamily::Timestamp),
+                    Some(1083) => self.to_datum(KeyFamily::Time),
+                    Some(17) => self.to_datum(KeyFamily::Bytes),
+                    Some(19 | 25 | 1042 | 1043) => self.to_datum(KeyFamily::Text),
+                    _ => {
+                        if !bytes.contains(&0) {
+                            if let Ok(s) = std::str::from_utf8(bytes) {
+                                return parse_datum_for_family(KeyFamily::Auto, s)
+                                    .map_err(|e| e.to_string());
+                            }
+                        }
+                        if matches!(bytes.len(), 2 | 4 | 8) {
+                            self.to_datum(KeyFamily::Integer)
+                        } else {
+                            Ok(KeyDatum::Bytes(bytes.clone()))
+                        }
+                    }
+                },
                 KeyFamily::Boolean => {
                     let b = *bytes.first().ok_or("empty bool binary param")? != 0;
                     Ok(KeyDatum::Bool(b))
@@ -1289,17 +1313,12 @@ impl RoutingPlanCache {
         if let Some((tbl, cols, delim, is_csv, has_header)) = shape.copy_info.clone() {
             if let Some(policy) = snap.table(&tbl) {
                 if policy.class == TableShardClass::Sharded {
+                    // Never fabricate a column list from `policy.key_columns`: keep `cols`
+                    // empty when `COPY tbl FROM STDIN` omitted it so the relay uses known
+                    // table column positions and forwards valid `COPY tbl FROM STDIN` syntax.
                     return RoutePlan::CopySplit {
                         table: tbl,
-                        columns: if cols.is_empty() {
-                            policy
-                                .key_columns
-                                .iter()
-                                .map(|k| normalize_ident(&k.name))
-                                .collect()
-                        } else {
-                            cols
-                        },
+                        columns: cols,
                         delimiter: delim,
                         is_csv,
                         has_header,
@@ -1404,103 +1423,176 @@ impl RoutingPlanCache {
         // Handle INSERT tuple resolution (including multi-row INSERT splitter!).
         if shape.kind == StmtKind::Insert {
             if let Some((_, cols, tuples)) = &shape.insert_tuples {
-                let key_positions = resolve_insert_key_positions(policy, cols);
-                if key_positions.len() == policy.key_columns.len() && !tuples.is_empty() {
-                    let mut per_shard: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
-                    let mut first_slot = None;
-                    let mut used_bind = false;
-                    for (row_idx, (raw_tup, exprs)) in tuples.iter().enumerate() {
-                        let mut datums = Vec::with_capacity(key_positions.len());
-                        let mut raw_strs = Vec::with_capacity(key_positions.len());
-                        for (k_i, pos) in key_positions.iter().enumerate() {
-                            let expr = exprs.get(*pos).unwrap_or(&ExtractedExpr::Null);
-                            if matches!(expr, ExtractedExpr::Param(_)) {
-                                used_bind = true;
-                            }
-                            let fam = policy.key_columns[k_i].family;
-                            match expr.resolve(fam, binds) {
-                                Ok(d) => datums.push(d),
-                                Err(msg) => {
-                                    return RoutePlan::Refuse {
-                                        sqlstate: "22003",
-                                        message: msg,
-                                        reason: RouteReason::RefusedKeylessWrite,
+                if !tuples.is_empty() {
+                    let eff_cols: &[String] = if !cols.is_empty() {
+                        cols.as_slice()
+                    } else {
+                        policy.columns.as_slice()
+                    };
+                    match resolve_insert_key_positions(policy, cols) {
+                        InsertKeyPositions::MissingColumnList => {
+                            if policy.function == ShardFunction::Tenant && session_tenant.is_some()
+                            {
+                                if let Ok((shard_idx, slot)) = resolve_shard_for_key(
+                                    policy,
+                                    &[],
+                                    &[None],
+                                    raw_tbl,
+                                    snap,
+                                    session_tenant,
+                                ) {
+                                    let s = &snap.shards[shard_idx];
+                                    return RoutePlan::SingleShard {
+                                        shard_idx,
+                                        shard_id: s.id.clone(),
+                                        target_addr: s.primary.clone(),
+                                        slot,
+                                        reason: RouteReason::KeyFoundSql,
+                                        table: Some(policy.name.clone()),
+                                        is_write: true,
+                                        set_broadcaster_guc: false,
                                     };
                                 }
                             }
-                            raw_strs.push(expr.resolve_raw(binds));
+                            let keys: Vec<String> =
+                                policy.key_columns.iter().map(|c| c.name.clone()).collect();
+                            return RoutePlan::Refuse {
+                                sqlstate: "0A000",
+                                message: format!(
+                                    "INSERT without an explicit column list refused on sharded table {:?}: \
+                                     specify column names (`INSERT INTO {} (col, ...) VALUES (...)`) or configure \
+                                     `columns` on [[sharding.tables]] so shard key {:?} can be resolved",
+                                    policy.name, policy.name, keys
+                                ),
+                                reason: RouteReason::RefusedKeylessWrite,
+                            };
                         }
-                        if required_region.is_none() {
-                            if let Some(res_col) = &policy.residency_column {
-                                if let Some(pos) = cols.iter().position(|c| c == res_col) {
-                                    if let Some(v) =
-                                        exprs.get(pos).and_then(|e| e.resolve_raw(binds))
-                                    {
-                                        required_region = Some(v.to_ascii_lowercase());
-                                    }
+                        InsertKeyPositions::MissingShardKeyInColumnList => {
+                            if policy.function == ShardFunction::Tenant && session_tenant.is_some()
+                            {
+                                if let Ok((shard_idx, slot)) = resolve_shard_for_key(
+                                    policy,
+                                    &[],
+                                    &[None],
+                                    raw_tbl,
+                                    snap,
+                                    session_tenant,
+                                ) {
+                                    let s = &snap.shards[shard_idx];
+                                    return RoutePlan::SingleShard {
+                                        shard_idx,
+                                        shard_id: s.id.clone(),
+                                        target_addr: s.primary.clone(),
+                                        slot,
+                                        reason: RouteReason::KeyFoundSql,
+                                        table: Some(policy.name.clone()),
+                                        is_write: true,
+                                        set_broadcaster_guc: false,
+                                    };
                                 }
                             }
                         }
-                        let (shard_idx, slot) = match resolve_shard_for_key(
-                            policy,
-                            &datums,
-                            &raw_strs,
-                            raw_tbl,
-                            snap,
-                            session_tenant,
-                        ) {
-                            Ok(res) => res,
-                            Err((code, msg)) => {
-                                return RoutePlan::Refuse {
-                                    sqlstate: code,
-                                    message: msg,
-                                    reason: RouteReason::RefusedKeylessWrite,
+                        InsertKeyPositions::Positions(key_positions) => {
+                            let mut per_shard: HashMap<usize, Vec<(usize, String)>> =
+                                HashMap::new();
+                            let mut first_slot = None;
+                            let mut used_bind = false;
+                            for (row_idx, (raw_tup, exprs)) in tuples.iter().enumerate() {
+                                let mut datums = Vec::with_capacity(key_positions.len());
+                                let mut raw_strs = Vec::with_capacity(key_positions.len());
+                                for (k_i, pos) in key_positions.iter().enumerate() {
+                                    let expr = exprs.get(*pos).unwrap_or(&ExtractedExpr::Null);
+                                    if matches!(expr, ExtractedExpr::Param(_)) {
+                                        used_bind = true;
+                                    }
+                                    let fam = policy.key_columns[k_i].family;
+                                    match expr.resolve(fam, binds) {
+                                        Ok(d) => datums.push(d),
+                                        Err(msg) => {
+                                            return RoutePlan::Refuse {
+                                                sqlstate: "22003",
+                                                message: msg,
+                                                reason: RouteReason::RefusedKeylessWrite,
+                                            };
+                                        }
+                                    }
+                                    raw_strs.push(expr.resolve_raw(binds));
+                                }
+                                if required_region.is_none() {
+                                    if let Some(res_col) = &policy.residency_column {
+                                        if let Some(pos) =
+                                            eff_cols.iter().position(|c| c == res_col)
+                                        {
+                                            if let Some(v) =
+                                                exprs.get(pos).and_then(|e| e.resolve_raw(binds))
+                                            {
+                                                required_region = Some(v.to_ascii_lowercase());
+                                            }
+                                        }
+                                    }
+                                }
+                                let (shard_idx, slot) = match resolve_shard_for_key(
+                                    policy,
+                                    &datums,
+                                    &raw_strs,
+                                    raw_tbl,
+                                    snap,
+                                    session_tenant,
+                                ) {
+                                    Ok(res) => res,
+                                    Err((code, msg)) => {
+                                        return RoutePlan::Refuse {
+                                            sqlstate: code,
+                                            message: msg,
+                                            reason: RouteReason::RefusedKeylessWrite,
+                                        };
+                                    }
+                                };
+                                if let Err(msg) =
+                                    check_residency(shard_idx, required_region.as_deref(), snap)
+                                {
+                                    return RoutePlan::Refuse {
+                                        sqlstate: "0A000",
+                                        message: msg,
+                                        reason: RouteReason::RefusedResidency,
+                                    };
+                                }
+                                if first_slot.is_none() {
+                                    first_slot = slot;
+                                }
+                                per_shard
+                                    .entry(shard_idx)
+                                    .or_default()
+                                    .push((row_idx + 1, raw_tup.clone()));
+                            }
+                            if per_shard.len() == 1 {
+                                let (&shard_idx, _) = per_shard.iter().next().unwrap();
+                                let s = &snap.shards[shard_idx];
+                                return RoutePlan::SingleShard {
+                                    shard_idx,
+                                    shard_id: s.id.clone(),
+                                    target_addr: s.primary.clone(),
+                                    slot: first_slot,
+                                    reason: if used_bind {
+                                        RouteReason::KeyFoundBind
+                                    } else {
+                                        RouteReason::KeyFoundSql
+                                    },
+                                    table: Some(policy.name.clone()),
+                                    is_write: true,
+                                    set_broadcaster_guc: false,
                                 };
                             }
-                        };
-                        if let Err(msg) =
-                            check_residency(shard_idx, required_region.as_deref(), snap)
-                        {
-                            return RoutePlan::Refuse {
-                                sqlstate: "0A000",
-                                message: msg,
-                                reason: RouteReason::RefusedResidency,
+                            let insert_prefix = extract_insert_prefix(sql)
+                                .unwrap_or_else(|| format!("INSERT INTO {}", raw_tbl));
+                            return RoutePlan::MultiRowInsertSplit {
+                                table: policy.name.clone(),
+                                insert_prefix,
+                                per_shard_rows: per_shard,
+                                reason: RouteReason::MultiRowInsertSplit,
                             };
                         }
-                        if first_slot.is_none() {
-                            first_slot = slot;
-                        }
-                        per_shard
-                            .entry(shard_idx)
-                            .or_default()
-                            .push((row_idx + 1, raw_tup.clone()));
                     }
-                    if per_shard.len() == 1 {
-                        let (&shard_idx, _) = per_shard.iter().next().unwrap();
-                        let s = &snap.shards[shard_idx];
-                        return RoutePlan::SingleShard {
-                            shard_idx,
-                            shard_id: s.id.clone(),
-                            target_addr: s.primary.clone(),
-                            slot: first_slot,
-                            reason: if used_bind {
-                                RouteReason::KeyFoundBind
-                            } else {
-                                RouteReason::KeyFoundSql
-                            },
-                            table: Some(policy.name.clone()),
-                            is_write: true,
-                            set_broadcaster_guc: false,
-                        };
-                    }
-                    let insert_prefix = extract_insert_prefix(sql)
-                        .unwrap_or_else(|| format!("INSERT INTO {}", raw_tbl));
-                    return RoutePlan::MultiRowInsertSplit {
-                        table: policy.name.clone(),
-                        insert_prefix,
-                        per_shard_rows: per_shard,
-                        reason: RouteReason::MultiRowInsertSplit,
-                    };
                 }
             }
         }
@@ -1711,18 +1803,36 @@ fn resolve_explicit_override(
     }
 }
 
-fn resolve_insert_key_positions(policy: &TablePlacement, cols: &[String]) -> Vec<usize> {
-    if cols.is_empty() {
-        return (0..policy.key_columns.len()).collect();
+enum InsertKeyPositions {
+    Positions(Vec<usize>),
+    MissingColumnList,
+    MissingShardKeyInColumnList,
+}
+
+fn resolve_insert_key_positions(policy: &TablePlacement, cols: &[String]) -> InsertKeyPositions {
+    if policy.key_columns.is_empty() {
+        return InsertKeyPositions::Positions(Vec::new());
+    }
+    let eff_cols: &[String] = if !cols.is_empty() {
+        cols
+    } else {
+        policy.columns.as_slice()
+    };
+    if eff_cols.is_empty() {
+        return InsertKeyPositions::MissingColumnList;
     }
     let mut positions = Vec::with_capacity(policy.key_columns.len());
     for kc in &policy.key_columns {
         let norm_k = normalize_ident(&kc.name);
-        if let Some(pos) = cols.iter().position(|c| *c == norm_k) {
+        if let Some(pos) = eff_cols.iter().position(|c| *c == norm_k) {
             positions.push(pos);
         }
     }
-    positions
+    if positions.len() == policy.key_columns.len() {
+        InsertKeyPositions::Positions(positions)
+    } else {
+        InsertKeyPositions::MissingShardKeyInColumnList
+    }
 }
 
 fn extract_insert_prefix(sql: &str) -> Option<String> {
@@ -1741,64 +1851,66 @@ fn resolve_where_key_targets(
     snap: &ShardMapSnapshot,
     session_tenant: Option<&str>,
 ) -> ResolvedShardTargets {
-    // Tenant function can use session_tenant even if predicate is absent.
-    if policy.function == ShardFunction::Tenant && preds.is_empty() {
-        if let Some(t) = session_tenant {
-            if let Some(&idx) = snap.tenant_map.get(t) {
-                let mut set = BTreeSet::new();
-                set.insert(idx);
-                return Ok(Some((set, None, false)));
-            }
-        }
-    }
-
     if policy.key_columns.len() == 1 {
         let kc = &policy.key_columns[0];
         let norm_col = normalize_ident(&kc.name);
-        let Some(exprs) = preds.get(&norm_col) else {
-            return Ok(None);
-        };
-        let mut set = BTreeSet::new();
-        let mut first_slot = None;
+        if let Some(exprs) = preds.get(&norm_col) {
+            let mut set = BTreeSet::new();
+            let mut first_slot = None;
+            let mut used_bind = false;
+            for expr in exprs {
+                if matches!(expr, ExtractedExpr::Param(_)) {
+                    used_bind = true;
+                }
+                let d = expr.resolve(kc.family, binds).map_err(|m| ("22003", m))?;
+                let raw = expr.resolve_raw(binds);
+                let (idx, slot) =
+                    resolve_shard_for_key(policy, &[d], &[raw], raw_tbl, snap, session_tenant)?;
+                if first_slot.is_none() {
+                    first_slot = slot;
+                }
+                set.insert(idx);
+            }
+            return Ok(Some((set, first_slot, used_bind)));
+        }
+    } else if policy.key_columns.len() > 1 {
+        // Composite key (`k1 = v1 AND k2 = v2`): require all key columns present.
+        let mut datums = Vec::with_capacity(policy.key_columns.len());
+        let mut raws = Vec::with_capacity(policy.key_columns.len());
         let mut used_bind = false;
-        for expr in exprs {
-            if matches!(expr, ExtractedExpr::Param(_)) {
+        let mut all_present = true;
+        for kc in &policy.key_columns {
+            let norm_col = normalize_ident(&kc.name);
+            let Some(first) = preds.get(&norm_col).and_then(|v| v.first()) else {
+                all_present = false;
+                break;
+            };
+            if matches!(first, ExtractedExpr::Param(_)) {
                 used_bind = true;
             }
-            let d = expr.resolve(kc.family, binds).map_err(|m| ("22003", m))?;
-            let raw = expr.resolve_raw(binds);
-            let (idx, slot) =
-                resolve_shard_for_key(policy, &[d], &[raw], raw_tbl, snap, session_tenant)?;
-            if first_slot.is_none() {
-                first_slot = slot;
-            }
-            set.insert(idx);
+            datums.push(first.resolve(kc.family, binds).map_err(|m| ("22003", m))?);
+            raws.push(first.resolve_raw(binds));
         }
-        return Ok(Some((set, first_slot, used_bind)));
+        if all_present {
+            let (idx, slot) =
+                resolve_shard_for_key(policy, &datums, &raws, raw_tbl, snap, session_tenant)?;
+            let mut set = BTreeSet::new();
+            set.insert(idx);
+            return Ok(Some((set, slot, used_bind)));
+        }
     }
 
-    // Composite key (`k1 = v1 AND k2 = v2`): require all key columns present.
-    let mut datums = Vec::with_capacity(policy.key_columns.len());
-    let mut raws = Vec::with_capacity(policy.key_columns.len());
-    let mut used_bind = false;
-    for kc in &policy.key_columns {
-        let norm_col = normalize_ident(&kc.name);
-        let Some(exprs) = preds.get(&norm_col) else {
-            return Ok(None);
-        };
-        let Some(first) = exprs.first() else {
-            return Ok(None);
-        };
-        if matches!(first, ExtractedExpr::Param(_)) {
-            used_bind = true;
-        }
-        datums.push(first.resolve(kc.family, binds).map_err(|m| ("22003", m))?);
-        raws.push(first.resolve_raw(binds));
+    // Tenant function pins reads and writes to `session_tenant` (including hash fallback)
+    // whenever no explicit shard-key predicate overrides it, even with other WHERE filters.
+    if policy.function == ShardFunction::Tenant && session_tenant.is_some() {
+        let (idx, slot) =
+            resolve_shard_for_key(policy, &[], &[None], raw_tbl, snap, session_tenant)?;
+        let mut set = BTreeSet::new();
+        set.insert(idx);
+        return Ok(Some((set, slot, false)));
     }
-    let (idx, slot) = resolve_shard_for_key(policy, &datums, &raws, raw_tbl, snap, session_tenant)?;
-    let mut set = BTreeSet::new();
-    set.insert(idx);
-    Ok(Some((set, slot, used_bind)))
+
+    Ok(None)
 }
 
 /// Resolve shard index & optional virtual slot `0..16384` for a key vector under `policy`.
@@ -1925,8 +2037,8 @@ pub fn parse_explain_shard(sql: &str) -> Option<&str> {
     None
 }
 
-/// Detect `SET [SESSION | LOCAL] helios.shard (= | TO) <val>` -> `Some(Ok(Some("s0") | None))`.
-pub fn parse_set_helios_shard(sql: &str) -> Option<Result<Option<String>, String>> {
+/// Detect `SET [SESSION | LOCAL] <guc> (= | TO) <val>` -> `Some(rhs_unquoted)`.
+fn parse_set_guc_value(sql: &str, guc_name: &str) -> Option<String> {
     let trimmed = crate::protocol::skip_leading_comments(sql).trim();
     let stmt = trimmed.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
     if stmt.len() <= 3
@@ -1945,11 +2057,10 @@ pub fn parse_set_helios_shard(sql: &str) -> Option<Result<Option<String>, String
             break;
         }
     }
-    let target = "helios.shard";
-    if rest.len() <= target.len() || !rest[..target.len()].eq_ignore_ascii_case(target) {
+    if rest.len() <= guc_name.len() || !rest[..guc_name.len()].eq_ignore_ascii_case(guc_name) {
         return None;
     }
-    let after = &rest[target.len()..];
+    let after = &rest[guc_name.len()..];
     let rhs = if let Some(s) = after.trim_start().strip_prefix('=') {
         Some(s.trim())
     } else if after.starts_with(|c: char| c.is_ascii_whitespace()) {
@@ -1965,11 +2076,208 @@ pub fn parse_set_helios_shard(sql: &str) -> Option<Result<Option<String>, String
     } else {
         None
     }?;
-    let val = unquote_sql_str(rhs).trim().to_string();
+    Some(unquote_sql_str(rhs).trim().to_string())
+}
+
+fn is_reset_guc(sql: &str, guc_name: &str) -> bool {
+    let trimmed = crate::protocol::skip_leading_comments(sql).trim();
+    let stmt = trimmed.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
+    stmt.len() > 5
+        && stmt[..5].eq_ignore_ascii_case("RESET")
+        && stmt[5..].starts_with(|c: char| c.is_ascii_whitespace())
+        && stmt[5..].trim().eq_ignore_ascii_case(guc_name)
+}
+
+/// Detect `SET [SESSION | LOCAL] helios.shard (= | TO) <val>` or `RESET helios.shard`.
+pub fn parse_set_helios_shard(sql: &str) -> Option<Result<Option<String>, String>> {
+    if is_reset_guc(sql, "helios.shard") {
+        return Some(Ok(None));
+    }
+    let val = parse_set_guc_value(sql, "helios.shard")?;
     if val.is_empty() || val.eq_ignore_ascii_case("default") || val.eq_ignore_ascii_case("auto") {
         Some(Ok(None))
     } else {
         Some(Ok(Some(val)))
+    }
+}
+
+/// Detect `SET [SESSION | LOCAL] helios.tenant (= | TO) <val>` or `RESET helios.tenant`.
+pub fn parse_set_helios_tenant(sql: &str) -> Option<Option<String>> {
+    if is_reset_guc(sql, "helios.tenant") {
+        return Some(None);
+    }
+    let val = parse_set_guc_value(sql, "helios.tenant")?;
+    if val.is_empty() || val.eq_ignore_ascii_case("default") {
+        Some(None)
+    } else {
+        Some(Some(val))
+    }
+}
+
+/// Detect `SHOW helios.tenant`.
+pub fn is_show_helios_tenant(sql: &str) -> bool {
+    let trimmed = crate::protocol::skip_leading_comments(sql).trim();
+    let stmt = trimmed.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
+    stmt.len() > 4
+        && stmt[..4].eq_ignore_ascii_case("SHOW")
+        && stmt[4..].starts_with(|c: char| c.is_ascii_whitespace())
+        && stmt[4..].trim().eq_ignore_ascii_case("helios.tenant")
+}
+
+/// Detect `RESET ALL` or `DISCARD ALL`.
+pub fn is_reset_or_discard_all(sql: &str) -> bool {
+    let trimmed = crate::protocol::skip_leading_comments(sql).trim();
+    let stmt = trimmed.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
+    let (toks, _) = tokenize_sql(stmt);
+    toks.len() == 2 && (toks[0].is_kw("RESET") || toks[0].is_kw("DISCARD")) && toks[1].is_kw("ALL")
+}
+
+/// Parse `CREATE [TEMP|TEMPORARY|UNLOGGED] TABLE [IF NOT EXISTS] [schema.]tbl (col1 ..., ...)`
+/// returning `(raw_table_name, normalized_column_names)`.
+pub fn parse_create_table_columns(sql: &str) -> Option<(String, Vec<String>)> {
+    let (toks, _) = tokenize_sql(sql);
+    if !toks.first().is_some_and(|t| t.is_kw("CREATE")) {
+        return None;
+    }
+    let mut pos = 1usize;
+    while let Some(t) = toks.get(pos) {
+        if t.is_kw("TEMP") || t.is_kw("TEMPORARY") || t.is_kw("UNLOGGED") {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    if !toks.get(pos).is_some_and(|t| t.is_kw("TABLE")) {
+        return None;
+    }
+    pos += 1;
+    if toks.get(pos).is_some_and(|t| t.is_kw("IF")) {
+        pos += 1;
+        if toks.get(pos).is_some_and(|t| t.is_kw("NOT")) {
+            pos += 1;
+        }
+        if toks.get(pos).is_some_and(|t| t.is_kw("EXISTS")) {
+            pos += 1;
+        }
+    }
+    let (tbl, _) = read_qualified_table(&toks, pos)?;
+    let mut i = if matches!(toks.get(pos + 1), Some(Tok::Sym("."))) {
+        pos + 3
+    } else {
+        pos + 1
+    };
+    if !matches!(toks.get(i), Some(Tok::Sym("("))) {
+        return None;
+    }
+    i += 1;
+    let mut cols = Vec::new();
+    let mut depth = 1usize;
+    let mut at_item_start = true;
+    while i < toks.len() && depth > 0 {
+        match &toks[i] {
+            Tok::Sym("(") => {
+                depth += 1;
+                at_item_start = false;
+            }
+            Tok::Sym(")") => {
+                depth = depth.saturating_sub(1);
+                at_item_start = false;
+                if depth == 0 {
+                    break;
+                }
+            }
+            Tok::Sym(",") if depth == 1 => {
+                at_item_start = true;
+            }
+            tok if depth == 1 && at_item_start => {
+                at_item_start = false;
+                let is_constraint = tok.is_kw("CONSTRAINT")
+                    || tok.is_kw("PRIMARY")
+                    || tok.is_kw("UNIQUE")
+                    || tok.is_kw("FOREIGN")
+                    || tok.is_kw("CHECK")
+                    || tok.is_kw("EXCLUDE")
+                    || tok.is_kw("LIKE")
+                    || tok.is_kw("SHARD");
+                if !is_constraint {
+                    if let Some(col_name) = tok.as_ident() {
+                        cols.push(col_name);
+                    }
+                }
+            }
+            _ => {
+                at_item_start = false;
+            }
+        }
+        i += 1;
+    }
+    (!cols.is_empty()).then_some((tbl, cols))
+}
+
+/// Return `Some(raw_table_name)` when `sql` is `ALTER TABLE` or `DROP TABLE` DDL.
+pub fn parse_alter_or_drop_table(sql: &str) -> Option<String> {
+    let (toks, _) = tokenize_sql(sql);
+    let is_alter_or_drop = toks
+        .first()
+        .is_some_and(|t| t.is_kw("ALTER") || t.is_kw("DROP"))
+        && toks.get(1).is_some_and(|t| t.is_kw("TABLE"));
+    if !is_alter_or_drop {
+        return None;
+    }
+    let mut p = 2usize;
+    if toks.get(p).is_some_and(|t| t.is_kw("IF")) {
+        p += 1;
+        if toks.get(p).is_some_and(|t| t.is_kw("EXISTS")) {
+            p += 1;
+        }
+    }
+    if toks.get(p).is_some_and(|t| t.is_kw("ONLY")) {
+        p += 1;
+    }
+    let (tbl, _) = read_qualified_table(&toks, p)?;
+    Some(tbl)
+}
+
+/// Return `Some(raw_table)` when `sql` is a columnless `INSERT` or `COPY` targeting a
+/// sharded table whose ordered column list has not yet been learned/configured in `snap`.
+pub fn columnless_write_needs_schema(sql: &str, snap: &ShardMapSnapshot) -> Option<String> {
+    let (toks, _) = tokenize_sql(sql);
+    let first = toks.first()?;
+    let (raw_t, has_col_list) = if first.is_kw("INSERT") {
+        let into_pos = if toks.get(1).is_some_and(|t| t.is_kw("INTO")) {
+            2
+        } else {
+            1
+        };
+        let (tbl, _) = read_qualified_table(&toks, into_pos)?;
+        let after = if matches!(toks.get(into_pos + 1), Some(Tok::Sym("."))) {
+            into_pos + 3
+        } else {
+            into_pos + 1
+        };
+        (tbl, matches!(toks.get(after), Some(Tok::Sym("("))))
+    } else if first.is_kw("COPY") {
+        let (tbl, _) = read_qualified_table(&toks, 1)?;
+        let after = if matches!(toks.get(2), Some(Tok::Sym("."))) {
+            4
+        } else {
+            2
+        };
+        (tbl, matches!(toks.get(after), Some(Tok::Sym("("))))
+    } else {
+        return None;
+    };
+    if has_col_list {
+        return None;
+    }
+    let policy = snap.table(&raw_t)?;
+    if policy.class == TableShardClass::Sharded
+        && !policy.key_columns.is_empty()
+        && policy.columns.is_empty()
+    {
+        Some(raw_t)
+    } else {
+        None
     }
 }
 
@@ -2376,5 +2684,402 @@ mod tests {
             substitute_pg_binds_typed("UPDATE t SET bal = bal + $1 WHERE name = $2", &binds, &[]),
             "UPDATE t SET bal = bal + -13543 WHERE name = '1077'"
         );
+    }
+
+    #[test]
+    fn columnless_insert_refuses_until_columns_known_and_routes_nonfirst_key() {
+        let mut cfg = ShardingConfig {
+            enabled: true,
+            default_function: ShardFunction::HdbSlotV1,
+            keyless_write: KeylessWritePolicy::Refuse,
+            shards: vec![
+                ShardGroupConfig {
+                    id: "shard-0".into(),
+                    primary: "127.0.0.1:5431".into(),
+                    slot_ranges: vec![(0, 8191)],
+                    ..Default::default()
+                },
+                ShardGroupConfig {
+                    id: "shard-1".into(),
+                    primary: "127.0.0.1:5432".into(),
+                    slot_ranges: vec![(8192, 16383)],
+                    ..Default::default()
+                },
+            ],
+            tables: vec![ShardedTableConfig {
+                name: "orders".into(),
+                class: TableShardClass::Sharded,
+                key_columns: vec![ShardKeyColumn {
+                    name: "customer_id".into(),
+                    family: KeyFamily::Integer,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let map = super::super::map::ShardMap::from_config(&cfg);
+        let cache = RoutingPlanCache::new();
+
+        // Pick two integer keys hashing to distinct shards (`42` -> shard-0).
+        let k_s0: i64 = 42;
+        let (_, s0_slot) = hdb_slot_v1(&[KeyDatum::Int8(k_s0)]).unwrap();
+        assert!(s0_slot < 8192);
+        let k_s1: i64 = (1i64..200)
+            .find(|&v| hdb_slot_v1(&[KeyDatum::Int8(v)]).unwrap().1 >= 8192)
+            .expect("integer key for shard-1");
+
+        // 1. Unknown column list -> must fail closed (`0A000`), never route by column 0.
+        let snap_unknown = map.snapshot();
+        match cache.plan(
+            &format!("INSERT INTO orders VALUES ({k_s1}, {k_s0}, 'x')"),
+            &[],
+            &snap_unknown,
+            None,
+            None,
+        ) {
+            RoutePlan::Refuse {
+                sqlstate, reason, ..
+            } => {
+                assert_eq!(sqlstate, "0A000");
+                assert_eq!(reason, RouteReason::RefusedKeylessWrite);
+            }
+            other => panic!("expected fail-closed refusal before schema known: {other:?}"),
+        }
+
+        // 2. Capture CREATE TABLE columns cleanly (ignoring PK / SHARD KEY constraints).
+        let (tbl, parsed_cols) = parse_create_table_columns(
+            "CREATE TABLE IF NOT EXISTS orders (seq_id INT PRIMARY KEY, customer_id BIGINT NOT NULL, note TEXT, SHARD KEY (customer_id))",
+        )
+        .expect("parse CREATE TABLE columns");
+        assert_eq!(tbl, "orders");
+        assert_eq!(parsed_cols, vec!["seq_id", "customer_id", "note"]);
+        map.set_table_columns(&tbl, parsed_cols);
+        let snap_known = map.snapshot();
+
+        // 3. Columnless INSERT routes by 2nd column (`customer_id`), NOT 1st column (`seq_id`).
+        let sql_columnless = format!("INSERT INTO orders VALUES ({k_s1}, {k_s0}, 'x')");
+        let sql_explicit =
+            format!("INSERT INTO orders (seq_id, customer_id, note) VALUES ({k_s1}, {k_s0}, 'x')");
+        let explicit_shard = match cache.plan(&sql_explicit, &[], &snap_known, None, None) {
+            RoutePlan::SingleShard { shard_id, .. } => shard_id,
+            other => panic!("expected explicit SingleShard: {other:?}"),
+        };
+        assert_eq!(explicit_shard, "shard-0");
+        match cache.plan(&sql_columnless, &[], &snap_known, None, None) {
+            RoutePlan::SingleShard {
+                shard_id,
+                slot,
+                is_write: true,
+                ..
+            } => {
+                assert_eq!(shard_id, explicit_shard);
+                assert_eq!(slot, Some(s0_slot));
+            }
+            other => panic!("expected SingleShard via 2nd column: {other:?}"),
+        }
+
+        // 4. Multi-row columnless INSERT splits across shards using column index 1.
+        match cache.plan(
+            &format!("INSERT INTO orders VALUES (1, {k_s0}, 'a'), (2, {k_s1}, 'b')"),
+            &[],
+            &snap_known,
+            None,
+            None,
+        ) {
+            RoutePlan::MultiRowInsertSplit { per_shard_rows, .. } => {
+                assert_eq!(per_shard_rows.len(), 2);
+                assert_eq!(per_shard_rows[&0][0].0, 1);
+                assert_eq!(per_shard_rows[&1][0].0, 2);
+            }
+            other => panic!("expected MultiRowInsertSplit: {other:?}"),
+        }
+
+        // 5. Columnless COPY FROM STDIN preserves `columns.is_empty()` for relay lookup.
+        cfg.tables[0].columns = Vec::new();
+        let snap_copy = ShardMapSnapshot::from_config(&cfg);
+        match cache.plan("COPY orders FROM STDIN", &[], &snap_copy, None, None) {
+            RoutePlan::CopySplit {
+                table,
+                columns,
+                reason,
+                ..
+            } => {
+                assert_eq!(table, "orders");
+                assert!(columns.is_empty(), "expected empty CopySplit columns");
+                assert_eq!(reason, RouteReason::CopySplit);
+            }
+            other => panic!("expected CopySplit: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_key_family_infers_text_and_preserves_int8_slots() {
+        // Verify deserializing a table entry with omitted `family` defaults to `KeyFamily::Auto`.
+        let parsed: ShardedTableConfig = toml::from_str(
+            r#"
+name = "items"
+key_columns = [{ name = "k" }]
+"#,
+        )
+        .expect("parse ShardedTableConfig without family");
+        assert_eq!(parsed.key_columns[0].family, KeyFamily::Auto);
+
+        let cfg = ShardingConfig {
+            enabled: true,
+            default_function: ShardFunction::HdbSlotV1,
+            shards: vec![
+                ShardGroupConfig {
+                    id: "shard-0".into(),
+                    primary: "127.0.0.1:5431".into(),
+                    slot_ranges: vec![(0, 8191)],
+                    ..Default::default()
+                },
+                ShardGroupConfig {
+                    id: "shard-1".into(),
+                    primary: "127.0.0.1:5432".into(),
+                    slot_ranges: vec![(8192, 16383)],
+                    ..Default::default()
+                },
+            ],
+            tables: vec![
+                parsed,
+                ShardedTableConfig {
+                    name: "items_int".into(),
+                    class: TableShardClass::Sharded,
+                    key_columns: vec![ShardKeyColumn {
+                        name: "k".into(),
+                        family: KeyFamily::Integer,
+                    }],
+                    ..Default::default()
+                },
+                ShardedTableConfig {
+                    name: "items_txt".into(),
+                    class: TableShardClass::Sharded,
+                    key_columns: vec![ShardKeyColumn {
+                        name: "k".into(),
+                        family: KeyFamily::Text,
+                    }],
+                    ..Default::default()
+                },
+                ShardedTableConfig {
+                    name: "tenant_tbl".into(),
+                    class: TableShardClass::Sharded,
+                    function: Some(ShardFunction::Tenant),
+                    key_columns: vec![ShardKeyColumn {
+                        name: "t".into(),
+                        family: KeyFamily::Auto,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let snap = ShardMapSnapshot::from_config(&cfg);
+        let cache = RoutingPlanCache::new();
+
+        // 1. Integer literal routes identically to explicit KeyFamily::Integer (`Int8(42)` -> slot 8039).
+        let expect_int = cache.plan(
+            "SELECT * FROM items_int WHERE k = 42",
+            &[],
+            &snap,
+            None,
+            None,
+        );
+        let got_int_unquoted =
+            cache.plan("SELECT * FROM items WHERE k = 42", &[], &snap, None, None);
+        let got_int_quoted =
+            cache.plan("SELECT * FROM items WHERE k = '42'", &[], &snap, None, None);
+        assert_eq!(slot_of(&got_int_unquoted), slot_of(&expect_int));
+        assert_eq!(slot_of(&got_int_quoted), slot_of(&expect_int));
+
+        // 2. Non-integer text literal hashes cleanly via Text (whereas Integer rejects `22003`).
+        let expect_txt = cache.plan(
+            "SELECT * FROM items_txt WHERE k = 'acme-corp'",
+            &[],
+            &snap,
+            None,
+            None,
+        );
+        let got_txt = cache.plan(
+            "SELECT * FROM items WHERE k = 'acme-corp'",
+            &[],
+            &snap,
+            None,
+            None,
+        );
+        assert_eq!(slot_of(&got_txt), slot_of(&expect_txt));
+        match cache.plan(
+            "SELECT * FROM items_int WHERE k = 'acme-corp'",
+            &[],
+            &snap,
+            None,
+            None,
+        ) {
+            RoutePlan::Refuse { sqlstate, .. } => assert_eq!(sqlstate, "22003"),
+            other => panic!("expected 22003 for explicit Integer table: {other:?}"),
+        }
+
+        // 3. On `Tenant` (and List/Range/Schema), Auto normalizes to Text even for numeric strings.
+        let tp = snap.tables.get("tenant_tbl").expect("tenant_tbl placement");
+        assert_eq!(tp.key_columns[0].family, KeyFamily::Text);
+        let (_, numeric_txt_slot) = hdb_slot_v1(&[KeyDatum::Text {
+            value: "12345".into(),
+            char_trimmed: false,
+        }])
+        .unwrap();
+        let (_, tenant_slot) = resolve_shard_for_key(
+            tp,
+            &[parse_datum_for_family(tp.key_columns[0].family, "12345").unwrap()],
+            &[Some("12345".into())],
+            "tenant_tbl",
+            &snap,
+            None,
+        )
+        .unwrap();
+        // Tenant fallback hashes as Text -> matches numeric_txt_slot owner.
+        assert_eq!(
+            snap.shard_for_slot(numeric_txt_slot),
+            match cache.plan("SELECT * FROM tenant_tbl", &[], &snap, None, Some("12345"),) {
+                RoutePlan::SingleShard { shard_idx, .. } => Some(shard_idx),
+                other => panic!("expected SingleShard: {other:?}"),
+            }
+        );
+        let _ = tenant_slot;
+    }
+
+    fn slot_of(plan: &RoutePlan) -> Option<u16> {
+        match plan {
+            RoutePlan::SingleShard { slot, .. } => *slot,
+            other => panic!("expected SingleShard, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_tenant_pins_predicate_less_and_filtered_reads() {
+        // 1. Helper parsing coverage for SET / SHOW / RESET helios.tenant & DISCARD ALL.
+        assert_eq!(
+            parse_set_helios_tenant("SET helios.tenant = 'vip'"),
+            Some(Some("vip".to_string()))
+        );
+        assert_eq!(
+            parse_set_helios_tenant("SET LOCAL helios.tenant TO 'acme'"),
+            Some(Some("acme".to_string()))
+        );
+        assert_eq!(
+            parse_set_helios_tenant("SET helios.tenant = DEFAULT"),
+            Some(None)
+        );
+        assert_eq!(
+            parse_set_helios_tenant("SET helios.tenant = ''"),
+            Some(None)
+        );
+        assert_eq!(parse_set_helios_tenant("RESET helios.tenant"), Some(None));
+        assert!(is_show_helios_tenant("/*comment*/ SHOW helios.tenant;"));
+        assert!(is_reset_or_discard_all("DISCARD ALL;"));
+        assert!(is_reset_or_discard_all("RESET ALL"));
+
+        let cfg = ShardingConfig {
+            enabled: true,
+            shards: vec![
+                ShardGroupConfig {
+                    id: "s0".into(),
+                    primary: "127.0.0.1:5431".into(),
+                    slot_ranges: vec![(0, 8191)],
+                    tenants: vec!["vip".into()],
+                    ..Default::default()
+                },
+                ShardGroupConfig {
+                    id: "s1".into(),
+                    primary: "127.0.0.1:5432".into(),
+                    slot_ranges: vec![(8192, 16383)],
+                    ..Default::default()
+                },
+            ],
+            tables: vec![ShardedTableConfig {
+                name: "tenant_docs".into(),
+                class: TableShardClass::Sharded,
+                function: Some(ShardFunction::Tenant),
+                key_columns: vec![ShardKeyColumn {
+                    name: "tenant_id".into(),
+                    family: KeyFamily::Auto,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let snap = ShardMapSnapshot::from_config(&cfg);
+        let cache = RoutingPlanCache::new();
+
+        // 2. Pinned session tenant routes both predicate-less and non-key filtered SELECT to s0.
+        for sql in [
+            "SELECT * FROM tenant_docs",
+            "SELECT * FROM tenant_docs WHERE status = 'open'",
+        ] {
+            match cache.plan(sql, &[], &snap, None, Some("vip")) {
+                RoutePlan::SingleShard {
+                    shard_id,
+                    is_write: false,
+                    ..
+                } => assert_eq!(shard_id, "s0", "sql={sql}"),
+                other => panic!("expected pinned SingleShard for {sql}: {other:?}"),
+            }
+        }
+
+        // 3. Unpinned session tenant uses hdb_slot_v1 hash fallback consistently for reads & writes.
+        let hashed_org = (0..1000)
+            .map(|i| format!("unpinned-org-{i}"))
+            .find(|cand| {
+                hdb_slot_v1(&[KeyDatum::Text {
+                    value: cand.clone(),
+                    char_trimmed: false,
+                }])
+                .unwrap()
+                .1 >= 8192
+            })
+            .expect("unpinned tenant hashing to s1");
+        let expect_from_where = match cache.plan(
+            &format!("SELECT * FROM tenant_docs WHERE tenant_id = '{hashed_org}'"),
+            &[],
+            &snap,
+            None,
+            None,
+        ) {
+            RoutePlan::SingleShard { shard_id, .. } => shard_id,
+            other => panic!("expected explicit WHERE SingleShard: {other:?}"),
+        };
+        assert_eq!(expect_from_where, "s1");
+        for sql in [
+            "SELECT * FROM tenant_docs",
+            "SELECT * FROM tenant_docs WHERE status = 'open'",
+        ] {
+            match cache.plan(sql, &[], &snap, None, Some(&hashed_org)) {
+                RoutePlan::SingleShard {
+                    shard_id,
+                    is_write: false,
+                    ..
+                } => assert_eq!(shard_id, "s1", "sql={sql}"),
+                other => panic!("expected hash-fallback SingleShard for {sql}: {other:?}"),
+            }
+        }
+
+        // 4. Explicit WHERE tenant_id overrides session tenant.
+        match cache.plan(
+            "SELECT * FROM tenant_docs WHERE tenant_id = 'vip'",
+            &[],
+            &snap,
+            None,
+            Some(&hashed_org),
+        ) {
+            RoutePlan::SingleShard { shard_id, .. } => assert_eq!(shard_id, "s0"),
+            other => panic!("expected WHERE override to s0: {other:?}"),
+        }
+
+        // 5. Without session tenant or WHERE predicate, SELECT scatters across all shards.
+        match cache.plan("SELECT * FROM tenant_docs", &[], &snap, None, None) {
+            RoutePlan::ScatterRead { shard_indices, .. } => {
+                assert_eq!(shard_indices, vec![0, 1]);
+            }
+            other => panic!("expected ScatterRead: {other:?}"),
+        }
     }
 }

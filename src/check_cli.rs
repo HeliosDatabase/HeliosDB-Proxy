@@ -223,8 +223,43 @@ pub fn run_check_at(opts: &CheckOptions, now_epoch: i64) -> CheckReport {
     // 8. `[sharding]` 2PC compatibility diagnostics.
     check_sharding(&config, effective_strict, &mut report);
 
+    // 9. `[lag_routing]` / causal-LSN `[health] user` diagnostics.
+    check_lag_routing(&config, &mut report);
+
     report.valid = report.errors.is_empty();
     report
+}
+
+/// Return a warning if lag measurement or HTTP `X-Helios-Commit-LSN` is active
+/// while `[health] user` is unset (credential-less SSLRequest probes cannot
+/// query primary WAL positions).
+pub(crate) fn lag_or_causal_lsn_health_user_warning(config: &ProxyConfig) -> Option<&'static str> {
+    if config.health.user.is_some() {
+        return None;
+    }
+    if config.lag_routing.enabled {
+        Some(
+            "lag_routing.enabled = true without health.user: health checks run credential-less \
+             SSLRequest probes and cannot measure WAL lag or sample primary LSNs; \
+             set [health] user (e.g. user = \"postgres\")",
+        )
+    } else if config.lag_routing.causal_token_secret.is_some()
+        || (config.http_gateway.enabled && config.lag_routing.causal_lsn)
+    {
+        Some(
+            "causal LSN / HTTP X-Helios-Commit-LSN active without health.user: primary WAL LSN \
+             cannot be sampled by credential-less health probes, so X-Helios-Commit-LSN will \
+             be omitted until [health] user is set",
+        )
+    } else {
+        None
+    }
+}
+
+fn check_lag_routing(config: &ProxyConfig, report: &mut CheckReport) {
+    if let Some(msg) = lag_or_causal_lsn_health_user_warning(config) {
+        report.warn("lag_routing", msg);
+    }
 }
 
 fn check_sharding(config: &ProxyConfig, strict: bool, report: &mut CheckReport) {
@@ -865,5 +900,45 @@ require_signed_manifest = true
         });
         assert!(!bad_res.valid);
         assert!(bad_res.errors.iter().any(|e| e.subsystem == "plugins"));
+    }
+
+    #[test]
+    fn lag_routing_or_http_gateway_warns_without_health_user() {
+        let dir = crate::test_tmp::tempdir();
+        let warn_cfg = dir.path().join("warn.toml");
+        std::fs::write(
+            &warn_cfg,
+            format!("{}\n[http_gateway]\nenabled = true\n", minimal_valid_toml()),
+        )
+        .unwrap();
+
+        let warn_res = run_check(&CheckOptions {
+            config_path: warn_cfg,
+            strict: false,
+            json: false,
+        });
+        assert!(warn_res.valid);
+        assert!(warn_res
+            .warnings
+            .iter()
+            .any(|w| w.subsystem == "lag_routing" && w.message.contains("health.user")));
+
+        let ok_cfg = dir.path().join("ok.toml");
+        std::fs::write(
+            &ok_cfg,
+            format!(
+                "{}\n[health]\nuser = \"postgres\"\n[http_gateway]\nenabled = true\n",
+                minimal_valid_toml()
+            ),
+        )
+        .unwrap();
+
+        let ok_res = run_check(&CheckOptions {
+            config_path: ok_cfg,
+            strict: false,
+            json: false,
+        });
+        assert!(ok_res.valid);
+        assert!(!ok_res.warnings.iter().any(|w| w.subsystem == "lag_routing"));
     }
 }

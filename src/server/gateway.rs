@@ -108,6 +108,7 @@ impl ProxyServer {
                 admin_password: self.config.mcp.backend_password.clone(),
                 admin_database: self.config.branch.admin_database.clone(),
                 base_database: fallback_db,
+                base_branch: self.config.branch.base_branch.clone(),
                 route_enabled: self.config.branch.route_enabled,
                 route_mode: self.config.branch.route_mode,
                 route_allow: self.config.branch.route_allow.clone(),

@@ -727,6 +727,7 @@ fn parse_node_spec(raw: &str, idx: usize) -> Result<ShardGroupConfig, String> {
 
 fn parse_key_family(raw: &str) -> Result<KeyFamily, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(KeyFamily::Auto),
         "null" => Ok(KeyFamily::Null),
         "bool" | "boolean" => Ok(KeyFamily::Boolean),
         "int" | "int2" | "int4" | "int8" | "bigint" | "smallint" | "integer" | "serial"
@@ -740,7 +741,7 @@ fn parse_key_family(raw: &str) -> Result<KeyFamily, String> {
         "time" | "timetz" => Ok(KeyFamily::Time),
         "uuid" => Ok(KeyFamily::Uuid),
         other => Err(format!(
-            "unknown key family {other:?}; expected integer|text|uuid|boolean|float|numeric|bytes|date|timestamp|time"
+            "unknown key family {other:?}; expected auto|integer|text|uuid|boolean|float|numeric|bytes|date|timestamp|time"
         )),
     }
 }

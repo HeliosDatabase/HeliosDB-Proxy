@@ -295,6 +295,8 @@ pub struct ClientSession {
     pub(crate) database_switched: std::sync::atomic::AtomicBool,
     /// Explicit per-session shard override (`SET helios.shard = '<id|all>'`, `PX-W09`).
     pub shard_override: parking_lot::Mutex<Option<String>>,
+    /// Explicit per-session tenant override (`SET helios.tenant = '<tenant>'`, `PX-W09`).
+    pub tenant_override: parking_lot::Mutex<Option<String>>,
     /// Buffered client `COPY FROM STDIN` stream awaiting shard split (`PX-W09` `S3`).
     pub(crate) pending_sharded_copy: parking_lot::Mutex<Option<PendingShardedCopy>>,
     /// Distinct shard addresses (`(addr, had_write)`) touched in the current explicit tx (`PX-W09` `S3`).
@@ -655,6 +657,7 @@ impl ClientSession {
             startup_snapshot_sensitive: std::sync::atomic::AtomicBool::new(false),
             database_switched: std::sync::atomic::AtomicBool::new(false),
             shard_override: parking_lot::Mutex::new(None),
+            tenant_override: parking_lot::Mutex::new(None),
             pending_sharded_copy: parking_lot::Mutex::new(None),
             sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
             sharded_tx_ref_guc: parking_lot::Mutex::new(std::collections::HashSet::new()),

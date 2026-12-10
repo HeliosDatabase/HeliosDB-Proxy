@@ -574,6 +574,7 @@ pub fn split_copy_rows_by_shard(
             name: target.table_name.to_string(),
             class: crate::config::TableShardClass::Sharded,
             key_columns: target.key_columns.to_vec(),
+            columns: Vec::new(),
             function: target.function,
             keyless_write: crate::config::KeylessWritePolicy::Refuse,
             colocation_group: None,

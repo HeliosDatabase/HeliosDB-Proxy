@@ -44,7 +44,8 @@ slot_ranges = [[8192, 16383]]
 name = "orders"
 class = "sharded"                  # sharded | reference
 colocation_group = "orders_g"
-key_columns = [{ name = "tenant_id", family = "text" }]
+key_columns = [{ name = "tenant_id" }] # family defaults to "auto" (or "text", "integer", "uuid", ...)
+# columns = ["id", "tenant_id", "amount"] # Optional: resolved automatically via CREATE TABLE or LIMIT 0 probe
 
 [[sharding.tables]]
 name = "currencies"
@@ -53,16 +54,17 @@ class = "reference"
 
 ## SQL Diagnostics, Overrides & Extended Protocol
 
-- **Overrides**: `/*helios:shard=<id|all>*/` comments and `SET helios.shard = '<id|all>'` / `RESET helios.shard` explicitly target a shard or fan out across all shards.
+- **Overrides & Tenant Pinning**: `/*helios:shard=<id|all>*/` comments and `SET helios.shard = '<id|all>'` / `RESET helios.shard` explicitly target a shard or fan out across all shards. On `function = "tenant"` tables, `SET helios.tenant = '<tenant>'` / `SHOW helios.tenant` / `RESET helios.tenant` (cleared on `RESET ALL` / `DISCARD ALL`) pin both writes and `SELECT` reads—with or without non-key `WHERE` filters—to the configured tenant shard or its `hdb_slot_v1` hash fallback, while explicit `WHERE <key_col> = ...` predicates override the session tenant.
+- **Key Family Inference (`family = "auto"`)**: Omitting `family` on `[[sharding.tables.key_columns]]` defaults to `"auto"`, which parses integer literals identically to `integer` and falls back cleanly to `text` for non-integer values on `hdb_slot_v1`/`pg_hash`, and normalizes to `text` on `tenant`, `list`, `range`, and `schema` tables. Explicit families (`integer`, `text`, `uuid`, `numeric`, `bytea`, `boolean`, `float`, `date`, `timestamp`, `time`) remain supported.
 - **Plans**: `EXPLAIN SHARD <sql>` displays mapped slots/shards without reaching backends; `EXPLAIN (HELIOS [, FORMAT JSON]) <sql>` includes a `sharding` diagnostic section.
-- **Extended Protocol**: Decodes both text and binary `Parse`/`Bind` parameters (`int2`, `int4`, `int8`, `bool`, `float8`, `numeric`, `text`, `bytea`, `date`, `timestamp`, `uuid`) to route single-shard batches or execute scatter/fan-out queries.
+- **Extended Protocol**: Decodes both text and binary `Parse`/`Bind` parameters (`int2`, `int4`, `int8`, `bool`, `float8`, `numeric`, `text`, `bytea`, `date`, `timestamp`, `uuid`, and `auto`) to route single-shard batches or execute scatter/fan-out queries.
 - **Residency & Colocation**: Enforces optional `residency_column` pinning and rejects non-colocated cross-table joins with SQLSTATE `0A000`.
 - **Automatic Retry (`HD001` / `HD002`)**: Intercepts backend `HD001` (`not_shard_owner` / `handover` / `new_shard`) and `HD002` (`stale_shard_epoch`), atomically refreshes the active `ShardMap`, invalidates query/edge caches, and transparently retries outside open transactions.
 
 ## Scatter-Gather (`S2`) & Write Coordination (`S3`)
 
 - **Scatter-Gather Merge**: Parallel `JoinSet` reads across shards merge `ORDER BY`, `LIMIT` + `OFFSET`, `DISTINCT`, `GROUP BY`, `HAVING`, `COUNT`, `SUM`, `MIN`, `MAX`, `BOOL_AND`/`BOOL_OR`, `STRING_AGG`, `ARRAY_AGG`, and rewrites `AVG(x)` into partial `(SUM, COUNT)` pairs to guarantee exact global averages. Exceeding `max_merge_memory_bytes` fails closed with `53200`.
-- **Multi-Row `INSERT` & `COPY FROM STDIN`**: Splits multi-tuple `INSERT INTO ... VALUES ...` and streaming `COPY ... FROM STDIN` rows per owning shard under `two_phase_commit`, aborting cleanly on invalid rows before commit.
+- **Multi-Row `INSERT`, `COPY FROM STDIN` & Columnless Writes**: Splits multi-tuple `INSERT INTO ... VALUES ...` and streaming `COPY ... FROM STDIN` rows per owning shard under `two_phase_commit`, aborting cleanly on invalid rows before commit. When `INSERT INTO t VALUES (...)` or `COPY t FROM STDIN` omits an explicit column list, HeliosProxy resolves shard-key column positions from `[[sharding.tables]] columns = [...]`, captures them from `CREATE TABLE` DDL fan-out (clearing on `ALTER`/`DROP TABLE`), or probes shard 0 once (`SELECT * FROM "<t>" LIMIT 0` `RowDescription`); writes whose column order remains unknown or lacks the shard key fail closed with SQLSTATE `0A000` instead of silently misrouting by column 0.
 - **Durable 2PC, Auto-Negotiation & Recovery**: Explicit multi-shard transactions (`BEGIN; ... COMMIT;`) and multi-shard fan-out writes log `Preparing -> Committing -> Completed` via CRC32+`fsync` WAL; `TwoPhaseCoordinator::recover_in_doubt` reconciles `pg_prepared_xacts` at proxy startup. Setting `two_phase_commit_mode = "auto"` (default when `two_phase_commit = true`) automatically negotiates atomic-per-shard 1PC execution against HeliosDB-Nano shards without SQL 2PC while keeping full `PREPARE TRANSACTION` on PostgreSQL shards (`"on"` enforces strict fail-fast `0A000` refusal). Read-only participants in explicit transactions commit cleanly without creating unused prepared entries.
 - **Reference Broadcast**: Writes to `class = "reference"` tables fan out concurrently across pooled shard connections inside `BEGIN; SET LOCAL hdb.reference_broadcast = 'on'; ...; COMMIT`, supporting both Simple and Extended (`-M prepared`) protocols.
 - **Per-Shard Standby Read Offload**: When `[load_balancer] read_write_split = true`, autocommit `SingleShard` reads and `ScatterRead` queries distribute across healthy, lag-checked `[[sharding.shards]] replicas` (with WAL LSN lag compared strictly against each shard's own primary, RYW protection, and automatic primary fallback), incrementing `reads_offloaded_total` and `helios_shard_replica_reads_total`. With `[health] check_query = "auto"`, HeliosDB primaries/standbys run `SELECT heliosdb_require_ready()`.
