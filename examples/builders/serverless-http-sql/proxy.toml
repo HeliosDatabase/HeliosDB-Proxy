@@ -1,0 +1,36 @@
+listen_address = "0.0.0.0:6432"
+admin_address = "127.0.0.1:9090"
+
+[pool_mode]
+mode = "transaction"
+prepared_statement_mode = "track"
+multiplex_session_settings = true
+
+[load_balancer]
+read_strategy = "least_connections"
+read_write_split = true
+
+[lag_routing]
+enabled = true
+causal_lsn = true
+causal_token_secret = "${HELIOS_CAUSAL_SECRET:-dev-causal-secret-change-me}"
+
+[health]
+check_interval_secs = 2
+user = "postgres"
+
+[http_gateway]
+enabled = true
+listen_address = "0.0.0.0:9093"
+backend_host = "${PG_PRIMARY_HOST:-127.0.0.1}"
+backend_port = 5432
+backend_user = "postgres"
+backend_password = "${PGPASSWORD:-postgres}"
+backend_database = "postgres"
+auth_token = "${HTTP_GW_TOKEN:-dev-http-token}"
+cache_enabled = true
+
+[[nodes]]
+host = "${PG_PRIMARY_HOST:-127.0.0.1}"
+port = 5432
+role = "primary"

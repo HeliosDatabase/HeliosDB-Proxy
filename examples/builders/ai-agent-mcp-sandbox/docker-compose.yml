@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "127.0.0.1:5437:5432"
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  heliosproxy:
+    image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PG_PRIMARY_HOST: postgres
+      PGPASSWORD: postgres
+      MCP_AGENT_TOKEN: dev-agent-token
+      MCP_MEMORY_PASSWORD: memory-dev-pw
+    volumes:
+      - ./proxy.toml:/etc/helios/proxy.toml:ro
+    ports:
+      - "127.0.0.1:6432:6432"
+      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:9092:9092"
+    command: ["--config", "/etc/helios/proxy.toml"]

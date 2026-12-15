@@ -27,7 +27,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// The 22-skill bundle, embedded at compile time.
+/// The 25-skill bundle, embedded at compile time.
 ///
 /// Resolved relative to `CARGO_MANIFEST_DIR`. The directory must
 /// exist at build time. If you change the bundle layout, both this
@@ -288,15 +288,15 @@ mod tests {
     }
 
     #[test]
-    fn embedded_bundle_has_22_skills() {
+    fn embedded_bundle_has_25_skills() {
         let n = EMBEDDED_SKILLS
             .entries()
             .iter()
             .filter(|e| matches!(e, DirEntry::Dir(d) if d.path().file_name().and_then(|f| f.to_str()).map(|n| n.starts_with("heliosproxy-")).unwrap_or(false)))
             .count();
         assert_eq!(
-            n, 22,
-            "expected 22 heliosproxy-* skill directories in the bundle"
+            n, 25,
+            "expected 25 heliosproxy-* skill directories in the bundle"
         );
     }
 
@@ -327,7 +327,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(report.changes() >= 22);
+        assert!(report.changes() >= 25);
         let f = tmp
             .path()
             .join(".claude/skills/heliosproxy-overview/SKILL.md");
@@ -388,7 +388,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(report.changes() >= 22);
+        assert!(report.changes() >= 25);
         assert!(!tmp
             .path()
             .join(".claude/skills/heliosproxy-overview")
@@ -408,7 +408,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(report.changes() >= 22);
+        assert!(report.changes() >= 25);
         let link = tmp.path().join(".claude/skills/heliosproxy-overview");
         let meta = fs::symlink_metadata(&link).unwrap();
         assert!(meta.file_type().is_symlink());
@@ -450,7 +450,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(report.changes() >= 22);
+        assert!(report.changes() >= 25);
     }
 
     fn collect_embedded_markdown<'a>(dir: &'a Dir<'a>, out: &mut Vec<(&'a Path, &'a str)>) {

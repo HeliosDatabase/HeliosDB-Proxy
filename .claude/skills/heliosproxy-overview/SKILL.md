@@ -1,6 +1,6 @@
 ---
 name: heliosproxy-overview
-description: Top-level navigation for HeliosProxy. Auto-loads when the user mentions "heliosproxy", "helios proxy", or pastes its admin REST output / config / log lines. Routes to one of 21 domain skills (install, start, config, shutdown, connect, topology, health, chaos, switchover, time-travel, shadow-execute, anomaly, plugin-{pack,load,kv,catalog}, edge, demo-{up,down}, release, iac). Use this skill to find the right skill before going deep.
+description: Top-level navigation for HeliosProxy. Auto-loads when the user mentions "heliosproxy", "helios proxy", or pastes its admin REST output / config / log lines. Routes to one of 24 domain skills (install, start, config, shutdown, connect, rls-pooling, sharding, mcp, topology, health, chaos, switchover, time-travel, shadow-execute, anomaly, plugin-{pack,load,kv,catalog}, edge, demo-{up,down}, release, iac). Use this skill to find the right skill before going deep.
 allowed-tools: Bash(curl *), Bash(psql *), Bash(heliosdb-proxy *), Read, Grep, Glob
 related: [heliosproxy-install, heliosproxy-start, heliosproxy-config]
 ---
@@ -41,6 +41,9 @@ Key daemon capabilities:
 | `proxy.toml` syntax, `heliosdb-proxy check`, auth/cache/policy/gateway blocks, SIGHUP reload | `heliosproxy-config` |
 | SIGTERM / SIGUSR2 drain semantics, observing shutdown | `heliosproxy-shutdown` |
 | `psql` round-trip, `/*helios:...*/` hints, `EXPLAIN (HELIOS)`, `/api/route/explain` | `heliosproxy-connect` |
+| Multiplexing `SET ROLE` / RLS GUCs (`guc_digest`), prepared stmts, JWT `from_claim`, causal LSNs | `heliosproxy-rls-pooling` |
+| 1-hop `16,384`-slot sharding (`hdb_slot_v1` / `pg_hash`), `SHARD REFERENCE`, 2PC / `auto_1pc_nano`, `shard` CLI | `heliosproxy-sharding` |
+| Governed `[mcp]` agent gateway, `[[agent_contracts]]`, `memory_*`, PG/Nano `branch_*` sandboxes | `heliosproxy-mcp` |
 | `/topology`, `/nodes`, `/api/schema_routing`, enable/disable nodes | `heliosproxy-topology` |
 | `/health*`, `/metrics/prometheus`, `/api/stats`, `/capabilities`, `/api/rate_limit`, `/api/circuit`, `/api/analytics/*` | `heliosproxy-health` |
 | Chaos: `force_unhealthy`, `restore`, `reset`, watch failover | `heliosproxy-chaos` |
@@ -62,7 +65,7 @@ Key daemon capabilities:
 
 ```bash
 heliosdb-proxy --version
-# heliosdb-proxy 3.2.0
+# heliosdb-proxy 3.3.2
 
 heliosdb-proxy check -c proxy.toml --strict
 # heliosdb-proxy check: OK (proxy.toml, strict)

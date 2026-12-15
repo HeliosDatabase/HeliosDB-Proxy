@@ -1,0 +1,53 @@
+listen_address = "${HELIOS_LISTEN_ADDR:-127.0.0.1:6432}"
+admin_address = "127.0.0.1:9090"
+
+[pool_mode]
+mode = "transaction"
+max_pool_size = 64
+prepared_statement_mode = "track"
+multiplex_session_settings = true
+skip_clean_reset = true
+
+[auth]
+mode = "jwt"
+auth_file = "${HELIOS_AUTH_FILE:-examples/builders/nextjs-jwt-rls-pooling/userlist.txt}"
+require_tls = ${HELIOS_REQUIRE_TLS:-true}
+allow_loopback_plaintext = true
+role_selection = "mapped"
+default_role = "postgres"
+tenant_claim = "tenant_id"
+tenant_binding = "from_claim"
+
+[auth.jwt]
+issuers = ["${JWT_ISSUER:-https://idp.example.com}"]
+audience = "${JWT_AUDIENCE:-helios-app}"
+algorithms = ["RS256", "ES256"]
+jwks_url = "${JWT_JWKS_URL:-https://idp.example.com/.well-known/jwks.json}"
+user_claim = "sub"
+
+[multi_tenancy]
+enabled = true
+identify_by = "application_name"
+tenant_column = "tenant_id"
+tenant_tables = ["orders", "invoices"]
+tenants = ["acme", "globex"]
+max_clients_per_tenant = 50
+max_active_queries_per_tenant = 20
+
+[http_gateway]
+enabled = true
+listen_address = "0.0.0.0:9093"
+backend_host = "${PG_PRIMARY_HOST:-127.0.0.1}"
+backend_port = 5432
+backend_user = "postgres"
+backend_password = "${PGPASSWORD:-postgres}"
+backend_database = "postgres"
+use_proxy_auth = true
+
+[health]
+user = "postgres"
+
+[[nodes]]
+host = "${PG_PRIMARY_HOST:-127.0.0.1}"
+port = 5432
+role = "primary"

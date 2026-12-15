@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.HeliosDatabase/heliosdb-proxy",
+  "title": "HeliosProxy Governed PostgreSQL & HeliosDB MCP Server",
+  "description": "Apache-2.0 Rust PostgreSQL data-plane with a contract-governed MCP server (13 tools: SQL query, schema inspection, EXPLAIN (HELIOS) route dry-run, ephemeral PG/Nano branch sandboxes, and persistent agent memory) with 395 ns tool caching and zero-trust auth.",
+  "repository": {
+    "url": "https://github.com/HeliosDatabase/HeliosDB-Proxy",
+    "source": "github"
+  },
+  "version": "3.3.2",
+  "websiteUrl": "https://www.heliosdb.com/heliosproxy.html",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2",
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://127.0.0.1:9092/"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--config",
+          "description": "Path to HeliosProxy TOML configuration file enabling `[mcp]`",
+          "default": "/etc/helios/proxy.toml",
+          "isRequired": true
+        }
+      ]
+    }
+  ]
+}

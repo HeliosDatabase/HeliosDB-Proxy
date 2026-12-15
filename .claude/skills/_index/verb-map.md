@@ -20,8 +20,11 @@ If your verb isn't here, start with [`heliosproxy-overview`](../heliosproxy-over
 
 | Verb / phrase | Skill |
 |---|---|
-| connect, psql, asyncpg, jdbc, `SELECT 1` round-trip | `heliosproxy-connect` |
-| route hint, `/*helios:route=primary*/`, `route=vector`, causal LSN | `heliosproxy-connect` |
+| `psql` round-trip, `SELECT 1` | `heliosproxy-connect` |
+| RLS pooling, `SET app.tenant_id`, `SET ROLE`, `multiplex_session_settings`, `guc_digest` | `heliosproxy-rls-pooling` |
+| shard Postgres/Nano, `16384` slots, `SHARD REFERENCE`, `EXPLAIN SHARD`, `two_phase_commit_mode`, `heliosdb-proxy shard` | `heliosproxy-sharding` |
+| MCP gateway, `[mcp]`, `[[agent_contracts]]`, `branch_create`, `memory_put`, HTTP `/sql` | `heliosproxy-mcp` |
+| route hint, `/*helios:route=primary*/`, `route=vector`, causal LSN (`X-Helios-Commit-LSN`) | `heliosproxy-connect` |
 | explain route, `EXPLAIN (HELIOS)`, `/api/route/explain`, `explain_route` | `heliosproxy-connect` |
 | topology, current primary, `/topology`, `/nodes`, `/config`, `/api/schema_routing` | `heliosproxy-topology` |
 | enable / disable a node | `heliosproxy-topology` |

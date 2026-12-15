@@ -1,59 +1,68 @@
-//! HeliosDB Proxy - Standalone Connection Router
+//! HeliosProxy — Programmable, Failover-Safe PostgreSQL & HeliosDB Data-Plane
 //!
-//! A standalone proxy for HeliosDB-Lite providing:
-//! - Connection pooling
-//! - Load balancing (read/write splitting)
-//! - Health monitoring
-//! - Transaction Replay (TR)
+//! Apache-2.0 Rust PostgreSQL wire-protocol (`v3.0` / PG 18 `v3.2`) proxy
+//! fronting PostgreSQL `14–18`, Amazon RDS/Aurora, Patroni, HeliosDB-Nano `v5.x`,
+//! and 13 PG-wire backends with zero application changes:
 //!
-//! # Deployment Options
-//!
-//! - **Standalone binary**: Run as a separate process
-//! - **Kubernetes sidecar**: Deploy alongside your application
-//! - **Embedded library**: Use as a library in your application
+//! - **Pooling & `0-RTT` RLS Multiplexing (`[pool_mode]`)**: Session, transaction,
+//!   and statement pooling with tracked named/unnamed prepared statements and
+//!   SHA-256 `guc_digest` multiplexing for `SET ROLE` / `SET app.tenant_id`.
+//! - **Failover-Safe Verified Transaction Replay (`tr_mode`, `[switchover]`)**:
+//!   Re-homes sessions on promoted primaries (`postgres`, `patroni`, `heliosdb`),
+//!   verifies replayed row digests (`SQLSTATE 40001`), never retries ambiguous
+//!   `COMMIT`s (`08007`), and pauses writes cleanly across planned switchovers.
+//! - **Causal LSN Read-Your-Writes (`[lag_routing]`)**: Exact `primary_lsn` /
+//!   `replay_lsn` freshness with HMAC-SHA256 `X-Helios-Commit-LSN` / `X-Helios-Min-LSN`
+//!   tokens across PG wire, HTTP `/sql`, GraphQL, MCP, and `[fleet]` proxies.
+//! - **Coordinator-Free 1-Hop Sharding (`[sharding]`)**: `16,384`-slot
+//!   `hdb_slot_v1` / `pg_hash` / list / range / schema / tenant routing, Extended
+//!   Protocol (`-M prepared`) `SHARD REFERENCE` fan-out, streaming `COPY` splits,
+//!   durable `fsync` 2PC / `auto_1pc_nano`, `SET helios.tenant` read+write pinning,
+//!   and per-shard standby read offload.
+//! - **Catalog-Verified Caching & Zero-Trust Auth**: `SHOW ALL` + `pg_depend` /
+//!   `pg_policy` invalidation (`L1`/`L2`/`L3` + `[edge]` SSE), OIDC/JWT/OAuth/LDAP/mTLS
+//!   `tenant_binding = "from_claim"`, SQL-cost rate limiting, and signed WASM plugins.
+//! - **Serverless HTTP, GraphQL & Governed MCP (`[http_gateway]`, `[mcp]`)**:
+//!   `@neondatabase/serverless`-compatible `POST /sql`, introspected GraphQL, and a
+//!   13-tool contract-governed MCP server with ephemeral PG/Nano branch sandboxes.
 //!
 //! # Quick Start
 //!
 //! ```bash
-//! # Start with config file
-//! heliosdb-proxy --config /etc/heliosdb/proxy.toml
+//! # Front PostgreSQL (:5432) behind HeliosProxy (PG wire :6432, Admin API :9090)
+//! heliosdb-proxy --primary 127.0.0.1:5432 --listen 127.0.0.1:6432
 //!
-//! # Start with command line options
-//! heliosdb-proxy \
-//!   --listen 0.0.0.0:5432 \
-//!   --primary db-primary:5432 \
-//!   --standby db-standby-1:5432 \
-//!   --standby db-standby-2:5432
+//! # Or validate a configuration file strictly offline before rollout
+//! heliosdb-proxy check --strict -c proxy.toml
 //! ```
 //!
-//! # Configuration Example
+//! # Valid `proxy.toml` Example (`v3.3.2` — Top-Level Keys, No `[proxy]` Table)
 //!
 //! ```toml
-//! [proxy]
-//! listen_address = "0.0.0.0:5432"
-//! admin_address = "0.0.0.0:9090"
+//! listen_address = "127.0.0.1:6432"
+//! admin_address = "127.0.0.1:9090"
 //!
-//! [pool]
-//! min_connections = 5
-//! max_connections = 100
-//! idle_timeout_secs = 300
+//! [pool_mode]
+//! mode = "transaction"
+//! multiplex_session_settings = true
+//! prepared_statement_mode = "track"
 //!
 //! [load_balancer]
-//! strategy = "round_robin"  # or "least_connections", "latency_based"
+//! read_strategy = "least_connections"
 //! read_write_split = true
 //!
 //! [health]
 //! check_interval_secs = 5
-//! failure_threshold = 3
+//! user = "postgres"
 //!
 //! [[nodes]]
-//! host = "db-primary"
+//! host = "127.0.0.1"
 //! port = 5432
 //! role = "primary"
 //!
 //! [[nodes]]
-//! host = "db-standby-1"
-//! port = 5432
+//! host = "127.0.0.1"
+//! port = 5433
 //! role = "standby"
 //! ```
 

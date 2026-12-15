@@ -5,6 +5,8 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/HeliosDatabase/HeliosDB-Proxy?style=social)](https://github.com/HeliosDatabase/HeliosDB-Proxy)
 
+<!-- mcp-name: io.github.HeliosDatabase/heliosdb-proxy -->
+
 **One Rust binary in front of PostgreSQL and HeliosDB: PgBouncer-class connection pooling, HAProxy-class routing, coordinator-free horizontal sharding, and live failover resilience.**
 
 - **Replace PgBouncer + HAProxy** — session/transaction/statement pooling with prepared statements, automatic read/write splitting, causal lag-aware reads, and Transaction Replay across primary failovers.
@@ -13,7 +15,7 @@
 
 HeliosProxy works at the PostgreSQL wire protocol level (`v3.0` / PG 18 `v3.2`), so it fronts PostgreSQL 14–18, HeliosDB-Nano v5.0, Citus, CockroachDB, YugabyteDB, and RDS/Aurora without application changes. It pairs with your HA manager (Patroni, RDS, etc.) and does **not** promote or fence databases by default.
 
-**[Quick start](#quick-start-60-seconds) · [Capabilities](#flagship-capabilities) · [Comparison](#how-it-compares) · [Benchmarks](#proof--benchmarks) · [Guarantees](#honest-guarantees--boundaries) · [Docs](#documentation) · [For AI Agents](#for-ai-agents--automation)**
+**[Quick start](#quick-start-60-seconds) · [Capabilities](#flagship-capabilities) · [Comparisons](docs/comparisons.md) · [Recipes](docs/recipes/README.md) · [Builder starters](examples/builders/README.md) · [Benchmarks](#proof--benchmarks) · [Guarantees](#honest-guarantees--boundaries) · [Docs](#documentation) · [`llms.txt`](llms.txt)**
 
 ---
 
@@ -114,6 +116,9 @@ Part of the **HeliosDatabase** family: [HeliosDB-Nano](https://github.com/Helios
 
 | Topic | Document |
 |---|---|
+| Comparisons (vs PgBouncer, HAProxy, RDS Proxy, PgCat/PgDog, Supavisor, Citus) | [docs/comparisons.md](docs/comparisons.md) |
+| Task recipes (Failover Replay, 0-RTT RLS, Causal Replicas, 1-Hop Sharding, MCP) | [docs/recipes/README.md](docs/recipes/README.md) |
+| AI-builder & serverless starters (HTTP `/sql`, JWT RLS, MCP sandboxes) | [examples/builders/README.md](examples/builders/README.md) |
 | Complete configuration reference (`proxy.toml`) | [docs/configuration.md](docs/configuration.md) |
 | Intelligent sharding (`hdb_slot_v1`, `pg_hash`, 2PC, `shard` CLI) | [docs/sharding.md](docs/sharding.md) |
 | Live TUI (`top`), hot tuning, fleet coordination & `cluster` CLI | [docs/fleet-and-ha.md](docs/fleet-and-ha.md) |
@@ -123,6 +128,7 @@ Part of the **HeliosDatabase** family: [HeliosDB-Nano](https://github.com/Helios
 | Cargo feature flags & library-only modules | [docs/feature-flags.md](docs/feature-flags.md) |
 | 13-engine compatibility matrix | [docs/compatibility.md](docs/compatibility.md) |
 | `3.3.2` release notes & `2026-12` parity benchmarks | [docs/releases/3.3.2.md](docs/releases/3.3.2.md) · [docs/benchmarks/](docs/benchmarks/README.md) |
+| LLM & MCP agent machine specs | [`llms.txt`](llms.txt) · [`context7.json`](context7.json) · [`server.json`](server.json) |
 
 ---
 
@@ -159,7 +165,7 @@ heliosdb-proxy check --strict -c proxy.toml
 # Machine-readable live telemetry snapshot
 heliosdb-proxy top --endpoints http://127.0.0.1:9090 --once --json
 
-# Sharding, fleet, and embedded operator skill bundle CLIs
+# Sharding, fleet, and 25 embedded operator skill bundle CLIs
 heliosdb-proxy shard --help
 heliosdb-proxy cluster --help
 heliosdb-proxy install skills
@@ -167,7 +173,11 @@ heliosdb-proxy install skills
 
 ### Authoritative File Index
 
+- `llms.txt` — compact LLM/crawler capability spec and validated `proxy.toml` recipes
+- `context7.json` / `server.json` / `glama.json` — Context7 & MCP Registry manifests
 - `config/proxy.minimal.toml` / `config/proxy.full.toml` — minimal and full config schemas
+- `docs/comparisons.md` & `docs/recipes/` — competitor matrices and task-ready guides
+- `examples/builders/` — TypeScript HTTP `/sql`, JWT RLS, and governed MCP Docker starters
 - `docs/configuration.md` — every `proxy.toml` key and default
 - `docs/sharding.md` — shard keys, `SHARD REFERENCE`, `two_phase_commit_mode`, standby offload
 - `docs/admin-api.md` — all HTTP admin, metrics, chaos, shadow, replay, and control endpoints

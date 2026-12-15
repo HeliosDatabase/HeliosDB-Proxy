@@ -1,0 +1,49 @@
+listen_address = "0.0.0.0:6432"
+admin_address = "127.0.0.1:9090"
+
+[mcp]
+enabled = true
+listen_address = "0.0.0.0:9092"
+backend_host = "${PG_PRIMARY_HOST:-127.0.0.1}"
+backend_port = 5432
+backend_user = "postgres"
+backend_password = "${PGPASSWORD:-postgres}"
+backend_database = "postgres"
+read_only = true
+contract = "sandbox-agent"
+tool_cache_enabled = true
+branch_tools_enabled = true
+memory_enabled = true
+memory_auto_create = true
+memory_backend_user = "helios_memory"
+memory_backend_password = "${MCP_MEMORY_PASSWORD:-memory-dev-pw}"
+
+[[mcp.principals]]
+id = "builder-agent"
+token = "${MCP_AGENT_TOKEN:-dev-agent-token}"
+
+[[agent_contracts]]
+id = "sandbox-agent"
+read_only = true
+allowed_verbs = ["SELECT"]
+allowed_tables = ["orders", "customers", "products"]
+require_limit = true
+max_rows = 500
+allow_branch_tools = true
+
+[branch]
+enabled = true
+backend_host = "${PG_PRIMARY_HOST:-127.0.0.1}"
+backend_port = 5432
+admin_user = "postgres"
+admin_password = "${PGPASSWORD:-postgres}"
+admin_database = "postgres"
+base_database = "postgres"
+base_branch = "main"
+route_enabled = true
+route_mode = "database" # set "nano" for HeliosDB-Nano <base>@<branch>
+
+[[nodes]]
+host = "${PG_PRIMARY_HOST:-127.0.0.1}"
+port = 5432
+role = "primary"
