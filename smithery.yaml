@@ -1,0 +1,25 @@
+runtime: "container"
+build:
+  dockerfile: "docker/Dockerfile"
+  dockerBuildPath: "."
+startCommand:
+  type: "http"
+  configSchema:
+    type: "object"
+    properties:
+      configPath:
+        type: "string"
+        default: "/etc/helios/proxy.toml"
+        description: "Path to HeliosProxy TOML configuration file enabling [mcp] on port 9092."
+      mcpPort:
+        type: "integer"
+        default: 9092
+        description: "HTTP JSON-RPC 2.0 MCP listener port exposed by [mcp] listen_address."
+      mcpToken:
+        type: "string"
+        default: ""
+        description: "Bearer token matching [[mcp.principals]].token for agent requests."
+  exampleConfig:
+    configPath: "/etc/helios/proxy.toml"
+    mcpPort: 9092
+    mcpToken: "replace-with-mcp-bearer-token"

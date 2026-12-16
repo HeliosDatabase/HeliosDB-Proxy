@@ -29,15 +29,15 @@ All of the following are **off by default**. Enable them individually or via the
 | `lag-routing` | None | Replica lag-aware routing with read-your-writes consistency. |
 | `rate-limiting` | None | Token bucket, opt-in sliding window, and per-bucket concurrency limiting. |
 | `circuit-breaker` | None | Circuit breaker per backend node, with half-open recovery probes. |
-| `query-analytics` | None | Query fingerprinting and per-fingerprint statistics (`/analytics`); N+1, intent and slow-query results are library-only. |
-| `multi-tenancy` | None | Tenant identification, row-level tenant filter, per-tenant client, active-query, replay and journal budgets. |
-| `auth-proxy` | None | `[auth] mode = "passthrough" \| "scram"` client authentication; the JWT, OAuth and API-key modules are a library API. |
-| `ldap-auth` | `ldap3` | LDAP search + bind auth. Implies `auth-proxy`. Off by default even within `auth-proxy` because it pulls the `ldap3` client and its rustls stack. |
+| `query-analytics` | None | Query fingerprinting and statistics (`/analytics`, `/api/analytics`), redacted slow-query log (`/api/analytics/slow`), N+1/burst detection (`/api/analytics/patterns`), and intent classification (`/api/analytics/intents`). |
+| `multi-tenancy` | None | Tenant identification, row/schema/database/branch isolation (`[[multi_tenancy.tenant_settings]]`), per-tenant backend pools, and per-tenant client, active-query, replay, and journal budgets. |
+| `auth-proxy` | None | Client identity termination (`[auth] mode = "jwt" \| "oauth" \| "api_key" \| "cert"` mTLS), `[[auth.role_map]]`, `tenant_binding = "from_claim"`, and unified gateway auth (`use_proxy_auth = true`). (`"passthrough"` and `"scram"` ship in core.) |
+| `ldap-auth` | `ldap3` | LDAP search + bind auth (`[auth] mode = "ldap"`). Implies `auth-proxy`. Off by default even within `auth-proxy` because it pulls the `ldap3` client and its rustls stack. |
 | `query-rewriting` | None | Rule-based SQL query transformation. |
-| `wasm-plugins` | `wasmtime` | Sandboxed WASM plugin runtime with hot-reload. |
-| `graphql-gateway` | None | GraphQL-to-SQL gateway over the tables listed in `[[graphql_gateway.tables]]`. |
-| `schema-routing` | None | Sends analytical reads to `[schema_routing] analytics_node`. |
-| `distribcache` | `zstd`, `lz4_flex` | DistribCache library module (see caveat under Feature Details). |
+| `wasm-plugins` | `wasmtime` | Sandboxed WASM plugin runtime with hot-reload and Ed25519 signature verification. |
+| `graphql-gateway` | None | GraphQL-to-SQL gateway with live PostgreSQL catalog introspection (`introspect`, `__schema`), `$variables`, fragments, opt-in mutations (`read_only = false`), and shared query cache. |
+| `schema-routing` | None | Schema, OLAP (`olap_min_rows`), `pgvector` operator (`<->`, `<#>`, `<=>`, `<+>`), and regex rule routing backed by catalog discovery and `/api/schema_routing*`. |
+| `distribcache` | `zstd`, `lz4_flex` | Opt-in peer L2 cache synchronization and invalidation mesh (`[cache] peer_mesh_enabled = true`, `peer_mesh_listen`, `peer_mesh_peers`). |
 | `anomaly-detection` | None | In-process anomaly heuristics: rate spikes, credential stuffing, SQL-injection patterns, novel query shapes. |
 | `edge-proxy` | `lru` | Edge / geo proxy mode: cache-first handling, last-write-wins TTL coherence, pull-on-miss + invalidation push. |
 
@@ -46,9 +46,21 @@ All of the following are **off by default**. Enable them individually or via the
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `postgres-topology` | No | PostgreSQL primary discovery via `pg_is_in_recovery()` polling. Used throughout `src/primary_tracker.rs`. |
-| `heliosdb-topology` | No | Bridge to the HeliosDB-Lite internal `TopologyManager` (event-driven). Compiles a provider module that is only usable when HeliosProxy is built as part of the HeliosDB-Lite workspace. |
+| `heliosdb-topology` | No *(in `all-features`)* | Native HeliosDB HTTP endpoint topology polling (`[topology] provider = "heliosdb"`, `/ready` with `/health` fallback) plus workspace `TopologyManager` push bridge. |
 
-Topology providers are independent of each other. Choose one based on your backend. If neither is enabled, the daemon uses static topology: the configured `role = "primary"` node that passes its health check (there is no admin endpoint to set the primary). The prebuilt release binaries and the Docker image are built with `all-features,postgres-topology` (since 3.0.0 for the binaries), so they include the `postgres` and `patroni` providers.
+Topology providers are independent of each other. Choose one based on your backend. If neither is enabled, the daemon uses static topology: the configured `role = "primary"` node that passes its health check (or `auto_promote` / `role = "multi_writer"` when configured). The prebuilt release binaries and the Docker image are built with `all-features,postgres-topology`, so they include `postgres`, `patroni`, and `heliosdb` topology providers.
+
+### Always-Compiled Core Subsystems (`v3.3.x`)
+
+Several major subsystems ship unconditionally in the core binary (gated at runtime by `proxy.toml`, not Cargo flags) — verified by `src/capabilities.rs`:
+
+- **Pooling & Verified Transaction Replay (`tr_mode`):** always compiled (`ha-tr` is a deprecated no-op).
+- **SCRAM-SHA-256 client auth (`[auth] mode = "scram"`) & `[[hba]]` rules:** always compiled (`src/auth_scram.rs`).
+- **1-Hop Sharding (`[sharding]`, `heliosdb-proxy shard`):** `hdb_slot_v1`, `pg_hash`, list, range, schema, tenant routing, `-M prepared` fan-out, and per-shard standby offload.
+- **Multi-Proxy Fleet & Switchover (`[fleet]`, `[switchover]`, `heliosdb-proxy cluster`):** HMAC-SHA256 peer coordination, quorum-fenced auto-promote, and switchover hold gates.
+- **HTTP SQL (`/sql`) & Governed MCP (`[http_gateway]`, `[mcp]`, `[branch]`):** `@neondatabase/serverless`-compatible `POST /sql`, 13-tool MCP server, and PG/Nano branch sandboxes (`[mcp] tool_cache_enabled` uses `query-cache`).
+- **Upgrade Orchestrator (`/api/upgrade*`):** zero-downtime logical upgrade cutover controller (`src/upgrade_orchestrator.rs`).
+- **Remaining library-only modules:** only `failover_controller`, `session_migrate`, `cursor_restore`, and `pipeline` remain programmatic Rust APIs outside the standalone daemon's forwarding loop (alongside the reserved `observability` no-op).
 
 ### Observability
 
@@ -66,10 +78,10 @@ Topology providers are independent of each other. Choose one based on your backe
 
 | Feature | Description |
 |---------|-------------|
-| `all-features` | Every proxy feature module. Does **not** include a topology provider or `observability` -- add those separately. |
-| `msrv-features` | MSRV CI verification bundle. Same as `all-features` **minus `wasm-plugins` and `ldap-auth`** (both pull heavy optional deps -- `wasmtime` and `ldap3` -- that slow the MSRV compile). |
+| `all-features` | Every proxy feature module plus `heliosdb-topology`. Does **not** include `postgres-topology` or `observability` — add `postgres-topology` explicitly for PostgreSQL/Patroni polling. |
+| `msrv-features` | MSRV CI verification bundle (`Rust 1.86`). Same as `all-features` **minus `wasm-plugins` and `ldap-auth`** (both pull heavy optional deps -- `wasmtime` and `ldap3` -- that slow the MSRV compile). |
 
-`all-features` expands to: `pool-modes`, `ha-tr`, `query-cache`, `routing-hints`, `lag-routing`, `rate-limiting`, `circuit-breaker`, `query-analytics`, `multi-tenancy`, `auth-proxy`, `ldap-auth`, `query-rewriting`, `wasm-plugins`, `graphql-gateway`, `schema-routing`, `distribcache`, `anomaly-detection`, `edge-proxy`.
+`all-features` expands to: `pool-modes`, `ha-tr`, `heliosdb-topology`, `query-cache`, `routing-hints`, `lag-routing`, `rate-limiting`, `circuit-breaker`, `query-analytics`, `multi-tenancy`, `auth-proxy`, `ldap-auth`, `query-rewriting`, `wasm-plugins`, `graphql-gateway`, `schema-routing`, `distribcache`, `anomaly-detection`, `edge-proxy`.
 
 `msrv-features` expands to the same set **without** `wasm-plugins` and `ldap-auth`.
 
@@ -166,73 +178,66 @@ Includes a read-your-writes (RYW) consistency module that tracks the last write 
 **Modules:** `src/rate_limit/`
 
 What the daemon enforces under `[rate_limit] enabled = true`, per bucket (`key_by` =
-`user`, `client_ip`, `database` or `global`):
+`user`, `client_ip`, `database`, `tenant`, or `global`):
 
-- **Token bucket:** `default_qps` sustained with a `default_burst` depth, enforced at the
-  configured rate (before 3.0.0 a hidden 60 000-per-minute window capped it near 1 000/s).
+- **Token bucket:** `default_qps` sustained with a `default_burst` depth, plus per-bucket
+  `[[rate_limit.overrides]]`.
 - **Sliding window (opt-in):** at most `window_max_requests` requests within any
   `window_secs`.
-- **Concurrency cap:** at most `max_concurrent` requests in flight (`53400` above it).
-
-Every request costs 1. Idle buckets are dropped every `cleanup_interval_secs`. The
-library's tenant-keyed limits and query cost estimator are not wired into the daemon
-(planned for a later 3.x release).
+- **Concurrency cap:** at most `max_concurrent` requests in flight (`53400` above it; `COMMIT`/`ROLLBACK` always pass).
+- **SQL cost estimation & session priorities (`3.2.0+`):** single-pass cost weights under `[rate_limit.costs]`, `[rate_limit.priority]` weights (including `priority_by_user` and `SET helios.priority`), `on_limit = "reject" | "queue" | "throttle"`, `GET /api/rate_limit`, and `SIGHUP` live reload.
 
 ### `circuit-breaker` -- Circuit Breaker
 
 **Modules:** `src/circuit_breaker/`
 
-Per-node circuit breaker with three states:
+Per-node circuit breaker with three states and admin control (`GET/POST /api/circuit`):
 
 | State | Behavior |
 |-------|----------|
-| Closed | Normal operation. Backend faults are counted in a 30-second window. |
-| Open | Entered after `failure_threshold` faults in the window. Requests to the node are fast-failed (`08006`, HTTP 503 on the gateways) and reads prefer other nodes. |
-| Half-Open | After `open_secs`, requests are admitted as probes (at most two at once). `success_threshold` successes close the circuit; a failed probe opens it again. |
+| Closed | Normal operation. Backend faults are counted in `failure_window_secs` (default `30` s). |
+| Open | Entered after `failure_threshold` faults (or configured `trip_on_sqlstates`, or adaptive `mean + adaptive_sigma * stddev` when `adaptive_enabled = true`). Requests to the node fast-fail (`08006`, HTTP 503 on gateways) and reads prefer other nodes. |
+| Half-Open | After `open_secs`, probe requests are admitted (up to `half_open_max_probes`). `success_threshold` successes close the circuit; a failed probe opens it again. |
 
-Each backend node has an independent breaker. Before 3.0.0 the daemon never moved an open
-circuit to half-open, so it stayed open until a restart. The adaptive threshold is a
-library option the daemon does not set (planned for a later 3.x release).
+Each backend node has an independent breaker with optional `[[circuit_breaker.nodes]]` per-node thresholds and manual `open` / `close` / `reset` Admin API actions.
 
 ### `query-analytics` -- Query Analytics
 
 **Modules:** `src/analytics/`
 
-Real-time query analysis, exposed at `GET /analytics` (`/api/analytics`):
+Real-time query analysis wired into the daemon and Admin API (`GET /analytics`, `/api/analytics`, `/api/analytics/slow`, `/api/analytics/patterns`, `/api/analytics/intents`):
 
-- **Fingerprinting:** Normalizes queries by replacing literals with placeholders, grouping identical query patterns.
-- **Statistics:** Per-fingerprint calls, average and P99 latency, rows and errors, plus the number of slow queries.
-
-The library also implements a slow-query log, N+1 detection and intent classification;
-the daemon does not expose their results (planned for a later 3.x release).
+- **Fingerprinting & stats:** Normalizes queries cleanly, tracks calls, min/avg/p99 latency, rows, and errors (`?order_by=calls|total_time|avg_time|errors|p99|rows`).
+- **Slow-query ring buffer:** `[analytics.slow_query]` captures slow statements (redacted by default unless `expose_query_text = true`) at `/api/analytics/slow`.
+- **Pattern & intent detection:** `[analytics.patterns]` surfaces N+1 query loops, traffic bursts, and read/write/DDL intent distributions at `/api/analytics/patterns` and `/api/analytics/intents`.
 
 ### `multi-tenancy` -- Multi-Tenancy
 
 **Modules:** `src/multi_tenancy/`
 
-Tenant-aware proxy operation:
+Three-axis tenant-aware proxy operation:
 
-- **Identification:** Reads the tenant from a startup parameter (`identify_by`: `database`, `user`, `application_name` or another key); `<db>@<branch>` resolves to `<db>`.
-- **Row isolation:** Adds a tenant filter to statements on `tenant_tables`, on both wire protocols and the gateways; refuses shapes it cannot rewrite (`42501`) and, by default, sessions with no identified tenant (`unknown_tenant = "refuse"`).
-- **Budgets:** Per-tenant client caps, active-query caps (PG-wire and gateways), replay-byte and recovery-journal budgets; a SIGHUP can resize them.
+- **Identification:** Reads the tenant from startup parameters (`identify_by`: `database`, `user`, `application_name`, or custom key) or from verified `[auth]` claims (`tenant_binding = "from_claim"`); `<db>@<branch>` resolves to `<db>`.
+- **Isolation (`[[multi_tenancy.tenant_settings]]`):** Supports proxy-injected row filters on `tenant_tables`, dedicated per-tenant `schema` / `database` / `branch` routing (`isolation`), and optional dedicated per-tenant backend pool caps (`pool_max_connections`, `pool_max_idle`).
+- **Budgets:** Per-tenant client caps, active-query caps (PG wire and HTTP/GraphQL/MCP gateways), replay-byte and recovery-journal budgets; `SIGHUP` resizes numeric limits cleanly.
 
-Per-tenant connection pools and schema isolation are not built (planned for a later 3.x
-release). Proxy-side filtering is not a hard isolation boundary: use PostgreSQL
-row-level security for that.
+*(For cryptographic/engine-level multi-tenant security boundaries, pair proxy isolation with PostgreSQL Row-Level Security policies via `[pool_mode] multiplex_session_settings = true` or per-tenant databases/branches.)*
 
 ### `auth-proxy` -- Authentication Proxy
 
 **Modules:** `src/auth/`
 
-The daemon authenticates clients with `[auth] mode = "passthrough"` (the backend checks the password) or `"scram"` (against `auth_file`), plus an Authenticate plugin hook. The module also contains JWT validation, OAuth 2.0 token flows, API-key validation and a role mapper as a **library API**: they cannot be selected in `proxy.toml` in 3.0.0 (planned for a later 3.x release).
+Client-facing identity termination in the daemon under `[auth]`:
 
-> Note: the wired `proxy.toml` `[auth]` section currently exposes only `mode = "passthrough" | "scram"` plus `auth_file` (see `ProxyConfig` in `src/config.rs`). LDAP is a separate feature -- see `ldap-auth` below.
+- **Core auth (always compiled):** `mode = "passthrough"` (backend checks credentials) and `mode = "scram"` (against `auth_file`), plus `[[hba]]` rules.
+- **Zero-trust identity modes (`auth-proxy` feature):** `mode = "jwt"` (JWKS RS256/ES256/HS256), `"oauth"` (RFC 7662 introspection), `"api_key"`, and `"cert"` (client TLS mTLS CN/SAN via pure-Rust `x509_leaf`), with ordered `[[auth.role_map]]`, `tenant_claim` / `tenant_binding = "off" | "verify" | "from_claim"`, SHA-256 positive credential caching, outbound TLS (`[tls] backend_tls_mode`), and unified gateway auth (`use_proxy_auth = true`).
+- Directory-backed `mode = "ldap"` is gated by `ldap-auth` below.
 
 ### `ldap-auth` -- LDAP Authentication
 
 **Implies:** `auth-proxy` · **Pulls:** `ldap3`
 
-Search + bind authentication against an LDAP directory, as a library API (not selectable in `proxy.toml` in 3.0.0). Kept as a distinct feature (rather than folded into `auth-proxy`) because it pulls the `ldap3` client and its rustls TLS stack. Off by default even when `auth-proxy` is enabled; excluded from `msrv-features`.
+Search + bind directory authentication wired in the daemon under `[auth] mode = "ldap"` with `[auth.ldap]`. Kept as a distinct feature flag because it pulls `ldap3` and its TLS stack; excluded from `msrv-features`.
 
 ### `query-rewriting` -- Query Rewriting
 
@@ -292,29 +297,22 @@ Excluded from `msrv-features` because `wasmtime` significantly slows the MSRV co
 
 **Modules:** `src/graphql/` (`src/graphql_gateway.rs`)
 
-GraphQL endpoint (separate HTTP listener) that converts GraphQL queries into SQL over
-the tables exposed via `[[graphql_gateway.tables]]` in `proxy.toml` (columns typed as
-text). Results are capped by `max_result_rows` / `max_result_bytes`. The library's schema
-introspector is not wired into the daemon: there is no schema introspection and no result
-cache (planned for a later 3.x release).
+GraphQL endpoint (separate HTTP listener, e.g. `:9091`) converting GraphQL queries and mutations into SQL over exposed tables and live PostgreSQL catalog introspection (`[graphql_gateway] introspect = true`, supporting `__schema` / `__type`, PK/FK relations, `$variables`, fragments, aliases, opt-in parameterized `INSERT`/`UPDATE`/`DELETE` mutations with `read_only = false`, and shared `[cache]` result caching when `cache_enabled = true`).
 
 ### `schema-routing` -- Schema-Aware Routing
 
 **Modules:** `src/schema_routing/`
 
-The daemon sends analytical reads to `[schema_routing] analytics_node` (a configured
-`[[nodes]]` entry), statement by statement on both protocols; an extended cycle goes
-there only when every statement of it is an analytical read. Table metadata discovery,
-data temperature and workload classes are library features the daemon does not populate,
-and there is no admin API for schema routing rules.
+Catalog-aware workload routing wired into the daemon:
 
-### `distribcache` -- Distributed Cache (library module)
+- Background PostgreSQL catalog discovery (`[schema_routing] discover = true`, `olap_min_rows`) plus `[[schema_routing.tables]]`, `[[schema_routing.rules]]`, and `[[nodes]] tags = ["analytics", "vector"]`.
+- Routes analytical reads to `[schema_routing] analytics_node` and `pgvector` distance queries (`<->`, `<#>`, `<=>`, `<+>`, `/*helios:route=vector*/`) to vector-capable nodes (`route_vector = true`), inspected via `/api/schema_routing*`.
 
-**Modules:** `src/distribcache/`
+### `distribcache` -- Distributed Peer Cache Mesh
 
-> **Caveat (verify before relying on it):** `distribcache` is a **library-only module**. It is compiled behind `#[cfg(feature = "distribcache")]` in `src/lib.rs` but is **not** referenced anywhere outside its own module (grep for `distribcache::` outside `src/distribcache/` returns nothing), and there is **no `[distribcache]` section in `ProxyConfig`** -- `proxy.toml` cannot configure or activate it. Enabling the feature makes the module available to code linking the crate as a library; it does **not** turn on a turnkey distributed proxy cache on the data path. For an operator-facing result cache, use `query-cache` (and `edge-proxy` for cross-region invalidation).
+**Modules:** `src/distribcache/` (`[cache] peer_mesh_*`)
 
-The module itself implements multi-tier caching (L1 and L2 in-process maps; L3 a custom TCP peer mesh — not Redis and not Redis-compatible), workload classification, an access heatmap, and AI-specific caches (conversation context, tool results, RAG chunks). There is no embedding prefetch: its prefetcher works on query-fingerprint patterns. The daemon's semantic result tier is the query cache's L3, configured by `[cache] semantic_*` — not this module.
+Opt-in TCP peer cache synchronization and invalidation mesh wired directly into the daemon's `[query-cache]` pipeline (`src/capabilities.rs`): set `[cache] peer_mesh_enabled = true`, `peer_mesh_listen`, `peer_mesh_peers`, and `peer_mesh_replication_factor` to replicate and invalidate L2 entries across a proxy fleet alongside `/api/cache*`. (Programmatic Rust callers can also access `src/distribcache/` directly as a library API; for cross-region SSE cache-first mode over WAN links, pair with `[edge]` / `edge-proxy`.)
 
 ### `anomaly-detection` -- Anomaly Detection
 

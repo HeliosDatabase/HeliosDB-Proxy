@@ -5,7 +5,7 @@ non-negative vs these values, and cumulative degradation across a work session m
 stay under 3%.
 
 - **Date:** 2026-07-08
-- **Host:** gpc001ca (Rocky/RHEL9, kernel 5.14.0-611.34.1.el9_7, 125.7 GiB RAM)
+- **Host:** linux-x86_64-ref (Rocky/RHEL9, kernel 5.14.0-611.34.1.el9_7, 125.7 GiB RAM)
 - **Commit:** 96eba7a (main)
 - **Features:** `--features all-features`
 - **Command:** `flock sprint/coordination/build.lock systemd-run --user --scope --collect -p MemoryMax=24G -p MemorySwapMax=0 cargo bench --features all-features`
@@ -23,14 +23,14 @@ stay under 3%.
 `cache/l2/hit_adaptive_64k`) and 8-thread contended Edge cache hit lookup
 (`cache/edge/get_hit_contended_8`). Reported as `NEW` against `v3.2.0` by
 `scripts/bench-gate.sh` (3-round medians of Criterion median point estimates from
-`rel-3.3.0-dev-admin-20261204-bench`, host `gpc001ca`, governor `performance`,
+`rel-3.3.0-dev-admin-20261204-bench`, host `linux-x86_64-ref`, governor `performance`,
 `rustc 1.95.0`):
 
 | Benchmark | Metric | Value | Date | Host | Features | Commit |
 |---|---|---:|---|---|---|---|
-| `cache/edge/get_hit_contended_8` | median ns | 299,652.2 | 2026-12-04 | gpc001ca | `all-features` | 4c6f74c + 3.3.0-dev |
-| `cache/l2/compress_adaptive_64k` | median ns | 86,326.6 | 2026-12-04 | gpc001ca | `all-features` | 4c6f74c + 3.3.0-dev |
-| `cache/l2/hit_adaptive_64k` | median ns | 27,403.6 | 2026-12-04 | gpc001ca | `all-features` | 4c6f74c + 3.3.0-dev |
+| `cache/edge/get_hit_contended_8` | median ns | 299,652.2 | 2026-12-04 | linux-x86_64-ref | `all-features` | 4c6f74c + 3.3.0-dev |
+| `cache/l2/compress_adaptive_64k` | median ns | 86,326.6 | 2026-12-04 | linux-x86_64-ref | `all-features` | 4c6f74c + 3.3.0-dev |
+| `cache/l2/hit_adaptive_64k` | median ns | 27,403.6 | 2026-12-04 | linux-x86_64-ref | `all-features` | 4c6f74c + 3.3.0-dev |
 
 ## 2026-11-30 — Extended-protocol L1/L2 & single-flight cache cases (`PX-P06`, `PX-P03`, 5 new cases)
 
@@ -39,15 +39,15 @@ read batch planner (`cache::extended::ExtendedRead`), stack-array hex LUT L1 key
 (`ExtendedRead::l1_key_bytes`), L1/L2 hits (`QueryCache::get_extended`), and rotating cold
 misses with and without `[cache] single_flight = true`. Reported as `NEW` against `v3.1.0`
 by `scripts/bench-gate.sh` (3-round medians from `rel-3.2.0-criterion-admin-20261130`, host
-`gpc001ca`, governor `performance`, `rustc 1.95.0`):
+`linux-x86_64-ref`, governor `performance`, `rustc 1.95.0`):
 
 | Benchmark | Metric | Value | Date | Host | Features | Commit |
 |---|---|---:|---|---|---|---|
-| `cache/ext/plan_namespace` | median ns | 293.4 | 2026-11-30 | gpc001ca | `all-features` | b8da936 + 3.2.0 |
-| `cache/ext/l1_hit_1k` | median ns | 1,026.9 | 2026-11-30 | gpc001ca | `all-features` | b8da936 + 3.2.0 |
-| `cache/ext/l2_hit_1k` | median ns | 904.6 | 2026-11-30 | gpc001ca | `all-features` | b8da936 + 3.2.0 |
-| `cache/ext/miss_store_1k` | median ns | 5,348.0 | 2026-11-30 | gpc001ca | `all-features` | b8da936 + 3.2.0 |
-| `cache/ext/miss_store_1k_single_flight` | median ns | 5,334.4 | 2026-11-30 | gpc001ca | `all-features` | b8da936 + 3.2.0 |
+| `cache/ext/plan_namespace` | median ns | 293.4 | 2026-11-30 | linux-x86_64-ref | `all-features` | b8da936 + 3.2.0 |
+| `cache/ext/l1_hit_1k` | median ns | 1,026.9 | 2026-11-30 | linux-x86_64-ref | `all-features` | b8da936 + 3.2.0 |
+| `cache/ext/l2_hit_1k` | median ns | 904.6 | 2026-11-30 | linux-x86_64-ref | `all-features` | b8da936 + 3.2.0 |
+| `cache/ext/miss_store_1k` | median ns | 5,348.0 | 2026-11-30 | linux-x86_64-ref | `all-features` | b8da936 + 3.2.0 |
+| `cache/ext/miss_store_1k_single_flight` | median ns | 5,334.4 | 2026-11-30 | linux-x86_64-ref | `all-features` | b8da936 + 3.2.0 |
 
 ## 2026-11-20 — L2 store into a full tier (1 new case)
 
@@ -55,15 +55,15 @@ by `scripts/bench-gate.sh` (3-round medians from `rel-3.2.0-criterion-admin-2026
 tier that is already at its 16 MiB bound, so the eviction passes that make room are
 amortized over the stores. NEW in `scripts/bench-gate.sh` (no base arm: v2.2.0 has no such
 case). Value: the candidate arm of the 3.0.0 release gate run
-`rel-3.0.0-r2-criterion-admin-20261120` (base v2.2.0, candidate a2fce9e clean; host gpc001ca,
+`rel-3.0.0-r2-criterion-admin-20261120` (base v2.2.0, candidate a2fce9e clean; host linux-x86_64-ref,
 governor performance, toolchain rustc 1.95.0 as bench-gate ran it, 3 interleaved rounds),
 the median of the three rounds' Criterion median estimates (4,942.6 / 4,838.7 / 4,728.7 ns).
 The gate archive is under
-/home/admin/HDB/sprint/baselines/proxy/rel-3.0.0-r2-criterion-admin-20261120/.
+gate archive rel-3.0.0-r2-criterion-admin-20261120/.
 
 | Benchmark | Metric | Value | Date | Host | Features | Commit |
 |---|---|---:|---|---|---|---|
-| `cache/l2/store_at_capacity_256b` | median ns | 4,838.7 | 2026-11-20 | gpc001ca | `all-features` | a2fce9e |
+| `cache/l2/store_at_capacity_256b` | median ns | 4,838.7 | 2026-11-20 | linux-x86_64-ref | `all-features` | a2fce9e |
 
 ## 2026-11-16 — journal append under the per-tenant memory cap (2 new cases)
 
@@ -75,25 +75,25 @@ transaction's running byte count instead of walking the earlier statements
 for one entry, so no reallocation and no drop is timed. NEW in `scripts/bench-gate.sh` (no base
 arm). Values: the candidate arm of the gate run `pre3-criterion-integrated-admin-20261116-r3`
 (base 93fb08f clean, candidate 93fb08f plus the uncommitted pre-3.0 tree, tracked diff sha256
-`095fe57787d66f95…`; host gpc001ca, governor performance, toolchain rustc 1.95.0 as bench-gate
+`095fe57787d66f95…`; host linux-x86_64-ref, governor performance, toolchain rustc 1.95.0 as bench-gate
 ran it, 3 interleaved rounds), each the median of the three rounds' Criterion estimates
 (136.15 / 140.85 / 136.70 ns and 220.13 / 221.04 / 213.69 ns). The gate archive and its
 ATTRIBUTION.md are under
-/home/admin/HDB/sprint/baselines/proxy/pre3-criterion-integrated-admin-20261116-r3/.
+gate archive pre3-criterion-integrated-admin-20261116-r3/.
 
 | Benchmark | Metric | Value | Date | Host | Features | Commit |
 |---|---|---:|---|---|---|---|
-| `journal/append_entry/after/16` | median ns | 136.7 | 2026-11-16 | gpc001ca | `all-features` | 93fb08f + uncommitted |
-| `journal/append_entry/after/1024` | median ns | 220.1 | 2026-11-16 | gpc001ca | `all-features` | 93fb08f + uncommitted |
+| `journal/append_entry/after/16` | median ns | 136.7 | 2026-11-16 | linux-x86_64-ref | `all-features` | 93fb08f + uncommitted |
+| `journal/append_entry/after/1024` | median ns | 220.1 | 2026-11-16 | linux-x86_64-ref | `all-features` | 93fb08f + uncommitted |
 
 ## 2026-11-07 — distribcache merge (P1-P3), backlog batch and MCP tool cache (29 new cases)
 
 NEW cases in `scripts/bench-gate.sh` (no base arm) from the 2026-11-06 batch. Values: the candidate arm of the gate run
-`final-crit-20261106` (base main d407730, candidate 987d85e (built as 90b8352 on the integration branch, same tree); host gpc001ca, toolchain rustc
+`final-crit-20261106` (base main d407730, candidate 987d85e (built as 90b8352 on the integration branch, same tree); host linux-x86_64-ref, toolchain rustc
 1.95.0 as bench-gate ran it, 3 interleaved rounds), each the median of the three rounds' Criterion median
 estimates. The two perf commits that followed (552afe9 hint reader, bec0345 plain-ASCII scan order) do not change
 these cases' statements (all plain ASCII) beyond placement; the gate archive and its ATTRIBUTION.md are under
-sprint/baselines/proxy/final-crit-20261106/.
+gate archive final-crit-20261106/.
 
 - `benches/cache.rs` `bench_l2_codec` (P1, sprinter `7c860e8a2e14`): L2 payload compression on DataRow payloads; `compress_*` is the store path, `hit_*` an L2 hit including decompression, `hit_none_64k` the uncompressed control.
 - `bench_heatmap` (P2, `c6271bc39d4b`): one heatmap record on the read path, off / on / 8 threads on one table.
@@ -105,35 +105,35 @@ sprint/baselines/proxy/final-crit-20261106/.
 
 | Benchmark | Metric | Value | Date | Host | Features | Commit |
 |---|---|---:|---|---|---|---|
-| `cache/l2/compress_lz4_1m` | median ns | 718,790 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/l2/compress_lz4_4k` | median ns | 3,608 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/l2/compress_lz4_64k` | median ns | 43,405 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/l2/compress_zstd_1m` | median ns | 1,287,400 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/l2/compress_zstd_4k` | median ns | 9,926 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/l2/compress_zstd_64k` | median ns | 90,700 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/l2/hit_lz4_1m` | median ns | 310,780 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/l2/hit_lz4_4k` | median ns | 1,815 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/l2/hit_lz4_64k` | median ns | 17,026 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/l2/hit_none_64k` | median ns | 327.1 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/l2/hit_zstd_1m` | median ns | 405,180 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/l2/hit_zstd_4k` | median ns | 4,490 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/l2/hit_zstd_64k` | median ns | 27,636 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/heatmap/record_hit_contended_8` | median ns | 341.6 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/heatmap/record_hit_off` | median ns | 1.5 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/heatmap/record_hit_on` | median ns | 55.9 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/query/l1_due_claim_held_1k` | median ns | 3,075 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/query/l1_hit_refresh_ahead_1k` | median ns | 511.4 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/policy/volatile_scan_1k` | median ns | 1,670 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/policy/volatile_scan_short` | median ns | 106.4 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/classify/begin` | median ns | 122.9 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/classify/select_only` | median ns | 203.7 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/write_tables/insert_history` | median ns | 1,449 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/write_tables/short_update` | median ns | 735.6 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/write_tables/update_accounts` | median ns | 954.2 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/excl/scan_3_names_100b` | median ns | 243.7 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/mcp/evict_at_capacity_1k` | median ns | 2,521 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/mcp/hit_1k` | median ns | 2,324 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
-| `cache/mcp/miss_store_1k` | median ns | 2,919 | 2026-11-07 | gpc001ca | `all-features` | 987d85e |
+| `cache/l2/compress_lz4_1m` | median ns | 718,790 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/l2/compress_lz4_4k` | median ns | 3,608 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/l2/compress_lz4_64k` | median ns | 43,405 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/l2/compress_zstd_1m` | median ns | 1,287,400 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/l2/compress_zstd_4k` | median ns | 9,926 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/l2/compress_zstd_64k` | median ns | 90,700 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/l2/hit_lz4_1m` | median ns | 310,780 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/l2/hit_lz4_4k` | median ns | 1,815 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/l2/hit_lz4_64k` | median ns | 17,026 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/l2/hit_none_64k` | median ns | 327.1 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/l2/hit_zstd_1m` | median ns | 405,180 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/l2/hit_zstd_4k` | median ns | 4,490 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/l2/hit_zstd_64k` | median ns | 27,636 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/heatmap/record_hit_contended_8` | median ns | 341.6 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/heatmap/record_hit_off` | median ns | 1.5 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/heatmap/record_hit_on` | median ns | 55.9 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/query/l1_due_claim_held_1k` | median ns | 3,075 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/query/l1_hit_refresh_ahead_1k` | median ns | 511.4 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/policy/volatile_scan_1k` | median ns | 1,670 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/policy/volatile_scan_short` | median ns | 106.4 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/classify/begin` | median ns | 122.9 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/classify/select_only` | median ns | 203.7 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/write_tables/insert_history` | median ns | 1,449 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/write_tables/short_update` | median ns | 735.6 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/write_tables/update_accounts` | median ns | 954.2 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/excl/scan_3_names_100b` | median ns | 243.7 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/mcp/evict_at_capacity_1k` | median ns | 2,521 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/mcp/hit_1k` | median ns | 2,324 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
+| `cache/mcp/miss_store_1k` | median ns | 2,919 | 2026-11-07 | linux-x86_64-ref | `all-features` | 987d85e |
 
 ## 2026-10-29 — tenant request budgets (3 new cases)
 
@@ -142,15 +142,15 @@ in `benches/pooling.rs` (`bench_tenant_budget`), `--features all-features`, buil
 `TenantSlots::from_config` with tenant `t`, `max_active_queries_per_tenant = 1024` (4 for
 the handoff case) and `max_replay_bytes_per_tenant = 1 << 30`. They are NEW in
 `scripts/bench-gate.sh` (no base arm). Values: the candidate arm of the gate run
-`ac858-crit-20261029` (base main f9c96f7, candidate a6344f4; host gpc001ca, governor
+`ac858-crit-20261029` (base main f9c96f7, candidate a6344f4; host linux-x86_64-ref, governor
 performance, toolchain rustc 1.95.0 as bench-gate ran it, 3 interleaved rounds), each the
 median of the three round medians.
 
 | Benchmark | Metric | Value | Date | Host | Features | Commit |
 |---|---|---:|---|---|---|---|
-| `tenant_budget/query_permit/acquire_release` | median ns | 38.72 | 2026-10-29 | gpc001ca | `all-features` | a6344f4 |
-| `tenant_budget/query_permit/handoff_8x4` | median ns (8 admissions, 4 of them queued + handed off) | 10660 | 2026-10-29 | gpc001ca | `all-features` | a6344f4 |
-| `tenant_budget/replay_charge/reserve_settle` | median ns | 21.99 | 2026-10-29 | gpc001ca | `all-features` | a6344f4 |
+| `tenant_budget/query_permit/acquire_release` | median ns | 38.72 | 2026-10-29 | linux-x86_64-ref | `all-features` | a6344f4 |
+| `tenant_budget/query_permit/handoff_8x4` | median ns (8 admissions, 4 of them queued + handed off) | 10660 | 2026-10-29 | linux-x86_64-ref | `all-features` | a6344f4 |
+| `tenant_budget/replay_charge/reserve_settle` | median ns | 21.99 | 2026-10-29 | linux-x86_64-ref | `all-features` | a6344f4 |
 
 `acquire_release` is the capped request's fast path (one CAS, then the release through the
 semaphore's waiter mutex); `handoff_8x4` is the FIFO handoff a saturated tenant takes: on
@@ -188,7 +188,7 @@ fingerprint work. They were added in three commits so the A/B measures what chan
   (`update_accounts` 890 → 1546 ns, `insert_history` 935 → 2295 ns in round 1).
 
 Values: gate run `cache91c4-crit2-20261029` (base `ccc7ca4`, candidate `ad264fc`; host
-gpc001ca, governor performance, toolchain rustc 1.95.0 as bench-gate ran it, 3 interleaved
+linux-x86_64-ref, governor performance, toolchain rustc 1.95.0 as bench-gate ran it, 3 interleaved
 rounds), each the median of the three round medians. The gate's verdict (FAIL on
 separated regressions of body-identical timed code, layout class; mean +0.04 %) and its
 attribution are in `91c4af7cc20e-20261023/GATE-RECORD.md`.
@@ -223,12 +223,12 @@ searcher that skips the digits.
 
 ## 2026-10-07 — L2 cache baseline (2 new cases) and the L2 file-cache TTL gate
 
-L2 file-cache TTL repair (sprinter `21cc434afb5c`). Host **gpc001ca**, rustc **1.99.0**,
+L2 file-cache TTL repair (sprinter `21cc434afb5c`). Host **linux-x86_64-ref**, rustc **1.99.0**,
 `--features all-features`, governor `performance`, one fleet-lock acquisition, 24 GiB/no-swap
 scope. Base: `16d6ba8` with the candidate's `benches/cache.rs` and the same gate scripts, so
 both arms run the same 120 cases. Gate: `scripts/bench-gate.sh`, whole-arm mode, 3 rounds
 AB/BA/AB, thresholds unchanged. Evidence:
-`sprint/baselines/proxy/l2-ttl-20261004/criterion-r3layout-full-r7-output/`;
+`gate archive l2-ttl-20261004/criterion-r3layout-full-r7-output/`;
 acceptance rules were written and hashed before launch (`R7-FULL-GATE-PLAN-20261007.md`).
 
 New `benches/cache.rs` target (ns, median of the three per-round medians). The two cases sit
@@ -266,11 +266,11 @@ caused by this change. If it recurs again, investigate it on the product binary.
 
 Deployment issues #2/#3/#4/#9 (anomaly false positive on `BEGIN; INSERT; COMMIT;`, journal
 replay of simple-query batches, minimal-config defaults, admin-token CLI flags, `[ha]`
-rejection). Host **gpc001ca**, rustc **1.95.0**, `--features all-features`, governor
+rejection). Host **linux-x86_64-ref**, rustc **1.95.0**, `--features all-features`, governor
 `performance`, one fleet-lock acquisition for the whole sequence. Base: `7d450aa` (2.0.0)
 with the candidate's `benches/protocol.rs` copied in, so both arms run the same 118 cases
 (SHA256 `d2d00c87…`). Gate: `scripts/bench-gate.sh`, 3 rounds AB/BA/AB, thresholds unchanged.
-Evidence: `sprint/baselines/proxy/2.0.1-deploy-integ/perf/`. An independent
+Evidence: `gate archive 2.0.1-deploy-integ/perf/`. An independent
 audit (`criterion/audit.json`) reran the gate's maths from the raw outputs and found the run
 complete: 118 expected cases from each executable's `--list`, all present in all six rounds,
 no stale outputs, and the executables that ran are the ones that were built.
@@ -351,10 +351,10 @@ At 16 clients p99 improved −35% and −32%. The cause is the fix itself:
 
 First run of the user-path harness (`scripts/regress/bench-usertp.sh`, P-01) against the TR-07
 change, and the fix it forced. Backend PostgreSQL 18.4 at 127.0.0.1:25433 (host-network container
-on the bench volume), pgbench scale 10, host gpc001ca, proxy binaries `--features all-features`
+on the bench volume), pgbench scale 10, host linux-x86_64-ref, proxy binaries `--features all-features`
 release profile, one heavy job at a time under the fleet lock. Evidence under
-`sprint/baselines/proxy/1.8.1-tr07h-usertp/` (discovery, isolation runs, stack
-samples) and `sprint/baselines/proxy/1.8.1-tr07fix/` (the fix).
+`gate archive 1.8.1-tr07h-usertp/` (discovery, isolation runs, stack
+samples) and `gate archive 1.8.1-tr07fix/` (the fix).
 
 **What the Criterion A/B above did not show.** With `synchronous_commit=off` (the write path
 CPU-bound instead of fsync-bound; with it on, every commit is an fsync on the Docker volume and
@@ -399,7 +399,7 @@ CPU-bound (`PGOPTIONS="-c synchronous_commit=off"`), before the Criterion verdic
 microbenchmarks run one task per lock acquisition and cannot show a scheduler convoy.
 
 **Criterion A/B for the fix** (`scripts/bench-gate.sh`, 3 interleaved rounds, 107 cases, vs
-`4b25899`, rustc 1.95.0, evidence `sprint/baselines/proxy/1.8.1-tr07fix/`):
+`4b25899`, rustc 1.95.0, evidence `gate archive 1.8.1-tr07fix/`):
 **mean +2.96 % (cumulative budget 3 % — PASS), median +0.44 %, 11 separated improvements, 19
 separated regressions.** This is the cumulative TR-07 + fix delta against the pre-TR-07 tree, so
 the journal-manager cluster of the 2026-09-19 record is present unchanged — it is the cost of
@@ -421,8 +421,8 @@ at ≤ 13 ns absolute — `pool_mode/prepared_parse/prepare/named` +18 % (13 ns)
 Controlled A/B with `scripts/bench-gate.sh`: baseline = main `4b25899` (worktree
 `Proxy-base-1.8.0`), candidate = the TR-07 recovery-journal change; 3
 interleaved rounds per tree, own target dir per tree, fleet lock + bounded scope, rustc 1.95.0,
-host gpc001ca, `--features all-features`, all 107 cases. Evidence under
-`sprint/baselines/proxy/1.8.1-tr07h-bench/`.
+host linux-x86_64-ref, `--features all-features`, all 107 cases. Evidence under
+`gate archive 1.8.1-tr07h-bench/`.
 
 **Aggregate: mean delta +2.97% (cumulative budget 3% — PASS), median +0.78%, 9 separated
 improvements, 14 separated regressions.** The strict separated-regression rule fails; each
@@ -460,9 +460,9 @@ Controlled A/B with the new `scripts/bench-gate.sh`: baseline tree = pre-change 
 `a455707` (worktree `Proxy-base-1.8.0`), candidate = the same commit plus
 the allocation-free classifier change; **3 interleaved rounds per tree (A B / B A / A B),
 own target dir per tree, fleet build lock + 24 GiB bounded scope, rustc 1.95.0, host
-gpc001ca, governor `performance`, `--features all-features`, all 107 cases.** Per-case
+linux-x86_64-ref, governor `performance`, `--features all-features`, all 107 cases.** Per-case
 medians across rounds; evidence archived under
-`sprint/baselines/proxy/1.8.1-perf-final/` (`bench-gate-summary.txt`,
+`gate archive 1.8.1-perf-final/` (`bench-gate-summary.txt`,
 `bench-gate.json`, per-round Criterion logs, `stamp.txt`).
 
 **Aggregate: mean delta −13.64%, median −1.34%, 30 separated improvements, 7 separated
@@ -531,7 +531,7 @@ explained and waived by the evidence above.** Full earlier passes for the record
 Recorded before implementing TR-01/TR-05, from an isolated archive of HEAD while
 holding the fleet build lock in a 24 GiB scope, with two Cargo build jobs.
 All **107 cases completed** with `--features all-features` and the four declared
-bench targets (`pooling`, `routing`, `protocol`, `relay`). Host: **gpc001ca**.
+bench targets (`pooling`, `routing`, `protocol`, `relay`). Host: **linux-x86_64-ref**.
 Criterion baseline name: `audit-tr01-before`, target directory: `target-integ`.
 The complete per-case sample median estimates and 95% confidence intervals are
 saved in [tr01-benchmarks-before.json](../docs/internal/audit-2026-09/evidence/tr01-benchmarks-before.json).
@@ -698,7 +698,7 @@ This section is the reference for the next gate-3 comparison.
 
 ## 2026-08-29 — full-suite re-baseline (current tip `a6b47d1`)
 
-Recorded per CLAUDE.md quality gate 3 at commit `a6b47d1` (main tip), host **gpc001ca**, `--features all-features`, fleet-locked + 24 GiB-bounded (same command as the header). Toolchain rustc/cargo **1.95.0**. This supersedes the 2026-07-15 numbers as the active baseline.
+Recorded per CLAUDE.md quality gate 3 at commit `a6b47d1` (main tip), host **linux-x86_64-ref**, `--features all-features`, fleet-locked + 24 GiB-bounded (same command as the header). Toolchain rustc/cargo **1.95.0**. This supersedes the 2026-07-15 numbers as the active baseline.
 
 **Command:** `flock sprint/coordination/build.lock systemd-run --user --scope --collect -p MemoryMax=24G -p MemorySwapMax=0 cargo bench --features all-features`
 
@@ -821,7 +821,7 @@ _Total: 92 benches across the 4 harnesses._
 
 ## 2026-07-15 — current full-suite baseline (supersedes; adds relay / contention / protocol coverage)
 
-Recorded at commit `2e50705` under `--features all-features`, host gpc001ca, fleet-locked
+Recorded at commit `2e50705` under `--features all-features`, host linux-x86_64-ref, fleet-locked
 + 24 GiB bound. **Recorded under heavy fleet load** (several concurrent sessions), so these
 are CONSERVATIVE upper bounds — a quiet-host re-run reads faster (an "improvement", never a
 gate-3 failure). Re-baseline in a quiescent window when convenient. The trivial clippy/test
@@ -993,7 +993,7 @@ localized and consistent to a changed hot path.
 
 New in 1.5.0 (T5 / P1-12) — first recorded baseline for the PG-wire per-query hot path
 (decode / encode / query-text extraction). Recorded **2026-07-11** at commit **bb21d46**,
-host **gpc001ca**, **`--features all-features`**, fleet-locked + 24G-bounded (same command
+host **linux-x86_64-ref**, **`--features all-features`**, fleet-locked + 24G-bounded (same command
 as the header). Feature-free code, so the figures hold across every feature set.
 
 | Benchmark | Time [lower / median / upper] |

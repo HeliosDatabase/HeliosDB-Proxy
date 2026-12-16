@@ -1,0 +1,51 @@
+services:
+  shard-0:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    volumes:
+      - ./init-shard.sql:/docker-entrypoint-initdb.d/init-shard.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  shard-1:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    volumes:
+      - ./init-shard.sql:/docker-entrypoint-initdb.d/init-shard.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  heliosproxy:
+    image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2
+    depends_on:
+      shard-0:
+        condition: service_healthy
+      shard-1:
+        condition: service_healthy
+    environment:
+      HELIOS_LISTEN_ADDR: 0.0.0.0:6432
+      HELIOS_ADMIN_ADDR: 0.0.0.0:9090
+      HELIOS_ADMIN_TOKEN: dev-admin-token
+      SHARD0_HOST: shard-0
+      SHARD0_ADDR: shard-0:5432
+      SHARD1_HOST: shard-1
+      SHARD1_ADDR: shard-1:5432
+      PGPASSWORD: postgres
+    volumes:
+      - ./proxy.toml:/etc/helios/proxy.toml:ro
+    ports:
+      - "127.0.0.1:6432:6432"
+      - "127.0.0.1:9090:9090"
+    command: ["--config", "/etc/helios/proxy.toml"]

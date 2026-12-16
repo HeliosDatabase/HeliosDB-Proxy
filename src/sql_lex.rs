@@ -154,7 +154,7 @@ pub(crate) fn nano_reads_into(body: &[u8]) -> bool {
 /// `memchr::memmem::find` builds its searcher for every call, which costs
 /// more than the search of a statement-sized text: in a sampled profile
 /// building them was 84 ns of a 2.6 us L2 cache hit and, for the hint
-/// marker's alone, 34 ns of a 480 ns L1 hit (gpc001ca, 2026-11-16).
+/// marker's alone, 34 ns of a 480 ns L1 hit (Linux x86_64 reference host, 2026-11-16).
 static LINE_COMMENT_START: Lazy<Finder<'static>> = Lazy::new(|| Finder::new(b"--"));
 static BLOCK_COMMENT_START: Lazy<Finder<'static>> = Lazy::new(|| Finder::new(b"/*"));
 static BLOCK_COMMENT_END: Lazy<Finder<'static>> = Lazy::new(|| Finder::new(b"*/"));

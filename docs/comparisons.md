@@ -80,7 +80,9 @@
 
 ## Next Steps
 
+- [Focused 1-v-1 Comparison Guides](comparisons/README.md) — Deep dives vs. **PgBouncer**, **Pgpool-II**, **PgCat / PgDog**, **ProxySQL**, and **Odyssey**
+- [Technical FAQ](FAQ.md) — 14 citation-ready Q&As + explicit *"When NOT to choose HeliosProxy"*
 - [Quick Start (`60 seconds`)](../README.md#quick-start-60-seconds)
 - [Task Recipes](recipes/README.md) — ready-to-copy configs for every scenario above
 - [13-Engine Compatibility Matrix](compatibility.md)
-- [2026-12 Durability-Parity Benchmarks](benchmarks/README.md)
+- [2026-12 Durability-Parity Benchmarks](benchmarks/README.md) · [`summary.json`](benchmarks/summary.json)

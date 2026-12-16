@@ -1,0 +1,56 @@
+listen_address = "${HELIOS_LISTEN_ADDR:-127.0.0.1:6432}"
+admin_address = "${HELIOS_ADMIN_ADDR:-127.0.0.1:9090}"
+admin_token = "${HELIOS_ADMIN_TOKEN:-dev-admin-token}"
+tr_enabled = true
+tr_mode = "transaction"
+write_timeout_secs = 30
+
+[pool_mode]
+mode = "transaction"
+max_pool_size = 64
+prepared_statement_mode = "track"
+multiplex_session_settings = true
+skip_clean_reset = true
+
+[topology]
+provider = "postgres"
+poll_interval_secs = 2
+lease_timeout_secs = 10
+user = "postgres"
+password = "${PGPASSWORD:-postgres}"
+database = "postgres"
+
+[switchover]
+max_hold_ms = 5000
+max_held_requests = 10000
+hold_reads = false
+
+[load_balancer]
+read_strategy = "least_connections"
+read_write_split = true
+
+[lag_routing]
+enabled = true
+causal_lsn = true
+max_lag_bytes = 1048576
+
+[health]
+check_interval_secs = 2
+check_timeout_secs = 2
+failure_threshold = 3
+success_threshold = 2
+check_query = "auto"
+user = "postgres"
+password = "${PGPASSWORD:-postgres}"
+
+[[nodes]]
+host = "${PG_PRIMARY_HOST:-127.0.0.1}"
+port = 5432
+role = "primary"
+name = "pg-primary"
+
+[[nodes]]
+host = "${PG_STANDBY_HOST:-127.0.0.1}"
+port = 5432
+role = "standby"
+name = "pg-standby"
