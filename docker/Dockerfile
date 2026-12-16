@@ -31,6 +31,21 @@ RUN cargo build --release \
 # =============================================================================
 FROM debian:bookworm-slim
 
+ARG VERSION=3.3.2
+ARG REVISION=unknown
+ARG CREATED=unknown
+
+LABEL org.opencontainers.image.title="HeliosProxy" \
+      org.opencontainers.image.description="Apache-2.0 Rust PostgreSQL wire proxy: failover-safe Transaction Replay, 0-RTT RLS pooling, causal LSN reads, 1-hop 16,384-slot sharding, catalog-verified cache, WASM plugins, and HTTP/GraphQL/MCP gateways." \
+      org.opencontainers.image.source="https://github.com/HeliosDatabase/HeliosDB-Proxy" \
+      org.opencontainers.image.url="https://www.heliosdb.com/heliosproxy.html" \
+      org.opencontainers.image.documentation="https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/docs" \
+      org.opencontainers.image.vendor="HeliosDB" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}"
+
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y \
     ca-certificates \
@@ -55,7 +70,8 @@ USER helios
 
 WORKDIR /var/lib/helios
 
-# Expose ports: 6432 (client connections), 9090 (admin/metrics API)
+# Default ports: 6432 (PostgreSQL wire connections), 9090 (Admin/metrics API).
+# Optional opt-in gateway ports: 9091 (GraphQL), 9092 (MCP), 9093 (HTTP /sql).
 EXPOSE 6432 9090
 
 # Health check against admin API

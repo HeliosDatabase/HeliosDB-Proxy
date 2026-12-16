@@ -47,7 +47,7 @@ ha-tr = []
 # PostgreSQL-based topology discovery (pg_is_in_recovery polling)
 postgres-topology = []
 
-# HeliosDB internal topology (requires HeliosDB-Lite workspace)
+# HeliosDB native topology provider ([topology] provider = "heliosdb") plus optional workspace push bridge
 heliosdb-topology = []
 
 # ── Proxy feature modules ───────────────────────────────────────────

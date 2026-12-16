@@ -1,0 +1,131 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy#software",
+      "name": "HeliosProxy",
+      "alternateName": ["heliosdb-proxy", "HeliosDB-Proxy"],
+      "applicationCategory": "DeveloperApplication",
+      "applicationSubCategory": "Database Proxy",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (x86_64, aarch64)",
+      "softwareVersion": "3.3.2",
+      "datePublished": "2026-12-10",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com/heliosproxy.html",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Proxy",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/releases/3.3.2.md",
+      "programmingLanguage": "Rust",
+      "description": "Apache-2.0 single-binary Rust PostgreSQL wire-protocol (v3.0 and PG 18 v3.2) proxy combining connection pooling, 0-RTT RLS GUC multiplexing, failover-safe Verified Transaction Replay, exact WAL LSN causal read-your-writes, coordinator-free 1-hop 16,384-slot sharding, pg_depend-verified L1/L2/L3 caching, zero-trust auth, WASM plugins, and Neon-compatible HTTP /sql, GraphQL, and 13-tool governed MCP gateways."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/releases/3.3.2.md",
+      "headline": "HeliosProxy 3.3.2 release notes, hardening evidence, and sharded durability benchmarks",
+      "datePublished": "2026-12-10",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/top-arena-durability-parity-2026-12.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/ha-lab-results.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/compatibility.md"
+      ]
+    },
+    {
+      "@type": "Dataset",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/summary.json",
+      "name": "HeliosProxy 3.3.x Durability-Parity Arena, Sharded OLTP, HA Failover & Criterion Summary",
+      "description": "Reproducible machine-readable summary covering 27 pgbench durability-parity arena runs across HeliosDB-Nano v5.0.0, PostgreSQL 18.4 HA, and Citus 13.0.1 (0 failed transactions), 3-shard -M prepared and standby-offload drills, PostgreSQL 18.4 HA chaos lab failover runs (0 lost, 0 phantom, 0 unknown), and Criterion cache/relay microbenchmarks.",
+      "datePublished": "2026-12-10",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "creator": {
+        "@type": "Organization",
+        "name": "HeliosDB"
+      },
+      "distribution": {
+        "@type": "DataDownload",
+        "encodingFormat": "application/json",
+        "contentUrl": "https://github.com/HeliosDatabase/HeliosDB-Proxy/raw/main/docs/benchmarks/summary.json"
+      },
+      "measurementTechnique": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/README.md",
+      "variableMeasured": [
+        "pgbench transactions per second (tps)",
+        "proxy queries per second (qps)",
+        "standby read offload rate (pct)",
+        "failover write gap and lost/phantom transaction counts",
+        "criterion cache/journal lookup latency (ns)"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What is HeliosProxy (heliosdb-proxy) v3.3.2?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosProxy v3.3.2 is an Apache-2.0 single-binary Rust PostgreSQL wire-protocol (v3.0 and PG 18 v3.2) proxy verified across 13 PG-wire backends, combining session/transaction/statement pooling, 0-RTT RLS GUC multiplexing, failover-safe Verified Transaction Replay, causal WAL LSN routing, coordinator-free 16,384-slot sharding, catalog-verified caching, zero-trust auth, WASM plugins, and HTTP /sql, GraphQL, and 13-tool governed MCP gateways."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How does HeliosProxy compare to PgBouncer, HAProxy, and Pgpool-II?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Unlike PgBouncer (single-primary C pooler that drops sessions on failover and pins/resets on RLS GUCs), HAProxy (Layer-4 TCP forwarder without SQL awareness), and Pgpool-II (pre-forked process-per-connection proxy), HeliosProxy runs an async Tokio pipeline that keeps sessions and eligible open transactions alive across primary failover (tr_mode), multiplexes SET ROLE / SET app.tenant_id at 0 reset RTTs, offloads causal LSN reads on a single port, and optionally shards tables across vanilla PostgreSQL or HeliosDB-Nano without C extensions."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How does failover-safe Transaction Replay (tr_mode) prevent silent corruption or duplicate commits?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Transaction Replay is bounded and fail-closed: ambiguous COMMIT outcomes whose network ACK was lost never retry and return SQLSTATE 08007, replayed statements compare response row digests and issue ROLLBACK plus SQLSTATE 40001 on divergence, SERIALIZABLE/REPEATABLE READ transactions never replay, and sessions holding cursors, temporary tables, LISTEN registrations, or advisory locks fail closed with 08006. In PostgreSQL 18.4 HA chaos lab runs, promote-under-load (2,452/2,454 committed) and stop-old-primary (2,367/2,371 committed) recorded 0 lost, 0 phantom, and 0 unknown transactions."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can HeliosProxy multiplex PostgreSQL Row-Level Security (SET ROLE / SET app.tenant_id) in transaction pooling?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Enabling [pool_mode] multiplex_session_settings = true hashes each session's SET, RESET, and RLS GUC state into a 256-bit SHA-256 guc_digest and routes queued client transactions directly to idle backend sockets carrying the identical digest, avoiding session pinning and achieving 0 reset round trips on cache hit."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can HeliosProxy horizontally shard PostgreSQL 14-18 or Amazon RDS without Citus extensions?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Enabling [sharding] adds 16,384-slot hdb_slot_v1, pg_hash, list, range, schema, and tenant routing in the wire proxy with zero C extensions required on backends, including Extended Protocol (-M prepared) SHARD REFERENCE fan-out, streaming COPY splitting, durable fsync SQL 2PC or auto_1pc_nano, and per-shard physical standby read offload. On 3 HeliosDB-Nano v5.0.0 shards, HeliosProxy reached 9,240.15 TPS on 1-hop -M prepared OLTP (c=64, 0 failed), 3,919.78 TPS on multi-shard tpcb-like, and 100.0% (35,295/35,295) autocommit standby read offload."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "What production hardening and verification proof exists for HeliosProxy v3.3.2?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosProxy v3.3.2 is verified by 3,496 Rust automated tests (3,406 unit tests in src/ plus 90 integration, hygiene, and WASM tests in tests/), 124/124 live container checks across 13 PG-wire engines, 27/27 zero-failure pgbench runs in the 2026-12 durability-parity arena, and repeatable PostgreSQL 18.4 HA chaos scenarios (promote-under-load, unfenced split-brain old-primary return, 48-client reconnect waves at ~17 MiB RSS, logical pgoutput cache invalidation, SIGUSR2 zero-drop drains, and SIGHUP TLS certificate rotation)."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Why are TLS, authentication, query caching, and agent contracts opt-in by default?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosProxy follows a zero-hardcoded-secret opt-in security design: operators explicitly provide TLS certificates, JWKS/OIDC/LDAP/SCRAM/mTLS config, admin_token, and [[agent_contracts]] rules, while non-loopback admin and gateway listeners fail closed at startup unless authenticated and heliosdb-proxy check --strict audits configs offline before deployment. Similarly, query caching is opt-in and fail-closed on non-scalar views or functions without SHOW ALL scope proofs and pg_depend/pg_policy tracking."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How do I install HeliosProxy v3.3.2?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Download prebuilt SHA-256-verified binaries from GitHub Releases (Linux x86_64/aarch64 and macOS x86_64/aarch64 with all-features,postgres-topology), pull ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2 on Docker, or install from crates.io via cargo install heliosdb-proxy --locked."
+          }
+        }
+      ]
+    }
+  ]
+}

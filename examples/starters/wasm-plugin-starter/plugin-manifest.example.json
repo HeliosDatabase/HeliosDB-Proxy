@@ -1,0 +1,9 @@
+{
+  "schema_version": "1.1",
+  "name": "query-guard-example",
+  "version": "0.1.0",
+  "description": "Example pre_query policy guard and route modifier plugin manifest",
+  "license": "Apache-2.0",
+  "hooks": ["pre_query", "route"],
+  "wasm_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+}

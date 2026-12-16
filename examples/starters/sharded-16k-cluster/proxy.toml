@@ -1,0 +1,54 @@
+listen_address = "${HELIOS_LISTEN_ADDR:-127.0.0.1:6432}"
+admin_address = "${HELIOS_ADMIN_ADDR:-127.0.0.1:9090}"
+admin_token = "${HELIOS_ADMIN_TOKEN:-dev-admin-token}"
+
+[pool_mode]
+mode = "transaction"
+max_pool_size = 64
+prepared_statement_mode = "track"
+
+[sharding]
+enabled = true
+default_function = "hdb_slot_v1"
+keyless_write = "refuse"
+partial_results = "fail"
+two_phase_commit = false
+two_phase_commit_mode = "auto"
+
+[[sharding.shards]]
+id = "shard-0"
+primary = "${SHARD0_ADDR:-127.0.0.1:5432}"
+slot_ranges = [[0, 8191]]
+
+[[sharding.shards]]
+id = "shard-1"
+primary = "${SHARD1_ADDR:-127.0.0.1:5433}"
+slot_ranges = [[8192, 16383]]
+
+[[sharding.tables]]
+name = "orders"
+class = "sharded"
+colocation_group = "orders_g"
+key_columns = [{ name = "tenant_id" }]
+
+[[sharding.tables]]
+name = "currencies"
+class = "reference"
+
+[health]
+check_interval_secs = 2
+check_query = "auto"
+user = "postgres"
+password = "${PGPASSWORD:-postgres}"
+
+[[nodes]]
+host = "${SHARD0_HOST:-127.0.0.1}"
+port = 5432
+role = "primary"
+name = "shard-0"
+
+[[nodes]]
+host = "${SHARD1_HOST:-127.0.0.1}"
+port = 5433
+role = "primary"
+name = "shard-1"

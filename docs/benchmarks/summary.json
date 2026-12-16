@@ -1,0 +1,201 @@
+{
+  "schema_version": "1.0",
+  "project": "heliosdb-proxy",
+  "version": "3.3.2",
+  "sources": [
+    "docs/benchmarks/top-arena-durability-parity-2026-12.json",
+    "docs/ha-lab-results.md",
+    "benches/BASELINE.md",
+    "docs/compatibility.md"
+  ],
+  "quality_verification": {
+    "rust_unit_tests": 3406,
+    "rust_integration_tests": 90,
+    "rust_total_tests": 3496,
+    "live_pg_wire_engines_verified": 13,
+    "live_compat_matrix_checks_passed": 124,
+    "live_compat_matrix_failures": 0
+  },
+  "durability_parity_arena_2026_12": {
+    "total_suites": 9,
+    "total_runs": 27,
+    "total_failed_runs": 0,
+    "hardware": "Linux x86_64, 16 logical CPUs, MemoryMax=24G",
+    "client_driver": "pgbench 18.4 (-j 4 -n -M simple)",
+    "proxy_version_measured": "3.3.1",
+    "nano_version_measured": "5.0.0",
+    "pg_ha_version_measured": "18.4",
+    "citus_version_measured": "13.0.1 (PostgreSQL 17.2)",
+    "simultaneous_20s": {
+      "stock_c8": {
+        "nano_tps": 5118.12,
+        "pg_ha_tps": 47.71,
+        "citus_tps": 48.25
+      },
+      "option_a_sync_parity_c8": {
+        "nano_tps": 90.76,
+        "pg_ha_tps": 47.65,
+        "citus_tps": 49.02,
+        "nano_lead_vs_pg": 1.9,
+        "nano_lead_vs_citus": 1.85
+      },
+      "option_a_sync_parity_c24": {
+        "nano_tps": 261.38,
+        "pg_ha_tps": 142.52,
+        "citus_tps": 147.12,
+        "nano_lead_vs_pg": 1.83,
+        "nano_lead_vs_citus": 1.78
+      },
+      "option_a_sync_parity_c64": {
+        "nano_tps": 571.44,
+        "pg_ha_tps": 357.15,
+        "citus_tps": 361.56,
+        "nano_lead_vs_pg": 1.6,
+        "nano_lead_vs_citus": 1.58
+      },
+      "option_b_async_parity_c8": {
+        "nano_tps": 3067.1,
+        "pg_ha_tps": 2738.39,
+        "citus_tps": 1538.08
+      },
+      "option_b_async_parity_c24": {
+        "nano_tps": 3469.98,
+        "pg_ha_tps": 3499.46,
+        "citus_tps": 2110.93
+      }
+    },
+    "isolated_c8_15s": {
+      "stock": {
+        "nano_tps": 5252.09,
+        "pg_ha_tps": 76.11,
+        "citus_tps": 128.72
+      },
+      "option_a_sync_parity": {
+        "nano_tps": 162.94,
+        "pg_ha_tps": 89.32,
+        "citus_tps": 124.74,
+        "nano_lead_vs_pg": 1.82,
+        "nano_lead_vs_citus": 1.31
+      },
+      "option_b_async_parity": {
+        "nano_tps": 5056.24,
+        "pg_ha_tps": 5129.58,
+        "citus_tps": 2757.02
+      }
+    }
+  },
+  "sharded_oltp_and_standby_drills": {
+    "proxy_version_measured": "3.3.1",
+    "nano_version_measured": "5.0.0",
+    "topology": "3 shards (16,384 hdb_slot_v1 slots), auto_1pc_nano",
+    "colocated_single_shard_1hop_prepared_15s": {
+      "c32_tps": 8831.697821,
+      "c32_txns": 132479,
+      "c32_avg_lat_ms": 3.623,
+      "c32_failed_txns": 0,
+      "c64_tps": 9240.145116,
+      "c64_txns": 138616,
+      "c64_avg_lat_ms": 6.926,
+      "c64_failed_txns": 0
+    },
+    "tpcb_like_multi_shard_prepared_15s": {
+      "c1_tps": 465.962658,
+      "c8_tps": 2229.378119,
+      "c32_tps": 3439.951825,
+      "c64_tps": 3919.784197,
+      "c64_txns": 58836,
+      "c64_avg_lat_ms": 16.327,
+      "failed_txns": 0
+    },
+    "standby_read_offload_3_primaries_3_standbys": {
+      "mixed_prepared_6s_c8_tps": 1960.59218,
+      "queries_total": 47094,
+      "reads_offloaded_total": 35295,
+      "autocommit_read_offload_pct": 100.0,
+      "read_mirror_failures_total": 0,
+      "failed_txns": 0,
+      "mid_traffic_standby_kill_simple_5s_c4_tps": 6070.354011,
+      "mid_traffic_standby_kill_txns": 30344,
+      "mid_traffic_standby_kill_failed_txns": 0
+    }
+  },
+  "ha_chaos_lab_pg18": {
+    "promote_under_load_sigkill": {
+      "committed": 2452,
+      "attempted": 2454,
+      "not_sent": 2,
+      "lost": 0,
+      "phantom": 0,
+      "unknown": 0,
+      "write_gap_secs": 2.7
+    },
+    "stop_old_primary_unfenced_split_brain": {
+      "committed": 2367,
+      "attempted": 2371,
+      "not_sent": 4,
+      "lost": 0,
+      "phantom": 0,
+      "unknown": 0,
+      "writes_acked_on_returned_old_primary": 0,
+      "write_gap_secs": 5.1
+    },
+    "chaos_force_leader": {
+      "committed": 2137,
+      "attempted": 2137,
+      "lost": 0,
+      "phantom": 0,
+      "unknown": 0,
+      "write_gap_secs": 9.4
+    },
+    "reconnect_wave_48_clients": {
+      "peak_reconnects_limit": 4,
+      "permit_waits": 749,
+      "permit_refusals": 0,
+      "tr_rehomes": 47,
+      "small_tenant_aborted": 0,
+      "proxy_rss_mib_start": 16.5,
+      "proxy_rss_mib_end": 17.3
+    },
+    "drain_restart_sigusr2": {
+      "checks": "7/7",
+      "committed": 2525,
+      "attempted": 2548,
+      "not_sent": 23,
+      "unknown": 0,
+      "lost_or_phantom": 0,
+      "write_gap_secs": 0.1
+    },
+    "stale_sighup": {
+      "checks": "7/7",
+      "committed": 2558,
+      "attempted": 2558,
+      "write_gap_secs": 0.07
+    },
+    "tls_rotation_sighup": {
+      "checks": "6/6",
+      "committed": 2435,
+      "attempted": 2435,
+      "write_gap_secs": 0.1
+    },
+    "edge_resume_c03": {
+      "checks": "7/7",
+      "result": "PASS"
+    },
+    "cache_logical_cdc": {
+      "checks": "6/6",
+      "lag": 0,
+      "full_invalidations": 0,
+      "result": "PASS"
+    }
+  },
+  "criterion_microbenchmarks_ns": {
+    "cache/ext/plan_namespace": 293.4,
+    "cache/ext/l1_hit_1k": 1026.9,
+    "cache/ext/l2_hit_1k": 904.6,
+    "cache/l2/hit_none_64k": 327.1,
+    "journal/append_entry/after/16": 136.7,
+    "journal/append_entry/after/1024": 220.1,
+    "tenant_budget/query_permit/acquire_release": 38.72,
+    "tenant_budget/replay_charge/reserve_settle": 21.99
+  }
+}

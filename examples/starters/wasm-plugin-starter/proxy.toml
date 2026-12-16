@@ -1,0 +1,35 @@
+listen_address = "${HELIOS_LISTEN_ADDR:-127.0.0.1:6432}"
+admin_address = "${HELIOS_ADMIN_ADDR:-127.0.0.1:9090}"
+admin_token = "${HELIOS_ADMIN_TOKEN:-dev-admin-token}"
+
+[pool_mode]
+mode = "transaction"
+max_pool_size = 32
+prepared_statement_mode = "track"
+
+[plugins]
+enabled = true
+plugin_dir = "${HELIOS_PLUGIN_DIR:-examples/starters/wasm-plugin-starter/plugins}"
+hot_reload = true
+hot_reload_interval_ms = 1000
+hot_reload_debounce_ms = 500
+require_signed_manifest = false
+memory_limit_mb = 64
+timeout_ms = 50
+max_plugins = 20
+fuel_metering = true
+fuel_limit = 1000000
+# Production: distribute Ed25519 public keys and require signed artefacts:
+# require_signed_manifest = true
+# trust_root = "/etc/helios/plugin-keys"
+
+[health]
+check_interval_secs = 5
+user = "postgres"
+password = "${PGPASSWORD:-postgres}"
+
+[[nodes]]
+host = "${PG_PRIMARY_HOST:-127.0.0.1}"
+port = 5432
+role = "primary"
+name = "pg-primary"

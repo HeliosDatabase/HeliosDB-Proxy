@@ -1,6 +1,6 @@
 # HeliosProxy Architecture
 
-This document describes the internal architecture of HeliosProxy, including its 24 feature modules, data-flow pipeline, and topology provider abstraction.
+This document describes the internal architecture of HeliosProxy (`v3.3.2`), including its core and feature-gated subsystems, data-flow pipeline, and topology provider abstraction.
 
 ---
 
@@ -31,26 +31,30 @@ HeliosProxy is a PostgreSQL wire-protocol proxy that sits between client applica
 
 ## Module Map
 
-The 24 feature modules are organized into six categories. Modules marked *(core)* are always compiled; all others are gated behind Cargo feature flags and excluded from the binary when not needed.
+HeliosProxy organizes its subsystems across unconditionally compiled core capabilities (gated cleanly via `proxy.toml`) and optional Cargo feature modules (`Cargo.toml`).
 
 ### Core Modules (Always Available)
 
-These modules form the minimum viable proxy. They are compiled unconditionally and provide connection management, routing, health checking, and failover.
+These modules form the standalone proxy foundation. They are compiled unconditionally and handle connection management, routing, health checking, sharding, fleet coordination, gateways, and failover.
 
 | Module | Source | Responsibility |
 |--------|--------|----------------|
 | `server` | `src/server/` | TCP listener, client session management, PostgreSQL startup handshake (`mod.rs` lifecycle/state; `client.rs`, `auth.rs`, `relay.rs`, `backend_conn.rs`, `routing.rs`, `tr.rs`, `journal_hooks.rs`, …) |
-| `protocol` | `src/protocol.rs` | PostgreSQL wire-protocol codec (frontend/backend message framing) |
-| `config` | `src/config.rs` | TOML configuration loading, validation, and environment variable overrides |
-| `admin` | `src/admin.rs` | REST API server on the admin port, Prometheus metrics, SQL routing API |
+| `protocol` | `src/protocol.rs` | PostgreSQL wire-protocol codec (`v3.0` and PG 18 `v3.2` frontend/backend framing) |
+| `config` | `src/config.rs` | TOML configuration loading, validation (`check_cli.rs`), and environment variable overrides |
+| `admin` | `src/admin.rs` | REST API server on the admin port, Prometheus metrics, replay/shadow/sharding/upgrade APIs |
 | `connection_pool` | `src/connection_pool.rs` | Basic connection pool with min/max sizing, idle timeout, and health-on-acquire |
-| `load_balancer` | `src/load_balancer.rs` | Read/write splitting, five routing strategies, weighted node selection |
-| `health_checker` | `src/health_checker.rs` | Periodic backend health probes with configurable thresholds |
+| `load_balancer` | `src/load_balancer.rs` | Read/write splitting, routing strategies, weighted node selection |
+| `health_checker` | `src/health_checker.rs` | Periodic backend health probes (`SELECT 1` / `heliosdb_require_ready()`) with configurable thresholds |
 | `failover_controller` | `src/failover_controller.rs` | Library promotion controller with candidate ranking and sync-standby preference; not driven by the standalone daemon |
-| `switchover_buffer` | `src/switchover_buffer.rs` | Query buffer during planned switchover, drains to new primary |
+| `switchover_buffer` | `src/switchover_buffer.rs` | Request-boundary hold gate during planned switchovers (`[switchover]`), drains to new primary |
 | `primary_tracker` | `src/primary_tracker.rs` | Pluggable topology discovery, primary change events |
-| `pipeline` | `src/pipeline.rs` | Extended query protocol pipelining (Parse/Bind/Execute batching) |
-| `batch` | `src/batch.rs` | Automatic INSERT coalescing into multi-row batches |
+| `sharding` | `src/sharding/`, `src/shard_cli.rs` | 1-hop `16,384`-slot sharding (`hdb_slot_v1`/`pg_hash`/range/list/schema/tenant), `-M prepared` fan-out, `COPY` split, 2PC / `auto_1pc_nano`, standby offload |
+| `fleet` | `src/fleet.rs`, `src/cluster_cli.rs` | Multi-proxy HMAC-SHA256 peer coordination, quorum-fenced `[auto_promote]`, cache invalidation fan-out |
+| `http_gateway` & `mcp` & `branch` | `src/http_gateway.rs`, `src/mcp.rs`, `src/branch.rs`, `src/agent_contract.rs` | `@neondatabase/serverless`-compatible `POST /sql`, 13-tool contract-governed MCP gateway, and PG/Nano branch sandboxes |
+| `upgrade_orchestrator` | `src/upgrade_orchestrator.rs` | Zero-downtime logical upgrade cutover controller (`/api/upgrade*`) |
+| `pipeline` | `src/pipeline.rs` | Extended query protocol pipeline helper library (optional library API; live Extended batches stream in `server/relay.rs`) |
+| `batch` | `src/batch.rs` | Opt-in autocommit `INSERT` coalescing into multi-row batches (`[batch]`) |
 
 ### Connection Pooling Modes (`pool-modes`)
 
@@ -89,30 +93,30 @@ The recovery path a live client takes and the journal/operator tooling both ship
 | Query Routing | `routing-hints` | `src/routing/` | SQL comment-based routing hints, automatic read/write classification |
 | Lag-Aware Routing | `lag-routing` | `src/lag/` | Replication lag monitoring, read-your-writes consistency |
 | Query Rewriter | `query-rewriting` | `src/rewriter/` | Rule-based SQL transformation engine |
-| Query Analytics | `query-analytics` | `src/analytics/` | Query fingerprinting and statistics (`/analytics`); slow-query log, N+1 and intent results are library-only |
-| Schema Routing | `schema-routing` | `src/schema_routing/` | Sends analytical reads to `[schema_routing] analytics_node`; table metadata and data temperature are library-only |
+| Query Analytics | `query-analytics` | `src/analytics/` | Query fingerprinting and statistics (`/analytics`, `/api/analytics`), redacted slow-query log (`/slow`), N+1/burst alerts (`/patterns`), and intent classification (`/intents`) |
+| Schema Routing | `schema-routing` | `src/schema_routing/` | Catalog discovery, OLAP (`olap_min_rows`), `pgvector` distance operators (`<->`, `<#>`, `<=>`, `<+>`), regex rule routing, and `/api/schema_routing*` |
 
 ### Security and Access Control
 
 | Module | Feature Flag | Source | Responsibility |
 |--------|-------------|--------|----------------|
-| Auth Proxy | `auth-proxy` | `src/auth/` | Daemon: `[auth] mode = "passthrough" \| "scram"`. Library only: JWT, OAuth 2.0, API key and LDAP modules |
-| Rate Limiter | `rate-limiting` | `src/rate_limit/` | Token bucket, opt-in sliding window, per-bucket concurrency cap |
-| Circuit Breaker | `circuit-breaker` | `src/circuit_breaker/` | Per-node circuit breaker with sliding-window failure detection and half-open recovery |
+| Auth Proxy | `auth-proxy` / `ldap-auth` | `src/auth/`, `src/auth_scram.rs`, `src/x509_leaf.rs` | Core: `passthrough`, `scram`, `[[hba]]`. `auth-proxy`: `jwt`, `oauth`, `api_key`, `cert` (mTLS), `[[auth.role_map]]`, `tenant_binding = "from_claim"`. `ldap-auth`: `ldap` directory auth |
+| Rate Limiter | `rate-limiting` | `src/rate_limit/` | Token bucket, opt-in sliding window, concurrency cap, `tenant` buckets, SQL cost estimation (`[rate_limit.costs]`), session priorities, `/api/rate_limit` |
+| Circuit Breaker | `circuit-breaker` | `src/circuit_breaker/` | Per-node circuit breaker with half-open recovery, `trip_on_sqlstates`, adaptive `mean + sigma * stddev` thresholds, `/api/circuit` |
 
 ### Multi-Tenancy and Extensibility
 
 | Module | Feature Flag | Source | Responsibility |
 |--------|-------------|--------|----------------|
-| Multi-Tenancy | `multi-tenancy` | `src/multi_tenancy/`, `src/tenant_slots.rs` | Tenant identification, row-level tenant filter, per-tenant caps and budgets (no per-tenant pools) |
-| WASM Plugins | `wasm-plugins` | `src/plugins/`, `src/plugin_artefact.rs`, `src/bin/helios-plugin.rs` | Sandboxed WASM runtime, signed artefacts, plugin-directory reconciliation (hot reload), `helios-plugin` CLI |
-| GraphQL Gateway | `graphql-gateway` | `src/graphql/`, `src/graphql_gateway.rs` | GraphQL-to-SQL over `[[graphql_gateway.tables]]` |
+| Multi-Tenancy | `multi-tenancy` | `src/multi_tenancy/`, `src/tenant_slots.rs` | Tenant identification, row filters, dedicated per-tenant `schema`/`database`/`branch` isolation (`[[multi_tenancy.tenant_settings]]`), per-tenant backend pools, and budgets |
+| WASM Plugins | `wasm-plugins` | `src/plugins/`, `src/plugin_artefact.rs`, `src/bin/helios-plugin.rs` | Sandboxed WASM runtime, Ed25519-signed artefacts, hot reload, `helios-plugin` CLI |
+| GraphQL Gateway | `graphql-gateway` | `src/graphql/`, `src/graphql_gateway.rs` | GraphQL-to-SQL with live catalog introspection (`__schema`), `$variables`, fragments, opt-in mutations, and shared `[cache]` integration |
 
 ### Distributed Caching
 
 | Module | Feature Flag | Source | Responsibility |
 |--------|-------------|--------|----------------|
-| DistribCache | `distribcache` | `src/distribcache/` | Multi-tier distributed cache with AI workload classification |
+| DistribCache | `distribcache` | `src/distribcache/` | Opt-in L2 peer cache sync/invalidation mesh (`[cache] peer_mesh_enabled = true`) plus programmatic multi-tier AI/query cache API |
 
 ---
 
@@ -129,7 +133,7 @@ section is enabled.
 Client connection (TCP / TLS, PostgreSQL wire protocol)
         |
         v
-  Startup: [limits] admission, [[hba]] rules, [auth] passthrough or SCRAM,
+  Startup: [limits] admission, [[hba]] rules, [auth] passthrough / scram / jwt / oauth / api_key / ldap / cert,
            Authenticate plugin hook, [multi_tenancy] tenant identification and
            client cap; waits up to startup_node_wait_ms for an eligible node
         |
@@ -210,8 +214,8 @@ pub enum TopologyEvent {
 | Provider | Feature Flag | Discovery Method | Failover Detection |
 |----------|-------------|------------------|--------------------|
 | PostgreSQL | `postgres-topology` | Polls `pg_is_in_recovery()` on each node | Detects role change across polling intervals |
-| HeliosDB | `heliosdb-topology` | Subscribes to internal TopologyManager events | Event-driven, zero polling |
-| Manual / Standalone | *(none)* | In-process Rust calls: `set_primary()`, `clear_primary()` | Embedding application's orchestration |
+| HeliosDB | `heliosdb-topology` | Polls native HeliosDB `/ready` (with `/health` fallback) + optional workspace `TopologyManager` push bridge | Role/readiness tracking across HeliosDB nodes |
+| Manual / Standalone | *(none)* | Static `[[nodes]]` roles or in-process `PrimaryTracker` / `[auto_promote]` (fenced by `[fleet]`) | Embedding application or `[auto_promote]` quorum |
 
 ### PrimaryTracker Operating Modes
 

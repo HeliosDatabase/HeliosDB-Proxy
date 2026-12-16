@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  heliosproxy:
+    image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HELIOS_LISTEN_ADDR: 0.0.0.0:6432
+      HELIOS_ADMIN_ADDR: 0.0.0.0:9090
+      HELIOS_ADMIN_TOKEN: dev-admin-token
+      HELIOS_PLUGIN_DIR: /etc/helios/plugins
+      PG_PRIMARY_HOST: postgres
+      PGPASSWORD: postgres
+    volumes:
+      - ./proxy.toml:/etc/helios/proxy.toml:ro
+      - ./plugins:/etc/helios/plugins:ro
+    ports:
+      - "127.0.0.1:6432:6432"
+      - "127.0.0.1:9090:9090"
+    command: ["--config", "/etc/helios/proxy.toml"]

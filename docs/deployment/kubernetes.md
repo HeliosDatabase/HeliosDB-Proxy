@@ -135,7 +135,7 @@ spec:
         fsGroup: 65534
       containers:
         - name: heliosproxy
-          image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.0.0
+          image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2
           args:
             - "--config"
             - "/etc/heliosproxy/config.toml"
@@ -289,7 +289,7 @@ spec:
 
         # ── HeliosProxy Sidecar ───────────────────────────────
         - name: heliosproxy
-          image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.0.0
+          image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2
           args:
             - "--config"
             - "/etc/heliosproxy/config.toml"
@@ -609,7 +609,7 @@ resources:
 
 commonLabels:
   app.kubernetes.io/name: heliosproxy
-  app.kubernetes.io/version: "0.3.0"
+  app.kubernetes.io/version: "3.3.2"
   app.kubernetes.io/managed-by: kustomize
 ```
 

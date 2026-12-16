@@ -26,6 +26,21 @@
 //!   `@neondatabase/serverless`-compatible `POST /sql`, introspected GraphQL, and a
 //!   13-tool contract-governed MCP server with ephemeral PG/Nano branch sandboxes.
 //!
+//! # Verification & Production Hardening (`v3.3.2`)
+//!
+//! - **3,496 Rust tests** (`3,406` unit + `90` integration/hygiene/WASM) and
+//!   **124/124** live multi-engine matrix checks across **13** PG-wire targets.
+//! - **HA chaos lab (`docs/ha-lab-results.md`):** `2,452 / 2,454` transfers
+//!   committed under `SIGKILL` primary promotion and `2,367 / 2,371` under
+//!   unfenced old-primary return — `0` lost, `0` phantom, `0` unknown, and `0`
+//!   split-brain writes acknowledged.
+//! - **Durability-parity & sharded drills (`docs/benchmarks/summary.json`):**
+//!   `9,240.15 TPS` 1-hop `-M prepared` on 3 Nano shards (`0` failed),
+//!   `100.0%` (`35,295 / 35,295`) physical standby read offload, and `1.31x–1.90x`
+//!   Option A `fsync` parity TPS vs. PG 18.4 HA and Citus 13 across 27 runs.
+//! - See `docs/FAQ.md`, `docs/comparisons/README.md`, and `llms.txt` in the
+//!   repository for full guidance.
+//!
 //! # Quick Start
 //!
 //! ```bash

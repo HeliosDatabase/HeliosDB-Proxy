@@ -934,7 +934,7 @@ SCRAM, per-tenant pools, view-to-base-table cache dependencies and others) are n
   builds its searcher on every call: about 30 ns each, more than the search of a
   statement-sized text. Building them was 34 ns of a 480 ns L1 hit, 84 ns of a
   2.6 us L2 hit and 174 ns of a 5.5 us miss and store (sampled profile,
-  gpc001ca). The searchers for `--`, `/*`, `*/`,
+  Linux x86_64 reference host). The searchers for `--`, `/*`, `*/`,
   `&"` and `helios:` are now statics, as the routing hint parser's already was.
   Same answers (generated-text test against a window scan).
 - **Router write detection reads the first word without allocating (perf).**
@@ -2827,7 +2827,7 @@ bounded by `ttl_secs` (see docs/configuration.md `[cache]`).
   scope per heavy step, per-case medians across rounds, and a verdict that fails on
   a mean delta above 3% or any *separated* regression above 2% (every candidate round
   slower than every baseline round). Archives per-round Criterion estimates, a per-case
-  table and JSON under `sprint/baselines/proxy/<label>/`.
+  table and JSON under local gate archives (`<label>/`).
 
 ### Fixed
 
@@ -2844,7 +2844,7 @@ bounded by `ttl_secs` (see docs/configuration.md `[cache]`).
   clients is now above the pre-TR-07 baseline (15.2k vs 13.3k) with write p99 down
   from 2.3 ms to 1.5 ms; read paths unchanged. The pre-TR-07 baseline paid a smaller
   version of the same convoy (15.8k with journaling off → 12.5k on), which is why the
-  fix lands above it. Evidence: `sprint/baselines/proxy/1.8.1-tr07h-usertp/`.
+  fix lands above it (gate archive `1.8.1-tr07h-usertp`).
 
 - `scripts/regress/bench-usertp.sh` (P-01 harness) produced no usable results: the
   generated proxy config lacked the required `[pool] test_on_acquire` key and doubled

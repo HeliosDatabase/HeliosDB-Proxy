@@ -15,7 +15,7 @@
 
 HeliosProxy works at the PostgreSQL wire protocol level (`v3.0` / PG 18 `v3.2`), so it fronts PostgreSQL 14–18, HeliosDB-Nano v5.0, Citus, CockroachDB, YugabyteDB, and RDS/Aurora without application changes. It pairs with your HA manager (Patroni, RDS, etc.) and does **not** promote or fence databases by default.
 
-**[Quick start](#quick-start-60-seconds) · [Capabilities](#flagship-capabilities) · [Comparisons](docs/comparisons.md) · [Recipes](docs/recipes/README.md) · [Builder starters](examples/builders/README.md) · [Benchmarks](#proof--benchmarks) · [Guarantees](#honest-guarantees--boundaries) · [Docs](#documentation) · [`llms.txt`](llms.txt)**
+**[Quick start](#quick-start-60-seconds) · [Capabilities](#flagship-capabilities) · [Comparisons](docs/comparisons/README.md) · [FAQ](docs/FAQ.md) · [Starters](examples/starters/README.md) · [Recipes](docs/recipes/README.md) · [Benchmarks](#proof--benchmarks) · [Guarantees](#honest-guarantees--boundaries) · [Docs](#documentation) · [`llms.txt`](llms.txt)**
 
 ---
 
@@ -78,7 +78,7 @@ If HeliosProxy saves you a PgBouncer plus an HAProxy, a ⭐ helps others find it
 | Follows promoted primary | Yes (`postgres`, `patroni`, `heliosdb` providers) | No (re-point config/DNS) [2] | Via external health checks [4][5] |
 | Query cache & extensibility | Opt-in commit-aware cache; sandboxed WASM plugins | None | HTTP cache only; Lua [5] |
 | Promotes / fences databases | No by default (pairs with Patroni / HA manager) | No | No |
-| Maturity & ecosystem | Young | Very mature | Very mature |
+| Maturity & ecosystem | `v3.3.2` · `3,496` Rust tests · `13`-engine live matrix (newer ecosystem) | Very mature (decades) | Very mature (decades) |
 
 *Competitor cells checked against official docs on 2026-10-12: [1] [PgBouncer features](https://www.pgbouncer.org/features.html) · [2] [PgBouncer config](https://www.pgbouncer.org/config.html) · [3] [PgBouncer 1.24](https://www.pgbouncer.org/2025/01/pgbouncer-1.24.0) · [4] [Patroni REST API](https://patroni.readthedocs.io/en/latest/rest_api.html) · [5] [HAProxy 3.0 manual](https://docs.haproxy.org/3.0/configuration.html).*
 
@@ -86,21 +86,23 @@ If HeliosProxy saves you a PgBouncer plus an HAProxy, a ⭐ helps others find it
 
 ## Proof & Benchmarks
 
+- **Production Hardening (`3,496` Rust tests · `13` PG-wire engines):** Verified across `3,406` unit tests (`src/`) + `90` integration/hygiene/WASM tests (`tests/`), `124/124` live container matrix checks across `13` engines ([docs/compatibility.md](docs/compatibility.md)), and the PostgreSQL `18.4` HA/chaos lab ([docs/ha-lab-results.md](docs/ha-lab-results.md): `2,452 / 2,454` transfers committed under `SIGKILL` primary promotion and `2,367 / 2,371` under unfenced old-primary return — **`0` lost, `0` phantom, `0` unknown**, `0` split-brain writes acknowledged).
 - **Live Patroni Failover Replay:** [examples/patroni-failover](examples/patroni-failover/README.md) verifies an open transaction surviving both a planned Patroni switchover and a killed leader container on PostgreSQL 18.4, committing each row once ([log](examples/patroni-failover/evidence-2026-10-12-after-fix.log)).
 - **Sharded `3.3.1` + HeliosDB-Nano `v5.0.0` Drills (`0` failed txns):**
   - **9,240.15 TPS** co-located 1-hop `-M prepared` OLTP (`c=64`, `1M` accounts seeded via Proxy `COPY FROM STDIN`).
   - **3,919.78 TPS** multi-shard `pgbench -b tpcb-like -M prepared` (`c=64`, canonical `SHARD REFERENCE` fan-out, `auto_1pc_nano`).
   - **100.0% standby read offload** (`35,295 / 35,295` autocommit point + scatter reads across 3 per-shard standbys verified via `heliosdb_require_ready()`), plus **6,070.35 TPS (`0` failed)** during a live mid-traffic standby kill.
-- **Durability-Parity Arena (`2026-12`, `9` suites, `27` runs, `0` failed txns):** Under strict `fsync` parity (Option A, `c=8..64`), `HeliosProxy 3.3.1` + `HeliosDB-Nano v5.0.0` leads PostgreSQL 18.4 HA and Citus 13 by **`1.31x–1.90x`**. Full methodology, JSON dataset, and reproduction scripts live in [docs/benchmarks/](docs/benchmarks/README.md).
+- **Durability-Parity Arena (`2026-12`, `9` suites, `27` runs, `0` failed txns):** Under strict `fsync` parity (Option A, `c=8..64`), `HeliosProxy 3.3.1` + `HeliosDB-Nano v5.0.0` leads PostgreSQL 18.4 HA and Citus 13 by **`1.31x–1.90x`**. Full methodology, JSON summary, and reproduction scripts live in [docs/benchmarks/](docs/benchmarks/README.md) and [docs/benchmarks/summary.json](docs/benchmarks/summary.json).
 
 ---
 
 ## Honest Guarantees & Boundaries
 
-- **External HA manager required for promotion & fencing.** The daemon tracks the promoted primary; `[ha] auto_failover` is rejected at startup. Opt-in `[auto_promote]` is single-proxy and not a quorum substitute for Patroni.
+- **External HA manager required for promotion & fencing.** The daemon tracks the promoted primary; `[ha] auto_failover` is rejected at startup. Opt-in `[auto_promote]` is single-proxy (or fleet-quorum fenced under `[fleet]`) and not a general STONITH substitute for Patroni.
+- **Zero-hardcoded-secret opt-in security design.** Client/backend TLS (`[tls]`), identity auth (`[auth]`, `admin_token`), gateway contracts (`[[agent_contracts]]`), and `[cache]` are explicitly operator-configured with zero built-in secrets; non-loopback admin and gateway listeners fail closed at startup unless authenticated (`heliosdb-proxy check --strict`).
 - **Transaction Replay is bounded and self-checking.** Unknown `COMMIT` outcomes are never retried (`08007`), diverging replays roll back (`40001`), and sessions holding cursors, temp tables, `LISTEN`, or advisory locks fail closed (`08006`) rather than continuing unsafely.
 - **No zero-RPO claim on async replicas.** Use synchronous replication if your workload requires zero RPO.
-- **Query cache is opt-in and fail-closed.** Keys include startup params and `SHOW ALL` settings proofs; non-scalar caching requires `trust_backend_read_effects = true`. Library-only modules (`failover_controller`, `session_migration`, `cursor_restore`, `distribcache`, `pipeline`, `heliosdb-topology` push adapter, `upgrade_orchestrator`) are documented in [docs/feature-flags.md](docs/feature-flags.md).
+- **Query cache is opt-in and fail-closed.** Keys include startup params and `SHOW ALL` settings proofs; non-scalar caching requires `trust_backend_read_effects = true`. Only the internal programmatic modules `failover_controller`, `session_migrate`, `cursor_restore`, and `pipeline` (plus the reserved `observability` no-op) remain library-only — see [docs/feature-flags.md](docs/feature-flags.md).
 
 ---
 
@@ -116,19 +118,20 @@ Part of the **HeliosDatabase** family: [HeliosDB-Nano](https://github.com/Helios
 
 | Topic | Document |
 |---|---|
-| Comparisons (vs PgBouncer, HAProxy, RDS Proxy, PgCat/PgDog, Supavisor, Citus) | [docs/comparisons.md](docs/comparisons.md) |
+| Comparisons (PgBouncer, Pgpool-II, PgCat, ProxySQL, Odyssey, Citus) | [docs/comparisons.md](docs/comparisons.md) · [Focused guides](docs/comparisons/README.md) |
+| Frequently Asked Questions (14 AEO answers + honest boundaries) | [docs/FAQ.md](docs/FAQ.md) |
+| Zero-friction Docker starters (R/W HA, 16K sharding, WASM, MCP) | [examples/starters/README.md](examples/starters/README.md) · [Builder apps](examples/builders/README.md) |
 | Task recipes (Failover Replay, 0-RTT RLS, Causal Replicas, 1-Hop Sharding, MCP) | [docs/recipes/README.md](docs/recipes/README.md) |
-| AI-builder & serverless starters (HTTP `/sql`, JWT RLS, MCP sandboxes) | [examples/builders/README.md](examples/builders/README.md) |
 | Complete configuration reference (`proxy.toml`) | [docs/configuration.md](docs/configuration.md) |
 | Intelligent sharding (`hdb_slot_v1`, `pg_hash`, 2PC, `shard` CLI) | [docs/sharding.md](docs/sharding.md) |
 | Live TUI (`top`), hot tuning, fleet coordination & `cluster` CLI | [docs/fleet-and-ha.md](docs/fleet-and-ha.md) |
 | Topology providers (`postgres`, `patroni`, `heliosdb`) | [docs/topology-providers.md](docs/topology-providers.md) |
-| Transaction Replay safety & limits | [docs/transaction-replay.md](docs/transaction-replay.md) |
+| Transaction Replay safety & HA chaos lab results | [docs/transaction-replay.md](docs/transaction-replay.md) · [HA lab](docs/ha-lab-results.md) |
 | Admin REST API, `/api/stats`, Prometheus & Web UI | [docs/admin-api.md](docs/admin-api.md) |
-| Cargo feature flags & library-only modules | [docs/feature-flags.md](docs/feature-flags.md) |
+| Cargo feature flags & subsystem wiring (`src/capabilities.rs`) | [docs/feature-flags.md](docs/feature-flags.md) |
 | 13-engine compatibility matrix | [docs/compatibility.md](docs/compatibility.md) |
-| `3.3.2` release notes & `2026-12` parity benchmarks | [docs/releases/3.3.2.md](docs/releases/3.3.2.md) · [docs/benchmarks/](docs/benchmarks/README.md) |
-| LLM & MCP agent machine specs | [`llms.txt`](llms.txt) · [`context7.json`](context7.json) · [`server.json`](server.json) |
+| `3.3.2` release notes & machine-readable benchmarks | [docs/releases/3.3.2.md](docs/releases/3.3.2.md) · [v3.3.2 JSON-LD](docs/release-notes/v3.3.2.jsonld) · [summary.json](docs/benchmarks/summary.json) |
+| LLM & MCP agent machine specs | [`llms.txt`](llms.txt) · [`docs/llms.txt`](docs/llms.txt) · [`context7.json`](context7.json) · [`server.json`](server.json) · [`smithery.yaml`](smithery.yaml) |
 
 ---
 
@@ -173,17 +176,20 @@ heliosdb-proxy install skills
 
 ### Authoritative File Index
 
-- `llms.txt` — compact LLM/crawler capability spec and validated `proxy.toml` recipes
-- `context7.json` / `server.json` / `glama.json` — Context7 & MCP Registry manifests
+- `llms.txt` & `docs/llms.txt` — compact LLM/crawler capability specs and validated `proxy.toml` recipes
+- `context7.json` / `server.json` / `smithery.yaml` / `glama.json` — Context7 & MCP Registry manifests
+- `docs/FAQ.md` — 14 citation-ready technical Q&As and explicit non-use-case boundaries
+- `docs/release-notes/v3.3.2.jsonld` & `docs/benchmarks/summary.json` — Schema.org `@graph` metadata and structured benchmark JSON
 - `config/proxy.minimal.toml` / `config/proxy.full.toml` — minimal and full config schemas
-- `docs/comparisons.md` & `docs/recipes/` — competitor matrices and task-ready guides
-- `examples/builders/` — TypeScript HTTP `/sql`, JWT RLS, and governed MCP Docker starters
+- `docs/comparisons.md` & `docs/comparisons/` — competitor matrices and focused 1-v-1 guides
+- `examples/starters/` & `examples/builders/` — validated Docker Compose starters and TypeScript/JWT/MCP stacks
+- `docs/recipes/` — task-ready production configuration guides
 - `docs/configuration.md` — every `proxy.toml` key and default
 - `docs/sharding.md` — shard keys, `SHARD REFERENCE`, `two_phase_commit_mode`, standby offload
-- `docs/admin-api.md` — all HTTP admin, metrics, chaos, shadow, replay, and control endpoints
+- `docs/admin-api.md` — all HTTP admin, metrics, chaos, shadow, replay, upgrade, and sharding endpoints
 - `docs/fleet-and-ha.md` — `heliosdb-proxy top`, `/api/admin/tune`, `[fleet]`, `[switchover]`
 - `docs/releases/3.3.2.md` & `CHANGELOG.md` — exact `3.3.2` release delta
-- `docs/benchmarks/top-arena-durability-parity-2026-12.json` — machine-readable 27-run parity + drill dataset
+- `docs/benchmarks/top-arena-durability-parity-2026-12.json` — full 27-run parity + drill dataset
 - `AGENTS.md` — repository build, test, clippy, and style rules
 
 ### Non-Negotiable `3.3.2` Config Invariants

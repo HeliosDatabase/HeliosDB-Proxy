@@ -214,12 +214,14 @@ class Cli(unittest.TestCase):
 
 
 class RecordedGate(unittest.TestCase):
-    """The rule against the real output of gate r5 (2026-11-17), when present."""
+    """The rule against a recorded gate output archive, when provided."""
 
-    PATH = pathlib.Path("/home/admin/HDB/sprint/baselines/proxy/"
-                        "pre3-criterion-hooks-drain-admin-20261117-r5/bench-gate.json")
+    PATH = pathlib.Path(os.environ.get("HELIOS_RECORDED_GATE_JSON", ""))
 
-    @unittest.skipUnless(PATH.exists(), "recorded gate output not on this host")
+    @unittest.skipUnless(
+        bool(os.environ.get("HELIOS_RECORDED_GATE_JSON")) and PATH.is_file(),
+        "recorded gate output not configured via HELIOS_RECORDED_GATE_JSON",
+    )
     def test_r5_needs_a_confirmation_of_its_changed_code_cases_only(self):
         p = json.loads(self.PATH.read_text())
         action, ids = confirm.plan(p)

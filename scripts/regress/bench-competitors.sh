@@ -17,7 +17,7 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 . "$HERE/../lib/temp.sh"
 
 BIN="${1:-$ROOT/target/release/heliosdb-proxy}"
-OUT_MD="${2:-/home/admin/HDB/sprint/baselines/proxy/rel-3.3.0-dev-admin-20261203/COMPETITOR-BENCH-H01.md}"
+OUT_MD="${2:-$ROOT/target/COMPETITOR-BENCH-H01.md}"
 IMG_PG="postgres:18.4-bookworm"
 IMG_PGB="${PGBOUNCER_IMAGE:-edoburu/pgbouncer:latest}"
 

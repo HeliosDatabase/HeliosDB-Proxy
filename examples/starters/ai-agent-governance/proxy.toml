@@ -1,0 +1,86 @@
+listen_address = "${HELIOS_LISTEN_ADDR:-127.0.0.1:6432}"
+admin_address = "${HELIOS_ADMIN_ADDR:-127.0.0.1:9090}"
+admin_token = "${HELIOS_ADMIN_TOKEN:-dev-admin-token}"
+
+[pool_mode]
+mode = "transaction"
+max_pool_size = 32
+prepared_statement_mode = "track"
+
+[multi_tenancy]
+enabled = true
+identify_by = "application_name"
+unknown_tenant = "passthrough"
+max_clients_per_tenant = 25
+max_active_queries_per_tenant = 10
+
+[rate_limit]
+enabled = true
+key_by = "tenant"
+default_qps = 50
+default_burst = 100
+max_concurrent = 20
+cost_estimation = true
+on_limit = "reject"
+
+[rate_limit.costs]
+select = 1
+insert = 2
+update = 3
+delete = 3
+ddl = 10
+full_scan_multiplier = 5
+
+[mcp]
+enabled = true
+listen_address = "${HELIOS_MCP_ADDR:-127.0.0.1:9092}"
+backend_host = "${PG_PRIMARY_HOST:-127.0.0.1}"
+backend_port = 5432
+backend_user = "postgres"
+backend_password = "${PGPASSWORD:-postgres}"
+backend_database = "postgres"
+read_only = true
+contract = "governed-analyst"
+tool_cache_enabled = true
+trust_backend_read_effects = true
+branch_tools_enabled = true
+memory_enabled = true
+memory_auto_create = true
+memory_backend_user = "helios_memory"
+memory_backend_password = "${MCP_MEMORY_PASSWORD:-memory-dev-pw}"
+
+[[mcp.principals]]
+id = "analyst-bot"
+token = "${MCP_AGENT_TOKEN:-dev-agent-token}"
+
+[[agent_contracts]]
+id = "governed-analyst"
+read_only = true
+allowed_verbs = ["SELECT"]
+allowed_tables = ["customers", "orders"]
+require_limit = true
+max_rows = 500
+allow_branch_tools = true
+
+[branch]
+enabled = true
+backend_host = "${PG_PRIMARY_HOST:-127.0.0.1}"
+backend_port = 5432
+admin_user = "postgres"
+admin_password = "${PGPASSWORD:-postgres}"
+admin_database = "postgres"
+base_database = "postgres"
+base_branch = "main"
+route_enabled = true
+route_mode = "database" # set "nano" when fronting HeliosDB-Nano v5.0+
+
+[health]
+check_interval_secs = 5
+user = "postgres"
+password = "${PGPASSWORD:-postgres}"
+
+[[nodes]]
+host = "${PG_PRIMARY_HOST:-127.0.0.1}"
+port = 5432
+role = "primary"
+name = "pg-primary"
