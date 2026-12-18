@@ -52,7 +52,7 @@ These modules form the standalone proxy foundation. They are compiled unconditio
 | `sharding` | `src/sharding/`, `src/shard_cli.rs` | 1-hop `16,384`-slot sharding (`hdb_slot_v1`/`pg_hash`/range/list/schema/tenant), `-M prepared` fan-out, `COPY` split, 2PC / `auto_1pc_nano`, standby offload |
 | `fleet` | `src/fleet.rs`, `src/cluster_cli.rs` | Multi-proxy HMAC-SHA256 peer coordination, quorum-fenced `[auto_promote]`, cache invalidation fan-out |
 | `http_gateway` & `mcp` & `branch` | `src/http_gateway.rs`, `src/mcp.rs`, `src/branch.rs`, `src/agent_contract.rs` | `@neondatabase/serverless`-compatible `POST /sql`, 13-tool contract-governed MCP gateway, and PG/Nano branch sandboxes |
-| `upgrade_orchestrator` | `src/upgrade_orchestrator.rs` | Zero-downtime logical upgrade cutover controller (`/api/upgrade*`) |
+| `upgrade_orchestrator` | `src/upgrade_orchestrator/` | Admin-driven 6-step logical/standby cutover controller (`/api/upgrade*`; polls `pg_subscription.subenabled`, validates row-count samples, operator/runner drives workload; per-row checksums are a follow-on) |
 | `pipeline` | `src/pipeline.rs` | Extended query protocol pipeline helper library (optional library API; live Extended batches stream in `server/relay.rs`) |
 | `batch` | `src/batch.rs` | Opt-in autocommit `INSERT` coalescing into multi-row batches (`[batch]`) |
 
@@ -83,7 +83,7 @@ The recovery path a live client takes and the journal/operator tooling both ship
 | `transaction_journal` | *(default)* | `src/transaction_journal.rs` | Post-response journal of write SQL, for operator replay |
 | `failover_replay` | *(default)* | `src/failover_replay.rs` | Replay coordinator for embedded/programmatic use |
 | `session_migrate` | *(default)* | `src/session_migrate.rs` | Session state capture/restore library. **Not on the recovery path** — the core path does its own `SET` tracking |
-| `cursor_restore` | *(default)* | `src/cursor_restore.rs` | Cursor position library. **Not on the recovery path**; cursors are not restored across a failover |
+| `cursor_restore` | *(default)* | `src/cursor_restore.rs` | `restore_statements` helper wired into `src/server/tr.rs` for opt-in `[tr]` read-only cursor restoration; `CursorRestorer` manager is library-only |
 
 ### Query Intelligence
 

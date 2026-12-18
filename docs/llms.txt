@@ -5,7 +5,7 @@
 - Version: `3.3.2`
 - Crate: `heliosdb-proxy` (`MSRV 1.86`)
 - Image: `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2` (`linux/amd64`, built with `all-features,postgres-topology`)
-- Prebuilt Binaries: GitHub Releases (`linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64` `.tar.gz` + `.sha256`, `all-features,postgres-topology`)
+- Prebuilt Binaries: GitHub Releases (`linux-x86_64`/`linux-aarch64` built on `manylinux_2_28` with `glibc <= 2.28` `readelf -V` CI gate, `macos-x86_64`, `macos-aarch64` `.tar.gz` + `.sha256` + CycloneDX SBOM, `all-features,postgres-topology`)
 - License: Apache-2.0
 - Repo: `https://github.com/HeliosDatabase/HeliosDB-Proxy`
 - Website: `https://www.heliosdb.com/heliosproxy.html`
@@ -68,7 +68,7 @@ heliosdb-proxy install skills
 
 - [README.md](../README.md) — Overview, quick start, benchmarks
 - [FAQ.md](FAQ.md) — 14 citation-ready technical Q&As and honest non-use-cases
-- [comparisons.md](comparisons.md) · [comparisons/README.md](comparisons/README.md) — Master matrix + 1-v-1 guides (PgBouncer, Pgpool-II, PgCat/PgDog, ProxySQL, Odyssey)
+- [comparisons.md](comparisons.md) · [comparisons/README.md](comparisons/README.md) — Master matrix + 1-v-1 guides (PgBouncer, PgDoorman, Pgpool-II, PgCat/PgDog AGPL, ProxySQL, Odyssey)
 - [examples/starters/README.md](../examples/starters/README.md) · [examples/builders/README.md](../examples/builders/README.md) — Copy-paste Docker Compose starters and TypeScript/JWT/MCP stacks
 - [recipes/README.md](recipes/README.md) — Task recipes (failover replay, `0-RTT` RLS pooling, causal replicas, 1-hop sharding, governed MCP)
 - [configuration.md](configuration.md) — Complete `proxy.toml` schema and defaults

@@ -11,6 +11,16 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # ── Supply-chain & license gate ────────────────────────────────────
+  cargo-deny:
+    name: cargo-deny audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny check --all-features --locked
+
   # ── Format ──────────────────────────────────────────────────────────
   fmt:
     name: Format

@@ -59,8 +59,8 @@ Several major subsystems ship unconditionally in the core binary (gated at runti
 - **1-Hop Sharding (`[sharding]`, `heliosdb-proxy shard`):** `hdb_slot_v1`, `pg_hash`, list, range, schema, tenant routing, `-M prepared` fan-out, and per-shard standby offload.
 - **Multi-Proxy Fleet & Switchover (`[fleet]`, `[switchover]`, `heliosdb-proxy cluster`):** HMAC-SHA256 peer coordination, quorum-fenced auto-promote, and switchover hold gates.
 - **HTTP SQL (`/sql`) & Governed MCP (`[http_gateway]`, `[mcp]`, `[branch]`):** `@neondatabase/serverless`-compatible `POST /sql`, 13-tool MCP server, and PG/Nano branch sandboxes (`[mcp] tool_cache_enabled` uses `query-cache`).
-- **Upgrade Orchestrator (`/api/upgrade*`):** zero-downtime logical upgrade cutover controller (`src/upgrade_orchestrator.rs`).
-- **Remaining library-only modules:** only `failover_controller`, `session_migrate`, `cursor_restore`, and `pipeline` remain programmatic Rust APIs outside the standalone daemon's forwarding loop (alongside the reserved `observability` no-op).
+- **Upgrade Orchestrator (`/api/upgrade*`):** admin-driven 6-step logical/standby cutover controller (`src/upgrade_orchestrator/`; polls `pg_subscription.subenabled` and validates table row-count samples while the operator drives traffic — not a single-click turnkey upgrader).
+- **Library-only vs. wired helpers:** `failover_controller`, `session_migrate`, and `pipeline` remain programmatic Rust APIs outside the standalone daemon's forwarding loop; `cursor_restore::restore_statements` is wired into `[tr]` (`src/server/tr.rs`) for opt-in read-only cursor restoration while `CursorRestorer` is library-only; `distribcache` (`DistributedCache`) is wired as opt-in `peer_mesh` under `[cache] peer_mesh_enabled = true`; `[ha]` is rejected at startup in favor of `[topology]` + opt-in `[auto_promote]`; `observability` is a reserved no-op.
 
 ### Observability
 

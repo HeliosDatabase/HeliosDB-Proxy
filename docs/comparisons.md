@@ -47,6 +47,13 @@
   - **Does not pin on `SET` / RLS & adds causal read offload:** RDS Proxy pins backend connections as soon as session `SET` statements execute and does not offload causal read-your-writes to read replicas (`causal_lsn`) or support 1-hop sharding.
 - **Choose AWS RDS Proxy instead when:** You run purely on AWS RDS/Aurora, want zero infrastructure to operate yourself, and only need basic IAM-integrated connection pooling.
 
+### HeliosProxy vs. PgDoorman
+
+- **Where HeliosProxy wins:**
+  - **Failover Replay Invariants (`08007`/`40001`/`08006`):** PgDoorman (`ozontech/pg_doorman`, MIT) reroutes new traffic on Patroni failover but drops active transactions; HeliosProxy verifies replay response digests (`40001`) and fails closed on ambiguous `COMMIT`s (`08007`) and interrupted extended cycles (`08006`).
+  - **`0-RTT` RLS GUC Multiplexing, Sharding & Option A `fsync` Parity:** Adds `guc_digest` multiplexing, exact WAL `causal_lsn`, 1-hop `16,384`-slot sharding (`1.31×–1.90×` vs. PG 18.4 HA & Citus 13 under Option A `fsync` parity), `pg_depend` caching, signed WASM plugins, and HTTP `/sql` + GraphQL + MCP gateways.
+- **Choose PgDoorman instead when:** You want a multi-threaded MIT Rust pooler specializing in anonymous prepared-statement plan sharing (`DOORMAN_<N>`) and global per-DB pool caps without sharding, failover replay, or gateways.
+
 ### HeliosProxy vs. PgCat / PgDog
 
 - **Where HeliosProxy wins:**
@@ -80,7 +87,7 @@
 
 ## Next Steps
 
-- [Focused 1-v-1 Comparison Guides](comparisons/README.md) — Deep dives vs. **PgBouncer**, **Pgpool-II**, **PgCat / PgDog**, **ProxySQL**, and **Odyssey**
+- [Focused 1-v-1 Comparison Guides](comparisons/README.md) — Deep dives vs. **PgBouncer**, **PgDoorman**, **Pgpool-II**, **PgCat / PgDog** (AGPL), **ProxySQL**, and **Odyssey**
 - [Technical FAQ](FAQ.md) — 14 citation-ready Q&As + explicit *"When NOT to choose HeliosProxy"*
 - [Quick Start (`60 seconds`)](../README.md#quick-start-60-seconds)
 - [Task Recipes](recipes/README.md) — ready-to-copy configs for every scenario above

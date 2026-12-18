@@ -169,14 +169,18 @@ impl HookType {
         }
     }
 
-    /// Whether the proxy calls this hook: `pre_query`, `route` and
-    /// `post_query` for statements, `authenticate` at login. A plugin
+    /// Whether the proxy calls this hook: `pre_query`, `rewrite`, `route`
+    /// and `post_query` for statements, `authenticate` at login. A plugin
     /// declaring any other hook is refused at load, since it would
     /// silently never run.
     pub fn is_dispatched(&self) -> bool {
         matches!(
             self,
-            HookType::PreQuery | HookType::PostQuery | HookType::Route | HookType::Authenticate
+            HookType::PreQuery
+                | HookType::Rewrite
+                | HookType::PostQuery
+                | HookType::Route
+                | HookType::Authenticate
         )
     }
 
@@ -1064,6 +1068,43 @@ impl PluginManager {
             .is_some_and(|plugins| !plugins.is_empty())
     }
 
+    /// Execute query-rewrite hooks (`HookType::Rewrite`), chaining any
+    /// returned SQL rewrites across registered plugins in dispatch order.
+    pub fn execute_rewrite(&self, ctx: &QueryContext) -> PreQueryResult {
+        let Some(plugins) = self.hook_plugins(HookType::Rewrite) else {
+            return PreQueryResult::Continue;
+        };
+        let mut current = ctx.clone();
+        let mut rewritten: Option<String> = None;
+        for plugin in plugins.iter() {
+            let name = plugin.metadata.name.as_str();
+            let start = std::time::Instant::now();
+            match self.runtime.call_rewrite(plugin, &current) {
+                Ok(result) => {
+                    self.metrics
+                        .record_hook_call(name, HookType::Rewrite, start.elapsed(), true);
+                    match result {
+                        PreQueryResult::Continue => continue,
+                        PreQueryResult::Rewrite(sql) => {
+                            current.query = sql.clone();
+                            rewritten = Some(sql);
+                        }
+                        other => return other,
+                    }
+                }
+                Err(e) => {
+                    self.metrics
+                        .record_hook_call(name, HookType::Rewrite, start.elapsed(), false);
+                    tracing::warn!(plugin = %name, error = %e, "Rewrite hook failed");
+                }
+            }
+        }
+        match rewritten {
+            Some(sql) => PreQueryResult::Rewrite(sql),
+            None => PreQueryResult::Continue,
+        }
+    }
+
     /// Execute pre-query hooks
     pub fn execute_pre_query(&self, ctx: &QueryContext) -> PreQueryResult {
         let Some(plugins) = self.hook_plugins(HookType::PreQuery) else {
@@ -1316,6 +1357,26 @@ pub struct PluginManagerMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_execute_rewrite_dispatches_and_chains_rewrites() {
+        assert!(HookType::Rewrite.is_dispatched());
+        let dir = crate::test_tmp::tempdir();
+        write_wasm(
+            dir.path(),
+            "10-rw",
+            "rw-one",
+            &["rewrite"],
+            r#"{"kind": "rewrite", "sql": "SELECT 2"}"#,
+        );
+        let pm = manager(dir.path(), |_| {});
+        assert_eq!(pm.rescan(true).loaded, ["rw-one"]);
+        assert!(pm.has_hook(HookType::Rewrite));
+        match pm.execute_rewrite(&ctx()) {
+            PreQueryResult::Rewrite(sql) => assert_eq!(sql, "SELECT 2"),
+            other => panic!("expected Rewrite, got {other:?}"),
+        }
+    }
 
     #[test]
     fn test_hook_type_export_name() {

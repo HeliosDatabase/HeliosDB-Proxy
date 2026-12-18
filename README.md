@@ -102,7 +102,7 @@ If HeliosProxy saves you a PgBouncer plus an HAProxy, a ⭐ helps others find it
 - **Zero-hardcoded-secret opt-in security design.** Client/backend TLS (`[tls]`), identity auth (`[auth]`, `admin_token`), gateway contracts (`[[agent_contracts]]`), and `[cache]` are explicitly operator-configured with zero built-in secrets; non-loopback admin and gateway listeners fail closed at startup unless authenticated (`heliosdb-proxy check --strict`).
 - **Transaction Replay is bounded and self-checking.** Unknown `COMMIT` outcomes are never retried (`08007`), diverging replays roll back (`40001`), and sessions holding cursors, temp tables, `LISTEN`, or advisory locks fail closed (`08006`) rather than continuing unsafely.
 - **No zero-RPO claim on async replicas.** Use synchronous replication if your workload requires zero RPO.
-- **Query cache is opt-in and fail-closed.** Keys include startup params and `SHOW ALL` settings proofs; non-scalar caching requires `trust_backend_read_effects = true`. Only the internal programmatic modules `failover_controller`, `session_migrate`, `cursor_restore`, and `pipeline` (plus the reserved `observability` no-op) remain library-only — see [docs/feature-flags.md](docs/feature-flags.md).
+- **Query cache is opt-in and fail-closed.** Keys include startup params and `SHOW ALL` settings proofs; non-scalar caching requires `trust_backend_read_effects = true`. Internal programmatic modules `failover_controller`, `session_migrate`, and `pipeline` (plus the reserved `observability` no-op) remain library-only; `cursor_restore::restore_statements` is wired for opt-in `[tr]` read-only cursor restoration (`CursorRestorer` is library-only), `distribcache` (`DistributedCache`) is wired as opt-in `[cache] peer_mesh_enabled`, and `upgrade_orchestrator` (`/api/upgrade*`) is an admin-driven 6-step cutover controller where the operator drives traffic — see [docs/feature-flags.md](docs/feature-flags.md).
 
 ---
 
@@ -118,7 +118,7 @@ Part of the **HeliosDatabase** family: [HeliosDB-Nano](https://github.com/Helios
 
 | Topic | Document |
 |---|---|
-| Comparisons (PgBouncer, Pgpool-II, PgCat, ProxySQL, Odyssey, Citus) | [docs/comparisons.md](docs/comparisons.md) · [Focused guides](docs/comparisons/README.md) |
+| Comparisons (PgBouncer, PgDoorman, Pgpool-II, PgCat / PgDog AGPL, ProxySQL, Odyssey, Citus) | [docs/comparisons.md](docs/comparisons.md) · [Focused guides](docs/comparisons/README.md) |
 | Frequently Asked Questions (14 AEO answers + honest boundaries) | [docs/FAQ.md](docs/FAQ.md) |
 | Zero-friction Docker starters (R/W HA, 16K sharding, WASM, MCP) | [examples/starters/README.md](examples/starters/README.md) · [Builder apps](examples/builders/README.md) |
 | Task recipes (Failover Replay, 0-RTT RLS, Causal Replicas, 1-Hop Sharding, MCP) | [docs/recipes/README.md](docs/recipes/README.md) |

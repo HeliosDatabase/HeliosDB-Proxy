@@ -364,3 +364,49 @@ fn pgvector_router_returns_node_for_top_k_query() {
     assert_eq!(v["action"], "node", "got {:?}", v);
     assert_eq!(v["target"], "vec-replica-1");
 }
+
+
+#[test]
+fn column_mask_rewrites_query_via_kv_rules() {
+    let Some(wasm_path) = find_plugin_wasm("helios_plugin_column_mask") else {
+        eprintln!("skipping: column-mask wasm not found");
+        return;
+    };
+    let wasm_bytes = std::fs::read(&wasm_path).unwrap();
+
+    let config = PluginRuntimeConfig {
+        fuel_metering: false,
+        ..Default::default()
+    };
+    let runtime = WasmPluginRuntime::new(&config).unwrap();
+    let manifest = manifest_for(
+        "helios-plugin-column-mask",
+        &wasm_path,
+        vec![HookType::PreQuery],
+    );
+    let plugin = runtime.instantiate(&manifest, &wasm_bytes).unwrap();
+
+    runtime.kv().set(
+        "helios-plugin-column-mask",
+        b"rules".to_vec(),
+        br#"[{"table":"users","column":"ssn","mask_function":"mask_ssn","unmask_role":"pii_reader"}]"#.to_vec(),
+    );
+
+    let mut ctx = QueryContext {
+        query: "SELECT id, ssn FROM users".into(),
+        normalized: String::new(),
+        tables: vec!["users".into()],
+        is_read_only: true,
+        hook_context: HookContext::default(),
+    };
+    ctx.hook_context
+        .attributes
+        .insert("identity.roles".into(), "app_user".into());
+
+    match runtime.call_pre_query(&plugin, &ctx).unwrap() {
+        heliosdb_proxy::plugins::PreQueryResult::Rewrite(sql) => {
+            assert!(sql.contains("mask_ssn(ssn) AS ssn"), "got: {sql}");
+        }
+        other => panic!("expected Rewrite, got {other:?}"),
+    }
+}

@@ -683,6 +683,27 @@ impl WasmPluginRuntime {
         })
     }
 
+    /// Call rewrite hook
+    pub fn call_rewrite(
+        &self,
+        plugin: &LoadedPlugin,
+        ctx: &QueryContext,
+    ) -> Result<PreQueryResult, PluginError> {
+        let args = serde_json::to_vec(ctx).map_err(|e| {
+            PluginError::ExecutionError(format!("Failed to serialize context: {}", e))
+        })?;
+
+        let result = self.call_hook(plugin, HookType::Rewrite, &args)?;
+
+        if result.is_empty() {
+            return Ok(PreQueryResult::Continue);
+        }
+
+        serde_json::from_slice(&result).map_err(|e| {
+            PluginError::ExecutionError(format!("Failed to deserialize result: {}", e))
+        })
+    }
+
     /// Call route hook
     pub fn call_route(
         &self,
@@ -1283,6 +1304,43 @@ mod tests {
 
     /// A plugin that doesn't declare a hook in its metadata cannot
     /// invoke that hook even if the WASM exports the function.
+    #[test]
+    fn test_call_rewrite_executes_wasm_hook() {
+        let runtime = WasmPluginRuntime::new(&PluginRuntimeConfig::default()).unwrap();
+        let bytes = wat::parse_str(
+            r#"(module
+                 (memory (export "memory") 1)
+                 (func (export "alloc") (param i32) (result i32) (i32.const 4096))
+                 (func (export "dealloc") (param i32 i32))
+                 (func (export "rewrite") (param i32 i32) (result i64)
+                   (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const 36)))
+                 (data (i32.const 1024) "{\"kind\":\"rewrite\",\"sql\":\"SELECT 42\"}"))"#,
+        )
+        .unwrap();
+        let module = wasmtime::Module::new(runtime.engine(), &bytes).unwrap();
+        let metadata = PluginMetadata {
+            hooks: vec![HookType::Rewrite],
+            ..Default::default()
+        };
+        let plugin = LoadedPlugin::new(
+            metadata,
+            PathBuf::from("/test/rewrite.wasm"),
+            module,
+            PluginSandbox::default(),
+        );
+        let ctx = QueryContext {
+            query: "SELECT 1".into(),
+            normalized: "SELECT ?".into(),
+            tables: Vec::new(),
+            is_read_only: true,
+            hook_context: super::super::HookContext::default(),
+        };
+        match runtime.call_rewrite(&plugin, &ctx).unwrap() {
+            PreQueryResult::Rewrite(sql) => assert_eq!(sql, "SELECT 42"),
+            other => panic!("expected Rewrite, got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_call_hook_rejects_undeclared_hook() {
         let runtime = WasmPluginRuntime::new(&PluginRuntimeConfig::default()).unwrap();

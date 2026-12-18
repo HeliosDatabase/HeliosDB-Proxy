@@ -1460,7 +1460,7 @@ returns `{"enabled": false, ...}`.
 - `GET /api/sharding/skew` — per-shard request counters, 16,384-slot counts, and max-to-median skew ratio.
 - `GET /api/sharding/advisor` & `POST /api/sharding/what_if` — shard-key/colocation recommendations and candidate layout simulation (`docs/sharding.md`).
 - `GET /api/fleet/status`, `POST /api/fleet/{promote_claim,invalidate}`, and `POST /api/admin/{drain,undrain,reload}` — multi-proxy fleet state, quorum voting, cache invalidation fan-out, draining, and live reload (`docs/fleet-and-ha.md`).
-- `POST /api/upgrade`, `GET /api/upgrade`, `GET /api/upgrade/{id}`, `POST /api/upgrade/{id}/{tick,cancel}` — zero-downtime upgrade orchestration (`physical_standby` and `logical_subscriber`).
+- `POST /api/upgrade`, `GET /api/upgrade`, `GET /api/upgrade/{id}`, `POST /api/upgrade/{id}/{tick,cancel}` — admin-driven 6-step upgrade cutover orchestration (`physical_standby` and `logical_subscriber`; polls subscription state & row-count samples while the operator/runner drives shadow traffic).
 
 ---
 

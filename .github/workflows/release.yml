@@ -12,6 +12,67 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  build-linux:
+    name: Build ${{ matrix.target }} (manylinux_2_28)
+    runs-on: ${{ matrix.os }}
+    container:
+      image: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            container: quay.io/pypa/manylinux_2_28_x86_64
+            artifact: heliosdb-proxy-linux-x86_64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
+            artifact: heliosdb-proxy-linux-aarch64
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies (manylinux_2_28)
+        run: dnf install -y clang llvm-devel pkgconf-pkg-config binutils
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-manylinux-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} --features "all-features,postgres-topology"
+
+      - name: Verify glibc <= 2.28 symbol floor
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/heliosdb-proxy"
+          echo "=== Required GLIBC symbol versions ($bin) ==="
+          readelf -V "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu || true
+          bad=$(readelf -V "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | awk -F'[_.]' '($2 > 2) || ($2 == 2 && $3 > 28)' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Binary imports glibc symbols newer than 2.28: $bad"
+            objdump -T "$bin" | grep -E 'GLIBC_(2\.(29|[3-9][0-9])|[3-9]\.)' || true
+            exit 1
+          fi
+
+      - name: Package artifact
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/heliosdb-proxy dist/${{ matrix.artifact }}
+          cd dist
+          tar czf ${{ matrix.artifact }}.tar.gz ${{ matrix.artifact }}
+          sha256sum ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.tar.gz*
+
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
@@ -19,12 +80,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            artifact: heliosdb-proxy-linux-x86_64
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            artifact: heliosdb-proxy-linux-aarch64
           - target: x86_64-apple-darwin
             os: macos-latest
             artifact: heliosdb-proxy-macos-x86_64
@@ -42,35 +97,18 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      # Cross-compilation toolchain for aarch64-linux
-      - name: Install cross-compilation tools
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-
-      # Same feature set as the Docker image (docker/Dockerfile) and the CI
-      # matrix: `all-features` carries no topology provider, and without
-      # `postgres-topology` a `[topology] provider = "postgres"` / "patroni"
-      # config is refused, leaving the binary on static roles only.
       - name: Build release binary
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --target ${{ matrix.target }} --features "all-features,postgres-topology"
+        run: cargo build --release --locked --target ${{ matrix.target }} --features "all-features,postgres-topology"
 
       - name: Package artifact
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
           cp target/${{ matrix.target }}/release/heliosdb-proxy dist/${{ matrix.artifact }}
           cd dist
-          if [[ "${{ matrix.os }}" == "ubuntu-latest" ]]; then
-            tar czf ${{ matrix.artifact }}.tar.gz ${{ matrix.artifact }}
-          else
-            tar czf ${{ matrix.artifact }}.tar.gz ${{ matrix.artifact }}
-          fi
-          sha256sum ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256 || \
-            shasum -a 256 ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256
+          tar czf ${{ matrix.artifact }}.tar.gz ${{ matrix.artifact }}
+          shasum -a 256 ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256
 
       - uses: actions/upload-artifact@v4
         with:
@@ -78,20 +116,29 @@ jobs:
           path: dist/${{ matrix.artifact }}.tar.gz*
 
   release:
-    name: Create GitHub Release
-    needs: build
+    name: Create GitHub Release + SBOM
+    needs: [build-linux, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@cargo-cyclonedx
 
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
 
-      # The release body is docs/releases/<version>.md when the tag has one
-      # (v3.0.0 -> docs/releases/3.0.0.md), followed by GitHub's generated list
-      # of merged pull requests; without one, the generated list alone.
+      - name: Generate CycloneDX SBOM
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          cargo cyclonedx --format json --all-features --override-filename "heliosdb-proxy-v${version}.cdx"
+          mv "heliosdb-proxy-v${version}.cdx.json" "artifacts/heliosdb-proxy-v${version}.cdx.json"
+          (cd artifacts && sha256sum heliosdb-proxy-* > SHA256SUMS)
+
       - name: Release notes
         id: notes
         run: |
@@ -99,10 +146,83 @@ jobs:
           if [ -f "$notes" ]; then echo "body_path=$notes" >> "$GITHUB_OUTPUT"; fi
 
       - name: Create release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v2
         with:
           body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: true
           files: artifacts/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  homebrew-tap:
+    name: Update Homebrew tap
+    needs: [release]
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bump HeliosDatabase/homebrew-tap formula
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          mkdir -p dl
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dl --pattern SHA256SUMS
+          sha_mac_arm=$(grep "heliosdb-proxy-macos-aarch64.tar.gz$" dl/SHA256SUMS | awk '{print $1}')
+          sha_mac_x64=$(grep "heliosdb-proxy-macos-x86_64.tar.gz$" dl/SHA256SUMS | awk '{print $1}')
+          sha_lin_x64=$(grep "heliosdb-proxy-linux-x86_64.tar.gz$" dl/SHA256SUMS | awk '{print $1}')
+          sha_lin_arm=$(grep "heliosdb-proxy-linux-aarch64.tar.gz$" dl/SHA256SUMS | awk '{print $1}')
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/HeliosDatabase/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          VERSION="$version" MAC_ARM="$sha_mac_arm" MAC_X64="$sha_mac_x64" LIN_X64="$sha_lin_x64" LIN_ARM="$sha_lin_arm" python3 - <<'PY' > tap/Formula/heliosdb-proxy.rb
+          import os, textwrap
+          v = os.environ["VERSION"]
+          print(textwrap.dedent('''class HeliosdbProxy < Formula
+            desc "PostgreSQL wire proxy: pooling, Transaction Replay, LSN routing & 1-hop sharding"
+            homepage "https://github.com/HeliosDatabase/HeliosDB-Proxy"
+            version "{v}"
+            license "Apache-2.0"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v{v}/heliosdb-proxy-macos-aarch64.tar.gz"
+                sha256 "{mac_arm}"
+              else
+                url "https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v{v}/heliosdb-proxy-macos-x86_64.tar.gz"
+                sha256 "{mac_x64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v{v}/heliosdb-proxy-linux-aarch64.tar.gz"
+                sha256 "{lin_arm}"
+              else
+                url "https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v{v}/heliosdb-proxy-linux-x86_64.tar.gz"
+                sha256 "{lin_x64}"
+              end
+            end
+
+            def install
+              bin.install Dir["heliosdb-proxy*"].first => "heliosdb-proxy"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{{bin}}/heliosdb-proxy --version")
+            end
+          end'''.format(
+              v=v,
+              mac_arm=os.environ["MAC_ARM"],
+              mac_x64=os.environ["MAC_X64"],
+              lin_x64=os.environ["LIN_X64"],
+              lin_arm=os.environ["LIN_ARM"],
+          )))
+          PY
+          cd tap
+          git config user.name "HeliosDB"
+          git config user.email "support@heliosdb.com"
+          git add Formula/heliosdb-proxy.rb
+          git diff --cached --quiet || (git commit -m "heliosdb-proxy ${version}" && git push origin HEAD)

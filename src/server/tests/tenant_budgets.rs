@@ -1245,7 +1245,7 @@ fn bind_value(stmt: &str, value: &str, result_format: u16) -> Vec<u8> {
 }
 
 /// Describe of the unnamed portal.
-#[cfg(feature = "query-cache")]
+#[cfg(any(feature = "query-cache", feature = "wasm-plugins"))]
 fn describe_portal() -> Vec<u8> {
     wire(b'D', b"P\0")
 }

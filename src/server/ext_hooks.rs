@@ -801,6 +801,17 @@ impl ProxyServer {
                 PreQueryResult::Continue => {}
             }
         }
+        if cached.is_none() && pm.has_hook(HookType::Rewrite) {
+            let active_sql = rewritten.as_deref().unwrap_or(sql);
+            match pm.execute_rewrite(&Self::build_query_context(active_sql, session, Some(state))) {
+                PreQueryResult::Block(reason) => {
+                    return Err(Self::plugin_refusal("rewrite plugin", &reason))
+                }
+                PreQueryResult::Rewrite(new_sql) => rewritten = Some(new_sql),
+                PreQueryResult::Cached(bytes) => cached = Some(bytes),
+                PreQueryResult::Continue => {}
+            }
+        }
         let route = if pm.has_hook(HookType::Route) {
             let ctx = Self::build_query_context(
                 rewritten.as_deref().unwrap_or(sql),
@@ -838,18 +849,36 @@ impl ProxyServer {
         let mut route = RouteOverride::None;
         let mut cached = None;
         if let Some(pm) = state.plugin_manager.as_ref() {
+            let mut active_sql: std::borrow::Cow<'_, str> =
+                std::borrow::Cow::Borrowed(texts.client);
             if pm.has_hook(HookType::PreQuery) {
                 match pm.execute_pre_query(&Self::build_query_context(
-                    texts.client,
+                    &active_sql,
                     session,
                     Some(state),
                 )) {
                     PreQueryResult::Block(reason) => {
                         return Err(Self::plugin_refusal("plugin", &reason))
                     }
-                    // A rewrite the backend does not hold: running the
-                    // statement as prepared would ignore it. (A plugin that
-                    // no longer rewrites it lets it run as prepared.)
+                    PreQueryResult::Rewrite(sql) => {
+                        if !pm.has_hook(HookType::Rewrite) && sql != texts.after_plugin {
+                            return Err(Self::plugin_rewrite_changed());
+                        }
+                        active_sql = std::borrow::Cow::Owned(sql);
+                    }
+                    PreQueryResult::Cached(bytes) => cached = Some(bytes),
+                    _ => {}
+                }
+            }
+            if cached.is_none() && pm.has_hook(HookType::Rewrite) {
+                match pm.execute_rewrite(&Self::build_query_context(
+                    &active_sql,
+                    session,
+                    Some(state),
+                )) {
+                    PreQueryResult::Block(reason) => {
+                        return Err(Self::plugin_refusal("rewrite plugin", &reason))
+                    }
                     PreQueryResult::Rewrite(sql) if sql != texts.after_plugin => {
                         return Err(Self::plugin_rewrite_changed())
                     }

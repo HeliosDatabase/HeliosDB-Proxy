@@ -29,9 +29,9 @@ impl ProxyServer {
                 return (msg, PreQueryAction::Forward, false);
             }
 
-            // Zero plugins registered for this hook — skip the payload
-            // clone, SQL parse, and context construction entirely.
-            if !pm.has_hook(HookType::PreQuery) {
+            // Zero plugins registered for pre_query or rewrite — skip the
+            // payload clone, SQL parse, and context construction entirely.
+            if !pm.has_hook(HookType::PreQuery) && !pm.has_hook(HookType::Rewrite) {
                 return (msg, PreQueryAction::Forward, false);
             }
 
@@ -40,16 +40,46 @@ impl ProxyServer {
                 Err(_) => return (msg, PreQueryAction::Forward, false),
             };
 
-            let ctx = Self::build_query_context(&query_msg.query, session, Some(state));
+            let mut ctx = Self::build_query_context(&query_msg.query, session, Some(state));
+            let mut did_rewrite = false;
 
-            match pm.execute_pre_query(&ctx) {
-                PreQueryResult::Continue => (msg, PreQueryAction::Forward, false),
-                PreQueryResult::Block(reason) => (msg, PreQueryAction::Block(reason), false),
-                PreQueryResult::Rewrite(new_sql) => {
-                    let rewritten = QueryMessage { query: new_sql }.encode();
-                    (rewritten, PreQueryAction::Forward, true)
+            if pm.has_hook(HookType::PreQuery) {
+                match pm.execute_pre_query(&ctx) {
+                    PreQueryResult::Continue => {}
+                    PreQueryResult::Block(reason) => {
+                        return (msg, PreQueryAction::Block(reason), false);
+                    }
+                    PreQueryResult::Rewrite(new_sql) => {
+                        ctx.query = new_sql;
+                        did_rewrite = true;
+                    }
+                    PreQueryResult::Cached(bytes) => {
+                        return (msg, PreQueryAction::Cached(bytes), false);
+                    }
                 }
-                PreQueryResult::Cached(bytes) => (msg, PreQueryAction::Cached(bytes), false),
+            }
+
+            if pm.has_hook(HookType::Rewrite) {
+                match pm.execute_rewrite(&ctx) {
+                    PreQueryResult::Continue => {}
+                    PreQueryResult::Block(reason) => {
+                        return (msg, PreQueryAction::Block(reason), false);
+                    }
+                    PreQueryResult::Rewrite(new_sql) => {
+                        ctx.query = new_sql;
+                        did_rewrite = true;
+                    }
+                    PreQueryResult::Cached(bytes) => {
+                        return (msg, PreQueryAction::Cached(bytes), false);
+                    }
+                }
+            }
+
+            if did_rewrite {
+                let rewritten = QueryMessage { query: ctx.query }.encode();
+                (rewritten, PreQueryAction::Forward, true)
+            } else {
+                (msg, PreQueryAction::Forward, false)
             }
         }
         #[cfg(not(feature = "wasm-plugins"))]
