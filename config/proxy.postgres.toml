@@ -25,8 +25,9 @@ listen_address = "${HELIOS_PROXY_LISTEN:-0.0.0.0:6432}"
 # to a non-loopback address requires admin_token (or admin_allow_insecure = true).
 admin_address  = "${HELIOS_PROXY_ADMIN:-127.0.0.1:9090}"
 
-# Transaction Replay is disabled — standard PostgreSQL does not expose the
-# WAL metadata needed for automatic replay. Handle retries in the application.
+# Transaction Replay is disabled in this baseline config to match PgBouncer
+# and pgpool-II parity comparisons. For Transaction Replay HA on PostgreSQL
+# (tr_enabled = true, tr_mode = "transaction"), see config/proxy.ha-continuity.toml.
 tr_enabled = false
 tr_mode    = "none"
 

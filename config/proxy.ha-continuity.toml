@@ -1,0 +1,132 @@
+# =============================================================================
+# HeliosProxy — HA Continuity Starter Configuration (Transaction Replay HA)
+# =============================================================================
+#
+# Ready-to-run starter enabling digest-verified Transaction Replay for High
+# Availability (an open-source, proxy-layer analogy to Oracle Application
+# Continuity for PostgreSQL and HeliosDB — no driver changes required).
+#
+# Fail-closed boundaries & honest guarantees:
+#   - Full in-transaction replay requires tr_mode = "transaction" (enabled below).
+#   - Fails closed on SQLSTATE 08007 (ambiguous COMMIT), 40001 (result digest
+#     divergence), and 08006 (unrecoverable connection / tracking cap exceeded).
+#   - SERIALIZABLE, REPEATABLE READ, and COPY are never replayed.
+#   - Pairs with an external HA manager (Patroni, RDS, etc.) — HeliosProxy does
+#     NOT promote or fence databases by default.
+#
+# Validate offline before starting:
+#   heliosdb-proxy check --strict -c config/proxy.ha-continuity.toml
+#
+# Inspect live vitals and hot-tune runtime parameters:
+#   heliosdb-proxy top --admin http://127.0.0.1:9090
+# =============================================================================
+
+# ── Listeners ────────────────────────────────────────────────────────────────
+listen_address = "${HELIOS_PROXY_LISTEN:-0.0.0.0:6432}"
+# Loopback-only by default. Binding admin_address to a non-loopback address
+# requires admin_token (or admin_allow_insecure = true).
+admin_address  = "${HELIOS_PROXY_ADMIN:-127.0.0.1:9090}"
+
+# ── Transaction Replay (top-level keys) ──────────────────────────────────────
+tr_enabled         = true
+tr_mode            = "transaction"   # none | session | select | transaction
+write_timeout_secs = 20
+
+# ── Replay Bounds ([limits]) ─────────────────────────────────────────────────
+[limits]
+tr_max_replay_statements      = 1000
+tr_max_replay_bytes           = 4194304   # 4 MiB per open transaction
+tr_max_observation_bytes      = 1048576   # 1 MiB hashed per recorded statement (40001 on mismatch)
+tr_max_session_set_statements = 256       # distinct SET/RESET GUCs restored on failover (08006 over cap)
+
+# ── Connection Pool ──────────────────────────────────────────────────────────
+[pool]
+min_connections      = 0
+max_connections      = 100
+idle_timeout_secs    = 300
+max_lifetime_secs    = 1800
+acquire_timeout_secs = 5
+test_on_acquire      = true
+
+# ── Pool Mode (Transaction Pooling + 0-RTT RLS GUC Multiplexing) ─────────────
+[pool_mode]
+mode                       = "transaction"
+max_pool_size              = 100
+min_idle                   = 0
+idle_timeout_secs          = 300
+max_lifetime_secs          = 1800
+acquire_timeout_secs       = 5
+reset_query                = "DISCARD ALL"
+prepared_statement_mode    = "track"
+multiplex_session_settings = true
+skip_clean_reset           = true
+
+# ── Load Balancer ────────────────────────────────────────────────────────────
+[load_balancer]
+read_strategy        = "round_robin"
+read_write_split     = true
+latency_threshold_ms = 100
+
+# ── Health Checks ────────────────────────────────────────────────────────────
+[health]
+check_interval_secs = 2
+check_timeout_secs  = 2
+failure_threshold   = 2
+success_threshold   = 2
+check_query         = "SELECT 1"
+
+# ── Switchover Hold Gate ─────────────────────────────────────────────────────
+[switchover]
+max_hold_ms               = 5000
+max_held_requests         = 10000
+hold_reads                = false
+auto_hold_on_leader_loss  = false
+release_jitter_ms         = 100
+reconnect_backoff_base_ms = 100
+reconnect_backoff_cap_ms  = 2000
+standby_redial_ms         = 100
+
+# ── Topology Discovery (Optional — Requires External HA Manager) ─────────────
+# Uncomment ONE provider below to follow promotions owned by your external HA
+# manager (Patroni or PostgreSQL streaming replication). HeliosProxy does NOT
+# promote or fence databases by default. Requires `--features postgres-topology`.
+#
+# Option A — Patroni REST API (recommended when running Patroni + etcd/Consul):
+# [topology]
+# provider                    = "patroni"
+# poll_interval_secs          = 2
+# lease_timeout_secs          = 10
+# user                        = "postgres"
+# # password                  = "${HELIOS_PROXY_TOPOLOGY_PASSWORD}"
+# database                    = "postgres"
+# patroni_endpoints           = ["http://patroni-1:8008", "http://patroni-2:8008"]
+# patroni_request_timeout_ms  = 2000
+# patroni_confirm_leader_lock = true
+# patroni_ttl_secs            = 30
+# patroni_loop_wait_secs      = 10
+#
+# Option B — PostgreSQL pg_is_in_recovery() polling:
+# [topology]
+# provider           = "postgres"
+# poll_interval_secs = 2
+# lease_timeout_secs = 10
+# user               = "postgres"
+# # password         = "${HELIOS_PROXY_TOPOLOGY_PASSWORD}"
+# database           = "postgres"
+
+# ── Backend Nodes ────────────────────────────────────────────────────────────
+[[nodes]]
+host    = "${PG_PRIMARY_HOST:-pg-primary}"
+port    = ${PG_PRIMARY_PORT:-5432}
+role    = "primary"
+weight  = 100
+enabled = true
+name    = "pg-primary"
+
+[[nodes]]
+host    = "${PG_STANDBY_HOST:-pg-standby}"
+port    = ${PG_STANDBY_PORT:-5432}
+role    = "standby"
+weight  = 100
+enabled = true
+name    = "pg-standby"

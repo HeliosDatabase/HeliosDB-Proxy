@@ -27,11 +27,11 @@ Open transactions and sessions survive primary failovers and switchovers transpa
 
 ### 2. Enterprise Proxy Features, Free Under Apache 2.0
 
-Verified Transaction Replay, `0-RTT` `guc_digest` RLS multiplexing, exact WAL-LSN causal reads, 1-hop sharding, Ed25519-signed OCI WASM plugins, zero-trust auth, GraphQL + governed MCP, and staged upgrade shadow/replay ship free under Apache-2.0 — 7 tools in 1 binary, zero-rewrite drop-in in front of RDS, Aurora, Cloud SQL, or self-hosted PostgreSQL, with `< 60 s` rollback. Inspect, fork, and improve every line as open source.
+Verified Transaction Replay, `0-RTT` `guc_digest` RLS multiplexing, exact WAL-LSN causal reads, 1-hop sharding, Ed25519-signed OCI WASM plugins, zero-trust auth, GraphQL + governed MCP, and staged **PG 12 EOL** major-version upgrades (live shadow comparator + time-travel traffic replay) ship free under Apache-2.0 — 7 tools in 1 binary, zero-rewrite drop-in in front of RDS, Aurora, Cloud SQL, or self-hosted PostgreSQL, with `< 60 s` rollback. Inspect, fork, and improve every line as open source.
 
-### 3. Verified Performance & Signed WASM Security
+### 3. Verified Performance, Live Ops & Signed WASM Security
 
-`9,240.15 TPS` co-located 1-hop OLTP, `3,919.78 TPS` multi-shard, `100.0%` standby read offload, `1.31x–1.90x` vs PG 18.4 HA / Citus 13 under strict fsync parity, `~26 MB` binary, zero-drop `SIGUSR2` upgrades, and Ed25519-signed WASM sandbox — see [Proof & Benchmarks](#proof--benchmarks).
+`9,240.15 TPS` co-located 1-hop OLTP, `3,919.78 TPS` multi-shard, `100.0%` standby read offload, `1.31x–1.90x` vs PG 18.4 HA / Citus 13 under strict fsync parity, `~26 MB` binary, live `heliosdb-proxy top` TUI + `/api/admin/tune` hot tuning (32-step undo), offline `heliosdb-proxy check --strict`, zero-drop `SIGUSR2` upgrades, and Ed25519-signed WASM sandbox — see [Proof & Benchmarks](#proof--benchmarks).
 
 ---
 
@@ -77,7 +77,7 @@ docker rm -f hp-demo-pg
 ```
 
 - **Prebuilt binaries & Docker (`all-features,postgres-topology`):** grab Linux/macOS binaries from [GitHub Releases](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases) or run `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0`.
-- **Config-file setup:** start from [config/proxy.minimal.toml](config/proxy.minimal.toml) and validate offline with `heliosdb-proxy check --strict -c proxy.toml`.
+- **Config-file setup:** start from [config/proxy.ha-continuity.toml](config/proxy.ha-continuity.toml) (`tr_enabled = true`, `tr_mode = "transaction"`) for HA continuity, or [config/proxy.minimal.toml](config/proxy.minimal.toml) for a bare pooler — validate offline with `heliosdb-proxy check --strict -c config/proxy.ha-continuity.toml`.
 - **Live 3-cluster arena:** compare HeliosDB-Nano v5.0, PostgreSQL 18.4 HA, and Citus 13 side-by-side in `heliosdb-proxy top` with `./demos/top-arena/demo.sh up` ([demos/top-arena](demos/top-arena/README.md)).
 
 If HeliosProxy saves you a PgBouncer plus an HAProxy, a ⭐ helps others find it.
