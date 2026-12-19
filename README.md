@@ -7,7 +7,7 @@
 
 <!-- mcp-name: io.github.HeliosDatabase/heliosdb-proxy -->
 
-**One Rust binary in front of PostgreSQL and HeliosDB: PgBouncer-class connection pooling, HAProxy-class routing, coordinator-free horizontal sharding, and live failover resilience.**
+**Verified Transaction Replay for high availability — open transactions survive primary failover and switchover transparently (Oracle Application Continuity-style, for PostgreSQL and HeliosDB), free under Apache 2.0** — plus PgBouncer-class connection pooling, HAProxy-class routing, and coordinator-free horizontal sharding in one Rust binary.
 
 - **Replace PgBouncer + HAProxy** — session/transaction/statement pooling with prepared statements, automatic read/write splitting, causal lag-aware reads, and Transaction Replay across primary failovers.
 - **Scale horizontally in 1 hop** — hash/range/tenant sharding (`hdb_slot_v1` & `pg_hash`) with native Extended Protocol (`-M prepared`) fan-out, streaming `COPY` splits, and per-shard physical standby read offload — no coordinator bottleneck.
@@ -15,7 +15,23 @@
 
 HeliosProxy works at the PostgreSQL wire protocol level (`v3.0` / PG 18 `v3.2`), so it fronts PostgreSQL 14–18, HeliosDB-Nano v5.0, Citus, CockroachDB, YugabyteDB, and RDS/Aurora without application changes. It pairs with your HA manager (Patroni, RDS, etc.) and does **not** promote or fence databases by default.
 
-**[Quick start](#quick-start-60-seconds) · [Capabilities](#flagship-capabilities) · [Comparisons](docs/comparisons/README.md) · [FAQ](docs/FAQ.md) · [Starters](examples/starters/README.md) · [Recipes](docs/recipes/README.md) · [Benchmarks](#proof--benchmarks) · [Guarantees](#honest-guarantees--boundaries) · [Docs](#documentation) · [`llms.txt`](llms.txt)**
+**[Why HeliosProxy](#why-heliosproxy) · [Quick start](#quick-start-60-seconds) · [Capabilities](#flagship-capabilities) · [Comparisons](docs/comparisons/README.md) · [FAQ](docs/FAQ.md) · [Starters](examples/starters/README.md) · [Recipes](docs/recipes/README.md) · [Benchmarks](#proof--benchmarks) · [Guarantees](#honest-guarantees--boundaries) · [Docs](#documentation) · [`llms.txt`](llms.txt)**
+
+---
+
+## Why HeliosProxy
+
+### 1. Transaction Replay for High Availability
+
+Open transactions and sessions survive primary failovers and switchovers transparently — an open-source, proxy-layer analogy to Oracle Application Continuity for PostgreSQL and HeliosDB, with no driver change. Full transaction replay requires `tr_mode = "transaction"` (the default `tr_mode` is `"session"`, and the example config ships `tr_enabled = false`); it fails closed on ambiguity (`SQLSTATE 08007`), digest divergence (`40001`), and unreplayable state (`08006`; `SERIALIZABLE`/`REPEATABLE READ` and `COPY` are not replayed). Verified in the [HA chaos lab](docs/ha-lab-results.md): **`2,452/2,454`** and **`2,367/2,371`** transfers committed with **`0` lost, `0` phantom, and `0` unknown**. It pairs with an external HA manager and does **not** promote or fence databases by default ([Transaction Replay](docs/transaction-replay.md)).
+
+### 2. Enterprise Proxy Features, Free Under Apache 2.0
+
+Verified Transaction Replay, `0-RTT` `guc_digest` RLS multiplexing, exact WAL-LSN causal reads, 1-hop sharding, Ed25519-signed OCI WASM plugins, zero-trust auth, GraphQL + governed MCP, and staged upgrade shadow/replay ship free under Apache-2.0 — 7 tools in 1 binary, zero-rewrite drop-in in front of RDS, Aurora, Cloud SQL, or self-hosted PostgreSQL, with `< 60 s` rollback. Inspect, fork, and improve every line as open source.
+
+### 3. Verified Performance & Signed WASM Security
+
+`9,240.15 TPS` co-located 1-hop OLTP, `3,919.78 TPS` multi-shard, `100.0%` standby read offload, `1.31x–1.90x` vs PG 18.4 HA / Citus 13 under strict fsync parity, `~26 MB` binary, zero-drop `SIGUSR2` upgrades, and Ed25519-signed WASM sandbox — see [Proof & Benchmarks](#proof--benchmarks).
 
 ---
 
@@ -138,7 +154,7 @@ Part of the **HeliosDatabase** family: [HeliosDB-Nano](https://github.com/Helios
 
 ## License
 
-Apache-2.0 ([LICENSE](LICENSE)).
+Apache-2.0 ([LICENSE](LICENSE)). Community contributions are welcome — open an [issue](https://github.com/HeliosDatabase/HeliosDB-Proxy/issues) or submit a pull request following [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
