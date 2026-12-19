@@ -7,7 +7,7 @@
 
 <!-- mcp-name: io.github.HeliosDatabase/heliosdb-proxy -->
 
-**Verified Transaction Replay for high availability — open transactions survive primary failover and switchover transparently (Oracle Application Continuity-style, for PostgreSQL and HeliosDB), free under Apache 2.0** — plus PgBouncer-class connection pooling, HAProxy-class routing, and coordinator-free horizontal sharding in one Rust binary.
+**Verified Transaction Replay for high availability: open transactions survive primary failover and switchover transparently (Oracle Application Continuity-style, for PostgreSQL and HeliosDB), free under Apache 2.0, in a Layer 7 PostgreSQL wire-aware, single lightweight Rust binary.** — plus PgBouncer-class connection pooling, HAProxy-class routing, and coordinator-free horizontal sharding.
 
 - **Replace PgBouncer + HAProxy** — session/transaction/statement pooling with prepared statements, automatic read/write splitting, causal lag-aware reads, and Transaction Replay across primary failovers.
 - **Scale horizontally in 1 hop** — hash/range/tenant sharding (`hdb_slot_v1` & `pg_hash`) with native Extended Protocol (`-M prepared`) fan-out, streaming `COPY` splits, and per-shard physical standby read offload — no coordinator bottleneck.
@@ -21,17 +21,22 @@ HeliosProxy works at the PostgreSQL wire protocol level (`v3.0` / PG 18 `v3.2`),
 
 ## Why HeliosProxy
 
-### 1. Transaction Replay for High Availability
+1. **Transaction Replay for High Availability → no lost transactions or retry storms during failover.** Open transactions and sessions survive primary failovers and switchovers transparently (an open-source, proxy-layer analogy to Oracle Application Continuity for PostgreSQL and HeliosDB, no driver change). Full transaction replay requires `tr_mode = "transaction"` (the default `tr_mode` is `"session"`, and the example config ships `tr_enabled = false`); it fails closed on ambiguity (`SQLSTATE 08007`), digest divergence (`40001`), and unreplayable state (`08006`; `SERIALIZABLE`/`REPEATABLE READ` and `COPY` are not replayed). Verified in the [HA chaos lab](docs/ha-lab-results.md): **`2,452/2,454`** and **`2,367/2,371`** transfers committed with **`0` lost, `0` phantom, and `0` unknown**. Pairs with an external HA manager and does **not** promote or fence databases by default ([Transaction Replay](docs/transaction-replay.md) · [`config/proxy.ha-continuity.toml`](config/proxy.ha-continuity.toml)).
 
-Open transactions and sessions survive primary failovers and switchovers transparently — an open-source, proxy-layer analogy to Oracle Application Continuity for PostgreSQL and HeliosDB, with no driver change. Full transaction replay requires `tr_mode = "transaction"` (the default `tr_mode` is `"session"`, and the example config ships `tr_enabled = false`); it fails closed on ambiguity (`SQLSTATE 08007`), digest divergence (`40001`), and unreplayable state (`08006`; `SERIALIZABLE`/`REPEATABLE READ` and `COPY` are not replayed). Verified in the [HA chaos lab](docs/ha-lab-results.md): **`2,452/2,454`** and **`2,367/2,371`** transfers committed with **`0` lost, `0` phantom, and `0` unknown**. It pairs with an external HA manager and does **not** promote or fence databases by default ([Transaction Replay](docs/transaction-replay.md)).
+2. **Layer 7 vs Layer 4 → SQL, transaction, and session awareness a TCP load balancer cannot provide.**
 
-### 2. Enterprise Proxy Features, Free Under Apache 2.0
+| Layer | Sees on the wire | Enables |
+|---|---|---|
+| **Layer 4 TCP (e.g., HAProxy TCP mode)** | Raw TCP sockets, IPs & ports only | Connection forwarding; severs open transactions on failover, blind to SQL and tenant state |
+| **Layer 7 HeliosProxy (PG wire-aware)** | SQL statements, transactions, `SET` / RLS GUCs & WAL LSNs | Verified Transaction Replay, on-the-wire SQL-injection/anomaly inspection, causal WAL-LSN read routing & `0-RTT` RLS multiplexing |
 
-Verified Transaction Replay, `0-RTT` `guc_digest` RLS multiplexing, exact WAL-LSN causal reads, 1-hop sharding, Ed25519-signed OCI WASM plugins, zero-trust auth, GraphQL + governed MCP, and staged **PG 12 EOL** major-version upgrades (live shadow comparator + time-travel traffic replay) ship free under Apache-2.0 — 7 tools in 1 binary, zero-rewrite drop-in in front of RDS, Aurora, Cloud SQL, or self-hosted PostgreSQL, with `< 60 s` rollback. Inspect, fork, and improve every line as open source.
+3. **On-the-wire anomaly & SQL-injection detection → early security visibility at the database edge.** Built-in in-process anomaly detector (Cargo feature `anomaly-detection`, included in `all-features`) runs pattern-based heuristics to **detect and report** SQL-injection patterns, credential-stuffing bursts, rate spikes, and novel queries — defense in depth **alongside a WAF, not a blocking firewall or substitute for a WAF**. Events appear at Admin API `GET /anomalies` and in the embedded Admin Web UI **`Anomalies` panel** (auto-refresh every `5 s`). See [Admin API](docs/admin-api.md) and [Feature Flags](docs/feature-flags.md).
 
-### 3. Verified Performance, Live Ops & Signed WASM Security
+4. **`heliosdb-proxy top` live terminal TUI → SQL Spotlight-style real-time visibility from the terminal without deploying external APM.** Inspect proxy and database vitals across six views (`Topology`, `Cluster/Shards`, `Sessions&Locks`, `SlowSQL`, `Cache`, `Pools&HA`), scrub backward through the **15-minute DVR ring buffer**, and apply live hot tuning (`/api/admin/tune`, 32-step undo ring). See [Fleet & HA](docs/fleet-and-ha.md).
 
-`9,240.15 TPS` co-located 1-hop OLTP, `3,919.78 TPS` multi-shard, `100.0%` standby read offload, `1.31x–1.90x` vs PG 18.4 HA / Citus 13 under strict fsync parity, `~26 MB` binary, live `heliosdb-proxy top` TUI + `/api/admin/tune` hot tuning (32-step undo), offline `heliosdb-proxy check --strict`, zero-drop `SIGUSR2` upgrades, and Ed25519-signed WASM sandbox — see [Proof & Benchmarks](#proof--benchmarks).
+5. **Enterprise proxy features free under Apache 2.0, drop-in, 7 tools in 1 → zero license fees and `< 60 s` rollback.** Verified Transaction Replay, `0-RTT` `guc_digest` RLS multiplexing, exact WAL-LSN causal reads, 1-hop sharding, Ed25519-signed OCI WASM plugins, zero-trust auth, GraphQL + governed MCP, and staged **PG 12 EOL** major-version upgrades (live shadow comparator + time-travel traffic replay) — standalone proxy with zero app rewrites in front of RDS, Aurora, Cloud SQL, or self-hosted PostgreSQL.
+
+6. **Verified performance & zero-drop `SIGUSR2` upgrades → predictable throughput without dropped client sockets.** `9,240.15 TPS` co-located 1-hop OLTP, `3,919.78 TPS` multi-shard, `100.0%` standby read offload, `1.31x–1.90x` vs PG 18.4 HA / Citus 13 under strict fsync parity, a single lightweight Rust binary (a lightweight Layer 7 layer), offline `heliosdb-proxy check --strict`, zero-drop `SIGUSR2` upgrades, and Ed25519-signed WASM sandbox — see [Proof & Benchmarks](#proof--benchmarks).
 
 ---
 
@@ -110,6 +115,8 @@ If HeliosProxy saves you a PgBouncer plus an HAProxy, a ⭐ helps others find it
   - **3,919.78 TPS** multi-shard `pgbench -b tpcb-like -M prepared` (`c=64`, canonical `SHARD REFERENCE` fan-out, `auto_1pc_nano`).
   - **100.0% standby read offload** (`35,295 / 35,295` autocommit point + scatter reads across 3 per-shard standbys verified via `heliosdb_require_ready()`), plus **6,070.35 TPS (`0` failed)** during a live mid-traffic standby kill.
 - **Durability-Parity Arena (`2026-12`, `9` suites, `27` runs, `0` failed txns):** Under strict `fsync` parity (Option A, `c=8..64`), `HeliosProxy 3.3.1` + `HeliosDB-Nano v5.0.0` leads PostgreSQL 18.4 HA and Citus 13 by **`1.31x–1.90x`**. Full methodology, JSON summary, and reproduction scripts live in [docs/benchmarks/](docs/benchmarks/README.md) and [docs/benchmarks/summary.json](docs/benchmarks/summary.json).
+
+> **When PostgreSQL is the bottleneck:** Pair HeliosProxy with [HeliosDB-Nano](https://github.com/HeliosDatabase/HeliosDB-Nano) for up to **8.25× the durable `pgbench` TPC-B throughput of PostgreSQL 18.4 (`c=128`, Commit-Sync ON)**.
 
 ---
 
