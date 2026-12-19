@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0",
+  "project": "heliosdb-proxy",
+  "operator_skills_count": 25,
+  "skills_glob": ".claude/skills/heliosproxy-*/SKILL.md",
+  "verified_pg_wire_engines": 13,
+  "updated_utc": "2026-12-19"
+}
