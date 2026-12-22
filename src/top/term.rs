@@ -56,12 +56,18 @@ const ENTER_SEQ: &[u8] = b"\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?1000h\x1b[?1006h\x1
 #[cfg(unix)]
 mod unix_impl {
     use super::*;
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use rustix::io::{read as fd_read, Errno};
+    use rustix::stdio::{stderr, stdin, stdout};
+    use rustix::termios::{
+        tcgetattr, tcgetwinsize, tcsetattr, OptionalActions, SpecialCodeIndex, Termios,
+    };
     use std::sync::{Mutex, OnceLock};
 
-    static SAVED_TERMIOS: OnceLock<Mutex<Option<libc::termios>>> = OnceLock::new();
+    static SAVED_TERMIOS: OnceLock<Mutex<Option<Termios>>> = OnceLock::new();
     static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 
-    fn saved_slot() -> &'static Mutex<Option<libc::termios>> {
+    fn saved_slot() -> &'static Mutex<Option<Termios>> {
         SAVED_TERMIOS.get_or_init(|| Mutex::new(None))
     }
 
@@ -73,9 +79,7 @@ mod unix_impl {
         }
         if let Ok(mut slot) = saved_slot().lock() {
             if let Some(orig) = slot.take() {
-                unsafe {
-                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &orig);
-                }
+                let _ = tcsetattr(stdin(), OptionalActions::Flush, &orig);
             }
         }
     }
@@ -98,27 +102,22 @@ mod unix_impl {
         /// Enter alternate screen, hide cursor, enable raw mode + SGR mouse tracking.
         pub fn enter() -> std::io::Result<Self> {
             install_panic_restore();
-            let mut orig = unsafe { std::mem::zeroed::<libc::termios>() };
-            if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut orig) } != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+            let in_fd = stdin();
+            let orig = tcgetattr(in_fd).map_err(std::io::Error::from)?;
             if let Ok(mut slot) = saved_slot().lock() {
-                *slot = Some(orig);
+                *slot = Some(orig.clone());
             }
 
             let mut raw = orig;
-            raw.c_iflag &= !(libc::BRKINT | libc::ICRNL | libc::INPCK | libc::ISTRIP | libc::IXON);
-            raw.c_oflag &= !(libc::OPOST);
-            raw.c_cflag |= libc::CS8;
-            raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
-            raw.c_cc[libc::VMIN] = 0;
-            raw.c_cc[libc::VTIME] = 0;
+            raw.make_raw();
+            raw.special_codes[SpecialCodeIndex::VMIN] = 0;
+            raw.special_codes[SpecialCodeIndex::VTIME] = 0;
 
-            if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &raw) } != 0 {
+            if let Err(err) = tcsetattr(in_fd, OptionalActions::Flush, &raw) {
                 if let Ok(mut slot) = saved_slot().lock() {
                     *slot = None;
                 }
-                return Err(std::io::Error::last_os_error());
+                return Err(std::io::Error::from(err));
             }
 
             let mut out = std::io::stdout();
@@ -137,13 +136,11 @@ mod unix_impl {
 
     /// Query current terminal `(cols, rows)` via `TIOCGWINSZ`.
     pub fn query_terminal_size() -> Option<(u16, u16)> {
-        for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO, libc::STDERR_FILENO] {
-            let mut ws = unsafe { std::mem::zeroed::<libc::winsize>() };
-            if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0
-                && ws.ws_col > 0
-                && ws.ws_row > 0
-            {
-                return Some((ws.ws_col, ws.ws_row));
+        for fd in [stdout(), stdin(), stderr()] {
+            if let Ok(ws) = tcgetwinsize(fd) {
+                if ws.ws_col > 0 && ws.ws_row > 0 {
+                    return Some((ws.ws_col, ws.ws_row));
+                }
             }
         }
         None
@@ -158,35 +155,27 @@ mod unix_impl {
             let mut pending: Vec<u8> = Vec::with_capacity(64);
             let mut esc_deadline: Option<std::time::Instant> = None;
             let mut buf = [0u8; 256];
+            let in_fd = stdin();
 
             while !stop.load(Ordering::Relaxed) {
-                let mut pfd = libc::pollfd {
-                    fd: libc::STDIN_FILENO,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let timeout_ms = if esc_deadline.is_some() { 20 } else { 80 };
-                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                    let n = unsafe {
-                        libc::read(
-                            libc::STDIN_FILENO,
-                            buf.as_mut_ptr() as *mut libc::c_void,
-                            buf.len(),
-                        )
-                    };
-                    if n > 0 {
-                        pending.extend_from_slice(&buf[..n as usize]);
-                        esc_deadline = None;
-                    } else if n == 0 {
-                        break;
+                let mut fds = [PollFd::new(&in_fd, PollFlags::IN)];
+                let timeout_ms: u64 = if esc_deadline.is_some() { 20 } else { 80 };
+                let timeout = Timespec::try_from(std::time::Duration::from_millis(timeout_ms)).ok();
+                match poll(&mut fds, timeout.as_ref()) {
+                    Ok(rc) if rc > 0 && fds[0].revents().contains(PollFlags::IN) => {
+                        match fd_read(in_fd, &mut buf[..]) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                pending.extend_from_slice(&buf[..n]);
+                                esc_deadline = None;
+                            }
+                            Err(Errno::INTR) => continue,
+                            Err(_) => break,
+                        }
                     }
-                } else if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
+                    Ok(_) => {}
+                    Err(Errno::INTR) => continue,
+                    Err(_) => break,
                 }
 
                 // Consume complete sequences; pause briefly if a bare 0x1b is buffered.

@@ -2,6 +2,8 @@
 //!
 //! Standalone PostgreSQL wire-protocol proxy binary for PostgreSQL and HeliosDB.
 
+#![forbid(unsafe_code)]
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use heliosdb_proxy::{
     config::ProxyConfig,

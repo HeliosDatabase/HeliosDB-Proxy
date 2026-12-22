@@ -1,0 +1,38 @@
+[package]
+name = "heliosdb-proxy-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+bytes = "1"
+libfuzzer-sys = "0.4"
+uuid = { version = "1", features = ["v4"] }
+heliosdb-proxy = { path = ".." }
+
+[[bin]]
+name = "fuzz_protocol"
+path = "fuzz_targets/fuzz_protocol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sql_sharding"
+path = "fuzz_targets/fuzz_sql_sharding.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_journal_savepoints"
+path = "fuzz_targets/fuzz_journal_savepoints.rs"
+test = false
+doc = false
+bench = false

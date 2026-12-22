@@ -81,6 +81,8 @@
 //! role = "standby"
 //! ```
 
+#![forbid(unsafe_code)]
+
 // ── Core modules (always available) ──────────────────────────────────
 pub mod admin;
 pub mod agent_contract;

@@ -19,6 +19,8 @@
 //! base64 or hex of the 32 raw bytes. A trust root is a directory of `*.pub`
 //! files, one key file, or one hex key — what `[plugins] trust_root` takes.
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 

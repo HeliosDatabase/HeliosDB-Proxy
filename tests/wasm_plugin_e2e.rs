@@ -365,7 +365,6 @@ fn pgvector_router_returns_node_for_top_k_query() {
     assert_eq!(v["target"], "vec-replica-1");
 }
 
-
 #[test]
 fn column_mask_rewrites_query_via_kv_rules() {
     let Some(wasm_path) = find_plugin_wasm("helios_plugin_column_mask") else {
