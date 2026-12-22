@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+mod common_tmp;
+
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1135,7 +1137,7 @@ async fn dst_two_phase_crash_recovery_matrix() {
         ];
 
         for fault in faults {
-            let dir = tempfile::tempdir().expect("temp wal dir");
+            let dir = common_tmp::tempdir();
             let coord = TwoPhaseCoordinator::new(Some(dir.path())).expect("2pc coord");
             // Reset mock state cleanly per fault run
             for (_, _, st) in &shards {
