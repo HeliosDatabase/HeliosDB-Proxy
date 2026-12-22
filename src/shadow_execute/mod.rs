@@ -177,6 +177,33 @@ pub async fn shadow_execute(
     Ok((qr, report))
 }
 
+/// Run [`shadow_execute`] and emit an [`crate::oads::OadsShadowParityEvent`] to `oads`.
+#[cfg(feature = "oads")]
+pub async fn shadow_execute_with_oads(
+    primary: &mut BackendClient,
+    shadow_cfg: &BackendConfig,
+    sql: &str,
+    params: &[ParamValue],
+    budget: ShadowBudget,
+    oads: Option<&crate::oads::OadsRegistry>,
+) -> Result<(QueryResult, ShadowExecuteReport)> {
+    let (qr, report) = shadow_execute(primary, shadow_cfg, sql, params, budget).await?;
+    if let Some(reg) = oads {
+        reg.notify_shadow_parity(&crate::oads::OadsShadowParityEvent {
+            sql: report.sql.clone(),
+            both_succeeded: report.both_succeeded,
+            row_count_match: report.row_count_match,
+            row_hash_match: report.row_hash_match,
+            primary_elapsed_us: report.primary_elapsed_us,
+            shadow_elapsed_us: report.shadow_elapsed_us,
+            budget_exceeded: report.budget_exceeded,
+            primary_error: report.primary_error.clone(),
+            shadow_error: report.shadow_error.clone(),
+        });
+    }
+    Ok((qr, report))
+}
+
 async fn run_shadow(
     cfg: &BackendConfig,
     sql: &str,

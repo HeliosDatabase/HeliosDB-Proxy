@@ -533,6 +533,38 @@ pub struct ProxyConfig {
     /// Default disabled (`ServerState::sharding == None`, zero unsharded overhead).
     #[serde(default)]
     pub sharding: ShardingConfig,
+    /// Open Agent Data Standards (`[oads]`) hook configuration. Parsed on
+    /// every build; active only when compiled with `--features oads`.
+    #[serde(default)]
+    pub oads: OadsConfig,
+}
+
+/// Configuration for the `[oads]` hook seam layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OadsConfig {
+    /// Enable OADS hook evaluation when compiled with `--features oads`.
+    pub enabled: bool,
+    /// Target OADS specification version advertised to clients and hooks.
+    pub spec_version: String,
+    /// Emit `X-OADS-*` / `X-Trust-Envelope` / `X-SpecTX-*` headers on HTTP/MCP responses.
+    pub emit_headers: bool,
+    /// Fail closed when required OADS headers are malformed or fail verification.
+    pub strict_headers: bool,
+    /// Optional explicit allow-list of enabled OADS standards (empty = all registered).
+    pub enabled_standards: Vec<String>,
+}
+
+impl Default for OadsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            spec_version: "0.1".to_string(),
+            emit_headers: true,
+            strict_headers: false,
+            enabled_standards: Vec::new(),
+        }
+    }
 }
 
 /// Partition/hash strategy configured per table or cluster default (`PX-W09`).
@@ -7571,6 +7603,7 @@ impl Default for ProxyConfig {
             tr: TrConfig::default(),
             fleet: FleetConfig::default(),
             sharding: ShardingConfig::default(),
+            oads: OadsConfig::default(),
         }
     }
 }

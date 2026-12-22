@@ -311,6 +311,9 @@ pub struct ClientSession {
     /// `ProxyServer::response_note_start`.
     #[cfg(feature = "query-analytics")]
     pub(super) response_rows: std::sync::atomic::AtomicU64,
+    /// Per-session OADS state (taint watermark, active proposal, lease, trace, schema version).
+    #[cfg(feature = "oads")]
+    pub oads_session: Arc<crate::oads::OadsSessionState>,
 }
 
 /// Pending client-supplied `COPY ... FROM STDIN` buffered for shard splitting (`PX-W09` `S3`).
@@ -665,6 +668,11 @@ impl ClientSession {
             response_error_code: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "query-analytics")]
             response_rows: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "oads")]
+            oads_session: Arc::new(crate::oads::OadsSessionState::new(
+                id.to_string(),
+                client_addr.ip().to_string(),
+            )),
         })
     }
 }

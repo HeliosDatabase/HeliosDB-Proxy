@@ -216,6 +216,13 @@ pub fn manifest(config: &ProxyConfig) -> Vec<Capability> {
             None,
         ),
         c(
+            "oads",
+            cfg!(feature = "oads"),
+            config.oads.enabled,
+            cfg!(feature = "oads"),
+            Some("Open Agent Data Standards (OADS) Phases A/B/C hook seams (SpecTX, TrustTags, DataLease, ContractSQL, SemCacheWire, GhostBranch, AgentWasm, BudgetSQL, CausalTrace, ShadowCut, MeshSync)"),
+        ),
+        c(
             "observability",
             cfg!(feature = "observability"),
             false,
@@ -236,7 +243,7 @@ pub fn manifest(config: &ProxyConfig) -> Vec<Capability> {
 /// config key path whose promise the binary cannot keep.
 pub fn unavailable_enabled(config: &ProxyConfig) -> Vec<&'static str> {
     // (config key path, enabled now, compiled into this build)
-    let checks: [(&'static str, bool, bool); 23] = [
+    let checks: [(&'static str, bool, bool); 24] = [
         (
             "cache.enabled",
             config.cache.enabled,
@@ -352,6 +359,7 @@ pub fn unavailable_enabled(config: &ProxyConfig) -> Vec<&'static str> {
             cfg!(feature = "ldap-auth"),
         ),
         ("observability", false, cfg!(feature = "observability")),
+        ("oads.enabled", config.oads.enabled, cfg!(feature = "oads")),
     ];
     checks
         .iter()
@@ -561,7 +569,7 @@ mod tests {
     #[test]
     fn manifest_exhaustively_matches_expected_wired_truth() {
         let m = manifest(&ProxyConfig::default());
-        assert_eq!(m.len(), 27, "expected 27 capability rows in manifest");
+        assert_eq!(m.len(), 28, "expected 28 capability rows in manifest");
         for cap in &m {
             let expected_wired = match cap.name {
                 "pool-modes" => cfg!(feature = "pool-modes"),
@@ -585,6 +593,7 @@ mod tests {
                 "distribcache" => cfg!(feature = "distribcache"),
                 "mcp-tool-cache" => cfg!(feature = "query-cache"),
                 "mcp" | "mcp-memory" | "http-gateway" | "fleet" | "ha-tr" | "sharding" => true,
+                "oads" => cfg!(feature = "oads"),
                 "observability" => false,
                 other => panic!("unexpected capability in manifest: {other}"),
             };

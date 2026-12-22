@@ -354,9 +354,24 @@ pub struct GatewayPolicy {
     branch_manager: Option<Arc<crate::branch::BranchManager>>,
     /// Live daemon route explainer (`D3` MCP `explain_route` parity with PG-wire).
     route_explainer: Option<Arc<dyn crate::server::explain_helios::RouteExplainer>>,
+    /// Optional OADS Phases A/B/C hook registry (`[oads]` + `ProxyServer::with_oads_registry`).
+    #[cfg(feature = "oads")]
+    oads: Option<Arc<crate::oads::OadsRegistry>>,
 }
 
 impl GatewayPolicy {
+    /// Attach an [`crate::oads::OadsRegistry`] for HTTP `/sql` and MCP gateway hooks.
+    #[cfg(feature = "oads")]
+    pub fn with_oads_registry(mut self, registry: Option<Arc<crate::oads::OadsRegistry>>) -> Self {
+        self.oads = registry;
+        self
+    }
+
+    /// Return the attached [`crate::oads::OadsRegistry`], if any.
+    #[cfg(feature = "oads")]
+    pub fn oads_registry(&self) -> Option<&Arc<crate::oads::OadsRegistry>> {
+        self.oads.as_ref()
+    }
     #[cfg(feature = "rate-limiting")]
     pub fn with_rate_limiter(
         mut self,

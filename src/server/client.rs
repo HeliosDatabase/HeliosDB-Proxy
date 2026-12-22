@@ -1549,6 +1549,11 @@ impl ProxyServer {
             response_error_code: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "query-analytics")]
             response_rows: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "oads")]
+            oads_session: Arc::new(crate::oads::OadsSessionState::new(
+                session_id.to_string(),
+                addr.ip().to_string(),
+            )),
         });
 
         // Register the session, then attach an RAII guard that deregisters it on
@@ -3135,21 +3140,21 @@ impl ProxyServer {
                     Self::sql_prepare_refusal(sql, session, state, config)
                 });
                 let msg = match prepare_refusal {
-                    Some((sqlstate, reason)) => {
+                    Some((sqlstate, ref reason)) => {
                         if tr.ext_dispatched
                             || tr.ext_copy_end.is_some()
                             || session.copy_in_progress.load(Ordering::Relaxed)
                         {
                             Self::refuse_with(
                                 stream,
-                                &Self::create_fatal_response(sqlstate, &reason),
+                                &Self::create_fatal_response(sqlstate, reason),
                                 state.limits.client_write_timeout,
                             )
                             .await;
                             return Ok(());
                         }
                         hook_refusal = Some((
-                            Self::create_error_response(sqlstate, &reason),
+                            Self::create_error_response(sqlstate, reason),
                             msg.payload.first() == Some(&0),
                         ));
                         Message::empty(MessageType::Flush)
@@ -3177,7 +3182,8 @@ impl ProxyServer {
                         #[cfg(any(
                             feature = "wasm-plugins",
                             feature = "multi-tenancy",
-                            feature = "query-rewriting"
+                            feature = "query-rewriting",
+                            feature = "oads"
                         ))]
                         StmtGate::Refuse { sqlstate, reason } => {
                             if tr.ext_dispatched
@@ -3192,7 +3198,7 @@ impl ProxyServer {
                                 Self::refuse_with(
                                     stream,
                                     &Self::create_fatal_response(
-                                        sqlstate,
+                                        sqlstate.as_ref(),
                                         &format!(
                                             "{reason}; the cycle it belongs to is already open on the backend: connection closed"
                                         ),
@@ -3205,7 +3211,7 @@ impl ProxyServer {
                             let unnamed_parse = msg.msg_type == MessageType::Parse
                                 && msg.payload.first() == Some(&0);
                             hook_refusal = Some((
-                                Self::create_error_response(sqlstate, &reason),
+                                Self::create_error_response(sqlstate.as_ref(), &reason),
                                 unnamed_parse,
                             ));
                             Message::empty(MessageType::Flush)
@@ -3361,7 +3367,8 @@ impl ProxyServer {
                         #[cfg(any(
                             feature = "wasm-plugins",
                             feature = "multi-tenancy",
-                            feature = "query-rewriting"
+                            feature = "query-rewriting",
+                            feature = "oads"
                         ))]
                         let unreadable = ext_hooks_on
                             && fcall.is_none()
@@ -3370,7 +3377,8 @@ impl ProxyServer {
                         #[cfg(not(any(
                             feature = "wasm-plugins",
                             feature = "multi-tenancy",
-                            feature = "query-rewriting"
+                            feature = "query-rewriting",
+                            feature = "oads"
                         )))]
                         let unreadable = false;
                         // Statement pooling: a lone `BEGIN` / `START
@@ -3387,10 +3395,157 @@ impl ProxyServer {
                         #[cfg(feature = "anomaly-detection")]
                         Self::record_anomaly_observation(&msg, state, session);
 
+                        // OADS simple-query hook seam (`oads.*` GUCs, SpecTX, TrustTags,
+                        // DataLease, ContractSQL, SemCacheWire, BudgetSQL, CausalTrace, SemanticSQL).
+                        #[cfg(feature = "oads")]
+                        let (msg, query_end, oads_answered) = if fcall.is_none()
+                            && !continues_cycle
+                            && !opens_block
+                            && prepare_refusal.is_none()
+                            && !unreadable
+                        {
+                            if let Some(reg) = state.oads.load_full() {
+                                let rfq_status = session.last_rfq_status.load(Ordering::Relaxed);
+                                let sql_opt = std::str::from_utf8(&msg.payload[..query_end]).ok();
+                                if let Some(sql_str) = sql_opt {
+                                    if let Some(guc) = crate::oads::maybe_handle_oads_guc(
+                                        sql_str,
+                                        &session.oads_session,
+                                    ) {
+                                        let bytes = match guc {
+                                            crate::oads::OadsGucOutcome::Reply(synth) => {
+                                                synth.encode_pg_wire(rfq_status)
+                                            }
+                                            crate::oads::OadsGucOutcome::Refuse(refusal) => {
+                                                refusal.encode_pg_error("ERROR", Some(rfq_status))
+                                            }
+                                        };
+                                        stream.write_all(&bytes).await.map_err(|e| {
+                                            ProxyError::Network(format!("Client write error: {e}"))
+                                        })?;
+                                        state
+                                            .metrics
+                                            .bytes_sent
+                                            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                                        (msg, query_end, true)
+                                    } else if reg.has_query_pipeline() {
+                                        let ctx = session.oads_session.request_context(
+                                            crate::oads::OadsProtocol::PgSimple,
+                                            HashMap::new(),
+                                        );
+                                        let (action, exec) =
+                                            reg.run_pre_query_pipeline(&ctx, sql_str).await;
+                                        match action {
+                                            crate::oads::OadsPreQueryAction::Refuse(refusal) => {
+                                                let bytes = refusal
+                                                    .encode_pg_error("ERROR", Some(rfq_status));
+                                                stream.write_all(&bytes).await.map_err(|e| {
+                                                    ProxyError::Network(format!(
+                                                        "Client write error: {e}"
+                                                    ))
+                                                })?;
+                                                state.metrics.bytes_sent.fetch_add(
+                                                    bytes.len() as u64,
+                                                    Ordering::Relaxed,
+                                                );
+                                                (msg, query_end, true)
+                                            }
+                                            crate::oads::OadsPreQueryAction::Reply(synth) => {
+                                                let bytes = synth.encode_pg_wire(rfq_status);
+                                                stream.write_all(&bytes).await.map_err(|e| {
+                                                    ProxyError::Network(format!(
+                                                        "Client write error: {e}"
+                                                    ))
+                                                })?;
+                                                state.metrics.bytes_sent.fetch_add(
+                                                    bytes.len() as u64,
+                                                    Ordering::Relaxed,
+                                                );
+                                                let outcome = crate::oads::OadsQueryOutcome {
+                                                    sql: exec.effective_sql.clone(),
+                                                    tables: exec.tables.clone(),
+                                                    command_tag: synth.command_tag.clone(),
+                                                    rows: synth.rows.len() as u64,
+                                                    elapsed_us: 0,
+                                                    lsn: state
+                                                        .latest_primary_lsn
+                                                        .load(Ordering::Acquire),
+                                                    error: None,
+                                                };
+                                                let _ = reg
+                                                    .finish_query_pipeline(&ctx, exec, &outcome)
+                                                    .await;
+                                                (msg, query_end, true)
+                                            }
+                                            crate::oads::OadsPreQueryAction::Rewrite(new_sql) => {
+                                                session.oads_session.set_current_statement(
+                                                    exec.effective_sql.clone(),
+                                                    exec.tables.clone(),
+                                                );
+                                                *session.oads_session.active_exec.write() =
+                                                    Some(exec);
+                                                session
+                                                    .tr_replay_tainted
+                                                    .store(true, Ordering::Relaxed);
+                                                let mut payload =
+                                                    BytesMut::with_capacity(new_sql.len() + 1);
+                                                payload.extend_from_slice(new_sql.as_bytes());
+                                                payload.put_u8(0);
+                                                let new_end = new_sql.len();
+                                                (
+                                                    Message::new(MessageType::Query, payload),
+                                                    new_end,
+                                                    false,
+                                                )
+                                            }
+                                            crate::oads::OadsPreQueryAction::RouteBranch(
+                                                branch,
+                                            ) => {
+                                                *session.oads_session.pending_branch.write() =
+                                                    Some(branch);
+                                                session.oads_session.set_current_statement(
+                                                    exec.effective_sql.clone(),
+                                                    exec.tables.clone(),
+                                                );
+                                                *session.oads_session.active_exec.write() =
+                                                    Some(exec);
+                                                (msg, query_end, false)
+                                            }
+                                            crate::oads::OadsPreQueryAction::Forward => {
+                                                if Self::is_write_query(&exec.effective_sql) {
+                                                    reg.invalidate_sem_cache_tables(&exec.tables);
+                                                }
+                                                session.oads_session.set_current_statement(
+                                                    exec.effective_sql.clone(),
+                                                    exec.tables.clone(),
+                                                );
+                                                *session.oads_session.active_exec.write() =
+                                                    Some(exec);
+                                                (msg, query_end, false)
+                                            }
+                                        }
+                                    } else {
+                                        (msg, query_end, false)
+                                    }
+                                } else {
+                                    (msg, query_end, false)
+                                }
+                            } else {
+                                (msg, query_end, false)
+                            }
+                        } else {
+                            (msg, query_end, false)
+                        };
+                        #[cfg(not(feature = "oads"))]
+                        let oads_answered = false;
+
                         // Plugin pre-query hook — may rewrite the SQL, block,
                         // or return a cached response.
-                        let (msg, action, rewritten) =
-                            Self::apply_pre_query_hook(msg, state, session);
+                        let (msg, action, rewritten) = if oads_answered {
+                            (msg, PreQueryAction::Forward, false)
+                        } else {
+                            Self::apply_pre_query_hook(msg, state, session)
+                        };
                         let query_end = if rewritten {
                             msg.payload.len() - 1
                         } else {
@@ -3423,7 +3578,9 @@ impl ProxyServer {
                         // An unreadable statement's refusal, a plugin's Block,
                         // or its cached result, answers the query before any
                         // backend.
-                        let answered = if opens_block {
+                        let answered = if oads_answered {
+                            true
+                        } else if opens_block {
                             let sent = Self::write_statement_refusal(
                                 stream,
                                 session,
@@ -3443,7 +3600,8 @@ impl ProxyServer {
                             #[cfg(any(
                                 feature = "wasm-plugins",
                                 feature = "multi-tenancy",
-                                feature = "query-rewriting"
+                                feature = "query-rewriting",
+                                feature = "oads"
                             ))]
                             {
                                 let sent = Self::write_statement_refusal(
@@ -4704,6 +4862,74 @@ impl ProxyServer {
                                     && pm.has_hook(HookType::PostQuery)
                             })
                             .map(|pm| (pm, std::time::Instant::now()));
+                        #[cfg(feature = "oads")]
+                        let mut oads_reply = if wait_ready
+                            && !continues_cycle
+                            && !copy_in
+                            && !skip_forward
+                            && !ends_refused
+                            && hook_refusal.is_none()
+                            && plugin_reply.is_none()
+                        {
+                            ext_hooks
+                                .take_oads_reply()
+                                .map(|(parsed_stmt_name, synth)| {
+                                    let mut has_parse = held_unnamed.is_some();
+                                    let mut has_describe_stmt = false;
+                                    let mut has_bind = false;
+                                    let mut has_describe_portal = false;
+                                    let mut has_execute = false;
+                                    let mut at = 0usize;
+                                    while at + 5 <= batch.len() {
+                                        let msg_type = batch[at];
+                                        let len = u32::from_be_bytes([
+                                            batch[at + 1],
+                                            batch[at + 2],
+                                            batch[at + 3],
+                                            batch[at + 4],
+                                        ])
+                                            as usize;
+                                        match msg_type {
+                                            b'P' => has_parse = true,
+                                            b'B' => has_bind = true,
+                                            b'E' => has_execute = true,
+                                            b'D' => match batch.get(at + 5) {
+                                                Some(b'S') => has_describe_stmt = true,
+                                                Some(b'P') => has_describe_portal = true,
+                                                _ => {}
+                                            },
+                                            _ => {}
+                                        }
+                                        let Some(next) =
+                                            at.checked_add(1).and_then(|v| v.checked_add(len))
+                                        else {
+                                            break;
+                                        };
+                                        at = next;
+                                    }
+                                    if !has_bind && !has_execute {
+                                        ext_hooks.stash_oads_prepared_reply(
+                                            parsed_stmt_name.unwrap_or_default(),
+                                            synth.clone(),
+                                        );
+                                    }
+                                    (
+                                        synth.encode_pg_extended_reply(
+                                            has_parse,
+                                            has_describe_stmt,
+                                            has_bind,
+                                            has_describe_portal,
+                                            has_execute,
+                                            status_before,
+                                        ),
+                                        has_parse,
+                                    )
+                                })
+                        } else {
+                            None
+                        };
+                        #[cfg(not(feature = "oads"))]
+                        let mut oads_reply: Option<(Vec<u8>, bool)> = None;
                         // [switchover] hold gate (W05-1), as for a simple
                         // Query: a new cycle that may write waits here, before
                         // the re-home check and the routing.
@@ -4712,6 +4938,7 @@ impl ProxyServer {
                             && hook_refusal.is_none()
                             && !ends_refused
                             && plugin_reply.is_none()
+                            && oads_reply.is_none()
                             && !continues_cycle
                             && !copy_in
                         {
@@ -4783,6 +5010,19 @@ impl ProxyServer {
                                 session_unnamed_parse = Some(parse.clone());
                                 plugin_unnamed = Some(parse);
                             }
+                            (None, reply.len() as u64)
+                        } else if let Some((reply, _included_parse)) = oads_reply.take() {
+                            // Answered synthetically by an OADS hook.
+                            stream.write_all(&reply).await.map_err(|e| {
+                                ProxyError::Network(format!("Client write error: {}", e))
+                            })?;
+                            Self::orphan_unnamed(
+                                conns,
+                                UnnamedStale {
+                                    statement: false,
+                                    portal: true,
+                                },
+                            );
                             (None, reply.len() as u64)
                         } else {
                             let mut fault: Option<BackendFault> = None;

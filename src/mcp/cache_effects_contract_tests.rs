@@ -85,6 +85,10 @@ async fn cache_effects_contract_mcp_run_tool_checks_vouch_after_manual_injection
             min_lsn: None,
             cache: Some(&cache),
             memory: None,
+            #[cfg(feature = "oads")]
+            oads_ctx: None,
+            #[cfg(feature = "oads")]
+            oads_out_headers: parking_lot::Mutex::new(Vec::new()),
         };
         let (result, meta) = McpServer::run_tool(
             &cfg,
@@ -126,6 +130,10 @@ async fn cache_effects_contract_mcp_advertisement_checks_vouch_after_manual_inje
             min_lsn: None,
             cache: Some(&cache),
             memory: None,
+            #[cfg(feature = "oads")]
+            oads_ctx: None,
+            #[cfg(feature = "oads")]
+            oads_out_headers: parking_lot::Mutex::new(Vec::new()),
         };
         let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string();
         let result = McpServer::dispatch_with(
@@ -252,6 +260,10 @@ async fn cache_effects_contract_mcp_default_fresh_never_consults_or_refills() {
         min_lsn: None,
         cache: Some(&cache),
         memory: None,
+        #[cfg(feature = "oads")]
+        oads_ctx: None,
+        #[cfg(feature = "oads")]
+        oads_out_headers: parking_lot::Mutex::new(Vec::new()),
     };
     let (result, metadata) = McpServer::run_tool(
         &cfg,

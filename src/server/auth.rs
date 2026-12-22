@@ -476,10 +476,73 @@ impl ProxyServer {
             return Ok((None, String::new()));
         }
 
-        #[cfg(feature = "auth-proxy")]
+        #[cfg(any(feature = "auth-proxy", feature = "oads"))]
         let mut base_params = params.clone();
-        #[cfg(not(feature = "auth-proxy"))]
+        #[cfg(not(any(feature = "auth-proxy", feature = "oads")))]
         let base_params = params.clone();
+        #[cfg(feature = "oads")]
+        {
+            let mut oads_params = HashMap::new();
+            base_params.retain(|k, v| {
+                if k.starts_with("oads.") {
+                    oads_params.insert(k.clone(), v.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            *session.oads_session.user.write() = user.to_string();
+            *session.oads_session.database.write() = database.to_string();
+            if let Some(sv) = oads_params.get("oads.schema_version") {
+                *session.oads_session.schema_version.write() = Some(sv.clone());
+            }
+            if let Some(tp) = oads_params.get("oads.traceparent") {
+                *session.oads_session.traceparent.write() = Some(tp.clone());
+            }
+            if let Some(role) = oads_params.get("oads.actor_role") {
+                *session.oads_session.actor_role.write() = Some(role.clone());
+            }
+            if let Some(model) = oads_params.get("oads.model_id") {
+                *session.oads_session.model_id.write() = Some(model.clone());
+            }
+            if let Some(raw_mask) = oads_params.get("oads.trust_mask") {
+                if let Some(hex) = raw_mask
+                    .strip_prefix("0x")
+                    .or_else(|| raw_mask.strip_prefix("0X"))
+                {
+                    if let Ok(m) = u16::from_str_radix(hex, 16) {
+                        session.oads_session.join_taint_mask(m);
+                    }
+                } else if let Ok(m) = raw_mask.parse::<u16>() {
+                    session.oads_session.join_taint_mask(m);
+                }
+            }
+            if let Some(reg) = state.oads.load_full() {
+                if reg.has_startup_hooks() {
+                    let startup_ctx = crate::oads::OadsStartupContext {
+                        session_id: oads_params
+                            .get("oads.session_id")
+                            .cloned()
+                            .unwrap_or_else(|| session.session_id_str.clone()),
+                        user: user.to_string(),
+                        database: database.to_string(),
+                        client_ip: session.client_ip_str.clone(),
+                        oads_params,
+                    };
+                    match reg.run_startup(&startup_ctx).await {
+                        crate::oads::OadsStartupAction::Allow(attrs) => {
+                            session.oads_session.apply_startup_attributes(attrs);
+                        }
+                        crate::oads::OadsStartupAction::Deny(refusal) => {
+                            let err = refusal.encode_pg_error("FATAL", None);
+                            *error_response_started = true;
+                            let _ = client_stream.write_all(&err).await;
+                            return Ok((None, String::new()));
+                        }
+                    }
+                }
+            }
+        }
         let mut role_credential: Option<String> = None;
         let mut proxy_auth = false;
         #[cfg(feature = "auth-proxy")]

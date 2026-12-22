@@ -50,14 +50,16 @@ use super::*;
 #[cfg(any(
     feature = "wasm-plugins",
     feature = "multi-tenancy",
-    feature = "query-rewriting"
+    feature = "query-rewriting",
+    feature = "oads"
 ))]
 pub(super) const UNREADABLE_SQLSTATE: &str = "22021";
 /// The message of that refusal.
 #[cfg(any(
     feature = "wasm-plugins",
     feature = "multi-tenancy",
-    feature = "query-rewriting"
+    feature = "query-rewriting",
+    feature = "oads"
 ))]
 pub(super) const UNREADABLE_STATEMENT: &str =
     "statement text is not valid UTF-8: this proxy applies statement hooks (plugins, query \
@@ -76,14 +78,15 @@ pub(super) enum StmtGate {
     Rewrite(String),
     /// Refuse the cycle with this ErrorResponse: nothing of it that the
     /// proxy still holds reaches a backend. A plugin, the tenant row filter,
-    /// or any active hook for a statement it cannot read refuses.
+    /// OADS hook, or any active hook for a statement it cannot read refuses.
     #[cfg(any(
         feature = "wasm-plugins",
         feature = "multi-tenancy",
-        feature = "query-rewriting"
+        feature = "query-rewriting",
+        feature = "oads"
     ))]
     Refuse {
-        sqlstate: &'static str,
+        sqlstate: std::borrow::Cow<'static, str>,
         reason: String,
     },
 }
@@ -301,6 +304,17 @@ pub(super) struct ExtHooks {
     /// [`ProxyServer::plugin_cycle_reply`] may answer the cycle with.
     #[cfg(feature = "wasm-plugins")]
     cached: Option<Vec<u8>>,
+    /// Synthetic reply produced by an OADS hook during `Parse` (carrying the
+    /// prepared statement name) or `Bind` (`None`).
+    #[cfg(feature = "oads")]
+    oads_reply: Option<(Option<String>, crate::oads::wire::OadsSyntheticResult)>,
+    /// Synthetic OADS replies stashed at prepare-only `Parse` cycles, consumed
+    /// by the subsequent `Bind` + `Execute` cycle without re-running `pre_query`.
+    #[cfg(feature = "oads")]
+    oads_prepared_replies: HashMap<String, crate::oads::wire::OadsSyntheticResult>,
+    /// Client SQL of the unnamed statement last Parsed, for OADS `Bind` checks.
+    #[cfg(feature = "oads")]
+    oads_unnamed_sql: Option<String>,
 }
 
 impl ExtHooks {
@@ -318,7 +332,32 @@ impl ExtHooks {
             originals_undo: Vec::new(),
             #[cfg(feature = "wasm-plugins")]
             cached: None,
+            #[cfg(feature = "oads")]
+            oads_reply: None,
+            #[cfg(feature = "oads")]
+            oads_prepared_replies: HashMap::new(),
+            #[cfg(feature = "oads")]
+            oads_unnamed_sql: None,
         }
+    }
+
+    /// Take any synthetic OADS reply captured for the open cycle.
+    #[cfg(feature = "oads")]
+    pub(super) fn take_oads_reply(
+        &mut self,
+    ) -> Option<(Option<String>, crate::oads::wire::OadsSyntheticResult)> {
+        self.oads_reply.take()
+    }
+
+    /// Stash a synthetic OADS reply from a prepare-only `Parse` cycle for its
+    /// following `Bind` + `Execute` cycle.
+    #[cfg(feature = "oads")]
+    pub(super) fn stash_oads_prepared_reply(
+        &mut self,
+        stmt_name: String,
+        synth: crate::oads::wire::OadsSyntheticResult,
+    ) {
+        self.oads_prepared_replies.insert(stmt_name, synth);
     }
 
     /// The pre-query plugin's cached result for the open cycle's statement.
@@ -341,6 +380,10 @@ impl ExtHooks {
         {
             self.cached = None;
         }
+        #[cfg(feature = "oads")]
+        {
+            self.oads_reply = None;
+        }
     }
 
     /// The named statement `name` was deallocated.
@@ -348,6 +391,10 @@ impl ExtHooks {
         #[cfg(feature = "wasm-plugins")]
         if !self.originals.is_empty() {
             self.originals.remove(name);
+        }
+        #[cfg(feature = "oads")]
+        {
+            self.oads_prepared_replies.remove(name);
         }
         let _ = name;
     }
@@ -358,6 +405,10 @@ impl ExtHooks {
         #[cfg(feature = "wasm-plugins")]
         {
             self.unnamed = None;
+        }
+        #[cfg(feature = "oads")]
+        {
+            self.oads_unnamed_sql = None;
         }
     }
 
@@ -413,10 +464,107 @@ impl ExtHooks {
                 #[cfg(any(
                     feature = "wasm-plugins",
                     feature = "multi-tenancy",
-                    feature = "query-rewriting"
+                    feature = "query-rewriting",
+                    feature = "oads"
                 ))]
                 if matches!(verdict.gate, StmtGate::Refuse { .. }) {
                     return verdict.gate;
+                }
+                #[cfg(feature = "oads")]
+                if let Some(reg) = state.oads.load_full() {
+                    if reg.has_query_pipeline() {
+                        let effective_sql = match &verdict.gate {
+                            StmtGate::Rewrite(s) => s.as_str(),
+                            _ => sql,
+                        };
+                        if let Some(guc) =
+                            crate::oads::maybe_handle_oads_guc(effective_sql, &session.oads_session)
+                        {
+                            match guc {
+                                crate::oads::OadsGucOutcome::Reply(synth) => {
+                                    self.oads_reply = Some((
+                                        Some(String::from_utf8_lossy(name).into_owned()),
+                                        synth,
+                                    ));
+                                    if name.is_empty() {
+                                        self.parsed_unnamed = true;
+                                        self.oads_unnamed_sql = Some(sql.to_string());
+                                    }
+                                    return StmtGate::Pass;
+                                }
+                                crate::oads::OadsGucOutcome::Refuse(refusal) => {
+                                    return StmtGate::Refuse {
+                                        sqlstate: std::borrow::Cow::Owned(refusal.sqlstate),
+                                        reason: refusal.message,
+                                    };
+                                }
+                            }
+                        }
+                        let ctx = session
+                            .oads_session
+                            .request_context(crate::oads::OadsProtocol::PgExtended, HashMap::new());
+                        let (action, exec) = reg.run_pre_query_pipeline(&ctx, effective_sql).await;
+                        match action {
+                            crate::oads::OadsPreQueryAction::Refuse(refusal) => {
+                                return StmtGate::Refuse {
+                                    sqlstate: std::borrow::Cow::Owned(refusal.sqlstate),
+                                    reason: refusal.message,
+                                };
+                            }
+                            crate::oads::OadsPreQueryAction::Reply(synth) => {
+                                self.oads_reply =
+                                    Some((Some(String::from_utf8_lossy(name).into_owned()), synth));
+                                if name.is_empty() {
+                                    self.parsed_unnamed = true;
+                                    self.oads_unnamed_sql = Some(sql.to_string());
+                                }
+                                let outcome = crate::oads::OadsQueryOutcome {
+                                    sql: exec.effective_sql.clone(),
+                                    tables: exec.tables.clone(),
+                                    command_tag: String::new(),
+                                    rows: 0,
+                                    elapsed_us: 0,
+                                    lsn: state.latest_primary_lsn.load(Ordering::Acquire),
+                                    error: None,
+                                };
+                                let _ = reg.finish_query_pipeline(&ctx, exec, &outcome).await;
+                                return StmtGate::Pass;
+                            }
+                            crate::oads::OadsPreQueryAction::Rewrite(new_sql) => {
+                                *session.oads_session.current_stmt_name.write() =
+                                    Some(String::from_utf8_lossy(name).into_owned());
+                                session.oads_session.set_current_statement(
+                                    exec.effective_sql.clone(),
+                                    exec.tables.clone(),
+                                );
+                                *session.oads_session.active_exec.write() = Some(exec);
+                                session.tr_replay_tainted.store(true, Ordering::Relaxed);
+                                verdict.gate = StmtGate::Rewrite(new_sql);
+                            }
+                            crate::oads::OadsPreQueryAction::RouteBranch(branch) => {
+                                *session.oads_session.current_stmt_name.write() =
+                                    Some(String::from_utf8_lossy(name).into_owned());
+                                *session.oads_session.pending_branch.write() = Some(branch);
+                                session.oads_session.set_current_statement(
+                                    exec.effective_sql.clone(),
+                                    exec.tables.clone(),
+                                );
+                                *session.oads_session.active_exec.write() = Some(exec);
+                            }
+                            crate::oads::OadsPreQueryAction::Forward => {
+                                if ProxyServer::is_write_query(&exec.effective_sql) {
+                                    reg.invalidate_sem_cache_tables(&exec.tables);
+                                }
+                                *session.oads_session.current_stmt_name.write() =
+                                    Some(String::from_utf8_lossy(name).into_owned());
+                                session.oads_session.set_current_statement(
+                                    exec.effective_sql.clone(),
+                                    exec.tables.clone(),
+                                );
+                                *session.oads_session.active_exec.write() = Some(exec);
+                            }
+                        }
+                    }
                 }
                 // Every statement of the cycle has its say in where the cycle
                 // runs, not only the first one.
@@ -429,6 +577,10 @@ impl ExtHooks {
                 let _ = route;
                 if name.is_empty() {
                     self.parsed_unnamed = true;
+                    #[cfg(feature = "oads")]
+                    {
+                        self.oads_unnamed_sql = Some(sql.to_string());
+                    }
                 }
                 #[cfg(feature = "wasm-plugins")]
                 {
@@ -437,43 +589,125 @@ impl ExtHooks {
                 }
                 verdict.gate
             }
-            #[cfg(feature = "wasm-plugins")]
+            #[cfg(any(feature = "wasm-plugins", feature = "oads"))]
             MessageType::Bind if ProxyServer::execution_hooks_on(state) => {
-                let texts = match ProxyServer::bind_stmt_ref(&msg.payload) {
-                    // Parsed in this cycle: its hooks ran at the Parse.
-                    Some(name) if defines.iter().any(|d| d == name) => return StmtGate::Pass,
-                    Some(name) => {
-                        // No statement of that name: the backend answers 26000.
-                        let Some(parse) = registry.get(name) else {
-                            return StmtGate::Pass;
+                #[cfg(feature = "oads")]
+                if let Some(reg) = state.oads.load_full() {
+                    if reg.has_query_pipeline() {
+                        let stmt_ref = ProxyServer::bind_stmt_ref(&msg.payload);
+                        *session.oads_session.current_stmt_name.write() =
+                            Some(stmt_ref.unwrap_or("").to_string());
+                        let same_cycle = match stmt_ref {
+                            Some(name) => defines.iter().any(|d| d == name),
+                            None => self.parsed_unnamed,
                         };
-                        let Some(registered) = ProxyServer::parse_msg_sql(parse) else {
-                            return ProxyServer::unreadable_statement(state);
+                        if !same_cycle {
+                            let key = stmt_ref.unwrap_or("");
+                            if let Some(synth) = self.oads_prepared_replies.remove(key) {
+                                self.oads_reply = Some((None, synth));
+                                return StmtGate::Pass;
+                            }
+                        }
+                        let bound_sql = match stmt_ref {
+                            Some(name) if defines.iter().any(|d| d == name) => None,
+                            Some(name) => registry
+                                .get(name)
+                                .and_then(|p| ProxyServer::parse_msg_sql(p))
+                                .map(str::to_string),
+                            None if self.parsed_unnamed => None,
+                            None => self.oads_unnamed_sql.clone(),
                         };
-                        match self.originals.get(name) {
-                            Some((text, texts)) if &**text == registered => ExecTexts::of(texts),
-                            _ => ExecTexts::same(registered),
+                        if let Some(sql) = bound_sql {
+                            let ctx = session.oads_session.request_context(
+                                crate::oads::OadsProtocol::PgExtended,
+                                HashMap::new(),
+                            );
+                            let (action, exec) = reg.run_pre_query_pipeline(&ctx, &sql).await;
+                            match action {
+                                crate::oads::OadsPreQueryAction::Refuse(refusal) => {
+                                    return StmtGate::Refuse {
+                                        sqlstate: std::borrow::Cow::Owned(refusal.sqlstate),
+                                        reason: refusal.message,
+                                    };
+                                }
+                                crate::oads::OadsPreQueryAction::Reply(synth) => {
+                                    self.oads_reply = Some((None, synth));
+                                    let outcome = crate::oads::OadsQueryOutcome {
+                                        sql: exec.effective_sql.clone(),
+                                        tables: exec.tables.clone(),
+                                        command_tag: String::new(),
+                                        rows: 0,
+                                        elapsed_us: 0,
+                                        lsn: state.latest_primary_lsn.load(Ordering::Acquire),
+                                        error: None,
+                                    };
+                                    let _ = reg.finish_query_pipeline(&ctx, exec, &outcome).await;
+                                    return StmtGate::Pass;
+                                }
+                                crate::oads::OadsPreQueryAction::RouteBranch(branch) => {
+                                    *session.oads_session.pending_branch.write() = Some(branch);
+                                    session.oads_session.set_current_statement(
+                                        exec.effective_sql.clone(),
+                                        exec.tables.clone(),
+                                    );
+                                    *session.oads_session.active_exec.write() = Some(exec);
+                                }
+                                _ => {
+                                    if ProxyServer::is_write_query(&exec.effective_sql) {
+                                        reg.invalidate_sem_cache_tables(&exec.tables);
+                                    }
+                                    session.oads_session.set_current_statement(
+                                        exec.effective_sql.clone(),
+                                        exec.tables.clone(),
+                                    );
+                                    *session.oads_session.active_exec.write() = Some(exec);
+                                }
+                            }
                         }
                     }
-                    None if self.parsed_unnamed => return StmtGate::Pass,
-                    None => match &self.unnamed {
-                        Some(texts) => ExecTexts::of(texts),
-                        // Nothing Parsed: the backend answers the Bind.
-                        None => return StmtGate::Pass,
-                    },
-                };
-                match ProxyServer::gate_execution(&texts, session, state) {
-                    // The route plugin's answer for this execution routes the
-                    // cycle with the others'.
-                    Ok((route, cached)) => {
-                        self.cached = cached;
-                        match self.combine_route(route) {
-                            Ok(()) => StmtGate::Pass,
-                            Err(conflict) => conflict,
-                        }
-                    }
-                    Err(refusal) => refusal,
                 }
+                #[cfg(feature = "wasm-plugins")]
+                {
+                    let texts = match ProxyServer::bind_stmt_ref(&msg.payload) {
+                        // Parsed in this cycle: its hooks ran at the Parse.
+                        Some(name) if defines.iter().any(|d| d == name) => return StmtGate::Pass,
+                        Some(name) => {
+                            // No statement of that name: the backend answers 26000.
+                            let Some(parse) = registry.get(name) else {
+                                return StmtGate::Pass;
+                            };
+                            let Some(registered) = ProxyServer::parse_msg_sql(parse) else {
+                                return ProxyServer::unreadable_statement(state);
+                            };
+                            match self.originals.get(name) {
+                                Some((text, texts)) if &**text == registered => {
+                                    ExecTexts::of(texts)
+                                }
+                                _ => ExecTexts::same(registered),
+                            }
+                        }
+                        None if self.parsed_unnamed => return StmtGate::Pass,
+                        None => match &self.unnamed {
+                            Some(texts) => ExecTexts::of(texts),
+                            // Nothing Parsed: the backend answers the Bind.
+                            None => return StmtGate::Pass,
+                        },
+                    };
+                    match ProxyServer::gate_execution(&texts, session, state) {
+                        // The route plugin's answer for this execution routes the
+                        // cycle with the others'.
+                        Ok((route, cached)) => {
+                            self.cached = cached;
+                            match self.combine_route(route) {
+                                Ok(()) => StmtGate::Pass,
+                                Err(conflict) => conflict,
+                            }
+                        }
+                        Err(refusal) => refusal,
+                    }
+                }
+                #[cfg(not(feature = "wasm-plugins"))]
+                StmtGate::Pass
             }
             _ => {
                 let _ = (defines, registry);
@@ -512,7 +746,7 @@ impl ExtHooks {
                     "route plugin sent statements of one extended cycle to different targets"
                 );
                 return Err(StmtGate::Refuse {
-                    sqlstate: "42000",
+                    sqlstate: std::borrow::Cow::Borrowed("42000"),
                     reason: format!(
                         "Query blocked by route plugin: the statements of one extended-protocol \
                          cycle were routed to different targets ({current:?}, then {next:?}); \
@@ -592,21 +826,35 @@ impl ProxyServer {
         let on = on || state.rewriter.is_some();
         #[cfg(feature = "multi-tenancy")]
         let on = on || state.tenant_manager.is_some();
+        #[cfg(feature = "oads")]
+        let on = on || state.oads.load().is_some();
         let _ = state;
         on
     }
 
-    /// Whether a plugin hook that decides per execution (pre-query, route)
+    /// Whether a plugin or OADS hook that decides per execution (pre-query, route)
     /// is loaded now.
     #[cfg(any(
         feature = "wasm-plugins",
         feature = "multi-tenancy",
-        feature = "query-rewriting"
+        feature = "query-rewriting",
+        feature = "oads"
     ))]
     fn execution_hooks_on(state: &ServerState) -> bool {
         #[cfg(feature = "wasm-plugins")]
         if let Some(pm) = state.plugin_manager.as_ref() {
-            return pm.has_hook(HookType::PreQuery) || pm.has_hook(HookType::Route);
+            if pm.has_hook(HookType::PreQuery) || pm.has_hook(HookType::Route) {
+                return true;
+            }
+        }
+        #[cfg(feature = "oads")]
+        if state
+            .oads
+            .load()
+            .as_ref()
+            .is_some_and(|r| r.has_query_pipeline())
+        {
+            return true;
         }
         let _ = state;
         false
@@ -618,7 +866,8 @@ impl ProxyServer {
     #[cfg(any(
         feature = "wasm-plugins",
         feature = "multi-tenancy",
-        feature = "query-rewriting"
+        feature = "query-rewriting",
+        feature = "oads"
     ))]
     pub(super) fn statement_hooks_active(state: &ServerState) -> bool {
         #[cfg(feature = "query-rewriting")]
@@ -638,12 +887,13 @@ impl ProxyServer {
         #[cfg(any(
             feature = "wasm-plugins",
             feature = "multi-tenancy",
-            feature = "query-rewriting"
+            feature = "query-rewriting",
+            feature = "oads"
         ))]
         if Self::statement_hooks_active(state) {
             tracing::info!("statement text is not UTF-8 while statement hooks are active; refused");
             return StmtGate::Refuse {
-                sqlstate: UNREADABLE_SQLSTATE,
+                sqlstate: std::borrow::Cow::Borrowed(UNREADABLE_SQLSTATE),
                 reason: UNREADABLE_STATEMENT.to_string(),
             };
         }
@@ -740,7 +990,9 @@ impl ProxyServer {
                         tracing::info!(target: "helios::tenant", reason = %reason, "tenant statement refused");
                         return ParseVerdict {
                             gate: StmtGate::Refuse {
-                                sqlstate: crate::multi_tenancy::transformer::REFUSAL_SQLSTATE,
+                                sqlstate: std::borrow::Cow::Borrowed(
+                                    crate::multi_tenancy::transformer::REFUSAL_SQLSTATE,
+                                ),
                                 reason: reason.into_owned(),
                             },
                             route: RouteOverride::None,
@@ -1007,7 +1259,7 @@ impl ProxyServer {
              execution refused"
         );
         StmtGate::Refuse {
-            sqlstate: REPREPARE_SQLSTATE,
+            sqlstate: std::borrow::Cow::Borrowed(REPREPARE_SQLSTATE),
             reason: "prepared statement must be prepared again: a plugin now rewrites it \
                      differently than when it was prepared"
                 .to_string(),
@@ -1019,7 +1271,7 @@ impl ProxyServer {
     fn plugin_refusal(by: &str, reason: &str) -> StmtGate {
         tracing::info!(reason = %reason, "{by} blocked an extended-protocol statement");
         StmtGate::Refuse {
-            sqlstate: "42000",
+            sqlstate: std::borrow::Cow::Borrowed("42000"),
             reason: format!("Query blocked by {by}: {reason}"),
         }
     }

@@ -108,6 +108,11 @@ anomaly-detection = []
 # wins TTL coherence, pull-on-miss + invalidation push.
 edge-proxy = ["dep:lru"]
 
+# Open Agent Data Standards (OADS) Phases A/B/C hook seams (SpecTX, TrustTags,
+# DataLease, ContractSQL, SemCacheWire, GhostBranch, AgentWASM, BudgetSQL,
+# CausalTrace, ShadowCut, MeshSync, SemanticSQL). Self-contained, zero new deps.
+oads = []
+
 # ── Observability ────────────────────────────────────────────────────
 
 # Reserved no-op. `/metrics` and `/metrics/prometheus` are always served by the

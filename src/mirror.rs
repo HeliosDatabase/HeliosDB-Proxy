@@ -88,9 +88,17 @@ pub struct MirrorHandle {
     writes_only: bool,
     target: String,
     pub metrics: Arc<MirrorMetrics>,
+    #[cfg(feature = "oads")]
+    oads: Arc<arc_swap::ArcSwapOption<crate::oads::OadsRegistry>>,
 }
 
 impl MirrorHandle {
+    /// Attach or clear the OADS registry notified on mirrored write apply/error.
+    #[cfg(feature = "oads")]
+    pub fn set_oads_registry(&self, registry: Option<Arc<crate::oads::OadsRegistry>>) {
+        self.oads.store(registry);
+    }
+
     /// A snapshot of migration status for the admin API.
     pub fn status(&self) -> MigrationStatus {
         status(&self.target, self.writes_only, &self.metrics)
@@ -134,13 +142,20 @@ impl MirrorHandle {
 pub fn spawn(config: MirrorConfig) -> MirrorHandle {
     let (tx, rx) = mpsc::channel::<String>(config.queue_size.max(1));
     let metrics = Arc::new(MirrorMetrics::default());
+    #[cfg(feature = "oads")]
+    let oads = Arc::new(arc_swap::ArcSwapOption::empty());
     let handle = MirrorHandle {
         tx,
         sample_rate: config.sample_rate.clamp(0.0, 1.0),
         writes_only: config.writes_only,
         target: format!("{}:{}", config.backend_host, config.backend_port),
         metrics: metrics.clone(),
+        #[cfg(feature = "oads")]
+        oads: oads.clone(),
     };
+    #[cfg(feature = "oads")]
+    tokio::spawn(worker(config, rx, metrics, oads));
+    #[cfg(not(feature = "oads"))]
     tokio::spawn(worker(config, rx, metrics));
     handle
 }
@@ -391,7 +406,12 @@ pub async fn snapshot_tables(
     Ok(report)
 }
 
-async fn worker(config: MirrorConfig, mut rx: mpsc::Receiver<String>, metrics: Arc<MirrorMetrics>) {
+async fn worker(
+    config: MirrorConfig,
+    mut rx: mpsc::Receiver<String>,
+    metrics: Arc<MirrorMetrics>,
+    #[cfg(feature = "oads")] oads: Arc<arc_swap::ArcSwapOption<crate::oads::OadsRegistry>>,
+) {
     let bcfg = BackendConfig {
         host: config.backend_host.clone(),
         port: config.backend_port,
@@ -423,6 +443,15 @@ async fn worker(config: MirrorConfig, mut rx: mpsc::Receiver<String>, metrics: A
         let c = client.as_mut().unwrap();
         if let Err(e) = c.simple_query(&sql).await {
             metrics.errors.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "oads")]
+            if let Some(reg) = oads.load_full() {
+                reg.notify_mesh_event(&crate::oads::OadsMeshEvent {
+                    target: bcfg.address(),
+                    sql: sql.clone(),
+                    applied: false,
+                    error: Some(e.to_string()),
+                });
+            }
             tracing::debug!(error = %e, "mirror apply failed; will reconnect");
             // Drop the connection so the next statement reconnects.
             if let Some(c) = client.take() {
@@ -430,6 +459,15 @@ async fn worker(config: MirrorConfig, mut rx: mpsc::Receiver<String>, metrics: A
             }
         } else {
             metrics.mirrored.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "oads")]
+            if let Some(reg) = oads.load_full() {
+                reg.notify_mesh_event(&crate::oads::OadsMeshEvent {
+                    target: bcfg.address(),
+                    sql: sql.clone(),
+                    applied: true,
+                    error: None,
+                });
+            }
         }
         metrics.progress.notify_waiters();
     }

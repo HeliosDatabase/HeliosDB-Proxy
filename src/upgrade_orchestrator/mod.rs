@@ -176,6 +176,9 @@ pub struct UpgradeOrchestrator {
     /// Backend-connection template. Host/port swapped to source /
     /// target at each step.
     backend_template: BackendConfig,
+    /// Optional OADS `ShadowCut` approval gate invoked before Stage 4 cutover.
+    #[cfg(feature = "oads")]
+    oads: RwLock<Option<Arc<crate::oads::OadsRegistry>>>,
 }
 
 impl UpgradeOrchestrator {
@@ -184,7 +187,15 @@ impl UpgradeOrchestrator {
             jobs: Arc::new(RwLock::new(HashMap::new())),
             switchover,
             backend_template,
+            #[cfg(feature = "oads")]
+            oads: RwLock::new(None),
         }
+    }
+
+    /// Attach or clear an [`crate::oads::OadsRegistry`] used to gate Stage 4 cutover.
+    #[cfg(feature = "oads")]
+    pub fn set_oads_registry(&self, registry: Option<Arc<crate::oads::OadsRegistry>>) {
+        *self.oads.write() = registry;
     }
 
     /// Backend template (user/password/database) used for connecting to
@@ -488,6 +499,20 @@ impl UpgradeOrchestrator {
     /// Stage 1 path, `pg_is_in_recovery() == false`), `pg_promote` is skipped
     /// because `target` is already a writable primary.
     async fn stage_cutover(&self, job: &UpgradeJob) -> Result<UpgradeState> {
+        #[cfg(feature = "oads")]
+        if let Some(reg) = self.oads.read().clone() {
+            if let Err(refusal) = reg.approve_cutover(
+                job.id,
+                &job.from_address,
+                &job.to_address,
+                job.validated_rows,
+            ) {
+                return Err(ProxyError::FailoverFailed(format!(
+                    "[{}] cutover denied by OADS ShadowCut hook: {}",
+                    refusal.sqlstate, refusal.message
+                )));
+            }
+        }
         self.switchover.start_buffering();
         tracing::info!(job = %job.id, "stage 4: switchover_buffer engaged; checking target recovery state");
 

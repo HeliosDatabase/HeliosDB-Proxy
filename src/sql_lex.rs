@@ -14,7 +14,8 @@ use once_cell::sync::Lazy;
 #[cfg(any(
     feature = "multi-tenancy",
     feature = "query-cache",
-    feature = "edge-proxy"
+    feature = "edge-proxy",
+    feature = "oads"
 ))]
 use std::borrow::Cow;
 use std::fmt;
@@ -372,7 +373,7 @@ pub(crate) fn decinteger_end(b: &[u8], mut i: usize) -> usize {
 /// unchanged: the text the table extraction reads (a comment can neither
 /// hide a table name nor glue one to its keyword). Borrowed when there is no
 /// comment, without a scan when the text contains neither `--` nor `/*`.
-#[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+#[cfg(any(feature = "query-cache", feature = "edge-proxy", feature = "oads"))]
 pub(crate) fn strip_comments(sql: &str) -> Cow<'_, str> {
     let mut stripped = Stripped::default();
     if has_comment_marker(sql.as_bytes()) {
@@ -387,13 +388,13 @@ pub(crate) fn strip_comments(sql: &str) -> Cow<'_, str> {
 
 /// [`strip_comments`], built one comment at a time.
 #[derive(Default)]
-#[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+#[cfg(any(feature = "query-cache", feature = "edge-proxy", feature = "oads"))]
 pub(crate) struct Stripped {
     out: Option<String>,
     copied: usize,
 }
 
-#[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+#[cfg(any(feature = "query-cache", feature = "edge-proxy", feature = "oads"))]
 impl Stripped {
     /// Replace the comment of `len` bytes at `start` with one space.
     pub(crate) fn comment(&mut self, sql: &str, start: usize, len: usize) {

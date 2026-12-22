@@ -34,6 +34,29 @@ impl Drop for QueryMinLsnGuard<'_> {
     }
 }
 
+/// Per-response cursor state retained across TCP read chunks for outbound OADS hooks.
+#[cfg(feature = "oads")]
+struct OadsRelayCursor {
+    columns: Vec<crate::oads::wire::OadsColumnMeta>,
+    row_count: u64,
+    command_tag: String,
+    had_error: bool,
+    started_at: std::time::Instant,
+}
+
+#[cfg(feature = "oads")]
+impl OadsRelayCursor {
+    fn new() -> Self {
+        Self {
+            columns: Vec::new(),
+            row_count: 0,
+            command_tag: String::new(),
+            had_error: false,
+            started_at: std::time::Instant::now(),
+        }
+    }
+}
+
 impl ProxyServer {
     #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
     async fn write_scope_rejection(
@@ -517,10 +540,14 @@ impl ProxyServer {
         }
         let _query_lsn_guard = QueryMinLsnGuard::arm(session, hint_min_lsn);
 
-        // A branch request (a `branch=` hint, else the route plugin's answer)
-        // moves the session to that branch database before the statement
-        // runs, or refuses the statement.
-        if let Some(branch) = hint_branch.or(plugin_branch) {
+        // A branch request (a `branch=` hint, an OADS RouteBranch action, else
+        // the route plugin's answer) moves the session to that branch database
+        // before the statement runs, or refuses the statement.
+        #[cfg(feature = "oads")]
+        let oads_branch = session.oads_session.take_pending_branch();
+        #[cfg(not(feature = "oads"))]
+        let oads_branch: Option<String> = None;
+        if let Some(branch) = hint_branch.or(oads_branch).or(plugin_branch) {
             if let Err(refusal) = Self::switch_branch(
                 &branch,
                 continues_cycle.is_none(),
@@ -1538,6 +1565,10 @@ impl ProxyServer {
                     },
                     max_capture,
                     &state.metrics,
+                    #[cfg(feature = "oads")]
+                    state.oads.load_full().as_deref(),
+                    #[cfg(feature = "oads")]
+                    &state.latest_primary_lsn,
                 )
                 .await
                 {
@@ -2933,6 +2964,10 @@ impl ProxyServer {
                     },
                     max_capture,
                     &state.metrics,
+                    #[cfg(feature = "oads")]
+                    state.oads.load_full().as_deref(),
+                    #[cfg(feature = "oads")]
+                    &state.latest_primary_lsn,
                 )
                 .await
                 .map(|(sent, body, cacheable, rows)| {
@@ -3514,6 +3549,10 @@ impl ProxyServer {
         let note_errors = Self::notes_responses(state);
         #[cfg(feature = "query-analytics")]
         let count_rows = state.analytics.is_some();
+        #[cfg(feature = "oads")]
+        let oads_reg = state.oads.load_full();
+        #[cfg(feature = "oads")]
+        let mut oads_cursor = OadsRelayCursor::new();
 
         let response = async {
             loop {
@@ -3691,6 +3730,13 @@ impl ProxyServer {
                     raw_failed |= had_error;
                     let filtered =
                         Self::filter_hdb_parameter_frames(&buf[..consumed], !has_filtered_hdb_param);
+                    #[cfg(feature = "oads")]
+                    let (filtered, _oads_modified) = Self::process_oads_outbound_frames(
+                        filtered,
+                        &mut oads_cursor,
+                        session,
+                        oads_reg.as_deref(),
+                    );
                     let to_client = filtered.as_ref();
                     if pending_prefix.is_empty() {
                         tokio::time::timeout(
@@ -3744,6 +3790,14 @@ impl ProxyServer {
                     Self::note_ready_for_query(session, status, had_error);
                     Self::note_copy_left(session);
                     Self::note_observation(session, observation.as_ref());
+                    #[cfg(feature = "oads")]
+                    Self::finish_oads_relay_response(
+                        oads_reg.as_deref(),
+                        &oads_cursor,
+                        session,
+                        &state.latest_primary_lsn,
+                    )
+                    .await;
                     let observed = early.or_else(|| {
                         outcome
                             .take()
@@ -3836,6 +3890,10 @@ impl ProxyServer {
             relay,
             max_capture_bytes,
             metrics,
+            #[cfg(feature = "oads")]
+            None,
+            #[cfg(feature = "oads")]
+            &AtomicU64::new(0),
         )
         .await
     }
@@ -3860,6 +3918,7 @@ impl ProxyServer {
     }
 
     #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn stream_until_ready_capture_buffered<B: tokio::io::AsyncRead + Unpin>(
         client: &mut ClientStream,
         backend: &mut B,
@@ -3868,6 +3927,8 @@ impl ProxyServer {
         relay: RelayLimits,
         max_capture_bytes: usize,
         metrics: &ServerMetrics,
+        #[cfg(feature = "oads")] oads: Option<&crate::oads::OadsRegistry>,
+        #[cfg(feature = "oads")] latest_primary_lsn: &AtomicU64,
     ) -> std::result::Result<(u64, Vec<u8>, bool, usize), ResponseFailure> {
         let mut sent: u64 = 0;
         let mut captured: Vec<u8> = Vec::with_capacity(4096);
@@ -3878,6 +3939,10 @@ impl ProxyServer {
         // Set once the response outgrows `max_capture_bytes`; `captured` is
         // then empty and stays empty for the rest of the response.
         let mut oversize = false;
+        #[cfg(feature = "oads")]
+        let mut oads_cursor = OadsRelayCursor::new();
+        #[cfg(feature = "oads")]
+        let mut oads_mutated_stream = false;
         let response_deadline = relay
             .response_timeout
             .map(|d| tokio::time::Instant::now() + d);
@@ -3971,6 +4036,17 @@ impl ProxyServer {
                         &buf[..consumed],
                         !has_filtered_hdb_param,
                     );
+                    #[cfg(feature = "oads")]
+                    let (filtered, mutated) = Self::process_oads_outbound_frames(
+                        filtered,
+                        &mut oads_cursor,
+                        session,
+                        oads,
+                    );
+                    #[cfg(feature = "oads")]
+                    {
+                        oads_mutated_stream |= mutated;
+                    }
                     let to_client = filtered.as_ref();
                     tokio::time::timeout(relay.client_write_timeout, client.write_all(to_client))
                         .await
@@ -4006,6 +4082,21 @@ impl ProxyServer {
                     Self::note_ready_for_query(session, status, had_error);
                     Self::note_copy_left(session);
                     Self::note_observation(session, observation.as_ref());
+                    #[cfg(feature = "oads")]
+                    Self::finish_oads_relay_response(
+                        oads,
+                        &oads_cursor,
+                        session,
+                        latest_primary_lsn,
+                    )
+                    .await;
+                    #[cfg(feature = "oads")]
+                    let cacheable = !had_error
+                        && status == b'I'
+                        && !saw_async
+                        && !oversize
+                        && !oads_mutated_stream;
+                    #[cfg(not(feature = "oads"))]
                     let cacheable = !had_error && status == b'I' && !saw_async && !oversize;
                     return Ok((sent, captured, cacheable, row_count));
                 }
@@ -4045,6 +4136,199 @@ impl ProxyServer {
                 raw: false,
             },
         })
+    }
+
+    #[cfg(feature = "oads")]
+    fn process_oads_outbound_frames<'a>(
+        input: std::borrow::Cow<'a, [u8]>,
+        cursor: &mut OadsRelayCursor,
+        session: &Arc<ClientSession>,
+        oads: Option<&crate::oads::OadsRegistry>,
+    ) -> (std::borrow::Cow<'a, [u8]>, bool) {
+        let Some(reg) = oads else {
+            return (input, false);
+        };
+        let inspect_rows = reg.has_response_hooks();
+        let bytes = input.as_ref();
+        let tables = if inspect_rows {
+            session.oads_session.current_tables.read().clone()
+        } else {
+            Vec::new()
+        };
+        let ctx = if inspect_rows {
+            Some(
+                session
+                    .oads_session
+                    .request_context(crate::oads::OadsProtocol::PgSimple, HashMap::new()),
+            )
+        } else {
+            None
+        };
+        let mut out: Option<Vec<u8>> = None;
+        let mut modified = false;
+        let mut at = 0usize;
+        while at + 5 <= bytes.len() {
+            let len =
+                u32::from_be_bytes([bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4]])
+                    as usize;
+            let Some(end) = at.checked_add(1).and_then(|v| v.checked_add(len)) else {
+                break;
+            };
+            if end > bytes.len() {
+                break;
+            }
+            let frame = &bytes[at..end];
+            match frame[0] {
+                b'T' => {
+                    if let Some(cols) = crate::oads::wire::parse_row_description(frame) {
+                        *session.oads_session.last_columns.write() = cols.clone();
+                        if let Some(stmt_name) =
+                            session.oads_session.current_stmt_name.read().clone()
+                        {
+                            session
+                                .oads_session
+                                .prepared_columns
+                                .write()
+                                .insert(stmt_name, cols.clone());
+                        }
+                        cursor.columns = cols;
+                    }
+                    if let Some(buf) = out.as_mut() {
+                        buf.extend_from_slice(frame);
+                    }
+                }
+                b'D' if inspect_rows => {
+                    cursor.row_count = cursor.row_count.saturating_add(1);
+                    if cursor.columns.is_empty() {
+                        let stmt_name = session.oads_session.current_stmt_name.read().clone();
+                        let hydrated = stmt_name
+                            .as_deref()
+                            .and_then(|n| {
+                                session.oads_session.prepared_columns.read().get(n).cloned()
+                            })
+                            .unwrap_or_else(|| session.oads_session.last_columns.read().clone());
+                        cursor.columns = hydrated;
+                    }
+                    let mut action = crate::oads::OadsRowAction::Keep;
+                    if let (Some(c), Some(fields)) =
+                        (ctx.as_ref(), crate::oads::wire::parse_data_row(frame))
+                    {
+                        action = reg.run_data_row_pipeline(c, &tables, &cursor.columns, &fields);
+                    }
+                    match action {
+                        crate::oads::OadsRowAction::Keep => {
+                            if let Some(buf) = out.as_mut() {
+                                buf.extend_from_slice(frame);
+                            }
+                        }
+                        crate::oads::OadsRowAction::Transform(new_fields) => {
+                            let buf = out.get_or_insert_with(|| bytes[..at].to_vec());
+                            buf.extend_from_slice(&crate::oads::wire::encode_data_row(&new_fields));
+                            modified = true;
+                        }
+                        crate::oads::OadsRowAction::Drop => {
+                            let _ = out.get_or_insert_with(|| bytes[..at].to_vec());
+                            modified = true;
+                        }
+                    }
+                }
+                b'D' => {
+                    cursor.row_count = cursor.row_count.saturating_add(1);
+                    if let Some(buf) = out.as_mut() {
+                        buf.extend_from_slice(frame);
+                    }
+                }
+                b'C' => {
+                    if let Some((tag, count)) = crate::oads::wire::parse_command_complete_tag(frame)
+                    {
+                        cursor.command_tag = tag;
+                        if cursor.row_count == 0 && count > 0 {
+                            cursor.row_count = count;
+                        }
+                    }
+                    if let Some(buf) = out.as_mut() {
+                        buf.extend_from_slice(frame);
+                    }
+                }
+                b'E' => {
+                    cursor.had_error = true;
+                    if let Some(buf) = out.as_mut() {
+                        buf.extend_from_slice(frame);
+                    }
+                }
+                _ => {
+                    if let Some(buf) = out.as_mut() {
+                        buf.extend_from_slice(frame);
+                    }
+                }
+            }
+            at = end;
+        }
+        if let Some(mut buf) = out {
+            if at < bytes.len() {
+                buf.extend_from_slice(&bytes[at..]);
+            }
+            (std::borrow::Cow::Owned(buf), modified)
+        } else {
+            (input, false)
+        }
+    }
+
+    #[cfg(feature = "oads")]
+    async fn finish_oads_relay_response(
+        oads: Option<&crate::oads::OadsRegistry>,
+        cursor: &OadsRelayCursor,
+        session: &Arc<ClientSession>,
+        latest_primary_lsn: &AtomicU64,
+    ) {
+        let Some(reg) = oads else {
+            return;
+        };
+        let elapsed_us = cursor.started_at.elapsed().as_micros() as u64;
+        let tables = session.oads_session.current_tables.read().clone();
+        let exec = session.oads_session.active_exec.write().take();
+        let sql = session
+            .oads_session
+            .current_sql
+            .read()
+            .clone()
+            .unwrap_or_default();
+        session.oads_session.clear_current_statement();
+        let ctx = session
+            .oads_session
+            .request_context(crate::oads::OadsProtocol::PgSimple, HashMap::new());
+        if reg.has_response_hooks() {
+            reg.notify_response_complete(
+                &ctx,
+                &crate::oads::OadsResponseSummary {
+                    tables: tables.clone(),
+                    command_tag: cursor.command_tag.clone(),
+                    row_count: cursor.row_count,
+                    had_error: cursor.had_error,
+                    elapsed_us,
+                },
+            );
+        }
+        if let Some(exec_state) = exec {
+            let outcome = crate::oads::OadsQueryOutcome {
+                sql: if exec_state.effective_sql.is_empty() {
+                    sql
+                } else {
+                    exec_state.effective_sql.clone()
+                },
+                tables: if exec_state.tables.is_empty() {
+                    tables
+                } else {
+                    exec_state.tables.clone()
+                },
+                command_tag: cursor.command_tag.clone(),
+                rows: cursor.row_count,
+                elapsed_us,
+                lsn: latest_primary_lsn.load(Ordering::Acquire),
+                error: cursor.had_error.then(|| "backend error".to_string()),
+            };
+            let _ = reg.finish_query_pipeline(&ctx, exec_state, &outcome).await;
+        }
     }
 
     /// Observe validated whole backend frames before publishing them. A prepared

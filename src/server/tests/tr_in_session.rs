@@ -2595,7 +2595,7 @@ fn enabled_capabilities_are_actually_wired() {
     assert!(state.sessions.is_empty(), "fresh server has sessions");
 
     let manifest = crate::capabilities::manifest(&server.config);
-    assert_eq!(manifest.len(), 27, "expected all 27 manifest entries");
+    assert_eq!(manifest.len(), 28, "expected all 28 manifest entries");
 
     for cap in &manifest {
         match cap.name {
@@ -2864,6 +2864,10 @@ fn enabled_capabilities_are_actually_wired() {
                         crate::server::TopologyPoller::Heliosdb(_)
                     ));
                 }
+            }
+            "oads" => {
+                assert_eq!(cap.compiled, cfg!(feature = "oads"));
+                assert_eq!(cap.wired, cfg!(feature = "oads"));
             }
             "observability" => {
                 assert!(
@@ -5216,6 +5220,10 @@ async fn tr09_relay(
                 },
                 usize::MAX,
                 &server.state.metrics,
+                #[cfg(feature = "oads")]
+                None,
+                #[cfg(feature = "oads")]
+                &server.state.latest_primary_lsn,
             )
             .await
             .map(|(sent, ..)| sent)

@@ -618,6 +618,9 @@ struct ServerState {
     /// Zero-downtime PostgreSQL major-version upgrade orchestrator (`PX-W11`),
     /// shared with `/api/upgrade*`.
     upgrade_orchestrator: Arc<crate::upgrade_orchestrator::UpgradeOrchestrator>,
+    /// Optional OADS Phases A/B/C hook registry (`ProxyServer::with_oads_registry`).
+    #[cfg(feature = "oads")]
+    oads: arc_swap::ArcSwapOption<crate::oads::OadsRegistry>,
     /// Provider poll task (H-01): `static` has none; `postgres` polls in
     /// `run()` and feeds the tracker.
     topology_poller: TopologyPoller,
@@ -1754,6 +1757,8 @@ impl ProxyServer {
                     upgrade_tpl,
                 ))
             },
+            #[cfg(feature = "oads")]
+            oads: arc_swap::ArcSwapOption::empty(),
             batcher,
             latest_primary_lsn: Arc::new(AtomicU64::new(0)),
             gateway_pools,
@@ -3922,6 +3927,26 @@ impl ProxyServer {
                 }
             }
         }))
+    }
+
+    /// Attach an [`crate::oads::OadsRegistry`] supplying Phases A/B/C OADS hooks
+    /// across PG wire, HTTP `/sql`, MCP, mirror, shadow execution, and upgrades.
+    #[cfg(feature = "oads")]
+    pub fn with_oads_registry(self, registry: Arc<crate::oads::OadsRegistry>) -> Self {
+        self.state.oads.store(Some(Arc::clone(&registry)));
+        self.state
+            .upgrade_orchestrator
+            .set_oads_registry(Some(Arc::clone(&registry)));
+        if let Some(mirror) = &self.state.mirror {
+            mirror.set_oads_registry(Some(registry));
+        }
+        self
+    }
+
+    /// Return the currently attached [`crate::oads::OadsRegistry`], if any.
+    #[cfg(feature = "oads")]
+    pub fn oads_registry(&self) -> Option<Arc<crate::oads::OadsRegistry>> {
+        self.state.oads.load_full()
     }
 
     /// Shutdown the server

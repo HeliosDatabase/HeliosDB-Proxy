@@ -139,6 +139,10 @@ struct HttpSqlRequest<'a> {
     params: &'a [ParamValue],
     array_mode: bool,
     min_lsn: Option<u64>,
+    #[cfg(feature = "oads")]
+    oads_ctx: Option<&'a crate::oads::OadsRequestContext>,
+    #[cfg(feature = "oads")]
+    oads_tables: &'a [String],
 }
 
 pub struct HttpGateway {
@@ -482,6 +486,133 @@ impl HttpGateway {
             }
         };
         policy.observe_sql(sql, tenant.as_ref());
+
+        #[cfg(feature = "oads")]
+        let mut oads_extra_headers = String::new();
+        #[cfg(feature = "oads")]
+        let (oads_ctx, oads_exec_and_tables, sql_owned, oads_synthetic) = if let Some(reg) =
+            policy.oads_registry()
+        {
+            let mut inbound = std::collections::HashMap::with_capacity(head.headers.len());
+            for line in &head.headers {
+                if let Some((k, v)) = line.split_once(':') {
+                    inbound.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            let sid = inbound
+                .get("x-oads-session")
+                .cloned()
+                .unwrap_or_else(|| format!("http:{}:{}", peer.ip(), effective_user));
+            let sess = reg.sessions().get_or_create(
+                &sid,
+                &effective_user,
+                cfg.backend_database.as_deref().unwrap_or(""),
+                &peer.ip().to_string(),
+            );
+            let ctx = sess.request_context(crate::oads::OadsProtocol::HttpSql, inbound);
+            if reg.has_http_hooks() {
+                match reg.run_http_before_request(&ctx).await {
+                    Ok(hdrs) => {
+                        for (k, v) in hdrs {
+                            oads_extra_headers.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                    }
+                    Err(refusal) => {
+                        let mut err_hdrs = oads_extra_headers;
+                        for (k, v) in &refusal.extra_headers {
+                            err_hdrs.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        for (k, v) in reg.run_http_after_response(&ctx, refusal.http_status) {
+                            err_hdrs.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        return Self::respond_with_extra_headers(
+                            &mut writer,
+                            refusal.http_status,
+                            &refusal.to_http_json(),
+                            &err_hdrs,
+                        )
+                        .await;
+                    }
+                }
+            }
+            if reg.has_query_pipeline() {
+                let (action, exec) = reg.run_pre_query_pipeline(&ctx, sql).await;
+                match action {
+                    crate::oads::OadsPreQueryAction::Refuse(refusal) => {
+                        let mut err_hdrs = oads_extra_headers;
+                        for (k, v) in &refusal.extra_headers {
+                            err_hdrs.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        for (k, v) in reg.run_http_after_response(&ctx, refusal.http_status) {
+                            err_hdrs.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        return Self::respond_with_extra_headers(
+                            &mut writer,
+                            refusal.http_status,
+                            &refusal.to_http_json(),
+                            &err_hdrs,
+                        )
+                        .await;
+                    }
+                    crate::oads::OadsPreQueryAction::Reply(synth) => {
+                        let body = synth.to_http_json(array_mode);
+                        let mut hdrs = oads_extra_headers;
+                        for (k, v) in &synth.extra_headers {
+                            hdrs.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        let outcome = crate::oads::OadsQueryOutcome {
+                            sql: exec.effective_sql.clone(),
+                            tables: exec.tables.clone(),
+                            command_tag: synth.command_tag.clone(),
+                            rows: synth.rows.len() as u64,
+                            elapsed_us: 0,
+                            lsn: 0,
+                            error: None,
+                        };
+                        for (k, v) in reg.finish_query_pipeline(&ctx, exec, &outcome).await {
+                            hdrs.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        for (k, v) in reg.run_http_after_response(&ctx, 200) {
+                            hdrs.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        hdrs.push_str(&policy.commit_lsn_extra_header());
+                        return Self::respond_with_extra_headers(&mut writer, 200, &body, &hdrs)
+                            .await;
+                    }
+                    crate::oads::OadsPreQueryAction::Rewrite(new_sql) => {
+                        let tables = exec.tables.clone();
+                        (
+                            Some(ctx),
+                            Some((exec, tables)),
+                            Some(new_sql),
+                            None::<Value>,
+                        )
+                    }
+                    _ => {
+                        let tables = exec.tables.clone();
+                        (Some(ctx), Some((exec, tables)), None, None::<Value>)
+                    }
+                }
+            } else {
+                (Some(ctx), None, None, None::<Value>)
+            }
+        } else {
+            (None, None, None, None::<Value>)
+        };
+        #[cfg(feature = "oads")]
+        let _ = oads_synthetic;
+        #[cfg(feature = "oads")]
+        let effective_sql = sql_owned.as_deref().unwrap_or(sql);
+        #[cfg(not(feature = "oads"))]
+        let effective_sql = sql;
+        #[cfg(feature = "oads")]
+        let oads_tables_ref: &[String] = oads_exec_and_tables
+            .as_ref()
+            .map(|(_, t)| t.as_slice())
+            .unwrap_or(&[]);
+        #[cfg(feature = "oads")]
+        let oads_started = std::time::Instant::now();
+
         let (result, outcome) = Self::run_sql(
             &cfg,
             &pool,
@@ -491,40 +622,84 @@ impl HttpGateway {
                 user: &effective_user,
                 backend_auth: backend_auth.as_ref(),
                 tenant: tenant.as_ref(),
-                sql,
+                sql: effective_sql,
                 params: &params,
                 array_mode,
                 min_lsn,
+                #[cfg(feature = "oads")]
+                oads_ctx: oads_ctx.as_ref(),
+                #[cfg(feature = "oads")]
+                oads_tables: oads_tables_ref,
             },
             &sql_cache,
         )
         .await;
+        #[cfg(feature = "oads")]
+        if let (Some(reg), Some(ctx)) = (policy.oads_registry(), oads_ctx.as_ref()) {
+            let status_code = match &result {
+                Ok(_) => 200,
+                Err(SqlError::TooLarge(_)) => 413,
+                Err(SqlError::Failed(_)) => 400,
+            };
+            if let Some((exec, tables)) = oads_exec_and_tables {
+                let rows = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v.get("rowCount"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cmd = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v.get("command"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let oads_outcome = crate::oads::OadsQueryOutcome {
+                    sql: effective_sql.to_string(),
+                    tables,
+                    command_tag: cmd,
+                    rows,
+                    elapsed_us: oads_started.elapsed().as_micros() as u64,
+                    lsn: 0,
+                    error: result.as_ref().err().map(|e| match e {
+                        SqlError::TooLarge(m) | SqlError::Failed(m) => m.clone(),
+                    }),
+                };
+                for (k, v) in reg.finish_query_pipeline(ctx, exec, &oads_outcome).await {
+                    oads_extra_headers.push_str(&format!("{k}: {v}\r\n"));
+                }
+            }
+            for (k, v) in reg.run_http_after_response(ctx, status_code) {
+                oads_extra_headers.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
         let cache_header = outcome
             .map(|o| format!("X-Helios-Cache: {}\r\n", o.as_str()))
             .unwrap_or_default();
         match result {
             Ok(body) => {
                 let mut extra = cache_header;
+                #[cfg(feature = "oads")]
+                extra.push_str(&oads_extra_headers);
                 extra.push_str(&policy.commit_lsn_extra_header());
                 Self::respond_with_extra_headers(&mut writer, 200, &body, &extra).await
             }
             Err(SqlError::TooLarge(msg)) => {
-                Self::respond_with_extra_headers(
-                    &mut writer,
-                    413,
-                    &json!({ "error": msg }),
-                    &cache_header,
-                )
-                .await
+                #[allow(unused_mut)]
+                let mut extra = cache_header;
+                #[cfg(feature = "oads")]
+                extra.push_str(&oads_extra_headers);
+                Self::respond_with_extra_headers(&mut writer, 413, &json!({ "error": msg }), &extra)
+                    .await
             }
             Err(SqlError::Failed(e)) => {
-                Self::respond_with_extra_headers(
-                    &mut writer,
-                    400,
-                    &json!({ "error": e }),
-                    &cache_header,
-                )
-                .await
+                #[allow(unused_mut)]
+                let mut extra = cache_header;
+                #[cfg(feature = "oads")]
+                extra.push_str(&oads_extra_headers);
+                Self::respond_with_extra_headers(&mut writer, 400, &json!({ "error": e }), &extra)
+                    .await
             }
         }
     }
@@ -548,6 +723,10 @@ impl HttpGateway {
             params,
             array_mode,
             min_lsn,
+            #[cfg(feature = "oads")]
+            oads_ctx,
+            #[cfg(feature = "oads")]
+            oads_tables,
         } = request;
         let rewritten = policy.rewrite(sql);
         let filtered = match policy.tenant_sql(&rewritten, tenant) {
@@ -730,17 +909,93 @@ impl HttpGateway {
                         cache_outcome,
                     );
                 }
-                let body = neon_result(&bounded.result, array_mode);
+                #[cfg(feature = "oads")]
+                let mut qr = bounded.result;
+                #[cfg(all(feature = "oads", feature = "query-cache"))]
+                let mut oads_mutated = false;
+                #[cfg(feature = "oads")]
+                if let (Some(reg), Some(ctx)) = (policy.oads_registry(), oads_ctx) {
+                    if reg.has_response_hooks() {
+                        let col_metas: Vec<crate::oads::wire::OadsColumnMeta> = qr
+                            .columns
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| crate::oads::wire::OadsColumnMeta {
+                                name: c.name.clone(),
+                                table_oid: 0,
+                                column_attr: i as i16,
+                                type_oid: c.type_oid,
+                                format_code: 0,
+                            })
+                            .collect();
+                        let mut kept = Vec::with_capacity(qr.rows.len());
+                        for row in qr.rows.drain(..) {
+                            let fields: Vec<Option<Vec<u8>>> = row
+                                .iter()
+                                .map(|cell| match cell {
+                                    TextValue::Null => None,
+                                    TextValue::Text(s) => Some(s.as_bytes().to_vec()),
+                                })
+                                .collect();
+                            match reg.run_data_row_pipeline(ctx, oads_tables, &col_metas, &fields) {
+                                crate::oads::OadsRowAction::Keep => kept.push(row),
+                                crate::oads::OadsRowAction::Transform(new_fields) => {
+                                    #[cfg(feature = "query-cache")]
+                                    {
+                                        oads_mutated = true;
+                                    }
+                                    kept.push(
+                                        new_fields
+                                            .into_iter()
+                                            .map(|f| match f {
+                                                None => TextValue::Null,
+                                                Some(b) => TextValue::Text(
+                                                    String::from_utf8_lossy(&b).into_owned(),
+                                                ),
+                                            })
+                                            .collect(),
+                                    );
+                                }
+                                crate::oads::OadsRowAction::Drop => {
+                                    #[cfg(feature = "query-cache")]
+                                    {
+                                        oads_mutated = true;
+                                    }
+                                }
+                            }
+                        }
+                        qr.rows = kept;
+                        reg.notify_response_complete(
+                            ctx,
+                            &crate::oads::OadsResponseSummary {
+                                tables: oads_tables.to_vec(),
+                                command_tag: qr.command_tag.clone(),
+                                row_count: qr.rows.len() as u64,
+                                had_error: false,
+                                elapsed_us: 0,
+                            },
+                        );
+                    }
+                }
+                #[cfg(feature = "oads")]
+                let result_for_neon = &qr;
+                #[cfg(not(feature = "oads"))]
+                let result_for_neon = &bounded.result;
+                #[cfg(all(not(feature = "oads"), feature = "query-cache"))]
+                let oads_mutated = false;
+                let body = neon_result(result_for_neon, array_mode);
                 #[cfg(feature = "query-cache")]
-                if let (Some(gc), Some(ticket)) = (gw_cache.as_ref(), cache_ticket) {
-                    if let Ok(data) = serde_json::to_vec(&body) {
-                        gc.store(
-                            sql,
-                            ticket,
-                            bytes::Bytes::from(data),
-                            bounded.result.rows.len(),
-                        )
-                        .await;
+                if !oads_mutated {
+                    if let (Some(gc), Some(ticket)) = (gw_cache.as_ref(), cache_ticket) {
+                        if let Ok(data) = serde_json::to_vec(&body) {
+                            gc.store(
+                                sql,
+                                ticket,
+                                bytes::Bytes::from(data),
+                                result_for_neon.rows.len(),
+                            )
+                            .await;
+                        }
                     }
                 }
                 (Ok(body), cache_outcome)

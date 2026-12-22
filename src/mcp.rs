@@ -63,6 +63,11 @@ struct Gateway<'a> {
     memory: Option<&'a crate::mcp_memory::McpMemory>,
     /// Optional causal LSN watermark from `X-Helios-Min-LSN` (`PX-S02`).
     min_lsn: Option<u64>,
+    /// Optional OADS request context and collected outbound HTTP headers.
+    #[cfg(feature = "oads")]
+    oads_ctx: Option<crate::oads::OadsRequestContext>,
+    #[cfg(feature = "oads")]
+    oads_out_headers: parking_lot::Mutex<Vec<(String, String)>>,
 }
 
 impl Gateway<'_> {
@@ -624,6 +629,26 @@ impl McpServer {
                 return Ok(());
             }
         };
+        #[cfg(feature = "oads")]
+        let oads_ctx = policy.oads_registry().map(|reg| {
+            let mut inbound = std::collections::HashMap::with_capacity(head.headers.len());
+            for line in &head.headers {
+                if let Some((k, v)) = line.split_once(':') {
+                    inbound.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            let sid = inbound
+                .get("x-oads-session")
+                .cloned()
+                .unwrap_or_else(|| format!("mcp:{}:{}", peer.ip(), principal));
+            let sess = reg.sessions().get_or_create(
+                &sid,
+                principal.as_ref(),
+                cfg.backend_database.as_deref().unwrap_or(""),
+                &peer.ip().to_string(),
+            );
+            sess.request_context(crate::oads::OadsProtocol::Mcp, inbound)
+        });
         let gateway = Gateway {
             pool: &shared.pool,
             policy,
@@ -635,11 +660,29 @@ impl McpServer {
             cache: shared.cache.as_deref(),
             memory: shared.memory.as_deref(),
             min_lsn,
+            #[cfg(feature = "oads")]
+            oads_ctx,
+            #[cfg(feature = "oads")]
+            oads_out_headers: parking_lot::Mutex::new(Vec::new()),
         };
         let active_contract = shared.effective_contract(&principal);
         let response =
             Self::dispatch_with(&body, cfg, active_contract, &gateway, &shared.admission).await;
+        #[cfg(feature = "oads")]
+        let mut extra = policy.commit_lsn_extra_header();
+        #[cfg(not(feature = "oads"))]
         let extra = policy.commit_lsn_extra_header();
+        #[cfg(feature = "oads")]
+        if let Some(reg) = policy.oads_registry() {
+            for (k, v) in gateway.oads_out_headers.lock().drain(..) {
+                extra.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if let Some(ctx) = gateway.oads_ctx.as_ref() {
+                for (k, v) in reg.run_http_after_response(ctx, 200) {
+                    extra.push_str(&format!("{k}: {v}\r\n"));
+                }
+            }
+        }
         match response {
             Some(v) => {
                 let payload = serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string());
@@ -682,6 +725,10 @@ impl McpServer {
             cache: None,
             memory: None,
             min_lsn: None,
+            #[cfg(feature = "oads")]
+            oads_ctx: None,
+            #[cfg(feature = "oads")]
+            oads_out_headers: parking_lot::Mutex::new(Vec::new()),
         };
         Self::dispatch_with(body, cfg, contract, &gateway, admission).await
     }
@@ -720,17 +767,28 @@ impl McpServer {
             // Notifications (no id) — no response.
             "notifications/initialized" | "notifications/cancelled" => None,
             "ping" => Some(rpc_ok(id, json!({}))),
-            "tools/list" => Some(rpc_ok(
-                id,
-                json!({
-                    "tools": Self::tool_defs_for(
-                        cfg,
-                        contract,
-                        gateway.cache_ttls(cfg),
-                        gateway.memory.is_some(),
-                    )
-                }),
-            )),
+            "tools/list" => {
+                #[allow(unused_mut)]
+                let mut list = Self::tool_defs_for(
+                    cfg,
+                    contract,
+                    gateway.cache_ttls(cfg),
+                    gateway.memory.is_some(),
+                );
+                #[cfg(feature = "oads")]
+                if let Some(reg) = gateway.policy.oads_registry() {
+                    if let Some(arr) = list.as_array_mut() {
+                        for t in reg.extra_mcp_tools() {
+                            arr.push(json!({
+                                "name": t.name,
+                                "description": t.description,
+                                "inputSchema": t.input_schema,
+                            }));
+                        }
+                    }
+                }
+                Some(rpc_ok(id, json!({ "tools": list })))
+            }
             "tools/call" => {
                 // Admission cap (H-06 `max_concurrent_requests`): this is the
                 // one method that runs SQL against the backend, so it is the
@@ -884,6 +942,98 @@ impl McpServer {
 
         let fresh = args.get("fresh").and_then(Value::as_bool).unwrap_or(false);
         let read_only = effective_read_only(cfg, contract);
+        #[cfg(feature = "oads")]
+        if let (Some(reg), Some(ctx)) = (gateway.policy.oads_registry(), gateway.oads_ctx.as_ref())
+        {
+            if reg.has_http_hooks() {
+                match reg.run_http_before_request(ctx).await {
+                    Ok(hdrs) => gateway.oads_out_headers.lock().extend(hdrs),
+                    Err(refusal) => {
+                        gateway
+                            .oads_out_headers
+                            .lock()
+                            .extend(refusal.extra_headers.clone());
+                        return json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32001,
+                                "message": refusal.message,
+                                "data": {
+                                    "sqlstate": refusal.sqlstate,
+                                    "http_status": refusal.http_status,
+                                    "detail": refusal.detail,
+                                    "hint": refusal.hint,
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            if reg.has_mcp_hooks() {
+                if let Err(refusal) = reg.run_mcp_before_tool_call(ctx, name, &args).await {
+                    gateway
+                        .oads_out_headers
+                        .lock()
+                        .extend(refusal.extra_headers.clone());
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32001,
+                            "message": refusal.message,
+                            "data": {
+                                "sqlstate": refusal.sqlstate,
+                                "http_status": refusal.http_status,
+                                "detail": refusal.detail,
+                                "hint": refusal.hint,
+                            }
+                        }
+                    });
+                }
+                if let Some(custom_res) = reg.call_mcp_tool(ctx, name, &args).await {
+                    let ok = custom_res.is_ok();
+                    let resp = match custom_res {
+                        Ok(out) => {
+                            gateway.oads_out_headers.lock().extend(out.extra_headers);
+                            let mut r = json!({
+                                "content": [{ "type": "text", "text": out.text }],
+                                "isError": false
+                            });
+                            if let Some(structured) = out.structured_content {
+                                r["structuredContent"] = structured;
+                            }
+                            rpc_ok(id, r)
+                        }
+                        Err(refusal) => {
+                            gateway
+                                .oads_out_headers
+                                .lock()
+                                .extend(refusal.extra_headers.clone());
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32001,
+                                    "message": refusal.message,
+                                    "data": {
+                                        "sqlstate": refusal.sqlstate,
+                                        "http_status": refusal.http_status,
+                                        "detail": refusal.detail,
+                                        "hint": refusal.hint,
+                                    }
+                                }
+                            })
+                        }
+                    };
+                    gateway
+                        .oads_out_headers
+                        .lock()
+                        .extend(reg.run_mcp_after_tool_call(ctx, name, ok));
+                    return resp;
+                }
+            }
+        }
         // `meta`: the tool cache's `_meta`, for a call that reached it.
         let (result, meta): (std::result::Result<ToolOutput, String>, Option<Value>) = match name {
             "query" => {
@@ -901,6 +1051,230 @@ impl McpServer {
                 } else if let Err(refused) = memory_table_guard(gateway, sql) {
                     (Err(refused), None)
                 } else {
+                    #[cfg(feature = "oads")]
+                    let oads_pre = if let (Some(reg), Some(ctx)) =
+                        (gateway.policy.oads_registry(), gateway.oads_ctx.as_ref())
+                    {
+                        if reg.has_query_pipeline() {
+                            Some(reg.run_pre_query_pipeline(ctx, sql).await)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    #[cfg(feature = "oads")]
+                    match oads_pre {
+                        Some((crate::oads::OadsPreQueryAction::Refuse(refusal), _exec)) => {
+                            gateway
+                                .oads_out_headers
+                                .lock()
+                                .extend(refusal.extra_headers.clone());
+                            (
+                                Err(format!("[{}] {}", refusal.sqlstate, refusal.message)),
+                                None,
+                            )
+                        }
+                        Some((crate::oads::OadsPreQueryAction::Reply(synth), exec)) => {
+                            gateway
+                                .oads_out_headers
+                                .lock()
+                                .extend(synth.extra_headers.clone());
+                            let text = synth.to_mcp_text();
+                            let structured = Some(synth.to_http_json(false));
+                            if let (Some(reg), Some(ctx)) =
+                                (gateway.policy.oads_registry(), gateway.oads_ctx.as_ref())
+                            {
+                                let outcome = crate::oads::OadsQueryOutcome {
+                                    sql: exec.effective_sql.clone(),
+                                    tables: exec.tables.clone(),
+                                    command_tag: synth.command_tag.clone(),
+                                    rows: synth.rows.len() as u64,
+                                    elapsed_us: 0,
+                                    lsn: 0,
+                                    error: None,
+                                };
+                                let hdrs = reg.finish_query_pipeline(ctx, exec, &outcome).await;
+                                gateway.oads_out_headers.lock().extend(hdrs);
+                            }
+                            (Ok((text, structured)), None)
+                        }
+                        other => {
+                            let (exec_opt, effective_sql) = match other {
+                                Some((crate::oads::OadsPreQueryAction::Rewrite(s), exec)) => {
+                                    (Some(exec), s)
+                                }
+                                Some((_, exec)) => (Some(exec), sql.to_string()),
+                                None => (None, sql.to_string()),
+                            };
+                            match Self::resolve_call_database(
+                                cfg,
+                                contract,
+                                gateway,
+                                explicit_branch,
+                            ) {
+                                Err(e) => (Err(e), None),
+                                Ok(db_target) => {
+                                    match Self::check_policy(cfg, contract, &effective_sql) {
+                                        Err(hint) => (Err(hint), None),
+                                        Ok(()) => {
+                                            let oads_started = std::time::Instant::now();
+                                            let (res, meta) = if let (
+                                                Some(reg),
+                                                Some(ctx),
+                                                Some(exec),
+                                            ) = (
+                                                gateway.policy.oads_registry(),
+                                                gateway.oads_ctx.as_ref(),
+                                                exec_opt.as_ref(),
+                                            ) {
+                                                if reg.has_response_hooks() {
+                                                    match Self::run_sql_on_db(
+                                                        cfg,
+                                                        gateway,
+                                                        &effective_sql,
+                                                        db_target.db.as_deref(),
+                                                        read_only,
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(mut bounded) => {
+                                                            let col_metas: Vec<
+                                                            crate::oads::wire::OadsColumnMeta,
+                                                        > = bounded
+                                                            .result
+                                                            .columns
+                                                            .iter()
+                                                            .enumerate()
+                                                            .map(|(i, c)| {
+                                                                crate::oads::wire::OadsColumnMeta {
+                                                                    name: c.name.clone(),
+                                                                    table_oid: 0,
+                                                                    column_attr: i as i16,
+                                                                    type_oid: c.type_oid,
+                                                                    format_code: 0,
+                                                                }
+                                                            })
+                                                            .collect();
+                                                            let mut kept = Vec::with_capacity(
+                                                                bounded.result.rows.len(),
+                                                            );
+                                                            for row in bounded.result.rows.drain(..)
+                                                            {
+                                                                let fields: Vec<Option<Vec<u8>>> =
+                                                                    row.iter()
+                                                                        .map(|cell| match cell {
+                                                                            TextValue::Null => None,
+                                                                            TextValue::Text(s) => {
+                                                                                Some(
+                                                                                    s.as_bytes()
+                                                                                        .to_vec(),
+                                                                                )
+                                                                            }
+                                                                        })
+                                                                        .collect();
+                                                                match reg.run_data_row_pipeline(
+                                                                ctx,
+                                                                &exec.tables,
+                                                                &col_metas,
+                                                                &fields,
+                                                            ) {
+                                                                crate::oads::OadsRowAction::Keep => {
+                                                                    kept.push(row)
+                                                                }
+                                                                crate::oads::OadsRowAction::Transform(
+                                                                    new_fields,
+                                                                ) => kept.push(
+                                                                    new_fields
+                                                                        .into_iter()
+                                                                        .map(|f| match f {
+                                                                            None => TextValue::Null,
+                                                                            Some(b) => {
+                                                                                TextValue::Text(
+                                                                                    String::from_utf8_lossy(&b).into_owned(),
+                                                                                )
+                                                                            }
+                                                                        })
+                                                                        .collect(),
+                                                                ),
+                                                                crate::oads::OadsRowAction::Drop => {}
+                                                            }
+                                                            }
+                                                            bounded.result.rows = kept;
+                                                            reg.notify_response_complete(
+                                                                ctx,
+                                                                &crate::oads::OadsResponseSummary {
+                                                                    tables: exec.tables.clone(),
+                                                                    command_tag: bounded
+                                                                        .result
+                                                                        .command_tag
+                                                                        .clone(),
+                                                                    row_count: bounded
+                                                                        .result
+                                                                        .rows
+                                                                        .len()
+                                                                        as u64,
+                                                                    had_error: false,
+                                                                    elapsed_us: oads_started
+                                                                        .elapsed()
+                                                                        .as_micros()
+                                                                        as u64,
+                                                                },
+                                                            );
+                                                            (Ok(render_result(bounded)), None)
+                                                        }
+                                                        Err(e) => (Err(e), None),
+                                                    }
+                                                } else {
+                                                    Self::run_tool_on_db(
+                                                        cfg,
+                                                        gateway,
+                                                        &effective_sql,
+                                                        db_target.as_ref(),
+                                                        read_only,
+                                                        (CachedTool::Query, fresh),
+                                                    )
+                                                    .await
+                                                }
+                                            } else {
+                                                Self::run_tool_on_db(
+                                                    cfg,
+                                                    gateway,
+                                                    &effective_sql,
+                                                    db_target.as_ref(),
+                                                    read_only,
+                                                    (CachedTool::Query, fresh),
+                                                )
+                                                .await
+                                            };
+                                            if let (Some(reg), Some(ctx), Some(exec)) = (
+                                                gateway.policy.oads_registry(),
+                                                gateway.oads_ctx.as_ref(),
+                                                exec_opt,
+                                            ) {
+                                                let outcome = crate::oads::OadsQueryOutcome {
+                                                    sql: effective_sql,
+                                                    tables: exec.tables.clone(),
+                                                    command_tag: String::new(),
+                                                    rows: 0,
+                                                    elapsed_us: oads_started.elapsed().as_micros()
+                                                        as u64,
+                                                    lsn: 0,
+                                                    error: res.as_ref().err().cloned(),
+                                                };
+                                                let hdrs = reg
+                                                    .finish_query_pipeline(ctx, exec, &outcome)
+                                                    .await;
+                                                gateway.oads_out_headers.lock().extend(hdrs);
+                                            }
+                                            (res, meta)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "oads"))]
                     match Self::resolve_call_database(cfg, contract, gateway, explicit_branch) {
                         Err(e) => (Err(e), None),
                         Ok(db_target) => match Self::check_policy(cfg, contract, sql) {
@@ -1052,6 +1426,16 @@ impl McpServer {
             },
         };
 
+        #[cfg(feature = "oads")]
+        if let (Some(reg), Some(ctx)) = (gateway.policy.oads_registry(), gateway.oads_ctx.as_ref())
+        {
+            if reg.has_mcp_hooks() {
+                gateway
+                    .oads_out_headers
+                    .lock()
+                    .extend(reg.run_mcp_after_tool_call(ctx, name, result.is_ok()));
+            }
+        }
         let mut result = match result {
             Ok((text, structured)) => {
                 tracing::info!(tool = %name, principal = %gateway.principal, "MCP tool call ok");
@@ -2866,6 +3250,10 @@ mod tests {
             #[cfg(feature = "query-cache")]
             cache: None,
             memory: None,
+            #[cfg(feature = "oads")]
+            oads_ctx: None,
+            #[cfg(feature = "oads")]
+            oads_out_headers: parking_lot::Mutex::new(Vec::new()),
         };
         let refused = McpServer::dispatch_with(&body, &cfg, None, &gw, &admission)
             .await
@@ -2888,6 +3276,10 @@ mod tests {
             #[cfg(feature = "query-cache")]
             cache: None,
             memory: None,
+            #[cfg(feature = "oads")]
+            oads_ctx: None,
+            #[cfg(feature = "oads")]
+            oads_out_headers: parking_lot::Mutex::new(Vec::new()),
         };
         let other = McpServer::dispatch_with(&body, &cfg, None, &gw_other, &admission)
             .await

@@ -330,6 +330,11 @@ fn make_test_session_mode(tr_mode: crate::config::TrMode) -> Arc<ClientSession> 
         response_error_code: std::sync::atomic::AtomicU64::new(0),
         #[cfg(feature = "query-analytics")]
         response_rows: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(feature = "oads")]
+        oads_session: Arc::new(crate::oads::OadsSessionState::new(
+            id.to_string(),
+            client_addr.ip().to_string(),
+        )),
     })
 }
 
@@ -594,6 +599,8 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
             )),
             super::build_replay_backend_template(&ProxyConfig::default()),
         )),
+        #[cfg(feature = "oads")]
+        oads: arc_swap::ArcSwapOption::empty(),
         topology_poller: TopologyPoller::Static,
         lb_state: LoadBalancerState {
             rr_counter: AtomicU64::new(0),

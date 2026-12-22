@@ -89,6 +89,8 @@ impl ProxyServer {
         let policy = policy
             .with_backend_tls(backend_tls_mode, backend_tls_cfg.clone())
             .with_route_explainer(self.state.clone());
+        #[cfg(feature = "oads")]
+        let policy = policy.with_oads_registry(self.state.oads.load_full());
         if self.config.branch.enabled {
             let mgr = crate::branch::BranchManager::new(self.config.branch.clone())
                 .with_tls(backend_tls_mode, backend_tls_cfg);

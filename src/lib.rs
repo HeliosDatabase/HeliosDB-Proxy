@@ -154,6 +154,10 @@ pub mod transaction_journal;
 // ── Zero-downtime PG major-version upgrade orchestrator (T2.1) ─────
 pub mod upgrade_orchestrator;
 
+// ── Open Agent Data Standards (OADS) hook seams (Phases A/B/C) ──────
+#[cfg(feature = "oads")]
+pub mod oads;
+
 // ── R&D: shadow execution (T3.4) ────────────────────────────────────
 pub mod shadow_execute;
 
