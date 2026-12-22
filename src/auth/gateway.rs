@@ -1128,7 +1128,7 @@ fn ldap_tls_config(ca_path: &str) -> Result<rustls::ClientConfig, String> {
     if roots.is_empty() {
         return Err(format!("auth.ldap.ca_path {ca_path} holds no certificate"));
     }
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    rustls::ClientConfig::builder_with_provider(crate::backend::tls::ring_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("auth.ldap TLS: {e}"))
         .map(|b| b.with_root_certificates(roots).with_no_client_auth())

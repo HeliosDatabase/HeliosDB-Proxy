@@ -257,11 +257,11 @@ include_dir = "0.7"
 # default builds don't pay the (~3 MB compiled) cost. The cranelift
 # backend is the JIT; we strip wasi/component-model since the plugin
 # ABI is bare extern "C" exports against linear memory.
-wasmtime = { version = "36.0.16", default-features = false, features = ["cranelift", "runtime", "parallel-compilation"], optional = true }
+wasmtime = { version = "36.0.25", default-features = false, features = ["cranelift", "runtime", "parallel-compilation"], optional = true }
 
 # Safe POSIX wrappers for `heliosdb-proxy top` raw-mode terminal, net & affinity (`#![forbid(unsafe_code)]`).
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.4", features = ["termios", "event", "stdio", "thread", "net"] }
+rustix = { version = "1.1.6", features = ["termios", "event", "stdio", "thread", "net"] }
 
 [dev-dependencies]
 # Deterministic reqwest response chunks for cursor checkpoint regressions.

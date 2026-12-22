@@ -745,7 +745,10 @@ impl AuthenticationHandler {
 
         static LDAP_TLS_PROVIDER: std::sync::Once = std::sync::Once::new();
         LDAP_TLS_PROVIDER.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::CryptoProvider::install_default(
+                std::sync::Arc::try_unwrap(crate::backend::tls::ring_provider())
+                    .unwrap_or_else(|arc| (*arc).clone()),
+            );
         });
 
         let mut settings = LdapConnSettings::new()

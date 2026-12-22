@@ -29,6 +29,13 @@ pub enum TlsMode {
     Require,
 }
 
+/// Return the crate's pinned `ring` TLS crypto provider (zero-OpenSSL,
+/// zero-cmake build; avoids pulling `aws-lc-rs`).
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Build a rustls `ClientConfig` that verifies peer certs against the
 /// Mozilla root set shipped in `webpki-roots`. Keeping the builder here
 /// lets callers reuse it without reconstructing on every connect.
@@ -36,7 +43,9 @@ pub fn default_client_config() -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .expect("ring supports default TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
 
@@ -66,7 +75,9 @@ pub fn client_config_with_ca(ca_path: Option<&str>) -> Result<Arc<ClientConfig>,
             .add(cert)
             .map_err(|e| format!("adding backend CA from {path}: {e}"))?;
     }
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol versions: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(config))

@@ -10,6 +10,8 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = [
     # Unmaintained (no vulnerability): chrono 0.4.x is used in public APIs / timestamps.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no patched version or vulnerability" },
+    # Only affects the opt-in AVX-512 backend; HeliosDB-Proxy uses default serial/fiat backend.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 curve25519-dalek backend is not enabled" },
 ]
 
 [licenses]

@@ -445,12 +445,10 @@ async fn tls_client(
     roots
         .add(CertificateDer::from_pem_slice(&std::fs::read(fixture("ca.pem")).unwrap()).unwrap())
         .unwrap();
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots);
+    let builder = rustls::ClientConfig::builder_with_provider(crate::backend::tls::ring_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
     let config = match client {
         Some((cert, key)) => {
             let chain =
