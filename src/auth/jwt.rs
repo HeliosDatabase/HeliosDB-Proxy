@@ -435,7 +435,7 @@ fn verify_via_rustls_scheme(
     message: &[u8],
     signature: &[u8],
 ) -> bool {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::backend::tls::ring_provider();
     let Some((_, algs)) = provider
         .signature_verification_algorithms
         .mapping

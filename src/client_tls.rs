@@ -123,7 +123,10 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, String> {
         })?
     };
 
-    let builder = rustls::ServerConfig::builder();
+    let provider = crate::backend::tls::ring_provider();
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol versions: {}", e))?;
 
     let config = if tls.require_client_cert {
         let ca_path = tls
@@ -139,9 +142,10 @@ pub fn build_tls_acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, String> {
                 .add(ca)
                 .map_err(|e| format!("adding ca cert: {}", e))?;
         }
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|e| format!("building client verifier: {}", e))?;
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|e| format!("building client verifier: {}", e))?;
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(cert_chain, key)
