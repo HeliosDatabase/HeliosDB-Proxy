@@ -101,7 +101,7 @@ pub fn temp_table_restore_statement(table: &TempTableInfo) -> String {
 }
 
 /// Session state information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionState {
     /// Session ID
     pub session_id: Uuid,
@@ -138,7 +138,7 @@ pub struct SessionState {
 }
 
 /// Temporary table information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TempTableInfo {
     /// Table name
     pub name: String,
@@ -153,7 +153,7 @@ pub struct TempTableInfo {
 }
 
 /// Column definition
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ColumnDef {
     /// Column name
     pub name: String,
@@ -166,7 +166,7 @@ pub struct ColumnDef {
 }
 
 /// Prepared statement information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PreparedStatementInfo {
     /// Statement name
     pub name: String,
@@ -328,6 +328,59 @@ pub struct SessionMigrateResult {
     pub error: Option<String>,
 }
 
+/// Signed warm session handoff payload exchanged between `[fleet]` peers
+/// alongside a [`crate::lsn::ResumeToken`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SessionHandoffBundle {
+    /// Serialized session parameters, prepared statements, and optional temp-table metadata.
+    pub state: SessionState,
+    /// Encoded `helios.resume_token` (`ht1.<payload>[.<hmac>]`) binding the handoff
+    /// to a minimum causal LSN and issue timestamp.
+    pub resume_token: String,
+}
+
+impl SessionHandoffBundle {
+    /// Build a handoff bundle signed with `secret` (when configured).
+    pub fn seal(state: SessionState, min_lsn: u64, secret: Option<&str>) -> Self {
+        let resume_token =
+            crate::lsn::ResumeToken::new(min_lsn, state.database.clone()).encode(secret);
+        Self {
+            state,
+            resume_token,
+        }
+    }
+
+    /// Verify the embedded [`crate::lsn::ResumeToken`] signature and TTL window,
+    /// returning the session state and verified minimum causal LSN.
+    pub fn open(&self, secret: Option<&str>, max_age_secs: u64) -> Result<(SessionState, u64)> {
+        let token = crate::lsn::ResumeToken::decode_and_verify(&self.resume_token, secret)
+            .map_err(|e| {
+                ProxyError::SessionMigration(format!("invalid handoff resume token: {e}"))
+            })?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let max_age_ms = max_age_secs.saturating_mul(1000);
+        if max_age_secs > 0
+            && token.issued_ms > 0
+            && now_ms.saturating_sub(token.issued_ms) > max_age_ms
+        {
+            return Err(ProxyError::SessionMigration(format!(
+                "handoff resume token expired (age > {}s)",
+                max_age_secs
+            )));
+        }
+        if !token.db.is_empty() && token.db != self.state.database {
+            return Err(ProxyError::SessionMigration(format!(
+                "handoff resume token database {:?} does not match session database {:?}",
+                token.db, self.state.database
+            )));
+        }
+        Ok((self.state.clone(), token.min_lsn))
+    }
+}
+
 /// Session Migrate Manager
 pub struct SessionMigrate {
     /// Saved session states
@@ -366,6 +419,54 @@ impl SessionMigrate {
     /// Enable or disable session migration
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+    }
+
+    /// Whether session migration is enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Export a cloned snapshot of `session_id` for cross-proxy handoff.
+    pub async fn export_session(&self, session_id: &Uuid) -> Option<SessionState> {
+        if !self.enabled {
+            return None;
+        }
+        self.get_session(session_id).await
+    }
+
+    /// Export all tracked sessions as signed [`SessionHandoffBundle`]s for
+    /// cross-proxy handoff over `[fleet]`.
+    pub async fn export_all_bundles(
+        &self,
+        min_lsn: u64,
+        secret: Option<&str>,
+    ) -> Vec<SessionHandoffBundle> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.sessions
+            .read()
+            .await
+            .values()
+            .cloned()
+            .map(|state| SessionHandoffBundle::seal(state, min_lsn, secret))
+            .collect()
+    }
+
+    /// Import a verified session snapshot from a peer proxy, respecting `max_sessions`.
+    pub async fn import_session(&self, state: SessionState) -> Result<()> {
+        if !self.enabled {
+            return Err(ProxyError::SessionMigration(
+                "session migration is disabled".to_string(),
+            ));
+        }
+        self.check_temp_tables(&state)?;
+        self.register_session(state).await
+    }
+
+    /// Current number of tracked warm sessions (non-blocking best effort).
+    pub fn tracked_sessions_approx(&self) -> usize {
+        self.sessions.try_read().map(|g| g.len()).unwrap_or(0)
     }
 
     /// Register a new session
@@ -1039,5 +1140,41 @@ mod tests {
         let stats = migrate.stats().await;
         assert_eq!(stats.active_sessions, 1);
         assert_eq!(stats.total_prepared_statements, 1);
+    }
+
+    #[tokio::test]
+    async fn handoff_bundle_verifies_resume_token_and_rejects_tamper_or_expiry() {
+        let session_id = Uuid::new_v4();
+        let mut state =
+            SessionState::new(session_id, "alice".into(), "appdb".into(), NodeId::new());
+        state.set_parameter("timezone".into(), "Europe/Berlin".into());
+        let bundle = SessionHandoffBundle::seal(state, 0x42, Some("fleet-secret"));
+
+        let (opened, min_lsn) = bundle.open(Some("fleet-secret"), 300).unwrap();
+        assert_eq!(opened.session_id, session_id);
+        assert_eq!(opened.timezone, "Europe/Berlin");
+        assert_eq!(min_lsn, 0x42);
+
+        // Wrong secret fails closed.
+        assert!(bundle.open(Some("wrong-secret"), 300).is_err());
+
+        // Mismatched database fails closed.
+        let mut mismatched = bundle.clone();
+        mismatched.state.database = "otherdb".into();
+        assert!(mismatched.open(Some("fleet-secret"), 300).is_err());
+
+        // Expired token fails closed.
+        let mut stale_tok = crate::lsn::ResumeToken::new(0x42, "appdb".into());
+        stale_tok.issued_ms = stale_tok.issued_ms.saturating_sub(600_000);
+        let expired = SessionHandoffBundle {
+            state: bundle.state.clone(),
+            resume_token: stale_tok.encode(Some("fleet-secret")),
+        };
+        assert!(expired.open(Some("fleet-secret"), 300).is_err());
+
+        // Import into target manager.
+        let target = SessionMigrate::new();
+        target.import_session(opened).await.unwrap();
+        assert!(target.export_session(&session_id).await.is_some());
     }
 }

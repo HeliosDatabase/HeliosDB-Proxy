@@ -637,6 +637,9 @@ pub trait JournalSink: Send + Sync {
     /// sink's sync policy. Called once at shutdown; a sink that keeps no
     /// buffered state has nothing to do.
     fn flush(&self) {}
+    /// Persist a sticky loss-of-capture marker so committed-history replay
+    /// continues to fail closed across restarts (`PX-S04`).
+    fn mark_capture_gap(&self) {}
 }
 
 /// Committed transactions in commit order, bounded by count and bytes.
@@ -951,6 +954,9 @@ impl TransactionJournal {
     /// history, even as an incomplete marker.
     pub fn mark_capture_gap(&self) {
         self.capture_gap.store(true, Ordering::Release);
+        if let Some(sink) = &self.sink {
+            sink.mark_capture_gap();
+        }
     }
 
     /// Whether committed-history replay must fail closed due to an unrecorded

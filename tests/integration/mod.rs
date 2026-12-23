@@ -147,7 +147,8 @@ fn test_module_03_health_checker_config() {
     });
 }
 
-/// Module 04 — Request Pipeline (PostgreSQL extended-query pipelining).
+/// Module 04 — Request Pipeline (deprecated library-only stub; removal in 4.0).
+#[allow(deprecated)]
 #[test]
 fn test_module_04_request_pipeline_config() {
     use heliosdb_proxy::pipeline::{PipelineConfig, RequestPipeline};

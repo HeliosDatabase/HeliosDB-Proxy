@@ -2288,7 +2288,12 @@ impl ProxyServer {
                                 && starts_cycle =>
                         {
                             Self::batch_schema_placement(
-                                schema, placement, batch, unnamed, registry, config,
+                                schema,
+                                placement,
+                                batch,
+                                unnamed.or(reparked).or(prior_unnamed),
+                                registry,
+                                config,
                             )
                         }
                         _ => placement,
@@ -2328,7 +2333,12 @@ impl ProxyServer {
                         }
                         #[cfg(feature = "schema-routing")]
                         if let Some(schema) = state.schema_analyzer.as_ref() {
-                            Self::note_batch_ddl(schema, batch, unnamed, registry);
+                            Self::note_batch_ddl(
+                                schema,
+                                batch,
+                                unnamed.or(reparked).or(prior_unnamed),
+                                registry,
+                            );
                         }
                     }
                     if let Some(node) = pinned {

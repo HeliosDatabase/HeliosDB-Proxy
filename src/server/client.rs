@@ -1861,6 +1861,14 @@ impl ProxyServer {
         // TR-07: a transaction still open when the session ends is rolled
         // back by the backend; drop its active journal.
         Self::journal_close(&session, &state).await;
+        if let Some(restorer) = state.cursor_restorer.as_ref() {
+            restorer.clear_session(&session.id).await;
+        }
+        if let Some(sm) = state.session_migrate.as_ref() {
+            if !state.draining.load(Ordering::Relaxed) {
+                sm.close_session(&session.id).await;
+            }
+        }
 
         // Session deregistration, the connections-closed metric, and the L1
         // cache reclaim are all handled by `_session_guard`'s Drop (which runs
@@ -2664,8 +2672,10 @@ impl ProxyServer {
         // reaches is marked at its Flush or Sync.
         let mut batch_locks = false;
         // ...and one that releases them all (`pg_advisory_unlock_all()`,
-        // `DISCARD ALL`): the mark is cleared when the cycle succeeds.
+        // `DISCARD ALL`): recorded on `Bind` and cleared only once an
+        // `Execute` reaches a backend and succeeds (surviving across `Flush`).
         let mut batch_unlocks = false;
+        let mut cycle_releases_locks = false;
         // What the batch's statements do to the state only the session's
         // backend has (`session_bound`), in order.
         let mut batch_bound = super::session_bound::Effect::default();
@@ -2708,6 +2718,28 @@ impl ProxyServer {
             tr.guc_epoch,
             tr.track_gucs && !tr.gucs_unknown && !tr.guc_cap_hit,
         );
+        if let Some(sm) = state.session_migrate.as_ref() {
+            let (user, database) = {
+                let vars = session.variables.read().await;
+                (
+                    session
+                        .verified_user_id()
+                        .map(str::to_owned)
+                        .or_else(|| vars.get("user").cloned())
+                        .unwrap_or_default(),
+                    vars.get("database").cloned().unwrap_or_default(),
+                )
+            };
+            let node_id = current_node
+                .as_deref()
+                .map(crate::journal_capture::node_id_for_backend)
+                .unwrap_or_default();
+            let _ = sm
+                .register_session(crate::session_migrate::SessionState::new(
+                    session.id, user, database, node_id,
+                ))
+                .await;
+        }
         if synced_guc_state.1 {
             session.guc_snapshot.lock().valid = true;
         }
@@ -4131,6 +4163,11 @@ impl ProxyServer {
                                         .last_response_error
                                         .load(std::sync::atomic::Ordering::Relaxed),
                                 );
+                                if let Some(restorer) = state.cursor_restorer.as_ref() {
+                                    let cursors: Vec<_> =
+                                        tr.held_cursors.iter().map(|(c, _)| c.clone()).collect();
+                                    restorer.sync_session_cursors(session.id, &cursors).await;
+                                }
                             }
                         }
                         // Transaction/Statement pooling: park the connection
@@ -4386,19 +4423,15 @@ impl ProxyServer {
                                 cycle_route.observe_parse(&parsed_facts, state);
                                 // A session-level advisory lock keeps the
                                 // tenant permit (session pooling) once the
-                                // batch reaches a backend (`batch_locks`); the
-                                // extended protocol never clears it.
+                                // batch reaches a backend (`batch_locks`).
+                                // Releases are tracked on `Bind` (not prepare-
+                                // only `Parse`) so preparing an unlock without
+                                // executing it never clears an active lock.
                                 if track_session_locks
                                     && !batch_locks
                                     && parsed_facts.takes_advisory_lock()
                                 {
                                     batch_locks = true;
-                                }
-                                if track_session_locks
-                                    && !batch_unlocks
-                                    && parsed_facts.releases_session_locks()
-                                {
-                                    batch_unlocks = true;
                                 }
                                 batch_bound = batch_bound.then(parsed_facts.session_bound_effect());
                                 batch_prepares |=
@@ -4688,6 +4721,9 @@ impl ProxyServer {
                         let runs = std::mem::take(&mut batch_executes);
                         let takes_locks = std::mem::take(&mut batch_locks);
                         let releases_locks = std::mem::take(&mut batch_unlocks);
+                        if releases_locks {
+                            cycle_releases_locks = true;
+                        }
                         let bound_effect = std::mem::take(&mut batch_bound);
                         let prepares = std::mem::take(&mut batch_prepares);
                         let status_before = session
@@ -5153,7 +5189,33 @@ impl ProxyServer {
                                             InFlight::Extended {
                                                 ext: ExtBatch {
                                                     batch: &batch,
-                                                    route_sql: pending_route_sql.as_deref(),
+                                                    route_sql: pending_route_sql.as_deref().or_else(
+                                                        || {
+                                                            batch_refs
+                                                                .first()
+                                                                .and_then(|n| {
+                                                                    stmt_facts
+                                                                        .get(n)
+                                                                        .and_then(|f| f.sql())
+                                                                        .or_else(|| {
+                                                                            stmt_registry
+                                                                                .get(n)
+                                                                                .and_then(|b| {
+                                                                                    Self::parse_msg_sql(b)
+                                                                                })
+                                                                        })
+                                                                })
+                                                                .or_else(|| {
+                                                                    batch_binds_unnamed
+                                                                        .then(|| {
+                                                                            unnamed_facts
+                                                                                .as_ref()
+                                                                                .and_then(|f| f.sql())
+                                                                        })
+                                                                        .flatten()
+                                                                })
+                                                        },
+                                                    ),
                                                     wait_ready,
                                                     defines: &batch_defines,
                                                     unnamed: held_unnamed.as_ref(),
@@ -5366,6 +5428,11 @@ impl ProxyServer {
                                         ext_failed,
                                     );
                                 }
+                                if let Some(restorer) = state.cursor_restorer.as_ref() {
+                                    let cursors: Vec<_> =
+                                        tr.held_cursors.iter().map(|(c, _)| c.clone()).collect();
+                                    restorer.sync_session_cursors(session.id, &cursors).await;
+                                }
                             }
                         }
                         // A session-level advisory lock the batch takes is
@@ -5376,17 +5443,19 @@ impl ProxyServer {
                             if let Some(bc) = current_node.as_ref().and_then(|n| conns.get_mut(n)) {
                                 bc.session_locks = true;
                             }
-                        } else if releases_locks
+                        } else if cycle_releases_locks
+                            && runs
                             && delivered
                             && !session.cycle_errored.load(Ordering::Relaxed)
                         {
-                            // `pg_advisory_unlock_all()` / `DISCARD ALL` ran
+                            // `pg_advisory_unlock_all()` / `DISCARD ALL` executed
                             // without an error (an unlock holds even if the
                             // transaction fails later): the connection that
                             // answered holds no session-level lock.
                             if let Some(bc) = current_node.as_ref().and_then(|n| conns.get_mut(n)) {
                                 bc.session_locks = false;
                             }
+                            cycle_releases_locks = false;
                         }
                         // Extended-protocol SETs (JDBC, Npgsql and tokio-postgres
                         // send `SET` this way) and transaction ends, tracked
@@ -5454,7 +5523,28 @@ impl ProxyServer {
                                     tr,
                                     ExtBatch {
                                         batch: &batch,
-                                        route_sql: pending_route_sql.as_deref(),
+                                        route_sql: pending_route_sql.as_deref().or_else(|| {
+                                            batch_refs
+                                                .first()
+                                                .and_then(|n| {
+                                                    stmt_facts.get(n).and_then(|f| f.sql()).or_else(
+                                                        || {
+                                                            stmt_registry.get(n).and_then(|b| {
+                                                                Self::parse_msg_sql(b)
+                                                            })
+                                                        },
+                                                    )
+                                                })
+                                                .or_else(|| {
+                                                    batch_binds_unnamed
+                                                        .then(|| {
+                                                            unnamed_facts
+                                                                .as_ref()
+                                                                .and_then(|f| f.sql())
+                                                        })
+                                                        .flatten()
+                                                })
+                                        }),
                                         wait_ready,
                                         defines: &batch_defines,
                                         unnamed: held_unnamed.as_ref(),
@@ -5682,6 +5772,7 @@ impl ProxyServer {
                             pending_route_sql = None;
                             pending_unnamed_parse = None;
                             batch_closed_unnamed = false;
+                            cycle_releases_locks = false;
                             cycle_route = CycleRoute::default();
                             ext_hooks.end_cycle();
                             batch_defines.clear();

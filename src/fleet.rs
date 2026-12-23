@@ -63,6 +63,8 @@ pub struct FleetStatusResponse {
     pub peers: Vec<String>,
     pub last_voted_term: u64,
     pub quorum_size: usize,
+    #[serde(default)]
+    pub session_migrate_sessions: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +93,7 @@ pub struct FleetCoordinator {
     fanout_timeout: Duration,
     routing: parking_lot::RwLock<Option<Arc<RoutingView>>>,
     health_probe: parking_lot::RwLock<Option<NodeHealthProbe>>,
+    session_migrate: parking_lot::RwLock<Option<Arc<crate::session_migrate::SessionMigrate>>>,
     votes: Mutex<VoteState>,
     term_seq: AtomicU64,
     client: reqwest::Client,
@@ -120,6 +123,7 @@ impl FleetCoordinator {
             fanout_timeout: timeout,
             routing: parking_lot::RwLock::new(None),
             health_probe: parking_lot::RwLock::new(None),
+            session_migrate: parking_lot::RwLock::new(None),
             votes: Mutex::new(VoteState::default()),
             term_seq: AtomicU64::new(1),
             client,
@@ -141,6 +145,88 @@ impl FleetCoordinator {
     pub fn attach_runtime(&self, routing: Arc<RoutingView>, health_probe: NodeHealthProbe) {
         *self.routing.write() = Some(routing);
         *self.health_probe.write() = Some(health_probe);
+    }
+
+    /// Attach the opt-in warm session migrator (`[fleet] session_migrate_enabled = true`).
+    pub fn attach_session_migrate(&self, migrate: Arc<crate::session_migrate::SessionMigrate>) {
+        *self.session_migrate.write() = Some(migrate);
+    }
+
+    /// Attached warm session migrator, if enabled.
+    pub fn session_migrate(&self) -> Option<Arc<crate::session_migrate::SessionMigrate>> {
+        self.session_migrate.read().clone()
+    }
+
+    /// Verify and accept an incoming peer session handoff bundle (`POST /api/fleet/session_handoff`).
+    pub async fn accept_session_handoff(
+        &self,
+        bundle: &crate::session_migrate::SessionHandoffBundle,
+    ) -> crate::Result<(uuid::Uuid, u64)> {
+        let Some(migrate) = self.session_migrate() else {
+            return Err(crate::ProxyError::SessionMigration(
+                "fleet session migration is not enabled on this proxy".to_string(),
+            ));
+        };
+        let (secret, max_age_secs) = {
+            let cfg = self.config.read();
+            (self.secret(), cfg.fleet.session_migrate_token_ttl_secs)
+        };
+        let (state, min_lsn) = bundle.open(secret.as_deref(), max_age_secs)?;
+        let session_id = state.session_id;
+        migrate.import_session(state).await?;
+        Ok((session_id, min_lsn))
+    }
+
+    /// Push a signed warm session handoff bundle to `peer_url` (`POST /api/fleet/session_handoff`).
+    pub async fn push_session_handoff(
+        &self,
+        peer_url: &str,
+        bundle: &crate::session_migrate::SessionHandoffBundle,
+    ) -> bool {
+        let body = serde_json::to_vec(bundle).unwrap_or_default();
+        let secret = self.secret();
+        let url = format!(
+            "{}/api/fleet/session_handoff",
+            peer_url.trim_end_matches('/')
+        );
+        let mut builder = self
+            .client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body.clone());
+        if let Some(s) = secret.as_deref() {
+            let (ts, sig) = Self::sign_request(s, "POST", "/api/fleet/session_handoff", &body);
+            builder = builder
+                .header(FLEET_TIMESTAMP_HEADER, ts)
+                .header(FLEET_SIGNATURE_HEADER, sig);
+        }
+        matches!(
+            tokio::time::timeout(self.fanout_timeout, builder.send()).await,
+            Ok(Ok(r)) if r.status().is_success()
+        )
+    }
+
+    /// Best-effort fan-out of all locally tracked warm sessions to configured
+    /// `fleet.peers` during a `SIGUSR2` handoff drain.
+    pub async fn fanout_session_handoffs(&self, min_lsn: u64) -> usize {
+        let Some(migrate) = self.session_migrate() else {
+            return 0;
+        };
+        let peers = self.peers();
+        if peers.is_empty() {
+            return 0;
+        }
+        let secret = self.secret();
+        let bundles = migrate.export_all_bundles(min_lsn, secret.as_deref()).await;
+        let mut pushed = 0usize;
+        for bundle in &bundles {
+            for peer in &peers {
+                if self.push_session_handoff(peer, bundle).await {
+                    pushed += 1;
+                }
+            }
+        }
+        pushed
     }
 
     /// Refresh live config / peers / secret after an admin reload.
@@ -166,6 +252,11 @@ impl FleetCoordinator {
             .and_then(|r| r.load().leader.clone())
             .or_else(|| cfg.primary_node().map(|n| n.address().to_string()));
         let last_voted_term = self.votes.lock().last_voted_term;
+        let session_migrate_sessions = self
+            .session_migrate
+            .read()
+            .as_ref()
+            .map_or(0, |m| m.tracked_sessions_approx());
         FleetStatusResponse {
             enabled: cfg.fleet.enabled,
             node_id: self.node_id.clone(),
@@ -175,6 +266,7 @@ impl FleetCoordinator {
             peers,
             last_voted_term,
             quorum_size,
+            session_migrate_sessions,
         }
     }
 
@@ -500,5 +592,45 @@ mod tests {
             old_primary: "db1:5432".into(),
         });
         assert!(!stale.granted);
+    }
+
+    #[tokio::test]
+    async fn accept_session_handoff_verifies_resume_token_and_stores_session() {
+        let mut cfg = ProxyConfig::default();
+        cfg.fleet.enabled = true;
+        cfg.fleet.secret = Some("handoff-secret".into());
+        cfg.fleet.session_migrate_enabled = true;
+        cfg.fleet.session_migrate_token_ttl_secs = 300;
+        let coord = FleetCoordinator::new(Arc::new(cfg));
+        let migrator = Arc::new(crate::session_migrate::SessionMigrate::new());
+        coord.attach_session_migrate(migrator.clone());
+
+        let sid = uuid::Uuid::new_v4();
+        let state = crate::session_migrate::SessionState::new(
+            sid,
+            "alice".into(),
+            "appdb".into(),
+            crate::NodeId::new(),
+        );
+        let bundle =
+            crate::session_migrate::SessionHandoffBundle::seal(state, 0x99, Some("handoff-secret"));
+        let (accepted_id, min_lsn) = coord.accept_session_handoff(&bundle).await.unwrap();
+        assert_eq!(accepted_id, sid);
+        assert_eq!(min_lsn, 0x99);
+        assert!(migrator.get_session(&sid).await.is_some());
+        assert_eq!(coord.status(false).session_migrate_sessions, 1);
+
+        // Wrong signature must fail closed.
+        let bad = crate::session_migrate::SessionHandoffBundle::seal(
+            crate::session_migrate::SessionState::new(
+                uuid::Uuid::new_v4(),
+                "alice".into(),
+                "appdb".into(),
+                crate::NodeId::new(),
+            ),
+            0x99,
+            Some("wrong"),
+        );
+        assert!(coord.accept_session_handoff(&bad).await.is_err());
     }
 }

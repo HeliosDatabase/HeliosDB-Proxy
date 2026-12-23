@@ -1,7 +1,10 @@
-//! Request Pipeline for HeliosProxy
+//! Request Pipeline for HeliosProxy (DEPRECATED — scheduled for removal in 4.0)
 //!
-//! Provides request pipelining to reduce latency by sending multiple requests
-//! without waiting for responses. Supports PostgreSQL protocol pipelining.
+//! Library-only helper retained temporarily for API compatibility.
+//! PostgreSQL wire pipelining is handled directly by the daemon's
+//! extended-protocol `Flush`/`Sync` relay and this module is intentionally
+//! excluded from the proxy runtime.
+#![allow(deprecated)]
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -12,9 +15,17 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 /// Connection ID type
+#[deprecated(
+    since = "3.5.0",
+    note = "Library-only module scheduled for removal in 4.0; PostgreSQL wire pipelining is handled directly by the proxy's extended-protocol Flush/Sync relay."
+)]
 pub type ConnectionId = u64;
 
 /// Request ID for tracking pipelined requests
+#[deprecated(
+    since = "3.5.0",
+    note = "Library-only module scheduled for removal in 4.0; PostgreSQL wire pipelining is handled directly by the proxy's extended-protocol Flush/Sync relay."
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RequestId(u64);
 
@@ -25,6 +36,10 @@ impl RequestId {
 }
 
 /// Pipeline configuration
+#[deprecated(
+    since = "3.5.0",
+    note = "Library-only module scheduled for removal in 4.0; PostgreSQL wire pipelining is handled directly by the proxy's extended-protocol Flush/Sync relay."
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineConfig {
     /// Maximum depth of the pipeline per connection
@@ -52,6 +67,10 @@ impl Default for PipelineConfig {
 }
 
 /// A pending request in the pipeline
+#[deprecated(
+    since = "3.5.0",
+    note = "Library-only module scheduled for removal in 4.0; PostgreSQL wire pipelining is handled directly by the proxy's extended-protocol Flush/Sync relay."
+)]
 #[derive(Debug)]
 pub struct PendingRequest {
     /// Request ID
@@ -65,6 +84,10 @@ pub struct PendingRequest {
 }
 
 /// Pipeline response
+#[deprecated(
+    since = "3.5.0",
+    note = "Library-only module scheduled for removal in 4.0; PostgreSQL wire pipelining is handled directly by the proxy's extended-protocol Flush/Sync relay."
+)]
 #[derive(Debug)]
 pub struct PipelineResponse {
     /// Request ID
@@ -80,6 +103,10 @@ pub struct PipelineResponse {
 }
 
 /// Ticket for awaiting a pipelined response
+#[deprecated(
+    since = "3.5.0",
+    note = "Library-only module scheduled for removal in 4.0; PostgreSQL wire pipelining is handled directly by the proxy's extended-protocol Flush/Sync relay."
+)]
 pub struct Ticket {
     rx: oneshot::Receiver<PipelineResponse>,
 }
@@ -100,6 +127,10 @@ impl Ticket {
 }
 
 /// Pipeline error types
+#[deprecated(
+    since = "3.5.0",
+    note = "Library-only module scheduled for removal in 4.0; PostgreSQL wire pipelining is handled directly by the proxy's extended-protocol Flush/Sync relay."
+)]
 #[derive(Debug, Clone)]
 pub enum PipelineError {
     /// Pipeline is full
@@ -129,6 +160,10 @@ impl std::fmt::Display for PipelineError {
 impl std::error::Error for PipelineError {}
 
 /// Pipeline statistics
+#[deprecated(
+    since = "3.5.0",
+    note = "Library-only module scheduled for removal in 4.0; PostgreSQL wire pipelining is handled directly by the proxy's extended-protocol Flush/Sync relay."
+)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PipelineStats {
     /// Total requests submitted
@@ -171,6 +206,10 @@ impl Default for ConnectionPipeline {
 /// Request Pipeline Manager
 ///
 /// Manages pipelined requests across multiple connections.
+#[deprecated(
+    since = "3.5.0",
+    note = "Library-only module scheduled for removal in 4.0; PostgreSQL wire pipelining is handled directly by the proxy's extended-protocol Flush/Sync relay."
+)]
 pub struct RequestPipeline {
     /// Configuration
     config: PipelineConfig,

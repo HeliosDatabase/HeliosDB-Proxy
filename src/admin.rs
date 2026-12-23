@@ -574,7 +574,9 @@ impl AdminServer {
             let has_fleet_sig = method == "POST"
                 && matches!(
                     path_only,
-                    "/api/fleet/promote_claim" | "/api/fleet/invalidate"
+                    "/api/fleet/promote_claim"
+                        | "/api/fleet/invalidate"
+                        | "/api/fleet/session_handoff"
                 )
                 && headers.iter().any(|h| {
                     h.split_once(':').is_some_and(|(k, _)| {
@@ -657,7 +659,7 @@ impl AdminServer {
         if method == "POST"
             && matches!(
                 path_only,
-                "/api/fleet/promote_claim" | "/api/fleet/invalidate"
+                "/api/fleet/promote_claim" | "/api/fleet/invalidate" | "/api/fleet/session_handoff"
             )
             && !bearer_ok
         {
@@ -1266,6 +1268,9 @@ impl AdminServer {
                 Self::handle_fleet_promote_claim(body, state).await
             }
             ("POST", "/api/fleet/invalidate") => Self::handle_fleet_invalidate(body, state).await,
+            ("POST", "/api/fleet/session_handoff") => {
+                Self::handle_fleet_session_handoff(body, state).await
+            }
             ("POST", "/api/admin/drain") => Self::handle_admin_drain(true, state).await,
             ("POST", "/api/admin/undrain") => Self::handle_admin_drain(false, state).await,
             ("POST", "/api/admin/reload") => Self::handle_admin_reload(state).await,
@@ -4753,6 +4758,7 @@ impl AdminServer {
                 "peers": [],
                 "last_voted_term": 0,
                 "quorum_size": 1,
+                "session_migrate_sessions": 0,
             }),
         ))
     }
@@ -4812,6 +4818,40 @@ impl AdminServer {
                 "plugins_reloaded": plugins_reloaded,
             }),
         ))
+    }
+
+    async fn handle_fleet_session_handoff(
+        body: Option<&str>,
+        state: &Arc<AdminState>,
+    ) -> Result<(u16, serde_json::Value)> {
+        let Some(fleet) = state.fleet.read().await.clone() else {
+            return Ok((
+                503,
+                serde_json::json!({ "error": "fleet coordinator not attached" }),
+            ));
+        };
+        let bundle: crate::session_migrate::SessionHandoffBundle = match serde_json::from_str(
+            body.unwrap_or(""),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok((
+                    400,
+                    serde_json::json!({ "error": format!("invalid session_handoff JSON: {e}") }),
+                ));
+            }
+        };
+        match fleet.accept_session_handoff(&bundle).await {
+            Ok((session_id, min_lsn)) => Ok((
+                200,
+                serde_json::json!({
+                    "accepted": true,
+                    "session_id": session_id,
+                    "min_lsn": min_lsn,
+                }),
+            )),
+            Err(e) => Ok((400, serde_json::json!({ "error": e.to_string() }))),
+        }
     }
 
     async fn handle_admin_drain(
@@ -10303,5 +10343,60 @@ mod session_policy_counter_tests {
             "{cancel_resp}"
         );
         assert!(cancel_resp.contains("cancelled: drill"), "{cancel_resp}");
+    }
+
+    #[tokio::test]
+    async fn fleet_session_handoff_verifies_hmac_and_imports_bundle() {
+        let mut cfg = crate::config::ProxyConfig::default();
+        cfg.add_node("127.0.0.1:5432", "primary").unwrap();
+        cfg.fleet.enabled = true;
+        cfg.fleet.secret = Some("fleet-handoff-key".into());
+        cfg.fleet.session_migrate_enabled = true;
+        let fleet = Arc::new(crate::fleet::FleetCoordinator::new(Arc::new(cfg)));
+        let migrator = Arc::new(crate::session_migrate::SessionMigrate::new());
+        fleet.attach_session_migrate(migrator.clone());
+
+        let state = Arc::new(AdminState::new());
+        state.with_fleet(fleet).await;
+
+        let sid = uuid::Uuid::new_v4();
+        let session = crate::session_migrate::SessionState::new(
+            sid,
+            "alice".into(),
+            "appdb".into(),
+            crate::NodeId::new(),
+        );
+        let bundle = crate::session_migrate::SessionHandoffBundle::seal(
+            session,
+            0x1234,
+            Some("fleet-handoff-key"),
+        );
+        let body = serde_json::to_string(&bundle).unwrap();
+
+        // Missing signature fails closed with 401.
+        let unsigned_req = format!(
+            "POST /api/fleet/session_handoff HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = admin_http_exchange(state.clone(), false, &unsigned_req).await;
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+
+        // Valid HMAC signature + valid ResumeToken imports session.
+        let (ts, sig) = crate::fleet::FleetCoordinator::sign_request(
+            "fleet-handoff-key",
+            "POST",
+            "/api/fleet/session_handoff",
+            body.as_bytes(),
+        );
+        let signed_req = format!(
+            "POST /api/fleet/session_handoff HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{}: {ts}\r\n{}: {sig}\r\nContent-Length: {}\r\n\r\n{body}",
+            crate::fleet::FLEET_TIMESTAMP_HEADER,
+            crate::fleet::FLEET_SIGNATURE_HEADER,
+            body.len()
+        );
+        let ok_resp = admin_http_exchange(state, false, &signed_req).await;
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_resp}");
+        assert!(ok_resp.contains("\"accepted\":true"), "{ok_resp}");
+        assert!(migrator.get_session(&sid).await.is_some());
     }
 }

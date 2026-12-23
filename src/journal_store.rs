@@ -107,7 +107,13 @@ pub struct Recovered {
     pub truncated_bytes: u64,
     /// Segments found.
     pub segments: usize,
+    /// True when a durable `capture.gap` marker exists (an unrepresented
+    /// transaction loss occurred under a bounded tenant budget; replay must
+    /// fail closed until the operator clears/rebuilds the journal).
+    pub capture_gap: bool,
 }
+
+const CAPTURE_GAP_FILE: &str = "capture.gap";
 
 enum Msg {
     Record(Arc<TransactionJournalEntry>),
@@ -119,6 +125,7 @@ pub struct SegmentSink {
     tx: SyncSender<Msg>,
     dropped: AtomicU64,
     healthy: Arc<AtomicBool>,
+    capture_gap_persisted: AtomicBool,
     dir: PathBuf,
 }
 
@@ -161,6 +168,35 @@ impl JournalSink for SegmentSink {
     fn flush(&self) {
         // The inherent method: queue a flush marker and wait for the writer.
         SegmentSink::flush(self);
+    }
+
+    fn mark_capture_gap(&self) {
+        if self.capture_gap_persisted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let path = self.dir.join(CAPTURE_GAP_FILE);
+        let result = (|| -> io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            }
+            f.write_all(b"capture_gap\n")?;
+            f.sync_all()
+        })();
+        if let Err(e) = result {
+            self.capture_gap_persisted.store(false, Ordering::Release);
+            self.healthy.store(false, Ordering::Relaxed);
+            tracing::error!(path = %path.display(), error = %e, "failed to persist journal capture.gap marker");
+        }
     }
 }
 
@@ -284,7 +320,10 @@ impl SegmentStore {
         max_bytes: usize,
     ) -> io::Result<(Self, Recovered)> {
         ensure_journal_dir(&cfg.dir)?;
-        let mut rec = Recovered::default();
+        let mut rec = Recovered {
+            capture_gap: cfg.dir.join(CAPTURE_GAP_FILE).exists(),
+            ..Default::default()
+        };
         let segments = list_segments(&cfg.dir)?;
         rec.segments = segments.len();
         let mut ring: VecDeque<TransactionJournalEntry> = VecDeque::new();
@@ -355,6 +394,7 @@ impl SegmentStore {
             tx,
             dropped: AtomicU64::new(0),
             healthy: healthy.clone(),
+            capture_gap_persisted: AtomicBool::new(self.cfg.dir.join(CAPTURE_GAP_FILE).exists()),
             dir: self.cfg.dir.clone(),
         });
         let cfg = self.cfg;
@@ -699,6 +739,26 @@ mod tests {
         journal.flush_sink();
         let (_, rec) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
         assert_eq!(rec.records_read, 3, "flushed before the writer thread ends");
+        assert!(!rec.capture_gap);
+
+        // PX-S04: incomplete tenant-budget entries persist in segments and
+        // capture.gap persists across restart so replay fails closed.
+        let mut incomplete =
+            TransactionJournalEntry::new(Uuid::new_v4(), Uuid::new_v4(), NodeId::new(), 0);
+        incomplete.mark_incomplete("tenant journal byte budget exceeded");
+        journal.record_committed_sync(incomplete, "COMMIT");
+        journal.mark_capture_gap();
+        journal.flush_sink();
+        let (_, reopened) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
+        assert!(reopened.capture_gap);
+        assert!(
+            reopened
+                .transactions
+                .iter()
+                .any(|t| t.incomplete_reason.as_deref()
+                    == Some("tenant journal byte budget exceeded"))
+        );
+
         assert!(!TransactionJournal::new().has_sink());
         TransactionJournal::new().flush_sink(); // no sink: nothing to do
     }
@@ -869,6 +929,7 @@ mod tests {
             tx: tx_ch,
             dropped: AtomicU64::new(0),
             healthy: Arc::new(AtomicBool::new(true)),
+            capture_gap_persisted: AtomicBool::new(false),
             dir: c.dir,
         };
         assert!(sink.append(&Arc::new(tx(1, "a"))));

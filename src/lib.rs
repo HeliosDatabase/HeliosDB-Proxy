@@ -124,6 +124,7 @@ pub mod metrics_hist;
 pub mod mirror;
 pub mod node_overrides;
 pub mod node_slots;
+/// Deprecated library-only pipelining stub (scheduled for removal in 4.0).
 pub mod pipeline;
 pub mod plugin_artefact;
 pub mod plugin_registry;
@@ -684,6 +685,7 @@ mod postgresql_compat_tests {
     }
 
     /// Pipeline supports PostgreSQL extended query protocol pipelining.
+    #[allow(deprecated)]
     #[tokio::test]
     async fn test_pg_pipelining() {
         use pipeline::*;

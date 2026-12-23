@@ -1775,3 +1775,66 @@ async fn gateways_with_use_proxy_auth_enforce_jwt_roles_tenancy_and_expose_admin
     assert_eq!(stats_json["auth"]["successes_total"], 4);
     assert_eq!(stats_json["auth"]["rejections_total"], 3);
 }
+
+/// PX-S06: a concurrent burst of valid clients connecting under transaction
+/// pooling must not trigger spurious auth failures or false `AuthBurst` events.
+#[cfg(feature = "pool-modes")]
+#[tokio::test]
+async fn transaction_mode_connect_burst_causes_no_false_auth_failure() {
+    let backend = RoleBackend::start().await;
+    let dir = crate::test_tmp::tempdir();
+    let mut config = jwt_config(backend.addr, &dir);
+    config.pool_mode.mode = crate::config::PoolingMode::Transaction;
+    config.pool_mode.min_idle = 0;
+    let server = Arc::new(ProxyServer::new(config.clone()).unwrap());
+    let cfg = Arc::new(config);
+
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let state = server.state.clone();
+        let srv = server.clone();
+        let cfg = cfg.clone();
+        tasks.push(tokio::spawn(async move {
+            let (mut client, handler) = connect(&state, &srv, &cfg).await;
+            client
+                .write_all(&startup_with(&[("user", "alice"), ("database", "appdb")]))
+                .await
+                .unwrap();
+            assert_eq!(read_frame(&mut client).await, auth_request(3, b""));
+            client
+                .write_all(&password(&token(&test_keys::claims(""))))
+                .await
+                .unwrap();
+            read_startup_success(&mut client).await;
+            client
+                .write_all(&wire_frame(b'Q', b"SELECT 1\0"))
+                .await
+                .unwrap();
+            read_simple_query_reply(&mut client).await;
+            terminate(client, handler).await;
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+
+    let (status, metrics_json) =
+        crate::admin::AdminServer::route_request("GET", "/metrics", None, &server.admin_state)
+            .await
+            .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(metrics_json["auth"]["successes"], 16);
+    assert_eq!(metrics_json["auth"]["rejections"], 0);
+    assert_eq!(metrics_json["auth"]["refused"], 0);
+    #[cfg(feature = "anomaly-detection")]
+    {
+        let bursts = server
+            .state
+            .anomaly_detector
+            .recent_events(16)
+            .into_iter()
+            .filter(|e| matches!(e, crate::anomaly::AnomalyEvent::AuthBurst { .. }))
+            .count();
+        assert_eq!(bursts, 0, "valid connect burst must never trip AuthBurst");
+    }
+}
