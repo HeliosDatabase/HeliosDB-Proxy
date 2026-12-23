@@ -157,30 +157,24 @@ impl StatementType {
     /// (bare prefix match, no word boundary), matching the original
     /// `to_uppercase().starts_with(..)` classification.
     pub fn from_sql(sql: &str) -> Self {
-        let s = sql.trim();
-        if starts_with_ci(s, "SELECT") {
-            StatementType::Select
-        } else if starts_with_ci(s, "INSERT") {
-            StatementType::Insert
-        } else if starts_with_ci(s, "UPDATE") {
-            StatementType::Update
-        } else if starts_with_ci(s, "DELETE") {
-            StatementType::Delete
-        } else if starts_with_ci(s, "CREATE")
-            || starts_with_ci(s, "ALTER")
-            || starts_with_ci(s, "DROP")
-        {
-            StatementType::Ddl
-        } else if starts_with_ci(s, "BEGIN")
-            || starts_with_ci(s, "COMMIT")
-            || starts_with_ci(s, "ROLLBACK")
-            || starts_with_ci(s, "SAVEPOINT")
-        {
-            StatementType::Transaction
-        } else if starts_with_ci(s, "SET") {
-            StatementType::Set
-        } else {
-            StatementType::Other
+        let s = sql.trim_start();
+        let Some(&first) = s.as_bytes().first() else {
+            return StatementType::Other;
+        };
+        match first & !0x20 {
+            b'S' if starts_with_ci(s, "SELECT") => StatementType::Select,
+            b'S' if starts_with_ci(s, "SAVEPOINT") => StatementType::Transaction,
+            b'S' if starts_with_ci(s, "SET") => StatementType::Set,
+            b'I' if starts_with_ci(s, "INSERT") => StatementType::Insert,
+            b'U' if starts_with_ci(s, "UPDATE") => StatementType::Update,
+            b'D' if starts_with_ci(s, "DELETE") => StatementType::Delete,
+            b'D' if starts_with_ci(s, "DROP") => StatementType::Ddl,
+            b'C' if starts_with_ci(s, "CREATE") => StatementType::Ddl,
+            b'C' if starts_with_ci(s, "COMMIT") => StatementType::Transaction,
+            b'A' if starts_with_ci(s, "ALTER") => StatementType::Ddl,
+            b'B' if starts_with_ci(s, "BEGIN") => StatementType::Transaction,
+            b'R' if starts_with_ci(s, "ROLLBACK") => StatementType::Transaction,
+            _ => StatementType::Other,
         }
     }
 
@@ -833,7 +827,7 @@ impl Evicted {
 /// What a commit produced under the lock; finished outside it.
 struct Committed {
     seq: u64,
-    tx: Arc<TransactionJournalEntry>,
+    tx: Option<Arc<TransactionJournalEntry>>,
     evicted: Evicted,
 }
 
@@ -1034,21 +1028,69 @@ impl TransactionJournal {
         from: chrono::DateTime<chrono::Utc>,
         to: chrono::DateTime<chrono::Utc>,
     ) -> Vec<(Uuid, JournalEntry)> {
-        // Collect under the lock ONLY; the sort runs after the guard is
-        // dropped so a wide window cannot stall live journal writers (O-04).
-        let mut out: Vec<(Uuid, JournalEntry)> = {
+        if from > to {
+            return Vec::new();
+        }
+        // Snapshot only Arc handles and contiguous matching index runs under the
+        // lock so a wide window performs zero JournalEntry deep-clones and zero
+        // Vec reallocations while holding `committed`.
+        let (matched_txs, runs, total) = {
             let store = self.committed.lock();
-            let mut out: Vec<(Uuid, JournalEntry)> = Vec::new();
+            let mut matched_txs: Vec<Arc<TransactionJournalEntry>> = Vec::new();
+            let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+            let mut total = 0usize;
             for j in store.iter() {
-                for entry in &j.entries {
+                let mut tx_slot: Option<usize> = None;
+                let mut run_start: Option<usize> = None;
+                for (idx, entry) in j.entries.iter().enumerate() {
                     if entry.timestamp >= from && entry.timestamp <= to {
-                        out.push((j.tx_id, entry.clone()));
+                        if run_start.is_none() {
+                            run_start = Some(idx);
+                        }
+                    } else if let Some(start) = run_start.take() {
+                        let slot = *tx_slot.get_or_insert_with(|| {
+                            let s = matched_txs.len();
+                            matched_txs.push(Arc::clone(j));
+                            s
+                        });
+                        runs.push((slot, start, idx));
+                        total += idx - start;
                     }
                 }
+                if let Some(start) = run_start {
+                    let end = j.entries.len();
+                    let slot = *tx_slot.get_or_insert_with(|| {
+                        let s = matched_txs.len();
+                        matched_txs.push(Arc::clone(j));
+                        s
+                    });
+                    runs.push((slot, start, end));
+                    total += end - start;
+                }
             }
-            out
+            (matched_txs, runs, total)
         };
-        out.sort_by_key(|(_, e)| e.timestamp);
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(total);
+        let mut sorted = true;
+        let mut prev_ts: Option<chrono::DateTime<chrono::Utc>> = None;
+        for (slot, start, end) in runs {
+            let tx = &matched_txs[slot];
+            for entry in &tx.entries[start..end] {
+                if let Some(prev) = prev_ts {
+                    if entry.timestamp < prev {
+                        sorted = false;
+                    }
+                }
+                prev_ts = Some(entry.timestamp);
+                out.push((tx.tx_id, entry.clone()));
+            }
+        }
+        if !sorted {
+            out.sort_by_key(|(_, e)| e.timestamp);
+        }
         out
     }
 
@@ -1091,7 +1133,7 @@ impl TransactionJournal {
         tx.committed_at = Some(stamp.at);
         tx.commit_tag = Some(stamp.tag);
         tx.active = false;
-        let size = tx.total_size();
+        let size = tx.tracked_size();
         let mut tx = Arc::new(tx);
         let mut store = self.committed.lock();
         let seq = self.next_commit_seq.fetch_add(1, Ordering::SeqCst);
@@ -1099,22 +1141,22 @@ impl TransactionJournal {
         if let Some(t) = Arc::get_mut(&mut tx) {
             t.commit_seq = Some(seq);
         }
-        let evicted = store.push(
-            tx.clone(),
-            size,
-            self.max_committed,
-            self.max_committed_bytes,
-        );
+        let sink_tx = self.sink.is_some().then(|| Arc::clone(&tx));
+        let evicted = store.push(tx, size, self.max_committed, self.max_committed_bytes);
         drop(store);
-        Committed { seq, tx, evicted }
+        Committed {
+            seq,
+            tx: sink_tx,
+            evicted,
+        }
     }
 
     /// Count the commit, hand the record to the durable sink and drop what the
     /// caps evicted — all outside the lock (the sink never blocks).
     fn after_commit(&self, c: Committed) -> u64 {
         self.committed_total.fetch_add(1, Ordering::Relaxed);
-        if let Some(sink) = self.sink.as_ref() {
-            if !sink.append(&c.tx) {
+        if let (Some(sink), Some(tx)) = (self.sink.as_ref(), c.tx.as_ref()) {
+            if !sink.append(tx) {
                 self.dropped_total.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1237,7 +1279,7 @@ impl TransactionJournal {
                 "Transaction journal entries limit exceeded".to_string(),
             ));
         }
-        if journal.total_size() >= self.max_size {
+        if journal.tracked_size() >= self.max_size {
             return Err(ProxyError::Internal(
                 "Transaction journal size limit exceeded".to_string(),
             ));
@@ -2258,5 +2300,69 @@ mod tests {
             );
             assert!(seen.insert(id), "auto-commit tx ids must be unique");
         }
+    }
+
+    #[test]
+    fn statement_type_from_sql_matches_all_keywords() {
+        for (sql, expected) in [
+            ("select * from t", StatementType::Select),
+            ("  SELECT 1", StatementType::Select),
+            ("insert into t values (1)", StatementType::Insert),
+            ("UPDATE t SET x = 1", StatementType::Update),
+            ("delete from t", StatementType::Delete),
+            ("CREATE TABLE t(id int)", StatementType::Ddl),
+            ("alter table t add x int", StatementType::Ddl),
+            ("DROP TABLE t", StatementType::Ddl),
+            ("begin", StatementType::Transaction),
+            ("COMMIT", StatementType::Transaction),
+            ("rollback", StatementType::Transaction),
+            ("savepoint sp", StatementType::Transaction),
+            ("set work_mem = '4MB'", StatementType::Set),
+            ("EXPLAIN SELECT 1", StatementType::Other),
+            ("   ", StatementType::Other),
+        ] {
+            assert_eq!(StatementType::from_sql(sql), expected, "{sql:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn entries_in_window_handles_reversed_and_partial_runs() {
+        let j = TransactionJournal::new();
+        let now = chrono::Utc::now();
+        let t0 = now - chrono::Duration::seconds(30);
+        let t1 = now - chrono::Duration::seconds(20);
+        let t2 = now - chrono::Duration::seconds(10);
+        let t3 = now;
+
+        // Reversed window short-circuits cleanly.
+        assert!(j.entries_in_window(t3, t0).await.is_empty());
+
+        let tx_id = Uuid::new_v4();
+        let mut tx = TransactionJournalEntry::new(tx_id, Uuid::new_v4(), NodeId::new(), 0);
+        for (seq, ts) in [(1, t0), (2, t2), (3, t1), (4, t3)] {
+            tx.add_entry(JournalEntry {
+                sequence: seq,
+                statement: format!("INSERT INTO t VALUES ({seq})"),
+                parameters: Vec::new(),
+                param_types: Vec::new(),
+                result_checksum: None,
+                rows_affected: Some(1),
+                timestamp: ts,
+                statement_type: StatementType::Insert,
+                duration_ms: 1,
+                outcome: StatementOutcome::Unobserved,
+                protocol: WireProtocol::Simple,
+            });
+        }
+        j.record_committed(tx, "COMMIT").await;
+
+        let mid = j.entries_in_window(t1, t2).await;
+        assert_eq!(mid.len(), 2);
+        assert_eq!(mid[0].1.sequence, 3);
+        assert_eq!(mid[1].1.sequence, 2);
+
+        let all = j.entries_in_window(t0, t3).await;
+        let seqs: Vec<u64> = all.into_iter().map(|(_, e)| e.sequence).collect();
+        assert_eq!(seqs, vec![1, 3, 2, 4]);
     }
 }

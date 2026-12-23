@@ -206,101 +206,139 @@ fn classify_single(sql: &str) -> StmtKind {
     }
     let (w, rest) = first_word(s);
     let (w2, rest2) = first_word(rest.trim_start());
-    let upper = |kw: &str| word_eq(w, kw);
-    if upper("BEGIN") || upper("START") {
-        return StmtKind::Control(Control::Begin);
-    }
-    if upper("COMMIT") || upper("END") {
-        return if word_eq(w2, "PREPARED") {
-            StmtKind::Control(Control::Passive)
-        } else {
-            StmtKind::Control(Control::Commit)
-        };
-    }
-    if upper("ROLLBACK") || upper("ABORT") {
-        if word_eq(w2, "PREPARED") {
-            return StmtKind::Control(Control::Passive);
-        }
-        // ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] name
-        let mut r = rest;
-        let mut w2 = w2;
-        let mut rest2 = rest2;
-        if word_eq(w2, "WORK") || word_eq(w2, "TRANSACTION") {
-            r = rest2;
-            let (a, b) = first_word(r.trim_start());
-            w2 = a;
-            rest2 = b;
-        }
-        let _ = r;
-        if word_eq(w2, "TO") {
-            let after = rest2.trim_start();
-            let (w3, rest3) = first_word(after);
-            let name = if word_eq(w3, "SAVEPOINT") {
-                savepoint_name(rest3)
+    let first_upper = w.as_bytes().first().map(|b| b & !0x20).unwrap_or(0);
+    match first_upper {
+        b'B' if word_eq(w, "BEGIN") => return StmtKind::Control(Control::Begin),
+        b'S' if word_eq(w, "START") => return StmtKind::Control(Control::Begin),
+        b'C' if word_eq(w, "COMMIT") => {
+            return if word_eq(w2, "PREPARED") {
+                StmtKind::Control(Control::Passive)
             } else {
-                savepoint_name(after)
+                StmtKind::Control(Control::Commit)
             };
-            return StmtKind::Control(Control::RollbackTo(name));
         }
-        return StmtKind::Control(Control::Rollback);
-    }
-    if upper("SAVEPOINT") {
-        return StmtKind::Control(Control::Savepoint(savepoint_name(rest)));
-    }
-    if upper("RELEASE") {
-        let name = if word_eq(w2, "SAVEPOINT") {
-            savepoint_name(rest2)
-        } else {
-            savepoint_name(rest)
-        };
-        return StmtKind::Control(Control::Release(name));
-    }
-    if upper("PREPARE") {
-        return if word_eq(w2, "TRANSACTION") {
-            StmtKind::Control(Control::PrepareTransaction)
-        } else {
-            // PREPARE name AS ... defines a session-scoped statement; the
-            // definition itself changes no data.
-            StmtKind::Read
-        };
-    }
-    if upper("EXECUTE") {
-        return StmtKind::Opaque;
-    }
-    if upper("COPY") {
-        // COPY ... FROM loads rows; COPY ... TO only reads.
-        return if contains_ci(s, " FROM ") || contains_ci(s, " FROM\n") || contains_ci(s, " FROM\t")
-        {
-            StmtKind::Copy
-        } else {
-            StmtKind::Read
-        };
-    }
-    if upper("WITH") {
-        // Upper-cased the Unicode way when it is not ASCII, as HeliosDB-Lite
-        // matches keywords: `ınsert` (a dotless `ı`) holds `INSERT` then.
-        let upper_text;
-        let text = if s.is_ascii() {
-            s
-        } else {
-            upper_text = s.to_uppercase();
-            upper_text.as_str()
-        };
-        return if ["INSERT", "UPDATE", "DELETE", "MERGE"]
-            .iter()
-            .any(|kw| contains_ci(text, kw))
-        {
-            StmtKind::Write
-        } else {
-            StmtKind::Read
-        };
-    }
-    const WRITES: [&str; 17] = [
-        "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT",
-        "REVOKE", "REFRESH", "COMMENT", "SECURITY", "IMPORT", "CALL", "DO", "REASSIGN",
-    ];
-    if WRITES.iter().any(|kw| upper(kw)) {
-        return StmtKind::Write;
+        b'E' if word_eq(w, "END") => {
+            return if word_eq(w2, "PREPARED") {
+                StmtKind::Control(Control::Passive)
+            } else {
+                StmtKind::Control(Control::Commit)
+            };
+        }
+        b'R' if word_eq(w, "ROLLBACK") => {
+            if word_eq(w2, "PREPARED") {
+                return StmtKind::Control(Control::Passive);
+            }
+            // ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] name
+            let mut w2 = w2;
+            let mut rest2 = rest2;
+            if word_eq(w2, "WORK") || word_eq(w2, "TRANSACTION") {
+                let (a, b) = first_word(rest2.trim_start());
+                w2 = a;
+                rest2 = b;
+            }
+            if word_eq(w2, "TO") {
+                let after = rest2.trim_start();
+                let (w3, rest3) = first_word(after);
+                let name = if word_eq(w3, "SAVEPOINT") {
+                    savepoint_name(rest3)
+                } else {
+                    savepoint_name(after)
+                };
+                return StmtKind::Control(Control::RollbackTo(name));
+            }
+            return StmtKind::Control(Control::Rollback);
+        }
+        b'A' if word_eq(w, "ABORT") => {
+            if word_eq(w2, "PREPARED") {
+                return StmtKind::Control(Control::Passive);
+            }
+            let mut w2 = w2;
+            let mut rest2 = rest2;
+            if word_eq(w2, "WORK") || word_eq(w2, "TRANSACTION") {
+                let (a, b) = first_word(rest2.trim_start());
+                w2 = a;
+                rest2 = b;
+            }
+            if word_eq(w2, "TO") {
+                let after = rest2.trim_start();
+                let (w3, rest3) = first_word(after);
+                let name = if word_eq(w3, "SAVEPOINT") {
+                    savepoint_name(rest3)
+                } else {
+                    savepoint_name(after)
+                };
+                return StmtKind::Control(Control::RollbackTo(name));
+            }
+            return StmtKind::Control(Control::Rollback);
+        }
+        b'S' if word_eq(w, "SAVEPOINT") => {
+            return StmtKind::Control(Control::Savepoint(savepoint_name(rest)));
+        }
+        b'R' if word_eq(w, "RELEASE") => {
+            let name = if word_eq(w2, "SAVEPOINT") {
+                savepoint_name(rest2)
+            } else {
+                savepoint_name(rest)
+            };
+            return StmtKind::Control(Control::Release(name));
+        }
+        b'P' if word_eq(w, "PREPARE") => {
+            return if word_eq(w2, "TRANSACTION") {
+                StmtKind::Control(Control::PrepareTransaction)
+            } else {
+                // PREPARE name AS ... defines a session-scoped statement; the
+                // definition itself changes no data.
+                StmtKind::Read
+            };
+        }
+        b'E' if word_eq(w, "EXECUTE") => return StmtKind::Opaque,
+        b'C' if word_eq(w, "COPY") => {
+            // COPY ... FROM loads rows; COPY ... TO only reads.
+            return if contains_ci(s, " FROM ")
+                || contains_ci(s, " FROM\n")
+                || contains_ci(s, " FROM\t")
+            {
+                StmtKind::Copy
+            } else {
+                StmtKind::Read
+            };
+        }
+        b'W' if word_eq(w, "WITH") => {
+            // Upper-cased the Unicode way when it is not ASCII, as HeliosDB-Lite
+            // matches keywords: `ınsert` (a dotless `ı`) holds `INSERT` then.
+            let upper_text;
+            let text = if s.is_ascii() {
+                s
+            } else {
+                upper_text = s.to_uppercase();
+                upper_text.as_str()
+            };
+            return if ["INSERT", "UPDATE", "DELETE", "MERGE"]
+                .iter()
+                .any(|kw| contains_ci(text, kw))
+            {
+                StmtKind::Write
+            } else {
+                StmtKind::Read
+            };
+        }
+        b'I' if word_eq(w, "INSERT") || word_eq(w, "IMPORT") => return StmtKind::Write,
+        b'U' if word_eq(w, "UPDATE") => return StmtKind::Write,
+        b'D' if word_eq(w, "DELETE") || word_eq(w, "DROP") || word_eq(w, "DO") => {
+            return StmtKind::Write;
+        }
+        b'M' if word_eq(w, "MERGE") => return StmtKind::Write,
+        b'C' if word_eq(w, "CREATE") || word_eq(w, "COMMENT") || word_eq(w, "CALL") => {
+            return StmtKind::Write;
+        }
+        b'A' if word_eq(w, "ALTER") => return StmtKind::Write,
+        b'T' if word_eq(w, "TRUNCATE") => return StmtKind::Write,
+        b'G' if word_eq(w, "GRANT") => return StmtKind::Write,
+        b'R' if word_eq(w, "REVOKE") || word_eq(w, "REFRESH") || word_eq(w, "REASSIGN") => {
+            return StmtKind::Write;
+        }
+        b'S' if word_eq(w, "SECURITY") => return StmtKind::Write,
+        _ => {}
     }
     // A SQL function call must contain an opening parenthesis. If none is
     // present, no function can be exposed by either PostgreSQL string reading,
@@ -339,9 +377,9 @@ fn read_unless_it_calls(sql: &str) -> StmtKind {
 /// as PostgreSQL ends it; HeliosDB-Nano runs on to `\n`, so this splits at
 /// least where either does). Returns the string itself when it holds a
 /// single statement.
-pub fn split_statements(sql: &str) -> Vec<&str> {
+fn for_each_statement<'a>(sql: &'a str, mut on_part: impl FnMut(&'a str)) {
     let b = sql.as_bytes();
-    let mut out = Vec::new();
+    let mut emitted = false;
     let mut start = 0usize;
     let mut i = 0usize;
     while i < b.len() {
@@ -415,7 +453,8 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
             b';' => {
                 let piece = sql[start..i].trim();
                 if !piece.is_empty() {
-                    out.push(piece);
+                    emitted = true;
+                    on_part(piece);
                 }
                 start = i + 1;
             }
@@ -425,11 +464,17 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
     }
     let tail = sql[start.min(sql.len())..].trim();
     if !tail.is_empty() {
-        out.push(tail);
+        emitted = true;
+        on_part(tail);
     }
-    if out.is_empty() {
-        out.push(sql.trim());
+    if !emitted {
+        on_part(sql.trim());
     }
+}
+
+pub fn split_statements(sql: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for_each_statement(sql, |piece| out.push(piece));
     out
 }
 
@@ -439,23 +484,30 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
 /// the backend's `ReadyForQuery` status and closing tag decide the
 /// transaction transition instead, and the string is journaled whole.
 pub fn classify(sql: &str) -> (StmtKind, bool) {
-    let parts = split_statements(sql);
-    if parts.len() <= 1 {
-        return (
-            classify_single(parts.first().copied().unwrap_or(sql)),
-            false,
-        );
+    // Fast path: when there is no `;` byte, there is guaranteed to be a single
+    // statement, so avoid walking the statement splitter entirely.
+    if memchr::memchr(b';', sql.as_bytes()).is_none() {
+        return (classify_single(sql.trim()), false);
     }
+    let mut count = 0usize;
     let mut kind = StmtKind::Read;
-    for p in parts {
+    for_each_statement(sql, |p| {
+        count += 1;
         let k = classify_single(p);
-        kind = match (kind, k) {
-            (StmtKind::Copy, _) | (_, StmtKind::Copy) => StmtKind::Copy,
-            (StmtKind::Opaque, _) | (_, StmtKind::Opaque) => StmtKind::Opaque,
-            (StmtKind::Write, _) | (_, StmtKind::Write) => StmtKind::Write,
-            (StmtKind::Control(c), _) | (_, StmtKind::Control(c)) => StmtKind::Control(c),
-            (StmtKind::Read, StmtKind::Read) => StmtKind::Read,
-        };
+        if count == 1 {
+            kind = k;
+        } else {
+            kind = match (std::mem::replace(&mut kind, StmtKind::Read), k) {
+                (StmtKind::Copy, _) | (_, StmtKind::Copy) => StmtKind::Copy,
+                (StmtKind::Opaque, _) | (_, StmtKind::Opaque) => StmtKind::Opaque,
+                (StmtKind::Write, _) | (_, StmtKind::Write) => StmtKind::Write,
+                (StmtKind::Control(c), _) | (_, StmtKind::Control(c)) => StmtKind::Control(c),
+                (StmtKind::Read, StmtKind::Read) => StmtKind::Read,
+            };
+        }
+    });
+    if count <= 1 {
+        return (kind, false);
     }
     // A multi-statement string that is only control (e.g. "BEGIN; COMMIT")
     // is handled by the status reconciliation, not per control.
@@ -2785,5 +2837,34 @@ mod explain_analyze_tests {
         ] {
             assert_eq!(classify(sql).0, StmtKind::Opaque, "{sql:?}");
         }
+    }
+
+    #[test]
+    fn classify_trailing_semicolon_and_multi_statement_match() {
+        use super::Control;
+        assert_eq!(classify("SELECT 1"), (StmtKind::Read, false));
+        assert_eq!(classify("SELECT 1;"), (StmtKind::Read, false));
+        assert_eq!(
+            classify("INSERT INTO t VALUES (1);"),
+            (StmtKind::Write, false)
+        );
+        assert_eq!(
+            classify("BEGIN; INSERT INTO t VALUES (1); COMMIT;"),
+            (StmtKind::Write, true)
+        );
+        assert_eq!(
+            classify("ABORT WORK TO SAVEPOINT s1"),
+            (StmtKind::Control(Control::RollbackTo("s1".into())), false)
+        );
+        assert_eq!(
+            classify("ROLLBACK TO sp2"),
+            (StmtKind::Control(Control::RollbackTo("sp2".into())), false)
+        );
+        assert_eq!(
+            classify("COMMIT PREPARED 'g1'"),
+            (StmtKind::Control(Control::Passive), false)
+        );
+        assert_eq!(classify("COPY t FROM STDIN"), (StmtKind::Copy, false));
+        assert_eq!(classify("BEGIN; COMMIT"), (StmtKind::Read, true));
     }
 }

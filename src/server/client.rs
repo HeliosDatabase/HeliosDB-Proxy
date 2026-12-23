@@ -1343,7 +1343,7 @@ impl ProxyServer {
                     r = stream.read_buf(buffer), if reading => match r {
                         Ok(0) | Err(_) => break QueryGateWait::ClientGone,
                         Ok(n) => {
-                            state.metrics.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+                            super::worker_local::record_bytes_received(&state.metrics, n as u64);
                             reading = buffer.len() <= state.limits.max_pending_bytes;
                         }
                     },
@@ -1492,16 +1492,10 @@ impl ProxyServer {
             .write_all(&resp)
             .await
             .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
-        state
-            .metrics
-            .bytes_sent
-            .fetch_add(resp.len() as u64, Ordering::Relaxed);
+        super::worker_local::record_bytes_sent(&state.metrics, resp.len() as u64);
         if simple {
             // An extended cycle is counted at its Sync.
-            state
-                .metrics
-                .queries_processed
-                .fetch_add(1, Ordering::Relaxed);
+            super::worker_local::record_query_completed(&state.metrics);
         }
         Ok(())
     }
@@ -2307,7 +2301,7 @@ impl ProxyServer {
                                 // a re-executed statement, which would be appended to
                                 // whatever the partial frame turns out to be.
                                 let (sent, ended) = Self::forward_idle_backend_frames(stream, &mut bc.response_buf, state, watch).await?;
-                                state.metrics.bytes_sent.fetch_add(sent as u64, Ordering::Relaxed);
+                                super::worker_local::record_bytes_sent(&state.metrics, sent as u64);
                                 if ended {
                                     tracing::debug!(node = %node, "backend ended the session while idle (FATAL); dropping cached connection");
                                     backend_gone = true;
@@ -3123,10 +3117,7 @@ impl ProxyServer {
                 break;
             }
 
-            state
-                .metrics
-                .bytes_received
-                .fetch_add(n as u64, Ordering::Relaxed);
+            super::worker_local::record_bytes_received(&state.metrics, n as u64);
 
             // Bound a single in-flight message: refuse before the accumulation
             // buffer for one (possibly malicious) oversized frame can exhaust
@@ -3171,14 +3162,11 @@ impl ProxyServer {
                             stream.write_all(&rfq).await.map_err(|e| {
                                 ProxyError::Network(format!("Client write error: {}", e))
                             })?;
-                            state
-                                .metrics
-                                .bytes_sent
-                                .fetch_add(rfq.len() as u64, Ordering::Relaxed);
-                            state
-                                .metrics
-                                .queries_processed
-                                .fetch_add(1, Ordering::Relaxed);
+                            super::worker_local::record_bytes_sent(
+                                &state.metrics,
+                                rfq.len() as u64,
+                            );
+                            super::worker_local::record_query_completed(&state.metrics);
                             continue;
                         }
                         _ => continue,
@@ -3603,13 +3591,13 @@ impl ProxyServer {
                                 STATEMENT_POOLING_TRANSACTION,
                             )
                             .await?;
-                            state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+                            super::worker_local::record_bytes_sent(&state.metrics, sent);
                             true
                         } else if let Some((sqlstate, reason)) = prepare_refusal.as_ref() {
                             let sent =
                                 Self::write_statement_refusal(stream, session, sqlstate, reason)
                                     .await?;
-                            state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+                            super::worker_local::record_bytes_sent(&state.metrics, sent);
                             true
                         } else if unreadable {
                             #[cfg(any(
@@ -3626,7 +3614,7 @@ impl ProxyServer {
                                     super::ext_hooks::UNREADABLE_STATEMENT,
                                 )
                                 .await?;
-                                state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+                                super::worker_local::record_bytes_sent(&state.metrics, sent);
                             }
                             true
                         } else {
@@ -3634,10 +3622,7 @@ impl ProxyServer {
                                 .await?
                         };
                         if answered {
-                            state
-                                .metrics
-                                .queries_processed
-                                .fetch_add(1, Ordering::Relaxed);
+                            super::worker_local::record_query_completed(&state.metrics);
                             // The client is idle again (ReadyForQuery). A
                             // permit the session still holds returns, after
                             // the pool parked the connection, as after any
@@ -3742,11 +3727,8 @@ impl ProxyServer {
                                 let sent =
                                     Self::answer_gate_refusal(stream, session, refusal, true)
                                         .await?;
-                                state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
-                                state
-                                    .metrics
-                                    .queries_processed
-                                    .fetch_add(1, Ordering::Relaxed);
+                                super::worker_local::record_bytes_sent(&state.metrics, sent);
+                                super::worker_local::record_query_completed(&state.metrics);
                                 #[cfg(feature = "pool-modes")]
                                 if !tr.ext_dispatched && tr.ext_copy_end.is_none() {
                                     Self::release_to_pool_if_idle(
@@ -3817,14 +3799,11 @@ impl ProxyServer {
                             tr.ext_dispatched = false;
                             tr.ext_copy_end = None;
                             refused_open = false;
-                            state
-                                .metrics
-                                .bytes_sent
-                                .fetch_add(resp.len() as u64, Ordering::Relaxed);
-                            state
-                                .metrics
-                                .queries_processed
-                                .fetch_add(1, Ordering::Relaxed);
+                            super::worker_local::record_bytes_sent(
+                                &state.metrics,
+                                resp.len() as u64,
+                            );
+                            super::worker_local::record_query_completed(&state.metrics);
                             // A synthesized ROLLBACK ended the transaction:
                             // under transaction/statement pooling the
                             // replacement connection is parked first (a 25P02
@@ -4199,11 +4178,8 @@ impl ProxyServer {
                             ),
                             Self::session_locks_held(track_session_locks, conns),
                         );
-                        state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
-                        state
-                            .metrics
-                            .queries_processed
-                            .fetch_add(1, Ordering::Relaxed);
+                        super::worker_local::record_bytes_sent(&state.metrics, sent);
+                        super::worker_local::record_query_completed(&state.metrics);
                     }
 
                     // ---- Extended query protocol: accumulate until Sync/Flush ----
@@ -5687,7 +5663,7 @@ impl ProxyServer {
                                 Self::session_locks_held(track_session_locks, conns),
                             );
                         }
-                        state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+                        super::worker_local::record_bytes_sent(&state.metrics, sent);
                         // Extended-protocol writes drove zero edge invalidation
                         // before this hook — prepared-statement drivers
                         // (JDBC/Npgsql/asyncpg) would leave every edge stale
@@ -5784,10 +5760,7 @@ impl ProxyServer {
                             batch_flushed = false;
                             batch_parsed_unnamed = false;
                             batch_binds_unnamed = false;
-                            state
-                                .metrics
-                                .queries_processed
-                                .fetch_add(1, Ordering::Relaxed);
+                            super::worker_local::record_query_completed(&state.metrics);
                         } else if !skip_forward {
                             batch_flushed = true;
                         }

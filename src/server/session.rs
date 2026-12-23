@@ -1220,6 +1220,9 @@ impl Drop for SessionGuard {
             .metrics
             .connections_closed
             .fetch_add(1, Ordering::Relaxed);
+        if crate::runtime::is_tpc_worker() {
+            super::worker_local::flush_to(&self.state.metrics);
+        }
         // Reclaim the per-connection L1 query cache (keyed by the session's
         // first u64); without this an abandoned cache leaks under churn.
         #[cfg(feature = "query-cache")]
