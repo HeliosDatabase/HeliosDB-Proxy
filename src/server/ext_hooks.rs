@@ -1545,4 +1545,31 @@ mod ext_hooks_unit_tests {
         );
         assert!(!hooks.originals.contains_key("s2"));
     }
+
+    #[cfg(feature = "wasm-plugins")]
+    #[test]
+    fn combine_route_selects_node_per_statement_and_refuses_conflicts() {
+        let mut hooks = ExtHooks::new();
+        assert!(hooks.combine_route(RouteOverride::Standby).is_ok());
+        assert!(hooks
+            .combine_route(RouteOverride::Node("analytics-1".into()))
+            .is_ok());
+        assert_eq!(hooks.route, RouteOverride::Node("analytics-1".into()));
+
+        // Same node repeated succeeds; different node refuses with 42000.
+        assert!(hooks
+            .combine_route(RouteOverride::Node("analytics-1".into()))
+            .is_ok());
+        match hooks.combine_route(RouteOverride::Node("analytics-2".into())) {
+            Err(StmtGate::Refuse { sqlstate, .. }) => assert_eq!(sqlstate.as_ref(), "42000"),
+            _ => panic!("expected 42000 refusal for conflicting route plugin targets"),
+        }
+
+        // Next cycle resets cleanly and can select a different node.
+        hooks.end_cycle();
+        assert!(hooks
+            .combine_route(RouteOverride::Node("analytics-2".into()))
+            .is_ok());
+        assert_eq!(hooks.route, RouteOverride::Node("analytics-2".into()));
+    }
 }

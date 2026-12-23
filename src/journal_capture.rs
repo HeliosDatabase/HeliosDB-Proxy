@@ -1364,9 +1364,10 @@ fn settle_commit_tag(
 }
 
 /// Apply capture operations while reserving recovery-journal bytes against
-/// the tenant's shared budget. Durable sinks are rejected at configuration
-/// validation when this budget is enabled because the current sink contract
-/// accepts only a complete committed transaction.
+/// the tenant's shared budget. Compatible with durable `[journal] dir` sinks
+/// (`PX-S04`): compact incomplete markers are written as segment records, and
+/// unrepresented capture gaps persist a `capture.gap` sentinel file so replay
+/// continues to fail closed across restarts.
 pub fn apply_ops_with_tenant_budget(
     journal: &TransactionJournal,
     ops: Vec<JournalOp>,

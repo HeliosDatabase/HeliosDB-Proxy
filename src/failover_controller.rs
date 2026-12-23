@@ -19,11 +19,10 @@ use super::transaction_journal::TransactionJournal;
 
 /// Failover configuration
 ///
-/// Library-only: `FailoverController` has no construction site in the
-/// `heliosdb-proxy` daemon today (`src/server/` runs its own independent
-/// primary-selection/health-tracking failover path and never builds one of
-/// these) — this type and its fields are reachable only through the library
-/// API, not through `proxy.toml`.
+/// Unified with `[auto_promote]` (and `[fleet]` quorum fencing) when enabled
+/// via [`FailoverConfig::from_auto_promote`] and
+/// [`FailoverController::from_auto_promote`]. Also usable directly through the
+/// library API.
 #[derive(Debug, Clone)]
 pub struct FailoverConfig {
     /// Time to wait before initiating failover
@@ -43,14 +42,29 @@ pub struct FailoverConfig {
     /// Maximum number of entries retained in the failover history ring
     /// buffer. Past this cap, the oldest entry is dropped as a new one is
     /// pushed — prevents unbounded growth under repeated health flapping.
-    /// Library-only knob (see struct docs above) — there is no `proxy.toml`
-    /// equivalent. Must be > 0; a 0 is clamped up to 1 rather than rejected,
-    /// since this struct has no fallible `validate()` of its own.
+    /// Must be > 0; a 0 is clamped up to 1 rather than rejected, since this
+    /// struct has no fallible `validate()` of its own.
     pub max_history: usize,
 }
 
 /// Default cap on the failover history ring buffer.
 pub const DEFAULT_MAX_HISTORY: usize = 100;
+
+impl FailoverConfig {
+    /// Build a [`FailoverConfig`] aligned with the daemon's `[auto_promote]` settings.
+    pub fn from_auto_promote(ap: &crate::config::AutoPromoteConfig) -> Self {
+        Self {
+            detection_time: Duration::from_secs(ap.down_after_secs),
+            failover_timeout: Duration::from_secs(ap.promote_timeout_secs),
+            auto_failover: ap.enabled,
+            prefer_sync_standby: ap.prefer_sync_standby,
+            max_lag_bytes: ap.max_lag_bytes,
+            retry_failed: ap.max_attempts > 1,
+            max_retries: ap.max_attempts,
+            max_history: DEFAULT_MAX_HISTORY,
+        }
+    }
+}
 
 impl Default for FailoverConfig {
     fn default() -> Self {
@@ -199,6 +213,86 @@ impl FailoverController {
             failover_count: AtomicU64::new(0),
             history: Arc::new(RwLock::new(VecDeque::new())),
             backend_template: None,
+        }
+    }
+
+    /// Build a controller unified with the daemon's `[auto_promote]` config.
+    pub fn from_auto_promote(ap: &crate::config::AutoPromoteConfig) -> Self {
+        Self::new(FailoverConfig::from_auto_promote(ap))
+    }
+
+    /// Mirror the daemon's current candidate topology and lag samples into this
+    /// controller so events, candidate state, and history stay unified.
+    pub async fn sync_promotion_candidates(&self, nodes: &[crate::auto_promote::PromoNode]) {
+        let mut candidates = self.candidates.write().await;
+        candidates.clear();
+        for node in nodes {
+            if !node.enabled || node.role != crate::config::NodeRole::Standby {
+                continue;
+            }
+            let addr = node.address();
+            let node_id = crate::journal_capture::node_id_for_backend(&addr);
+            candidates.insert(
+                node_id,
+                FailoverCandidate {
+                    node_id,
+                    endpoint: NodeEndpoint::new(&node.host, node.port)
+                        .with_role(crate::NodeRole::Standby),
+                    is_sync: node.synchronous,
+                    lag_bytes: node.lag_bytes.unwrap_or(u64::MAX),
+                    priority: (i32::MAX as i64 - node.priority as i64).clamp(0, u32::MAX as i64)
+                        as u32,
+                    last_heartbeat: Some(chrono::Utc::now()),
+                },
+            );
+        }
+    }
+
+    /// Record an `[auto_promote]` / `[fleet]` promotion attempt outcome into
+    /// this controller's bounded history ring, counters, and event stream.
+    pub async fn record_promotion_outcome(
+        &self,
+        old_primary: &str,
+        target: Option<&str>,
+        success: bool,
+        error: Option<String>,
+        duration_ms: u64,
+    ) {
+        let old_id = crate::journal_capture::node_id_for_backend(old_primary);
+        let new_id = target.map(crate::journal_capture::node_id_for_backend);
+        let now = chrono::Utc::now();
+        {
+            let mut history = self.history.write().await;
+            history.push_back(FailoverHistoryEntry {
+                id: uuid::Uuid::new_v4(),
+                started_at: now - chrono::Duration::milliseconds(duration_ms as i64),
+                ended_at: Some(now),
+                old_primary: old_id,
+                new_primary: new_id,
+                success,
+                error: error.clone(),
+            });
+            while history.len() > self.config.max_history {
+                history.pop_front();
+            }
+        }
+        if success {
+            if let Some(new_primary) = new_id {
+                *self.current_primary.write().await = Some(new_primary);
+                *self.state.write().await = FailoverState::Completed;
+                self.failover_count.fetch_add(1, Ordering::SeqCst);
+                let _ = self
+                    .event_tx
+                    .try_send(FailoverEvent::StandbyPromoted { new_primary });
+            }
+            let _ = self
+                .event_tx
+                .try_send(FailoverEvent::FailoverCompleted { duration_ms });
+        } else {
+            *self.state.write().await = FailoverState::Failed;
+            let _ = self.event_tx.try_send(FailoverEvent::FailoverFailed {
+                reason: error.unwrap_or_else(|| "promotion refused".to_string()),
+            });
         }
     }
 
@@ -1394,5 +1488,34 @@ mod tests {
         }
         // And the two entries are genuinely distinct records.
         assert_ne!(history[0].id, history[1].id);
+    }
+
+    #[tokio::test]
+    async fn from_auto_promote_mirrors_candidates_and_records_outcomes() {
+        let ap = crate::config::AutoPromoteConfig {
+            enabled: true,
+            down_after_secs: 15,
+            max_lag_bytes: 4096,
+            prefer_sync_standby: true,
+            ..Default::default()
+        };
+        let controller = FailoverController::from_auto_promote(&ap);
+        controller
+            .sync_promotion_candidates(&[crate::auto_promote::PromoNode {
+                host: "10.0.0.2".into(),
+                port: 5432,
+                role: crate::config::NodeRole::Standby,
+                enabled: true,
+                lag_bytes: Some(128),
+                priority: 10,
+                synchronous: true,
+            }])
+            .await;
+        controller
+            .record_promotion_outcome("10.0.0.1:5432", Some("10.0.0.2:5432"), true, None, 250)
+            .await;
+        assert_eq!(controller.failover_count(), 1);
+        assert_eq!(controller.history().await.len(), 1);
+        assert!(controller.get_primary().await.is_some());
     }
 }

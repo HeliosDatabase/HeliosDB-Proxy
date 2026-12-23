@@ -742,6 +742,15 @@ struct ServerState {
     cache_deps: Option<Arc<cache_deps::DependencyMap>>,
     /// Multi-proxy fleet coordinator (`[fleet]`, `PX-H01`).
     fleet: Arc<crate::fleet::FleetCoordinator>,
+    /// Opt-in read-only cursor restoration manager (`[tr] restore_cursors = true`).
+    /// `None` when disabled (zero overhead on the hot path).
+    cursor_restorer: Option<Arc<crate::cursor_restore::CursorRestorer>>,
+    /// Opt-in cross-proxy warm session migrator (`[fleet] session_migrate_enabled = true`).
+    /// `None` when disabled (zero overhead on the hot path).
+    session_migrate: Option<Arc<crate::session_migrate::SessionMigrate>>,
+    /// Failover controller unified with `[auto_promote]` / `[fleet]` quorum fencing.
+    /// `None` when disabled (zero overhead).
+    failover_controller: Option<Arc<crate::failover_controller::FailoverController>>,
     /// Intelligent sharding runtime (`[sharding]`, `PX-W09`). `None` when disabled
     /// so unsharded configs pay zero overhead.
     pub(crate) sharding: Option<Arc<crate::sharding::ShardRuntime>>,
@@ -1164,6 +1173,13 @@ impl ProxyServer {
             })?;
             journal = journal.with_sink(sink);
             journal.set_next_commit_seq(recovered.commit_seq_high + 1);
+            if recovered.capture_gap {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    "recovery journal capture.gap marker present; committed-history replay will fail closed"
+                );
+                journal.mark_capture_gap();
+            }
             journal_recovered = recovered.transactions;
         }
 
@@ -1872,6 +1888,30 @@ impl ProxyServer {
             fleet: Arc::new(crate::fleet::FleetCoordinator::new(Arc::new(
                 config.clone(),
             ))),
+            cursor_restorer: config.tr.restore_cursors.then(|| {
+                Arc::new(
+                    crate::cursor_restore::CursorRestorer::new()
+                        .with_max_cursors(config.tr.max_cursors_per_session),
+                )
+            }),
+            session_migrate: (config.fleet.enabled && config.fleet.session_migrate_enabled).then(
+                || {
+                    Arc::new(
+                        crate::session_migrate::SessionMigrate::new()
+                            .with_max_sessions(config.fleet.session_migrate_max_sessions)
+                            .with_temp_table_migration(config.fleet.session_migrate_temp_tables),
+                    )
+                },
+            ),
+            failover_controller: (config.auto_promote.enabled
+                || (config.fleet.enabled && config.fleet.quorum_promote))
+                .then(|| {
+                    Arc::new(
+                        crate::failover_controller::FailoverController::from_auto_promote(
+                            &config.auto_promote,
+                        ),
+                    )
+                }),
             sharding: if config.sharding.enabled {
                 Some(Arc::new(
                     crate::sharding::ShardRuntime::new(config.sharding.clone())
@@ -1891,6 +1931,9 @@ impl ProxyServer {
         let auto_enable_oads = config.oads.enabled;
         #[cfg(feature = "oads")]
         let oads_spec_version = config.oads.spec_version.clone();
+        if let Some(sm) = state.session_migrate.as_ref() {
+            state.fleet.attach_session_migrate(sm.clone());
+        }
         let server = Self {
             journal_recovered: std::sync::Mutex::new(journal_recovered),
             config,
@@ -1971,6 +2014,59 @@ impl ProxyServer {
     #[cfg(not(unix))]
     fn interrupt_stream() -> HangupNever {
         HangupNever
+    }
+
+    /// Unified safe-point drain + optional warm session handoff + explicit
+    /// recovery-journal flush shared by `SIGUSR2` (`Stop::Handoff`) and
+    /// `SIGTERM`/`SIGINT` (`Stop::Shutdown`) (`PX-S08`/`PX-S09`).
+    async fn flush_recovery_journal_on_exit(state: &ServerState, stop: Stop) {
+        if stop == Stop::Abrupt || !state.transaction_journal.has_sink() {
+            return;
+        }
+        let journal = state.transaction_journal.clone();
+        let budget = Self::drain_timeout(state.live_config.load().shutdown_drain_timeout_secs);
+        let flushed = tokio::time::timeout(
+            budget,
+            tokio::task::spawn_blocking(move || journal.flush_sink()),
+        )
+        .await;
+        if !matches!(flushed, Ok(Ok(()))) {
+            tracing::warn!("recovery journal did not finish writing before shutdown");
+        }
+    }
+
+    async fn begin_graceful_drain(
+        state: &Arc<ServerState>,
+        gateway_drain: &crate::gateway_drain::GatewayDrain,
+        stop: Stop,
+    ) -> Duration {
+        // The listener is closed: `/health/ready` says so.
+        state.metrics.policy.draining.store(true, Ordering::Relaxed);
+        let timeout = Self::drain_timeout(state.live_config.load().shutdown_drain_timeout_secs);
+        tracing::info!(
+            reason = if stop == Stop::Handoff {
+                "handoff"
+            } else {
+                "shutdown"
+            },
+            timeout_secs = timeout.as_secs(),
+            active = state.sessions.len(),
+            gateway_requests = gateway_drain.in_flight(),
+            "draining in-flight connections"
+        );
+        if stop == Stop::Handoff && state.session_migrate.is_some() {
+            let min_lsn = state.latest_primary_lsn.load(Ordering::Acquire);
+            let pushed = state.fleet.fanout_session_handoffs(min_lsn).await;
+            if pushed > 0 {
+                tracing::info!(
+                    pushed,
+                    "handoff: pushed warm session bundles to fleet peers"
+                );
+            }
+        }
+        Self::begin_drain(state);
+        gateway_drain.close();
+        timeout
     }
 
     /// Begin the shutdown drain: from here on every session ends, with a
@@ -3334,27 +3430,7 @@ impl ProxyServer {
         // under one deadline; a second SIGTERM or SIGINT ends the wait at once.
         // After a handoff the ended clients reconnect to the sibling process.
         if stop != Stop::Abrupt {
-            // The listener is closed: `/health/ready` says so.
-            self.state
-                .metrics
-                .policy
-                .draining
-                .store(true, Ordering::Relaxed);
-            let timeout =
-                Self::drain_timeout(self.state.live_config.load().shutdown_drain_timeout_secs);
-            tracing::info!(
-                reason = if stop == Stop::Handoff {
-                    "handoff"
-                } else {
-                    "shutdown"
-                },
-                timeout_secs = timeout.as_secs(),
-                active = self.state.sessions.len(),
-                gateway_requests = gateway_drain.in_flight(),
-                "draining in-flight connections"
-            );
-            Self::begin_drain(&self.state);
-            gateway_drain.close();
+            let timeout = Self::begin_graceful_drain(&self.state, &gateway_drain, stop).await;
             tokio::select! {
                 _ = Self::drain_connections(&self.state, &gateway_drain, timeout) => {}
                 _ = sigterm.recv() => tracing::warn!(
@@ -3428,19 +3504,7 @@ impl ProxyServer {
         // exits (its writer thread would otherwise die with them under the
         // `interval` and `none` fsync policies), bounded like the analytics
         // flush above. Not on an abrupt stop, which returns at once.
-        if stop != Stop::Abrupt && self.state.transaction_journal.has_sink() {
-            let journal = self.state.transaction_journal.clone();
-            let budget =
-                Self::drain_timeout(self.state.live_config.load().shutdown_drain_timeout_secs);
-            let flushed = tokio::time::timeout(
-                budget,
-                tokio::task::spawn_blocking(move || journal.flush_sink()),
-            )
-            .await;
-            if !matches!(flushed, Ok(Ok(()))) {
-                tracing::warn!("recovery journal did not finish writing before shutdown");
-            }
-        }
+        Self::flush_recovery_journal_on_exit(&self.state, stop).await;
 
         Ok(())
     }
@@ -4268,5 +4332,49 @@ max_connections = 4
             .read()
             .await
             .contains_key("127.0.0.1:5433"));
+    }
+
+    #[tokio::test]
+    async fn graceful_drain_and_journal_flush_match_for_handoff_and_shutdown() {
+        for stop in [Stop::Handoff, Stop::Shutdown] {
+            let dir = crate::test_tmp::tempdir();
+            let mut cfg = ProxyConfig::default();
+            cfg.add_node("127.0.0.1:5432", "primary").unwrap();
+            cfg.journal.dir = dir.path().display().to_string();
+            cfg.journal.fsync = "interval".into();
+            cfg.journal.fsync_interval_ms = 60_000;
+            let server = ProxyServer::new(cfg).unwrap();
+            let drain = crate::gateway_drain::GatewayDrain::new();
+
+            let tx = crate::transaction_journal::TransactionJournalEntry::new(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                crate::NodeId::new(),
+                0,
+            );
+            let mut tx = tx;
+            tx.mark_incomplete("drain-flush-test");
+            server
+                .state
+                .transaction_journal
+                .record_committed_sync(tx, "COMMIT");
+
+            let _timeout = ProxyServer::begin_graceful_drain(&server.state, &drain, stop).await;
+            assert!(server.state.draining.load(Ordering::SeqCst));
+            assert!(server.state.metrics.policy.draining.load(Ordering::Relaxed));
+
+            ProxyServer::flush_recovery_journal_on_exit(&server.state, stop).await;
+            let reopened_cfg = crate::journal_store::StoreConfig {
+                dir: dir.path().to_path_buf(),
+                segment_bytes: 64 * 1024 * 1024,
+                retain_bytes: 1024 * 1024 * 1024,
+                fsync: crate::config::JournalFsync::None,
+                fsync_interval: Duration::from_millis(10),
+                queue: 64,
+            };
+            let (_, rec) =
+                crate::journal_store::SegmentStore::open(reopened_cfg, 100, usize::MAX).unwrap();
+            assert_eq!(rec.records_read, 1, "journal flushed on exit for stop");
+        }
     }
 }

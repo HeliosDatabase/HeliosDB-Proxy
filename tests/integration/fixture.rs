@@ -330,16 +330,18 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn readiness_yields_to_current_thread_server() {
-        let addr = format!("127.0.0.1:{}", pick_free_port());
-        let server_addr = addr.clone();
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             tokio::task::yield_now().await;
-            let listener = tokio::net::TcpListener::bind(server_addr)
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind test server");
+            let addr = listener.local_addr().expect("read bound addr").to_string();
+            let _ = addr_tx.send(addr);
             listener.accept().await.expect("accept readiness probe");
         });
 
+        let addr = addr_rx.await.expect("receive bound addr");
         let ready = wait_for_tcp(&addr, Duration::from_secs(2)).await;
         if !ready {
             server.abort();

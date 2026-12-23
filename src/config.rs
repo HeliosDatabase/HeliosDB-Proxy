@@ -863,10 +863,32 @@ pub struct FleetConfig {
     /// Bound (ms) on peer fan-out / vote RPCs. Default `1500`.
     #[serde(default = "default_fleet_fanout_timeout_ms")]
     pub fanout_timeout_ms: u64,
+    /// Opt-in cross-proxy warm session handoff over `[fleet]` + signed
+    /// `ResumeToken` (`session_migrate`). Default `false` (zero overhead when off).
+    #[serde(default)]
+    pub session_migrate_enabled: bool,
+    /// Maximum warm sessions retained for handoff when `session_migrate_enabled = true`.
+    /// Default `10000`.
+    #[serde(default = "default_fleet_session_migrate_max_sessions")]
+    pub session_migrate_max_sessions: usize,
+    /// Allow schema-only temp-table migration during warm session handoff. Default `false`.
+    #[serde(default)]
+    pub session_migrate_temp_tables: bool,
+    /// Maximum age (seconds) accepted for a handoff `ResumeToken`. Default `300`.
+    #[serde(default = "default_fleet_session_migrate_token_ttl_secs")]
+    pub session_migrate_token_ttl_secs: u64,
 }
 
 fn default_fleet_fanout_timeout_ms() -> u64 {
     1500
+}
+
+fn default_fleet_session_migrate_max_sessions() -> usize {
+    10_000
+}
+
+fn default_fleet_session_migrate_token_ttl_secs() -> u64 {
+    300
 }
 
 impl Default for FleetConfig {
@@ -879,6 +901,10 @@ impl Default for FleetConfig {
             secret_file: None,
             quorum_promote: true,
             fanout_timeout_ms: default_fleet_fanout_timeout_ms(),
+            session_migrate_enabled: false,
+            session_migrate_max_sessions: default_fleet_session_migrate_max_sessions(),
+            session_migrate_temp_tables: false,
+            session_migrate_token_ttl_secs: default_fleet_session_migrate_token_ttl_secs(),
         }
     }
 }
@@ -9120,16 +9146,10 @@ impl ProxyConfig {
             }
         }
         mt.validate(self)?;
-        let tenant_journal_budget_enabled = mt.enabled
-            && mt
-                .tenant_ids()
-                .any(|tenant| mt.journal_byte_cap(tenant) > 0);
-        if tenant_journal_budget_enabled && !self.journal.dir.trim().is_empty() {
-            return Err(ProxyError::Config(
-                "multi_tenancy recovery-journal byte budgets cannot be combined with journal.dir; the durable sink requires complete active transactions in memory"
-                    .to_string(),
-            ));
-        }
+        // Bounded tenant recovery-journal budgets are compatible with a durable
+        // `[journal] dir` (`PX-S04`): incomplete markers are persisted as segment
+        // records and unrepresented capture gaps persist a `capture.gap` marker
+        // file so committed-history replay fails closed across restarts.
         // Each tenant cap builds a tokio semaphore, which panics above
         // `Semaphore::MAX_PERMITS`.
         let max_permits = tokio::sync::Semaphore::MAX_PERMITS;
@@ -9294,6 +9314,20 @@ impl ProxyConfig {
                     return Err(ProxyError::Config(format!(
                         "fleet.peers: {peer:?} must start with http:// or https://"
                     )));
+                }
+            }
+            if self.fleet.session_migrate_enabled {
+                if self.fleet.session_migrate_max_sessions == 0 {
+                    return Err(ProxyError::Config(
+                        "fleet.session_migrate_max_sessions must be >= 1 when fleet.session_migrate_enabled = true"
+                            .to_string(),
+                    ));
+                }
+                if self.fleet.session_migrate_token_ttl_secs == 0 {
+                    return Err(ProxyError::Config(
+                        "fleet.session_migrate_token_ttl_secs must be >= 1 when fleet.session_migrate_enabled = true"
+                            .to_string(),
+                    ));
                 }
             }
         }
@@ -11925,7 +11959,7 @@ mod tests {
     }
 
     #[test]
-    fn durable_journal_rejects_tenant_memory_budget() {
+    fn durable_journal_accepts_tenant_memory_budget() {
         let mut config: ProxyConfig = toml::from_str(
             "[[nodes]]\nhost = \"db\"\nrole = \"primary\"\n\
              [multi_tenancy]\nenabled = true\ntenants = [\"acme\"]\n\
@@ -11933,11 +11967,9 @@ mod tests {
         )
         .unwrap();
         config.journal.dir = "/var/lib/heliosproxy/journal".into();
-        let error = config.validate().unwrap_err().to_string();
-        assert!(
-            error.contains("cannot be combined with journal.dir"),
-            "{error}"
-        );
+        config
+            .validate()
+            .expect("PX-S04: durable journal.dir supports bounded tenant journal budgets");
 
         config
             .multi_tenancy
@@ -11945,7 +11977,31 @@ mod tests {
             .insert("acme".into(), 0);
         config
             .validate()
-            .expect("tenant override disables the budget");
+            .expect("tenant override disabling budget also remains valid");
+    }
+
+    #[test]
+    fn fleet_session_migrate_defaults_off_and_validates() {
+        let mut config: ProxyConfig = toml::from_str(
+            "[[nodes]]\nhost = \"db\"\nrole = \"primary\"\n\
+             [fleet]\nenabled = true\nsecret = \"s3cr3t\"\n",
+        )
+        .unwrap();
+        assert!(!config.fleet.session_migrate_enabled);
+        assert_eq!(config.fleet.session_migrate_max_sessions, 10_000);
+        assert_eq!(config.fleet.session_migrate_token_ttl_secs, 300);
+        config.validate().unwrap();
+
+        config.fleet.session_migrate_enabled = true;
+        config.fleet.session_migrate_max_sessions = 0;
+        assert!(config.validate().is_err());
+
+        config.fleet.session_migrate_max_sessions = 500;
+        config.fleet.session_migrate_token_ttl_secs = 0;
+        assert!(config.validate().is_err());
+
+        config.fleet.session_migrate_token_ttl_secs = 60;
+        config.validate().unwrap();
     }
 
     #[test]

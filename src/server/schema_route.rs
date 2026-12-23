@@ -317,3 +317,82 @@ impl ProxyServer {
         }))
     }
 }
+
+#[cfg(test)]
+mod schema_route_px_f11_tests {
+    use super::*;
+
+    fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn parse_frame(name: &str, sql: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(sql.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&[0, 0]);
+        frame(b'P', &body)
+    }
+
+    fn bind_frame(stmt: &str) -> Vec<u8> {
+        let mut body = vec![0];
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        frame(b'B', &body)
+    }
+
+    #[test]
+    fn batch_schema_placement_uses_prior_unnamed_and_rejects_mixed_targets() {
+        let mut cfg = ProxyConfig::default();
+        cfg.add_node("127.0.0.1:5432", "primary").unwrap();
+        cfg.schema_routing.enabled = true;
+        cfg.schema_routing
+            .tables
+            .push(crate::config::SchemaRoutingTableToml {
+                name: "events".into(),
+                workload: "olap".into(),
+                preferred_node: String::new(),
+            });
+        let svc = ProxyServer::build_schema_routing(&cfg);
+
+        // Parse-less unnamed Bind resolves through `prior_unnamed`.
+        let prior = (
+            bytes::Bytes::from(parse_frame("", "SELECT count(*) FROM events")),
+            bytes::Bytes::new(),
+        );
+        let bind_only = bind_frame("");
+        let placed = ProxyServer::batch_schema_placement(
+            &svc,
+            None,
+            &bind_only,
+            Some(&prior),
+            &HashMap::new(),
+            &cfg,
+        );
+        assert_eq!(placed.and_then(|p| p.tag), Some(RouteTag::Analytics));
+
+        // Mixing an OLAP statement with an untagged OLTP statement does not
+        // misroute the cycle onto analytics.
+        let mut registry = HashMap::new();
+        registry.insert(
+            "oltp".to_string(),
+            bytes::Bytes::from(parse_frame("oltp", "SELECT 1")),
+        );
+        let mixed = [bind_frame(""), bind_frame("oltp")].concat();
+        assert!(ProxyServer::batch_schema_placement(
+            &svc,
+            None,
+            &mixed,
+            Some(&prior),
+            &registry,
+            &cfg,
+        )
+        .is_none());
+    }
+}

@@ -8192,3 +8192,186 @@ async fn extended_reads_reach_the_edge_cache() {
         assert_eq!(edge.hits, 1, "query_cache={query_cache}");
     }
 }
+
+/// PX-F06: preparing `pg_advisory_unlock_all()` without executing it must NOT
+/// release a held advisory-lock permit, while a `Bind`+`Flush` followed by
+/// `Execute`+`Sync` releases it once execution succeeds.
+#[tokio::test]
+async fn prepare_only_unlock_keeps_permit_and_flushed_unlock_releases_it() {
+    let h = Harness::new(0, None, |_| {}).await;
+    let mut a = h.connect("acme").await;
+    let mut b = h.connect("acme").await;
+    assert_served(&a.query("SELECT pg_advisory_lock(7)").await, b'I');
+    h.until("acme", "A holds lock permit", |s| s.queries_active == 1)
+        .await;
+
+    // Prepare-only Parse + Sync must NOT release the lock permit.
+    a.send(
+        &[
+            parse("unlock_only", "SELECT pg_advisory_unlock_all()"),
+            sync(),
+        ]
+        .concat(),
+    )
+    .await;
+    assert_eq!(tags(&a.until_ready().await), b"1Z");
+    assert_refused(&b.query("select 'still held'").await, "53300", REFUSED);
+
+    // Bind + Flush then Execute + Sync MUST release once Execute completes.
+    a.send(&[bind("unlock_only"), flush()].concat()).await;
+    assert_eq!(a.frame().await[0], b'2');
+    a.send(&[execute(), sync()].concat()).await;
+    assert_served(&a.until_ready().await, b'I');
+    h.until("acme", "flushed unlock returned permit", |s| {
+        s.queries_active == 0
+    })
+    .await;
+    assert_served(&b.query("select 'released'").await, b'I');
+}
+
+/// PX-F06: named registered 2PC completions and statement-described unnamed
+/// 2PC completions remain exempt at the tenant cap even with `query_rewrite`,
+/// `tenant_tables`, and `plugins` enabled.
+#[tokio::test]
+async fn extended_2pc_named_and_described_with_hooks_on() {
+    let describe_stmt = || wire(b'D', b"S\0");
+    let describe_portal = || wire(b'D', b"P\0");
+    for mode in ["rewrite", "tenant tables", "plugins"] {
+        let h = Harness::new(0, None, |c| match mode {
+            "rewrite" => c.query_rewrite.enabled = true,
+            "tenant tables" => c.multi_tenancy.tenant_tables = vec!["widgets".into()],
+            "plugins" => c.plugins.enabled = true,
+            _ => unreachable!(),
+        })
+        .await;
+        let mut a = h.connect("acme").await;
+        let mut b = h.connect("acme").await;
+        b.send(&[parse("fin", "ROLLBACK PREPARED 'h'"), sync()].concat())
+            .await;
+        assert_eq!(tags(&b.until_ready().await), b"1Z");
+        assert_served(&a.query("BEGIN").await, b'T');
+
+        b.send(&[bind("fin"), describe_portal(), execute(), sync()].concat())
+            .await;
+        assert_eq!(tags(&b.until_ready().await), b"2nCZ", "{mode} named");
+        assert_eq!(h.stats("acme").queries_active, 1, "{mode} named");
+
+        b.send(
+            &[
+                parse("", "COMMIT PREPARED 'hs'"),
+                describe_stmt(),
+                bind(""),
+                execute(),
+                sync(),
+            ]
+            .concat(),
+        )
+        .await;
+        assert_eq!(tags(&b.until_ready().await), b"1n2CZ", "{mode} stmt-desc");
+        assert_eq!(h.stats("acme").queries_active, 1, "{mode} stmt-desc");
+        assert_served(&a.query("COMMIT").await, b'I');
+    }
+}
+
+/// PX-S06: abandoning an extended COPY whose backend stalls on CancelRequest
+/// waits for `backend_cancel_timeout_ms` before returning the tenant permit.
+#[tokio::test]
+async fn copy_cancel_timeout_waits_for_cancel_before_releasing_permit() {
+    const CANCEL_TIMEOUT_MS: u64 = 350;
+    let h = Harness::new(5000, None, |c| {
+        c.limits = toml::from_str(&format!(
+            "copy_idle_timeout_secs = 1\nbackend_cancel_timeout_ms = {CANCEL_TIMEOUT_MS}\n"
+        ))
+        .unwrap();
+    })
+    .await;
+    h.backend
+        .ctl
+        .stall_cancels
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut a = h.connect("acme").await;
+    let mut b = h.connect("acme").await;
+    a.send(&[cycle("COPY slow_cancel FROM STDIN"), flush()].concat())
+        .await;
+    assert_eq!(tags(&a.frames(3).await), b"12G");
+    let started = std::time::Instant::now();
+    // Drop client socket mid-COPY so the proxy abandons and cancels the open cycle.
+    drop(a);
+    h.until_backend_cancels(1).await;
+    h.until("acme", "abandoned COPY returned permit after cancel", |s| {
+        s.queries_active == 0
+    })
+    .await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(CANCEL_TIMEOUT_MS),
+        "capped COPY teardown returned before backend_cancel_timeout_ms elapsed: {:?}",
+        started.elapsed()
+    );
+    assert_served(&b.query("select 'after copy cancel'").await, b'I');
+}
+
+/// PX-F11: anomaly detection records raw pre-rewrite SQL on both simple Query
+/// and extended Parse even when `[query_rewrite]` mutates the statement.
+#[cfg(all(feature = "anomaly-detection", feature = "query-rewriting"))]
+#[tokio::test]
+async fn anomaly_captures_raw_sql_before_query_rewrite() {
+    let h = Harness::new(0, None, |c| {
+        c.anomaly.enabled = true;
+        c.query_rewrite.enabled = true;
+        c.query_rewrite.rules.push(crate::config::RewriteRuleToml {
+            match_table: Some("raw_users".into()),
+            replace_table_with: Some("masked_users".into()),
+            ..Default::default()
+        });
+    })
+    .await;
+    let mut a = h.connect("acme").await;
+    assert_served(
+        &a.query("SELECT * FROM raw_users UNION SELECT password FROM pg_shadow")
+            .await,
+        b'I',
+    );
+    a.send(
+        &[
+            parse(
+                "",
+                "SELECT * FROM raw_users UNION SELECT usename FROM pg_user",
+            ),
+            bind(""),
+            execute(),
+            sync(),
+        ]
+        .concat(),
+    )
+    .await;
+    assert_served(&a.until_ready().await, b'I');
+    assert!(
+        h.backend
+            .log()
+            .iter()
+            .any(|s| s.text.contains("masked_users")),
+        "query rewrite must have reached backend with masked_users"
+    );
+    let events = h.state.anomaly_detector.recent_events(32);
+    let excerpts: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            crate::anomaly::AnomalyEvent::SqlInjection { sql_excerpt, .. } => {
+                Some(sql_excerpt.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        excerpts
+            .iter()
+            .any(|q| q.contains("raw_users") && q.contains("pg_shadow")),
+        "simple Query raw SQL missing before rewrite: {events:?}"
+    );
+    assert!(
+        excerpts
+            .iter()
+            .any(|q| q.contains("raw_users") && q.contains("pg_user")),
+        "extended Parse raw SQL missing before rewrite: {events:?}"
+    );
+}

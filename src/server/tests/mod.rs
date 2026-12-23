@@ -660,6 +660,9 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         fleet: Arc::new(crate::fleet::FleetCoordinator::new(Arc::new(
             ProxyConfig::default(),
         ))),
+        cursor_restorer: None,
+        session_migrate: None,
+        failover_controller: None,
         sharding: None,
     });
 

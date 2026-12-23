@@ -80,6 +80,9 @@ pub struct CursorRestoreResult {
     pub error: Option<String>,
 }
 
+/// Alias for [`CursorRestore`] matching the daemon integration API name.
+pub type CursorRestorer = CursorRestore;
+
 /// Cursor Restore Manager
 pub struct CursorRestore {
     /// Saved cursor states
@@ -329,6 +332,42 @@ impl CursorRestore {
         }
 
         results
+    }
+
+    /// Atomically replace the saved cursor snapshot for `session_id`, keeping
+    /// entries deduplicated and bounded by `max_cursors_per_session`.
+    pub async fn sync_session_cursors(&self, session_id: Uuid, states: &[CursorState]) {
+        if !self.enabled {
+            return;
+        }
+        let mut session_cursors = self.session_cursors.write().await;
+        let mut cursors = self.cursors.write().await;
+        if let Some(old_names) = session_cursors.remove(&session_id) {
+            for name in old_names {
+                if cursors
+                    .get(&name)
+                    .is_some_and(|c| c.session_id == session_id)
+                {
+                    cursors.remove(&name);
+                }
+            }
+        }
+        if states.is_empty() {
+            return;
+        }
+        let mut names = Vec::with_capacity(states.len().min(self.max_cursors_per_session));
+        for state in states.iter().take(self.max_cursors_per_session) {
+            if state.closed {
+                continue;
+            }
+            if !names.contains(&state.name) {
+                names.push(state.name.clone());
+            }
+            cursors.insert(state.name.clone(), state.clone());
+        }
+        if !names.is_empty() {
+            session_cursors.insert(session_id, names);
+        }
     }
 
     /// Clear all cursors for a session
@@ -662,7 +701,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_stats() {
-        let restore = CursorRestore::new();
+        let restore = CursorRestorer::new();
         let session_id = Uuid::new_v4();
 
         restore
@@ -674,6 +713,29 @@ mod tests {
         assert_eq!(stats.total_cursors, 1);
         assert_eq!(stats.active_cursors, 1);
         assert_eq!(stats.sessions_with_cursors, 1);
+    }
+
+    #[tokio::test]
+    async fn sync_session_cursors_replaces_without_duplicates() {
+        let restore = CursorRestorer::new().with_max_cursors(2);
+        let session_id = Uuid::new_v4();
+        let mut c1 = make_cursor_state("c1", session_id);
+        c1.position = 10;
+        let c2 = make_cursor_state("c2", session_id);
+        let c3 = make_cursor_state("c3", session_id);
+        restore.sync_session_cursors(session_id, &[c1, c2]).await;
+        assert_eq!(restore.get_session_cursors(&session_id).await.len(), 2);
+
+        let mut c1_updated = make_cursor_state("c1", session_id);
+        c1_updated.position = 25;
+        restore
+            .sync_session_cursors(session_id, &[c1_updated, c3])
+            .await;
+        let saved = restore.get_session_cursors(&session_id).await;
+        assert_eq!(saved.len(), 2);
+        assert_eq!(restore.get_cursor("c1").await.unwrap().position, 25);
+        assert!(restore.get_cursor("c2").await.is_none());
+        assert!(restore.get_cursor("c3").await.is_some());
     }
 
     #[test]
