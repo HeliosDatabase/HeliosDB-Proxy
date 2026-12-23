@@ -26,10 +26,14 @@
 //!   `@neondatabase/serverless`-compatible `POST /sql`, introspected GraphQL, and a
 //!   13-tool contract-governed MCP server with ephemeral PG/Nano branch sandboxes.
 //!
-//! # Verification & Production Hardening (`v3.3.2`)
+//! # Verification & Production Hardening (`v3.4.0`)
 //!
-//! - **3,496 Rust tests** (`3,406` unit + `90` integration/hygiene/WASM) and
-//!   **124/124** live multi-engine matrix checks across **13** PG-wire targets.
+//! - **Crate-wide `#![forbid(unsafe_code)]`**, `turmoil` DST + `proptest`
+//!   differential fuzz suites, and opt-in zero-dep `--features oads` Phases
+//!   A/B/C seams and built-in conformance engines (`11/11` live `oads-tck`).
+//! - **3,537 Rust tests** (`3,419` unit, `107` integration/DST/fuzz/E2E/WASM,
+//!   and `11` binary) and **124/124** live multi-engine matrix checks across
+//!   **13** PG-wire targets.
 //! - **HA chaos lab (`docs/ha-lab-results.md`):** `2,452 / 2,454` transfers
 //!   committed under `SIGKILL` primary promotion and `2,367 / 2,371` under
 //!   unfenced old-primary return — `0` lost, `0` phantom, `0` unknown, and `0`
@@ -51,7 +55,7 @@
 //! heliosdb-proxy check --strict -c proxy.toml
 //! ```
 //!
-//! # Valid `proxy.toml` Example (`v3.3.2` — Top-Level Keys, No `[proxy]` Table)
+//! # Valid `proxy.toml` Example (`v3.4.0` — Top-Level Keys, No `[proxy]` Table)
 //!
 //! ```toml
 //! listen_address = "127.0.0.1:6432"

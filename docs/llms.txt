@@ -2,16 +2,16 @@
 
 > Apache-2.0 single-binary (`~30 MB` release build) Rust PostgreSQL wire-protocol (`v3.0` / PG 18 `v3.2`) proxy fronting PostgreSQL `14–18`, Amazon RDS/Aurora, Patroni, HeliosDB-Nano `v5.x`, Citus, CockroachDB, and YugabyteDB (`13` verified engines) — combining PgBouncer-class pooling, `0-RTT` RLS multiplexing, failover-safe Transaction Replay, causal WAL LSN reads, coordinator-free 1-hop sharding, catalog-verified caching, zero-trust auth, WASM plugins, and `@neondatabase/serverless`-compatible HTTP `/sql`, GraphQL, and governed MCP gateways.
 
-- Version: `3.3.2`
+- Version: `3.4.0`
 - Crate: `heliosdb-proxy` (`MSRV 1.86`)
-- Image: `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2` (`linux/amd64`, built with `all-features,postgres-topology`)
+- Image: `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0` (`linux/amd64`, built with `all-features,postgres-topology`)
 - Prebuilt Binaries: GitHub Releases (`linux-x86_64`/`linux-aarch64` built on `manylinux_2_28` with `glibc <= 2.28` `readelf -V` CI gate, `macos-x86_64`, `macos-aarch64` `.tar.gz` + `.sha256` + CycloneDX SBOM, `all-features,postgres-topology`)
 - License: Apache-2.0
 - Repo: `https://github.com/HeliosDatabase/HeliosDB-Proxy`
 - Website: `https://www.heliosdb.com/heliosproxy.html`
 - Root canonical mirror: [`../llms.txt`](../llms.txt)
 
-## Stand-Out Capabilities (`v3.3.2`)
+## Stand-Out Capabilities (`v3.4.0`)
 
 1. **Failover-Safe Verified Transaction Replay (`tr_mode`, `[switchover]`)**: Automatically tracks promoted primaries (`[topology] provider = "postgres" | "patroni" | "heliosdb"`), restores session `SET`/`ROLE` and prepared statements, replays eligible interrupted reads/transactions while checking row-hash parity (`SQLSTATE 40001` on divergence), never retries an ambiguous `COMMIT` (`08007`), and pauses writes cleanly during planned switchovers (`POST /api/switchover`).
 2. **`0-RTT` RLS / Session GUC & Prepared Multiplexing (`[pool_mode]`)**: Hashes `SET` / `SET ROLE` / `SET app.tenant_id` state into a 256-bit SHA-256 `guc_digest`, matching waiting clients to idle backend sockets carrying the exact digest (`0` reset RTTs on hit) alongside tracked prepared statements (`prepared_statement_mode = "track"`) and optional `skip_clean_reset = true`.
@@ -21,9 +21,9 @@
 6. **Zero-Sidecar HTTP `/sql`, GraphQL & Governed MCP (`[http_gateway]`, `[graphql_gateway]`, `[mcp]`)**: `@neondatabase/serverless`-compatible `POST /sql`, catalog-introspected GraphQL (`__schema` + parameterized mutations), and a **13-tool governed MCP server** (`query`, `list_tables`, `explain`, `explain_route`, `branch_{create,list,switch,drop}`, `memory_{put,get,list,search,delete}`) enforced by `[[agent_contracts]]` and backed by `~395 ns` `McpToolCache`.
 7. **Zero-Trust Auth, Live TUI & Zero-Drop Upgrades**: 5-mode identity auth (`jwt`, `oauth`, `api_key`, `ldap`, `cert` mTLS + core `scram`) with `tenant_binding = "from_claim"`, 3-axis `[multi_tenancy]` (row filters, dedicated schema/db/branch, per-tenant pools), SQL-cost `[rate_limit]`, `heliosdb-proxy top` live TUI + `/api/admin/tune`, offline `heliosdb-proxy check --strict`, Ed25519-signed WASM plugins, `/api/upgrade*`, and `SIGUSR2` (`SCM_RIGHTS`) zero-drop binary upgrades.
 
-## Production Hardening & Verified Proof (`v3.3.2`)
+## Production Hardening & Verified Proof (`v3.4.0`)
 
-- **Automated test & compatibility gate**: `3,496` Rust tests (`3,406` unit + `90` integration/hygiene/WASM) plus `124/124` live multi-engine matrix checks across `13` PG-wire targets ([compatibility.md](compatibility.md)).
+- **Automated test & compatibility gate**: `#![forbid(unsafe_code)]`, `turmoil` DST + `proptest` differential fuzz suites, `3,537` Rust tests (`3,419` unit + `107` integration/DST/fuzz/E2E/WASM + `11` binary) plus `124/124` live multi-engine matrix checks across `13` PG-wire targets ([compatibility.md](compatibility.md)), and `11/11` live `oads-tck` checks (`--features oads`, default-off with zero-cost idle fast path).
 - **PostgreSQL `18.4` HA/chaos lab ([ha-lab-results.md](ha-lab-results.md))**: `2,452 / 2,454` transfers committed under `SIGKILL` primary promotion (`2.7 s` write gap) and `2,367 / 2,371` under unfenced old-primary return — **`0` lost, `0` phantom, `0` unknown**, `0` split-brain writes acknowledged.
 - **2026-12 Durability-Parity Arena & Sharded Drills ([benchmarks/summary.json](benchmarks/summary.json))**: `27 / 27` `pgbench` runs completed (`0` failed txns); `1.31x–1.90x` Option A `fsync` parity TPS vs. PG 18.4 HA and Citus 13; `9,240.15 TPS` 1-hop `-M prepared` (`c=64`); `3,919.78 TPS` multi-shard `tpcb-like`; `100.0%` (`35,295 / 35,295`) physical standby read offload; `6,070.35 TPS` (`0` failed) under live standby loss.
 - **Zero-hardcoded-secret opt-in security**: Client/backend TLS (`[tls]`), auth (`[auth]`, `admin_token`), and contracts (`[[agent_contracts]]`) require explicit operator configuration; non-loopback admin and gateway listeners fail closed at startup unless authenticated.
@@ -32,14 +32,14 @@
 
 ```bash
 # 1. Prebuilt release binary (Linux x86_64 shown; also linux-aarch64, macos-x86_64, macos-aarch64)
-curl -fsSLO https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v3.3.2/heliosdb-proxy-linux-x86_64.tar.gz
-curl -fsSLO https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v3.3.2/heliosdb-proxy-linux-x86_64.tar.gz.sha256
+curl -fsSLO https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v3.4.0/heliosdb-proxy-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v3.4.0/heliosdb-proxy-linux-x86_64.tar.gz.sha256
 sha256sum -c heliosdb-proxy-linux-x86_64.tar.gz.sha256 && tar xzf heliosdb-proxy-linux-x86_64.tar.gz
 
 # 2. Container image (linux/amd64, built with all-features,postgres-topology)
 docker run -d --name helios-proxy -p 6432:6432 -p 9090:9090 \
   -v "$PWD/proxy.toml:/etc/helios/proxy.toml:ro" \
-  ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2 --config /etc/helios/proxy.toml
+  ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0 --config /etc/helios/proxy.toml
 
 # 3. Cargo (default = pooling + Transaction Replay; add all-features,postgres-topology for full build)
 cargo install heliosdb-proxy --locked
@@ -54,7 +54,7 @@ heliosdb-proxy top --endpoints http://127.0.0.1:9090 --once --json
 heliosdb-proxy install skills
 ```
 
-## Non-Negotiable `3.3.2` Invariants (Avoid Hallucinated Configs)
+## Non-Negotiable `3.4.0` Invariants (Avoid Hallucinated Configs)
 
 - Top-level keys (`listen_address`, `admin_address`, `tr_enabled`, `tr_mode`, `strict_config`) sit at the TOML root — **there is no `[proxy]` table**.
 - Pooling mode lives under **`[pool_mode] mode = "session" | "transaction" | "statement"`**, not `[pool]`.
@@ -80,5 +80,5 @@ heliosdb-proxy install skills
 - [compatibility.md](compatibility.md) — Live-tested 13-engine PG-wire matrix
 - [feature-flags.md](feature-flags.md) — Cargo features and daemon runtime wiring (`src/capabilities.rs`)
 - [benchmarks/README.md](benchmarks/README.md) · [benchmarks/summary.json](benchmarks/summary.json) — Reproducible `2026-12` parity suite and machine-readable benchmark JSON
-- [releases/3.3.2.md](releases/3.3.2.md) · [release-notes/v3.3.2.jsonld](release-notes/v3.3.2.jsonld) — Release notes and Schema.org `@graph` metadata
+- [releases/3.4.0.md](releases/3.4.0.md) · [release-notes/v3.4.0.jsonld](release-notes/v3.4.0.jsonld) — Release notes and Schema.org `@graph` metadata
 - [server.json](../server.json) · [smithery.yaml](../smithery.yaml) · [glama.json](../glama.json) · [context7.json](../context7.json) — MCP Registry and AI index manifests

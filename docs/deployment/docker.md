@@ -8,8 +8,8 @@ This guide covers building and running HeliosProxy in Docker, including Docker C
 
 ### Published Image
 
-Each release tag publishes `ghcr.io/heliosdatabase/hdb-heliosdb-proxy` (tags `3.3.2`,
-`3.3`, `latest`), built from [`docker/Dockerfile`](../../docker/Dockerfile) with
+Each release tag publishes `ghcr.io/heliosdatabase/hdb-heliosdb-proxy` (tags `3.4.0`,
+`3.4`, `latest`), built from [`docker/Dockerfile`](../../docker/Dockerfile) with
 `all-features,postgres-topology`. Its entrypoint is `heliosdb-proxy` and its default
 command `--config /etc/helios/proxy.toml`:
 
@@ -17,7 +17,7 @@ command `--config /etc/helios/proxy.toml`:
 docker run -d --name heliosproxy --stop-timeout 70 \
   -p 6432:6432 -p 127.0.0.1:9090:9090 \
   -v $(pwd)/proxy.toml:/etc/helios/proxy.toml:ro \
-  ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2
+  ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0
 ```
 
 ### Graceful Stop
@@ -156,7 +156,7 @@ version: "3.8"
 
 services:
   heliosproxy:
-    image: heliosdb/proxy:latest      # built above; or ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2 (config at /etc/helios/proxy.toml)
+    image: heliosdb/proxy:latest      # built above; or ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0 (config at /etc/helios/proxy.toml)
     stop_grace_period: 70s            # longer than shutdown_drain_timeout_secs (60)
     ports:
       - "6432:6432"

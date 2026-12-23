@@ -19,8 +19,8 @@ Each [GitHub release](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases)
 `all-features,postgres-topology`:
 
 ```bash
-curl -LO https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v3.3.2/heliosdb-proxy-linux-x86_64.tar.gz
-curl -LO https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v3.3.2/heliosdb-proxy-linux-x86_64.tar.gz.sha256
+curl -LO https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v3.4.0/heliosdb-proxy-linux-x86_64.tar.gz
+curl -LO https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v3.4.0/heliosdb-proxy-linux-x86_64.tar.gz.sha256
 sha256sum -c heliosdb-proxy-linux-x86_64.tar.gz.sha256
 tar xzf heliosdb-proxy-linux-x86_64.tar.gz
 sudo install -m 0755 heliosdb-proxy-linux-x86_64 /usr/local/bin/heliosdb-proxy
@@ -29,7 +29,7 @@ sudo install -m 0755 heliosdb-proxy-linux-x86_64 /usr/local/bin/heliosdb-proxy
 Or from crates.io (this also installs the `helios-plugin` CLI):
 
 ```bash
-cargo install heliosdb-proxy --version 3.3.2 --locked --features "all-features,postgres-topology"
+cargo install heliosdb-proxy --version 3.4.0 --locked --features "all-features,postgres-topology"
 ```
 
 ## Building from Source

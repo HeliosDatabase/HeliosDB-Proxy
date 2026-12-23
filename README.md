@@ -23,7 +23,7 @@ HeliosProxy works at the PostgreSQL wire protocol level (`v3.0` / PG 18 `v3.2`),
 
 ```
 ┌──────────────┐     ┌───────────────────────────────────────────────┐     ┌──────────────────┐
-│              │     │                HeliosProxy 3.3.2              │     │ Primary / Shards │
+│              │     │                HeliosProxy 3.4.0              │     │ Primary / Shards │
 │  Application ├────►│  Pooling · R/W Split · 1-Hop Sharding · TR    ├────►│ (PG / HeliosDB)  │
 │  (any PG     │     │  ───────────────────────────────────────────  │     └──────────────────┘
 │   driver)    │     │  Optional: Cache · Auth · WASM · HTTP/GQL/MCP │     ┌──────────────────┐
@@ -60,7 +60,7 @@ heliosdb-proxy top --admin http://127.0.0.1:9090 --once --ascii
 docker rm -f hp-demo-pg
 ```
 
-- **Prebuilt binaries & Docker (`all-features,postgres-topology`):** grab Linux/macOS binaries from [GitHub Releases](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases) or run `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2`.
+- **Prebuilt binaries & Docker (`all-features,postgres-topology`):** grab Linux/macOS binaries from [GitHub Releases](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases) or run `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0`.
 - **Config-file setup:** start from [config/proxy.minimal.toml](config/proxy.minimal.toml) and validate offline with `heliosdb-proxy check --strict -c proxy.toml`.
 - **Live 3-cluster arena:** compare HeliosDB-Nano v5.0, PostgreSQL 18.4 HA, and Citus 13 side-by-side in `heliosdb-proxy top` with `./demos/top-arena/demo.sh up` ([demos/top-arena](demos/top-arena/README.md)).
 
@@ -79,7 +79,7 @@ If HeliosProxy saves you a PgBouncer plus an HAProxy, a ⭐ helps others find it
 | Follows promoted primary | Yes (`postgres`, `patroni`, `heliosdb` providers) | No (re-point config/DNS) [2] | Via external health checks [4][5] |
 | Query cache & extensibility | Opt-in commit-aware cache; sandboxed WASM plugins | None | HTTP cache only; Lua [5] |
 | Promotes / fences databases | No by default (pairs with Patroni / HA manager) | No | No |
-| Maturity & ecosystem | `v3.3.2` · `3,496` Rust tests · `13`-engine live matrix (newer ecosystem) | Very mature (decades) | Very mature (decades) |
+| Maturity & ecosystem | `v3.4.0` · `#![forbid(unsafe_code)]` · `3,537` Rust tests · `13`-engine live matrix (newer ecosystem) | Very mature (decades) | Very mature (decades) |
 
 *Competitor cells checked against official docs on 2026-10-12: [1] [PgBouncer features](https://www.pgbouncer.org/features.html) · [2] [PgBouncer config](https://www.pgbouncer.org/config.html) · [3] [PgBouncer 1.24](https://www.pgbouncer.org/2025/01/pgbouncer-1.24.0) · [4] [Patroni REST API](https://patroni.readthedocs.io/en/latest/rest_api.html) · [5] [HAProxy 3.0 manual](https://docs.haproxy.org/3.0/configuration.html).*
 
@@ -87,7 +87,7 @@ If HeliosProxy saves you a PgBouncer plus an HAProxy, a ⭐ helps others find it
 
 ## Proof & Benchmarks
 
-- **Production Hardening (`3,496` Rust tests · `13` PG-wire engines):** Verified across `3,406` unit tests (`src/`) + `90` integration/hygiene/WASM tests (`tests/`), `124/124` live container matrix checks across `13` engines ([docs/compatibility.md](docs/compatibility.md)), and the PostgreSQL `18.4` HA/chaos lab ([docs/ha-lab-results.md](docs/ha-lab-results.md): `2,452 / 2,454` transfers committed under `SIGKILL` primary promotion and `2,367 / 2,371` under unfenced old-primary return — **`0` lost, `0` phantom, `0` unknown**, `0` split-brain writes acknowledged).
+- **Production Hardening (`3,537` Rust tests · `#![forbid(unsafe_code)]` · `13` PG-wire engines):** Verified across `3,419` unit tests (`src/`) + `107` integration/DST/fuzz/E2E/WASM tests (`tests/`) + `11` binary tests, `124/124` live container matrix checks across `13` engines ([docs/compatibility.md](docs/compatibility.md)), and the PostgreSQL `18.4` HA/chaos lab ([docs/ha-lab-results.md](docs/ha-lab-results.md): `2,452 / 2,454` transfers committed under `SIGKILL` primary promotion and `2,367 / 2,371` under unfenced old-primary return — **`0` lost, `0` phantom, `0` unknown**, `0` split-brain writes acknowledged).
 - **Live Patroni Failover Replay:** [examples/patroni-failover](examples/patroni-failover/README.md) verifies an open transaction surviving both a planned Patroni switchover and a killed leader container on PostgreSQL 18.4, committing each row once ([log](examples/patroni-failover/evidence-2026-10-12-after-fix.log)).
 - **Sharded `3.3.1` + HeliosDB-Nano `v5.0.0` Drills (`0` failed txns):**
   - **9,240.15 TPS** co-located 1-hop `-M prepared` OLTP (`c=64`, `1M` accounts seeded via Proxy `COPY FROM STDIN`).
@@ -131,7 +131,7 @@ Part of the **HeliosDatabase** family: [HeliosDB-Nano](https://github.com/Helios
 | Admin REST API, `/api/stats`, Prometheus & Web UI | [docs/admin-api.md](docs/admin-api.md) |
 | Cargo feature flags & subsystem wiring (`src/capabilities.rs`) | [docs/feature-flags.md](docs/feature-flags.md) |
 | 13-engine compatibility matrix | [docs/compatibility.md](docs/compatibility.md) |
-| `3.3.2` release notes & machine-readable benchmarks | [docs/releases/3.3.2.md](docs/releases/3.3.2.md) · [v3.3.2 JSON-LD](docs/release-notes/v3.3.2.jsonld) · [summary.json](docs/benchmarks/summary.json) |
+| `3.4.0` release notes & machine-readable benchmarks | [docs/releases/3.4.0.md](docs/releases/3.4.0.md) · [v3.4.0 JSON-LD](docs/release-notes/v3.4.0.jsonld) · [summary.json](docs/benchmarks/summary.json) |
 | LLM & MCP agent machine specs | [`llms.txt`](llms.txt) · [`docs/llms.txt`](docs/llms.txt) · [`context7.json`](context7.json) · [`server.json`](server.json) · [`smithery.yaml`](smithery.yaml) |
 
 ---
@@ -148,10 +148,10 @@ Apache-2.0 ([LICENSE](LICENSE)).
 
 ```yaml
 project: heliosdb-proxy
-version: 3.3.2
+version: 3.4.0
 msrv: "1.86"
 license: Apache-2.0
-image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2
+image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0
 default_ports:
   pg_wire: 6432
   admin_http: 9090 # loopback-only unless admin_token or admin_allow_insecure is set
@@ -180,7 +180,7 @@ heliosdb-proxy install skills
 - `llms.txt` & `docs/llms.txt` — compact LLM/crawler capability specs and validated `proxy.toml` recipes
 - `context7.json` / `server.json` / `smithery.yaml` / `glama.json` — Context7 & MCP Registry manifests
 - `docs/FAQ.md` — 14 citation-ready technical Q&As and explicit non-use-case boundaries
-- `docs/release-notes/v3.3.2.jsonld` & `docs/benchmarks/summary.json` — Schema.org `@graph` metadata and structured benchmark JSON
+- `docs/release-notes/v3.4.0.jsonld` & `docs/benchmarks/summary.json` — Schema.org `@graph` metadata and structured benchmark JSON
 - `config/proxy.minimal.toml` / `config/proxy.full.toml` — minimal and full config schemas
 - `docs/comparisons.md` & `docs/comparisons/` — competitor matrices and focused 1-v-1 guides
 - `examples/starters/` & `examples/builders/` — validated Docker Compose starters and TypeScript/JWT/MCP stacks
@@ -189,11 +189,11 @@ heliosdb-proxy install skills
 - `docs/sharding.md` — shard keys, `SHARD REFERENCE`, `two_phase_commit_mode`, standby offload
 - `docs/admin-api.md` — all HTTP admin, metrics, chaos, shadow, replay, upgrade, and sharding endpoints
 - `docs/fleet-and-ha.md` — `heliosdb-proxy top`, `/api/admin/tune`, `[fleet]`, `[switchover]`
-- `docs/releases/3.3.2.md` & `CHANGELOG.md` — exact `3.3.2` release delta
+- `docs/releases/3.4.0.md` & `CHANGELOG.md` — exact `3.4.0` release delta
 - `docs/benchmarks/top-arena-durability-parity-2026-12.json` — full 27-run parity + drill dataset
 - `AGENTS.md` — repository build, test, clippy, and style rules
 
-### Non-Negotiable `3.3.2` Config Invariants
+### Non-Negotiable `3.4.0` Config Invariants
 
 - Top-level keys (`listen_address`, `admin_address`) live at the TOML root — there is **no** `[proxy]` table.
 - Pooling mode lives under `[pool_mode] mode = "session" | "transaction" | "statement"`, not `[pool]`.

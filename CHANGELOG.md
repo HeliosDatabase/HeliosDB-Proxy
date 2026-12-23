@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-23
+
+Minor additive feature release adding opt-in Open Agent-Data Standards (`--features oads`, Phases A/B/C seams and built-in conformance engines), crate-wide `#![forbid(unsafe_code)]`, `turmoil` deterministic simulation and `proptest` differential fuzz suites, end-to-end `HookType::Rewrite` WASM plugin support, `manylinux_2_28` (`glibc <= 2.28`) release artifacts with CycloneDX SBOM and Homebrew tap automation, `cargo-deny` supply-chain auditing, and expanded AEO/SEO documentation and MCP Registry manifests. Non-breaking for 3.x configurations and library users. Notes: [docs/releases/3.4.0.md](docs/releases/3.4.0.md).
+
+### Added
+
+- **Opt-In Open Agent-Data Standards (`--features oads`, Phases A/B/C).** Added default-off, zero-new-dependency `oads` hook seams across PostgreSQL wire (Simple and Extended protocols), HTTP `/sql` and custom `/v1/*` routes, MCP, traffic mirroring, shadow execution, and the upgrade orchestrator, plus built-in conformance engines (`src/oads/engines.rs`) covering `OADS-001` (`SpecTX`), `OADS-003` (`TrustTags`), `OADS-009` (`GhostBranch`), `OADS-011` (`SemCacheWire`), `OADS-012` (`ContractSQL`), `OADS-013` (`DataLease`), `OADS-016` (`CausalTrace`), `OADS-017` (`BudgetSQL`), and `OADS-020` (`ShadowCut`). Includes a zero-cost idle fast path (`oads_active: AtomicBool`, boxed `ExtHooks::oads` and `OadsRelayCursor`, outlined/boxed async hook paths) verified by paired alternating user-path performance gates (`default-simple`, `default-prepared`, `oads-idle-simple-v2`, `oads-idle-prepared-v2`, all passing within the `3.0%` budget with `0` failed transactions).
+- **Crate-Wide Memory Safety, DST & Differential Fuzzing.** Enforced `#![forbid(unsafe_code)]` across the crate, migrated low-level Unix calls to `rustix`, and added `turmoil` deterministic simulation testing (DST) and `proptest` differential fuzz suites.
+- **WASM `HookType::Rewrite`, Supply-Chain Auditing & Packaging.** Wired end-to-end `HookType::Rewrite` plugin support, added `deny.toml` / `cargo-deny` CI auditing, moved Linux release builds to `manylinux_2_28` with a `readelf -V` `glibc <= 2.28` symbol-floor check, added CycloneDX SBOM generation (`heliosdb-proxy-v<version>.cdx.json`) and `SHA256SUMS` to GitHub Releases, and automated `HeliosDatabase/homebrew-tap` updates on non-prerelease tags.
+- **AEO/SEO Documentation, Comparisons & MCP Discovery.** Added canonical `llms.txt` / `docs/llms.txt`, `context7.json`, `docs/FAQ.md`, focused competitor comparison guides (including PgDoorman), task recipes, copy-paste Docker and builder starters, machine-readable benchmark summaries (`docs/benchmarks/summary.json`), and MCP Registry manifests (`server.json`, `smithery.yaml`, `glama.json`).
+
 ## [3.3.2] - 2026-12-10
 
 Patch release hardening HeliosDB-Nano MCP/`/api/branch` branch sandboxes, `[health] user` causal LSN diagnostics and replica-less sharded WAL LSN sampling, columnless sharded `INSERT`/`COPY` resolution, `KeyFamily::Auto` default inference, and `SET helios.tenant` single-shard read pinning. Notes: [docs/releases/3.3.2.md](docs/releases/3.3.2.md).

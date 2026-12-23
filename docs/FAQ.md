@@ -1,6 +1,6 @@
-# HeliosProxy Frequently Asked Questions (`v3.3.2`)
+# HeliosProxy Frequently Asked Questions (`v3.4.0`)
 
-Direct, technical answers grounded in the `heliosdb-proxy` `v3.3.2` codebase, HA chaos lab runs, and `2026-12` benchmark archives.
+Direct, technical answers grounded in the `heliosdb-proxy` `v3.4.0` codebase, HA chaos lab runs, and `2026-12` benchmark archives.
 
 ---
 
@@ -42,9 +42,9 @@ Yes: enabling `[sharding]` runs coordinator-free 1-hop routing across `16,384` s
 - On 3 HeliosDB-Nano `v5.0.0` primaries in [2026-12 benchmarks](benchmarks/top-arena-durability-parity-2026-12.md), HeliosProxy reached **`9,240.15 TPS`** on 1-hop `-M prepared` OLTP (`c=64`), **`3,919.78 TPS`** on multi-shard `tpcb-like -M prepared`, and **`100.0%` (`35,295 / 35,295`)** physical standby read offload with `0` failed transactions.
 - See [Sharding Guide](sharding.md) and [Shard Postgres Without Citus Recipe](recipes/shard-postgres-without-citus.md).
 
-## 7. What verified production-hardening, failover, and benchmark proof exists for `v3.3.2`?
+## 7. What verified production-hardening, failover, and benchmark proof exists for `v3.4.0`?
 
-Every `HeliosProxy v3.3.2` release passes `3,496` automated Rust tests (`3,406` unit tests in `src/` plus `90` integration, config, hygiene, and WASM runtime tests in `tests/`) alongside `124 / 124` live container checks across `13` PostgreSQL-wire engines. In addition, the PostgreSQL 18.4 HA chaos suite and the `27`-run `2026-12` durability-parity arena both completed with **`0` failed, lost, or phantom transactions**.
+Every `HeliosProxy v3.4.0` release enforces crate-wide `#![forbid(unsafe_code)]` and passes `3,537` automated Rust tests (`3,419` unit tests in `src/`, `107` integration, config, hygiene, DST, fuzz, E2E, and WASM runtime tests in `tests/`, plus `11` binary tests) alongside `124 / 124` live container checks across `13` PostgreSQL-wire engines and `11 / 11` live `oads-tck` checks (`--features oads`). In addition, the PostgreSQL 18.4 HA chaos suite and the `27`-run `2026-12` durability-parity arena both completed with **`0` failed, lost, or phantom transactions**.
 
 - Key Criterion hot-path medians ([`benches/BASELINE.md`](../benches/BASELINE.md) & `3.2.0`): `293.4 ns` extended cache namespace planning, `904.6–1,026.9 ns` extended L2/L1 hits, `327.1 ns` uncompressed 64 KiB L2 hit, `136.7 ns` transaction journal append, and `~395 ns` `McpToolCache` hit.
 - Machine-readable JSON dataset: [`docs/benchmarks/summary.json`](benchmarks/summary.json).
@@ -82,7 +82,7 @@ HeliosProxy's automated CI and live container compatibility harness (`tests/inte
 
 ## 13. How do I install, validate, and upgrade HeliosProxy with zero dropped connections?
 
-Install prebuilt SHA-256-verified tarballs from [GitHub Releases](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases) (`linux/macos` `x86_64`/`aarch64`), run `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.3.2`, or run `cargo install heliosdb-proxy --locked` (`--features "all-features,postgres-topology"` for the full gateway/sharding/plugin stack). Before reloading or deploying, validate configs offline with `heliosdb-proxy check --strict -c proxy.toml`, apply live config reloads via `SIGHUP` (including zero-downtime TLS certificate rotation), and perform zero-drop binary upgrades via `SIGUSR2` (`SO_REUSEPORT` listener handoff with graceful session drain).
+Install prebuilt SHA-256-verified tarballs from [GitHub Releases](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases) (`linux/macos` `x86_64`/`aarch64`), run `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0`, or run `cargo install heliosdb-proxy --locked` (`--features "all-features,postgres-topology"` for the full gateway/sharding/plugin stack). Before reloading or deploying, validate configs offline with `heliosdb-proxy check --strict -c proxy.toml`, apply live config reloads via `SIGHUP` (including zero-downtime TLS certificate rotation), and perform zero-drop binary upgrades via `SIGUSR2` (`SO_REUSEPORT` listener handoff with graceful session drain).
 
 - See [Standalone Deployment](deployment/standalone.md), [Docker](deployment/docker.md), and [Kubernetes](deployment/kubernetes.md).
 
