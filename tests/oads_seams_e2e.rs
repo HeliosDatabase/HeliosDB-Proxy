@@ -628,7 +628,7 @@ impl OadsBudgetHook for CombinedOadsHook {
         Box::pin(async move {
             let cur = self.budget_remaining.load(Ordering::Acquire);
             if cur < estimated_cost {
-                return Err(OadsRefusal::new("BQ001", "budget exhausted", 402)
+                return Err(OadsRefusal::new("BS001", "budget exhausted", 429)
                     .with_header("X-OADS-Budget-Remaining", cur.to_string()));
             }
             let next = cur - estimated_cost;
@@ -1173,7 +1173,7 @@ async fn oads_phases_a_b_c_seams_end_to_end() {
     assert_eq!(json_body["rows"].as_array().unwrap().len(), 1);
     assert_eq!(json_body["rows"][0]["secret"], "[MASKED]");
 
-    // HTTP `/sql` BudgetSQL 402 refusal.
+    // HTTP `/sql` BudgetSQL canonical BS001 429 refusal.
     hook.budget_remaining.store(0, Ordering::Release);
     let (status, hdrs, body) = send_http(
         http_addr,
@@ -1183,8 +1183,8 @@ async fn oads_phases_a_b_c_seams_end_to_end() {
         r#"{"query":"SELECT oads_synth"}"#,
     )
     .await;
-    assert_eq!(status, 402, "expected 402, got {status}: {body}");
-    assert!(body.contains("BQ001"), "body: {body}");
+    assert_eq!(status, 429, "expected 429, got {status}: {body}");
+    assert!(body.contains("BS001"), "body: {body}");
     assert_eq!(
         hdrs.get("x-oads-budget-remaining").map(String::as_str),
         Some("0")
@@ -1314,6 +1314,161 @@ async fn oads_phases_a_b_c_seams_end_to_end() {
     .await
     .expect("mirror mesh event arrived");
     assert!(hook.spans_ended.load(Ordering::Acquire) > 0);
+
+    server.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn oads_builtin_conformance_bundle_serves_all_v1_routes() {
+    let backend = MockPgBackend::start().await;
+    let pg_addr = free_addr();
+    let http_addr = free_addr();
+    let admin_addr = free_addr();
+
+    let mut cfg = ProxyConfig {
+        listen_address: pg_addr.to_string(),
+        admin_address: admin_addr.to_string(),
+        ..ProxyConfig::default()
+    };
+    cfg.http_gateway.enabled = true;
+    cfg.http_gateway.listen_address = http_addr.to_string();
+    cfg.http_gateway.backend_host = "127.0.0.1".into();
+    cfg.http_gateway.backend_port = backend.addr.port();
+    cfg.http_gateway.backend_user = "postgres".into();
+    cfg.http_gateway.backend_database = Some("main".into());
+    let mut primary = NodeConfig::new("127.0.0.1", backend.addr.port());
+    primary.role = NodeRole::Primary;
+    primary.weight = 1;
+    primary.enabled = true;
+    primary.name = Some("primary".into());
+    cfg.nodes = vec![primary];
+    cfg.oads.enabled = true;
+
+    let server = Arc::new(ProxyServer::new(cfg).expect("build proxy with oads.enabled=true"));
+    assert!(
+        server.oads_registry().is_some(),
+        "oads.enabled=true must auto-attach builtin conformance bundle"
+    );
+    let server_run = Arc::clone(&server);
+    let server_task = tokio::spawn(async move {
+        let _ = server_run.run().await;
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let (st, _, body) = send_http(http_addr, "GET", "/v1/oads/standards", &[], "").await;
+    assert_eq!(st, 200, "catalog: {body}");
+    assert!(
+        body.contains("OADS-020"),
+        "catalog missing OADS-020: {body}"
+    );
+
+    let (st, _, body) = send_http(
+        http_addr,
+        "POST",
+        "/v1/proposals",
+        &[],
+        r#"{"name":"tck_prop_1","ttl_secs":300,"guards":[]}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "create proposal: {body}");
+    let (st, _, body) = send_http(
+        http_addr,
+        "POST",
+        "/v1/proposals/tck_prop_1/prove",
+        &[],
+        "{}",
+    )
+    .await;
+    assert_eq!(st, 200, "prove: {body}");
+    assert!(body.contains("sha256:"), "prove missing sha256: {body}");
+    let (st, _, body) = send_http(
+        http_addr,
+        "POST",
+        "/v1/proposals/tck_prop_1/revert",
+        &[],
+        "{}",
+    )
+    .await;
+    assert_eq!(st, 200, "revert: {body}");
+
+    let (st, _, body) = send_http(
+        http_addr,
+        "POST",
+        "/v1/trusttags/policies",
+        &[],
+        r#"{"name":"tck_deny_web","mask":8,"protected_tables":["tck_protected"]}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "policy: {body}");
+    let (st, _, body) = send_http(
+        http_addr,
+        "POST",
+        "/v1/trusttags/check",
+        &[],
+        r#"{"session_mask":8,"table":"tck_protected"}"#,
+    )
+    .await;
+    assert_eq!(st, 403, "trusttags check: {body}");
+    assert!(body.contains("TT001"), "trusttags missing TT001: {body}");
+
+    for (path, payload, expect_status, expect_substr) in [
+        (
+            "/v1/ghostbranch/branches",
+            r#"{"name":"tck_ghost","parent":"main","masks":[{"table":"users","column":"email","kind":"SYNTHETIC"}]}"#,
+            201u16,
+            "tck_ghost",
+        ),
+        (
+            "/v1/semcache/put",
+            r#"{"role":"agent","tenant_id":"t1","query":"hello","response":"world"}"#,
+            200,
+            "cached",
+        ),
+        (
+            "/v1/contractsql/contracts",
+            r#"{"name":"tck_c","version":1,"table":"orders","required_columns":["id"]}"#,
+            201,
+            "tck_c",
+        ),
+        (
+            "/v1/datalease/leases",
+            r#"{"lease_id":"tck_l1","principal":"agent","tables":["orders"],"max_rows":50,"ttl_secs":60}"#,
+            201,
+            "tck_l1",
+        ),
+        (
+            "/v1/causaltrace/record",
+            r#"{"trace_id":"tck_t1","branch":"main","sql":"SELECT 1"}"#,
+            200,
+            "sha256:",
+        ),
+        (
+            "/v1/budgetsql/evaluate",
+            r#"{"max_latency_ms":50,"max_rows_scanned":10,"estimated_rows":100,"allow_approximate":false}"#,
+            429,
+            "BS001",
+        ),
+        (
+            "/v1/budgetsql/evaluate",
+            r#"{"max_latency_ms":50,"max_rows_scanned":10,"estimated_rows":100,"allow_approximate":false,"mode":"ap2"}"#,
+            402,
+            "BS001",
+        ),
+        (
+            "/v1/shadowcut/cuts",
+            r#"{"cut_id":"tck_cut","primary_branch":"main","shadow_branch":"main"}"#,
+            201,
+            "tck_cut",
+        ),
+    ] {
+        let (st, _, body) = send_http(http_addr, "POST", path, &[], payload).await;
+        assert_eq!(st, expect_status, "{path}: {body}");
+        assert!(
+            body.contains(expect_substr),
+            "{path} missing {expect_substr}: {body}"
+        );
+    }
 
     server.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;

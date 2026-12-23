@@ -481,7 +481,7 @@ impl ProxyServer {
         #[cfg(not(any(feature = "auth-proxy", feature = "oads")))]
         let base_params = params.clone();
         #[cfg(feature = "oads")]
-        {
+        if state.oads_active() {
             let mut oads_params = HashMap::new();
             base_params.retain(|k, v| {
                 if k.starts_with("oads.") {
@@ -517,7 +517,7 @@ impl ProxyServer {
                     session.oads_session.join_taint_mask(m);
                 }
             }
-            if let Some(reg) = state.oads.load_full() {
+            if let Some(reg) = state.load_oads() {
                 if reg.has_startup_hooks() {
                     let startup_ctx = crate::oads::OadsStartupContext {
                         session_id: oads_params

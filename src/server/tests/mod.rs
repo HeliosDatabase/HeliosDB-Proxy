@@ -601,6 +601,8 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         )),
         #[cfg(feature = "oads")]
         oads: arc_swap::ArcSwapOption::empty(),
+        #[cfg(feature = "oads")]
+        oads_active: std::sync::atomic::AtomicBool::new(false),
         topology_poller: TopologyPoller::Static,
         lb_state: LoadBalancerState {
             rr_counter: AtomicU64::new(0),

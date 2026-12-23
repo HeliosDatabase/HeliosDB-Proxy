@@ -544,7 +544,11 @@ impl ProxyServer {
         // the route plugin's answer) moves the session to that branch database
         // before the statement runs, or refuses the statement.
         #[cfg(feature = "oads")]
-        let oads_branch = session.oads_session.take_pending_branch();
+        let oads_branch = if state.oads_active() {
+            session.oads_session.take_pending_branch()
+        } else {
+            None
+        };
         #[cfg(not(feature = "oads"))]
         let oads_branch: Option<String> = None;
         if let Some(branch) = hint_branch.or(oads_branch).or(plugin_branch) {
@@ -1552,6 +1556,8 @@ impl ProxyServer {
                 // moves this ceiling for every connection at once, like the
                 // [edge] cache's per-entry one.
                 let max_capture = state.live_config.load().cache.max_cacheable_response_bytes;
+                #[cfg(feature = "oads")]
+                let oads_reg = state.load_oads();
                 return match Self::stream_until_ready_capture_buffered(
                     client,
                     &mut backend.stream,
@@ -1566,7 +1572,7 @@ impl ProxyServer {
                     max_capture,
                     &state.metrics,
                     #[cfg(feature = "oads")]
-                    state.oads.load_full().as_deref(),
+                    oads_reg.as_deref(),
                     #[cfg(feature = "oads")]
                     &state.latest_primary_lsn,
                 )
@@ -2965,7 +2971,7 @@ impl ProxyServer {
                     max_capture,
                     &state.metrics,
                     #[cfg(feature = "oads")]
-                    state.oads.load_full().as_deref(),
+                    state.load_oads().as_deref(),
                     #[cfg(feature = "oads")]
                     &state.latest_primary_lsn,
                 )
@@ -3550,9 +3556,9 @@ impl ProxyServer {
         #[cfg(feature = "query-analytics")]
         let count_rows = state.analytics.is_some();
         #[cfg(feature = "oads")]
-        let oads_reg = state.oads.load_full();
+        let oads_reg = state.load_oads();
         #[cfg(feature = "oads")]
-        let mut oads_cursor = OadsRelayCursor::new();
+        let mut oads_cursor = oads_reg.is_some().then(|| Box::new(OadsRelayCursor::new()));
 
         let response = async {
             loop {
@@ -3731,12 +3737,13 @@ impl ProxyServer {
                     let filtered =
                         Self::filter_hdb_parameter_frames(&buf[..consumed], !has_filtered_hdb_param);
                     #[cfg(feature = "oads")]
-                    let (filtered, _oads_modified) = Self::process_oads_outbound_frames(
-                        filtered,
-                        &mut oads_cursor,
-                        session,
-                        oads_reg.as_deref(),
-                    );
+                    let filtered = if let (Some(reg), Some(cursor)) =
+                        (oads_reg.as_deref(), oads_cursor.as_deref_mut())
+                    {
+                        Self::process_oads_outbound_frames(filtered, cursor, session, reg).0
+                    } else {
+                        filtered
+                    };
                     let to_client = filtered.as_ref();
                     if pending_prefix.is_empty() {
                         tokio::time::timeout(
@@ -3791,13 +3798,17 @@ impl ProxyServer {
                     Self::note_copy_left(session);
                     Self::note_observation(session, observation.as_ref());
                     #[cfg(feature = "oads")]
-                    Self::finish_oads_relay_response(
-                        oads_reg.as_deref(),
-                        &oads_cursor,
-                        session,
-                        &state.latest_primary_lsn,
-                    )
-                    .await;
+                    if let (Some(reg), Some(cursor)) =
+                        (oads_reg.as_deref(), oads_cursor.as_deref())
+                    {
+                        Box::pin(Self::finish_oads_relay_response(
+                            reg,
+                            cursor,
+                            session,
+                            &state.latest_primary_lsn,
+                        ))
+                        .await;
+                    }
                     let observed = early.or_else(|| {
                         outcome
                             .take()
@@ -3940,7 +3951,7 @@ impl ProxyServer {
         // then empty and stays empty for the rest of the response.
         let mut oversize = false;
         #[cfg(feature = "oads")]
-        let mut oads_cursor = OadsRelayCursor::new();
+        let mut oads_cursor = oads.is_some().then(|| Box::new(OadsRelayCursor::new()));
         #[cfg(feature = "oads")]
         let mut oads_mutated_stream = false;
         let response_deadline = relay
@@ -4037,16 +4048,15 @@ impl ProxyServer {
                         !has_filtered_hdb_param,
                     );
                     #[cfg(feature = "oads")]
-                    let (filtered, mutated) = Self::process_oads_outbound_frames(
-                        filtered,
-                        &mut oads_cursor,
-                        session,
-                        oads,
-                    );
-                    #[cfg(feature = "oads")]
-                    {
-                        oads_mutated_stream |= mutated;
-                    }
+                    let filtered =
+                        if let (Some(reg), Some(cursor)) = (oads, oads_cursor.as_deref_mut()) {
+                            let (next, mutated) =
+                                Self::process_oads_outbound_frames(filtered, cursor, session, reg);
+                            oads_mutated_stream |= mutated;
+                            next
+                        } else {
+                            filtered
+                        };
                     let to_client = filtered.as_ref();
                     tokio::time::timeout(relay.client_write_timeout, client.write_all(to_client))
                         .await
@@ -4083,13 +4093,15 @@ impl ProxyServer {
                     Self::note_copy_left(session);
                     Self::note_observation(session, observation.as_ref());
                     #[cfg(feature = "oads")]
-                    Self::finish_oads_relay_response(
-                        oads,
-                        &oads_cursor,
-                        session,
-                        latest_primary_lsn,
-                    )
-                    .await;
+                    if let (Some(reg), Some(cursor)) = (oads, oads_cursor.as_deref()) {
+                        Box::pin(Self::finish_oads_relay_response(
+                            reg,
+                            cursor,
+                            session,
+                            latest_primary_lsn,
+                        ))
+                        .await;
+                    }
                     #[cfg(feature = "oads")]
                     let cacheable = !had_error
                         && status == b'I'
@@ -4139,15 +4151,13 @@ impl ProxyServer {
     }
 
     #[cfg(feature = "oads")]
+    #[inline(never)]
     fn process_oads_outbound_frames<'a>(
         input: std::borrow::Cow<'a, [u8]>,
         cursor: &mut OadsRelayCursor,
         session: &Arc<ClientSession>,
-        oads: Option<&crate::oads::OadsRegistry>,
+        reg: &crate::oads::OadsRegistry,
     ) -> (std::borrow::Cow<'a, [u8]>, bool) {
-        let Some(reg) = oads else {
-            return (input, false);
-        };
         let inspect_rows = reg.has_response_hooks();
         let bytes = input.as_ref();
         let tables = if inspect_rows {
@@ -4275,15 +4285,13 @@ impl ProxyServer {
     }
 
     #[cfg(feature = "oads")]
+    #[inline(never)]
     async fn finish_oads_relay_response(
-        oads: Option<&crate::oads::OadsRegistry>,
+        reg: &crate::oads::OadsRegistry,
         cursor: &OadsRelayCursor,
         session: &Arc<ClientSession>,
         latest_primary_lsn: &AtomicU64,
     ) {
-        let Some(reg) = oads else {
-            return;
-        };
         let elapsed_us = cursor.started_at.elapsed().as_micros() as u64;
         let tables = session.oads_session.current_tables.read().clone();
         let exec = session.oads_session.active_exec.write().take();

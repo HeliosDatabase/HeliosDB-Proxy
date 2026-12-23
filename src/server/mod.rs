@@ -621,6 +621,11 @@ struct ServerState {
     /// Optional OADS Phases A/B/C hook registry (`ProxyServer::with_oads_registry`).
     #[cfg(feature = "oads")]
     oads: arc_swap::ArcSwapOption<crate::oads::OadsRegistry>,
+    /// Fast-path atomic guard avoiding `ArcSwapOption::load_full()` and OADS
+    /// session/future overhead while no registry is attached (`oads_active` is
+    /// only set to `true` after `oads.store(Some(...))` with `Release`).
+    #[cfg(feature = "oads")]
+    oads_active: std::sync::atomic::AtomicBool,
     /// Provider poll task (H-01): `static` has none; `postgres` polls in
     /// `run()` and feeds the tracker.
     topology_poller: TopologyPoller,
@@ -1048,6 +1053,24 @@ struct IdleWatch<'a> {
 
 /// SQLSTATE `too_many_connections`: the backend is at `max_connections`.
 const SQLSTATE_TOO_MANY_CONNECTIONS: &str = "53300";
+
+impl ServerState {
+    #[cfg(feature = "oads")]
+    #[inline]
+    pub(super) fn oads_active(&self) -> bool {
+        self.oads_active.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "oads")]
+    #[inline]
+    pub(super) fn load_oads(&self) -> Option<Arc<crate::oads::OadsRegistry>> {
+        if self.oads_active() {
+            self.oads.load_full()
+        } else {
+            None
+        }
+    }
+}
 
 impl ProxyServer {
     /// Build a `PluginManager` from config and preload plugins from disk.
@@ -1759,6 +1782,8 @@ impl ProxyServer {
             },
             #[cfg(feature = "oads")]
             oads: arc_swap::ArcSwapOption::empty(),
+            #[cfg(feature = "oads")]
+            oads_active: std::sync::atomic::AtomicBool::new(false),
             batcher,
             latest_primary_lsn: Arc::new(AtomicU64::new(0)),
             gateway_pools,
@@ -1862,14 +1887,33 @@ impl ProxyServer {
             state.metrics.policy.clone(),
         ));
 
-        Ok(Self {
+        #[cfg(feature = "oads")]
+        let auto_enable_oads = config.oads.enabled;
+        #[cfg(feature = "oads")]
+        let oads_spec_version = config.oads.spec_version.clone();
+        let server = Self {
             journal_recovered: std::sync::Mutex::new(journal_recovered),
             config,
             state,
             admin_state,
             shutdown_tx,
             config_path: None,
-        })
+        };
+        #[cfg(feature = "oads")]
+        let server = if auto_enable_oads {
+            let secret = crate::oads::engines::default_signing_secret_from_env();
+            let reg = crate::oads::OadsRegistry::builder()
+                .with_builtin_conformance_bundle(secret)
+                .build();
+            tracing::info!(
+                spec_version = %oads_spec_version,
+                "OADS built-in conformance bundle enabled"
+            );
+            server.with_oads_registry(reg)
+        } else {
+            server
+        };
+        Ok(server)
     }
 
     /// Record the config file path so `SIGHUP` can re-read it for a live
@@ -3934,6 +3978,7 @@ impl ProxyServer {
     #[cfg(feature = "oads")]
     pub fn with_oads_registry(self, registry: Arc<crate::oads::OadsRegistry>) -> Self {
         self.state.oads.store(Some(Arc::clone(&registry)));
+        self.state.oads_active.store(true, Ordering::Release);
         self.state
             .upgrade_orchestrator
             .set_oads_registry(Some(Arc::clone(&registry)));

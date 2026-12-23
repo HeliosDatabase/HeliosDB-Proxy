@@ -7,6 +7,7 @@
 //! `DataRow` stream, startup auth, HTTP `/sql` gateway, MCP server, traffic
 //! mirror, shadow executor, and upgrade orchestrator.
 
+pub mod engines;
 pub mod session;
 pub mod wire;
 
@@ -249,6 +250,31 @@ pub trait OadsMcpHook: Send + Sync + 'static {
     }
 }
 
+/// Custom HTTP control-plane response returned by [`OadsHttpHook::handle_custom_route`].
+#[derive(Debug, Clone)]
+pub struct OadsHttpRouteResponse {
+    pub status: u16,
+    pub body: Value,
+    pub extra_headers: Vec<(String, String)>,
+}
+
+impl OadsHttpRouteResponse {
+    /// Construct a JSON response with the given HTTP status code.
+    pub fn json(status: u16, body: Value) -> Self {
+        Self {
+            status,
+            body,
+            extra_headers: Vec::new(),
+        }
+    }
+
+    /// Attach an HTTP response header (CR/LF stripped by the gateway writer).
+    pub fn with_header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((key.into(), value.into()));
+        self
+    }
+}
+
 /// Phase A/B/C HTTP gateway header and request hook.
 pub trait OadsHttpHook: Send + Sync + 'static {
     fn before_request<'a>(
@@ -260,6 +286,18 @@ pub trait OadsHttpHook: Send + Sync + 'static {
 
     fn after_response(&self, _ctx: &OadsRequestContext, _status: u16) -> Vec<(String, String)> {
         Vec::new()
+    }
+
+    /// Optionally handle a custom HTTP route outside `GET /health` and `POST /sql`
+    /// (such as `/v1/oads/standards` and `/v1/<standard>/*`).
+    fn handle_custom_route<'a>(
+        &'a self,
+        _ctx: &'a OadsRequestContext,
+        _method: &'a str,
+        _path: &'a str,
+        _body: &'a [u8],
+    ) -> OadsFuture<'a, Option<OadsHttpRouteResponse>> {
+        Box::pin(async { None })
     }
 }
 
@@ -541,6 +579,22 @@ impl OadsRegistry {
             headers.extend(h.after_response(ctx, status));
         }
         headers
+    }
+
+    /// Dispatch a custom HTTP route to the first [`OadsHttpHook`] that handles it.
+    pub async fn handle_http_custom_route(
+        &self,
+        ctx: &OadsRequestContext,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Option<OadsHttpRouteResponse> {
+        for h in &self.http_hooks {
+            if let Some(resp) = h.handle_custom_route(ctx, method, path, body).await {
+                return Some(resp);
+            }
+        }
+        None
     }
 
     /// Run MCP `before_tool_call` gates across all registered hooks.
@@ -930,6 +984,14 @@ impl OadsRegistryBuilder {
     pub fn with_mesh_semantic_hook(mut self, hook: Arc<dyn OadsMeshSemanticHook>) -> Self {
         self.mesh_semantic_hook = Some(hook);
         self
+    }
+
+    /// Attach the built-in opt-in conformance bundle covering all 9 Proxy OADS
+    /// standards (`OADS-001`, `003`, `009`, `011`, `012`, `013`, `016`, `017`, `020`)
+    /// plus `GET /v1/oads/standards`.
+    pub fn with_builtin_conformance_bundle(self, signing_secret: impl Into<Vec<u8>>) -> Self {
+        let bundle = engines::OadsConformanceBundle::new(signing_secret);
+        bundle.register_into(self)
     }
 
     pub fn build(self) -> Arc<OadsRegistry> {

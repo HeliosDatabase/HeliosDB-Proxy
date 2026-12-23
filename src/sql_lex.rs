@@ -772,11 +772,7 @@ pub(crate) const MAX_IDENTIFIER_BYTES: usize = 63;
 /// back to a character boundary. The table extraction keys a table this
 /// way, so a read that spells a longer name and a write (or a decoded
 /// change, which names the catalog's truncated relation) name one table.
-#[cfg(any(
-    feature = "multi-tenancy",
-    feature = "query-cache",
-    feature = "edge-proxy"
-))]
+#[cfg(feature = "multi-tenancy")]
 pub(crate) fn truncated_identifier(name: &str) -> &str {
     if name.len() <= MAX_IDENTIFIER_BYTES {
         return name;

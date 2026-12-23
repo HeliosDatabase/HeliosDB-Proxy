@@ -377,6 +377,67 @@ impl HttpGateway {
                 return Self::respond(&mut writer, 400, &json!({"error": err.to_string()})).await
             }
         };
+        #[cfg(feature = "oads")]
+        if path != "/sql" {
+            if let Some(oads_reg) = policy.oads_registry() {
+                if oads_reg.has_http_hooks() {
+                    if head.content_length > http_util::MAX_HTTP_BODY_BYTES {
+                        return Self::respond(
+                            &mut writer,
+                            413,
+                            &json!({"error":"request body too large"}),
+                        )
+                        .await;
+                    }
+                    let body_buf = if head.content_length > 0 {
+                        match http_util::read_body(&mut reader, head.content_length, deadline).await
+                        {
+                            Ok(b) => b,
+                            Err(_) => return Ok(()),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let mut inbound = std::collections::HashMap::with_capacity(head.headers.len());
+                    for line in &head.headers {
+                        if let Some((k, v)) = line.split_once(':') {
+                            inbound.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    let sid = inbound
+                        .get("x-oads-session")
+                        .cloned()
+                        .unwrap_or_else(|| format!("http:{}:{}", peer.ip(), effective_user));
+                    let sess = oads_reg.sessions().get_or_create(
+                        &sid,
+                        &effective_user,
+                        cfg.backend_database.as_deref().unwrap_or(""),
+                        &peer.ip().to_string(),
+                    );
+                    let ctx = sess.request_context(crate::oads::OadsProtocol::HttpSql, inbound);
+                    if let Some(resp) = oads_reg
+                        .handle_http_custom_route(&ctx, method, path, &body_buf)
+                        .await
+                    {
+                        let mut extra = String::new();
+                        for (k, v) in resp.extra_headers {
+                            let sk = k.replace(['\r', '\n', ':'], "");
+                            let sv = v.replace(['\r', '\n'], "");
+                            if !sk.is_empty() {
+                                extra.push_str(&format!("{sk}: {sv}\r\n"));
+                            }
+                        }
+                        return Self::respond_with_extra_headers(
+                            &mut writer,
+                            resp.status,
+                            &resp.body,
+                            &extra,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
         if method != "POST" {
             return Self::respond(&mut writer, 405, &json!({"error":"use POST /sql"})).await;
         }

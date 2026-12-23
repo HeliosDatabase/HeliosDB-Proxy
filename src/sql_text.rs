@@ -62,10 +62,12 @@ use crate::sql_lex::{lead, statement_start, Lead, Stripped};
 pub(crate) use crate::sql_relations::char_before;
 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
 pub(crate) use crate::sql_relations::table_matches;
+#[cfg(feature = "edge-proxy")]
+pub(crate) use read_relations::read_table_pattern;
 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
 pub(crate) use read_relations::{
     dependency_name, for_each_read_relation, outer_calls_allowlisted, read_spellings,
-    read_table_pattern, relation_dependency, ReadSpellings, READ_TABLE_PATTERN,
+    relation_dependency, ReadSpellings, READ_TABLE_PATTERN,
 };
 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
 use std::borrow::Cow;
