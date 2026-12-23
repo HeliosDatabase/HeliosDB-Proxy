@@ -5,6 +5,13 @@ on:
     branches: [ main ]
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional existing release tag to package from manylinux_2_28 tarballs (e.g. v3.5.0); omit to build from main"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -18,11 +25,137 @@ env:
   IMAGE_NAME: heliosdatabase/hdb-heliosdb-proxy
 
 jobs:
-  docker:
-    name: Build & Push
+  docker-from-release:
+    name: Build & Push Multi-Arch (release tarballs)
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve and validate release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          release_tag="${INPUT_TAG:-$REF_NAME}"
+          if ! [[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format: $release_tag"
+            exit 1
+          fi
+          echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "version=${release_tag#v}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+
+      - name: Wait for and verify manylinux_2_28 release tarballs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          dl_dir="release-dl"
+          ctx_dir="docker-ctx"
+          mkdir -p "$dl_dir" "$ctx_dir/bin/amd64" "$ctx_dir/bin/arm64"
+
+          assets=(
+            "heliosdb-proxy-linux-x86_64.tar.gz"
+            "heliosdb-proxy-linux-x86_64.tar.gz.sha256"
+            "heliosdb-proxy-linux-aarch64.tar.gz"
+            "heliosdb-proxy-linux-aarch64.tar.gz.sha256"
+          )
+
+          # Release workflow builds tarballs in parallel after tag push; poll until ready.
+          max_attempts=90
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            max_attempts=6
+          fi
+
+          ready=0
+          for attempt in $(seq 1 "$max_attempts"); do
+            if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$dl_dir/assets.txt" 2>/dev/null; then
+              missing=0
+              for asset in "${assets[@]}"; do
+                if ! grep -qxF "$asset" "$dl_dir/assets.txt"; then
+                  missing=1
+                  break
+                fi
+              done
+              if [ "$missing" -eq 0 ]; then
+                ready=1
+                break
+              fi
+            fi
+            echo "Attempt ${attempt}/${max_attempts}: waiting for ${RELEASE_TAG} Linux release tarballs..."
+            sleep 30
+          done
+
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::Release ${RELEASE_TAG} Linux tarballs were not available in time."
+            exit 1
+          fi
+
+          for asset in "${assets[@]}"; do
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$dl_dir" --pattern "$asset"
+          done
+
+          (
+            cd "$dl_dir"
+            sha256sum -c "heliosdb-proxy-linux-x86_64.tar.gz.sha256"
+            sha256sum -c "heliosdb-proxy-linux-aarch64.tar.gz.sha256"
+          )
+
+          tar -xzf "$dl_dir/heliosdb-proxy-linux-x86_64.tar.gz" -C "$dl_dir"
+          tar -xzf "$dl_dir/heliosdb-proxy-linux-aarch64.tar.gz" -C "$dl_dir"
+          cp "$dl_dir/heliosdb-proxy-linux-x86_64" "$ctx_dir/bin/amd64/heliosdb-proxy"
+          cp "$dl_dir/heliosdb-proxy-linux-aarch64" "$ctx_dir/bin/arm64/heliosdb-proxy"
+          chmod 0755 "$ctx_dir/bin/amd64/heliosdb-proxy" "$ctx_dir/bin/arm64/heliosdb-proxy"
+          rm -rf "$dl_dir"
+
+      - name: Compute image tags and OCI metadata
+        id: meta
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          revision="$(git rev-parse HEAD)"
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          major_minor="$(printf '%s' "$VERSION" | cut -d. -f1,2)"
+          image="${REGISTRY}/${IMAGE_NAME}"
+
+          {
+            echo "revision=$revision"
+            echo "created=$created"
+            echo "tags<<EOF"
+            echo "${image}:${VERSION}"
+            if [[ "$RELEASE_TAG" != *-* ]]; then
+              echo "${image}:${major_minor}"
+              echo "${image}:latest"
+            fi
+            echo "${image}:sha-${short_sha}"
+            echo "EOF"
+            echo "labels<<EOF"
+            echo "org.opencontainers.image.title=HeliosProxy"
+            echo "org.opencontainers.image.description=Apache-2.0 Rust PostgreSQL wire proxy: failover-safe Transaction Replay, 0-RTT RLS pooling, causal LSN reads, 1-hop 16,384-slot sharding, catalog-verified cache, WASM plugins, and HTTP/GraphQL/MCP gateways."
+            echo "org.opencontainers.image.source=https://github.com/HeliosDatabase/HeliosDB-Proxy"
+            echo "org.opencontainers.image.url=https://www.heliosdb.com/heliosproxy.html"
+            echo "org.opencontainers.image.documentation=https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/docs"
+            echo "org.opencontainers.image.vendor=HeliosDB"
+            echo "org.opencontainers.image.licenses=Apache-2.0"
+            echo "org.opencontainers.image.version=${VERSION}"
+            echo "org.opencontainers.image.revision=${revision}"
+            echo "org.opencontainers.image.created=${created}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -34,25 +167,216 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v6
+      - name: Build and push multi-arch GHCR image
+        uses: docker/build-push-action@v7
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha
+          context: docker-ctx
+          file: docker/Dockerfile.binary
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.tag.outputs.version }}
+            REVISION=${{ steps.meta.outputs.revision }}
+            CREATED=${{ steps.meta.outputs.created }}
 
-      - name: Build and push
+      - name: Mirror multi-arch tags to Docker Hub (optional)
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOCKERHUB_USERNAME:-}" ] || [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "DOCKERHUB_USERNAME or DOCKERHUB_TOKEN not set; skipping Docker Hub push."
+            exit 0
+          fi
+          hub_ns="$(printf '%s' "$DOCKERHUB_USERNAME" | tr '[:upper:]' '[:lower:]')"
+          hub_repo="${DOCKERHUB_IMAGE:-${hub_ns}/heliosdb-proxy}"
+          hub_repo="${hub_repo#docker.io/}"
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          src_primary="$(printf '%s\n' "$TAGS" | head -n1)"
+          while IFS= read -r src_tag; do
+            [ -n "$src_tag" ] || continue
+            tag_suffix="${src_tag#${REGISTRY}/${IMAGE_NAME}:}"
+            dst_tag="docker.io/${hub_repo}:${tag_suffix}"
+            echo "Mirroring ${src_primary} -> ${dst_tag}"
+            docker buildx imagetools create -t "$dst_tag" "$src_primary"
+          done <<< "$TAGS"
+
+  docker-from-source-build:
+    name: Build from source (${{ matrix.platform }})
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.tag == '') }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            os: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Compute OCI metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          version="$(grep -m1 '^version[[:space:]]*=' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          revision="$(git rev-parse HEAD)"
+          created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            echo "version=${version}"
+            echo "revision=${revision}"
+            echo "created=${created}"
+            echo "labels<<EOF"
+            echo "org.opencontainers.image.title=HeliosProxy"
+            echo "org.opencontainers.image.description=Apache-2.0 Rust PostgreSQL wire proxy: failover-safe Transaction Replay, 0-RTT RLS pooling, causal LSN reads, 1-hop 16,384-slot sharding, catalog-verified cache, WASM plugins, and HTTP/GraphQL/MCP gateways."
+            echo "org.opencontainers.image.source=https://github.com/HeliosDatabase/HeliosDB-Proxy"
+            echo "org.opencontainers.image.url=https://www.heliosdb.com/heliosproxy.html"
+            echo "org.opencontainers.image.documentation=https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/docs"
+            echo "org.opencontainers.image.vendor=HeliosDB"
+            echo "org.opencontainers.image.licenses=Apache-2.0"
+            echo "org.opencontainers.image.version=${version}"
+            echo "org.opencontainers.image.revision=${revision}"
+            echo "org.opencontainers.image.created=${created}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
+          provenance: false
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ steps.meta.outputs.revision }}
+            CREATED=${{ steps.meta.outputs.created }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: Export image digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/digests"
+          printf '%s\n' "$DIGEST" > "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-from-source-merge:
+    name: Merge & Push Multi-Arch Manifest (main)
+    needs: [docker-from-source-build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags
+        id: meta
+        env:
+          SHA: ${{ github.sha }}
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          short_sha="$(printf '%s' "$SHA" | cut -c1-7)"
+          image="${REGISTRY}/${IMAGE_NAME}"
+          {
+            echo "tags<<EOF"
+            echo "${image}:main"
+            echo "${image}:sha-${short_sha}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create and push multi-arch GHCR manifest
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          sources=()
+          for f in "${RUNNER_TEMP}/digests/"*; do
+            [ -f "$f" ] || continue
+            digest="$(tr -d '[:space:]' < "$f")"
+            sources+=("${REGISTRY}/${IMAGE_NAME}@${digest}")
+          done
+          if [ "${#sources[@]}" -lt 2 ]; then
+            echo "::error::Expected at least 2 platform digests, got ${#sources[@]}."
+            exit 1
+          fi
+          tag_args=()
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            tag_args+=(-t "$t")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
+
+      - name: Mirror multi-arch tags to Docker Hub (optional)
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOCKERHUB_USERNAME:-}" ] || [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "DOCKERHUB_USERNAME or DOCKERHUB_TOKEN not set; skipping Docker Hub push."
+            exit 0
+          fi
+          hub_ns="$(printf '%s' "$DOCKERHUB_USERNAME" | tr '[:upper:]' '[:lower:]')"
+          hub_repo="${DOCKERHUB_IMAGE:-${hub_ns}/heliosdb-proxy}"
+          hub_repo="${hub_repo#docker.io/}"
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          src_primary="$(printf '%s\n' "$TAGS" | head -n1)"
+          while IFS= read -r src_tag; do
+            [ -n "$src_tag" ] || continue
+            tag_suffix="${src_tag#${REGISTRY}/${IMAGE_NAME}:}"
+            dst_tag="docker.io/${hub_repo}:${tag_suffix}"
+            echo "Mirroring ${src_primary} -> ${dst_tag}"
+            docker buildx imagetools create -t "$dst_tag" "$src_primary"
+          done <<< "$TAGS"
