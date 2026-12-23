@@ -1,0 +1,44 @@
+{
+  "name": "heliosdb-proxy",
+  "version": "3.4.0",
+  "description": "Thin npx launcher for HeliosProxy — downloads and SHA-256 verifies the matching GitHub Release binary and executes it.",
+  "license": "Apache-2.0",
+  "author": "HeliosDB <support@heliosdb.com>",
+  "homepage": "https://www.heliosdb.com/heliosproxy.html",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HeliosDatabase/HeliosDB-Proxy.git",
+    "directory": "packaging/npm"
+  },
+  "bugs": {
+    "url": "https://github.com/HeliosDatabase/HeliosDB-Proxy/issues"
+  },
+  "bin": {
+    "heliosdb-proxy": "bin/heliosdb-proxy.js"
+  },
+  "files": [
+    "bin/heliosdb-proxy.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "proxy",
+    "connection-pool",
+    "sharding",
+    "failover",
+    "heliosdb",
+    "heliosproxy"
+  ],
+  "os": [
+    "linux",
+    "darwin"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ]
+}
