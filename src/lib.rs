@@ -132,6 +132,7 @@ pub mod protocol;
 mod replay_sql;
 pub mod request;
 pub mod routing_snapshot;
+pub mod runtime;
 pub mod server;
 pub mod shard_cli;
 pub mod sharding;

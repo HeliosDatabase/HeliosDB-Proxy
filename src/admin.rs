@@ -255,6 +255,8 @@ pub struct AdminState {
     /// When this state was created (daemon startup): `/api/stats`
     /// `uptime_secs`.
     started_at: std::time::Instant,
+    /// Live runtime scheduler/driver state reported by `GET /api/runtime`.
+    pub runtime_info: RwLock<Option<crate::runtime::RuntimeInfoState>>,
 }
 
 /// What the admin API needs to report migration status, without owning the
@@ -1559,6 +1561,39 @@ impl AdminServer {
                         }),
                     )),
                     None => Ok((503, serde_json::json!({ "error": "config not attached" }))),
+                }
+            }
+
+            // Runtime execution mode, worker count, CPU pinning, active I/O driver,
+            // and live least-loaded per-worker connection counts.
+            ("GET", "/runtime") | ("GET", "/api/runtime") => {
+                if let Some(info) = state.runtime_info.read().await.clone() {
+                    Ok((200, serde_json::to_value(info.snapshot())?))
+                } else {
+                    let cfg = state.proxy_config.read().await;
+                    let runtime = cfg.as_ref().map(|c| c.runtime.clone()).unwrap_or_default();
+                    let (active_driver, dispatch_policy) = match runtime.mode {
+                        crate::config::RuntimeMode::WorkStealing => {
+                            ("tokio_work_stealing", "work_stealing")
+                        }
+                        crate::config::RuntimeMode::ThreadPerCore => ("epoll", "least_loaded"),
+                    };
+                    let status = crate::runtime::RuntimeStatus {
+                        mode: runtime.mode.as_str(),
+                        configured_driver: runtime.driver.as_str(),
+                        active_driver,
+                        dispatch_policy,
+                        listen_address: cfg
+                            .as_ref()
+                            .map(|c| c.listen_address.clone())
+                            .unwrap_or_default(),
+                        workers: crate::runtime::resolve_worker_count(runtime.workers),
+                        pin_cores: runtime.pin_cores,
+                        pinned_cores: Vec::new(),
+                        worker_active_connections: Vec::new(),
+                        worker_dispatched_connections: Vec::new(),
+                    };
+                    Ok((200, serde_json::to_value(status)?))
                 }
             }
 
@@ -6003,6 +6038,7 @@ impl AdminState {
             db_vitals_cache: db_vitals::DbVitalsCache::new(),
             tune_history: tune::TuneHistory::new(),
             started_at: std::time::Instant::now(),
+            runtime_info: RwLock::new(None),
         }
     }
 
@@ -6237,6 +6273,11 @@ impl AdminState {
     pub async fn set_proxy_config(&self, config: ProxyConfig) {
         let mut proxy_config = self.proxy_config.write().await;
         *proxy_config = Some(config);
+    }
+
+    /// Record live runtime execution metadata for `GET /api/runtime`.
+    pub async fn with_runtime_info(&self, info: crate::runtime::RuntimeInfoState) {
+        *self.runtime_info.write().await = Some(info);
     }
 
     /// Register a command handler

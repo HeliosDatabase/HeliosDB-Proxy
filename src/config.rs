@@ -537,6 +537,92 @@ pub struct ProxyConfig {
     /// every build; active only when compiled with `--features oads`.
     #[serde(default)]
     pub oads: OadsConfig,
+    /// Worker runtime execution model (`[runtime]`). Default keeps
+    /// work-stealing multi-threaded Tokio (`mode = "work_stealing"`).
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
+}
+
+/// Data-plane scheduler execution model (`[runtime] mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeMode {
+    /// Standard Tokio multi-threaded work-stealing runtime (default).
+    #[default]
+    WorkStealing,
+    /// Shared-nothing thread-per-core `epoll` workers with least-loaded dispatch.
+    ThreadPerCore,
+}
+
+impl RuntimeMode {
+    /// Stable lowercase configuration string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkStealing => "work_stealing",
+            Self::ThreadPerCore => "thread_per_core",
+        }
+    }
+}
+
+/// Network I/O driver for `mode = "thread_per_core"` (`[runtime] driver`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IoDriver {
+    /// Select the platform's per-core readiness driver (`epoll`/`kqueue`).
+    #[default]
+    Auto,
+    /// Force per-core Tokio `current_thread` (`epoll`/`kqueue`) + `LocalSet`.
+    Epoll,
+}
+
+impl IoDriver {
+    /// Stable lowercase configuration string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Epoll => "epoll",
+        }
+    }
+}
+
+/// Shared-nothing `thread_per_core` runtime configuration (`[runtime]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeConfig {
+    /// Scheduler mode (`work_stealing` default, or `thread_per_core`).
+    pub mode: RuntimeMode,
+    /// Worker thread count for `thread_per_core` (`0` = auto-detect allowed CPUs).
+    pub workers: usize,
+    /// Pin each worker thread 1:1 to a physical-first CPU core (`sched_setaffinity`).
+    pub pin_cores: bool,
+    /// I/O event loop driver (`auto` or `epoll`).
+    pub driver: IoDriver,
+    /// Flush interval (ms) for thread-local worker metric accumulators.
+    pub metrics_flush_interval_ms: u64,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            mode: RuntimeMode::WorkStealing,
+            workers: 0,
+            pin_cores: true,
+            driver: IoDriver::Auto,
+            metrics_flush_interval_ms: 100,
+        }
+    }
+}
+
+impl RuntimeConfig {
+    /// Validate `[runtime]` bounds.
+    pub fn validate(&self) -> Result<()> {
+        if self.metrics_flush_interval_ms == 0 {
+            return Err(ProxyError::Config(
+                "runtime.metrics_flush_interval_ms must be >= 1".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Configuration for the `[oads]` hook seam layer.
@@ -7604,6 +7690,7 @@ impl Default for ProxyConfig {
             fleet: FleetConfig::default(),
             sharding: ShardingConfig::default(),
             oads: OadsConfig::default(),
+            runtime: RuntimeConfig::default(),
         }
     }
 }
@@ -9300,6 +9387,7 @@ impl ProxyConfig {
         if self.sharding.enabled {
             self.sharding.validate()?;
         }
+        self.runtime.validate()?;
         if self.topology.provider == TopologyProviderKind::Patroni {
             if self.topology.patroni_endpoints.is_empty() {
                 return Err(ProxyError::Config(

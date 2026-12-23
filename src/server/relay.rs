@@ -798,12 +798,7 @@ impl ProxyServer {
         #[cfg(feature = "schema-routing")]
         let placement = match state.schema_analyzer.as_ref() {
             Some(schema) if forced_target.is_none() && !is_write && continues_cycle.is_none() => {
-                Self::schema_placement(
-                    schema,
-                    placement,
-                    crate::protocol::query_text(&forward_msg.payload),
-                    config,
-                )
+                Self::schema_placement(schema, placement, Some(facts.sql), config)
             }
             _ => placement,
         };
@@ -812,10 +807,7 @@ impl ProxyServer {
         // when the analytics engine is actually active.
         #[cfg(feature = "query-analytics")]
         let (analytics_sql, started) = if state.analytics.is_some() {
-            (
-                crate::protocol::query_text(&forward_msg.payload).map(|s| s.to_string()),
-                Some(std::time::Instant::now()),
-            )
+            (Some(facts.sql.to_string()), Some(std::time::Instant::now()))
         } else {
             (None, None)
         };
@@ -824,17 +816,13 @@ impl ProxyServer {
             reads.note_write(session);
             if config.lag_routing.causal_lsn
                 && state.latest_primary_lsn.load(Ordering::Relaxed) > 0
-                && !crate::protocol::query_text(&forward_msg.payload)
-                    .is_some_and(Self::is_pure_control_sql)
+                && !Self::is_pure_control_sql(facts.sql)
             {
                 Self::note_write_lsn(session, state, config);
             }
             #[cfg(feature = "schema-routing")]
-            if let (Some(schema), Some(sql)) = (
-                state.schema_analyzer.as_ref(),
-                crate::protocol::query_text(&forward_msg.payload),
-            ) {
-                schema.note_statement(sql);
+            if let Some(schema) = state.schema_analyzer.as_ref() {
+                schema.note_statement(facts.sql);
             }
         }
         // A target a hint or a plugin names must be one of the configured nodes:
@@ -1414,349 +1402,373 @@ impl ProxyServer {
             Strategy::LeastConnections | Strategy::PowerOfTwo
         )
         .then(|| state.node_slots.track_inflight(&target));
-        let backend = conns.get_mut(&target).expect("just ensured");
-
         // `[pool_mode] prepared_statement_mode = "track"`: a SQL-prepared
         // statement the request uses that this connection lacks is prepared
-        // here first (never inside a cycle the connection holds open).
+        // here first (never inside a cycle the connection holds open). Only
+        // look up `conns` when the session actually has live SQL-prepared
+        // statements so the common path performs a single `get_mut` below.
         if continues_cycle.is_none()
             && session
                 .sql_prepared_live
                 .load(std::sync::atomic::Ordering::Relaxed)
         {
-            if let Some(sql) = crate::protocol::query_text(&forward_msg.payload) {
-                if let Err(e) = Self::reprepare_sql(backend, &[sql], session, state).await {
-                    Self::send_failed(conns, &target, &e, session, state);
-                    BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                    conns.remove(&target);
-                    return Err(e);
+            let backend = conns.get_mut(&target).expect("just ensured");
+            if let Err(e) = Self::reprepare_sql(backend, &[facts.sql], session, state).await {
+                Self::send_failed(conns, &target, &e, session, state);
+                BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                conns.remove(&target);
+                return Err(e);
+            }
+        }
+        enum SimpleRelayOutcome {
+            WriteErr(String),
+            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+            CaptureOk {
+                sent: u64,
+                captured: Vec<u8>,
+                rows: usize,
+                scope_stable: bool,
+                scope_probe_failed: bool,
+                resolver_reply: Option<crate::catalog::deps::ResolverReply>,
+            },
+            StreamOk(u64),
+            StreamErr(ResponseFailure),
+        }
+        // Single `conns.get_mut(&target)` covering dirty flags, write,
+        // `unprobed = false`, and response streaming on the common path.
+        let relay_outcome = {
+            let backend = conns.get_mut(&target).expect("just ensured");
+
+            // Conditional-reset bookkeeping: if this statement is not provably
+            // session-neutral, mark the connection dirty so it is fully reset (not
+            // clean-skipped) when parked. Still evaluated only when the
+            // optimisation is enabled and the connection is not already dirty (one
+            // O(len) scan at most, until the first dirtying statement) — the facts
+            // memo just means the edge gate above, when it is also on, shares that
+            // one scan instead of doing its own.
+            #[cfg(feature = "pool-modes")]
+            if config.pool_mode.skip_clean_reset && !backend.dirty && facts.leaves_session_state() {
+                backend.dirty = true;
+            }
+            #[cfg(feature = "pool-modes")]
+            if config.pool_mode.multiplex_session_settings
+                && state.backend_pool.is_some()
+                && !backend.non_guc_dirty
+                && facts.leaves_session_state()
+                && !Self::is_pure_tracked_guc_query(facts.sql())
+            {
+                backend.non_guc_dirty = true;
+            }
+
+            // The Query destroys whatever unnamed statement and portal the socket
+            // holds (a failed write drops the socket): an identical unnamed Parse
+            // after it must reach the backend again. It also retires the
+            // connection's settings proof, unless it is the read just proven
+            // (a cacheable read leaves the settings as they were).
+            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+            let keeps_settings = effective_namespace.is_some();
+            #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+            let keeps_settings = false;
+            if keeps_settings {
+                backend.unnamed_destroyed_keeping_settings();
+            } else {
+                backend.unnamed_destroyed();
+            }
+            let backend_err = match tokio::time::timeout(
+                state.limits.backend_write_timeout,
+                backend.stream.write_all(&forward_msg.encode()),
+            )
+            .await
+            {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("Backend write error: {}", e)),
+                Err(_) => Some("Backend write timeout".to_string()),
+            };
+            if let Some(msg) = backend_err {
+                SimpleRelayOutcome::WriteErr(msg)
+            } else {
+                // Delivered: a failure from here on is not a stale pooled socket's.
+                backend.unprobed = false;
+
+                // TR-09: a read the proxy may re-execute can be held until its
+                // ReadyForQuery (opt-in), so a fault before then retries it.
+                let hold = Self::tr_hold_bytes(session, state, || {
+                    Self::tr_classify(facts.sql, &state.tr_read_policy)
+                });
+
+                // TR-07: register the statement the backend is now executing so the
+                // relay collects its outcome (writes, COPY and transaction control
+                // only — reads register nothing and arm nothing).
+                if config.tr_enabled || Self::cache_needs_capture(state) {
+                    Self::journal_register_simple_cycle(
+                        session,
+                        facts.sql,
+                        continues_cycle.is_none(),
+                    );
+                }
+                // C-02 for what the capture cannot see: a `;` in a backend-ambiguous
+                // rest (`sql_text::ambiguous_rest`).
+                #[cfg(feature = "query-cache")]
+                if state.table_generations.is_some()
+                    && facts.has_interior_semicolon()
+                    && crate::sql_text::ambiguous_rest(facts.sql())
+                        .is_some_and(|rest| rest.contains(';'))
+                {
+                    session
+                        .cache_unseen_write
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+
+                #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+                let notes = Self::notes_responses(state);
+                #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+                if notes {
+                    Self::response_note_start(session);
+                }
+
+                #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                let use_capture = {
+                    #[cfg(feature = "query-cache")]
+                    let qc_wants =
+                        cache_ctx.is_some() && state.query_cache.is_some() && !served_by_standby;
+                    #[cfg(not(feature = "query-cache"))]
+                    let qc_wants = false;
+                    #[cfg(feature = "edge-proxy")]
+                    let edge_wants = edge_ctx.is_some() && !served_by_standby;
+                    #[cfg(not(feature = "edge-proxy"))]
+                    let edge_wants = false;
+                    (qc_wants || edge_wants) && backend.response_buf.is_empty()
+                };
+                #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+                let use_capture = false;
+
+                #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                if use_capture {
+                    let max_capture = state.live_config.load().cache.max_cacheable_response_bytes;
+                    #[cfg(feature = "oads")]
+                    let oads_reg = state.load_oads();
+                    match Self::stream_until_ready_capture_buffered(
+                        client,
+                        &mut backend.stream,
+                        &mut backend.response_buf,
+                        session,
+                        RelayLimits {
+                            hold_bytes: hold,
+                            #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+                            note_errors: notes,
+                            ..state.limits.relay()
+                        },
+                        max_capture,
+                        &state.metrics,
+                        #[cfg(feature = "oads")]
+                        oads_reg.as_deref(),
+                        #[cfg(feature = "oads")]
+                        &state.latest_primary_lsn,
+                    )
+                    .await
+                    {
+                        Ok((sent, captured, cacheable, rows)) => {
+                            let mut scope_probe_failed = false;
+                            let mut resolver_reply = None;
+                            let scope_stable = if cache_read_eligible
+                                && cacheable
+                                && !captured.is_empty()
+                            {
+                                match Self::cache_backend_exchange(
+                                    client,
+                                    backend,
+                                    session,
+                                    state,
+                                    &target,
+                                    deps.as_ref().and_then(|d| d.resolver()),
+                                )
+                                .await
+                                {
+                                    Ok((
+                                        super::cache_scope::BackendCacheScope::Verified(namespace),
+                                        reply,
+                                    )) => {
+                                        resolver_reply = reply;
+                                        Some(namespace) == effective_namespace
+                                    }
+                                    Ok((
+                                        super::cache_scope::BackendCacheScope::Unsupported
+                                        | super::cache_scope::BackendCacheScope::Rejected(_),
+                                        _,
+                                    )) => false,
+                                    Ok((
+                                        super::cache_scope::BackendCacheScope::RejectedLost(_),
+                                        _,
+                                    )) => {
+                                        scope_probe_failed = true;
+                                        false
+                                    }
+                                    Err(e) => {
+                                        Self::record_backend_failure(
+                                            state,
+                                            &target,
+                                            &e.to_string(),
+                                        );
+                                        scope_probe_failed = true;
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            SimpleRelayOutcome::CaptureOk {
+                                sent,
+                                captured,
+                                rows,
+                                scope_stable,
+                                scope_probe_failed,
+                                resolver_reply,
+                            }
+                        }
+                        Err(e) => SimpleRelayOutcome::StreamErr(e),
+                    }
+                } else {
+                    match Self::stream_until_ready_buffered(
+                        client,
+                        &mut backend.stream,
+                        &mut backend.response_buf,
+                        session,
+                        state,
+                        hold,
+                    )
+                    .await
+                    {
+                        Ok(sent) => SimpleRelayOutcome::StreamOk(sent),
+                        Err(e) => SimpleRelayOutcome::StreamErr(e),
+                    }
+                }
+                #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+                {
+                    let _ = use_capture;
+                    match Self::stream_until_ready_buffered(
+                        client,
+                        &mut backend.stream,
+                        &mut backend.response_buf,
+                        session,
+                        state,
+                        hold,
+                    )
+                    .await
+                    {
+                        Ok(sent) => SimpleRelayOutcome::StreamOk(sent),
+                        Err(e) => SimpleRelayOutcome::StreamErr(e),
+                    }
                 }
             }
-        }
-        let backend = conns.get_mut(&target).expect("just ensured");
-
-        // Conditional-reset bookkeeping: if this statement is not provably
-        // session-neutral, mark the connection dirty so it is fully reset (not
-        // clean-skipped) when parked. Still evaluated only when the
-        // optimisation is enabled and the connection is not already dirty (one
-        // O(len) scan at most, until the first dirtying statement) — the facts
-        // memo just means the edge gate above, when it is also on, shares that
-        // one scan instead of doing its own.
-        #[cfg(feature = "pool-modes")]
-        if config.pool_mode.skip_clean_reset && !backend.dirty && facts.leaves_session_state() {
-            backend.dirty = true;
-        }
-        #[cfg(feature = "pool-modes")]
-        if config.pool_mode.multiplex_session_settings
-            && state.backend_pool.is_some()
-            && !backend.non_guc_dirty
-            && facts.leaves_session_state()
-            && !Self::is_pure_tracked_guc_query(facts.sql())
-        {
-            backend.non_guc_dirty = true;
-        }
-
-        // The Query destroys whatever unnamed statement and portal the socket
-        // holds (a failed write drops the socket): an identical unnamed Parse
-        // after it must reach the backend again. It also retires the
-        // connection's settings proof, unless it is the read just proven
-        // (a cacheable read leaves the settings as they were).
-        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-        let keeps_settings = effective_namespace.is_some();
-        #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
-        let keeps_settings = false;
-        if keeps_settings {
-            backend.unnamed_destroyed_keeping_settings();
-        } else {
-            backend.unnamed_destroyed();
-        }
-        let backend_err = match tokio::time::timeout(
-            state.limits.backend_write_timeout,
-            backend.stream.write_all(&forward_msg.encode()),
-        )
-        .await
-        {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(format!("Backend write error: {}", e)),
-            Err(_) => Some("Backend write timeout".to_string()),
         };
-        if let Some(msg) = backend_err {
-            let e = ProxyError::Network(msg);
-            Self::send_failed(conns, &target, &e, session, state);
-            BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-            Self::drop_undelivered(conns, &target, continues_cycle.is_some(), session, state).await;
-            return Err(e);
-        }
-        let backend = conns.get_mut(&target).expect("just written");
-        // Delivered: a failure from here on is not a stale pooled socket's.
-        backend.unprobed = false;
-
-        // TR-09: a read the proxy may re-execute can be held until its
-        // ReadyForQuery (opt-in), so a fault before then retries it.
-        let hold = Self::tr_hold_bytes(session, state, || {
-            crate::protocol::query_text(&forward_msg.payload).map_or(StmtKind::Commit, |sql| {
-                Self::tr_classify(sql, &state.tr_read_policy)
-            })
-        });
-
-        // Cacheable read miss (query-cache and/or edge cache): capture the
-        // response frames ONCE and store them so a later identical read is
-        // served from cache without a backend hit. Both caches share the one
-        // captured buffer — never capture twice.
-        // TR-07: register the statement the backend is now executing so the
-        // relay collects its outcome (writes, COPY and transaction control
-        // only — reads register nothing and arm nothing).
-        if config.tr_enabled || Self::cache_needs_capture(state) {
-            if let Some(sql) = crate::protocol::query_text(&forward_msg.payload) {
-                Self::journal_register_simple_cycle(session, sql, continues_cycle.is_none());
-            }
-        }
-        // C-02 for what the capture cannot see: a `;` in a backend-ambiguous
-        // rest (`sql_text::ambiguous_rest`: after an `E'\''` literal, a nested
-        // block comment, a `--` comment a lone `\r` ends, a `$` HeliosDB-Nano
-        // opens a dollar quote at inside a name, a comment HeliosDB-Lite
-        // splits in) may end a statement for a backend where the capture
-        // reads none (`SELECT E'\'' ; UPDATE b …`, `SELECT 1 AS a$$ -- $$;
-        // DELETE FROM b`). Read or write, its `ReadyForQuery` invalidates
-        // everything (`journal_observe_sync`). Nothing else sets the signal:
-        // a `;` inside a plain literal ends no statement, a final `;` has
-        // none after it, and a statement whose first word lies behind such
-        // text is journaled as one of unknown scope by the capture itself.
-        #[cfg(feature = "query-cache")]
-        if state.table_generations.is_some()
-            && facts.has_interior_semicolon()
-            && crate::sql_text::ambiguous_rest(facts.sql()).is_some_and(|rest| rest.contains(';'))
-        {
-            session
-                .cache_unseen_write
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
 
         #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
         let notes = Self::notes_responses(state);
-        #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
-        if notes {
-            Self::response_note_start(session);
-        }
 
-        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-        {
-            // A standby's answer may predate a write the caches were just
-            // invalidated for: it is served, never stored.
-            #[cfg(feature = "query-cache")]
-            let qc_wants = cache_ctx.is_some() && state.query_cache.is_some() && !served_by_standby;
-            #[cfg(not(feature = "query-cache"))]
-            let qc_wants = false;
-            #[cfg(feature = "edge-proxy")]
-            let edge_wants = edge_ctx.is_some() && !served_by_standby;
-            #[cfg(not(feature = "edge-proxy"))]
-            let edge_wants = false;
-            if (qc_wants || edge_wants) && backend.response_buf.is_empty() {
-                // From the live config, not the session's snapshot: a SIGHUP
-                // moves this ceiling for every connection at once, like the
-                // [edge] cache's per-entry one.
-                let max_capture = state.live_config.load().cache.max_cacheable_response_bytes;
-                #[cfg(feature = "oads")]
-                let oads_reg = state.load_oads();
-                return match Self::stream_until_ready_capture_buffered(
-                    client,
-                    &mut backend.stream,
-                    &mut backend.response_buf,
-                    session,
-                    RelayLimits {
-                        hold_bytes: hold,
-                        #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
-                        note_errors: notes,
-                        ..state.limits.relay()
-                    },
-                    max_capture,
-                    &state.metrics,
-                    #[cfg(feature = "oads")]
-                    oads_reg.as_deref(),
-                    #[cfg(feature = "oads")]
-                    &state.latest_primary_lsn,
-                )
-                .await
-                {
-                    Ok((sent, captured, cacheable, rows)) => {
-                        #[cfg(not(any(feature = "query-cache", feature = "query-analytics")))]
-                        let _ = rows;
-                        #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
-                        let note = if notes {
-                            Self::response_note_take(session)
-                        } else {
-                            super::policy::ResponseNote::default()
-                        };
-                        #[cfg(feature = "circuit-breaker")]
-                        Self::circuit_record_response(state, &target, &note);
-                        // One conversion; both caches then share the
-                        // refcounted buffer (no per-miss memcpy, F20).
-                        let body = Self::captured_body(captured);
-                        // A backend reload may have changed effective context
-                        // between the pre-lookup probe and native execution.
-                        // Publish only when the post-execution proof agrees.
-                        // The client already received this native response; a
-                        // failed hidden probe only abandons this socket.
-                        let mut scope_probe_failed = false;
-                        let mut resolver_reply = None;
-                        let scope_stable = if cache_read_eligible && cacheable && !body.is_empty() {
-                            match Self::cache_backend_exchange(
-                                client,
-                                backend,
-                                session,
-                                state,
-                                &target,
-                                deps.as_ref().and_then(|d| d.resolver()),
-                            )
-                            .await
-                            {
-                                Ok((
-                                    super::cache_scope::BackendCacheScope::Verified(namespace),
-                                    reply,
-                                )) => {
-                                    resolver_reply = reply;
-                                    Some(namespace) == effective_namespace
-                                }
-                                Ok((
-                                    super::cache_scope::BackendCacheScope::Unsupported
-                                    | super::cache_scope::BackendCacheScope::Rejected(_),
-                                    _,
-                                )) => false,
-                                Ok((super::cache_scope::BackendCacheScope::RejectedLost(_), _)) => {
-                                    scope_probe_failed = true;
-                                    false
-                                }
-                                Err(e) => {
-                                    Self::record_backend_failure(state, &target, &e.to_string());
-                                    scope_probe_failed = true;
-                                    false
-                                }
-                            }
-                        } else {
-                            false
-                        };
-                        let deps_store = match deps.as_ref() {
-                            Some(lookup) if scope_stable => {
-                                Self::cache_deps_settle(state, config, lookup, resolver_reply).await
-                            }
-                            _ => super::cache_deps::DepsStore::Store {
-                                resolved: Vec::new(),
-                                opaque: false,
-                            },
-                        };
-                        // Edge store. The race-checked insert variants re-verify
-                        // the gate UNDER the map lock: a concurrent invalidation
-                        // that completed between the read and this store must
-                        // reject it (read-after-invalidate TOCTOU, F18). Home
-                        // role gates on the version hwm; edge role on the
-                        // invalidation-epoch snapshot taken before forwarding.
-                        #[cfg(feature = "edge-proxy")]
-                        if let Some((key, mut tables, read_version, inval_epoch, ttl)) = edge_ctx {
-                            let keyed_as_now = edge_verbatim
-                                || !state
-                                    .heliosdb_backend
-                                    .load(std::sync::atomic::Ordering::Acquire);
-                            if scope_stable
-                                && keyed_as_now
-                                && deps_store.edge_may_store(&mut tables)
-                            {
-                                let entry = crate::edge::CacheEntry {
-                                    version: read_version,
-                                    response_bytes: body.clone(),
-                                    tables,
-                                    expires_at: std::time::Instant::now() + ttl,
-                                };
-                                let stored = if config.edge.role == crate::edge::EdgeRole::Edge {
-                                    state.edge_cache.insert_if_epoch(key, entry, inval_epoch)
-                                } else {
-                                    state.edge_cache.insert_if_fresh(key, entry)
-                                };
-                                if !stored {
-                                    tracing::debug!(
-                                        target: "helios::edge",
-                                        "edge store skipped — invalidation raced the read"
-                                    );
-                                }
-                            }
-                        }
-                        #[cfg(feature = "query-cache")]
-                        if let (Some((ctx, prep)), Some(qc)) =
-                            (cache_ctx.as_ref(), state.query_cache.as_ref())
-                        {
-                            if scope_stable && deps_store.query_may_store(qc, prep) {
-                                let sql =
-                                    crate::protocol::query_text(&forward_msg.payload).unwrap_or("");
-                                qc.put_prepared(
-                                    sql,
-                                    ctx,
-                                    prep,
-                                    body.clone(),
-                                    rows,
-                                    std::time::Duration::ZERO,
-                                )
-                                .await;
-                            }
-                        }
-                        let _ = body;
-                        if scope_probe_failed {
-                            Self::abandon_conn(conns, &target, session, state).await;
-                        }
-                        // TR-07: the capture relay has no journal handle; reconcile
-                        // the transaction state from the status it recorded.
-                        Self::journal_observe_status(session, state).await;
-                        #[cfg(feature = "query-analytics")]
-                        if let (Some(sql), Some(started)) = (analytics_sql.as_deref(), started) {
-                            Self::record_analytics(
-                                state,
-                                session,
-                                sql,
-                                &target,
-                                started.elapsed(),
-                                rows as u64,
-                                Self::analytics_error(&note),
-                            )
-                            .await;
-                        }
-                        Ok((Some(target), sent))
-                    }
-                    Err(e) => {
-                        #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
-                        if notes {
-                            let _ = Self::response_note_take(session);
-                        }
-                        Self::record_backend_failure(state, &target, &e.to_string());
-                        BackendFault::set_response(fault, &target, &e);
-                        Self::abandon_conn(conns, &target, session, state).await;
-                        #[cfg(feature = "query-analytics")]
-                        if let (Some(sql), Some(started)) = (analytics_sql.as_deref(), started) {
-                            Self::record_analytics(
-                                state,
-                                session,
-                                sql,
-                                &target,
-                                started.elapsed(),
-                                0,
-                                Some(e.to_string()),
-                            )
-                            .await;
-                        }
-                        Err(e.error)
-                    }
-                };
+        match relay_outcome {
+            SimpleRelayOutcome::WriteErr(msg) => {
+                let e = ProxyError::Network(msg);
+                Self::send_failed(conns, &target, &e, session, state);
+                BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                Self::drop_undelivered(conns, &target, continues_cycle.is_some(), session, state)
+                    .await;
+                Err(e)
             }
-        }
-
-        match Self::stream_until_ready_buffered(
-            client,
-            &mut backend.stream,
-            &mut backend.response_buf,
-            session,
-            state,
-            hold,
-        )
-        .await
-        {
-            Ok(sent) => {
+            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+            SimpleRelayOutcome::CaptureOk {
+                sent,
+                captured,
+                rows,
+                scope_stable,
+                scope_probe_failed,
+                resolver_reply,
+            } => {
+                #[cfg(not(any(feature = "query-cache", feature = "query-analytics")))]
+                let _ = rows;
+                #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+                let note = if notes {
+                    Self::response_note_take(session)
+                } else {
+                    super::policy::ResponseNote::default()
+                };
+                #[cfg(feature = "circuit-breaker")]
+                Self::circuit_record_response(state, &target, &note);
+                // One conversion; both caches then share the refcounted buffer (no per-miss memcpy, F20).
+                let body = Self::captured_body(captured);
+                let deps_store = match deps.as_ref() {
+                    Some(lookup) if scope_stable => {
+                        Self::cache_deps_settle(state, config, lookup, resolver_reply).await
+                    }
+                    _ => super::cache_deps::DepsStore::Store {
+                        resolved: Vec::new(),
+                        opaque: false,
+                    },
+                };
+                #[cfg(feature = "edge-proxy")]
+                if let Some((key, mut tables, read_version, inval_epoch, ttl)) = edge_ctx {
+                    let keyed_as_now = edge_verbatim
+                        || !state
+                            .heliosdb_backend
+                            .load(std::sync::atomic::Ordering::Acquire);
+                    if scope_stable && keyed_as_now && deps_store.edge_may_store(&mut tables) {
+                        let entry = crate::edge::CacheEntry {
+                            version: read_version,
+                            response_bytes: body.clone(),
+                            tables,
+                            expires_at: std::time::Instant::now() + ttl,
+                        };
+                        let stored = if config.edge.role == crate::edge::EdgeRole::Edge {
+                            state.edge_cache.insert_if_epoch(key, entry, inval_epoch)
+                        } else {
+                            state.edge_cache.insert_if_fresh(key, entry)
+                        };
+                        if !stored {
+                            tracing::debug!(
+                                target: "helios::edge",
+                                "edge store skipped — invalidation raced the read"
+                            );
+                        }
+                    }
+                }
+                #[cfg(feature = "query-cache")]
+                if let (Some((ctx, prep)), Some(qc)) =
+                    (cache_ctx.as_ref(), state.query_cache.as_ref())
+                {
+                    if scope_stable && deps_store.query_may_store(qc, prep) {
+                        qc.put_prepared(
+                            facts.sql,
+                            ctx,
+                            prep,
+                            body.clone(),
+                            rows,
+                            std::time::Duration::ZERO,
+                        )
+                        .await;
+                    }
+                }
+                let _ = body;
+                if scope_probe_failed {
+                    Self::abandon_conn(conns, &target, session, state).await;
+                }
+                // TR-07: the capture relay has no journal handle; reconcile
+                // the transaction state from the status it recorded.
+                Self::journal_observe_status(session, state).await;
+                #[cfg(feature = "query-analytics")]
+                if let (Some(sql), Some(started)) = (analytics_sql.as_deref(), started) {
+                    Self::record_analytics(
+                        state,
+                        session,
+                        sql,
+                        &target,
+                        started.elapsed(),
+                        rows as u64,
+                        Self::analytics_error(&note),
+                    )
+                    .await;
+                }
+                Ok((Some(target), sent))
+            }
+            SimpleRelayOutcome::StreamOk(sent) => {
                 #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
                 let note = if notes {
                     Self::response_note_take(session)
@@ -1767,19 +1779,6 @@ impl ProxyServer {
                 Self::circuit_record_response(state, &target, &note);
                 #[cfg(all(feature = "query-analytics", not(feature = "circuit-breaker")))]
                 let _ = &note;
-                // Query-cache invalidation for this write (C-02) already ran
-                // from the journal capture's ops in `stream_until_ready`, on
-                // both protocols, before the ReadyForQuery reached the client.
-                // Edge cache: drop local entries for the touched tables and
-                // (home role only) fan the invalidation out to every
-                // registered edge over SSE. Also fires for a multi-statement
-                // string with a write behind a SELECT lead (the trailing write
-                // would otherwise invalidate nothing), never for one of reads
-                // alone; bare transaction-control statements
-                // (BEGIN/START/SAVEPOINT/RELEASE/ROLLBACK) change no rows and
-                // are exempted — but COMMIT and SET keep their conservative
-                // full flush. A `COPY ... FROM` is deferred to its CopyDone
-                // drain (rows become visible then).
                 #[cfg(feature = "edge-proxy")]
                 if config.edge.enabled && !config.tr_enabled {
                     let sql = facts.sql();
@@ -1788,12 +1787,6 @@ impl ProxyServer {
                         sql,
                         facts.has_interior_semicolon(),
                     ) {
-                        // `write_tables` skips the fingerprint/params-hash work
-                        // (discarded here) — a bulk INSERT must not pay full-
-                        // buffer regex rewrites on the forward path. An EMPTY
-                        // table set invalidates everything at or below the
-                        // version — an unparseable write (or a branch MERGE)
-                        // must not leave stale entries behind (coherence rule).
                         let tables = crate::edge::fingerprint::write_tables(sql);
                         if session
                             .copy_in_progress
@@ -1823,7 +1816,7 @@ impl ProxyServer {
                 }
                 Ok((Some(target), sent))
             }
-            Err(e) => {
+            SimpleRelayOutcome::StreamErr(e) => {
                 #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
                 let note = if notes {
                     Self::response_note_take(session)

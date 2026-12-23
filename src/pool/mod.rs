@@ -31,6 +31,7 @@ pub mod backend_pool;
 pub mod config;
 pub mod hardening;
 pub mod lease;
+mod local_pool;
 pub mod manager;
 pub mod metrics;
 pub mod mode;

@@ -76,6 +76,38 @@ struct Cli {
     /// Enable JSON logging
     #[arg(long)]
     json_logs: bool,
+
+    /// Override `[runtime] mode` (`work_stealing` or `thread_per_core`)
+    #[arg(long, value_enum)]
+    runtime_mode: Option<CliRuntimeMode>,
+
+    /// Override `[runtime] workers` (`0` = auto-detect CPUs)
+    #[arg(long)]
+    runtime_workers: Option<usize>,
+
+    /// Override `[runtime] driver` (`auto` or `epoll`)
+    #[arg(long, value_enum)]
+    runtime_driver: Option<CliIoDriver>,
+
+    /// Override `[runtime] pin_cores` (`true` or `false`)
+    #[arg(long)]
+    runtime_pin_cores: Option<bool>,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliRuntimeMode {
+    #[value(name = "work_stealing")]
+    WorkStealing,
+    #[value(name = "thread_per_core")]
+    ThreadPerCore,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliIoDriver {
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "epoll")]
+    Epoll,
 }
 
 #[derive(Subcommand, Debug)]
@@ -328,24 +360,44 @@ fn init_logging(level: &str, json: bool) {
 }
 
 fn load_config(cli: &Cli) -> Result<ProxyConfig> {
-    if let Some(ref path) = cli.config {
-        return ProxyConfig::from_file(path);
-    }
+    let mut config = if let Some(ref path) = cli.config {
+        ProxyConfig::from_file(path)?
+    } else {
+        let mut config = ProxyConfig {
+            listen_address: cli.listen.clone(),
+            admin_address: cli.admin.clone(),
+            admin_token: cli.admin_token.clone(),
+            admin_allow_insecure: cli.admin_allow_insecure,
+            tr_enabled: cli.tr,
+            ..ProxyConfig::default()
+        };
 
-    let mut config = ProxyConfig {
-        listen_address: cli.listen.clone(),
-        admin_address: cli.admin.clone(),
-        admin_token: cli.admin_token.clone(),
-        admin_allow_insecure: cli.admin_allow_insecure,
-        tr_enabled: cli.tr,
-        ..ProxyConfig::default()
+        if let Some(ref primary) = cli.primary {
+            config.add_node(primary, "primary")?;
+        }
+        for standby in &cli.standby {
+            config.add_node(standby, "standby")?;
+        }
+        config
     };
 
-    if let Some(ref primary) = cli.primary {
-        config.add_node(primary, "primary")?;
+    if let Some(mode) = cli.runtime_mode {
+        config.runtime.mode = match mode {
+            CliRuntimeMode::WorkStealing => heliosdb_proxy::config::RuntimeMode::WorkStealing,
+            CliRuntimeMode::ThreadPerCore => heliosdb_proxy::config::RuntimeMode::ThreadPerCore,
+        };
     }
-    for standby in &cli.standby {
-        config.add_node(standby, "standby")?;
+    if let Some(workers) = cli.runtime_workers {
+        config.runtime.workers = workers;
+    }
+    if let Some(driver) = cli.runtime_driver {
+        config.runtime.driver = match driver {
+            CliIoDriver::Auto => heliosdb_proxy::config::IoDriver::Auto,
+            CliIoDriver::Epoll => heliosdb_proxy::config::IoDriver::Epoll,
+        };
+    }
+    if let Some(pin_cores) = cli.runtime_pin_cores {
+        config.runtime.pin_cores = pin_cores;
     }
 
     config.validate()?;

@@ -43,6 +43,7 @@ mod limits;
 use limits::ResolvedLimits;
 
 mod metrics;
+mod worker_local;
 #[cfg(feature = "pool-modes")]
 pub use metrics::PoolModeStatsSnapshot;
 use metrics::ServerMetrics;
@@ -840,7 +841,7 @@ struct LoadBalancerState {
 /// connections across both). This is what lets a new binary take over new
 /// connections while the old one drains — used for both the client and admin
 /// listeners so a binary handoff can re-bind every address (Batch H).
-pub(crate) fn bind_reuseport(addr: &str) -> Result<TcpListener> {
+pub(crate) fn bind_reuseport_std(addr: &str) -> Result<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sockaddr: SocketAddr = addr
         .parse()
@@ -868,7 +869,11 @@ pub(crate) fn bind_reuseport(addr: &str) -> Result<TcpListener> {
     socket
         .listen(1024)
         .map_err(|e| ProxyError::Network(format!("listen(): {}", e)))?;
-    let std_listener: std::net::TcpListener = socket.into();
+    Ok(socket.into())
+}
+
+pub(crate) fn bind_reuseport(addr: &str) -> Result<TcpListener> {
+    let std_listener = bind_reuseport_std(addr)?;
     TcpListener::from_std(std_listener)
         .map_err(|e| ProxyError::Network(format!("from_std listener: {}", e)))
 }
@@ -2848,12 +2853,85 @@ impl ProxyServer {
         // connections across both processes. That is the mechanism behind the
         // zero-downtime binary handoff: start the new binary, then SIGUSR2 the
         // old one to close its listener and drain (Batch H, item 84).
-        let listener = bind_reuseport(&self.config.listen_address)?;
-
-        tracing::info!(
-            "Proxy listening on {} (SO_REUSEPORT)",
-            self.config.listen_address
-        );
+        let rt_cfg = &self.config.runtime;
+        rt_cfg.validate()?;
+        let (ws_listener, mut tpc_runtime, resolved_listen, runtime_info) = match rt_cfg.mode {
+            crate::config::RuntimeMode::WorkStealing => {
+                let listener = bind_reuseport(&self.config.listen_address)?;
+                let resolved = listener
+                    .local_addr()
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|_| self.config.listen_address.clone());
+                let workers = tokio::runtime::Handle::current().metrics().num_workers();
+                tracing::info!(
+                    "Proxy listening on {} (SO_REUSEPORT, mode=work_stealing)",
+                    resolved
+                );
+                let info = crate::runtime::RuntimeInfoState {
+                    status: crate::runtime::RuntimeStatus {
+                        mode: rt_cfg.mode.as_str(),
+                        configured_driver: rt_cfg.driver.as_str(),
+                        active_driver: "tokio_work_stealing",
+                        dispatch_policy: "work_stealing",
+                        listen_address: resolved.clone(),
+                        workers,
+                        pin_cores: false,
+                        pinned_cores: Vec::new(),
+                        worker_active_connections: Vec::new(),
+                        worker_dispatched_connections: Vec::new(),
+                    },
+                    load_tracker: None,
+                };
+                (Some(listener), None, resolved, info)
+            }
+            crate::config::RuntimeMode::ThreadPerCore => {
+                let std_listener = bind_reuseport_std(&self.config.listen_address)?;
+                let resolved = std_listener
+                    .local_addr()
+                    .map(|a| a.to_string())
+                    .map_err(|e| ProxyError::Network(format!("listener local_addr(): {e}")))?;
+                let workers = crate::runtime::resolve_worker_count(rt_cfg.workers);
+                let cpus = if rt_cfg.pin_cores {
+                    crate::runtime::select_worker_cpus(workers)
+                } else {
+                    Vec::new()
+                };
+                let tpc = worker_local::TpcRuntime::spawn(
+                    std_listener,
+                    workers,
+                    &cpus,
+                    rt_cfg.clone(),
+                    self.state.clone(),
+                    self.shutdown_tx.clone(),
+                )?;
+                tracing::info!(
+                    address = %resolved,
+                    workers,
+                    driver = "epoll",
+                    dispatch = "least_loaded",
+                    pin_cores = rt_cfg.pin_cores,
+                    "Proxy listening with SO_REUSEPORT (mode=thread_per_core)"
+                );
+                let info = crate::runtime::RuntimeInfoState {
+                    status: crate::runtime::RuntimeStatus {
+                        mode: rt_cfg.mode.as_str(),
+                        configured_driver: rt_cfg.driver.as_str(),
+                        active_driver: "epoll",
+                        dispatch_policy: "least_loaded",
+                        listen_address: resolved.clone(),
+                        workers,
+                        pin_cores: rt_cfg.pin_cores,
+                        pinned_cores: cpus,
+                        worker_active_connections: Vec::new(),
+                        worker_dispatched_connections: Vec::new(),
+                    },
+                    load_tracker: Some(Arc::clone(&tpc.load_tracker)),
+                };
+                (None, Some(tpc), resolved, info)
+            }
+        };
+        let _ = &resolved_listen;
+        self.admin_state.with_runtime_info(runtime_info).await;
 
         // Start background tasks
         let health_task = self.spawn_health_checker();
@@ -3278,40 +3356,51 @@ impl ProxyServer {
                     stop = Stop::Shutdown;
                     break;
                 }
-                accept_result = listener.accept() => {
-                    match accept_result {
-                        Ok((stream, addr)) => {
-                            // PG wire traffic is small request/response
-                            // frames; Nagle + delayed-ACK costs tens of
-                            // ms per round-trip if left on.
-                            let _ = stream.set_nodelay(true);
-                            // NOTE: the `[limits] max_client_connections` cap is
-                            // NOT applied here. A slot is taken inside
-                            // `handle_client`, once the first startup message has
-                            // been classified — a `CancelRequest` arrives as its
-                            // own fresh connection and must still be served when
-                            // the proxy is saturated (that is exactly when an
-                            // operator needs to cancel a query), just as
-                            // PostgreSQL handles cancels in the postmaster
-                            // without consuming a `max_connections` slot.
-                            self.state.metrics.connections_accepted.fetch_add(1, Ordering::Relaxed);
-                            let state = self.state.clone();
-                            // Snapshot the *live* config so a SIGHUP reload
-                            // applies to new connections; in-flight sessions
-                            // keep the snapshot they began with (Batch H). This
-                            // is an Arc clone (cheap, atomic refcount bump), not
-                            // a deep clone of ProxyConfig — see handle_client.
-                            let config = self.state.live_config.load_full();
-                            let shutdown_tx = self.shutdown_tx.clone();
+                accept_result = async {
+                    if let Some(ref listener) = ws_listener {
+                        Some(listener.accept().await)
+                    } else if let Some(ref tpc) = tpc_runtime {
+                        tpc.acceptor.accept_and_dispatch().await;
+                        None
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    if let Some(accept_result) = accept_result {
+                        match accept_result {
+                            Ok((stream, addr)) => {
+                                // PG wire traffic is small request/response
+                                // frames; Nagle + delayed-ACK costs tens of
+                                // ms per round-trip if left on.
+                                let _ = stream.set_nodelay(true);
+                                // NOTE: the `[limits] max_client_connections` cap is
+                                // NOT applied here. A slot is taken inside
+                                // `handle_client`, once the first startup message has
+                                // been classified — a `CancelRequest` arrives as its
+                                // own fresh connection and must still be served when
+                                // the proxy is saturated (that is exactly when an
+                                // operator needs to cancel a query), just as
+                                // PostgreSQL handles cancels in the postmaster
+                                // without consuming a `max_connections` slot.
+                                self.state.metrics.connections_accepted.fetch_add(1, Ordering::Relaxed);
+                                let state = self.state.clone();
+                                // Snapshot the *live* config so a SIGHUP reload
+                                // applies to new connections; in-flight sessions
+                                // keep the snapshot they began with (Batch H). This
+                                // is an Arc clone (cheap, atomic refcount bump), not
+                                // a deep clone of ProxyConfig — see handle_client.
+                                let config = self.state.live_config.load_full();
+                                let shutdown_tx = self.shutdown_tx.clone();
 
-                            tokio::spawn(async move {
-                                if let Err(e) = Self::handle_client(stream, addr, state, config, shutdown_tx).await {
-                                    tracing::error!("Client handler error: {}", e);
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            tracing::error!("Accept error: {}", e);
+                                tokio::spawn(async move {
+                                    if let Err(e) = Self::handle_client(stream, addr, state, config, shutdown_tx).await {
+                                        tracing::error!("Client handler error: {}", e);
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                tracing::error!("Accept error: {}", e);
+                            }
                         }
                     }
                 }
@@ -3325,7 +3414,10 @@ impl ProxyServer {
         // Close the listening socket so the kernel stops routing new connections
         // to this process's accept queue (with SO_REUSEPORT they would otherwise
         // sit unaccepted) — all new connections now go to the sibling listener.
-        drop(listener);
+        drop(ws_listener);
+        if let Some(tpc) = tpc_runtime.as_mut() {
+            tpc.begin_drain();
+        }
 
         // A shutdown and a binary handoff drain alike: nothing in flight is
         // dropped, and nobody waits for clients to leave on their own. Each
@@ -3368,6 +3460,10 @@ impl ProxyServer {
                     "second SIGINT — exiting with connections still open"
                 ),
             }
+        }
+
+        if let Some(tpc) = tpc_runtime.take() {
+            tpc.shutdown().await;
         }
 
         // Wait for background tasks
