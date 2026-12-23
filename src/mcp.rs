@@ -666,12 +666,36 @@ impl McpServer {
             oads_out_headers: parking_lot::Mutex::new(Vec::new()),
         };
         let active_contract = shared.effective_contract(&principal);
+        #[cfg(feature = "observability")]
+        let trace_pair = crate::observability::prepare_gateway_trace(&head.headers, None);
+        #[cfg(feature = "observability")]
+        let response = {
+            use tracing::Instrument as _;
+            let fut = Self::dispatch_with(&body, cfg, active_contract, &gateway, &shared.admission);
+            if let Some((ref inbound_tp, _)) = trace_pair {
+                let span = tracing::info_span!(
+                    "mcp.request",
+                    traceparent = %inbound_tp,
+                    principal = %principal,
+                );
+                fut.instrument(span).await
+            } else {
+                fut.await
+            }
+        };
+        #[cfg(not(feature = "observability"))]
         let response =
             Self::dispatch_with(&body, cfg, active_contract, &gateway, &shared.admission).await;
-        #[cfg(feature = "oads")]
+        #[cfg(any(feature = "oads", feature = "observability"))]
         let mut extra = policy.commit_lsn_extra_header();
-        #[cfg(not(feature = "oads"))]
+        #[cfg(not(any(feature = "oads", feature = "observability")))]
         let extra = policy.commit_lsn_extra_header();
+        #[cfg(feature = "observability")]
+        if let Some((_, ref outbound_tp)) = trace_pair {
+            extra.push_str(&crate::observability::traceparent_response_header(Some(
+                outbound_tp.as_str(),
+            )));
+        }
         #[cfg(feature = "oads")]
         if let Some(reg) = policy.oads_registry() {
             for (k, v) in gateway.oads_out_headers.lock().drain(..) {

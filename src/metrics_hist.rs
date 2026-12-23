@@ -188,6 +188,12 @@ pub struct ProxyLatency {
     /// Backend fault seen by a live session until a replacement backend is
     /// connected and authenticated.
     pub failover_reconnect: LatencyHistogram,
+    /// End-to-end failover handling time from backend fault detection until
+    /// recovery finishes (reconnect + optional replay queue wait + replay).
+    pub failover_duration: LatencyHistogram,
+    /// Time spent queued waiting for a per-node replay permit
+    /// (`max_concurrent_replays_per_node`).
+    pub replay_queue_wait: LatencyHistogram,
     /// Replaying an open transaction's statements on the replacement backend.
     pub tr_replay: LatencyHistogram,
     /// Waiting for a client slot at `[limits] max_client_connections`.
@@ -213,6 +219,8 @@ impl ProxyLatency {
     pub fn new(bounds_ms: &[f64]) -> Self {
         Self {
             failover_reconnect: LatencyHistogram::new(bounds_ms),
+            failover_duration: LatencyHistogram::new(bounds_ms),
+            replay_queue_wait: LatencyHistogram::new(bounds_ms),
             tr_replay: LatencyHistogram::new(bounds_ms),
             admission_wait: LatencyHistogram::new(bounds_ms),
             journal_apply: LatencyHistogram::new(bounds_ms),
@@ -250,6 +258,8 @@ impl ProxyLatency {
             .collect();
         serde_json::json!({
             "failover_reconnect": hist(&self.failover_reconnect),
+            "failover_duration": hist(&self.failover_duration),
+            "replay_queue_wait": hist(&self.replay_queue_wait),
             "tr_replay": hist(&self.tr_replay),
             "admission_wait": hist(&self.admission_wait),
             "journal_apply": hist(&self.journal_apply),
@@ -269,6 +279,16 @@ impl ProxyLatency {
                 &self.failover_reconnect,
                 "heliosdb_proxy_failover_reconnect_seconds",
                 "Backend fault on a live session until a replacement backend is connected",
+            ),
+            (
+                &self.failover_duration,
+                "heliosdb_proxy_failover_duration_seconds",
+                "End-to-end failover duration from backend fault detection until recovery completes",
+            ),
+            (
+                &self.replay_queue_wait,
+                "heliosdb_proxy_replay_queue_wait_seconds",
+                "Wait time queued for a per-node transaction replay permit (max_concurrent_replays_per_node)",
             ),
             (
                 &self.tr_replay,
@@ -404,6 +424,8 @@ mod tests {
         );
         for name in [
             "failover_reconnect",
+            "failover_duration",
+            "replay_queue_wait",
             "tr_replay",
             "admission_wait",
             "journal_apply",

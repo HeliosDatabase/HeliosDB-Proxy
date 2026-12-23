@@ -162,6 +162,10 @@ pub mod upgrade_orchestrator;
 #[cfg(feature = "oads")]
 pub mod oads;
 
+// ── Opt-in OTLP/HTTP JSON tracing & W3C traceparent propagation ─────
+#[cfg(feature = "observability")]
+pub mod observability;
+
 // ── R&D: shadow execution (T3.4) ────────────────────────────────────
 pub mod shadow_execute;
 

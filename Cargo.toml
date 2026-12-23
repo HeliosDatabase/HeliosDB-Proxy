@@ -115,10 +115,11 @@ oads = []
 
 # ── Observability ────────────────────────────────────────────────────
 
-# Reserved no-op. `/metrics` and `/metrics/prometheus` are always served by the
-# admin API. This feature historically pulled the `prometheus`/`opentelemetry`
-# crates without wiring any code; the unused dependencies were removed to drop
-# the protobuf advisory from the graph. Kept so downstream mappings resolve.
+# Opt-in OpenTelemetry OTLP/HTTP JSON tracing exporter, W3C `traceparent`
+# extraction/propagation (SQL comments + HTTP/GraphQL/MCP headers), and
+# observability counters on `/metrics` and `/metrics/prometheus`. Zero new
+# Cargo dependencies (built over existing `reqwest`, `serde_json`, and
+# `tracing-subscriber`).
 observability = []
 
 # ── Bundle features ─────────────────────────────────────────────────

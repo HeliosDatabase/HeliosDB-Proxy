@@ -225,9 +225,9 @@ pub fn manifest(config: &ProxyConfig) -> Vec<Capability> {
         c(
             "observability",
             cfg!(feature = "observability"),
-            false,
-            false,
-            Some("reserved no-op; /metrics is always served by the admin API"),
+            config.observability.enabled,
+            cfg!(feature = "observability"),
+            Some("[observability] enabled = true; OTLP/HTTP JSON span export, W3C traceparent propagation, and extended Prometheus latency histograms"),
         ),
         c(
             "ha-tr",
@@ -358,7 +358,11 @@ pub fn unavailable_enabled(config: &ProxyConfig) -> Vec<&'static str> {
             config.auth.mode == crate::config::AuthMode::Ldap,
             cfg!(feature = "ldap-auth"),
         ),
-        ("observability", false, cfg!(feature = "observability")),
+        (
+            "observability.enabled",
+            config.observability.enabled,
+            cfg!(feature = "observability"),
+        ),
         ("oads.enabled", config.oads.enabled, cfg!(feature = "oads")),
     ];
     checks
@@ -382,10 +386,12 @@ mod tests {
         // Compiled flags mirror the cargo features.
         assert_eq!(get("pool-modes").compiled, cfg!(feature = "pool-modes"));
         assert_eq!(get("query-cache").compiled, cfg!(feature = "query-cache"));
-        // A no-op feature must never claim to be wired.
+        // `observability` is wired when its cargo feature is compiled in and
+        // disabled by default in config.
         let obs = get("observability");
-        assert!(!obs.enabled && !obs.wired);
-        assert!(obs.note.unwrap_or("").contains("no-op"));
+        assert_eq!(obs.compiled, cfg!(feature = "observability"));
+        assert!(!obs.enabled);
+        assert_eq!(obs.wired, cfg!(feature = "observability"));
         // ha-tr is the deprecated TR no-op.
         assert!(get("ha-tr").note.unwrap_or("").contains("deprecated"));
         // Disabled-by-default subsystems report enabled = false.
@@ -467,6 +473,12 @@ mod tests {
         let row = m.iter().find(|c| c.name == "mcp-tool-cache").unwrap();
         assert!(row.enabled);
         assert_eq!(row.compiled, cfg!(feature = "query-cache"));
+        config.observability.enabled = true;
+        assert_eq!(
+            unavailable_enabled(&config).contains(&"observability.enabled"),
+            !cfg!(feature = "observability")
+        );
+        config.observability.enabled = false;
         // The memory tools: in every build, on with [mcp] and memory_enabled.
         let row = |c: &ProxyConfig| {
             let m = manifest(c);
@@ -594,7 +606,7 @@ mod tests {
                 "mcp-tool-cache" => cfg!(feature = "query-cache"),
                 "mcp" | "mcp-memory" | "http-gateway" | "fleet" | "ha-tr" | "sharding" => true,
                 "oads" => cfg!(feature = "oads"),
-                "observability" => false,
+                "observability" => cfg!(feature = "observability"),
                 other => panic!("unexpected capability in manifest: {other}"),
             };
             assert_eq!(
@@ -602,6 +614,102 @@ mod tests {
                 "capability {:?} wired mismatch",
                 cap.name
             );
+        }
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct ClaimMapEntry {
+        capability: String,
+        wired_when_compiled: bool,
+        runtime_hook: String,
+        test_files: Vec<String>,
+        test_targets: Vec<String>,
+    }
+
+    #[test]
+    fn v01_claim_map_covers_every_wired_capability_with_real_files() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let doc_path = root.join("docs/internal/V-01-claim-map.md");
+        let doc = std::fs::read_to_string(&doc_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", doc_path.display()));
+        let start = doc
+            .find("```json\n")
+            .expect("V-01-claim-map.md must contain a fenced ```json manifest")
+            + "```json\n".len();
+        let end = doc[start..]
+            .find("\n```")
+            .map(|rel| start + rel)
+            .expect("V-01-claim-map.md JSON manifest must have closing fence");
+        let entries: Vec<ClaimMapEntry> =
+            serde_json::from_str(&doc[start..end]).expect("invalid JSON in V-01-claim-map.md");
+
+        let mut by_name = BTreeMap::new();
+        for entry in &entries {
+            assert!(
+                by_name.insert(entry.capability.as_str(), entry).is_none(),
+                "duplicate capability {:?} in V-01-claim-map.md",
+                entry.capability
+            );
+            assert!(
+                !entry.runtime_hook.trim().is_empty(),
+                "capability {:?} must specify runtime_hook",
+                entry.capability
+            );
+            assert!(
+                !entry.test_files.is_empty(),
+                "capability {:?} must list at least one existing test file",
+                entry.capability
+            );
+            assert!(
+                !entry.test_targets.is_empty(),
+                "capability {:?} must list at least one test target",
+                entry.capability
+            );
+
+            let mut contents = String::new();
+            for rel in &entry.test_files {
+                let p = root.join(rel);
+                assert!(
+                    p.is_file(),
+                    "capability {:?} names missing file {:?} in V-01-claim-map.md",
+                    entry.capability,
+                    rel
+                );
+                let text = std::fs::read_to_string(&p)
+                    .unwrap_or_else(|e| panic!("failed reading {rel}: {e}"));
+                contents.push_str(&text);
+                contents.push('\n');
+            }
+            for target in &entry.test_targets {
+                assert!(
+                    contents.contains(target),
+                    "capability {:?} test target {:?} not found in {:?}",
+                    entry.capability,
+                    target,
+                    entry.test_files
+                );
+            }
+        }
+
+        let m = manifest(&ProxyConfig::default());
+        let manifest_names: BTreeSet<&str> = m.iter().map(|c| c.name).collect();
+        let claim_names: BTreeSet<&str> = by_name.keys().copied().collect();
+        assert_eq!(
+            manifest_names, claim_names,
+            "V-01-claim-map.md must match the exact capability set in src/capabilities.rs"
+        );
+        for cap in &m {
+            if cap.wired {
+                let entry = by_name[cap.name];
+                assert!(
+                    entry.wired_when_compiled,
+                    "capability {:?} reports wired=true in manifest but false in V-01-claim-map.md",
+                    cap.name
+                );
+            }
         }
     }
 }

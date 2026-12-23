@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::CacheLevel;
+use crate::metrics_hist::{default_latency_buckets_ms, HistogramSnapshot, LatencyHistogram};
 
 /// Cache metrics collector
 #[derive(Debug)]
@@ -64,6 +65,9 @@ pub struct CacheMetrics {
 
     /// Single-flight followers woken in time where the leader did not populate L2.
     single_flight_unfilled: AtomicU64,
+
+    /// Wait duration histogram for single-flight coalescer followers.
+    single_flight_wait: LatencyHistogram,
 
     /// Cold L2 candidates rejected by TinyLFU admission filter at capacity.
     admission_rejected: AtomicU64,
@@ -195,6 +199,7 @@ impl CacheMetrics {
             single_flight_collapsed: AtomicU64::new(0),
             single_flight_timeouts: AtomicU64::new(0),
             single_flight_unfilled: AtomicU64::new(0),
+            single_flight_wait: LatencyHistogram::new(&default_latency_buckets_ms()),
             admission_rejected: AtomicU64::new(0),
             warm_completed: AtomicU64::new(0),
             warm_failed: AtomicU64::new(0),
@@ -286,6 +291,16 @@ impl CacheMetrics {
             self.single_flight_timeouts.load(Ordering::Relaxed),
             self.single_flight_unfilled.load(Ordering::Relaxed),
         )
+    }
+
+    /// Record how long a single-flight follower waited on its leader.
+    pub fn record_single_flight_wait(&self, elapsed: Duration) {
+        self.single_flight_wait.record(elapsed);
+    }
+
+    /// Snapshot of single-flight follower wait latencies.
+    pub fn single_flight_wait_snapshot(&self) -> HistogramSnapshot {
+        self.single_flight_wait.snapshot()
     }
 
     pub fn record_invalidation(&self, table_count: usize) {

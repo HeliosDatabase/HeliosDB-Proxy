@@ -982,6 +982,11 @@ impl AdminServer {
                     if let Some(c) = state.query_cache.read().await.as_ref() {
                         map.insert("query_cache".into(), Self::query_cache_json(c));
                     }
+                    #[cfg(feature = "observability")]
+                    map.insert(
+                        "observability".into(),
+                        serde_json::to_value(crate::observability::metrics_snapshot())?,
+                    );
                     #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
                     map.insert(
                         "cache_dependencies".into(),
@@ -1985,6 +1990,8 @@ impl AdminServer {
         if let Some(l) = state.latency.read().await.as_ref() {
             l.write_prometheus(&mut prometheus);
         }
+        #[cfg(feature = "observability")]
+        crate::observability::write_prometheus(&mut prometheus);
         if let Some(p) = state.gateway_pools.read().await.as_ref() {
             Self::push_gateway_pool_prometheus(&mut prometheus, p);
         }
@@ -5155,6 +5162,7 @@ impl AdminServer {
     fn query_cache_json(cache: &crate::cache::QueryCache) -> serde_json::Value {
         let s = cache.stats();
         let (collapsed, timeouts, unfilled) = cache.single_flight_stats();
+        let sf_wait = cache.single_flight_wait_snapshot();
         let (warm_completed, warm_failed) = cache.warm_stats();
         serde_json::json!({
             "hits": {"l1": s.l1.hits, "l2": s.l2.hits, "l3": s.l3.hits},
@@ -5175,6 +5183,12 @@ impl AdminServer {
                 "collapsed": collapsed,
                 "timeouts": timeouts,
                 "unfilled": unfilled,
+                "wait": {
+                    "bounds_us": sf_wait.bounds_us,
+                    "cumulative": sf_wait.cumulative,
+                    "sum_us": sf_wait.sum_us,
+                    "count": sf_wait.count(),
+                },
             },
             "retained_bytes": cache.retained_bytes(),
             "entries": cache.entry_counts(),
@@ -5286,6 +5300,11 @@ impl AdminServer {
 {name} {value}"
             );
         }
+        cache.single_flight_wait_snapshot().write_prometheus(
+            output,
+            "heliosdb_proxy_cache_single_flight_wait_seconds",
+            "Time a single-flight follower waited for the leading cold-miss fill",
+        );
         let _ = writeln!(
             output,
             "# HELP heliosdb_proxy_cache_retained_bytes Bytes the query cache retains by tier
@@ -7710,6 +7729,12 @@ mod tests {
         latency
             .failover_reconnect
             .record(std::time::Duration::from_millis(4));
+        latency
+            .failover_duration
+            .record(std::time::Duration::from_millis(7));
+        latency
+            .replay_queue_wait
+            .record(std::time::Duration::from_millis(2));
         latency.record_refusal(crate::metrics_hist::ReplayRefusal::OutcomeUnknown);
         state.with_latency(latency).await;
 
@@ -7721,6 +7746,10 @@ mod tests {
         assert!(text.contains("heliosdb_proxy_failover_reconnect_seconds_bucket{le=\"0.001\"} 0\n"));
         assert!(text.contains("heliosdb_proxy_failover_reconnect_seconds_bucket{le=\"0.01\"} 1\n"));
         assert!(text.contains("heliosdb_proxy_failover_reconnect_seconds_count 1\n"));
+        assert!(text.contains("heliosdb_proxy_failover_duration_seconds_count 1\n"));
+        assert!(text.contains("heliosdb_proxy_replay_queue_wait_seconds_count 1\n"));
+        #[cfg(feature = "observability")]
+        assert!(text.contains("heliosdb_proxy_otlp_exported_spans_total "));
         assert!(text
             .contains("heliosdb_proxy_tr_replay_refusals_total{reason=\"outcome_unknown\"} 1\n"));
 
@@ -7728,11 +7757,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(json["latency"]["failover_reconnect"]["count"], 1);
+        assert_eq!(json["latency"]["failover_duration"]["count"], 1);
+        assert_eq!(json["latency"]["replay_queue_wait"]["count"], 1);
         assert_eq!(
             json["latency"]["failover_reconnect"]["bounds_us"][1],
             10_000
         );
         assert_eq!(json["latency"]["tr_replay_refusals"]["outcome_unknown"], 1);
+        #[cfg(feature = "observability")]
+        assert!(json["observability"]["enabled"].is_boolean());
     }
 
     /// A tool cache with one entry for owner (`p`, `t`).
@@ -7932,6 +7965,7 @@ mod tests {
             "heliosdb_proxy_cache_single_flight_collapsed_total 0",
             "heliosdb_proxy_cache_single_flight_timeouts_total 0",
             "heliosdb_proxy_cache_single_flight_unfilled_total 0",
+            "# TYPE heliosdb_proxy_cache_single_flight_wait_seconds histogram",
             "# TYPE heliosdb_proxy_cache_dependency_resolutions_total counter",
             "# TYPE heliosdb_proxy_cache_dependency_fills_dropped_total counter",
             "# TYPE heliosdb_proxy_cache_dependency_changes_total counter",
@@ -7964,6 +7998,7 @@ mod tests {
         for field in ["collapsed", "timeouts", "unfilled"] {
             assert_eq!(json["query_cache"]["single_flight"][field], 0, "{field}");
         }
+        assert_eq!(json["query_cache"]["single_flight"]["wait"]["count"], 0);
         for field in [
             "resolutions",
             "fills_dropped",
