@@ -40,6 +40,7 @@ All of the following are **off by default**. Enable them individually or via the
 | `distribcache` | `zstd`, `lz4_flex` | Opt-in peer L2 cache synchronization and invalidation mesh (`[cache] peer_mesh_enabled = true`, `peer_mesh_listen`, `peer_mesh_peers`). |
 | `anomaly-detection` | None | In-process anomaly heuristics: rate spikes, credential stuffing, SQL-injection patterns, novel query shapes. |
 | `edge-proxy` | `lru` | Edge / geo proxy mode: cache-first handling, last-write-wins TTL coherence, pull-on-miss + invalidation push. |
+| `oads` | None | Opt-in Open Agent-Data Standards (`OADS v0.1`, Phases A/B/C) hook seams, HTTP custom route seam, and built-in engines (`SpecTX`, `TrustTags`, `GhostBranch`, `SemCacheWire`, `ContractSQL`, `DataLease`, `CausalTrace`, `BudgetSQL`, `ShadowCut`, plus catalog/conformance helpers) across wire, HTTP, MCP, and HA. Off by default; zero new external crates; zero-cost idle fast path. |
 
 ### Topology Providers
 

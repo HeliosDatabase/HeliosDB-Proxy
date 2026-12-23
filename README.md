@@ -38,6 +38,7 @@ HeliosProxy works at the PostgreSQL wire protocol level (`v3.0` / PG 18 `v3.2`),
 | **1-Hop Sharding & Standby Offload** | `hdb_slot_v1` / `pg_hash` / list / range / tenant routing, deadlock-free `-M prepared` `SHARD REFERENCE` fan-out, `COPY` splits, `auto_1pc_nano` / 2PC, and per-shard standby read offload | [docs/sharding.md](docs/sharding.md) |
 | **Live Control Plane & Fleet** | `heliosdb-proxy top` TUI + live hot tuning, `heliosdb-proxy check --strict`, switchover hold gates, `heliosdb-proxy shard` / `cluster` CLIs, and multi-proxy `[fleet]` coordination | [docs/fleet-and-ha.md](docs/fleet-and-ha.md) |
 | **Programmable Platform (Opt-In)** | Commit-aware L1/L2/L3 cache (catalog view/RLS invalidation), zero-trust auth (`jwt`/`oauth`/`ldap`/`cert`), rate limiting, signed WASM plugins, edge mode, and HTTP `/sql`, GraphQL & MCP gateways | [docs/feature-flags.md](docs/feature-flags.md) |
+| **Open Agent-Data Standards (`oads`, Opt-In)** | Default-off zero-dep Phases A/B/C hook seams (`OADS-001`–`020` HTTP custom route seam, built-in engines, PG wire/MCP/HA hooks) backing the 9 standalone drop-in proxies (`spectx`, `trusttags`, `agent-data-tools`) with zero-cost idle fast path (`-0.59%` TPS / `+0.53%` p99 prepared, `+0.24%` TPS default-off) | [docs/feature-flags.md](docs/feature-flags.md) |
 
 ---
 
