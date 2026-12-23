@@ -4373,6 +4373,7 @@ impl ProxyServer {
                     .latency
                     .failover_reconnect
                     .record(fault_seen.elapsed());
+                state.latency.failover_duration.record(fault_seen.elapsed());
                 let message = format!(
                     "backend {} failed {} ({}){}",
                     fault.node,
@@ -4412,6 +4413,7 @@ impl ProxyServer {
                 {
                     Ok(n) => n,
                     Err(e) => {
+                        state.latency.failover_duration.record(fault_seen.elapsed());
                         state
                             .latency
                             .record_refusal(if tokio::time::Instant::now() >= deadline {
@@ -4442,19 +4444,33 @@ impl ProxyServer {
                         )
                         .await
                     {
-                        Ok((_replay_permit, _waited)) => tokio::time::timeout_at(
-                            deadline,
-                            Self::tr_replay_transaction(conns, &node, &entries, registry, state),
-                        )
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(ReplayFailure::Backend(ProxyError::Network(
-                                "recovery deadline exceeded during replay".to_string(),
-                            )))
-                        }),
-                        Err(cap_timeout) => Err(ReplayFailure::CapTimeout(cap_timeout)),
+                        Ok((_replay_permit, waited)) => {
+                            if let Some(w) = waited {
+                                state.latency.replay_queue_wait.record(w);
+                            }
+                            tokio::time::timeout_at(
+                                deadline,
+                                Self::tr_replay_transaction(
+                                    conns, &node, &entries, registry, state,
+                                ),
+                            )
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(ReplayFailure::Backend(ProxyError::Network(
+                                    "recovery deadline exceeded during replay".to_string(),
+                                )))
+                            })
+                        }
+                        Err(cap_timeout) => {
+                            state
+                                .latency
+                                .replay_queue_wait
+                                .record(replay_started.elapsed());
+                            Err(ReplayFailure::CapTimeout(cap_timeout))
+                        }
                     };
                     state.latency.tr_replay.record(replay_started.elapsed());
+                    state.latency.failover_duration.record(fault_seen.elapsed());
                     // ac858d61400b: a session-level advisory lock the
                     // transaction took is held again by the replacement, even
                     // after a divergence's ROLLBACK, so the session keeps its
@@ -4535,6 +4551,8 @@ impl ProxyServer {
                             return Ok(Some((cur, sent)));
                         }
                     }
+                } else {
+                    state.latency.failover_duration.record(fault_seen.elapsed());
                 }
                 state
                     .metrics

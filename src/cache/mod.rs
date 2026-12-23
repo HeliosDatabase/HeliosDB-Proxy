@@ -914,6 +914,11 @@ impl QueryCache {
         self.metrics.single_flight()
     }
 
+    /// Snapshot of the single-flight coalescer follower wait histogram.
+    pub fn single_flight_wait_snapshot(&self) -> crate::metrics_hist::HistogramSnapshot {
+        self.metrics.single_flight_wait_snapshot()
+    }
+
     /// Cold L2 candidates rejected by TinyLFU admission filtering (`PX-P08`).
     pub fn admission_rejected(&self) -> u64 {
         self.l2_cache
@@ -1158,7 +1163,10 @@ impl QueryCache {
         repeats: bool,
     ) -> (CacheLookup, QueryPrep) {
         let (query, client_sql, l1_key) = sql;
+        let wait_started = Instant::now();
         let in_time = wait.wait(self.config.effective_single_flight_wait()).await;
+        self.metrics
+            .record_single_flight_wait(wait_started.elapsed());
         let (lookup, prep) = self.lookup_scoped(
             LookupRead {
                 query,

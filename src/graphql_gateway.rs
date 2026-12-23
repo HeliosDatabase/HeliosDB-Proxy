@@ -723,6 +723,23 @@ impl GraphqlGateway {
             );
         }
 
+        #[cfg(feature = "observability")]
+        let trace_pair = crate::observability::prepare_gateway_trace(&head.headers, None);
+        #[cfg(feature = "observability")]
+        let response = {
+            use tracing::Instrument as _;
+            let fut = engine.execute_gateway_request(gql_request, context, backend_auth, peer);
+            if let Some((ref inbound_tp, _)) = trace_pair {
+                let span = tracing::info_span!(
+                    "graphql_gateway.query",
+                    traceparent = %inbound_tp,
+                );
+                fut.instrument(span).await
+            } else {
+                fut.await
+            }
+        };
+        #[cfg(not(feature = "observability"))]
         let response = engine
             .execute_gateway_request(gql_request, context, backend_auth, peer)
             .await;
@@ -751,7 +768,16 @@ impl GraphqlGateway {
             }
         }
         let body = Value::Object(body_map);
+        #[cfg(feature = "observability")]
+        let mut extra = policy.commit_lsn_extra_header();
+        #[cfg(not(feature = "observability"))]
         let extra = policy.commit_lsn_extra_header();
+        #[cfg(feature = "observability")]
+        if let Some((_, ref outbound_tp)) = trace_pair {
+            extra.push_str(&crate::observability::traceparent_response_header(Some(
+                outbound_tp.as_str(),
+            )));
+        }
         Self::respond_with_extra_headers(&mut writer, 200, &body, &extra).await
     }
 

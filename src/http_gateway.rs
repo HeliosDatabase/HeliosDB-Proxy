@@ -673,8 +673,12 @@ impl HttpGateway {
             .unwrap_or(&[]);
         #[cfg(feature = "oads")]
         let oads_started = std::time::Instant::now();
-
-        let (result, outcome) = Self::run_sql(
+        #[cfg(feature = "observability")]
+        let trace_pair =
+            crate::observability::prepare_gateway_trace(&head.headers, Some(effective_sql));
+        #[cfg(feature = "observability")]
+        let response_traceparent = trace_pair.as_ref().map(|(_, out)| out.clone());
+        let sql_fut = Self::run_sql(
             &cfg,
             &pool,
             &policy,
@@ -693,8 +697,23 @@ impl HttpGateway {
                 oads_tables: oads_tables_ref,
             },
             &sql_cache,
-        )
-        .await;
+        );
+        #[cfg(feature = "observability")]
+        let (result, outcome) = {
+            use tracing::Instrument as _;
+            if let Some((ref inbound_tp, _)) = trace_pair {
+                let span = tracing::info_span!(
+                    "http_gateway.sql",
+                    traceparent = %inbound_tp,
+                    user = %effective_user,
+                );
+                sql_fut.instrument(span).await
+            } else {
+                sql_fut.await
+            }
+        };
+        #[cfg(not(feature = "observability"))]
+        let (result, outcome) = sql_fut.await;
         #[cfg(feature = "oads")]
         if let (Some(reg), Some(ctx)) = (policy.oads_registry(), oads_ctx.as_ref()) {
             let status_code = match &result {
@@ -743,6 +762,10 @@ impl HttpGateway {
                 let mut extra = cache_header;
                 #[cfg(feature = "oads")]
                 extra.push_str(&oads_extra_headers);
+                #[cfg(feature = "observability")]
+                extra.push_str(&crate::observability::traceparent_response_header(
+                    response_traceparent.as_deref(),
+                ));
                 extra.push_str(&policy.commit_lsn_extra_header());
                 Self::respond_with_extra_headers(&mut writer, 200, &body, &extra).await
             }
@@ -751,6 +774,10 @@ impl HttpGateway {
                 let mut extra = cache_header;
                 #[cfg(feature = "oads")]
                 extra.push_str(&oads_extra_headers);
+                #[cfg(feature = "observability")]
+                extra.push_str(&crate::observability::traceparent_response_header(
+                    response_traceparent.as_deref(),
+                ));
                 Self::respond_with_extra_headers(&mut writer, 413, &json!({ "error": msg }), &extra)
                     .await
             }
@@ -759,6 +786,10 @@ impl HttpGateway {
                 let mut extra = cache_header;
                 #[cfg(feature = "oads")]
                 extra.push_str(&oads_extra_headers);
+                #[cfg(feature = "observability")]
+                extra.push_str(&crate::observability::traceparent_response_header(
+                    response_traceparent.as_deref(),
+                ));
                 Self::respond_with_extra_headers(&mut writer, 400, &json!({ "error": e }), &extra)
                     .await
             }

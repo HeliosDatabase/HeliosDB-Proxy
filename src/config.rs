@@ -537,6 +537,107 @@ pub struct ProxyConfig {
     /// every build; active only when compiled with `--features oads`.
     #[serde(default)]
     pub oads: OadsConfig,
+    /// Opt-in OpenTelemetry OTLP/HTTP JSON tracing and W3C `traceparent`
+    /// propagation (`[observability]`). Parsed on every build; active only
+    /// when compiled with `--features observability` and `enabled = true`.
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
+}
+
+/// Configuration for opt-in OpenTelemetry OTLP/HTTP JSON tracing and W3C
+/// `traceparent` propagation (`[observability]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObservabilityConfig {
+    /// Enable OTLP/HTTP JSON tracing and `traceparent` propagation. Default `false`.
+    pub enabled: bool,
+    /// Optional OTLP/HTTP JSON traces endpoint (e.g. `http://127.0.0.1:4318/v1/traces`).
+    pub otlp_endpoint: Option<String>,
+    /// Logical `service.name` resource attribute.
+    pub service_name: String,
+    /// Optional `deployment.environment` resource attribute.
+    pub deployment_environment: Option<String>,
+    /// Head-sampling ratio in `[0.0, 1.0]`. Default `1.0`.
+    pub sample_ratio: f64,
+    /// Maximum spans buffered in memory before dropping newest. Default `4096`.
+    pub max_queue_size: usize,
+    /// Maximum spans sent per HTTP batch export. Default `256`.
+    pub max_batch_size: usize,
+    /// Periodic batch export flush interval in milliseconds. Default `2000`.
+    pub export_interval_ms: u64,
+    /// HTTP export request timeout in milliseconds. Default `5000`.
+    pub export_timeout_ms: u64,
+    /// Extra HTTP headers sent on OTLP export requests (omitted from serialized views).
+    #[serde(default, skip_serializing)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Extract and echo W3C `traceparent` headers and SQL comments when enabled.
+    pub propagate_traceparent: bool,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            otlp_endpoint: None,
+            service_name: "heliosdb-proxy".to_string(),
+            deployment_environment: None,
+            sample_ratio: 1.0,
+            max_queue_size: 4096,
+            max_batch_size: 256,
+            export_interval_ms: 2000,
+            export_timeout_ms: 5000,
+            headers: std::collections::BTreeMap::new(),
+            propagate_traceparent: true,
+        }
+    }
+}
+
+impl ObservabilityConfig {
+    fn validate(&self) -> Result<()> {
+        if !self.sample_ratio.is_finite() || !(0.0..=1.0).contains(&self.sample_ratio) {
+            return Err(ProxyError::Config(format!(
+                "observability.sample_ratio must be finite and within [0.0, 1.0], got {}",
+                self.sample_ratio
+            )));
+        }
+        if self.max_queue_size == 0 {
+            return Err(ProxyError::Config(
+                "observability.max_queue_size must be >= 1".to_string(),
+            ));
+        }
+        if self.max_batch_size == 0 || self.max_batch_size > self.max_queue_size {
+            return Err(ProxyError::Config(format!(
+                "observability.max_batch_size ({}) must be in 1..=max_queue_size ({})",
+                self.max_batch_size, self.max_queue_size
+            )));
+        }
+        if self.export_interval_ms == 0 {
+            return Err(ProxyError::Config(
+                "observability.export_interval_ms must be >= 1".to_string(),
+            ));
+        }
+        if self.export_timeout_ms == 0 {
+            return Err(ProxyError::Config(
+                "observability.export_timeout_ms must be >= 1".to_string(),
+            ));
+        }
+        if self.enabled {
+            if self.service_name.trim().is_empty() {
+                return Err(ProxyError::Config(
+                    "observability.service_name must not be empty when enabled".to_string(),
+                ));
+            }
+            if let Some(ep) = self.otlp_endpoint.as_deref() {
+                let trimmed = ep.trim();
+                if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+                    return Err(ProxyError::Config(format!(
+                        "observability.otlp_endpoint must start with http:// or https://, got '{trimmed}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Configuration for the `[oads]` hook seam layer.
@@ -7630,6 +7731,7 @@ impl Default for ProxyConfig {
             fleet: FleetConfig::default(),
             sharding: ShardingConfig::default(),
             oads: OadsConfig::default(),
+            observability: ObservabilityConfig::default(),
         }
     }
 }
@@ -9462,6 +9564,7 @@ impl ProxyConfig {
         self.cache.validate_refresh_ahead()?;
         self.cache.validate_heatmap()?;
         self.cache.validate_dependency_and_single_flight()?;
+        self.observability.validate()?;
 
         // Refuse to expose the admin API beyond loopback without a token. The
         // admin surface runs privileged operations (arbitrary SQL via
@@ -17018,5 +17121,49 @@ use_proxy_auth = true
                 .to_string();
             assert!(err.contains("use_proxy_auth"), "{err}");
         }
+    }
+
+    #[test]
+    fn observability_config_defaults_validates_and_omits_headers() {
+        let mut cfg = ProxyConfig::default();
+        assert!(!cfg.observability.enabled);
+        assert!(cfg.observability.validate().is_ok());
+
+        let parsed: ProxyConfig = toml::from_str(
+            r#"
+[[nodes]]
+host = "127.0.0.1"
+role = "primary"
+
+[observability]
+enabled = true
+otlp_endpoint = "https://otel.example.com/v1/traces"
+service_name = "edge-proxy"
+sample_ratio = 0.5
+max_queue_size = 100
+max_batch_size = 25
+export_interval_ms = 500
+export_timeout_ms = 1000
+propagate_traceparent = true
+
+[observability.headers]
+authorization = "Bearer secret"
+"#,
+        )
+        .unwrap();
+        assert!(parsed.observability.enabled);
+        assert!(parsed.observability.validate().is_ok());
+        let json = serde_json::to_string(&parsed.observability).unwrap();
+        assert!(
+            !json.contains("secret"),
+            "observability headers must not serialize"
+        );
+
+        cfg.observability.sample_ratio = 1.5;
+        assert!(cfg.observability.validate().is_err());
+        cfg.observability.sample_ratio = 1.0;
+        cfg.observability.enabled = true;
+        cfg.observability.otlp_endpoint = Some("ftp://bad".to_string());
+        assert!(cfg.observability.validate().is_err());
     }
 }

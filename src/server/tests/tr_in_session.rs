@@ -2870,16 +2870,9 @@ fn enabled_capabilities_are_actually_wired() {
                 assert_eq!(cap.wired, cfg!(feature = "oads"));
             }
             "observability" => {
-                assert!(
-                    !cap.wired && !cap.enabled,
-                    "{} is library-only / reserved and must report wired=false, enabled=false",
-                    cap.name
-                );
-                assert!(
-                    cap.note.is_some(),
-                    "{} must explain why wired=false",
-                    cap.name
-                );
+                assert_eq!(cap.compiled, cfg!(feature = "observability"));
+                assert_eq!(cap.wired, cfg!(feature = "observability"));
+                assert!(!cap.enabled, "observability defaults to disabled");
             }
             other => panic!("unhandled capability in manifest: {other}"),
         }

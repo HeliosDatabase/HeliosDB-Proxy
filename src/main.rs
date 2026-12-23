@@ -206,11 +206,16 @@ async fn main() -> Result<()> {
     tracing::info!("HeliosDB Proxy v{} starting...", VERSION);
 
     let config = load_config(&cli)?;
+    #[cfg(feature = "observability")]
+    heliosdb_proxy::observability::install_config(&config.observability)?;
     // Retain the config path so SIGHUP can re-read it for a live reload.
     let server = ProxyServer::new(config)?.with_config_path(cli.config.clone());
 
     tracing::info!("Starting proxy server on {}", cli.listen);
     server.run().await?;
+
+    #[cfg(feature = "observability")]
+    heliosdb_proxy::observability::shutdown().await;
 
     tracing::info!("Proxy server stopped");
     Ok(())
@@ -317,6 +322,8 @@ fn init_logging(level: &str, json: bool) {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
 
     let subscriber = tracing_subscriber::registry().with(filter);
+    #[cfg(feature = "observability")]
+    let subscriber = subscriber.with(heliosdb_proxy::observability::global_layer());
 
     if json {
         subscriber
