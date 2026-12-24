@@ -600,7 +600,7 @@ impl PluginManager {
         if let Some(hook) = manifest.hooks.iter().find(|h| !h.is_dispatched()) {
             return Err(PluginError::InvalidManifest(format!(
                 "plugin {} declares the hook {}, which this proxy never calls \
-                 (it calls pre_query, route, post_query and authenticate)",
+                 (it calls pre_query, rewrite, route, post_query and authenticate)",
                 manifest.name,
                 hook.export_name()
             )));

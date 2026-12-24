@@ -495,8 +495,9 @@ fn parse_hooks(names: &[String]) -> Result<Vec<HookType>, PluginLoadError> {
 
 /// The manifest of a bare module that has none (a development
 /// convenience): its file name as the name, version `0.0.0-dev`, and as
-/// hooks the hook functions it exports (`pre_query`, `route`, `post_query`,
-/// `authenticate`; their signatures are checked when it is instantiated).
+/// hooks the hook functions it exports (`pre_query`, `rewrite`, `route`,
+/// `post_query`, `authenticate`; their signatures are checked when it is
+/// instantiated).
 fn derived_manifest(wasm_path: &Path, wasm: &[u8]) -> Result<SidecarManifest, PluginLoadError> {
     let name = wasm_path
         .file_stem()
@@ -506,6 +507,7 @@ fn derived_manifest(wasm_path: &Path, wasm: &[u8]) -> Result<SidecarManifest, Pl
     let exports = exported_functions(wasm)?;
     let hooks: Vec<String> = [
         HookType::PreQuery,
+        HookType::Rewrite,
         HookType::Route,
         HookType::PostQuery,
         HookType::Authenticate,
@@ -726,6 +728,19 @@ mod tests {
         let odd = dir.path().join("my plugin.wasm");
         std::fs::write(&odd, &wasm).unwrap();
         assert!(PluginLoader::new().load(&odd).is_err());
+
+        // `rewrite` export is also discovered when no manifest is present.
+        let rw_path = dir.path().join("rw-plugin.wasm");
+        let rw_wasm = wat::parse_str(
+            r#"(module (memory (export "memory") 1)
+                 (func (export "alloc") (param i32) (result i32) (i32.const 0))
+                 (func (export "dealloc") (param i32 i32))
+                 (func (export "rewrite") (param i32 i32) (result i64) (i64.const 0)))"#,
+        )
+        .unwrap();
+        std::fs::write(&rw_path, &rw_wasm).unwrap();
+        let (rw_manifest, _) = PluginLoader::new().load(&rw_path).unwrap();
+        assert_eq!(rw_manifest.hooks, [crate::plugins::HookType::Rewrite]);
     }
 
     /// The manifest may live in the module's `helios_manifest` custom
