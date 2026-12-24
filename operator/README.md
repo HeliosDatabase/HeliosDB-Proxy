@@ -1,25 +1,22 @@
-# `heliosdb-proxy-operator` — scaffold
+# `heliosdb-proxy-operator`
 
-Design + stub layout for T1.1, the Kubernetes operator + Helm chart.
-The operator itself is not publicly released; it is available on request
-from [sales@heliosdb.com](mailto:sales@heliosdb.com). This directory is the
-public contract — CRD definitions + expected controller behaviour — checked
-in alongside the proxy so the two evolve together.
+Design contract and CRD reference for the Kubernetes operator + Helm chart
+([`HeliosDatabase/HDB-HeliosDB-Proxy-Operator`](https://github.com/HeliosDatabase/HDB-HeliosDB-Proxy-Operator), Apache-2.0), aligned with HeliosProxy `v3.4.0`/`v3.5.0`. This directory tracks the CRD schemas and expected controller behavior alongside the proxy so both evolve together.
 
 To run HeliosProxy on Kubernetes without the operator, follow the public
-[Kubernetes deployment guide](https://heliosdb.com/docs/proxy/deployment/kubernetes/).
+[Kubernetes deployment guide](https://www.heliosdb.com/docs/proxy/deployment/kubernetes/).
 
 ## CRDs
 
 ### `HeliosProxy` (per-instance config)
 
 ```yaml
-apiVersion: helios.heliosproxy.dev/v1alpha1
+apiVersion: heliosproxy.dev/v1alpha1
 kind: HeliosProxy
 metadata:
   name: analytics
 spec:
-  image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:0.6.1
+  image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0
   replicas: 2
   listenPort: 5432
   adminPort: 9090
@@ -50,6 +47,115 @@ spec:
     enabled: false
     pluginDir: /var/lib/helios/plugins
     hotReload: false
+    trustRoot: /etc/helios/trust-root
+
+  replay:
+    enabled: true
+    mode: transaction        # off | none | session | select | read_only | transaction
+    maxBufferBytes: 4194304
+
+  cache:
+    enabled: false
+    tier: l1_l2              # l1 | l2 | l1_l2
+    l1MaxEntries: 50000
+    semanticCache: false
+    ttlSeconds: 300
+    maxResultBytes: 1048576
+
+  admin:
+    bearerTokenSecretRef:
+      name: helios-proxy-admin
+      key: token
+    allowInsecure: false
+
+  sharding:
+    enabled: false
+    defaultFunction: hdb_slot_v1   # hdb_slot_v1 | pg_hash | list | range | schema | tenant
+    keylessWrite: refuse           # refuse | fan_out
+    twoPhaseCommit: false
+    twoPhaseCommitMode: auto       # auto | off | on
+    maxScatterWaitMs: 5000
+    maxMergeMemoryBytes: 67108864
+    partialResults: fail           # fail | warn
+    epochPinning: false
+    referenceBroadcastGuc: true
+    shards: []                     # required when enabled: true
+    tables: []
+
+  fleet:
+    enabled: false
+    nodeId: analytics-proxy-1
+    peers: []
+    secretRef:
+      name: helios-fleet-secret
+      key: secret
+    quorumPromote: true
+    fanoutTimeoutMs: 1500
+    sessionMigrateEnabled: false
+    sessionMigrateMaxSessions: 10000
+    sessionMigrateTempTables: false
+    sessionMigrateTokenTtlSecs: 300
+
+  oads:
+    enabled: false
+    specVersion: "0.1"
+    emitHeaders: true
+    strictHeaders: false
+    enabledStandards: []
+
+  auth:
+    mode: passthrough              # passthrough | scram | jwt | oauth | api_key | ldap | cert
+    requireTls: true
+    allowLoopbackPlaintext: false
+    maxCredentialBytes: 16384
+    providerTimeoutMs: 5000
+    providerMaxResponseBytes: 1048576
+    cacheTtlSecs: 60
+    cacheMaxEntries: 10000
+    roleSelection: mapped          # mapped | requested
+    tenantBinding: "off"           # off | verify | from_claim
+
+  switchover:
+    maxHoldMs: 5000
+    maxHeldRequests: 10000
+    holdReads: false
+    autoHoldOnLeaderLoss: false
+    releaseJitterMs: 100
+    reconnectBackoffBaseMs: 100
+    reconnectBackoffCapMs: 2000
+    standbyRedialMs: 100
+
+  batch:
+    enabled: false
+    tables: []                     # required schema-qualified tables when enabled: true
+    maxRows: 1000
+    maxWaitMs: 2
+    maxBytes: 1048576
+
+  schemaRouting:
+    enabled: false
+    analyticsNode: ""
+    discover: true
+    discoverySchemas: ["public"]
+    discoveryMaxTables: 10000
+    discoveryTimeoutMs: 10000
+    refreshIntervalSecs: 300
+    ddlRefreshDelayMs: 1000
+    olapMinRows: 1000000
+    routeVector: true
+    tables: []
+    rules: []
+
+  observability:
+    enabled: false
+    serviceName: heliosdb-proxy
+    sampleRatio: 1.0
+    maxQueueSize: 4096
+    maxBatchSize: 256
+    exportIntervalMs: 2000
+    exportTimeoutMs: 5000
+    headers: {}
+    propagateTraceparent: true
 
   poolProfileRef:
     name: default-pool
@@ -75,7 +181,7 @@ status:
 Named pool configuration referenceable from multiple `HeliosProxy`s.
 
 ```yaml
-apiVersion: helios.heliosproxy.dev/v1alpha1
+apiVersion: heliosproxy.dev/v1alpha1
 kind: PoolProfile
 metadata:
   name: high-tps
@@ -88,6 +194,7 @@ spec:
   acquireTimeoutSeconds: 5
   preparedStatementMode: track
   resetQuery: DISCARD ALL
+  gucDigestMultiplexing: false
 ```
 
 ### `RoutingRule`
@@ -95,7 +202,7 @@ spec:
 Routing hints in YAML (mirrors `/*helios:route=...*/` comment syntax).
 
 ```yaml
-apiVersion: helios.heliosproxy.dev/v1alpha1
+apiVersion: heliosproxy.dev/v1alpha1
 kind: RoutingRule
 metadata:
   name: analytics-reads-to-standby
@@ -106,14 +213,16 @@ spec:
   route: standby
   consistency: eventual
   maxLagMillis: 5000
+  causalLsnRequired: false
+  priority: 100
 ```
 
-### `AuditPolicy`
+### `AuditPolicy` (Preview / Pending `audit-chain` plugin GA)
 
-Ties the `audit-chain` plugin (T2.4-P2) to a deployment.
+Ties the `audit-chain` WASM plugin to a deployment. **Note:** `AuditPolicy` is currently **Preview / Pending `audit-chain` plugin GA** until `audit-chain.wasm` is signed and released in `HeliosDB-Proxy-Plugins`.
 
 ```yaml
-apiVersion: helios.heliosproxy.dev/v1alpha1
+apiVersion: heliosproxy.dev/v1alpha1
 kind: AuditPolicy
 metadata:
   name: pci-audit
@@ -133,14 +242,18 @@ spec:
 Per-tenant resource limits consumed by the multi-tenancy subsystem.
 
 ```yaml
-apiVersion: helios.heliosproxy.dev/v1alpha1
+apiVersion: heliosproxy.dev/v1alpha1
 kind: TenantQuota
 metadata:
   name: free-tier
 spec:
+  tenantId: acme-free
+  database: appdb
   maxConcurrentConnections: 10
+  maxActiveQueries: 20
   maxQueriesPerMinute: 600
   maxBytesReadPerMinute: 100_000_000
+  maxReplayBytes: 4194304
   costBudgetDollarsPerDay: 5
 ```
 
@@ -175,20 +288,18 @@ for the underlying mechanics.
 
 ## Helm chart
 
-Auto-generated from the CRDs. Minimum installation:
+Auto-generated from the CRDs in [`HDB-HeliosDB-Proxy-Operator/charts/heliosdb-proxy-operator`](https://github.com/HeliosDatabase/HDB-HeliosDB-Proxy-Operator/tree/main/charts/heliosdb-proxy-operator):
 
 ```sh
-helm repo add helios https://charts.heliosdatabase.com/
-helm install analytics helios/heliosproxy \
-  --set nodes[0].host=pg-primary.db.svc \
-  --set nodes[0].role=primary
+helm repo add helios https://charts.heliosdb.com/
+helm install heliosdb-proxy-operator ./charts/heliosdb-proxy-operator
 ```
 
 Values YAML maps 1:1 to the `HeliosProxy` spec.
 
 ## Acceptance (T1.1 exit)
 
-- `helm install heliosproxy ./charts/heliosproxy` on fresh minikube
+- `helm install heliosdb-proxy-operator ./charts/heliosdb-proxy-operator` on fresh minikube
   produces a working 3-node routing proxy in < 60 s.
 - `kubectl get heliosproxy analytics -o yaml` shows
   `status.phase = Ready` once node health is green.
@@ -198,8 +309,4 @@ Values YAML maps 1:1 to the `HeliosProxy` spec.
 
 ## Status
 
-This document is the design contract. The operator is maintained
-separately (keeping the Go toolchain out of the Rust build graph) and is
-available on request from [sales@heliosdb.com](mailto:sales@heliosdb.com).
-See the [Kubernetes deployment guide](https://heliosdb.com/docs/proxy/deployment/kubernetes/)
-for deploying HeliosProxy with plain manifests.
+Public Apache-2.0 companion repository: [`HeliosDatabase/HDB-HeliosDB-Proxy-Operator`](https://github.com/HeliosDatabase/HDB-HeliosDB-Proxy-Operator) (kept separate so the Go toolchain stays out of the Rust build graph). Implements the 5-resource CRD control plane (`HeliosProxy`, `PoolProfile`, `RoutingRule`, `AuditPolicy` [Preview / Pending `audit-chain` plugin GA], `TenantQuota`), `proxy.toml` renderer, CRD YAML manifests (`config/crd/bases/`), and Helm chart (`charts/heliosdb-proxy-operator/`) aligned with HeliosProxy `v3.4.0`/`v3.5.0` (`sharding`, `fleet`, `oads`, `auth`, `switchover`, `batch`, `schemaRouting`, `observability`, `multiplex_session_settings`). See the [Kubernetes deployment guide](https://www.heliosdb.com/docs/proxy/deployment/kubernetes/) for deploying HeliosProxy with plain manifests.
