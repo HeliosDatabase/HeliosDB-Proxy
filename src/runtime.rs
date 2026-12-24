@@ -133,8 +133,17 @@ struct WorkerCtx {
     num_workers: usize,
 }
 
+static TPC_WORKERS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
 thread_local! {
     static WORKER_CTX: Cell<Option<WorkerCtx>> = const { Cell::new(None) };
+}
+
+/// Global fast-path flag: `false` in default `work_stealing` mode so hot paths
+/// skip TLS access and worker-shard lookups with a single relaxed load.
+#[inline(always)]
+pub fn tpc_active() -> bool {
+    TPC_WORKERS_ACTIVE.load(Ordering::Relaxed) != 0
 }
 
 /// RAII guard restoring the thread-local worker context on exit.
@@ -146,6 +155,7 @@ impl Drop for WorkerContextGuard {
     fn drop(&mut self) {
         let prev = self.prev;
         WORKER_CTX.with(|cell| cell.set(prev));
+        TPC_WORKERS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -161,25 +171,50 @@ pub fn enter_worker_context(worker_id: usize, num_workers: usize) -> WorkerConte
         cell.set(Some(next));
         prev
     });
+    TPC_WORKERS_ACTIVE.fetch_add(1, Ordering::Release);
     WorkerContextGuard { prev }
+}
+
+#[inline(never)]
+fn worker_id_tls() -> Option<usize> {
+    WORKER_CTX.with(|cell| cell.get().map(|c| c.worker_id))
+}
+
+#[inline(never)]
+fn num_workers_tls() -> usize {
+    WORKER_CTX.with(|cell| cell.get().map_or(1, |c| c.num_workers))
+}
+
+#[inline(never)]
+fn is_tpc_worker_tls() -> bool {
+    WORKER_CTX.with(|cell| cell.get().is_some())
 }
 
 /// Return the zero-based worker ID if running inside a `thread_per_core` worker.
 #[inline]
 pub fn worker_id() -> Option<usize> {
-    WORKER_CTX.with(|cell| cell.get().map(|c| c.worker_id))
+    if !tpc_active() {
+        return None;
+    }
+    worker_id_tls()
 }
 
 /// Return the number of worker threads in the current TPC runtime (1 outside TPC).
 #[inline]
 pub fn num_workers() -> usize {
-    WORKER_CTX.with(|cell| cell.get().map_or(1, |c| c.num_workers))
+    if !tpc_active() {
+        return 1;
+    }
+    num_workers_tls()
 }
 
 /// Return `true` when executing on a `thread_per_core` worker thread.
 #[inline]
 pub fn is_tpc_worker() -> bool {
-    WORKER_CTX.with(|cell| cell.get().is_some())
+    if !tpc_active() {
+        return false;
+    }
+    is_tpc_worker_tls()
 }
 
 /// Resolve effective worker count (`0` means auto-detect allowed CPUs).

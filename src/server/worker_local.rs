@@ -36,8 +36,17 @@ thread_local! {
 }
 
 /// Record `n` incoming client bytes, batching in TLS on `thread_per_core` workers.
-#[inline]
+#[inline(always)]
 pub(crate) fn record_bytes_received(metrics: &ServerMetrics, n: u64) {
+    if crate::runtime::tpc_active() {
+        record_bytes_received_tpc(metrics, n);
+    } else {
+        metrics.bytes_received.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[inline(never)]
+fn record_bytes_received_tpc(metrics: &ServerMetrics, n: u64) {
     if n == 0 {
         return;
     }
@@ -57,8 +66,17 @@ pub(crate) fn record_bytes_received(metrics: &ServerMetrics, n: u64) {
 }
 
 /// Record `n` outgoing client bytes, batching in TLS on `thread_per_core` workers.
-#[inline]
+#[inline(always)]
 pub(crate) fn record_bytes_sent(metrics: &ServerMetrics, n: u64) {
+    if crate::runtime::tpc_active() {
+        record_bytes_sent_tpc(metrics, n);
+    } else {
+        metrics.bytes_sent.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[inline(never)]
+fn record_bytes_sent_tpc(metrics: &ServerMetrics, n: u64) {
     if n == 0 {
         return;
     }
@@ -78,8 +96,17 @@ pub(crate) fn record_bytes_sent(metrics: &ServerMetrics, n: u64) {
 }
 
 /// Record one completed query, flushing batched counters periodically.
-#[inline]
+#[inline(always)]
 pub(crate) fn record_query_completed(metrics: &ServerMetrics) {
+    if crate::runtime::tpc_active() {
+        record_query_completed_tpc(metrics);
+    } else {
+        metrics.queries_processed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline(never)]
+fn record_query_completed_tpc(metrics: &ServerMetrics) {
     if !crate::runtime::is_tpc_worker() {
         metrics.queries_processed.fetch_add(1, Ordering::Relaxed);
         return;

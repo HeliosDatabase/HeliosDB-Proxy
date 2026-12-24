@@ -248,8 +248,6 @@ pub struct DialSpec {
 /// A bounded set of idle, authenticated backend connections, partitioned by
 /// connection identity. Cheap to clone-share behind an `Arc`.
 pub struct BackendIdlePool {
-    /// Per-worker cache-padded idle stacks for `thread_per_core` mode.
-    worker_shards: super::local_pool::WorkerShards,
     /// identity-key -> stack of parked connections (newest last).
     idle: DashMap<String, Vec<Parked>>,
     /// Hard cap on idle connections parked per identity key.
@@ -303,6 +301,11 @@ pub struct BackendIdlePool {
     handed_over: AtomicU64,
     /// The no-credential warning was logged.
     no_credential_warned: std::sync::atomic::AtomicBool,
+    /// Lazily initialized per-worker cache-padded idle stacks for
+    /// `thread_per_core` mode. Kept at the end of the struct so default
+    /// `work_stealing` mode preserves the baseline field layout and pays zero
+    /// shard allocations or locks.
+    worker_shards: std::sync::OnceLock<Box<super::local_pool::WorkerShards>>,
 }
 
 impl BackendIdlePool {
@@ -312,7 +315,6 @@ impl BackendIdlePool {
     /// reusable connection.
     pub fn new(max_idle_per_key: usize, max_total_idle: usize) -> Self {
         Self {
-            worker_shards: super::local_pool::WorkerShards::new(),
             idle: DashMap::new(),
             max_idle_per_key: max_idle_per_key.max(1),
             max_total_idle: max_total_idle.max(1),
@@ -332,6 +334,7 @@ impl BackendIdlePool {
             topup_failures: AtomicU64::new(0),
             handed_over: AtomicU64::new(0),
             no_credential_warned: std::sync::atomic::AtomicBool::new(false),
+            worker_shards: std::sync::OnceLock::new(),
         }
     }
 
@@ -418,6 +421,62 @@ impl BackendIdlePool {
         self.checkout_parked(key, opts, Some(wanted_guc_digest), false)
     }
 
+    #[inline(never)]
+    fn checkout_worker_shard(
+        &self,
+        key: &str,
+        opts: LeaseOptions,
+        wanted_guc_digest: Option<[u8; 32]>,
+        plain_only: bool,
+    ) -> Option<PooledBackendConn> {
+        let worker_id = crate::runtime::worker_id()?;
+        let shards = self.worker_shards.get()?;
+        let conn = shards.pop_for_worker(
+            worker_id,
+            key,
+            wanted_guc_digest,
+            plain_only,
+            opts.max_lifetime,
+            opts.probe,
+            Self::probe_alive,
+            |expired, stale| {
+                self.total_idle.fetch_sub(1, Ordering::Relaxed);
+                if expired {
+                    self.lifetime_expired.fetch_add(1, Ordering::Relaxed);
+                } else if stale {
+                    self.stale_evicted.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        )?;
+        self.total_idle.fetch_sub(1, Ordering::Relaxed);
+        self.reuses.fetch_add(1, Ordering::Relaxed);
+        Some(conn)
+    }
+
+    #[inline(never)]
+    fn checkin_worker_shard(
+        &self,
+        worker_id: usize,
+        key: &str,
+        conn: PooledBackendConn,
+        max_idle: usize,
+    ) -> bool {
+        let shards = self
+            .worker_shards
+            .get_or_init(|| Box::new(super::local_pool::WorkerShards::new()));
+        let local_cap = max_idle
+            .max(1)
+            .div_ceil(crate::runtime::num_workers().max(1))
+            .max(1);
+        if !shards.push_for_worker(worker_id, key, conn, local_cap) {
+            self.total_idle.fetch_sub(1, Ordering::Relaxed);
+            self.over_capacity.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.parked.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     fn checkout_parked(
         &self,
         key: &str,
@@ -425,26 +484,9 @@ impl BackendIdlePool {
         wanted_guc_digest: Option<[u8; 32]>,
         plain_only: bool,
     ) -> Option<PooledBackendConn> {
-        if let Some(worker_id) = crate::runtime::worker_id() {
-            if let Some(conn) = self.worker_shards.pop_for_worker(
-                worker_id,
-                key,
-                wanted_guc_digest,
-                plain_only,
-                opts.max_lifetime,
-                opts.probe,
-                Self::probe_alive,
-                |expired, stale| {
-                    self.total_idle.fetch_sub(1, Ordering::Relaxed);
-                    if expired {
-                        self.lifetime_expired.fetch_add(1, Ordering::Relaxed);
-                    } else if stale {
-                        self.stale_evicted.fetch_add(1, Ordering::Relaxed);
-                    }
-                },
-            ) {
-                self.total_idle.fetch_sub(1, Ordering::Relaxed);
-                self.reuses.fetch_add(1, Ordering::Relaxed);
+        if crate::runtime::tpc_active() {
+            if let Some(conn) = self.checkout_worker_shard(key, opts, wanted_guc_digest, plain_only)
+            {
                 return Some(conn);
             }
         }
@@ -582,21 +624,10 @@ impl BackendIdlePool {
             self.over_capacity.fetch_add(1, Ordering::Relaxed);
             return false; // `conn` dropped here → socket closed.
         }
-        if let Some(worker_id) = crate::runtime::worker_id() {
-            let local_cap = max_idle
-                .max(1)
-                .div_ceil(crate::runtime::num_workers().max(1))
-                .max(1);
-            if !self
-                .worker_shards
-                .push_for_worker(worker_id, key, conn, local_cap)
-            {
-                self.total_idle.fetch_sub(1, Ordering::Relaxed);
-                self.over_capacity.fetch_add(1, Ordering::Relaxed);
-                return false;
+        if crate::runtime::tpc_active() {
+            if let Some(worker_id) = crate::runtime::worker_id() {
+                return self.checkin_worker_shard(worker_id, key, conn, max_idle);
             }
-            self.parked.fetch_add(1, Ordering::Relaxed);
-            return true;
         }
         let mut entry = self.idle.entry(key.to_string()).or_default();
         if entry.len() >= max_idle.max(1) {
@@ -624,9 +655,11 @@ impl BackendIdlePool {
         let Some(worker_id) = crate::runtime::worker_id() else {
             return (0, 0);
         };
+        let Some(shards) = self.worker_shards.get() else {
+            return (0, 0);
+        };
         let (idle_closed, expired) =
-            self.worker_shards
-                .reap_for_worker(worker_id, idle_ttl, max_lifetime, keep_newest);
+            shards.reap_for_worker(worker_id, idle_ttl, max_lifetime, keep_newest);
         let total = idle_closed + expired;
         if total > 0 {
             self.total_idle.fetch_sub(total, Ordering::Relaxed);
@@ -647,7 +680,10 @@ impl BackendIdlePool {
         let Some(worker_id) = crate::runtime::worker_id() else {
             return 0;
         };
-        let closed = self.worker_shards.drain_for_worker(worker_id);
+        let Some(shards) = self.worker_shards.get() else {
+            return 0;
+        };
+        let closed = shards.drain_for_worker(worker_id);
         if closed > 0 {
             self.total_idle.fetch_sub(closed, Ordering::Relaxed);
         }
@@ -743,7 +779,11 @@ impl BackendIdlePool {
 
     /// Idle connections parked under `key`.
     pub fn idle_count_for(&self, key: &str) -> usize {
-        self.idle.get(key).map_or(0, |e| e.len()) + self.worker_shards.count_for_key(key)
+        self.idle.get(key).map_or(0, |e| e.len())
+            + self
+                .worker_shards
+                .get()
+                .map_or(0, |shards| shards.count_for_key(key))
     }
 
     /// Idle connections parked for `node`, any identity (O(keys)).
@@ -754,7 +794,10 @@ impl BackendIdlePool {
             .filter(|e| e.key().starts_with(&prefix))
             .map(|e| e.value().len())
             .sum::<usize>()
-            + self.worker_shards.count_where(|k| k.starts_with(&prefix))
+            + self
+                .worker_shards
+                .get()
+                .map_or(0, |shards| shards.count_where(|k| k.starts_with(&prefix)))
     }
 
     /// Global ceiling on parked idle connections.
@@ -886,11 +929,13 @@ impl BackendIdlePool {
             self.capacity_evictions.fetch_add(1, Ordering::Relaxed);
             return true;
         }
-        let start = crate::runtime::worker_id().unwrap_or(0);
-        if self.worker_shards.evict_one_where(start, matches) {
-            self.total_idle.fetch_sub(1, Ordering::Relaxed);
-            self.capacity_evictions.fetch_add(1, Ordering::Relaxed);
-            return true;
+        if let Some(shards) = self.worker_shards.get() {
+            let start = crate::runtime::worker_id().unwrap_or(0);
+            if shards.evict_one_where(start, matches) {
+                self.total_idle.fetch_sub(1, Ordering::Relaxed);
+                self.capacity_evictions.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
         }
         false
     }
@@ -911,12 +956,12 @@ impl BackendIdlePool {
         if closed > 0 {
             self.total_idle.fetch_sub(closed, Ordering::Relaxed);
         }
-        let shard_closed = self
-            .worker_shards
-            .evict_all_where(|key| key.starts_with(&prefix));
-        if shard_closed > 0 {
-            self.total_idle.fetch_sub(shard_closed, Ordering::Relaxed);
-            closed += shard_closed;
+        if let Some(shards) = self.worker_shards.get() {
+            let shard_closed = shards.evict_all_where(|key| key.starts_with(&prefix));
+            if shard_closed > 0 {
+                self.total_idle.fetch_sub(shard_closed, Ordering::Relaxed);
+                closed += shard_closed;
+            }
         }
         closed
     }
