@@ -514,6 +514,24 @@ impl WasmPluginRuntime {
         // Record invocation
         plugin.record_invocation();
 
+        // Fail fast before instantiating WASM if the serialized input cannot
+        // fit within the plugin's linear-memory ceiling or ABI i32 length.
+        let in_len = i32::try_from(args.len()).map_err(|_| {
+            PluginError::MemoryExceeded(format!(
+                "plugin {} input exceeds ABI i32 limit ({} bytes)",
+                plugin.metadata.name,
+                args.len()
+            ))
+        })?;
+        if args.len() > plugin.metadata.max_memory {
+            return Err(PluginError::MemoryExceeded(format!(
+                "plugin {} input ({} bytes) exceeds memory limit ({} bytes)",
+                plugin.metadata.name,
+                args.len(),
+                plugin.metadata.max_memory
+            )));
+        }
+
         // Fresh per-call store; not Sync, so we never share across calls.
         // The data carries the plugin's identity + a clone of the shared
         // KV backend so host imports can route to the right namespace.
@@ -576,11 +594,16 @@ impl WasmPluginRuntime {
 
         // Allocate input slot inside the plugin's address space and
         // copy `args` in.
-        let in_len = args.len() as i32;
         let in_ptr = alloc
             .call(&mut store, in_len)
             .map_err(|e| PluginError::ExecutionError(format!("alloc({}): {}", in_len, e)))?;
         if in_len > 0 {
+            if in_ptr <= 0 {
+                return Err(PluginError::ExecutionError(format!(
+                    "alloc({}) returned invalid pointer {}",
+                    in_len, in_ptr
+                )));
+            }
             write_memory(&memory, &mut store, in_ptr, args)?;
         }
 
@@ -595,6 +618,12 @@ impl WasmPluginRuntime {
                 })?;
                 let out_ptr = (packed >> 32) as i32;
                 let out_len = (packed & 0xFFFF_FFFF) as i32;
+                if out_len < 0 || (out_len > 0 && out_ptr < 0) {
+                    return Err(PluginError::ExecutionError(format!(
+                        "hook {} returned invalid slice ({}, {})",
+                        export_name, out_ptr, out_len
+                    )));
+                }
                 if out_len > 0 {
                     let bytes = read_memory(&memory, &store, out_ptr, out_len)?;
                     // Free the plugin-allocated output slot.
