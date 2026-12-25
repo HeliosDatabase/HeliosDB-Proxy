@@ -1,7 +1,8 @@
 //! Open Agent Data Standards (OADS) hooks.
 //!
 //! Strictly additive, default-off (`#[cfg(feature = "oads")]`), `#![forbid(unsafe_code)]`,
-//! and zero-external-dependency seam layer allowing standalone OADS binaries
+//! and no-extra-dependency seam layer (built over existing crate dependencies)
+//! allowing standalone OADS binaries
 //! (such as `spectx-proxy` and `trusttags-proxy`) and future Wave 2/3 modules
 //! to attach to HeliosProxy's PostgreSQL Simple/Extended wire paths, outbound
 //! `DataRow` stream, startup auth, HTTP `/sql` gateway, MCP server, traffic
@@ -26,7 +27,7 @@ pub use wire::{
     OadsColumnDef, OadsColumnMeta, OadsRefusal, OadsSyntheticResult,
 };
 
-/// Boxed `Send` future returned by async OADS hook methods (zero external crate deps).
+/// Boxed `Send` future returned by async OADS hook methods (no extra crate deps).
 pub type OadsFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Extract referenced relation names from SQL using HeliosProxy's quote-aware scanner.

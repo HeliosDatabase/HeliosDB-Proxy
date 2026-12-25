@@ -129,6 +129,10 @@ fn parse_json_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, OadsH
 }
 
 /// Build the canonical `GET /v1/oads/standards` catalog JSON payload.
+///
+/// `standards` lists the 20 OADS catalog identifiers; `proxy_seams` lists the
+/// 9 built-in engines wired by [`OadsConformanceBundle`] (`AgentWasm` and
+/// `MeshSync` are external hook traits, not built-in engines).
 pub fn standards_catalog_json() -> Value {
     json!({
         "spec_version": "0.1",
@@ -2267,5 +2271,20 @@ mod tests {
             .approve_cutover(uuid::Uuid::new_v4(), "a", "b", 10)
             .unwrap_err();
         assert_eq!(err.sqlstate, "SH001");
+    }
+
+    #[test]
+    fn standards_catalog_distinguishes_20_ids_from_9_builtin_engines() {
+        assert_eq!(ALL_OADS_STANDARDS.len(), 20);
+        assert_eq!(PROXY_OADS_STANDARDS.len(), 9);
+        let payload = standards_catalog_json();
+        assert_eq!(payload["standards"].as_array().unwrap().len(), 20);
+        assert_eq!(payload["proxy_seams"].as_array().unwrap().len(), 9);
+        for id in PROXY_OADS_STANDARDS {
+            assert!(
+                ALL_OADS_STANDARDS.contains(id),
+                "proxy seam {id} missing from catalog"
+            );
+        }
     }
 }
