@@ -1,0 +1,12 @@
+--- a/src/server/tr.rs
++++ b/src/server/tr.rs
+@@ -4073,7 +4073,8 @@
+         let mf = state.limits.max_backend_frame_bytes;
+         let ob = state.limits.tr_max_observation_bytes;
+         let total = entries.len();
+-        for (i, st) in entries.iter().enumerate() {
++        let kept = total.saturating_sub(1).max(1);
++        for (i, st) in entries.iter().enumerate().take(kept) {
+             // The first entry is the request that opened the transaction.
+             let expected = st.result_checksum.map(|want| {
+                 let observation = if i == 0 {

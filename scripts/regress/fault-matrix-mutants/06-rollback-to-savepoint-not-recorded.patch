@@ -1,0 +1,15 @@
+--- a/src/server/tr.rs
++++ b/src/server/tr.rs
+@@ -3131,8 +3131,10 @@
+                 ts.replay_bytes = 0;
+                 break 'record;
+             }
+-            ts.statements.push(logged);
+-            ts.replay_bytes += entry_bytes;
++            if !crate::protocol::starts_with_ci(sql, "ROLLBACK TO") {
++                ts.statements.push(logged);
++                ts.replay_bytes += entry_bytes;
++            }
+         }
+         session.tenant_replay_settle(&ts);
+     }

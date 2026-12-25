@@ -1,0 +1,11 @@
+--- a/src/server/tr.rs
++++ b/src/server/tr.rs
+@@ -621,7 +621,7 @@
+         progress: ResponseProgress,
+         prior_flush: bool,
+     ) -> TrAction {
+-        if prior_flush || progress.raw || progress.terminal {
++        if prior_flush || progress.raw {
+             return TrAction::CloseIncompleteResponse;
+         }
+         if progress.bytes > 0

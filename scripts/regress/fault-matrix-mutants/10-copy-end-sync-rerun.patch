@@ -1,0 +1,11 @@
+--- a/src/server/tr.rs
++++ b/src/server/tr.rs
+@@ -4389,7 +4389,7 @@
+         // never re-run alone on a replacement connection (whose bare
+         // ReadyForQuery would tell the client its COPY completed).
+         let copy_open = tr.ext_copy_end.is_some();
+-        let kind = if copy_open && kind != StmtKind::Commit {
++        let kind = if copy_open && kind == StmtKind::Commit {
+             StmtKind::Write
+         } else {
+             kind

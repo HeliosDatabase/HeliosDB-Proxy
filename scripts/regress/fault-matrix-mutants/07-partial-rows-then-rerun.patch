@@ -1,0 +1,11 @@
+--- a/src/server/tr.rs
++++ b/src/server/tr.rs
+@@ -624,7 +624,7 @@
+         if prior_flush || progress.raw || progress.terminal {
+             return TrAction::CloseIncompleteResponse;
+         }
+-        if progress.bytes > 0
++        if progress.bytes == u64::MAX
+             && matches!(action, TrAction::Reexecute | TrAction::ReplayThenReexecute)
+         {
+             return TrAction::ErrorAndContinue("08007");

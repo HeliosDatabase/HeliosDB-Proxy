@@ -1,0 +1,11 @@
+--- a/src/server/tr.rs
++++ b/src/server/tr.rs
+@@ -4874,7 +4874,7 @@
+         Self::note_ready_for_query(session, if in_tx { b'E' } else { b'I' }, true);
+         Self::journal_discard(session, if in_tx { b'E' } else { b'I' });
+         if in_tx {
+-            tr.tx_aborted = true;
++            tr.tx_aborted = false;
+         }
+     }
+ }

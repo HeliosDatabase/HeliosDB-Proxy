@@ -1,0 +1,11 @@
+--- a/src/server/tr.rs
++++ b/src/server/tr.rs
+@@ -103,7 +103,7 @@
+         node: &str,
+         failure: &ResponseFailure,
+     ) {
+-        Self::set(slot, node, FaultPhase::OutcomeUnknown, &failure.error);
++        Self::set(slot, node, FaultPhase::NotDelivered, &failure.error);
+         if let Some(fault) = slot {
+             fault.progress = failure.progress;
+         }

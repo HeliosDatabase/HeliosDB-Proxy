@@ -1,0 +1,11 @@
+# patch	case that must catch it	violation it must report
+01-autocommit-write-rerun	auto-insert/applied:INSERT@1/crash/0	double-write
+02-commit-replayed	tx-insert/applied:COMMIT@1/crash/0	double-write
+03-lost-answer-taken-for-not-delivered	auto-insert/applied:INSERT@1/crash/2	double-write
+04-aborted-transaction-forgotten	tx-insert/recv:Q:INSERT@1/crash/2	wrong-status
+05-replay-drops-last-statement	tx-insert/recv:Q:INSERT@2/crash/0	lost-ack
+06-rollback-to-savepoint-not-recorded	savepoint/recv:Q:INSERT@3/crash/0	ghost-write
+07-partial-rows-then-rerun	read-only/sent:D:SELECT@1/crash/0	wrong-rows
+08-error-after-completion	auto-insert/sent:C:INSERT@1/crash/0	error-after-completion
+09-drain-ignores-transaction	tx-insert/sent:Z:INSERT@1/term/0	drain-broke-session
+10-copy-end-sync-rerun	copy-in-ext/recv:S@2/crash/0	missing-completion

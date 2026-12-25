@@ -1,0 +1,11 @@
+--- a/src/server/tr.rs
++++ b/src/server/tr.rs
+@@ -588,7 +588,7 @@
+                 }
+                 if !in_tx {
+                     // Autocommit: a write may have been applied — never redo it.
+-                    return if idempotent {
++                    return if idempotent || kind == StmtKind::Write {
+                         Reexecute
+                     } else {
+                         ErrorAndContinue("08007")

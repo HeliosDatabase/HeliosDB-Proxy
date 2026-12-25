@@ -1,0 +1,13 @@
+--- a/src/server/client.rs
++++ b/src/server/client.rs
+@@ -3068,9 +3068,7 @@
+                 && !tr.ext_dispatched
+                 && tr.ext_copy_end.is_none()
+                 && !tr.tx_aborted
+-                && !session.copy_in_progress.load(Ordering::Relaxed)
+-                && !session.in_transaction.load(Ordering::Relaxed)
+-                && session.last_rfq_status.load(Ordering::Relaxed) == b'I';
++                && !session.copy_in_progress.load(Ordering::Relaxed);
+             if drain_safe && state.draining.load(Ordering::Relaxed) {
+                 Self::terminate_for_shutdown(stream, state, session).await;
+                 break;

@@ -1,0 +1,11 @@
+--- a/src/server/tr.rs
++++ b/src/server/tr.rs
+@@ -597,7 +597,7 @@
+                 // Inside an explicit transaction the old copy died UNCOMMITTED,
+                 // so nothing was applied — unless the in-flight statement was
+                 // the COMMIT itself, which may have landed.
+-                if kind == StmtKind::Commit {
++                if kind == StmtKind::Commit && !can_replay {
+                     return ErrorAndContinue("08007");
+                 }
+                 if can_replay {
