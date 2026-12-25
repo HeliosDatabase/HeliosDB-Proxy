@@ -591,6 +591,7 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         draining: std::sync::atomic::AtomicBool::new(false),
         health: ArcSwap::from_pointee(HashMap::new()),
         health_write: parking_lot::Mutex::new(()),
+        any_node_unhealthy: std::sync::atomic::AtomicBool::new(false),
         live_config: ArcSwap::from_pointee(ProxyConfig::default()),
         metrics: ServerMetrics::default(),
         cancel_map: Arc::new(DashMap::new()),

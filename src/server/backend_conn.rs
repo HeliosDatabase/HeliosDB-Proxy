@@ -579,23 +579,34 @@ impl ProxyServer {
                 .is_some_and(|bc| bc.gucs_synced.is_some_and(|e| e != reads.guc_epoch))
     }
 
-    /// Under an authoritative topology, the session's home connection is
-    /// still open but its node is no longer the write leader (a switchover
-    /// left the old primary running). Carrying on would move the session to
-    /// a fresh connection without its settings, or run the rest of an open
-    /// transaction outside it. Returns that node: the caller treats it like a
-    /// home lost while idle, so transaction replay re-homes the session
-    /// (restoring its settings, or refusing when they are unknown).
+    /// Whether the session's open home connection must be re-homed before the
+    /// next request: under an authoritative topology, its node is no longer
+    /// the write leader (a switchover left the old primary running); under any
+    /// non-sharded topology, its node has been marked unhealthy (so
+    /// `choose_target_node` would otherwise switch away silently without
+    /// entering `tr_handle_fault`, splitting an open transaction onto another
+    /// node). Returns that node so the caller treats it like a home lost while
+    /// idle and replays or refuses cleanly.
     pub(super) fn home_moved(
         conns: &ConnMap,
         home: Option<&str>,
         state: &ServerState,
         config: &ProxyConfig,
     ) -> Option<String> {
-        if !state.authoritative_topology {
+        if state.sharding.is_some() {
+            return None;
+        }
+        let unhealthy = state.any_node_unhealthy.load(Ordering::Acquire);
+        if !state.authoritative_topology && !unhealthy {
             return None;
         }
         let home = home.filter(|h| conns.contains_key(*h))?;
+        if unhealthy && state.health.load().get(home).is_some_and(|h| !h.healthy) {
+            return Some(home.to_string());
+        }
+        if !state.authoritative_topology {
+            return None;
+        }
         if config.is_multi_writer() {
             return (!ProxyServer::is_write_target(state, config, home)).then(|| home.to_string());
         }

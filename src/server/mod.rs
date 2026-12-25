@@ -519,6 +519,10 @@ struct ServerState {
     /// reconcile) holds this across its load → clone → mutate → store so the
     /// non-atomic read-modify-write cannot lose updates under concurrency.
     health_write: parking_lot::Mutex<()>,
+    /// True when any node in `health` has `healthy == false`. Maintained in
+    /// `publish_routing` so `home_moved` skips the `ArcSwap` map lookup on the
+    /// common all-healthy fast path.
+    any_node_unhealthy: std::sync::atomic::AtomicBool,
     /// Live, reloadable proxy configuration (Batch H). The accept loop snapshots
     /// this per new connection and the health checker reads it each tick, so a
     /// SIGHUP that swaps it takes effect for new connections and node health
@@ -1746,6 +1750,7 @@ impl ProxyServer {
             &config.limits.latency_buckets_ms,
         );
         let upgrade_switchover_gate = switchover.gate.clone();
+        let any_node_unhealthy = health.values().any(|h| !h.healthy);
         let state = Arc::new(ServerState {
             limits: resolved_limits,
             client_slots,
@@ -1753,6 +1758,7 @@ impl ProxyServer {
             draining: std::sync::atomic::AtomicBool::new(false),
             health: ArcSwap::from_pointee(health),
             health_write: parking_lot::Mutex::new(()),
+            any_node_unhealthy: std::sync::atomic::AtomicBool::new(any_node_unhealthy),
             live_config: ArcSwap::from_pointee(config.clone()),
             metrics: server_metrics,
             cancel_map: Arc::new(DashMap::new()),

@@ -78,6 +78,10 @@ impl ProxyServer {
         let outcome = state
             .routing
             .publish_outcome(|| Self::take_routing_snapshot(state, std::time::Instant::now()));
+        let any_unhealthy = state.health.load().values().any(|h| !h.healthy);
+        state
+            .any_node_unhealthy
+            .store(any_unhealthy, Ordering::Release);
         let snapshot = state.routing.load();
         if let Some(lsn) = snapshot.primary_lsn {
             state.latest_primary_lsn.fetch_max(lsn, Ordering::AcqRel);

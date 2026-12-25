@@ -4669,6 +4669,85 @@ async fn a_home_that_lost_the_leadership_is_reported_moved() {
     );
 }
 
+/// Regression for fault_matrix `savepoint/sent:Z:BEGIN@1/crash/1`: under a
+/// static topology, once health marks the session's home node unhealthy,
+/// `home_moved` must report it moved so `rehome_if_moved` sets `tr.lost_backend`
+/// instead of letting `choose_target_node` silently switch an open transaction
+/// onto another primary.
+#[tokio::test]
+async fn static_unhealthy_home_is_reported_moved() {
+    let mut config = ProxyConfig::default();
+    config.add_node("pg-a:5432", "primary").unwrap();
+    config.add_node("pg-b:5432", "primary").unwrap();
+    let server = ProxyServer::new(config.clone()).unwrap();
+    let state = &server.state;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let mut conns: ConnMap = ConnMap::default();
+    conns.insert(
+        "pg-a:5432".to_string(),
+        BackendConn::new(TcpStream::connect(&addr).await.unwrap()),
+    );
+
+    assert_eq!(
+        ProxyServer::home_moved(&conns, Some("pg-a:5432"), state, &config),
+        None
+    );
+
+    let mut next = (*state.health.load_full()).clone();
+    next.get_mut("pg-a:5432").unwrap().healthy = false;
+    state.health.store(Arc::new(next));
+    ProxyServer::publish_routing(state);
+
+    assert_eq!(
+        ProxyServer::home_moved(&conns, Some("pg-a:5432"), state, &config).as_deref(),
+        Some("pg-a:5432")
+    );
+    assert_eq!(
+        ProxyServer::home_moved(&ConnMap::default(), Some("pg-a:5432"), state, &config),
+        None
+    );
+    assert_eq!(ProxyServer::home_moved(&conns, None, state, &config), None);
+}
+
+/// With `[sharding]` active, each node owns distinct shard slots so
+/// `choose_target_node` pins open transactions to their shard; `home_moved`
+/// must never report a shard moved even when health marks it unhealthy.
+#[tokio::test]
+async fn sharded_unhealthy_home_is_not_reported_moved() {
+    let mut config = ProxyConfig::default();
+    config.add_node("127.0.0.1:5431", "primary").unwrap();
+    config.sharding = crate::config::ShardingConfig {
+        enabled: true,
+        shards: vec![crate::config::ShardGroupConfig {
+            id: "s0".into(),
+            primary: "127.0.0.1:5431".into(),
+            slot_ranges: vec![(0, 16383)],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let server = ProxyServer::new(config.clone()).unwrap();
+    let state = &server.state;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let mut conns: ConnMap = ConnMap::default();
+    conns.insert(
+        "127.0.0.1:5431".to_string(),
+        BackendConn::new(TcpStream::connect(&addr).await.unwrap()),
+    );
+
+    let mut next = (*state.health.load_full()).clone();
+    next.get_mut("127.0.0.1:5431").unwrap().healthy = false;
+    state.health.store(Arc::new(next));
+    ProxyServer::publish_routing(state);
+
+    assert_eq!(
+        ProxyServer::home_moved(&conns, Some("127.0.0.1:5431"), state, &config),
+        None
+    );
+}
+
 /// The write path must re-route a session whose current node is the
 /// configured primary once the provider has demoted it, and must not route
 /// writes anywhere while the provider has no valid leader.
