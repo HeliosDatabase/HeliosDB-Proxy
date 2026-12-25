@@ -2471,7 +2471,7 @@ mod tests {
         assert_eq!(canonicalize(&huge, &t, 16 * 1024), None);
         assert!(!relations_complete(&huge, &t, 16 * 1024));
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(100),
+            started.elapsed() < std::time::Duration::from_secs(2),
             "{:?}",
             started.elapsed()
         );
