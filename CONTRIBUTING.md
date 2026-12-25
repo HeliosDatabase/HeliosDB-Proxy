@@ -181,15 +181,23 @@ scripts/perf-gate-userpath.sh <base-binary> <candidate-binary> <label>
 ```
 
 It drives live pgbench traffic through both binaries (base vs candidate, 3
-interleaved passes) and fails if committed-write TPS or p99 regresses beyond
-budget — the class of regression Criterion's one-task-per-lock microbenchmarks
-(`scripts/bench-gate.sh`) cannot see, because they never contend the same lock
-across concurrent tasks. It needs a live PostgreSQL backend and Docker for the
-pgbench client image, and, per `CLAUDE.md`'s Resource Constraints, explicit
-owner approval for each run. Criterion still gates every change for
-microbenchmark regressions; this gate is in addition to it, not instead of it.
-pgbench runs the simple query protocol by default; for a change to the
-extended-protocol path, also run it with `PGBENCH_PROTOCOL=prepared` (or
+interleaved passes by default; `ORDER=alternate` with an even `PASSES` for
+release gates) and gates on `scripts/regress/compare-usertp.py`. Exit `1` means
+a proxy-mode cell — reads included — regressed beyond `BUDGET_PCT` (default
+`3%`) in median TPS or p99, or the candidate collapsed or had failed
+transactions; exit `2` means `INVALID` (never a pass: missing/malformed pass,
+collapsed base pass, reused label, or mismatched worker thread counts,
+protocols, or backends). Use `GATE_SCOPE=committed_write` only to compare with
+pre-3.6.0 records. Set `BK=nano` with `NANO_BACKEND_*` or
+`REGRESS_BACKEND=host:port:user:password:db` to measure against HeliosDB-Nano.
+Run `scripts/perf-gate-selfcheck.sh <binary> <label>` once per backend before a
+cycle's first gate (identical binaries within `2%`; a `5%` planted stall must
+fail on reads and writes). It needs a live PostgreSQL or Nano backend and
+Docker for the pgbench client image, and, per `CLAUDE.md`'s Resource
+Constraints, explicit owner approval for each run. Criterion still gates every
+change for microbenchmark regressions; this gate is in addition to it, not
+instead of it. pgbench runs the simple query protocol by default; for a change
+to the extended-protocol path, also run it with `PGBENCH_PROTOCOL=prepared` (or
 `extended`) under its own label.
 
 1. Move `## [Unreleased]` in `CHANGELOG.md` to the new version and date; bump

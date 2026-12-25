@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **User-path performance gate (`scripts/perf-gate-userpath.sh`, `scripts/regress/compare-usertp.py`).** Gates read cells as well as committed-write cells (exit `1` on regression/collapse/failed txns, exit `2` for `INVALID` runs such as reused labels or thread/protocol/backend mismatches; `GATE_SCOPE=committed_write` keeps the pre-3.6.0 rule for comparisons), records full run metadata in `<label>-compare-summary.json`, adds HeliosDB-Nano backend support (`BK=nano` / `REGRESS_BACKEND`), and adds `scripts/perf-gate-selfcheck.sh` to verify noise bounds and a `5%` planted slowdown (`scripts/regress/slow-process.py`).
+
 ## [3.5.0] - 2026-12-25
 
 Adds an opt-in runtime with one worker thread per CPU, request tracing for the HTTP SQL, GraphQL and MCP gateways, and container images for arm64. Fixes defects of 3.4.0 that could stall large results over TLS, end client sessions, take a healthy primary out of service or, with transaction or statement pooling, give a client a connection opened with another client's `search_path`. The new runtime and tracing are off by default, and configuration files written for 3.4 load unchanged. Notes: [docs/releases/3.5.0.md](docs/releases/3.5.0.md).

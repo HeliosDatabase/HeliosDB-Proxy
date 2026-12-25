@@ -86,13 +86,27 @@ with this file, `Cargo.toml`, or `.github/workflows/ci.yml`, those win.
    `scripts/perf-gate-userpath.sh <base-binary> <candidate-binary> <label>`. It wraps
    `scripts/regress/bench-usertp.sh` for 3 interleaved base/candidate passes
    (`CLIENTS="16 64" DUR=12 PGOPTIONS="-c synchronous_commit=off" MODES="session transaction"`)
-   and gates on `scripts/regress/compare-usertp.py`, which exits 1 if any proxy-mode
-   `committed_write` cell regresses beyond a 3% budget (`BUDGET_PCT`) in TPS or p99 (medians
-   over passes). `ORDER=alternate` with an even `PASSES` runs the candidate first in every
-   other pass, so neither arm always measures on the backend state the other just left
-   (the default `fixed` runs the base first in every pass). Like every Docker/pgbench harness here it needs a live PostgreSQL backend
-   and explicit owner approval per run (see Resource Constraints) — record that approval in
-   the GATE-RECORD.
+   and gates on `scripts/regress/compare-usertp.py`. **Exit 1**: a proxy-mode cell, reads
+   included, is more than `BUDGET_PCT` (default 3) worse in TPS or p99 (medians over passes),
+   or the candidate collapsed or had failed transactions in a pass. **Exit 2 = INVALID, never
+   a pass**: a pass or cell is missing or malformed, a base pass collapsed, the label was used
+   before, or the arms ran with different worker thread counts (`ALLOW_THREAD_MISMATCH=1` when
+   that is the point of the run), protocols or backends. `GATE_SCOPE=committed_write` is the
+   rule used until 3.5.0 (only `committed_write` cells decide); use it to compare with older
+   records. `BK=nano` with `NANO_BACKEND_*` or `REGRESS_BACKEND=host:port:user:password:db`
+   measures against HeliosDB-Nano instead of PostgreSQL 18.4. `BASE_`/`CAND_EXTRA_TOML` and
+   `BASE_`/`CAND_TOKIO_WORKER_THREADS` give the arms different settings.
+   `<label>-compare-summary.json` is the record: binaries (sha256, version), both
+   configurations, threads and runtime variables of each arm, CPUs, load average around each
+   pass, backend version. `ORDER=alternate` with an even `PASSES` runs the candidate first in
+   every other pass, so neither arm always measures on the backend state the other just left
+   (the default `fixed` runs the base first in every pass).
+   `scripts/perf-gate-selfcheck.sh <binary> <label>` shows whether the gate can judge on this
+   host and backend: identical binaries must stay within 2% in every cell, and a candidate held
+   still for 5% of the time must fail on reads and on writes. Run it once per backend before a
+   cycle's first gate and after a change of host or harness. Like every Docker/pgbench harness
+   here both need a live PostgreSQL or Nano backend and explicit owner approval per run (see
+   Resource Constraints) — record that approval in the GATE-RECORD.
 4. **Lint gates** (exact CI commands):
    - `cargo fmt --check`
    - `cargo clippy --features all-features -- -D warnings` (CI also runs the matrix: default,
