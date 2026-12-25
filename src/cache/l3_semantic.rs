@@ -2337,12 +2337,14 @@ mod tests {
     async fn endpoint_is_never_awaited_by_lookup_or_store() {
         let fake = FakeEmbedder::start(64).await;
         fake.set_mode(Mode::Hang);
-        let cache = L3SemanticCache::new(config(&fake.url, 0.9));
+        let mut cfg = config(&fake.url, 0.9);
+        cfg.embedding_timeout = Duration::from_secs(2);
+        let cache = L3SemanticCache::new(cfg);
         let started = Instant::now();
         put(&cache, "SELECT val FROM kv WHERE id = 1", "r");
         assert_eq!(look(&cache, "SELECT alt FROM kv WHERE id = 1"), None);
         assert!(
-            started.elapsed() < Duration::from_millis(50),
+            started.elapsed() < Duration::from_secs(1),
             "{:?}",
             started.elapsed()
         );

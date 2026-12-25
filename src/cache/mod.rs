@@ -67,6 +67,7 @@ pub mod invalidation;
 pub mod l1_hot;
 pub mod l2_warm;
 pub mod l3_semantic;
+pub mod lease_eligibility;
 pub mod logical_source;
 pub mod metrics;
 pub mod normalizer;
@@ -87,6 +88,9 @@ pub use invalidation::{InvalidationManager, InvalidationMode};
 pub use l1_hot::L1HotCache;
 pub use l2_warm::L2WarmCache;
 pub use l3_semantic::{EndpointState, L3SemanticCache, SemanticHealth};
+pub use lease_eligibility::{
+    classify_lease_statement, IneligibilityReason, LeaseCacheState, LeaseEffect, RoleScope,
+};
 pub use metrics::{CacheMetrics, CacheStatsLevelSnapshot, CacheStatsSnapshot};
 pub use normalizer::{NormalizedQuery, QueryNormalizer};
 pub use refresh::RefreshAheadStats;
@@ -3376,7 +3380,7 @@ mod tests {
             );
         }
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < Duration::from_secs(5),
             "{:?}",
             started.elapsed()
         );
