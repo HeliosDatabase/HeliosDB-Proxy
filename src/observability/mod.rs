@@ -18,14 +18,121 @@ pub mod layer;
 pub mod otlp;
 pub mod traceparent;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use parking_lot::RwLock;
 
 use crate::config::ObservabilityConfig;
-use layer::{RequestSpan, Tracer};
+use layer::{ClientSpan, RequestSpan, Tracer};
 use otlp::OtlpExporter;
+
+/// Maximum distinct node or shard labels tracked before folding into `"_other"`.
+const MAX_TIMING_LABELS: usize = 256;
+
+/// Overflow bucket label used once `MAX_TIMING_LABELS` distinct labels exist.
+const OTHER_TIMING_LABEL: &str = "_other";
+
+/// Per-node or per-shard statement timing counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StatementTiming {
+    pub count: u64,
+    pub errors: u64,
+    pub duration_micros_total: u64,
+}
+
+/// Bounded-cardinality registry of per-node and per-shard statement timings.
+#[derive(Debug, Default)]
+pub struct TimingRegistry {
+    nodes: RwLock<BTreeMap<String, StatementTiming>>,
+    shards: RwLock<BTreeMap<String, StatementTiming>>,
+}
+
+impl TimingRegistry {
+    /// Create an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn record_into(
+        map: &RwLock<BTreeMap<String, StatementTiming>>,
+        label: &str,
+        duration: Duration,
+        is_error: bool,
+    ) {
+        if label.is_empty() {
+            return;
+        }
+        let micros = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        // Fast path: existing label updates under write lock without cloning `label`.
+        let mut guard = map.write();
+        if let Some(entry) = guard.get_mut(label) {
+            entry.count = entry.count.saturating_add(1);
+            entry.duration_micros_total = entry.duration_micros_total.saturating_add(micros);
+            if is_error {
+                entry.errors = entry.errors.saturating_add(1);
+            }
+            return;
+        }
+        let key = if guard.len() >= MAX_TIMING_LABELS {
+            OTHER_TIMING_LABEL.to_string()
+        } else {
+            label.to_string()
+        };
+        let entry = guard.entry(key).or_default();
+        entry.count = entry.count.saturating_add(1);
+        entry.duration_micros_total = entry.duration_micros_total.saturating_add(micros);
+        if is_error {
+            entry.errors = entry.errors.saturating_add(1);
+        }
+    }
+
+    /// Record one statement timing against a backend node label.
+    pub fn record_node(&self, node: &str, duration: Duration, is_error: bool) {
+        Self::record_into(&self.nodes, node, duration, is_error);
+    }
+
+    /// Record one statement timing against a shard label.
+    pub fn record_shard(&self, shard: &str, duration: Duration, is_error: bool) {
+        Self::record_into(&self.shards, shard, duration, is_error);
+    }
+
+    /// Snapshot per-node and per-shard timings.
+    pub fn snapshot(&self) -> (BTreeMap<String, StatementTiming>, BTreeMap<String, StatementTiming>) {
+        (self.nodes.read().clone(), self.shards.read().clone())
+    }
+}
 
 /// The process-wide tracer, set at startup when tracing is enabled.
 static TRACER: OnceLock<Tracer> = OnceLock::new();
+
+/// Lazily initialized per-node/per-shard timing registry.
+static TIMINGS: OnceLock<TimingRegistry> = OnceLock::new();
+
+/// Record statement timing for `node` (allocates nothing once the label is known).
+#[inline]
+pub fn record_node_timing(node: &str, duration: Duration, is_error: bool) {
+    TIMINGS
+        .get_or_init(TimingRegistry::new)
+        .record_node(node, duration, is_error);
+}
+
+/// Record statement timing for `shard` (allocates nothing once the label is known).
+#[inline]
+pub fn record_shard_timing(shard: &str, duration: Duration, is_error: bool) {
+    TIMINGS
+        .get_or_init(TimingRegistry::new)
+        .record_shard(shard, duration, is_error);
+}
+
+/// Snapshot current per-node and per-shard statement timings.
+pub fn timing_snapshot() -> (BTreeMap<String, StatementTiming>, BTreeMap<String, StatementTiming>) {
+    TIMINGS
+        .get()
+        .map(TimingRegistry::snapshot)
+        .unwrap_or_default()
+}
 
 /// Snapshot exposed on `GET /metrics` and `/metrics/prometheus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -98,6 +205,26 @@ pub fn request_span(name: &'static str, headers: &[String]) -> Option<RequestSpa
     TRACER.get().map(|t| t.request_span(name, headers))
 }
 
+/// Start a PG-wire client span for a statement routed to `node` (and optional
+/// `shard`). Zero-allocation `None` fast-path when tracing is off.
+#[inline]
+pub fn pg_client_span(
+    operation: &'static str,
+    sql: &str,
+    node: &str,
+    shard: Option<&str>,
+) -> Option<ClientSpan> {
+    #[cfg(test)]
+    if let Some(span) = TEST_TRACER
+        .with_borrow(|t| t.as_ref().map(|t| t.pg_client_span(operation, sql, node, shard)))
+    {
+        return Some(span);
+    }
+    TRACER
+        .get()
+        .map(|t| t.pg_client_span(operation, sql, node, shard))
+}
+
 /// Snapshot current observability runtime counters.
 pub fn metrics_snapshot() -> ObservabilityStats {
     let tracer = TRACER.get();
@@ -140,6 +267,62 @@ pub fn write_prometheus(out: &mut String) {
         s.export_failures,
         s.queued_spans
     );
+    let (nodes, shards) = timing_snapshot();
+    if !nodes.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP heliosdb_proxy_node_statements_total Total statements timed per backend node\n\
+             # TYPE heliosdb_proxy_node_statements_total counter\n\
+             # HELP heliosdb_proxy_node_statement_duration_micros_total Total statement duration in microseconds per backend node\n\
+             # TYPE heliosdb_proxy_node_statement_duration_micros_total counter\n\
+             # HELP heliosdb_proxy_node_statement_errors_total Total failed statements timed per backend node\n\
+             # TYPE heliosdb_proxy_node_statement_errors_total counter"
+        );
+        for (node, t) in &nodes {
+            let escaped = escape_prom_label(node);
+            let _ = writeln!(
+                out,
+                "heliosdb_proxy_node_statements_total{{node=\"{escaped}\"}} {}\n\
+                 heliosdb_proxy_node_statement_duration_micros_total{{node=\"{escaped}\"}} {}\n\
+                 heliosdb_proxy_node_statement_errors_total{{node=\"{escaped}\"}} {}",
+                t.count, t.duration_micros_total, t.errors
+            );
+        }
+    }
+    if !shards.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP heliosdb_proxy_shard_statements_total Total statements timed per shard\n\
+             # TYPE heliosdb_proxy_shard_statements_total counter\n\
+             # HELP heliosdb_proxy_shard_statement_duration_micros_total Total statement duration in microseconds per shard\n\
+             # TYPE heliosdb_proxy_shard_statement_duration_micros_total counter\n\
+             # HELP heliosdb_proxy_shard_statement_errors_total Total failed statements timed per shard\n\
+             # TYPE heliosdb_proxy_shard_statement_errors_total counter"
+        );
+        for (shard, t) in &shards {
+            let escaped = escape_prom_label(shard);
+            let _ = writeln!(
+                out,
+                "heliosdb_proxy_shard_statements_total{{shard=\"{escaped}\"}} {}\n\
+                 heliosdb_proxy_shard_statement_duration_micros_total{{shard=\"{escaped}\"}} {}\n\
+                 heliosdb_proxy_shard_statement_errors_total{{shard=\"{escaped}\"}} {}",
+                t.count, t.duration_micros_total, t.errors
+            );
+        }
+    }
+}
+
+fn escape_prom_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// A tracer for the gateways that run on this test's thread. Its spans stay in
@@ -173,6 +356,17 @@ impl TestTracing {
     /// A span of this tracer.
     pub(crate) fn span(&self, headers: &[String]) -> RequestSpan {
         request_span("http_gateway.sql", headers).expect("tracing is on")
+    }
+
+    /// A PG-wire client span of this tracer.
+    pub(crate) fn pg_span(
+        &self,
+        operation: &'static str,
+        sql: &str,
+        node: &str,
+        shard: Option<&str>,
+    ) -> ClientSpan {
+        pg_client_span(operation, sql, node, shard).expect("tracing is on")
     }
 
     /// Take the spans recorded so far.
@@ -242,12 +436,32 @@ mod tests {
     fn disabled_by_default_has_clean_stats() {
         assert!(!metrics_snapshot().enabled);
         assert!(request_span("http_gateway.sql", &[]).is_none());
+        assert!(pg_client_span("pg.query", "SELECT 1", "127.0.0.1:5432", None).is_none());
         let mut out = String::new();
         write_prometheus(&mut out);
         assert!(out.contains("heliosdb_proxy_otlp_exported_spans_total"));
         assert!(out.contains("heliosdb_proxy_otlp_dropped_spans_total"));
         assert!(out.contains("heliosdb_proxy_otlp_export_failures_total"));
         assert!(out.contains("heliosdb_proxy_otlp_queued_spans"));
+    }
+
+    #[test]
+    fn timing_registry_tracks_per_node_shard_and_bounds_cardinality() {
+        let reg = TimingRegistry::new();
+        reg.record_node("n1:5432", Duration::from_micros(120), false);
+        reg.record_node("n1:5432", Duration::from_micros(80), true);
+        reg.record_shard("s0", Duration::from_micros(45), false);
+        for i in 0..(MAX_TIMING_LABELS + 10) {
+            reg.record_node(&format!("ephemeral-{i}:5432"), Duration::from_micros(1), false);
+        }
+        let (nodes, shards) = reg.snapshot();
+        assert_eq!(nodes["n1:5432"].count, 2);
+        assert_eq!(nodes["n1:5432"].errors, 1);
+        assert_eq!(nodes["n1:5432"].duration_micros_total, 200);
+        assert_eq!(shards["s0"].count, 1);
+        assert_eq!(shards["s0"].duration_micros_total, 45);
+        assert_eq!(nodes.len(), MAX_TIMING_LABELS + 1);
+        assert_eq!(nodes[OTHER_TIMING_LABEL].count, 11);
     }
 
     #[test]
