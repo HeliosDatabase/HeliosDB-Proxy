@@ -1,6 +1,6 @@
 {
   "projectTitle": "HeliosProxy",
-  "description": "Apache-2.0 Rust PostgreSQL wire proxy with failover-safe Transaction Replay, 0-RTT RLS GUC pooling, exact WAL LSN causal read-your-writes, extension-free 1-hop sharding, catalog-verified caching, zero-trust auth, and Neon-compatible HTTP /sql, GraphQL, and governed MCP gateways.",
+  "description": "Apache-2.0 Rust PostgreSQL wire proxy with failover-safe Transaction Replay, RLS GUC pooling, exact WAL LSN causal read-your-writes, extension-free 1-hop sharding, catalog-verified caching, zero-trust auth, and Neon-style HTTP /sql, GraphQL, and governed MCP gateways.",
   "folders": [
     "docs",
     "config",

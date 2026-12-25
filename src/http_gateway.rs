@@ -12,6 +12,7 @@
 //! A WebSocket session/transaction mode is the planned follow-on; this is the
 //! one-shot HTTP path the serverless driver uses for non-transactional queries.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,11 +29,64 @@ use crate::gateway_policy::{GatewayPolicy, GatewayTenant, RequestIdentity, Share
 use crate::gateway_pool::{statement_is_session_neutral, SharedBackendPool};
 use crate::{ProxyError, Result};
 
-/// Why a `/sql` statement produced no result: a result past a result cap
-/// (HTTP 413) or any other failure (HTTP 400).
-enum SqlError {
-    TooLarge(String),
-    Failed(String),
+/// Why a `/sql` statement produced no result.
+struct SqlError {
+    /// 413 for a result past a result cap, 400 for any other failure.
+    status: u16,
+    message: String,
+    /// What failed, for the trace span: `message` can quote the statement.
+    #[cfg(feature = "observability")]
+    kind: &'static str,
+    #[cfg(feature = "observability")]
+    sqlstate: Option<String>,
+}
+
+impl SqlError {
+    fn new(status: u16, message: String, kind: &'static str, sqlstate: Option<String>) -> Self {
+        #[cfg(not(feature = "observability"))]
+        let _ = (kind, sqlstate);
+        Self {
+            status,
+            message,
+            #[cfg(feature = "observability")]
+            kind,
+            #[cfg(feature = "observability")]
+            sqlstate,
+        }
+    }
+}
+
+/// The write half of a gateway connection, with the trace span of the request
+/// that is answered on it.
+pub(crate) struct ResponseWriter<W> {
+    /// Declared before `inner`, so that the span has ended when the client
+    /// sees the connection close. `None` while tracing is off.
+    #[cfg(feature = "observability")]
+    pub(crate) span: Option<crate::observability::layer::RequestSpan>,
+    inner: W,
+}
+
+impl<W> ResponseWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            #[cfg(feature = "observability")]
+            span: None,
+            inner,
+        }
+    }
+
+    /// The stream to write a response with this status to, and its header
+    /// lines `extra`, completed by the span's `traceparent`.
+    pub(crate) fn answer<'h>(&mut self, status: u16, extra: &'h str) -> (&mut W, Cow<'h, str>) {
+        #[cfg(feature = "observability")]
+        let extra = match &mut self.span {
+            Some(span) => span.answer(status, extra),
+            None => Cow::Borrowed(extra),
+        };
+        #[cfg(not(feature = "observability"))]
+        let (_, extra) = (status, Cow::Borrowed(extra));
+        (&mut self.inner, extra)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -248,6 +302,7 @@ impl HttpGateway {
         let cfg = Arc::new(self.config);
         let pool = self.pool.clone();
         let policy = self.policy.clone();
+        let accept_errors = crate::accept::AcceptErrors::new("HTTP gateway");
         loop {
             let accepted = tokio::select! {
                 biased;
@@ -260,7 +315,7 @@ impl HttpGateway {
             let (stream, peer) = match accepted {
                 Ok(x) => x,
                 Err(e) => {
-                    tracing::warn!("HTTP gateway accept error: {}", e);
+                    accept_errors.settle(&e).await;
                     continue;
                 }
             };
@@ -293,7 +348,8 @@ impl HttpGateway {
         use crate::http_util;
         let client_stream =
             http_util::accept_gateway_stream(stream, cfg.use_proxy_tls, &policy).await?;
-        let (reader, mut writer) = tokio::io::split(client_stream);
+        let (reader, writer) = tokio::io::split(client_stream);
+        let mut writer = ResponseWriter::new(writer);
         let mut reader = BufReader::new(reader);
 
         // Bounded request read: overall deadline + header count/byte caps.
@@ -308,6 +364,11 @@ impl HttpGateway {
         // Liveness probe.
         if method == "GET" && (path == "/health" || path == "/") {
             return Self::respond(&mut writer, 200, &json!({"status":"ok"})).await;
+        }
+        // A port probe connects and sends nothing.
+        #[cfg(feature = "observability")]
+        if !method.is_empty() {
+            writer.span = crate::observability::request_span("http_gateway.sql", &head.headers);
         }
         let (effective_user, backend_auth, tenant) = if cfg.use_proxy_auth {
             match policy
@@ -358,6 +419,10 @@ impl HttpGateway {
             };
             (cfg.backend_user.clone(), None, tenant)
         };
+        #[cfg(feature = "observability")]
+        if let Some(span) = &mut writer.span {
+            span.set_attribute("user", &effective_user);
+        }
         if let Err(denied) = policy.check_hba(
             cfg.enforce_hba,
             Some(peer.ip()),
@@ -419,6 +484,11 @@ impl HttpGateway {
                         .handle_http_custom_route(&ctx, method, path, &body_buf)
                         .await
                     {
+                        // Not a statement, and its `traceparent` is its own.
+                        #[cfg(feature = "observability")]
+                        if let Some(span) = writer.span.take() {
+                            span.discard();
+                        }
                         let mut extra = String::new();
                         for (k, v) in resp.extra_headers {
                             let sk = k.replace(['\r', '\n', ':'], "");
@@ -474,6 +544,10 @@ impl HttpGateway {
             .trim();
         if sql.is_empty() {
             return Self::respond(&mut writer, 400, &json!({"error":"missing 'query'"})).await;
+        }
+        #[cfg(feature = "observability")]
+        if let Some(span) = &mut writer.span {
+            span.join_sql_comment(sql);
         }
         let params = parse_params(req.get("params"));
 
@@ -559,6 +633,11 @@ impl HttpGateway {
                 if let Some((k, v)) = line.split_once(':') {
                     inbound.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
                 }
+            }
+            // Its receipts belong to the trace that the response names.
+            #[cfg(feature = "observability")]
+            if let Some(traceparent) = writer.span.as_ref().and_then(|s| s.traceparent()) {
+                inbound.insert("traceparent".to_string(), traceparent);
             }
             let sid = inbound
                 .get("x-oads-session")
@@ -673,12 +752,8 @@ impl HttpGateway {
             .unwrap_or(&[]);
         #[cfg(feature = "oads")]
         let oads_started = std::time::Instant::now();
-        #[cfg(feature = "observability")]
-        let trace_pair =
-            crate::observability::prepare_gateway_trace(&head.headers, Some(effective_sql));
-        #[cfg(feature = "observability")]
-        let response_traceparent = trace_pair.as_ref().map(|(_, out)| out.clone());
-        let sql_fut = Self::run_sql(
+
+        let (result, outcome) = Self::run_sql(
             &cfg,
             &pool,
             &policy,
@@ -697,30 +772,18 @@ impl HttpGateway {
                 oads_tables: oads_tables_ref,
             },
             &sql_cache,
-        );
+        )
+        .await;
         #[cfg(feature = "observability")]
-        let (result, outcome) = {
-            use tracing::Instrument as _;
-            if let Some((ref inbound_tp, _)) = trace_pair {
-                let span = tracing::info_span!(
-                    "http_gateway.sql",
-                    traceparent = %inbound_tp,
-                    user = %effective_user,
-                );
-                sql_fut.instrument(span).await
-            } else {
-                sql_fut.await
-            }
-        };
-        #[cfg(not(feature = "observability"))]
-        let (result, outcome) = sql_fut.await;
+        if let (Some(span), Err(e)) = (&mut writer.span, &result) {
+            span.fail(match &e.sqlstate {
+                Some(code) => format!("{} {code}", e.kind),
+                None => e.kind.to_string(),
+            });
+        }
         #[cfg(feature = "oads")]
         if let (Some(reg), Some(ctx)) = (policy.oads_registry(), oads_ctx.as_ref()) {
-            let status_code = match &result {
-                Ok(_) => 200,
-                Err(SqlError::TooLarge(_)) => 413,
-                Err(SqlError::Failed(_)) => 400,
-            };
+            let status_code = result.as_ref().map_or_else(|e| e.status, |_| 200);
             if let Some((exec, tables)) = oads_exec_and_tables {
                 let rows = result
                     .as_ref()
@@ -742,9 +805,7 @@ impl HttpGateway {
                     rows,
                     elapsed_us: oads_started.elapsed().as_micros() as u64,
                     lsn: 0,
-                    error: result.as_ref().err().map(|e| match e {
-                        SqlError::TooLarge(m) | SqlError::Failed(m) => m.clone(),
-                    }),
+                    error: result.as_ref().err().map(|e| e.message.clone()),
                 };
                 for (k, v) in reg.finish_query_pipeline(ctx, exec, &oads_outcome).await {
                     oads_extra_headers.push_str(&format!("{k}: {v}\r\n"));
@@ -754,44 +815,19 @@ impl HttpGateway {
                 oads_extra_headers.push_str(&format!("{k}: {v}\r\n"));
             }
         }
-        let cache_header = outcome
+        let mut extra = outcome
             .map(|o| format!("X-Helios-Cache: {}\r\n", o.as_str()))
             .unwrap_or_default();
+        #[cfg(feature = "oads")]
+        extra.push_str(&oads_extra_headers);
         match result {
             Ok(body) => {
-                let mut extra = cache_header;
-                #[cfg(feature = "oads")]
-                extra.push_str(&oads_extra_headers);
-                #[cfg(feature = "observability")]
-                extra.push_str(&crate::observability::traceparent_response_header(
-                    response_traceparent.as_deref(),
-                ));
                 extra.push_str(&policy.commit_lsn_extra_header());
                 Self::respond_with_extra_headers(&mut writer, 200, &body, &extra).await
             }
-            Err(SqlError::TooLarge(msg)) => {
-                #[allow(unused_mut)]
-                let mut extra = cache_header;
-                #[cfg(feature = "oads")]
-                extra.push_str(&oads_extra_headers);
-                #[cfg(feature = "observability")]
-                extra.push_str(&crate::observability::traceparent_response_header(
-                    response_traceparent.as_deref(),
-                ));
-                Self::respond_with_extra_headers(&mut writer, 413, &json!({ "error": msg }), &extra)
-                    .await
-            }
-            Err(SqlError::Failed(e)) => {
-                #[allow(unused_mut)]
-                let mut extra = cache_header;
-                #[cfg(feature = "oads")]
-                extra.push_str(&oads_extra_headers);
-                #[cfg(feature = "observability")]
-                extra.push_str(&crate::observability::traceparent_response_header(
-                    response_traceparent.as_deref(),
-                ));
-                Self::respond_with_extra_headers(&mut writer, 400, &json!({ "error": e }), &extra)
-                    .await
+            Err(e) => {
+                let body = json!({ "error": e.message });
+                Self::respond_with_extra_headers(&mut writer, e.status, &body, &extra).await
             }
         }
     }
@@ -839,7 +875,8 @@ impl HttpGateway {
                 };
                 #[cfg(not(feature = "query-cache"))]
                 let outcome = None;
-                return (Err(SqlError::Failed(denied.to_string())), outcome);
+                let refused = SqlError::new(400, denied.to_string(), "statement refused", None);
+                return (Err(refused), outcome);
             }
         };
         let sql = filtered.as_ref();
@@ -872,9 +909,12 @@ impl HttpGateway {
                     match gw_cache.lookup(sql, &key).await {
                         crate::gateway_cache::GatewayLookup::Hit { data, .. } => {
                             let body = serde_json::from_slice(&data).map_err(|error| {
-                                SqlError::Failed(format!(
-                                    "cached HTTP result is invalid JSON: {error}"
-                                ))
+                                SqlError::new(
+                                    400,
+                                    format!("cached HTTP result is invalid JSON: {error}"),
+                                    "invalid cached result",
+                                    None,
+                                )
                             });
                             return (body, Some(crate::gateway_cache::CacheOutcome::Hit));
                         }
@@ -924,8 +964,9 @@ impl HttpGateway {
                     let _ = &mut t;
                 }
                 policy.record(&node, false, &e.to_string());
+                let message = format!("backend connect: {}", e);
                 return (
-                    Err(SqlError::Failed(format!("backend connect: {}", e))),
+                    Err(SqlError::new(400, message, "backend connect failed", None)),
                     cache_outcome,
                 );
             }
@@ -989,15 +1030,14 @@ impl HttpGateway {
                     crate::gateway_policy::note_result_refused(
                         crate::gateway_policy::ResultGateway::Http,
                     );
+                    let message = crate::gateway_policy::result_cap_message(
+                        "http_gateway",
+                        bounded.truncation,
+                        cfg.max_result_rows,
+                        cfg.max_result_bytes,
+                    );
                     return (
-                        Err(SqlError::TooLarge(
-                            crate::gateway_policy::result_cap_message(
-                                "http_gateway",
-                                bounded.truncation,
-                                cfg.max_result_rows,
-                                cfg.max_result_bytes,
-                            ),
-                        )),
+                        Err(SqlError::new(413, message, "result too large", None)),
                         cache_outcome,
                     );
                 }
@@ -1106,7 +1146,10 @@ impl HttpGateway {
                     policy.record(&node, true, sqlstate.as_deref().unwrap_or(""));
                 }
                 if let Some(started) = started {
-                    let err_text = sqlstate.unwrap_or_else(|| e.to_string());
+                    let err_text = match &sqlstate {
+                        Some(code) => Cow::Borrowed(code.as_str()),
+                        None => Cow::Owned(e.to_string()),
+                    };
                     policy.record_analytics(crate::gateway_policy::GatewayAnalyticsSample {
                         sql,
                         node: &node,
@@ -1119,13 +1162,16 @@ impl HttpGateway {
                     });
                 }
                 pool.discard(client);
-                (Err(SqlError::Failed(format!("{}", e))), cache_outcome)
+                (
+                    Err(SqlError::new(400, e.to_string(), "backend error", sqlstate)),
+                    cache_outcome,
+                )
             }
         }
     }
 
     async fn respond<W: tokio::io::AsyncWrite + Unpin>(
-        writer: &mut W,
+        writer: &mut ResponseWriter<W>,
         status: u16,
         body: &Value,
     ) -> Result<()> {
@@ -1135,7 +1181,9 @@ impl HttpGateway {
     /// Admission-cap rejection (H-06 `max_concurrent_requests`): 503 +
     /// `Retry-After`, telling the client this is transient load-shedding,
     /// not a permanent error.
-    async fn respond_busy<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W) -> Result<()> {
+    async fn respond_busy<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut ResponseWriter<W>,
+    ) -> Result<()> {
         let body = json!({"error":"too many concurrent /sql requests"});
         let retry_after = format!(
             "Retry-After: {}\r\n",
@@ -1145,11 +1193,12 @@ impl HttpGateway {
     }
 
     async fn respond_with_extra_headers<W: tokio::io::AsyncWrite + Unpin>(
-        writer: &mut W,
+        writer: &mut ResponseWriter<W>,
         status: u16,
         body: &Value,
         extra_headers: &str,
     ) -> Result<()> {
+        let (writer, extra_headers) = writer.answer(status, extra_headers);
         let payload = serde_json::to_vec(body).unwrap_or_default();
         let status_text = crate::http_util::reason_phrase(status);
         let head = format!(
@@ -1716,6 +1765,25 @@ mod tests {
 
     /// One `/sql` request through `handle` against `port`, sharing `pool`.
     async fn post_sql_to(cfg: HttpGatewayConfig, pool: SharedBackendPool, sql: &str) -> String {
+        exchange(cfg, pool, Arc::default(), &post_sql("", sql)).await
+    }
+
+    /// A `/sql` request with the header lines `headers`.
+    fn post_sql(headers: &str, sql: &str) -> String {
+        let body = format!(r#"{{"query":"{sql}"}}"#);
+        format!(
+            "POST /sql HTTP/1.1\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// The response of `handle` to one HTTP request.
+    async fn exchange(
+        cfg: HttpGatewayConfig,
+        pool: SharedBackendPool,
+        policy: SharedGatewayPolicy,
+        request: &str,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(addr).await.unwrap();
@@ -1726,16 +1794,11 @@ mod tests {
             Arc::new(cfg),
             pool,
             Arc::new(tokio::sync::Semaphore::new(4)),
-            Arc::new(GatewayPolicy::default()),
+            policy,
             HttpSqlCache::default(),
         ));
-        let body = format!(r#"{{"query":"{sql}"}}"#);
-        let req = format!(
-            "POST /sql HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
-        client.write_all(req.as_bytes()).await.unwrap();
-        client.write_all(body.as_bytes()).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
         let mut buf = Vec::new();
         client.read_to_end(&mut buf).await.unwrap();
         task.await.unwrap().unwrap();
@@ -1871,5 +1934,187 @@ mod tests {
         drain2.close();
         gw1.await.unwrap().unwrap();
         gw2.await.unwrap().unwrap();
+    }
+
+    /// `[observability]`: the trace span of a `/sql` request.
+    #[cfg(feature = "observability")]
+    mod spans {
+        use super::*;
+        use crate::observability::otlp::{AttributeValue, StatusCode};
+        use crate::observability::traceparent::TraceContext;
+        use crate::observability::TestTracing;
+
+        /// The caller's trace context, without its flags.
+        const CALLER: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7";
+
+        async fn send(port: u16, policy: GatewayPolicy, request: &str) -> String {
+            let cfg = HttpGatewayConfig {
+                backend_port: port,
+                max_result_rows: 3,
+                ..HttpGatewayConfig::default()
+            };
+            let pool = Arc::new(crate::gateway_pool::BackendClientPool::new(0));
+            exchange(cfg, pool, Arc::new(policy), request).await
+        }
+
+        /// The one `traceparent` of a response.
+        fn sent_context(response: &str) -> TraceContext {
+            let sent: Vec<&str> = response
+                .lines()
+                .filter_map(|line| line.split_once(": "))
+                .filter(|(name, _)| name.eq_ignore_ascii_case("traceparent"))
+                .map(|(_, value)| value)
+                .collect();
+            assert_eq!(sent.len(), 1, "{response}");
+            TraceContext::parse(sent[0]).unwrap()
+        }
+
+        /// `sample_ratio` decides for a request without an inbound context, the
+        /// caller for one with it (as a header, or else as a comment). The
+        /// response names the span, whatever the log level.
+        #[tokio::test]
+        async fn a_request_has_one_span_and_the_response_names_it() {
+            let quiet = tracing_subscriber::fmt().with_env_filter("off").finish();
+            let _log = tracing::subscriber::set_default(quiet);
+            let caller = TraceContext::parse(&format!("{CALLER}-01")).unwrap();
+            let header = |flags: &str| format!("traceparent: {CALLER}-{flags}\r\n");
+            let comment = format!("select 1 /*traceparent={CALLER}-01*/");
+            let fake = crate::gateway_fake_pg::spawn(1, 4).await;
+            for (ratio, headers, sql, joined, exported) in [
+                (1.0, String::new(), "select 1", false, true),
+                (0.0, String::new(), "select 1", false, false),
+                (0.0, header("01"), "select 1", true, true),
+                (1.0, header("00"), "select 1", true, false),
+                (0.0, String::new(), comment.as_str(), true, true),
+                (1.0, header("00"), comment.as_str(), true, false),
+            ] {
+                let traces = TestTracing::start(ratio, true);
+                let policy = GatewayPolicy::default();
+                let response = send(fake.port, policy, &post_sql(&headers, sql)).await;
+                assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+                let sent = sent_context(&response);
+                assert_eq!(sent.trace_id == caller.trace_id, joined, "{response}");
+                assert_eq!(sent.is_sampled(), exported, "{response}");
+
+                let spans = traces.spans();
+                assert_eq!(spans.len(), usize::from(exported), "{spans:?}");
+                for span in &spans {
+                    assert_eq!(span.name, "http_gateway.sql");
+                    assert_eq!(span.trace_id, sent.trace_id);
+                    assert_eq!(span.span_id, sent.parent_id);
+                    assert_eq!(span.parent_span_id, joined.then_some(caller.parent_id));
+                    assert_eq!(span.status_code, StatusCode::Unset);
+                    let status = AttributeValue::Int(200);
+                    assert_eq!(span.attributes[0].0, "user");
+                    assert_eq!(
+                        span.attributes[1],
+                        ("http.response.status_code".to_string(), status)
+                    );
+                }
+            }
+
+            // A port probe is not a request.
+            let traces = TestTracing::start(1.0, true);
+            send(fake.port, GatewayPolicy::default(), "").await;
+            assert!(traces.spans().is_empty());
+        }
+
+        /// `propagate_traceparent = false`: the span is a root whatever the
+        /// caller sends, and the response has no `traceparent`.
+        #[tokio::test]
+        async fn a_request_has_a_span_without_propagation() {
+            let fake = crate::gateway_fake_pg::spawn(1, 4).await;
+            let traces = TestTracing::start(1.0, false);
+            let request = post_sql(
+                &format!("traceparent: {CALLER}-00\r\n"),
+                &format!("select 1 /*traceparent={CALLER}-00*/"),
+            );
+            let response = send(fake.port, GatewayPolicy::default(), &request).await;
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            assert!(!response.contains("traceparent"), "{response}");
+            let spans = traces.spans();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].parent_span_id, None);
+        }
+
+        /// A statement without a result fails its span, in words that quote
+        /// neither the statement nor the backend.
+        #[tokio::test]
+        async fn a_failed_statement_fails_the_span_without_quoting_it() {
+            // Refuses a statement with an error message that quotes it.
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let refusing = backend.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut sock, _) = backend.accept().await.unwrap();
+                let len = sock.read_u32().await.unwrap() as usize;
+                sock.read_exact(&mut vec![0u8; len - 4]).await.unwrap();
+                let ready = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
+                sock.write_all(ready).await.unwrap();
+                assert_eq!(sock.read_u8().await.unwrap(), b'Q');
+                let len = sock.read_u32().await.unwrap() as usize;
+                sock.read_exact(&mut vec![0u8; len - 4]).await.unwrap();
+                let fields = b"SERROR\0C42P01\0Mno relation \"hunter2\"\0\0";
+                let mut reply = vec![b'E', 0, 0, 0, fields.len() as u8 + 4];
+                reply.extend_from_slice(fields);
+                reply.extend_from_slice(b"Z\0\0\0\x05I");
+                sock.write_all(&reply).await.unwrap();
+                let _ = sock.read_u8().await;
+            });
+            // Bound, so nobody else gets the port, but not listening.
+            let closed = tokio::net::TcpSocket::new_v4().unwrap();
+            closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let unreachable = closed.local_addr().unwrap().port();
+            let five_rows = crate::gateway_fake_pg::spawn(5, 4).await;
+
+            for (port, status, message) in [
+                (refusing, 400, "backend error 42P01"),
+                (unreachable, 400, "backend connect failed"),
+                (five_rows.port, 413, "result too large"),
+            ] {
+                let traces = TestTracing::start(1.0, true);
+                let request = post_sql("", "select 'hunter2'");
+                let response = send(port, GatewayPolicy::default(), &request).await;
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {status} ")),
+                    "{response}"
+                );
+                let spans = traces.spans();
+                assert_eq!(spans.len(), 1);
+                assert_eq!(spans[0].status_code, StatusCode::Error);
+                assert_eq!(spans[0].status_message.as_deref(), Some(message));
+                assert!(!format!("{spans:?}").contains("hunter2"), "{spans:?}");
+            }
+        }
+
+        /// The CausalTrace hook of OADS adds a `traceparent` too. The response
+        /// has one, the span's, and the hook's receipt is in the same trace.
+        /// The hook's own route is not a statement and has no span.
+        #[cfg(feature = "oads")]
+        #[tokio::test]
+        async fn oads_adds_no_second_traceparent() {
+            let fake = crate::gateway_fake_pg::spawn(1, 4).await;
+            let registry = crate::oads::OadsRegistry::builder()
+                .with_builtin_conformance_bundle("secret")
+                .build();
+            let policy = || GatewayPolicy::default().with_oads_registry(Some(registry.clone()));
+            let traces = TestTracing::start(1.0, true);
+            let response = send(fake.port, policy(), &post_sql("", "select 1")).await;
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            let sent = sent_context(&response);
+            let trace_id = crate::observability::traceparent::encode_hex(&sent.trace_id);
+            assert!(
+                response.contains(&format!("X-Causal-Trace-Id: {trace_id}\r\n")),
+                "{response}"
+            );
+            let spans = traces.spans();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].span_id, sent.parent_id);
+
+            let list = "GET /v1/causaltrace/spans HTTP/1.1\r\n\r\n";
+            let response = send(fake.port, policy(), list).await;
+            assert!(response.contains(&trace_id), "{response}");
+            assert!(!response.contains("traceparent: "), "{response}");
+            assert!(traces.spans().is_empty());
+        }
     }
 }

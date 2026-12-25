@@ -4,7 +4,7 @@
 //! fronting PostgreSQL `14–18`, Amazon RDS/Aurora, Patroni, HeliosDB-Nano `v5.x`,
 //! and 13 PG-wire backends with zero application changes:
 //!
-//! - **Pooling & `0-RTT` RLS Multiplexing (`[pool_mode]`)**: Session, transaction,
+//! - **Pooling & RLS Multiplexing (`[pool_mode]`)**: Session, transaction,
 //!   and statement pooling with tracked named/unnamed prepared statements and
 //!   SHA-256 `guc_digest` multiplexing for `SET ROLE` / `SET app.tenant_id`.
 //! - **Failover-Safe Verified Transaction Replay (`tr_mode`, `[switchover]`)**:
@@ -16,7 +16,7 @@
 //!   tokens across PG wire, HTTP `/sql`, GraphQL, MCP, and `[fleet]` proxies.
 //! - **Coordinator-Free 1-Hop Sharding (`[sharding]`)**: `16,384`-slot
 //!   `hdb_slot_v1` / `pg_hash` / list / range / schema / tenant routing, Extended
-//!   Protocol (`-M prepared`) `SHARD REFERENCE` fan-out, streaming `COPY` splits,
+//!   Protocol (`-M prepared`) `SHARD REFERENCE` fan-out, `COPY` splits,
 //!   durable `fsync` 2PC / `auto_1pc_nano`, `SET helios.tenant` read+write pinning,
 //!   and per-shard standby read offload.
 //! - **Catalog-Verified Caching & Zero-Trust Auth**: `SHOW ALL` + `pg_depend` /
@@ -25,20 +25,33 @@
 //! - **Serverless HTTP, GraphQL & Governed MCP (`[http_gateway]`, `[mcp]`)**:
 //!   `@neondatabase/serverless`-compatible `POST /sql`, introspected GraphQL, and a
 //!   13-tool contract-governed MCP server with ephemeral PG/Nano branch sandboxes.
+//! - **Opt-In Runtime & Gateway Tracing (`[runtime]`, `[observability]`)**: one
+//!   worker thread per CPU with `[runtime] mode = "thread_per_core"` (the default
+//!   stays `work_stealing`) and, with the `observability` feature, one OTLP/HTTP
+//!   span per request to the HTTP `/sql`, GraphQL and MCP gateways.
+//!   PostgreSQL-wire statements are not traced.
 //!
-//! # Verification & Production Hardening (`v3.4.0`)
+//! # Library Modules
 //!
-//! - **Crate-wide `#![forbid(unsafe_code)]`**, `turmoil` DST + `proptest`
-//!   differential fuzz suites, and opt-in zero-dep `--features oads` Phases
-//!   A/B/C seams and built-in conformance engines (`11/11` live `oads-tck`).
-//! - **3,537 Rust tests** (`3,419` unit, `107` integration/DST/fuzz/E2E/WASM,
-//!   and `11` binary) and **124/124** live multi-engine matrix checks across
-//!   **13** PG-wire targets.
-//! - **HA chaos lab (`docs/ha-lab-results.md`):** `2,452 / 2,454` transfers
-//!   committed under `SIGKILL` primary promotion and `2,367 / 2,371` under
-//!   unfenced old-primary return — `0` lost, `0` phantom, `0` unknown, and `0`
-//!   split-brain writes acknowledged.
-//! - **Durability-parity & sharded drills (`docs/benchmarks/summary.json`):**
+//! The proxy daemon does not use `failover_controller`, the `CursorRestore` type
+//! of `cursor_restore`, or `pipeline`; they are for programs that embed this
+//! crate. `pipeline` is deprecated and will be removed in 4.0.
+//!
+//! # Tests & Measurements
+//!
+//! - **Tests of `3.5.0`:** `3,761` Rust tests passed (`3,639`
+//!   in `src/`, `20` in the binaries, `101` in `tests/`,
+//!   `1` documentation test), among them `turmoil` deterministic
+//!   simulation and `proptest` differential fuzz suites. The crate enforces
+//!   `#![forbid(unsafe_code)]`.
+//! - **Runs with earlier versions, not repeated for `3.5.0`:** `124/124` live
+//!   multi-engine matrix checks across 13 PG-wire targets, recorded for `3.3.2`.
+//! - **HA chaos lab (`docs/ha-lab-results.md`), 13 October 2026, pre-release
+//!   build of `2.1.0`:** `2,452 / 2,454` transfers committed under `SIGKILL`
+//!   primary promotion and `2,367 / 2,371` under unfenced old-primary return —
+//!   `0` lost, `0` phantom, `0` unknown, and `0` split-brain writes acknowledged.
+//! - **Durability-parity & sharded drills with `3.3.1` and HeliosDB-Nano `5.0.0`
+//!   (`docs/benchmarks/summary.json`):**
 //!   `9,240.15 TPS` 1-hop `-M prepared` on 3 Nano shards (`0` failed),
 //!   `100.0%` (`35,295 / 35,295`) physical standby read offload, and `1.31x–1.90x`
 //!   Option A `fsync` parity TPS vs. PG 18.4 HA and Citus 13 across 27 runs.
@@ -55,7 +68,7 @@
 //! heliosdb-proxy check --strict -c proxy.toml
 //! ```
 //!
-//! # Valid `proxy.toml` Example (`v3.4.0` — Top-Level Keys, No `[proxy]` Table)
+//! # Valid `proxy.toml` Example (`v3.5.0` — Top-Level Keys, No `[proxy]` Table)
 //!
 //! ```toml
 //! listen_address = "127.0.0.1:6432"
@@ -88,6 +101,7 @@
 #![forbid(unsafe_code)]
 
 // ── Core modules (always available) ──────────────────────────────────
+pub(crate) mod accept;
 pub mod admin;
 pub mod agent_contract;
 pub mod auth_scram;
@@ -160,7 +174,7 @@ pub mod transaction_journal;
 // ── Zero-downtime PG major-version upgrade orchestrator (T2.1) ─────
 pub mod upgrade_orchestrator;
 
-// ── Open Agent Data Standards (OADS) hook seams (Phases A/B/C) ──────
+// ── Open Agent Data Standards (OADS) hooks ──────────────────────────
 #[cfg(feature = "oads")]
 pub mod oads;
 

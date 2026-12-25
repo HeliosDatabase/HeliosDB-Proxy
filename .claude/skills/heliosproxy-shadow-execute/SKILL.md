@@ -119,4 +119,4 @@ psql -h pg-primary -p 5432 -U postgres -d demo -c "SELECT * FROM users WHERE ema
 
 - `heliosproxy-time-travel` — replay a committed journal window (`POST /api/replay`)
 - `heliosproxy-config` — `[mirror]` for continuous asynchronous traffic mirroring
-- Code: [`src/admin.rs`](../../src/admin.rs), [`src/shadow.rs`](../../src/shadow.rs)
+- Code: [`src/admin.rs`](../../../src/admin.rs), [`src/shadow.rs`](../../../src/shadow_execute/mod.rs)

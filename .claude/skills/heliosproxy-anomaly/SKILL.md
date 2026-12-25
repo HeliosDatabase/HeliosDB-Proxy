@@ -105,5 +105,5 @@ done
 
 - `heliosproxy-config` — `[anomaly]` configuration reference
 - `heliosproxy-plugin-catalog` — blocking guardrail WASM plugins
-- Demo: [`demos/v0.4.0/01-anomaly-detection/`](../../demos/v0.4.0/01-anomaly-detection/)
-- Code: [`src/anomaly/`](../../src/anomaly/), [`src/admin.rs`](../../src/admin.rs)
+- Demo: [`demos/v0.4.0/01-anomaly-detection/`](../../../demos/v0.4.0/01-anomaly-detection/)
+- Code: [`src/anomaly/`](../../../src/anomaly/), [`src/admin.rs`](../../../src/admin.rs)

@@ -19,6 +19,7 @@ use crate::config::GraphqlGatewayConfig;
 use crate::graphql::config::CachingConfig;
 use crate::graphql::introspector::{ColumnDefinition, ForeignKeyDefinition, TableDefinition};
 use crate::graphql::{GraphQLConfig, GraphQLEngine, GraphQLRequest};
+use crate::http_gateway::ResponseWriter;
 use crate::{ProxyError, Result};
 
 const UNSUPPORTED_TTL: Duration = Duration::from_secs(300);
@@ -443,6 +444,7 @@ impl GraphqlGateway {
         let admission = self.admission.clone();
         let policy = self.policy.clone();
         let drain = self.drain.clone();
+        let accept_errors = crate::accept::AcceptErrors::new("GraphQL gateway");
         loop {
             let accepted = tokio::select! {
                 biased;
@@ -455,7 +457,7 @@ impl GraphqlGateway {
             let (stream, peer) = match accepted {
                 Ok(x) => x,
                 Err(e) => {
-                    tracing::warn!("GraphQL gateway accept error: {}", e);
+                    accept_errors.settle(&e).await;
                     continue;
                 }
             };
@@ -526,7 +528,8 @@ impl GraphqlGateway {
         use crate::http_util;
         let client_stream =
             http_util::accept_gateway_stream(stream, cfg.use_proxy_tls, &policy).await?;
-        let (reader, mut writer) = tokio::io::split(client_stream);
+        let (reader, writer) = tokio::io::split(client_stream);
+        let mut writer = ResponseWriter::new(writer);
         let mut reader = BufReader::new(reader);
 
         let deadline = tokio::time::Instant::now() + http_util::HTTP_READ_TIMEOUT;
@@ -539,6 +542,12 @@ impl GraphqlGateway {
 
         if method == "GET" && (path == "/health" || path == "/") {
             return Self::respond(&mut writer, 200, &json!({"status":"ok"})).await;
+        }
+        // A port probe connects and sends nothing.
+        #[cfg(feature = "observability")]
+        if !method.is_empty() {
+            writer.span =
+                crate::observability::request_span("graphql_gateway.query", &head.headers);
         }
         let (effective_user, backend_auth, tenant) = if cfg.use_proxy_auth {
             match policy
@@ -588,6 +597,10 @@ impl GraphqlGateway {
             };
             (cfg.backend_user.clone(), None, tenant)
         };
+        #[cfg(feature = "observability")]
+        if let Some(span) = &mut writer.span {
+            span.set_attribute("user", &effective_user);
+        }
 
         if let Err(denied) = policy.check_hba(
             cfg.enforce_hba,
@@ -723,26 +736,13 @@ impl GraphqlGateway {
             );
         }
 
-        #[cfg(feature = "observability")]
-        let trace_pair = crate::observability::prepare_gateway_trace(&head.headers, None);
-        #[cfg(feature = "observability")]
-        let response = {
-            use tracing::Instrument as _;
-            let fut = engine.execute_gateway_request(gql_request, context, backend_auth, peer);
-            if let Some((ref inbound_tp, _)) = trace_pair {
-                let span = tracing::info_span!(
-                    "graphql_gateway.query",
-                    traceparent = %inbound_tp,
-                );
-                fut.instrument(span).await
-            } else {
-                fut.await
-            }
-        };
-        #[cfg(not(feature = "observability"))]
         let response = engine
             .execute_gateway_request(gql_request, context, backend_auth, peer)
             .await;
+        #[cfg(feature = "observability")]
+        if let (Some(span), Some(e)) = (&mut writer.span, response.errors.iter().flatten().next()) {
+            span.fail(format!("GraphQL error {:?}", e.code));
+        }
         let errors = response.errors.map(|errs| {
             errs.iter()
                 .map(|e| {
@@ -768,24 +768,20 @@ impl GraphqlGateway {
             }
         }
         let body = Value::Object(body_map);
-        #[cfg(feature = "observability")]
-        let mut extra = policy.commit_lsn_extra_header();
-        #[cfg(not(feature = "observability"))]
         let extra = policy.commit_lsn_extra_header();
-        #[cfg(feature = "observability")]
-        if let Some((_, ref outbound_tp)) = trace_pair {
-            extra.push_str(&crate::observability::traceparent_response_header(Some(
-                outbound_tp.as_str(),
-            )));
-        }
         Self::respond_with_extra_headers(&mut writer, 200, &body, &extra).await
     }
 
-    async fn respond_sdl<W: AsyncWriteExt + Unpin>(writer: &mut W, sdl: &str) -> Result<()> {
+    async fn respond_sdl<W: AsyncWriteExt + Unpin>(
+        writer: &mut ResponseWriter<W>,
+        sdl: &str,
+    ) -> Result<()> {
+        let (writer, extra_headers) = writer.answer(200, "");
         let payload = sdl.as_bytes();
         let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            payload.len()
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+            payload.len(),
+            extra_headers,
         );
         crate::http_util::write_response_bounded(
             writer,
@@ -797,14 +793,14 @@ impl GraphqlGateway {
     }
 
     async fn respond<W: AsyncWriteExt + Unpin>(
-        writer: &mut W,
+        writer: &mut ResponseWriter<W>,
         status: u16,
         body: &Value,
     ) -> Result<()> {
         Self::respond_with_extra_headers(writer, status, body, "").await
     }
 
-    async fn respond_busy<W: AsyncWriteExt + Unpin>(writer: &mut W) -> Result<()> {
+    async fn respond_busy<W: AsyncWriteExt + Unpin>(writer: &mut ResponseWriter<W>) -> Result<()> {
         let body = json!({"errors":[{"message":"too many concurrent GraphQL requests"}]});
         let retry_after = format!(
             "Retry-After: {}\r\n",
@@ -814,11 +810,12 @@ impl GraphqlGateway {
     }
 
     async fn respond_with_extra_headers<W: AsyncWriteExt + Unpin>(
-        writer: &mut W,
+        writer: &mut ResponseWriter<W>,
         status: u16,
         body: &Value,
         extra_headers: &str,
     ) -> Result<()> {
+        let (writer, extra_headers) = writer.answer(status, extra_headers);
         let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
         let reason = crate::http_util::reason_phrase(status);
         let head = format!(
@@ -1083,7 +1080,8 @@ mod tests {
 
     #[tokio::test]
     async fn respond_writes_status_line_content_type_and_length() {
-        let (mut client, mut server) = tokio::io::duplex(4096);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let mut server = ResponseWriter::new(server);
         let body = json!({"data": {"ok": true}});
         GraphqlGateway::respond(&mut server, 200, &body)
             .await
@@ -1110,7 +1108,8 @@ mod tests {
             (204, "HTTP/1.1 204 OK\r\n"),
             (418, "HTTP/1.1 418 Error\r\n"),
         ] {
-            let (mut client, mut server) = tokio::io::duplex(4096);
+            let (mut client, server) = tokio::io::duplex(4096);
+            let mut server = ResponseWriter::new(server);
             GraphqlGateway::respond(&mut server, status, &json!({"error":"x"}))
                 .await
                 .unwrap();
@@ -1223,6 +1222,15 @@ mod tests {
         config: &GraphqlGatewayConfig,
         query: &str,
     ) -> String {
+        let body = format!(r#"{{"query":"{query}"}}"#);
+        let request = format!(
+            "POST /graphql HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        exchange(gw, config, &request).await
+    }
+
+    async fn exchange(gw: &GraphqlGateway, config: &GraphqlGatewayConfig, request: &str) -> String {
         let (mut client, server) = tcp_pair().await;
         let task = tokio::spawn(GraphqlGateway::handle_with(
             server,
@@ -1232,16 +1240,50 @@ mod tests {
             admission(4),
             Arc::new(crate::gateway_policy::GatewayPolicy::default()),
         ));
-        let body = format!(r#"{{"query":"{query}"}}"#);
-        let req = format!(
-            "POST /graphql HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
-        client.write_all(req.as_bytes()).await.unwrap();
-        client.write_all(body.as_bytes()).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
         let resp = read_all(&mut client).await;
         task.await.unwrap().unwrap();
         resp
+    }
+
+    /// `[observability]`: each request has a span, which its response names. A
+    /// GraphQL error fails the span, although the HTTP status is 200.
+    #[cfg(feature = "observability")]
+    #[tokio::test]
+    async fn each_request_has_a_span_and_a_graphql_error_fails_it() {
+        use crate::observability::{traceparent::encode_hex, TestTracing};
+        let fake = crate::gateway_fake_pg::spawn(5, 4).await;
+        let config = GraphqlGatewayConfig {
+            backend_port: fake.port,
+            max_result_rows: 3,
+            tables: vec![crate::config::GqlTableToml {
+                name: "users".into(),
+                columns: vec!["id".into()],
+            }],
+            ..GraphqlGatewayConfig::default()
+        };
+        let pool = Arc::new(crate::gateway_pool::BackendClientPool::new(4));
+        let gw = GraphqlGateway::new(config.clone(), pool);
+
+        let traces = TestTracing::start(1.0, true);
+        let refused = post_graphql(&gw, &config, "{ users { id } }").await;
+        fake.rows.store(3, std::sync::atomic::Ordering::SeqCst);
+        let served = post_graphql(&gw, &config, "{ users { id } }").await;
+        let sdl = exchange(&gw, &config, "GET /graphql/sdl HTTP/1.1\r\n\r\n").await;
+
+        let spans = traces.spans();
+        assert_eq!(spans.len(), 3);
+        for (span, response, error) in [
+            (&spans[0], refused, Some("GraphQL error ResultTooLarge")),
+            (&spans[1], served, None),
+            (&spans[2], sdl, None),
+        ] {
+            assert_eq!(span.name, "graphql_gateway.query");
+            assert_eq!(status_line(&response), "HTTP/1.1 200 OK", "{response}");
+            let sent = format!("-{}-01\r\n", encode_hex(&span.span_id));
+            assert!(response.contains(&sent), "{response}");
+            assert_eq!(span.status_message.as_deref(), error);
+        }
     }
 
     #[tokio::test]

@@ -1,9 +1,9 @@
 [package]
 name = "heliosdb-proxy"
-version = "3.4.0"
+version = "3.5.0"
 edition = "2021"
 rust-version = "1.86"
-description = "HeliosProxy - Apache-2.0 Rust PostgreSQL wire proxy: pooling with 0-RTT RLS multiplexing, failover-safe Transaction Replay, causal LSN reads, 1-hop sharding, catalog-verified cache, zero-trust auth, WASM plugins, and HTTP/GraphQL/MCP gateways"
+description = "HeliosProxy - Apache-2.0 Rust PostgreSQL wire proxy: pooling with RLS multiplexing, failover-safe Transaction Replay, causal LSN reads, 1-hop sharding, catalog-verified cache, zero-trust auth, WASM plugins, and HTTP/GraphQL/MCP gateways"
 license = "Apache-2.0"
 authors = ["HeliosDB Team"]
 repository = "https://github.com/HeliosDatabase/HeliosDB-Proxy"
@@ -19,8 +19,10 @@ exclude = [
     "operator/",
     "terraform/",
     "docker/",
+    "packaging/",
     "scripts/",
     ".github/",
+    "CLAUDE.md",
     "*.png",
     "*.jpg",
 ]
@@ -55,7 +57,7 @@ heliosdb-topology = []
 
 # Query caching (L1 hot / L2 warm / L3 semantic). zstd and lz4_flex back the
 # opt-in L2 payload compression (`[cache] l2_compression`).
-query-cache = ["dep:lru", "dep:zstd", "dep:lz4_flex"]
+query-cache = ["pool-modes", "dep:lru", "dep:zstd", "dep:lz4_flex"]
 
 # Query routing hints (/*helios:route=primary*/)
 routing-hints = []
@@ -106,20 +108,20 @@ anomaly-detection = []
 
 # Edge / geo proxy mode — cache-first request handling, last-write-
 # wins TTL coherence, pull-on-miss + invalidation push.
-edge-proxy = ["dep:lru"]
+edge-proxy = ["pool-modes", "dep:lru"]
 
-# Open Agent Data Standards (OADS) Phases A/B/C hook seams (SpecTX, TrustTags,
-# DataLease, ContractSQL, SemCacheWire, GhostBranch, AgentWASM, BudgetSQL,
-# CausalTrace, ShadowCut, MeshSync, SemanticSQL). Self-contained, zero new deps.
+# Open Agent Data Standards (OADS) hooks (SpecTX, TrustTags, DataLease,
+# ContractSQL, SemCacheWire, GhostBranch, AgentWASM, BudgetSQL, CausalTrace,
+# ShadowCut, MeshSync, SemanticSQL). Off until `[oads] enabled = true` in
+# proxy.toml. No extra dependency.
 oads = []
 
 # ── Observability ────────────────────────────────────────────────────
 
-# Opt-in OpenTelemetry OTLP/HTTP JSON tracing exporter, W3C `traceparent`
-# extraction/propagation (SQL comments + HTTP/GraphQL/MCP headers), and
-# observability counters on `/metrics` and `/metrics/prometheus`. Zero new
-# Cargo dependencies (built over existing `reqwest`, `serde_json`, and
-# `tracing-subscriber`).
+# `[observability]`: one OTLP/HTTP JSON trace span per request to the HTTP
+# `/sql`, GraphQL and MCP gateways, linked to the request's W3C `traceparent`,
+# and counters of the export on `/metrics` and `/metrics/prometheus`.
+# PostgreSQL-wire statements are not traced. No dependencies of its own.
 observability = []
 
 # ── Bundle features ─────────────────────────────────────────────────
@@ -134,8 +136,8 @@ all-features = [
     "distribcache", "anomaly-detection", "edge-proxy",
 ]
 
-# MSRV verification bundle: same as all-features but excludes wasm-plugins
-# so the MSRV CI step compiles in reasonable time (wasmtime adds ~30s).
+# MSRV verification bundle: same as all-features without wasm-plugins and
+# ldap-auth, whose dependencies (wasmtime, ldap3) slow down the MSRV build.
 msrv-features = [
     "pool-modes", "ha-tr", "heliosdb-topology",
     "query-cache", "routing-hints", "lag-routing",
@@ -267,7 +269,7 @@ wasmtime = { version = "36.0.25", default-features = false, features = ["craneli
 
 # Safe POSIX wrappers for `heliosdb-proxy top` raw-mode terminal, net & affinity (`#![forbid(unsafe_code)]`).
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["termios", "event", "stdio", "thread", "net"] }
+rustix = { version = "1.1.6", features = ["termios", "event", "stdio", "thread", "net", "fs"] }
 
 [dev-dependencies]
 # Deterministic reqwest response chunks for cursor checkpoint regressions.

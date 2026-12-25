@@ -27,13 +27,14 @@ listener (default `127.0.0.1:9090`). Probe routes (`/health*`, `/livez`,
 |---|---|---|
 | `GET /health` (alias `/healthz`) | 200 | `{"status":"ok","ignored_config_keys":N}` |
 | `GET /health/live` (alias `/livez`) | 200 | `{"alive":true}` |
-| `GET /health/ready` (alias `/readyz`) | 200/503 | `200` when ≥1 backend is healthy and proxy is not draining; `503` otherwise |
-| `GET /version` | 200 | `{"version":"3.2.0","build_time":"3.2.0"}` |
+| `GET /health/ready` (alias `/readyz`) | 200/503 | `200` when the current primary is known and healthy and the proxy is not draining; `503` otherwise. Healthy standbys alone do not make it ready |
+| `GET /version` | 200 | `{"version":"3.5.0","build_time":"3.5.0"}` |
 | `GET /capabilities` (alias `/api/capabilities`) | 200 | Per-subsystem `{name, compiled, enabled, wired, note}` + `strict_config` |
 | `GET /metrics` | 200 | JSON counters, latency histograms, auth/cache/pool/switchover/batch summaries |
 | `GET /metrics/prometheus` | 200 | Raw `text/plain; version=0.0.4` Prometheus exposition (`?format=json` wraps in `{"text":"..."}`) |
 | `GET /api/stats` | 200 | Versioned single-document snapshot (`schema_version: 1`, 15 sections) |
 | `GET /sessions` / `GET /pools` | 200 | Active client session count / per-node pool stats |
+| `GET /runtime` (alias `/api/runtime`) | 200 | Runtime mode, worker threads, pinned CPUs and connections per worker (`[runtime]`, since 3.5.0) |
 | `GET /api/rate_limit` (`?key=tenant:acme`) | 200/503 | Rate-limiter summary or single-bucket snapshot (`rate-limiting`) |
 | `GET /api/circuit` / `POST /api/circuit` | 200/503 | Per-node circuit state, adaptive threshold stats, and `open`/`close`/`reset` actions (`circuit-breaker`) |
 | `GET /api/analytics` (`?order_by=...&limit=...`) | 200/503 | Top fingerprinted queries (`query-analytics`) |
@@ -123,7 +124,41 @@ curl -s "http://127.0.0.1:9090/api/analytics/patterns" | jq .
 curl -s "http://127.0.0.1:9090/api/analytics/intents" | jq .
 ```
 
-### Recipe 5: Recommended alert signals
+### Recipe 5: Failover, replay and cache wait times (since 3.5.0)
+
+These histograms are on `/metrics/prometheus` and do not need the
+`observability` feature (the last one needs `[cache] enabled = true`):
+
+| Series | Measures |
+|---|---|
+| `heliosdb_proxy_failover_duration_seconds` | From a backend fault on a live session until its recovery ended, successful or not |
+| `heliosdb_proxy_replay_queue_wait_seconds` | How long a transaction replay waited for a permit (`[limits] max_concurrent_replays_per_node`) |
+| `heliosdb_proxy_cache_single_flight_wait_seconds` | How long a read waited for another read that was fetching the same cache entry (`[cache] single_flight`) |
+
+```promql
+histogram_quantile(0.95, sum by (le) (rate(heliosdb_proxy_failover_duration_seconds_bucket[1h])))
+```
+
+### Recipe 6: Traces of gateway requests (OpenTelemetry, since 3.5.0)
+
+Needs the `observability` feature, which the prebuilt binaries and images have:
+
+```toml
+[observability]
+enabled       = true
+otlp_endpoint = "http://otel-collector:4318/v1/traces"   # the full URL
+sample_ratio  = 0.1
+```
+
+One span per request to the HTTP SQL, GraphQL and MCP gateways, sent as OTLP
+over HTTP with JSON. PostgreSQL-wire traffic is not traced. The section is
+read at startup only. To see whether the export works:
+
+```bash
+curl -s http://127.0.0.1:9090/metrics/prometheus | grep heliosdb_proxy_otlp_
+```
+
+### Recipe 7: Recommended alert signals
 
 | Symptom | Signal | Severity |
 |---|---|---|
@@ -132,11 +167,13 @@ curl -s "http://127.0.0.1:9090/api/analytics/intents" | jq .
 | Node circuit breaker open | `heliosdb_proxy_circuit_state > 0` | high |
 | Unknown config keys ignored at startup | `/health` `ignored_config_keys > 0` | warning |
 | Rate-limit refusals spiking | `rate(heliosdb_proxy_rate_limit_decisions_total{decision="refused"}[5m]) > 0` | warning |
+| Trace spans are lost | `increase(heliosdb_proxy_otlp_dropped_spans_total[15m]) > 0` | warning |
 
 ## Pitfalls
 
 - **All Prometheus series use the `heliosdb_proxy_` prefix** (not `heliosproxy_`).
-- **No `observability` feature is needed for Prometheus** — `/metrics` and `/metrics/prometheus` are always served by the admin listener.
+- **No `observability` feature is needed for Prometheus** — `/metrics` and `/metrics/prometheus` are always served by the admin listener. The feature adds traces and their `heliosdb_proxy_otlp_*` series.
+- **`[observability] enabled = true` without `otlp_endpoint` exports nothing** — the proxy starts and logs a warning.
 - **Query text privacy**: `GET /api/analytics/slow` emits normalized SQL fingerprints unless `[analytics] expose_query_text = true` is explicitly configured.
 - **503 on a subsystem endpoint** — check `GET /capabilities` to see whether the subsystem is uncompiled (`compiled: false`) or disabled in `proxy.toml` (`enabled: false`).
 
@@ -145,5 +182,5 @@ curl -s "http://127.0.0.1:9090/api/analytics/intents" | jq .
 - `heliosproxy-topology` — node-level health and schema-routing inspection
 - `heliosproxy-shutdown` — `/readyz` behavior during drain
 - `heliosproxy-anomaly` — `/anomalies` security & rate-spike feed
-- Docs: [`docs/admin-api.md`](../../docs/admin-api.md)
-- Code: [`src/admin.rs`](../../src/admin.rs), [`src/admin/policies.rs`](../../src/admin/policies.rs), [`src/admin/stats.rs`](../../src/admin/stats.rs)
+- Docs: [`docs/admin-api.md`](../../../docs/admin-api.md)
+- Code: [`src/admin.rs`](../../../src/admin.rs), [`src/admin/policies.rs`](../../../src/admin/policies.rs), [`src/admin/stats.rs`](../../../src/admin/stats.rs)

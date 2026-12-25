@@ -56,9 +56,13 @@ pub struct ClientSession {
     /// `0` = none computed. Hashed only while inside an explicit transaction
     /// under a recording `tr_mode`, so the autocommit hot path pays nothing.
     pub last_response_digest: std::sync::atomic::AtomicU64,
-    /// The most recent response exceeded `tr_max_observation_bytes`: it has no
-    /// verifiable observation, so its transaction must not be replayed.
+    /// The most recent response has no verifiable observation (it exceeded
+    /// `tr_max_observation_bytes`, or a transaction is open whose `BEGIN` it
+    /// did not show), so its transaction must not be replayed.
     pub last_response_unverifiable: std::sync::atomic::AtomicBool,
+    /// TR-06: the results shown so far of a request that has not ended (the
+    /// output of its Flushes). The response that ends it continues this.
+    pub(super) early_observation: std::sync::Mutex<Option<super::tr_policy::Observation>>,
     /// Set by the forward path when the statement it just sent was
     /// transformed on the way to the backend (query-rewrite rule fired,
     /// tenant filter injected): the client text the TR bookkeeping records is
@@ -262,6 +266,9 @@ pub struct ClientSession {
     /// ends that at the session's end. It is also the startup backend
     /// connection's own (`BackendConn::backend_key`).
     pub(crate) cancel_key: std::sync::OnceLock<crate::protocol::CancelKeyData>,
+    /// The backend connections the session holds, which a CancelRequest
+    /// naming `cancel_key` goes to.
+    pub(super) cancels: Arc<super::cancel::SessionCancels>,
     /// The waker of the task serving this session while it waits for its
     /// client at a point where a shutdown drain may end it ([`DrainSignal`]).
     pub(super) drain_waker: parking_lot::Mutex<Option<std::task::Waker>>,
@@ -299,10 +306,17 @@ pub struct ClientSession {
     pub tenant_override: parking_lot::Mutex<Option<String>>,
     /// Buffered client `COPY FROM STDIN` stream awaiting shard split (`PX-W09` `S3`).
     pub(crate) pending_sharded_copy: parking_lot::Mutex<Option<PendingShardedCopy>>,
-    /// Distinct shard addresses (`(addr, had_write)`) touched in the current explicit tx (`PX-W09` `S3`).
-    pub(crate) sharded_tx_participants: parking_lot::Mutex<Vec<(String, bool)>>,
+    /// The shards that the current explicit transaction is open on (`PX-W09` `S3`).
+    pub(crate) sharded_tx_participants:
+        parking_lot::Mutex<Vec<(String, super::sharding_relay::ShardUse)>>,
     /// Shard addresses where `SET LOCAL hdb.reference_broadcast = 'on'` has been issued in the current tx.
     pub(crate) sharded_tx_ref_guc: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// What a shard that joins the current explicit transaction runs first:
+    /// its `BEGIN` with its modes, and its savepoint statements so far.
+    pub(crate) sharded_tx_begin: parking_lot::Mutex<String>,
+    /// The Flush batch just answered left no cycle open: the proxy ended it as
+    /// if a Sync had followed (`[sharding]` only). Taken at the batch boundary.
+    pub(crate) flush_settled: std::sync::atomic::AtomicBool,
     /// Packed SQLSTATE of the first `ErrorResponse` relayed since
     /// `ProxyServer::response_note_start` (`0` = none).
     #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
@@ -586,6 +600,7 @@ impl ClientSession {
             cycle_counted: std::sync::atomic::AtomicBool::new(true),
             last_response_digest: std::sync::atomic::AtomicU64::new(0),
             last_response_unverifiable: std::sync::atomic::AtomicBool::new(false),
+            early_observation: std::sync::Mutex::new(None),
             tr_replay_tainted: std::sync::atomic::AtomicBool::new(false),
             backend_credential: RwLock::new(None),
             #[cfg(feature = "query-cache")]
@@ -649,6 +664,7 @@ impl ClientSession {
             last_write: parking_lot::Mutex::new(None),
             tenant_charge: std::sync::OnceLock::new(),
             cancel_key: std::sync::OnceLock::new(),
+            cancels: Default::default(),
             drain_waker: parking_lot::Mutex::new(None),
             batch_eligible: std::sync::atomic::AtomicBool::new(false),
             required_min_lsn: AtomicU64::new(0),
@@ -664,6 +680,8 @@ impl ClientSession {
             pending_sharded_copy: parking_lot::Mutex::new(None),
             sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
             sharded_tx_ref_guc: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            sharded_tx_begin: Default::default(),
+            flush_settled: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
             response_error_code: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "query-analytics")]
@@ -818,6 +836,11 @@ impl<V> NodeMap<V> {
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
     }
 
     pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
@@ -979,6 +1002,11 @@ pub(super) struct BackendConn {
     /// socket while the backend may still be running it (`abandon_conn`).
     /// `None` when the backend sent none.
     pub(super) backend_key: Option<crate::protocol::CancelKeyData>,
+    /// The address the socket is open to, which `backend_key` belongs to.
+    pub(super) peer: Option<SocketAddr>,
+    /// The socket's place among the connections its session's CancelRequests
+    /// go to, taken when the session takes it (`ProxyServer::hold_conn`).
+    pub(super) cancel_hold: Option<super::cancel::CancelHold>,
     /// This socket's slot on its node's `max_connections` cap (H-05), which
     /// also counts the node's open connections. Held for its `Drop`:
     /// released when the socket is dropped, or moved into the idle pool with
@@ -1003,7 +1031,12 @@ pub(super) struct BackendConn {
 
 impl BackendConn {
     pub(super) fn new(stream: impl Into<crate::backend::Stream>) -> Self {
-        Self::opened(stream.into(), std::time::Instant::now())
+        let stream = stream.into();
+        let peer = stream.peer_addr().ok();
+        Self {
+            peer,
+            ..Self::opened(stream, std::time::Instant::now())
+        }
     }
 
     /// A connection to a backend opened at `opened_at`.
@@ -1039,6 +1072,8 @@ impl BackendConn {
             hot_standby: false,
             session_locks: false,
             backend_key: None,
+            peer: None,
+            cancel_hold: None,
             _slot: None,
             _tenant_slot: None,
             opened_at,
@@ -1067,6 +1102,7 @@ impl BackendConn {
             _slot: conn.slot,
             _tenant_slot: conn.tenant_slot,
             backend_key: conn.backend_key,
+            peer: conn.peer.or_else(|| conn.stream.peer_addr().ok()),
             applied_guc_digest: conn.settings.guc_digest,
             applied_guc_role: conn.settings.guc_role,
             unprobed,
@@ -1085,6 +1121,7 @@ impl BackendConn {
             slot: self._slot,
             tenant_slot: self._tenant_slot,
             backend_key: self.backend_key,
+            peer: self.peer,
             settings,
             opened_at: self.opened_at,
         }
@@ -1099,6 +1136,17 @@ impl BackendConn {
         self.unnamed_stale = UnnamedStale::default();
         // A simple Query reached the socket: it may have changed settings.
         self.forget_cache_scope();
+    }
+
+    /// A simple Query of the sharded paths reached this socket. What it left
+    /// there is not tracked, so the socket is reset before it is parked.
+    pub(super) fn ran_sharded(&mut self) {
+        self.unnamed_destroyed();
+        #[cfg(feature = "pool-modes")]
+        {
+            self.dirty = true;
+            self.non_guc_dirty = true;
+        }
     }
 
     /// Something other than a proven cacheable read reached the socket (a
@@ -1215,6 +1263,9 @@ impl Drop for SessionGuard {
             if let Some(key) = session.cancel_key.get() {
                 self.state.tenant_slots.session_key_ended_v32(key);
             }
+        }
+        if let Some(migrate) = self.state.session_migrate.as_ref() {
+            migrate.forget_session(&self.session_id);
         }
         self.state
             .metrics

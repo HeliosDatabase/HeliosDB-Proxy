@@ -78,9 +78,7 @@ pub(super) struct ObservedCycle {
 #[derive(Debug)]
 pub(super) struct StmtFacts<'a> {
     /// The statement text every cell is derived from. `""` when the payload
-    /// carried no valid query cstring — the same fallback the individual call
-    /// sites used (`unwrap_or("")`, or a skipped `if let Some(sql)`: all four
-    /// classifiers answer `false` for the empty string, so the two agree).
+    /// is not UTF-8: the cells are then filled by [`Self::unreadable`].
     pub(super) sql: &'a str,
     /// `is_write_query`: routing-relevant write / transaction-control / SET.
     pub(super) is_write: Option<bool>,
@@ -120,7 +118,30 @@ impl<'a> StmtFacts<'a> {
     /// Facts for a simple `Query` message, borrowing the SQL straight out of
     /// the payload (the message is forwarded verbatim, so no copy is needed).
     pub(super) fn of_query(msg: &'a Message) -> Self {
-        Self::new(crate::protocol::query_text(&msg.payload).unwrap_or(""))
+        match crate::protocol::query_text(&msg.payload) {
+            Some(sql) => Self::new(sql),
+            None => Self::unreadable(&msg.payload),
+        }
+    }
+
+    /// Facts for text that is not UTF-8 (a `client_encoding` such as LATIN1).
+    /// Its first word still tells a write. The facts that take the whole text
+    /// get the answer that is safe for any statement: parked as clean, the
+    /// connection would hand a `SET` with an accented value to the next client.
+    fn unreadable(payload: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(payload);
+        let core = crate::protocol::skip_leading_comments(&text);
+        Self {
+            is_write: Some(ProxyServer::is_write_query(core)),
+            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+            has_interior_semicolon: Some(true),
+            #[cfg(any(feature = "pool-modes", feature = "edge-proxy"))]
+            leaves_session_state: Some(true),
+            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+            is_cacheable_read: Some(false),
+            standby_read: Some(false),
+            ..Self::new("")
+        }
     }
 
     /// The statement text the facts describe — so a gate that also needs the

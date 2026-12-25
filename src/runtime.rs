@@ -1,8 +1,8 @@
-//! Shared-nothing thread-per-core worker topology, CPU affinity, and live
-//! least-loaded worker dispatch accounting (`[runtime]`).
+//! Thread-per-core worker topology, CPU affinity, and live least-loaded
+//! worker dispatch accounting (`[runtime]`).
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -12,6 +12,8 @@ use serde::Serialize;
 pub struct WorkerLoadSlot {
     pub active: AtomicUsize,
     pub dispatched: AtomicU64,
+    /// The worker's event loop has ended: it is given no more connections.
+    retired: AtomicBool,
 }
 
 impl WorkerLoadSlot {
@@ -19,6 +21,7 @@ impl WorkerLoadSlot {
         Self {
             active: AtomicUsize::new(0),
             dispatched: AtomicU64::new(0),
+            retired: AtomicBool::new(false),
         }
     }
 }
@@ -50,26 +53,27 @@ impl WorkerLoadTracker {
         self.slots.len()
     }
 
-    /// Choose the worker with the lowest active connection count (round-robin
-    /// tie-breaking) and atomically reserve one active slot on it before the
-    /// connection is sent across the worker channel.
-    pub fn reserve_least_loaded(&self) -> usize {
+    /// Choose the worker with the fewest active connections (by turns when
+    /// several have as few) and reserve one active slot on it before the
+    /// connection is sent to it. `None` once every worker is retired.
+    pub fn reserve_least_loaded(&self) -> Option<usize> {
         let n = self.slots.len();
         let start = self.rr_cursor.load(Ordering::Relaxed) % n;
-        let mut best = start;
-        let mut best_active = self.slots[start].active.load(Ordering::Relaxed);
-        for offset in 1..n {
-            let idx = (start + offset) % n;
-            let active = self.slots[idx].active.load(Ordering::Relaxed);
-            if active < best_active {
-                best = idx;
-                best_active = active;
-            }
-        }
+        let best = (0..n)
+            .map(|offset| (start + offset) % n)
+            .filter(|&idx| !self.slots[idx].retired.load(Ordering::Relaxed))
+            .min_by_key(|&idx| self.slots[idx].active.load(Ordering::Relaxed))?;
         self.rr_cursor.store((best + 1) % n, Ordering::Relaxed);
         self.slots[best].active.fetch_add(1, Ordering::Relaxed);
         self.slots[best].dispatched.fetch_add(1, Ordering::Relaxed);
-        best
+        Some(best)
+    }
+
+    /// Stop choosing `worker_id`: its event loop has ended.
+    pub fn retire(&self, worker_id: usize) {
+        if let Some(slot) = self.slots.get(worker_id) {
+            slot.retired.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Release one previously reserved active slot on `worker_id`.
@@ -217,19 +221,44 @@ pub fn is_tpc_worker() -> bool {
     is_tpc_worker_tls()
 }
 
-/// Resolve effective worker count (`0` means auto-detect allowed CPUs).
+/// Resolve the effective worker count. `0` means as many as the process may
+/// run at once: the CPUs of its affinity mask, or fewer under a cgroup CPU
+/// quota (a container CPU limit), as the default runtime counts them.
 pub fn resolve_worker_count(configured: usize) -> usize {
     if configured > 0 {
         return configured;
     }
-    let allowed = allowed_cpus_physical_first();
-    if !allowed.is_empty() {
-        return allowed.len();
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// How many workers `[runtime]` starts, and the CPU of each when they are
+/// pinned (none: they are not). A CPU quota says how much CPU time the
+/// process gets, not which CPUs: with `workers = 0` under a quota below the
+/// affinity mask the workers stay unpinned, because every process of the
+/// host that is limited this way would choose the same first CPUs.
+pub fn plan_workers(configured: usize, pin_cores: bool) -> (usize, Vec<usize>) {
+    let workers = resolve_worker_count(configured);
+    let cpus = if pin_cores {
+        select_worker_cpus(workers)
+    } else {
+        Vec::new()
+    };
+    let allowed = query_affinity_cpus().len();
+    if !cpus.is_empty() && quota_limited(configured, workers, allowed) {
+        tracing::info!(
+            workers,
+            allowed_cpus = allowed,
+            "[runtime] a CPU quota allows fewer workers than CPUs: they are not pinned (set `workers` to pin them)"
+        );
+        return (workers, Vec::new());
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .max(1)
+    (workers, cpus)
+}
+
+/// Whether a CPU quota, not the configuration, keeps the `workers` below the
+/// `allowed` CPUs.
+fn quota_limited(configured: usize, workers: usize, allowed: usize) -> bool {
+    configured == 0 && workers < allowed
 }
 
 /// Select `workers` CPU IDs from the process's current affinity mask, preferring
@@ -335,7 +364,31 @@ fn order_physical_cores_first(allowed: &[usize]) -> Vec<usize> {
     ordered
 }
 
-/// Pin the current OS thread to a single CPU core (`sched_setaffinity`).
+/// The CPUs a thread was allowed to run on before it was pinned.
+#[derive(Clone, Copy)]
+pub(crate) struct CpuAffinity(#[cfg(target_os = "linux")] rustix::thread::CpuSet);
+
+impl CpuAffinity {
+    /// The current thread's CPUs; `None` where they cannot be read.
+    pub(crate) fn current() -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        return rustix::thread::sched_getaffinity(None).ok().map(Self);
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    /// Let the current thread run on these CPUs again. A new thread inherits
+    /// the single CPU of the pinned thread that starts it.
+    pub(crate) fn restore(&self) {
+        #[cfg(target_os = "linux")]
+        if let Err(e) = rustix::thread::sched_setaffinity(None, &self.0) {
+            tracing::debug!(error = %e, "could not restore a thread's CPU affinity");
+        }
+    }
+}
+
+/// Pin the current OS thread to a single CPU core (`sched_setaffinity`). An
+/// error where the platform has no such call.
 pub fn pin_current_thread(cpu: usize) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -352,7 +405,7 @@ pub fn pin_current_thread(cpu: usize) -> std::io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = cpu;
-        Ok(())
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -381,10 +434,26 @@ mod tests {
         assert_eq!(cpus.len(), 4);
     }
 
+    /// Two containers on one host, each limited to 2 of its 64 CPUs, must not
+    /// both pin their workers to the first two.
+    #[test]
+    fn workers_that_a_quota_limits_are_not_pinned() {
+        assert!(quota_limited(0, 2, 64));
+        assert!(!quota_limited(0, 64, 64));
+        assert!(!quota_limited(2, 2, 64), "asked for");
+        assert_eq!(plan_workers(3, true).1.len(), 3);
+        assert_eq!(plan_workers(3, false), (3, Vec::new()));
+        let (workers, cpus) = plan_workers(0, true);
+        assert_eq!(workers, resolve_worker_count(0));
+        assert!(cpus.is_empty() || cpus.len() == workers);
+    }
+
     #[test]
     fn least_loaded_balances_burst_and_reuses_released_slots() {
         let tracker = WorkerLoadTracker::new(4);
-        let picked: Vec<usize> = (0..16).map(|_| tracker.reserve_least_loaded()).collect();
+        let picked: Vec<usize> = (0..16)
+            .filter_map(|_| tracker.reserve_least_loaded())
+            .collect();
         let (active, dispatched) = tracker.snapshot();
         assert_eq!(active, vec![4, 4, 4, 4]);
         assert_eq!(dispatched, vec![4, 4, 4, 4]);
@@ -393,10 +462,60 @@ mod tests {
         // Drain two connections from worker 2; next two connects must target worker 2.
         tracker.release(2);
         tracker.release(2);
-        assert_eq!(tracker.reserve_least_loaded(), 2);
-        assert_eq!(tracker.reserve_least_loaded(), 2);
+        assert_eq!(tracker.reserve_least_loaded(), Some(2));
+        assert_eq!(tracker.reserve_least_loaded(), Some(2));
         let (active, dispatched) = tracker.snapshot();
         assert_eq!(active, vec![4, 4, 4, 4]);
         assert_eq!(dispatched, vec![4, 4, 6, 4]);
+    }
+
+    /// A worker whose loop ended has the fewest connections: it must not be
+    /// given every new one.
+    #[test]
+    fn a_retired_worker_is_never_chosen() {
+        let tracker = WorkerLoadTracker::new(3);
+        for _ in 0..6 {
+            tracker.reserve_least_loaded();
+        }
+        tracker.release(1);
+        tracker.release(1);
+        tracker.retire(1);
+        for _ in 0..4 {
+            assert_ne!(tracker.reserve_least_loaded(), Some(1));
+        }
+        assert_eq!(tracker.snapshot().0, vec![4, 0, 4]);
+        tracker.retire(0);
+        tracker.retire(2);
+        assert_eq!(tracker.reserve_least_loaded(), None);
+    }
+
+    /// `workers = 0` starts what the process may run at once, which a
+    /// container CPU quota can put below the CPUs of its affinity mask.
+    #[test]
+    fn automatic_worker_count_follows_available_parallelism() {
+        let available = std::thread::available_parallelism().unwrap().get();
+        assert_eq!(resolve_worker_count(0), available);
+        assert_eq!(resolve_worker_count(3), 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn affinity_is_restored_after_pinning() {
+        std::thread::spawn(|| {
+            let before = query_affinity_cpus();
+            let all = CpuAffinity::current().unwrap();
+            pin_current_thread(before[0]).unwrap();
+            assert_eq!(query_affinity_cpus(), vec![before[0]]);
+            // A thread started here would inherit the one CPU.
+            std::thread::spawn(move || {
+                assert_eq!(query_affinity_cpus().len(), 1);
+                all.restore();
+                assert_eq!(query_affinity_cpus(), before);
+            })
+            .join()
+            .unwrap();
+        })
+        .join()
+        .unwrap();
     }
 }

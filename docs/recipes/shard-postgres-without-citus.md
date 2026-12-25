@@ -8,13 +8,13 @@
 
 - **Zero C extensions on backends:** Standard PostgreSQL `14–18`, RDS/Aurora, and HeliosDB-Nano `v5.x` nodes run unmodified.
 - **1-hop routing (`16,384` slots):** Supports `hdb_slot_v1` (XXH64 matching Nano), `pg_hash`, `list`, `range`, `schema`, and `tenant` functions.
-- **Production OLTP & Extended Protocol (`-M prepared`) completeness (`v3.3.2`):**
-  - Splits multi-row `INSERT` and streaming `COPY FROM STDIN` across shards.
-  - Resolves omitted-column `INSERT INTO t VALUES (...)` / `COPY` via `columns`, DDL fan-out capture, or one-time `LIMIT 0` probing (`P3`), failing closed (`0A000`) instead of silently misrouting.
-  - `[[sharding.tables.key_columns]]` `family` defaults to `"auto"` (`KeyFamily::Auto`, `P4`) — handles integer literals and text keys seamlessly.
-  - `SET helios.tenant = '<tenant>'` pins **both** writes and predicate-less `SELECT` reads on `function = "tenant"` tables (`P5`).
-  - `two_phase_commit_mode = "auto"` runs SQL 2PC with CRC32+`fsync` crash recovery on PostgreSQL and negotiates atomic-per-shard `auto_1pc_nano` on HeliosDB-Nano.
-  - `[load_balancer] read_write_split = true` offloads `SingleShard` and `ScatterRead` queries cleanly onto per-shard `replicas` (`100%` offload verified).
+- **Writes, prepared statements and read offload:**
+  - Splits multi-row `INSERT` and `COPY FROM STDIN` across shards.
+  - Resolves omitted-column `INSERT INTO t VALUES (...)` / `COPY` via `columns`, DDL fan-out capture, or one-time `LIMIT 0` probing, failing closed (`0A000`) instead of silently misrouting.
+  - `[[sharding.tables.key_columns]]` `family` defaults to `"auto"`, which handles integer literals and text keys.
+  - `SET helios.tenant = '<tenant>'` pins **both** writes and predicate-less `SELECT` reads on `function = "tenant"` tables.
+  - `two_phase_commit_mode = "auto"` runs SQL 2PC on PostgreSQL, with crash recovery from `two_phase_journal_dir`, and negotiates atomic-per-shard `auto_1pc_nano` on HeliosDB-Nano. PostgreSQL shards need `max_prepared_transactions` above 0.
+  - `[load_balancer] read_write_split = true` sends autocommit reads of one shard or of several to the per-shard `replicas`. In a [recorded run](../benchmarks/top-arena-durability-parity-2026-12.md) of `3.3.1` with three HeliosDB-Nano shards, all `35,295` such reads went to standbys.
 
 ---
 
@@ -46,7 +46,8 @@ enabled = true
 default_function = "hdb_slot_v1"
 keyless_write = "refuse"
 two_phase_commit = true
-two_phase_commit_mode = "auto" # for strict PG 2PC ("on"), set two_phase_journal_dir
+two_phase_commit_mode = "auto"
+two_phase_journal_dir = "/var/lib/heliosproxy/2pc" # recovery after a crash; one directory per proxy
 
 [[sharding.shards]]
 id = "s0"
@@ -107,5 +108,6 @@ psql -h 127.0.0.1 -p 6432 -U postgres -c "EXPLAIN SHARD SELECT * FROM orders WHE
 heliosdb-proxy check --strict -c proxy.toml
 ```
 
-- Complete sharding CLI, 2PC, `SHARD REFERENCE`, and `S4` handover reference: [docs/sharding.md](../sharding.md)
+- Statements that the proxy routes or merges wrongly, and how to avoid them: [Limits](../sharding.md#limits)
+- Complete sharding CLI, 2PC, `SHARD REFERENCE`, and handover reference: [docs/sharding.md](../sharding.md)
 - Reproducible 3-cluster arena benchmarks: [docs/benchmarks/README.md](../benchmarks/README.md)

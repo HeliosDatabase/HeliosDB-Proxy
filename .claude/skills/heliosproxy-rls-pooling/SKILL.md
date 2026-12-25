@@ -1,13 +1,13 @@
 ---
 name: heliosproxy-rls-pooling
-description: Multiplex PostgreSQL Row-Level Security (`SET app.tenant_id`, `SET ROLE`), track prepared statements in transaction pooling (`0-RTT` SHA-256 `guc_digest`), and configure causal WAL LSN read-your-writes + JWT `from_claim` tenant binding. Use when the user asks about "RLS pooling", "PgBouncer SET ROLE", "multiplex_session_settings", "guc_digest", or "tenant_binding from_claim".
+description: Multiplex PostgreSQL Row-Level Security (`SET app.tenant_id`, `SET ROLE`), track prepared statements in transaction pooling (SHA-256 `guc_digest`), and configure causal WAL LSN read-your-writes + JWT `from_claim` tenant binding. Use when the user asks about "RLS pooling", "PgBouncer SET ROLE", "multiplex_session_settings", "guc_digest", or "tenant_binding from_claim".
 allowed-tools: Bash(psql *), Bash(curl *), Bash(heliosdb-proxy *), Read
 related: [heliosproxy-overview, heliosproxy-connect, heliosproxy-config, heliosproxy-sharding]
 ---
 
-# Zero-RTT RLS Pooling, GUC Multiplexing & Multi-Tenancy
+# RLS Pooling, GUC Multiplexing & Multi-Tenancy
 
-Multiplex thousands of RLS tenant connections and `SET ROLE` sessions over a small backend pool in Transaction mode without PgBouncer connection pinning or `DISCARD ALL` round-trips.
+Multiplex thousands of RLS tenant connections and `SET ROLE` sessions over a small backend pool in Transaction mode without connection pinning.
 
 ## When to use
 
@@ -19,7 +19,7 @@ Multiplex thousands of RLS tenant connections and `SET ROLE` sessions over a sma
 
 ## Recipes
 
-### Recipe 1: Enable `0-RTT` GUC digest matching + clean-reset elision + causal LSNs
+### Recipe 1: Enable GUC digest matching + clean-reset elision + causal LSNs
 
 ```toml
 listen_address = "127.0.0.1:6432"
@@ -65,6 +65,7 @@ heliosdb-proxy top --admin http://127.0.0.1:9090 --once --json | jq '{pools, sta
 ## Pitfalls
 
 - **Never put pooling keys under `[pool]`:** Pooling mode (`mode = "transaction"`), `prepared_statement_mode`, `multiplex_session_settings`, and `skip_clean_reset` all belong under `[pool_mode]`.
+- **Pass-through authentication limits this mode:** With `[auth] mode = "passthrough"` (the default) the proxy holds no passwords, so in transaction pooling it can open a new connection for a session only if the backend asks for none; otherwise the request waits for one that another session of the same user releases, for one `[health] check_interval_secs` at most, and then the session ends with an error. Use `mode = "scram"` with an `auth_file` that holds the passwords in plain text, or a backend that trusts the proxy's address.
 - **Missing `[health] user` hides WAL LSNs:** Always configure `[health] user` when using `[lag_routing] causal_lsn = true` or HTTP `X-Helios-Commit-LSN`.
 - **Row-isolation defense-in-depth:** `[multi_tenancy]` SQL rewriting protects simple/extended statements; always pair it with native PostgreSQL RLS (`CREATE POLICY`) or restricted tenant roles as your hard boundary.
 
@@ -72,4 +73,4 @@ heliosdb-proxy top --admin http://127.0.0.1:9090 --once --json | jq '{pools, sta
 
 - `heliosproxy-overview` — pick another domain skill
 - `heliosproxy-sharding` — `SET helios.tenant` sharded read+write pinning
-- Starter: [`examples/builders/nextjs-jwt-rls-pooling/`](../../examples/builders/nextjs-jwt-rls-pooling/README.md)
+- Starter: [`examples/builders/nextjs-jwt-rls-pooling/`](../../../examples/builders/nextjs-jwt-rls-pooling/README.md)

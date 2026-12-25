@@ -256,6 +256,22 @@ async fn commit_flush_client_write_failure_keeps_committed_history() {
     assert_eq!(committed(&server), 1);
 }
 
+/// The completion counts as well when the error that follows is in the same
+/// read from the backend.
+#[tokio::test]
+async fn commit_flush_an_error_in_the_same_read_does_not_undo_commit() {
+    let server = server();
+    let session = make_test_session();
+    open_write(&server, &session, false).await;
+    register(&session, &[("end", "COMMIT"), ("later", "SELECT 1 / 0")]);
+    let error = frame(b'E', b"SERROR\0C22012\0Mdivision by zero\0\0");
+    let both = [done("COMMIT"), error].concat();
+    relay(&server, &session, &both).await;
+    relay(&server, &session, &frame(b'Z', b"I")).await;
+    let history = server.state.transaction_journal.committed_after(0).await;
+    assert_eq!((history.len(), committed(&server)), (1, 1));
+}
+
 #[tokio::test]
 async fn commit_flush_later_error_or_close_does_not_undo_commit() {
     for close in [false, true] {

@@ -334,11 +334,10 @@ pub struct ProxyConfig {
     /// Additional function names (unqualified, case-insensitive) that in-session
     /// Transaction Replay may treat as side-effect-free when deciding whether an
     /// interrupted read can be re-executed on the replacement backend (TR-03).
-    /// The built-in policy allows only PostgreSQL's own pure/stable functions; a
-    /// read that calls anything else — a user-defined function, `nextval`,
-    /// `pg_notify`, `set_config`, advisory locks — is never re-executed on an
-    /// unknown outcome because it might have already run. List your own provably
-    /// pure functions here to make reads that call them eligible again.
+    /// No function is trusted unless it is listed, PostgreSQL's own included: a
+    /// read that calls any other one is never re-executed on an unknown outcome
+    /// because it might have already run. List provably pure functions here to
+    /// make reads that call them eligible.
     #[serde(default)]
     pub tr_read_functions: Vec<String>,
     /// Connection pool configuration
@@ -526,7 +525,7 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub tr: TrConfig,
     /// Multi-proxy fleet coordination (`[fleet]`, `PX-H01`): peer HMAC auth,
-    /// promotion quorum fencing, and invalidation fan-out. Default disabled.
+    /// promotion votes, and invalidation fan-out. Default disabled.
     #[serde(default)]
     pub fleet: FleetConfig,
     /// Intelligent database sharding (`[sharding]`, `PX-W09` Phases `S0`–`S5`).
@@ -553,15 +552,19 @@ pub struct ProxyConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ObservabilityConfig {
-    /// Enable OTLP/HTTP JSON tracing and `traceparent` propagation. Default `false`.
+    /// Record a span for each HTTP `/sql`, GraphQL and MCP gateway request.
+    /// Default `false`.
     pub enabled: bool,
-    /// Optional OTLP/HTTP JSON traces endpoint (e.g. `http://127.0.0.1:4318/v1/traces`).
+    /// URL the spans are sent to as OTLP/HTTP JSON, complete with its path
+    /// (e.g. `http://127.0.0.1:4318/v1/traces`). Unset: they are not exported.
     pub otlp_endpoint: Option<String>,
     /// Logical `service.name` resource attribute.
     pub service_name: String,
     /// Optional `deployment.environment` resource attribute.
     pub deployment_environment: Option<String>,
-    /// Head-sampling ratio in `[0.0, 1.0]`. Default `1.0`.
+    /// Share in `[0.0, 1.0]` of the requests without an inbound trace context
+    /// whose span is exported; an inbound context carries the caller's own
+    /// decision. Default `1.0`.
     pub sample_ratio: f64,
     /// Maximum spans buffered in memory before dropping newest. Default `4096`.
     pub max_queue_size: usize,
@@ -569,12 +572,15 @@ pub struct ObservabilityConfig {
     pub max_batch_size: usize,
     /// Periodic batch export flush interval in milliseconds. Default `2000`.
     pub export_interval_ms: u64,
-    /// HTTP export request timeout in milliseconds. Default `5000`.
+    /// HTTP export request timeout in milliseconds, and the limit of the whole
+    /// last export when the proxy stops. Default `5000`.
     pub export_timeout_ms: u64,
     /// Extra HTTP headers sent on OTLP export requests (omitted from serialized views).
     #[serde(default, skip_serializing)]
     pub headers: std::collections::BTreeMap<String, String>,
-    /// Extract and echo W3C `traceparent` headers and SQL comments when enabled.
+    /// Join the trace named by a request's W3C `traceparent` header (or SQL
+    /// comment, for `/sql`), and answer with the span's own `traceparent`.
+    /// Spans are recorded and exported either way. Default `true`.
     pub propagate_traceparent: bool,
 }
 
@@ -631,16 +637,47 @@ impl ObservabilityConfig {
                     "observability.service_name must not be empty when enabled".to_string(),
                 ));
             }
-            if let Some(ep) = self.otlp_endpoint.as_deref() {
-                let trimmed = ep.trim();
-                if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-                    return Err(ProxyError::Config(format!(
-                        "observability.otlp_endpoint must start with http:// or https://, got '{trimmed}'"
-                    )));
-                }
-            }
+            self.collector_url()?;
+            self.collector_headers()?;
         }
         Ok(())
+    }
+
+    /// `otlp_endpoint` as a URL. An error does not repeat the value, which can
+    /// contain credentials.
+    pub(crate) fn collector_url(&self) -> Result<Option<reqwest::Url>> {
+        let Some(endpoint) = self.otlp_endpoint.as_deref() else {
+            return Ok(None);
+        };
+        let invalid = |reason: &dyn std::fmt::Display| {
+            ProxyError::Config(format!(
+                "observability.otlp_endpoint must be an http:// or https:// URL: {reason}"
+            ))
+        };
+        let url = reqwest::Url::parse(endpoint.trim()).map_err(|e| invalid(&e))?;
+        match url.scheme() {
+            "http" | "https" => Ok(Some(url)),
+            scheme => Err(invalid(&format_args!("its scheme is {scheme}"))),
+        }
+    }
+
+    /// `headers` as the HTTP client takes them. An error names the header, but
+    /// does not show its value.
+    pub(crate) fn collector_headers(&self) -> Result<reqwest::header::HeaderMap> {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+        let mut headers = HeaderMap::new();
+        for (name, value) in &self.headers {
+            let invalid =
+                |what: &str| ProxyError::Config(format!("observability.headers: {name:?} {what}"));
+            let key = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| invalid("is not a valid HTTP header name"))?;
+            let mut value = HeaderValue::from_str(value).map_err(|_| {
+                invalid("has a value that an HTTP header cannot carry, such as a line break")
+            })?;
+            value.set_sensitive(true);
+            headers.insert(key, value);
+        }
+        Ok(headers)
     }
 }
 
@@ -651,7 +688,7 @@ pub enum RuntimeMode {
     /// Standard Tokio multi-threaded work-stealing runtime (default).
     #[default]
     WorkStealing,
-    /// Shared-nothing thread-per-core `epoll` workers with least-loaded dispatch.
+    /// One `epoll` worker for each core, with least-loaded dispatch.
     ThreadPerCore,
 }
 
@@ -686,15 +723,18 @@ impl IoDriver {
     }
 }
 
-/// Shared-nothing `thread_per_core` runtime configuration (`[runtime]`).
+/// Runtime configuration (`[runtime]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeConfig {
     /// Scheduler mode (`work_stealing` default, or `thread_per_core`).
     pub mode: RuntimeMode,
-    /// Worker thread count for `thread_per_core` (`0` = auto-detect allowed CPUs).
+    /// Worker thread count for `thread_per_core`, at most
+    /// [`RuntimeConfig::MAX_WORKERS`]. `0`: as many as the process may run at
+    /// once (its CPU affinity and container CPU limit).
     pub workers: usize,
-    /// Pin each worker thread 1:1 to a physical-first CPU core (`sched_setaffinity`).
+    /// Pin each worker thread 1:1 to a physical-first CPU core
+    /// (`sched_setaffinity`, Linux only).
     pub pin_cores: bool,
     /// I/O event loop driver (`auto` or `epoll`).
     pub driver: IoDriver,
@@ -715,8 +755,18 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// Most worker threads `[runtime] workers` may ask for.
+    pub const MAX_WORKERS: usize = 1024;
+
     /// Validate `[runtime]` bounds.
     pub fn validate(&self) -> Result<()> {
+        if self.workers > Self::MAX_WORKERS {
+            return Err(ProxyError::Config(format!(
+                "runtime.workers must be <= {} (got {}; 0 picks a count that fits the host)",
+                Self::MAX_WORKERS,
+                self.workers
+            )));
+        }
         if self.metrics_flush_interval_ms == 0 {
             return Err(ProxyError::Config(
                 "runtime.metrics_flush_interval_ms must be >= 1".to_string(),
@@ -735,11 +785,44 @@ pub struct OadsConfig {
     /// Target OADS specification version advertised to clients and hooks.
     pub spec_version: String,
     /// Emit `X-OADS-*` / `X-Trust-Envelope` / `X-SpecTX-*` headers on HTTP/MCP responses.
+    /// Not applied yet, like the two keys below: setting one logs a warning.
     pub emit_headers: bool,
     /// Fail closed when required OADS headers are malformed or fail verification.
     pub strict_headers: bool,
     /// Optional explicit allow-list of enabled OADS standards (empty = all registered).
     pub enabled_standards: Vec<String>,
+}
+
+impl OadsConfig {
+    /// The keys set to something other than their default that nothing reads
+    /// yet.
+    pub(crate) fn unapplied_keys(&self) -> Vec<&'static str> {
+        let default = Self::default();
+        [
+            ("emit_headers", self.emit_headers != default.emit_headers),
+            (
+                "strict_headers",
+                self.strict_headers != default.strict_headers,
+            ),
+            (
+                "enabled_standards",
+                self.enabled_standards != default.enabled_standards,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect()
+    }
+
+    fn warn_unapplied_keys(&self) {
+        let keys = self.unapplied_keys();
+        if self.enabled && !keys.is_empty() {
+            tracing::warn!(
+                ?keys,
+                "[oads]: these keys are accepted but not applied by this version"
+            );
+        }
+    }
 }
 
 impl Default for OadsConfig {
@@ -953,6 +1036,19 @@ impl ShardingConfig {
         }
     }
 
+    /// What a two-phase commit without a coordinator log means, when these
+    /// settings ask for that.
+    pub(crate) fn two_phase_without_log(&self) -> Option<&'static str> {
+        (self.enabled
+            && self.resolved_two_phase_mode() != TwoPhaseCommitMode::Off
+            && self.two_phase_journal_dir.is_none())
+        .then_some(
+            "sharding.two_phase_journal_dir is not set: cross-shard transactions that a crash of \
+             the proxy interrupts stay prepared on the shards, holding their locks, until someone \
+             ends them by hand",
+        )
+    }
+
     /// Validate shard layout, slot ranges, table key policies, and limits.
     pub fn validate(&self) -> Result<()> {
         if self.max_scatter_wait_ms == 0 {
@@ -1050,15 +1146,17 @@ pub struct FleetConfig {
     /// Bound (ms) on peer fan-out / vote RPCs. Default `1500`.
     #[serde(default = "default_fleet_fanout_timeout_ms")]
     pub fanout_timeout_ms: u64,
-    /// Opt-in cross-proxy warm session handoff over `[fleet]` + signed
-    /// `ResumeToken` (`session_migrate`). Default `false` (zero overhead when off).
+    /// Experimental: at a binary handoff (SIGUSR2) send the user, database and
+    /// node of every open session to the `[fleet]` peers, signed. Nothing is
+    /// restored from it: clients reconnect. Default `false`.
     #[serde(default)]
     pub session_migrate_enabled: bool,
-    /// Maximum warm sessions retained for handoff when `session_migrate_enabled = true`.
-    /// Default `10000`.
+    /// Most own sessions recorded for a handoff, and most sessions of peers
+    /// kept. Default `10000`.
     #[serde(default = "default_fleet_session_migrate_max_sessions")]
     pub session_migrate_max_sessions: usize,
-    /// Allow schema-only temp-table migration during warm session handoff. Default `false`.
+    /// Reserved, without effect: the proxy records no temporary tables.
+    /// Default `false`.
     #[serde(default)]
     pub session_migrate_temp_tables: bool,
     /// Maximum age (seconds) accepted for a handoff `ResumeToken`. Default `300`.
@@ -1124,7 +1222,7 @@ pub struct TrConfig {
     #[serde(default)]
     pub restore_temp_tables: bool,
     /// Restore read-only, non-volatile `WITH HOLD` cursors on failover by
-    /// re-declaring and positioning them (`MOVE ABSOLUTE`). Default `false`.
+    /// re-declaring and positioning them (`MOVE FORWARD`). Default `false`.
     #[serde(default)]
     pub restore_cursors: bool,
     /// Maximum tracked cursors per session when `restore_cursors = true`.
@@ -1434,8 +1532,8 @@ pub struct JournalToml {
     #[serde(default = "default_journal_fsync_interval_ms")]
     pub fsync_interval_ms: u64,
     /// Bounded queue between the data path and the segment writer. A full
-    /// queue never stalls a client: the record is dropped and counted
-    /// (`journal_dropped_total`, and `coverage.dropped_transactions`).
+    /// queue never stalls a client: the record is dropped, counted
+    /// (`coverage.dropped_transactions`) and logged.
     #[serde(default = "default_journal_writer_queue")]
     pub writer_queue: usize,
 }
@@ -1564,6 +1662,8 @@ pub struct BranchConfig {
     pub route_mode: BranchRouteMode,
     /// Branch names a session may be moved to; empty: any valid name
     /// (letters, digits and `_`, not starting with a digit, at most 63).
+    /// It also names databases the MCP branch tools may use and drop although
+    /// the proxy did not create them.
     #[serde(default)]
     pub route_allow: Vec<String>,
 }
@@ -3420,7 +3520,7 @@ pub struct AutoPromoteConfig {
     #[serde(default = "default_auto_promote_fence_timeout_secs")]
     pub fence_timeout_secs: u64,
     /// Prefer `synchronous = true` standbys ahead of async standbys when
-    /// ranking promotion candidates (`failover_controller`). Default `true`.
+    /// ranking promotion candidates. Default `true`.
     #[serde(default = "default_true")]
     pub prefer_sync_standby: bool,
 }
@@ -3915,8 +4015,12 @@ pub struct MultiTenancyToml {
     /// Per-tenant overrides of `max_replay_bytes_per_tenant` (`0` = none for
     /// that tenant). Every key must be in `tenants`.
     pub tenant_max_replay_bytes: std::collections::BTreeMap<String, usize>,
-    /// Most recovery-journal bytes one known tenant may retain across active
-    /// and committed transactions. Zero means unlimited.
+    /// Most recovery-journal bytes one known tenant may retain in memory
+    /// across active and committed transactions. When they are used up, the
+    /// tenant's own oldest committed transactions make room, and
+    /// committed-history replay refuses the windows that need those; in
+    /// `[journal] dir` they stay. A transaction that does not fit even then
+    /// is kept as an incomplete marker. Zero means unlimited.
     pub max_journal_bytes_per_tenant: usize,
     /// Per-tenant overrides of `max_journal_bytes_per_tenant` (zero means
     /// unlimited). Every key must be in `tenants`.
@@ -6289,7 +6393,7 @@ pub struct LimitsToml {
     /// of a read the proxy may re-execute in the proxy until its
     /// ReadyForQuery, up to this many bytes. A backend fault before then has
     /// shown the client nothing, so the read is retried transparently instead
-    /// of the session being closed. A response that outgrows the bound is
+    /// of ending in an error (08007). A response that outgrows the bound is
     /// published at that point and streams on as usual. The client sees the
     /// first row only once the whole held response arrived, and each session
     /// may hold this many bytes. Default 0 = off (stream every response).
@@ -8663,6 +8767,9 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "health.password",
     "health.database",
     "topology.password",
+    "observability.otlp_endpoint",
+    "observability.deployment_environment",
+    "observability.headers",
     "auth.auth_file",
     "auth.default_role",
     "auth.tenant_claim",
@@ -9128,6 +9235,12 @@ impl ProxyConfig {
 
     /// Load configuration from file
     pub fn from_file(path: &str) -> Result<Self> {
+        Self::from_file_with(path, |_| {})
+    }
+
+    /// Load configuration from file and change it by `overrides`, such as
+    /// command-line flags, before it is validated.
+    pub fn from_file_with(path: &str, overrides: impl FnOnce(&mut Self)) -> Result<Self> {
         let path = Path::new(path);
 
         if !path.exists() {
@@ -9140,11 +9253,15 @@ impl ProxyConfig {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| ProxyError::Config(format!("Failed to read config: {}", e)))?;
 
-        Self::from_toml_str(&raw)
+        Self::from_toml_str_with(&raw, overrides)
     }
 
     /// Parse, env-expand (`${VAR}`), check ignored keys, and validate TOML text.
     pub fn from_toml_str(raw: &str) -> Result<Self> {
+        Self::from_toml_str_with(raw, |_| {})
+    }
+
+    fn from_toml_str_with(raw: &str, overrides: impl FnOnce(&mut Self)) -> Result<Self> {
         // Expand `${VAR}` / `${VAR:-default}` references before parsing — the
         // 12-factor substitution the shipped example configs advertise and use.
         // Fails fast (naming the variable) if a bare `${VAR}` has no value and
@@ -9209,6 +9326,7 @@ impl ProxyConfig {
         }
         config.ignored_keys = ignored;
 
+        overrides(&mut config);
         config.validate()?;
 
         Ok(config)
@@ -9335,10 +9453,6 @@ impl ProxyConfig {
             }
         }
         mt.validate(self)?;
-        // Bounded tenant recovery-journal budgets are compatible with a durable
-        // `[journal] dir` (`PX-S04`): incomplete markers are persisted as segment
-        // records and unrepresented capture gaps persist a `capture.gap` marker
-        // file so committed-history replay fails closed across restarts.
         // Each tenant cap builds a tokio semaphore, which panics above
         // `Semaphore::MAX_PERMITS`.
         let max_permits = tokio::sync::Semaphore::MAX_PERMITS;
@@ -9524,6 +9638,19 @@ impl ProxyConfig {
             self.sharding.validate()?;
         }
         self.runtime.validate()?;
+        self.oads.warn_unapplied_keys();
+        if let Some(warning) = self.sharding.two_phase_without_log() {
+            tracing::warn!("{warning}");
+        }
+        let unseen = self.gateways_without_plugins();
+        if !unseen.is_empty() {
+            tracing::warn!(
+                gateways = ?unseen,
+                "[plugins] run for PostgreSQL-wire sessions only: requests to these gateways are \
+                 not blocked, masked or audited by any plugin. Point the gateway's backend_host \
+                 and backend_port at this proxy's listen_address to have them applied"
+            );
+        }
         if self.topology.provider == TopologyProviderKind::Patroni {
             if self.topology.patroni_endpoints.is_empty() {
                 return Err(ProxyError::Config(
@@ -10607,38 +10734,7 @@ impl ProxyConfig {
     /// relay; a wildcard listener counts for a loopback backend on its
     /// port), or `[cache]` runs the logical source.
     pub fn mcp_tool_cache_sees_writes(&self) -> bool {
-        if self.cache.enabled && self.cache.invalidation_source == CacheInvalidationSource::Logical
-        {
-            return true;
-        }
-        let host = self
-            .mcp
-            .backend_host
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        let port = self.mcp.backend_port;
-        let same_host = |a: &str| {
-            a.trim_start_matches('[')
-                .trim_end_matches(']')
-                .eq_ignore_ascii_case(host)
-        };
-        if self
-            .nodes
-            .iter()
-            .any(|n| n.port == port && same_host(&n.host))
-        {
-            return true;
-        }
-        let Some((listen_host, listen_port)) = self.listen_address.rsplit_once(':') else {
-            return false;
-        };
-        if listen_port.parse::<u16>().ok() != Some(port) {
-            return false;
-        }
-        let listen_host = listen_host.trim_start_matches('[').trim_end_matches(']');
-        let loopback =
-            matches!(host, "127.0.0.1" | "::1") || host.eq_ignore_ascii_case("localhost");
-        same_host(listen_host) || (matches!(listen_host, "0.0.0.0" | "::" | "") && loopback)
+        self.gateway_backend_writes_seen(&self.mcp.backend_host, self.mcp.backend_port)
     }
 
     /// Whether writes to the HTTP gateway's backend are visible to its SQL
@@ -10715,13 +10811,17 @@ impl ProxyConfig {
                 .trim_end_matches(']')
                 .eq_ignore_ascii_case(host)
         };
-        if self
-            .nodes
+        self.nodes
             .iter()
             .any(|n| n.port == port && same_host(&n.host))
-        {
-            return true;
-        }
+            || self.is_own_listener(backend_host, port)
+    }
+
+    /// Whether a gateway's backend address is this proxy's own listener, so
+    /// that its statements run through the relay like those of any client. A
+    /// wildcard listener counts for a loopback backend on its port.
+    fn is_own_listener(&self, backend_host: &str, port: u16) -> bool {
+        let host = backend_host.trim_start_matches('[').trim_end_matches(']');
         let Some((listen_host, listen_port)) = self.listen_address.rsplit_once(':') else {
             return false;
         };
@@ -10731,7 +10831,33 @@ impl ProxyConfig {
         let listen_host = listen_host.trim_start_matches('[').trim_end_matches(']');
         let loopback =
             matches!(host, "127.0.0.1" | "::1") || host.eq_ignore_ascii_case("localhost");
-        same_host(listen_host) || (matches!(listen_host, "0.0.0.0" | "::" | "") && loopback)
+        listen_host.eq_ignore_ascii_case(host)
+            || (matches!(listen_host, "0.0.0.0" | "::" | "") && loopback)
+    }
+
+    /// The enabled gateways whose requests no plugin sees. Plugin hooks run
+    /// for PostgreSQL-wire sessions only, and a gateway opens its own backend
+    /// connections unless its backend is this proxy's listener.
+    pub(crate) fn gateways_without_plugins(&self) -> Vec<&'static str> {
+        let (http, graphql, mcp) = (&self.http_gateway, &self.graphql_gateway, &self.mcp);
+        [
+            (
+                "[http_gateway]",
+                http.enabled && !self.is_own_listener(&http.backend_host, http.backend_port),
+            ),
+            (
+                "[graphql_gateway]",
+                graphql.enabled
+                    && !self.is_own_listener(&graphql.backend_host, graphql.backend_port),
+            ),
+            (
+                "[mcp]",
+                mcp.enabled && !self.is_own_listener(&mcp.backend_host, mcp.backend_port),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(section, skipped)| (self.plugins.enabled && skipped).then_some(section))
+        .collect()
     }
 
     fn validate_schema_routing(&self) -> Result<()> {
@@ -12169,6 +12295,59 @@ mod tests {
         config
             .validate()
             .expect("tenant override disabling budget also remains valid");
+    }
+
+    /// An operator who asks for `strict_headers` must learn that nothing
+    /// enforces it.
+    #[test]
+    fn oads_keys_that_are_not_applied_are_named() {
+        assert!(OadsConfig::default().unapplied_keys().is_empty());
+        let oads = OadsConfig {
+            enabled: true,
+            strict_headers: true,
+            enabled_standards: vec!["OADS-001".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            oads.unapplied_keys(),
+            ["strict_headers", "enabled_standards"]
+        );
+    }
+
+    /// An operator who masks or audits with a plugin must learn that a gateway
+    /// goes around it.
+    #[test]
+    fn gateways_that_skip_the_plugins_are_named() {
+        let mut config = ProxyConfig {
+            listen_address: "0.0.0.0:6432".to_string(),
+            ..Default::default()
+        };
+        config.http_gateway.enabled = true;
+        config.graphql_gateway.enabled = true;
+        config.mcp.enabled = true;
+        assert!(config.gateways_without_plugins().is_empty(), "no plugins");
+        config.plugins.enabled = true;
+        assert_eq!(
+            config.gateways_without_plugins(),
+            ["[http_gateway]", "[graphql_gateway]", "[mcp]"]
+        );
+        // Through the proxy's own listener they are clients like any other.
+        config.http_gateway.backend_port = 6432;
+        config.mcp.backend_host = "localhost".to_string();
+        config.mcp.backend_port = 6432;
+        assert_eq!(config.gateways_without_plugins(), ["[graphql_gateway]"]);
+    }
+
+    #[test]
+    fn runtime_worker_count_is_bounded() {
+        let mut runtime = RuntimeConfig {
+            workers: RuntimeConfig::MAX_WORKERS,
+            ..Default::default()
+        };
+        assert!(runtime.validate().is_ok());
+        runtime.workers += 1;
+        let error = runtime.validate().unwrap_err().to_string();
+        assert!(error.contains("runtime.workers"), "{error}");
     }
 
     #[test]
@@ -16495,6 +16674,8 @@ exclude = true
         full.admin.db_vitals.password = Some("vp".into());
         full.admin.db_vitals.database = Some("vd".into());
         full.topology.password = Some("tp".into());
+        full.observability.otlp_endpoint = Some("http://otel:4318/v1/traces".into());
+        full.observability.deployment_environment = Some("prod".into());
         full.topology
             .heliosdb_endpoints
             .push("http://127.0.0.1:8080".into());
@@ -16683,6 +16864,7 @@ exclude = true
         populated_paths.insert("mcp.memory_backend_password".into());
         populated_paths.insert("lag_routing.causal_token_secret".into());
         populated_paths.insert("admin.db_vitals.password".into());
+        populated_paths.insert("observability.headers".into());
 
         let known = known_config_keys();
         let missing: Vec<&String> = populated_paths.difference(&known).collect();
@@ -17253,5 +17435,34 @@ authorization = "Bearer secret"
         cfg.observability.enabled = true;
         cfg.observability.otlp_endpoint = Some("ftp://bad".to_string());
         assert!(cfg.observability.validate().is_err());
+    }
+
+    /// What the exporter could not use fails at startup and in `check`, by an
+    /// error that does not show the credentials in it.
+    #[test]
+    fn observability_endpoint_and_headers_must_be_usable() {
+        const URL: &str = "https://user:hunter2@otel.example.com/v1/traces";
+        let load = |endpoint: &str, header: &str| {
+            ProxyConfig::from_toml_str(&format!(
+                "[[nodes]]\nhost = \"db\"\nrole = \"primary\"\n\
+                 [observability]\nenabled = true\notlp_endpoint = \"{endpoint}\"\n\
+                 deployment_environment = \"prod\"\n\
+                 [observability.headers]\n{header} = \"hunter2\"\n"
+            ))
+        };
+        let loaded = load(URL, "x-api-key").unwrap();
+        assert!(loaded.ignored_keys.is_empty(), "{:?}", loaded.ignored_keys);
+        for (endpoint, header, named) in [
+            ("ftp://user:hunter2@otel", "x-api-key", "otlp_endpoint"),
+            ("http://:hunter2@a b", "x-api-key", "otlp_endpoint"),
+            ("otel:4318/v1/traces", "x-api-key", "otlp_endpoint"),
+            ("", "x-api-key", "otlp_endpoint"),
+            (URL, "\"x api key\"", "x api key"),
+            (URL, "b = \"a\\nb\"\nc", "\"b\""),
+        ] {
+            let err = load(endpoint, header).unwrap_err().to_string();
+            assert!(err.contains(named), "{endpoint} {header}: {err}");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
     }
 }

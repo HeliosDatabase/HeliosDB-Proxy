@@ -26,10 +26,11 @@ additional Cargo feature flags explicitly.
 | Surface | When to use |
 |---|---|
 | `cargo install heliosdb-proxy --locked` | Operator install from crates.io (default features) |
-| `cargo install heliosdb-proxy --locked --features all-features,postgres-topology` | Full-featured install from crates.io |
+| `cargo install heliosdb-proxy --locked --features all-features,postgres-topology,oads,observability` | Install from crates.io with the features of the prebuilt binaries |
 | `git clone … && cargo build --release` | Developer install with custom `--features` |
-| Prebuilt binary from a GitHub release | Linux / macOS x86_64 and aarch64, built with `all-features,postgres-topology` |
-| `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.2.0` | Container deploy (Docker/K8s) |
+| Prebuilt binary from a GitHub release | Linux / macOS x86_64 and aarch64, built with `all-features,postgres-topology,oads,observability` since 3.5.0. Linux needs glibc 2.28 or newer (no musl) |
+| `scripts/install.sh` in the repository | Downloads that binary, checks its SHA-256 and installs it |
+| `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0` | Container deploy (Docker/K8s), same features, `linux/amd64` and `linux/arm64` |
 
 ## Recipes
 
@@ -38,7 +39,7 @@ additional Cargo feature flags explicitly.
 ```bash
 cargo install heliosdb-proxy --locked
 heliosdb-proxy --version
-# heliosdb-proxy 3.2.0
+# heliosdb-proxy 3.5.0
 ```
 
 Default features: `pool-modes` (Transaction Replay, Switchover Hold Gate,
@@ -51,25 +52,27 @@ Requires Rust 1.86+ (MSRV). Check with `rustc --version`.
 ### Recipe 2: Install a specific version or add as a library dependency
 
 ```bash
-cargo install heliosdb-proxy --version 3.2.0 --locked
+cargo install heliosdb-proxy --version 3.5.0 --locked
 
 # Or add heliosdb-proxy to another Rust project's Cargo.toml:
-cargo add heliosdb-proxy@3.2.0
+cargo add heliosdb-proxy@3.5.0
 ```
 
 ### Recipe 3: Install with all daemon features
 
 ```bash
-cargo install heliosdb-proxy --locked --features all-features,postgres-topology
+cargo install heliosdb-proxy --locked --features all-features,postgres-topology,oads,observability
 ```
 
 `all-features` enables every proxy feature module (`pool-modes`,
 `query-cache`, `routing-hints`, `lag-routing`, `rate-limiting`,
 `circuit-breaker`, `query-analytics`, `multi-tenancy`, `auth-proxy`,
 `ldap-auth`, `query-rewriting`, `wasm-plugins`, `graphql-gateway`,
-`schema-routing`, `anomaly-detection`, `edge-proxy`, `distribcache`).
-Adding `postgres-topology` enables `[topology] provider = "postgres"` /
-`"patroni"` and `[auto_promote]`.
+`schema-routing`, `anomaly-detection`, `edge-proxy`, `distribcache`,
+`heliosdb-topology`). Three features are not part of it:
+`postgres-topology` (`[topology] provider = "postgres"` / `"patroni"` and
+`[auto_promote]`), `oads` (`[oads]`) and `observability` (`[observability]`,
+OpenTelemetry traces).
 
 See [`_index/feature-matrix.md`](../_index/feature-matrix.md) for
 which feature unlocks which subsystem.
@@ -79,7 +82,7 @@ which feature unlocks which subsystem.
 ```bash
 git clone https://github.com/HeliosDatabase/HeliosDB-Proxy.git
 cd HeliosDB-Proxy
-cargo build --release --features all-features,postgres-topology
+cargo build --release --features all-features,postgres-topology,oads,observability
 ./target/release/heliosdb-proxy --version
 ```
 
@@ -93,8 +96,8 @@ cargo build --features wasm-plugins,auth-proxy,anomaly-detection
 ### Recipe 5: Docker image
 
 ```bash
-docker pull ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.2.0
-docker run --rm ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.2.0 --version
+docker pull ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0
+docker run --rm ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0 --version
 ```
 
 The image is published by `.github/workflows/docker.yml` on every
@@ -107,8 +110,8 @@ docker build -t my-heliosproxy:dev -f docker/Dockerfile .
 ### Recipe 6: Verify the install and deploy embedded skills
 
 ```bash
-heliosdb-proxy --help                  # subcommands (check, install skills) + daemon flags
-heliosdb-proxy --version               # heliosdb-proxy 3.2.0
+heliosdb-proxy --help                  # subcommands (check, top, shard, cluster, install skills) + daemon flags
+heliosdb-proxy --version               # heliosdb-proxy 3.5.0
 which heliosdb-proxy                   # ~/.cargo/bin/heliosdb-proxy
 heliosdb-proxy install skills --dry-run
 ```
@@ -125,9 +128,10 @@ heliosdb-proxy install skills --dry-run
   startup logs a warning; run `heliosdb-proxy check -c proxy.toml --strict`
   (or set `strict_config = true`) to fail fast when a configured subsystem
   is missing from the binary.
-- **`heliosdb-topology` is a library bridge only** — use
-  `postgres-topology` for daemon primary tracking against PostgreSQL,
-  Patroni, or PG-wire backends.
+- **Two topology features** — `postgres-topology` tracks the primary of
+  PostgreSQL and Patroni clusters, `heliosdb-topology` that of HeliosDB
+  nodes (`[topology] provider = "heliosdb"`). Only the second one is part
+  of `all-features`.
 
 ## See also
 
@@ -137,4 +141,4 @@ heliosdb-proxy install skills --dry-run
 - crates.io: <https://crates.io/crates/heliosdb-proxy>
 - docs.rs: <https://docs.rs/heliosdb-proxy>
 - Container: `ghcr.io/heliosdatabase/hdb-heliosdb-proxy`
-- Code: [`Cargo.toml`](../../Cargo.toml) (feature flag list)
+- Code: [`Cargo.toml`](../../../Cargo.toml) (feature flag list)

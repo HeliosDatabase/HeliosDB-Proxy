@@ -162,8 +162,12 @@ file name (version `0.0.0-dev`) with the hooks it exports. With
   `[plugins] enabled = false`.
 - **A plugin that would never run is refused**: a hook the module does not
   export with the ABI signature, a hook the proxy never calls (it calls
-  `pre_query`, `route`, `post_query`, `authenticate`), or no hooks. The
-  reason is in `GET /plugins/files` and the log.
+  `pre_query`, `rewrite` (since 3.5.0), `route`, `post_query`,
+  `authenticate`), or no hooks. The reason is in `GET /plugins/files` and
+  the log.
+- **Plugins run for PostgreSQL-wire sessions only.** Requests to the HTTP
+  SQL, GraphQL and MCP gateways do not pass them, unless the gateway's
+  backend is this proxy's own `listen_address`.
 - **`max_plugins`** (default 20) bounds the loaded set; a plugin over it
   waits (state `failed`, "max_plugins") until another is unloaded.
 - **Symlinks in `plugin_dir` are skipped.** Place real files there.
@@ -176,7 +180,7 @@ file name (version `0.0.0-dev`) with the hooks it exports. With
 - `heliosproxy-plugin-kv` — runtime config of a loaded plugin
 - `heliosproxy-plugin-catalog` — what's available to load
 - `heliosproxy-config` — `[plugins]` block
-- Demo: [`demos/v0.4.0/06-plugin-oci/`](../../demos/v0.4.0/06-plugin-oci/) — pack-and-load end-to-end
-- Demo: [`demos/v0.4.0/08-trust-root/`](../../demos/v0.4.0/08-trust-root/) — unsigned vs enforced
+- Demo: [`demos/v0.4.0/06-plugin-oci/`](../../../demos/v0.4.0/06-plugin-oci/) — pack-and-load end-to-end
+- Demo: [`demos/v0.4.0/08-trust-root/`](../../../demos/v0.4.0/08-trust-root/) — unsigned vs enforced
 - Docs: "Loading, reloading and the plugin directory" in `docs/configuration.md`
-- Code: [`src/plugins/mod.rs`](../../src/plugins/mod.rs) (`PluginManager::rescan`)
+- Code: [`src/plugins/mod.rs`](../../../src/plugins/mod.rs) (`PluginManager::rescan`)

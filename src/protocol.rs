@@ -1309,6 +1309,26 @@ impl AuthRequest {
     }
 }
 
+/// Pairs of texts for the tests of code that reads SQL at byte offsets:
+/// `base` (ASCII) with a character of 2, 3 or 4 bytes at every byte offset
+/// from 1 to 32, and the same text with that many ASCII letters in its place,
+/// which such code has to read the same way.
+#[cfg(test)]
+pub(crate) fn multibyte_twins(base: &str) -> Vec<(String, String)> {
+    let base = format!("{base:<32}");
+    let mut pairs = Vec::new();
+    for (wide, letters) in [("é", "xx"), ("表", "xxx"), ("🦀", "xxxx")] {
+        for at in 1..=32 {
+            let (head, tail) = base.split_at(at);
+            pairs.push((
+                format!("{head}{wide}{tail}"),
+                format!("{head}{letters}{tail}"),
+            ));
+        }
+    }
+    pairs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

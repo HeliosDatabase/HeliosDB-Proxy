@@ -36,6 +36,10 @@ pub struct MirrorMetrics {
     pub dropped: AtomicU64,
     /// Apply/connect failures.
     pub errors: AtomicU64,
+    /// Writes that ran but were never offered to the mirror: those of the
+    /// extended protocol, those `sample_rate` left out, and simple ones that
+    /// their first word does not show as writes.
+    pub unmirrored: AtomicU64,
     /// Woken after each statement the worker applies or fails, so a cutover
     /// that holds writes waits for the backlog to drain without polling.
     pub progress: tokio::sync::Notify,
@@ -51,12 +55,14 @@ pub struct MigrationStatus {
     pub mirrored: u64,
     pub dropped: u64,
     pub errors: u64,
+    /// Writes that ran on the primary and that the mirror did not take.
+    pub unmirrored: u64,
     /// Statements accepted but not yet successfully applied: queue backlog
     /// plus statements whose apply failed (see `errors`). A failed apply must
     /// not cancel itself out of this number.
     pub lag: u64,
     /// True when the mirror is enabled, the backlog is drained, and nothing
-    /// has been dropped or failed — i.e. the secondary is caught up and a
+    /// has been dropped, failed or gone past it — i.e. the secondary is caught up and a
     /// cutover is safe with respect to the mirrored write set.
     pub migration_ready: bool,
 }
@@ -67,6 +73,7 @@ pub fn status(target: &str, writes_only: bool, m: &MirrorMetrics) -> MigrationSt
     let mirrored = m.mirrored.load(Ordering::Relaxed);
     let dropped = m.dropped.load(Ordering::Relaxed);
     let errors = m.errors.load(Ordering::Relaxed);
+    let unmirrored = m.unmirrored.load(Ordering::Relaxed);
     let lag = enqueued.saturating_sub(mirrored);
     MigrationStatus {
         enabled: true,
@@ -76,8 +83,9 @@ pub fn status(target: &str, writes_only: bool, m: &MirrorMetrics) -> MigrationSt
         mirrored,
         dropped,
         errors,
+        unmirrored,
         lag,
-        migration_ready: lag == 0 && dropped == 0 && errors == 0,
+        migration_ready: lag == 0 && dropped == 0 && errors == 0 && unmirrored == 0,
     }
 }
 
@@ -112,6 +120,13 @@ impl MirrorHandle {
 }
 
 impl MirrorHandle {
+    /// Count `n` writes that ran and that this mirror does not take.
+    pub(crate) fn note_unmirrored(&self, n: usize) {
+        self.metrics
+            .unmirrored
+            .fetch_add(n as u64, Ordering::Relaxed);
+    }
+
     /// Offer one statement to the mirror. `is_write` is the data path's
     /// already-computed verb classification (avoids re-parsing). Non-blocking:
     /// drops (and counts) when the queue is full. Returns immediately.
@@ -123,6 +138,7 @@ impl MirrorHandle {
             // Cheap per-call sample without locking a shared RNG.
             use rand::Rng;
             if rand::thread_rng().gen::<f64>() >= self.sample_rate {
+                self.note_unmirrored(usize::from(is_write));
                 return;
             }
         }
@@ -540,5 +556,14 @@ mod tests {
             !st.migration_ready,
             "dropped writes must block migration_ready"
         );
+    }
+
+    #[test]
+    fn writes_the_mirror_never_saw_block_readiness() {
+        let m = MirrorMetrics::default();
+        m.unmirrored.store(1, Ordering::Relaxed);
+        let st = status("mirror:5432", true, &m);
+        assert_eq!((st.unmirrored, st.lag), (1, 0));
+        assert!(!st.migration_ready);
     }
 }

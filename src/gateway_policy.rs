@@ -354,7 +354,7 @@ pub struct GatewayPolicy {
     branch_manager: Option<Arc<crate::branch::BranchManager>>,
     /// Live daemon route explainer (`D3` MCP `explain_route` parity with PG-wire).
     route_explainer: Option<Arc<dyn crate::server::explain_helios::RouteExplainer>>,
-    /// Optional OADS Phases A/B/C hook registry (`[oads]` + `ProxyServer::with_oads_registry`).
+    /// Optional OADS hook registry (`[oads]` + `ProxyServer::with_oads_registry`).
     #[cfg(feature = "oads")]
     oads: Option<Arc<crate::oads::OadsRegistry>>,
 }
@@ -592,7 +592,7 @@ impl GatewayPolicy {
                     std::time::Instant::now(),
                 );
                 for ev in events {
-                    tracing::warn!(anomaly = ?ev, "gateway anomaly detected");
+                    tracing::warn!(anomaly = ?ev.without_sql(), "gateway anomaly detected");
                 }
             }
         }

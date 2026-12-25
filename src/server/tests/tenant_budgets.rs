@@ -62,6 +62,24 @@ fn text_data_row(values: &[&str]) -> Vec<u8> {
     wire(b'D', &body)
 }
 
+/// Whether `sql` reads one of the two tables whose rows the fake backend
+/// answers with [`compared_row`].
+fn reads_compared(sql: &str) -> bool {
+    sql.contains("SELECT v FROM compared") || sql.contains("SELECT v FROM per_connection")
+}
+
+/// The row `sql` reads and its completion: from the table `per_connection`
+/// the value is the connection's own number, so that another connection
+/// answers differently.
+fn compared_row(sql: &str, pid: u32) -> Vec<u8> {
+    let value = if sql.contains("per_connection") {
+        pid.to_string()
+    } else {
+        "1".to_string()
+    };
+    [text_data_row(&[&value]), wire(b'C', &cstring("SELECT 1"))].concat()
+}
+
 /// A real, bounded settings exchange, consumed by the production scope parser.
 /// No cache-scope override is installed on the connection.
 fn show_all_reply(status: u8) -> Vec<u8> {
@@ -168,6 +186,15 @@ struct BackendCtl {
     startup_params: StdMutex<Vec<HashMap<String, String>>>,
     /// A killed connection is reset (RST) instead of closed (FIN).
     reset_on_kill: std::sync::atomic::AtomicBool,
+    /// Every login is asked for a password.
+    asks_password: std::sync::atomic::AtomicBool,
+    /// Every login is refused with this SQLSTATE.
+    refuse_login: StdMutex<Option<&'static str>>,
+    /// A Parse whose SQL contains this fails (42P01), as once its table is
+    /// gone.
+    refuse_parse: StdMutex<Option<&'static str>>,
+    /// Every Parse waits for `release_slow`, as for its table's lock.
+    hold_parses: std::sync::atomic::AtomicBool,
 }
 
 /// What a fake backend connection is doing besides answering messages.
@@ -223,7 +250,8 @@ fn status_after(sql: &str, status: u8) -> u8 {
 /// `CommandComplete` + `ReadyForQuery` (tracking BEGIN/COMMIT), a
 /// `COPY ... FROM STDIN` gets `CopyInResponse` and is answered at its
 /// `CopyDone` (one of `missing_table` fails at once, 42P01), and the
-/// extended protocol gets 1/2/C/Z (nothing for Flush),
+/// extended protocol gets 1/2/C/Z (nothing for Flush; a notice before the 1
+/// of SQL containing `noticed`),
 /// with the same transaction tracking and an extended-protocol COPY. As in
 /// PostgreSQL, a simple Query destroys the unnamed statement and portal, and
 /// a portal ends with its transaction. A Bind of a statement the connection
@@ -281,6 +309,10 @@ impl FakeBackend {
             startup_databases: StdMutex::new(Vec::new()),
             startup_params: StdMutex::new(Vec::new()),
             reset_on_kill: std::sync::atomic::AtomicBool::new(false),
+            asks_password: std::sync::atomic::AtomicBool::new(false),
+            refuse_login: StdMutex::new(None),
+            refuse_parse: StdMutex::new(None),
+            hold_parses: std::sync::atomic::AtomicBool::new(false),
         });
         let accept_ctl = Arc::clone(&ctl);
         tokio::spawn(async move {
@@ -343,6 +375,17 @@ impl FakeBackend {
                     break;
                 }
             }
+        }
+        if ctl.asks_password.load(Ordering::Relaxed) {
+            let _ = sock.write_all(&wire(b'R', &[0, 0, 0, 3])).await;
+            let _ = sock.read_u8().await;
+            return;
+        }
+        let refused = *ctl.refuse_login.lock().unwrap();
+        if let Some(code) = refused {
+            let error = format!("SFATAL\0VFATAL\0C{code}\0Mno login\0\0");
+            let _ = sock.write_all(&wire(b'E', error.as_bytes())).await;
+            return;
         }
         let kill = Arc::new(Notify::new());
         ctl.kills.lock().unwrap().insert(pid, Arc::clone(&kill));
@@ -545,6 +588,31 @@ impl FakeBackend {
                 b'Q' if crate::server::cache_deps::test_support::is_resolver(&text) => {
                     crate::server::cache_deps::test_support::conventional(&text, status)
                 }
+                b'Q' if reads_compared(&text) => {
+                    status = status_after(&text, status);
+                    let mut reply = Vec::new();
+                    if text.starts_with("BEGIN") {
+                        reply.extend(wire(b'C', b"BEGIN\0"));
+                    }
+                    reply.extend(text_row_description(&["v"]));
+                    reply.extend(compared_row(&text, pid));
+                    reply.extend(wire(b'Z', &[status]));
+                    reply
+                }
+                b'Q' if text.ends_with("TO STDOUT") => {
+                    status = status_after(&text, status);
+                    let mut reply = Vec::new();
+                    if text.starts_with("BEGIN") {
+                        reply.extend(wire(b'C', b"BEGIN\0"));
+                    }
+                    reply.extend(wire(b'H', &[0, 0, 0]));
+                    // As a DataRow, of which only the value matters here.
+                    reply.extend(wire(b'd', &compared_row(&text, pid)));
+                    reply.extend(wire(b'c', &[]));
+                    reply.extend(wire(b'C', b"COPY 1\0"));
+                    reply.extend(wire(b'Z', &[status]));
+                    reply
+                }
                 b'Q' if text == "SELECT v FROM scope_tenant_fixture" => [
                     text_row_description(&["v"]),
                     text_data_row(&["1"]),
@@ -580,8 +648,24 @@ impl FakeBackend {
                     [wire(b'C', &cstring(&tag)), wire(b'Z', &[status])].concat()
                 }
                 b'P' => {
-                    statements.insert(cstrings(0), text);
-                    wire(b'1', &[])
+                    if ctl.hold_parses.load(Ordering::Relaxed) {
+                        ctl.slow.acquire().await.unwrap().forget();
+                    }
+                    let refuse = *ctl.refuse_parse.lock().unwrap();
+                    if refuse.is_some_and(|gone| text.contains(gone)) {
+                        // An unnamed Parse destroys the statement before it.
+                        statements.remove("");
+                        mode = BackendMode::SkipToSync;
+                        wire(b'E', b"SERROR\0C42P01\0Mrelation does not exist\0\0")
+                    } else {
+                        let mut reply = Vec::new();
+                        if text.contains("noticed") {
+                            reply = wire(b'N', b"SNOTICE\0C42622\0Midentifier truncated\0\0");
+                        }
+                        statements.insert(cstrings(0), text);
+                        reply.extend(wire(b'1', &[]));
+                        reply
+                    }
                 }
                 b'B' => match statements.get(&cstrings(1)) {
                     Some(sql) => {
@@ -617,7 +701,13 @@ impl FakeBackend {
                         ctl.slow.acquire().await.unwrap().forget();
                     }
                     status = status_after(&bound, status);
-                    wire(b'C', &cstring("SELECT 1"))
+                    if reads_compared(&bound) {
+                        compared_row(&bound, pid)
+                    } else if bound.starts_with("BEGIN") {
+                        wire(b'C', &cstring("BEGIN"))
+                    } else {
+                        wire(b'C', &cstring("SELECT 1"))
+                    }
                 }
                 b'C' => {
                     if let Some(name) = text.strip_prefix('S') {
@@ -1683,6 +1773,58 @@ async fn journal_keeps_flushed_write_completions_and_cycle_positions() {
     );
 }
 
+/// The journal keeps the text the backend ran, with the tenant's row filter,
+/// so that a replay of it changes no other tenant's rows.
+#[tokio::test]
+async fn the_journal_keeps_the_text_the_backend_ran() {
+    let h = Harness::new(0, None, |c| {
+        c.multi_tenancy.tenant_tables = vec!["orders".into()];
+    })
+    .await;
+    let mut a = h.connect("acme").await;
+    let sql = "delete from orders where status = 'old'";
+    assert_served(&a.query(sql).await, b'I');
+    h.until("acme", "the journaled write released its permit", |s| {
+        s.queries_active == 0
+    })
+    .await;
+    let log = h.backend.log();
+    let sent = log
+        .iter()
+        .find(|s| s.tag == b'Q' && s.text.contains("'old'"))
+        .expect("the write reached the backend");
+    assert!(sent.text.contains("acme"), "no row filter: {}", sent.text);
+    let journaled = h.state.transaction_journal.committed_after(0).await;
+    assert_eq!(journaled.len(), 1);
+    assert_eq!(journaled[0].entries[0].statement, sent.text);
+}
+
+/// Statements with characters of two to four bytes, wherever they stand, are
+/// relayed unchanged in both protocols.
+#[tokio::test]
+async fn multibyte_statements_are_relayed_in_both_protocols() {
+    let h = Harness::new(0, None, |c| {
+        c.multi_tenancy.enabled = false;
+    })
+    .await;
+    let mut a = h.connect("acme").await;
+    for sql in [
+        "SET app.tenant = 'Société Générale'",
+        "SET application_name='émile'",
+        "SET app.société = 'x'",
+        "SELECT 1 INTO 表名前",
+        "SELECT calculé(SELECT max(x) FROM t) -- 🦀",
+        "/* Привет, мир */ SELECT 1",
+    ] {
+        assert_served(&a.query(sql).await, b'I');
+        a.send(&[cycle(sql), sync()].concat()).await;
+        assert_eq!(tags(&a.until_ready().await), b"12CZ", "{sql}");
+        let log = h.backend.log();
+        let relayed = log.iter().filter(|s| s.text == sql).map(|s| s.tag);
+        assert_eq!(relayed.collect::<Vec<_>>(), b"QP", "{sql}");
+    }
+}
+
 struct Harness {
     server: ProxyServer,
     state: Arc<ServerState>,
@@ -2247,6 +2389,32 @@ async fn a_connection_holding_an_unnamed_statement_is_never_parked_unreset() {
         assert_eq!(tags(&reply), b"EZ", "promotion {promote}: {reply:?}");
         assert_eq!(sqlstate(&reply[0]), "26000", "promotion {promote}");
     }
+}
+
+/// With `skip_clean_reset` a setting whose value is not UTF-8 does not reach
+/// the next client: its connection is reset before it is parked.
+#[cfg(feature = "pool-modes")]
+#[tokio::test]
+async fn a_connection_with_a_latin1_setting_is_never_parked_unreset() {
+    let h = Harness::new(0, None, |c| {
+        transaction_pooling(c, true);
+        c.pool_mode.skip_clean_reset = true;
+        // The tenants' row filter would refuse the text (22021).
+        c.multi_tenancy.enabled = false;
+    })
+    .await;
+    let mut a = h.connect("acme").await;
+    a.send(&wire(b'Q', b"SET app.tenant = 'Soci\xe9t\xe9'\0"))
+        .await;
+    assert_served(&a.until_ready().await, b'I');
+    let ran_on = h
+        .backend
+        .log()
+        .iter()
+        .rfind(|s| s.tag == b'Q')
+        .unwrap()
+        .conn;
+    h.until_conn_got(ran_on, RESET_ANSWERED).await;
 }
 
 #[tokio::test]
@@ -3099,6 +3267,53 @@ async fn a_lock_a_replayed_transaction_took_again_keeps_the_permit() {
     h.until("acme", "the permit returned", |s| s.queries_active == 0)
         .await;
     assert_served(&b.query("select 'b'").await, b'I');
+}
+
+/// Many drivers send `BEGIN` together with the first statement, and some
+/// read the first results before their Sync. What the client read there is
+/// compared at a replay like any later result: with the same data on the
+/// replacement the transaction goes on, with other data it does not.
+#[tokio::test]
+async fn a_replay_compares_the_rows_read_with_the_begin() {
+    for (table, replayed) in [("compared", true), ("per_connection", false)] {
+        let read = format!("SELECT v FROM {table}");
+        let begin_and_read = [cycle("BEGIN"), cycle(&read)].concat();
+        let copy = format!("BEGIN; COPY {table} TO STDOUT");
+        for (shape, opening, early) in [
+            ("simple", wire(b'Q', &cstring(&format!("BEGIN; {read}"))), 0),
+            ("COPY", wire(b'Q', &cstring(&copy)), 0),
+            ("one cycle", [begin_and_read.clone(), sync()].concat(), 0),
+            (
+                "read before the Sync",
+                [begin_and_read, flush()].concat(),
+                7,
+            ),
+        ] {
+            let case = format!("{table}, {shape}");
+            let h = Harness::new(0, None, |c| {
+                c.tr_mode = crate::config::TrMode::Transaction;
+            })
+            .await;
+            let mut a = h.connect("acme").await;
+            a.send(&opening).await;
+            if early > 0 {
+                assert_eq!(tags(&a.frames(early).await), b"12C12DC", "{case}");
+                a.send(&sync()).await;
+            }
+            let opened = a.until_ready().await;
+            assert_eq!(opened.last().unwrap()[5], b'T', "{case}: {opened:?}");
+            h.backend.kill(a.key.0);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let answer = a.query("UPDATE t SET v = 2").await;
+            if replayed {
+                assert_served(&answer, b'T');
+                assert_served(&a.query("COMMIT").await, b'I');
+            } else {
+                assert_eq!(sqlstate(&answer[0]), "40001", "{case}: {answer:?}");
+                assert!(!h.backend.saw_query("UPDATE t SET v = 2"), "{case}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -5827,6 +6042,12 @@ fn session_locks_are_tracked_by_their_statements() {
     session.last_response_error.store(true, Ordering::Relaxed);
     ProxyServer::note_session_locks(&mut holds, "SELECT pg_advisory_unlock_all()", &session);
     assert!(holds);
+    // So does one behind a COPY whose data the client has yet to send.
+    session.last_response_error.store(false, Ordering::Relaxed);
+    session.copy_in_progress.store(true, Ordering::Relaxed);
+    let copy = "COPY t FROM STDIN; SELECT pg_advisory_unlock_all()";
+    ProxyServer::note_session_locks(&mut holds, copy, &session);
+    assert!(holds);
 }
 
 /// A statement takes a session-level advisory lock when it names one of
@@ -5834,8 +6055,8 @@ fn session_locks_are_tracked_by_their_statements() {
 /// (a literal or a `DO` body may run it); other text containing
 /// `advisory_lock` takes none. Only a real call of `pg_advisory_unlock_all()`
 /// clears the mark: its name in a literal, a comment, a quoted identifier,
-/// or a statement the scan cannot read (a backslash, an unterminated
-/// literal) does not.
+/// a statement that can succeed without running it, or one the scan cannot
+/// read (a backslash, an unterminated literal) does not.
 #[test]
 fn session_locks_are_taken_by_statements_naming_the_lock_functions() {
     for sql in [
@@ -5880,6 +6101,8 @@ fn session_locks_are_taken_by_statements_naming_the_lock_functions() {
         "SELECT pg_catalog.pg_advisory_unlock_all()",
         "/* done */ SELECT pg_advisory_unlock_all()",
         "SELECT pg_advisory_unlock_all/**/()",
+        "VALUES (pg_advisory_unlock_all())",
+        "EXPLAIN SELECT 1; SELECT pg_advisory_unlock_all(); RESET ALL;",
     ] {
         assert!(ProxyServer::calls_unlock_all(sql), "{sql}");
     }
@@ -5894,6 +6117,11 @@ fn session_locks_are_taken_by_statements_naming_the_lock_functions() {
         "SELECT E'\\' pg_advisory_unlock_all() --'",
         "SELECT 'x pg_advisory_unlock_all()",
         "SELECT pg_advisory_unlock(1)",
+        "EXPLAIN SELECT pg_advisory_unlock_all()",
+        "PREPARE u AS SELECT pg_advisory_unlock_all()",
+        "DECLARE c CURSOR FOR SELECT pg_advisory_unlock_all()",
+        "WITH u AS (SELECT pg_advisory_unlock_all()) SELECT 1",
+        "SELECT 1; EXPLAIN SELECT pg_advisory_unlock_all()",
     ] {
         assert!(!ProxyServer::calls_unlock_all(sql), "{sql}");
     }
@@ -6481,6 +6709,11 @@ async fn a_client_cancel_goes_to_the_server_its_key_came_from() {
             .expect("the key was registered")
             .as_legacy()
             .expect("legacy 4-byte key");
+        // The session takes the connection over, as after every startup.
+        let mut bc = BackendConn::new(backend);
+        bc.backend_key = session.cancel_key.get().cloned();
+        let mut conns = ConnMap::default();
+        ProxyServer::hold_conn(&mut conns, &node, bc, &session);
 
         h.cancel(key).await;
         assert_eq!(
@@ -7787,6 +8020,97 @@ async fn an_extended_unlock_returns_the_permit() {
     }
 }
 
+/// An unlock counts once it succeeded, wherever a Flush, a Sync or a simple
+/// Query falls in its cycle: one that is never executed, that fails, or that
+/// a later lock follows keeps the permit; one that ran returns it, also when
+/// the rest of its cycle fails.
+#[tokio::test]
+async fn an_extended_unlock_counts_only_once_it_ran() {
+    const UNLOCK: &str = "SELECT pg_advisory_unlock_all()";
+    const FAILING: &str = "SELECT pg_advisory_unlock_all() /* violates */";
+    let bind_p1 = || wire(b'B', &[cstring("p1"), cstring(""), vec![0; 6]].concat());
+    let execute_p1 = || wire(b'E', &[cstring("p1"), vec![0; 4]].concat());
+    // What the client sends, part by part, with the tags of each answer.
+    type Part = (Vec<Vec<u8>>, &'static str);
+    let shapes: [(&str, bool, Vec<Part>); 8] = [
+        (
+            "bound, never executed",
+            false,
+            vec![(
+                vec![parse("", UNLOCK), bind_p1(), cycle("SELECT 1"), sync()],
+                "1212CZ",
+            )],
+        ),
+        (
+            "bound, then a simple Query",
+            false,
+            vec![
+                (vec![parse("", UNLOCK), bind_p1(), flush()], "12"),
+                (vec![query("SELECT 2")], "CZ"),
+                (vec![cycle("SELECT 3"), sync()], "12CZ"),
+            ],
+        ),
+        (
+            "failed before the Sync",
+            false,
+            vec![(vec![cycle(FAILING), flush()], "12E"), (vec![sync()], "Z")],
+        ),
+        (
+            "locked again",
+            false,
+            vec![
+                (vec![cycle(UNLOCK), flush()], "12C"),
+                (vec![cycle("SELECT pg_advisory_lock(8)"), sync()], "12CZ"),
+            ],
+        ),
+        (
+            "flushed",
+            true,
+            vec![(vec![cycle(UNLOCK), flush()], "12C"), (vec![sync()], "Z")],
+        ),
+        (
+            "flushed, then a simple Query",
+            true,
+            vec![
+                (vec![cycle(UNLOCK), flush()], "12C"),
+                (vec![query("SELECT 2")], "CZ"),
+            ],
+        ),
+        (
+            "executed after a Flush",
+            true,
+            vec![
+                (vec![parse("", UNLOCK), bind_p1(), flush()], "12"),
+                (vec![execute_p1(), sync()], "CZ"),
+            ],
+        ),
+        (
+            "before a failure",
+            true,
+            vec![(
+                vec![cycle(UNLOCK), cycle("SELECT 1 /* violates */"), sync()],
+                "12C12EZ",
+            )],
+        ),
+    ];
+    for (shape, released, parts) in shapes {
+        let h = Harness::new(0, None, |_| {}).await;
+        let mut a = h.connect("acme").await;
+        assert_served(&a.query("SELECT pg_advisory_lock(7)").await, b'I');
+        for (frames, answer) in parts {
+            a.send(&frames.concat()).await;
+            let got = tags(&a.frames(answer.len()).await);
+            assert_eq!(got, answer.as_bytes(), "{shape}");
+        }
+        // Idle again, with the permit or without it.
+        let held = usize::from(!released);
+        h.until("acme", shape, |s| {
+            s.queries_active == held && s.queries_idle == held
+        })
+        .await;
+    }
+}
+
 mod simple_query_payload_regressions {
     use super::*;
 
@@ -7988,6 +8312,47 @@ async fn journal_source_uses_startup_tenant_budget_identity() {
     drop(source);
 }
 
+/// After a restart a tenant's journal budget holds what it held before.
+#[tokio::test]
+async fn recovered_journal_history_is_charged_to_its_tenant() {
+    use crate::journal_capture::{Completion, ResponseOutcome, SessionCapture};
+
+    let dir = crate::test_tmp::tempdir();
+    let mut config = test_config();
+    config.multi_tenancy.enabled = true;
+    config.multi_tenancy.tenants = vec!["acme".into()];
+    config.multi_tenancy.max_journal_bytes_per_tenant = 4096;
+    config.journal.dir = dir.path().display().to_string();
+    let used = |server: &ProxyServer| {
+        let budget = server.state.tenant_slots.budget("acme").unwrap();
+        budget.journal_budget().unwrap().used()
+    };
+
+    let server = ProxyServer::new(config.clone()).unwrap();
+    let mut capture = SessionCapture::default();
+    capture.register_simple("INSERT INTO t VALUES (1)");
+    let ops = capture.observe(&ResponseOutcome {
+        status: b'I',
+        completions: vec![Completion::Tag("INSERT 0 1".into())],
+        error: None,
+    });
+    let source = crate::transaction_journal::SourceIdentity {
+        tenant: Some("acme".into()),
+        ..Default::default()
+    };
+    ProxyServer::journal_apply(&server.state, ops, &source, uuid::Uuid::nil(), &mut None);
+    let charged = used(&server);
+    assert!(charged > 0);
+    server.state.transaction_journal.flush_sink();
+    drop(server);
+
+    let server = ProxyServer::new(config).unwrap();
+    server.restore_recovery_journal();
+    let journal = &server.state.transaction_journal;
+    assert_eq!(journal.stats().await.committed_transactions, 1);
+    assert_eq!(used(&server), charged);
+}
+
 #[tokio::test]
 async fn journal_source_is_resolved_once_and_follows_the_current_node() {
     let session = make_test_session();
@@ -8038,6 +8403,8 @@ async fn journal_source_is_resolved_once_and_follows_the_current_node() {
     assert_eq!(source.database, "shop");
 }
 
+#[cfg(feature = "pool-modes")]
+mod ahead_of_a_batch;
 mod branch_routing;
 mod extended_hooks;
 #[cfg(feature = "wasm-plugins")]
@@ -8048,6 +8415,8 @@ mod plugin_context;
 mod plugin_reload;
 #[cfg(feature = "pool-modes")]
 mod pool_keys;
+#[cfg(feature = "pool-modes")]
+mod pooled_sessions;
 mod routing_targets;
 mod session_bound;
 mod shutdown_drain;
@@ -8120,6 +8489,49 @@ async fn an_extended_view_read_is_retired_by_its_base_tables_write() {
             expected,
             "outer_fn without cache_tables: never stored"
         );
+    }
+}
+
+/// A write whose text is not UTF-8 (a client with another encoding) retires
+/// the cached results it may have changed, by either protocol.
+#[cfg(feature = "query-cache")]
+#[tokio::test]
+async fn a_write_in_another_encoding_retires_cached_results() {
+    // The tenant row filter refuses such text.
+    let h = cache_harness(|c| c.multi_tenancy.enabled = false).await;
+    let mut a = h.connect("acme").await;
+    let read = [
+        parse("", KV_READ),
+        bind_value("", "1", 0),
+        execute(),
+        sync(),
+    ]
+    .concat();
+    let reads = || h.backend.log().iter().filter(|s| s.tag == b'E').count();
+    for _ in 0..2 {
+        a.send(&read).await;
+        assert_eq!(tags(&a.until_ready().await), b"12CZ");
+    }
+    assert_eq!(reads(), 1, "answered from the cache");
+    let text = b"UPDATE kv SET v = 'caf\xe9' WHERE id = 1\0";
+    let simple = wire(b'Q', text);
+    let extended = [
+        wire(b'P', &[&b"\0"[..], text, &[0, 0]].concat()),
+        bind(""),
+        execute(),
+        sync(),
+    ]
+    .concat();
+    for (write, executes, what) in [(simple, 0, "simple"), (extended, 1, "extended")] {
+        let mut writer = h.connect("acme").await;
+        let before = reads();
+        writer.send(&write).await;
+        assert_served(&writer.until_ready().await, b'I');
+        for _ in 0..2 {
+            a.send(&read).await;
+            assert_eq!(tags(&a.until_ready().await), b"12CZ");
+        }
+        assert_eq!(reads(), before + executes + 1, "{what}");
     }
 }
 

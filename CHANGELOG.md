@@ -7,6 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-25
+
+Adds an opt-in runtime with one worker thread per CPU, request tracing for the HTTP SQL, GraphQL and MCP gateways, and container images for arm64. Fixes defects of 3.4.0 that could stall large results over TLS, end client sessions, take a healthy primary out of service or, with transaction or statement pooling, give a client a connection opened with another client's `search_path`. The new runtime and tracing are off by default, and configuration files written for 3.4 load unchanged. Notes: [docs/releases/3.5.0.md](docs/releases/3.5.0.md).
+
+### Added
+
+- `[runtime] mode = "thread_per_core"` (opt-in; the default stays `work_stealing`): one worker thread per CPU, with the flags `--runtime-mode`, `--runtime-workers`, `--runtime-driver`, `--runtime-pin-cores` and the endpoint `GET /runtime`.
+- `[observability]` (opt-in; the build feature `observability` had no effect before): one OTLP/HTTP span per request to the HTTP `/sql`, GraphQL and MCP gateways, with W3C `traceparent`. PostgreSQL-wire statements are not traced.
+- Latency histograms for failover, the replay queue and cache single-flight waits.
+- Container images for `linux/arm64`, and `scripts/install.sh`, which checks the SHA-256 of a release binary before installing it.
+- Experimental `[fleet] session_migrate_enabled` (off by default): on `SIGUSR2`, a proxy tells its fleet peers which sessions it had. Nothing is restored to a client that reconnects.
+
+### Changed
+
+- Prebuilt binaries and images are built with `all-features,postgres-topology,oads,observability`.
+- A reload with `SIGHUP` keeps the running `[runtime]`, `[observability]`, `[oads]` and three `[fleet] session_migrate_*` values and logs a warning; changing them needs a restart.
+- New startup warnings: `[plugins]` with a gateway whose requests no plugin sees, and `[oads]` keys that have no effect yet.
+- The log line of an anomaly no longer contains an excerpt of the statement; `GET /anomalies` still shows it.
+- `[multi_tenancy] max_journal_bytes_per_tenant` can be combined with `[journal] dir`; before, the proxy refused to start with both.
+- `migration_ready` stays false when a write was not mirrored; the new field `unmirrored` of `GET /api/migration/status` counts these writes.
+- `[auto_promote]` does not promote while the primary runs but cannot be asked, and `[routing_hints] vector_fallback = "refuse"` also refuses a read whose vector node does not accept the connection.
+- `POST /api/replay` with `"mode": "committed_history"` refuses a window that needs transactions which are no longer in memory; before, it left them out without an error.
+- The library module `pipeline` is deprecated and will be removed in 4.0.
+
+### Fixed
+
+- Over TLS, the end of a large result, or of a large request to a backend, could stay in the proxy while the other side waited for it.
+- Some statements with non-ASCII text, such as `SET app.tenant = 'Société Générale'`, ended the client's session (3.3.0 to 3.4.0).
+- Read-only `[mcp]`: a statement hidden behind a comment, or `BEGIN READ WRITE`, could write (up to 3.4.0). Every call now runs in a read-only transaction of the proxy.
+- HTTP, MCP and GraphQL gateways: a setting, role or open transaction of one request could pass to the next one on a pooled connection, for example the tenant of a row-level security policy (up to 3.4.0).
+- `[[agent_contracts]]`: `allowed_tables`, `denied_tables` and `require_predicate_on` missed quoted names, comma lists and names after a comment (up to 3.4.0).
+- The MCP tool `branch_drop` could drop databases that were not branches (up to 3.4.0).
+- `[auto_promote]` promoted a standby beside a running primary that had been disabled in `[[nodes]]` (up to 3.4.0).
+- A transaction replay that waited too long marked the healthy new primary as failed.
+- With `[pool_mode] skip_clean_reset = true`, a temporary table made by `EXPLAIN ANALYZE CREATE TEMP TABLE ... AS` could pass to the next client.
+- The pool of idle connections kept an entry for every set of startup parameters it had ever seen.
+- HTTP `POST /sql` with `params`: a value could change the statement, also past the row filter of `[multi_tenancy]`, when its `$n` was in a comment or a dollar-quoted or `E'...'` string, or when a negative number followed a minus sign (up to 3.4.0). Upgrade if you use this gateway with values from users.
+- After a failover had ended a transaction, a prepared `COMMIT` could be confirmed although nothing was stored.
+- After a failover had ended a transaction, a pipeline with `Flush` got an error for each of its parts. Now, as from PostgreSQL, it gets one and the rest is skipped up to the `Sync`.
+- An unnamed statement with a literal such as `'now'` kept the time of its first run when a driver repeated it.
+- After a migration cutover the new primary got simple statements twice (up to 3.4.0).
+- With pass-through authentication, one session whose password the proxy does not hold could make the proxy mark a healthy primary as failed for every client. So could one login that the server refused, a server at its `max_connections`, and a write or repeated prepare that waited too long.
+- With pass-through authentication and read/write splitting, a standby that was still starting up when a user's session tried to log in served no more reads of that user until the next reload.
+- With transaction or statement pooling, clients of one user and database could share a connection although they had sent different startup parameters, for example another `search_path`. Now all of them except `application_name` must be the same.
+- With transaction or statement pooling, a cancel request could stop the statement of another client. In every mode, it did not stop a read that ran on a standby.
+- With transaction or statement pooling, a client's session ended when the server refused to prepare one of its statements again on another connection, or answered with a notice.
+- With `tr_mode` other than `none`, a session gave up at once when the new primary was still starting up.
+- With `[pool_mode] skip_clean_reset = true` and a client encoding other than UTF-8, a `SET` with a non-ASCII value could pass to the next client of the connection.
+- Transaction replay did not compare the results of the request that opened the transaction, for example `BEGIN` sent together with the first query.
+- Preparing `SELECT pg_advisory_unlock_all()` or `DISCARD ALL` over the extended protocol freed a tenant's query slot before the statement had run.
+- The built-in SpecTX engine of `[oads]` reported a proposal as verified without evaluating its guards.
+- The built-in BudgetSQL engine of `[oads]` had one budget for all statements; once it was spent, every statement was refused with `BS001` until a restart.
+- `[query_rewrite] append_where` restricted only the last alternative of a condition with `OR`, and it could misplace the condition next to a line break or a sub-select.
+- A plugin file without a manifest that exports `rewrite` did not get that hook.
+- A write whose text is not UTF-8 was missing from the recovery journal without a mark, and results that it had changed stayed in the cache.
+- With `[sharding]`, non-ASCII text in the quoted literals and names of a statement with bound values was changed when the statement went to several shards (3.3.0 to 3.4.0).
+- With `[sharding]`, reads over several shards returned most types as text that was marked as binary when the client had asked for binary results. Now they are converted or refused with `0A000` (3.3.0 to 3.4.0).
+- With `[sharding]`, simple-protocol statements on sharded tables ran without the row filter of `[multi_tenancy]` and the rules of `[query_rewrite]` (3.3.0 to 3.4.0).
+- With `[sharding]`, the proxy's own connections for multi-row `INSERT`, `COPY`, some writes to several shards and the recovery of prepared transactions never used TLS (3.3.0 to 3.4.0).
+- With `[sharding]`, a `COMMIT` over several shards was confirmed although a shard had refused its part, and a starting proxy with `two_phase_commit` rolled back prepared transactions of other proxies (3.3.0 to 3.4.0).
+- With `[sharding]`, transactions over several shards: `BEGIN` options and savepoints reached one shard only, a `COMMIT` together with other statements ended one shard only, and after a lost connection a shard's next statement ran outside the transaction, and after a failed read of all shards a `COMMIT` could still store the rest. Now options and savepoints reach every shard, an error aborts the transaction on all of them, and the other cases are refused.
+- With `[sharding]`, a statement prepared with a `Flush` (asyncpg does this) ran on the session's current shard, whatever its key was, so rows could be stored on the wrong shard (up to 3.4.0).
+- With `[sharding]`, the `COMMIT` of a transaction could go to another shard and be confirmed although nothing was stored, a failed transaction could be reported as open again, and `BEGIN` after `SET helios.shard = 'all'` opened no transaction (up to 3.4.0).
+- With `[sharding]`, a write split over several shards reported most errors, and a lost answer, as `0A000`. Now the client gets the shard's SQLSTATE, or `08007`.
+- With `[sharding]`, an unnamed prepared statement could fail or run as another one, a deferred constraint that failed on a shard was not reported, and a connection could go back to the pool with one client's settings.
+- HTTP `POST /sql` with `params`, `POST /api/replay` in its default mode for statements with bound values, and `[tr] restore_cursors` changed non-ASCII text in the statement itself.
+- Committed writes could be missing from the recovery journal after a `ROLLBACK TO` a savepoint name that the transaction had used twice.
+- One tenant that had used up `max_journal_bytes_per_tenant` made committed-history replay refuse every window until a restart.
+
+### Upgrade notes
+
+- PostgreSQL branches that 3.4.0 created carry no mark, and the MCP branch tools refuse them: run `COMMENT ON DATABASE "<name>" IS 'heliosdb-proxy branch'`, or list the name in `[branch] route_allow`.
+- With `[sharding]`, `COPY ... FROM STDIN` into a sharded table over the extended protocol is refused; use the simple protocol.
+- A `SIGUSR2` upgrade keeps the address open and cuts nothing in flight within `shutdown_drain_timeout_secs`, but clients have to reconnect. Earlier documentation said that client connections survive it. With `[sharding] two_phase_journal_dir`, stop the 3.4.0 process before you start 3.5.0.
+- Library users: `ProxyConfig`, `FleetConfig`, `FleetStatusResponse`, `PooledBackendConn`, `MirrorMetrics` and `MigrationStatus` have new public fields, which struct literals must set.
+
+### Known limits
+
+- Two proxies can both win a `[fleet]` quorum vote in one outage; keep an external HA manager for fencing. `[sharding]` can give incomplete or wrong results without an error in the cases listed in [docs/sharding.md](docs/sharding.md#limits). The notes list the other limits.
+
+### Verification
+
+- `3,761` tests and `13 of 13` plugin end-to-end tests passed. The notes list all checks and the comparison with 3.4.0.
+
 ## [3.4.0] - 2026-12-23
 
 Minor additive feature release adding opt-in Open Agent-Data Standards (`--features oads`, Phases A/B/C seams and built-in conformance engines), crate-wide `#![forbid(unsafe_code)]`, `turmoil` deterministic simulation and `proptest` differential fuzz suites, end-to-end `HookType::Rewrite` WASM plugin support, `manylinux_2_28` (`glibc <= 2.28`) release artifacts with CycloneDX SBOM and Homebrew tap automation, `cargo-deny` supply-chain auditing, and expanded AEO/SEO documentation and MCP Registry manifests. Non-breaking for 3.x configurations and library users. Notes: [docs/releases/3.4.0.md](docs/releases/3.4.0.md).
@@ -85,8 +169,9 @@ library users. Notes: [docs/releases/3.2.0.md](docs/releases/3.2.0.md).
   when `hold_reads = true`) during `POST /api/switchover` (`{"action": "hold" |
   "release"}`), `/api/migration/cutover`, `[auto_promote]`, or optional
   `auto_hold_on_leader_loss`, releasing waiters with anti-stampede `release_jitter_ms` or
-  failing closed (`53400` above `max_held_requests`, `08006` at `max_hold_ms`) while
-  explicit transactions already in progress continue uninterrupted. `[batch] enabled =
+  refusing them (`53400` above `max_held_requests`, `57P03` after `write_timeout_secs`); a
+  hold ends by itself at `max_hold_ms` and its waiting requests then run. Explicit
+  transactions already in progress continue uninterrupted. `[batch] enabled =
   true` coalesces concurrent autocommit single-row `INSERT INTO <table> (<cols>) VALUES
   (...)` statements (without `RETURNING`) on allowlisted `[batch] tables` within `(node,
   database, user, tenant, settings_digest)`, bounded by `max_rows`, `max_wait_ms`, and

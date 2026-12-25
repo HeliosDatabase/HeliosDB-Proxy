@@ -212,15 +212,31 @@ impl OpenCycle<'_> {
 /// decides per user and database, so a refusal says nothing about other
 /// logins. Sessions without a backend credential skip a standby that refused
 /// their login; a SIGHUP reload forgets every refusal.
+///
+/// Also the nodes that lately refused a connection at their
+/// `max_connections`: a read that another node can serve does not ask them
+/// again for a while.
 #[derive(Default)]
 pub(super) struct OffloadRefusals {
     /// Set by the first refusal, so routing touches the set (and builds a
     /// session's login) only once some standby has refused one.
     any: std::sync::atomic::AtomicBool,
     refused: dashmap::DashSet<(String, String, String)>,
+    full: dashmap::DashMap<String, tokio::time::Instant>,
 }
 
 impl OffloadRefusals {
+    /// `node` refused a connection at its `max_connections`.
+    fn note_full(&self, node: &str) {
+        self.full
+            .insert(node.to_string(), tokio::time::Instant::now());
+    }
+
+    /// Whether `node` did so less than `within` ago and has taken none since.
+    fn recently_full(&self, node: &str, within: Duration) -> bool {
+        self.full.get(node).is_some_and(|at| at.elapsed() < within)
+    }
+
     /// Whether any standby refused any login.
     pub(super) fn any(&self) -> bool {
         self.any.load(std::sync::atomic::Ordering::Relaxed)
@@ -248,6 +264,7 @@ impl OffloadRefusals {
     pub(super) fn clear(&self) {
         self.any.store(false, std::sync::atomic::Ordering::Relaxed);
         self.refused.clear();
+        self.full.clear();
     }
 }
 
@@ -268,6 +285,17 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         config: &ProxyConfig,
     ) -> Result<(String, bool)> {
+        // With `[sharding]`, every node is a different part of the data and a
+        // transaction is open on some of them only: whatever is not placed by
+        // the shard map stays there, also while that shard counts as
+        // unhealthy and whatever a hint names. Any other shard would answer
+        // `COMMIT` without having the transaction.
+        if state.sharding.is_some() {
+            if let Some(node) = Self::open_tx_shard(session, current_node) {
+                return Ok((node, false));
+            }
+        }
+
         // After a migration cutover, every request stays on the promoted
         // target — never route back to the former primary.
         if let Some(addr) = state
@@ -441,13 +469,33 @@ impl ProxyServer {
         Some(Self::login(session).await)
     }
 
+    /// Whether the home serves a read whose node could not be opened: any
+    /// offloaded read, and one that a tag or a hint `placed` on a standby that
+    /// refused this login. That standby is up, so it stays the choice of the
+    /// tag, also for a second attempt.
+    pub(super) fn read_goes_home(
+        offloaded: bool,
+        placed: bool,
+        target: &str,
+        err: &ProxyError,
+        state: &ServerState,
+        config: &ProxyConfig,
+    ) -> bool {
+        offloaded
+            || (placed
+                && super::auth::login_was_answered(&err.to_string())
+                && !Self::is_write_target(state, config, target))
+    }
+
     /// An offloaded read could not open its standby connection; the caller
     /// serves it from the home instead. A standby that wants a password the
     /// proxy does not hold (pass-through auth) refuses this login for every
     /// session without a credential: remember the refusal so those sessions
     /// stop trying the node, keep this session's reads home, and do not count
-    /// it as a backend fault (the node is healthy). Any other failure demotes
-    /// the node as a failed connection always does.
+    /// it as a backend fault (the node is healthy). A node at its
+    /// `max_connections` is healthy too: the session's next read may go to
+    /// another standby. Any other failure demotes the node as a failed
+    /// connection always does.
     pub(super) async fn offload_refused(
         state: &Arc<ServerState>,
         session: &ClientSession,
@@ -459,6 +507,9 @@ impl ProxyServer {
             .read_mirror_failures
             .fetch_add(1, Ordering::Relaxed);
         if !matches!(err, ProxyError::Auth(_)) {
+            if matches!(err, ProxyError::PoolExhausted(_)) {
+                *session.read_node.lock() = None;
+            }
             Self::record_backend_failure(state, node, &err.to_string());
             return;
         }
@@ -642,6 +693,20 @@ impl ProxyServer {
         }
     }
 
+    /// Make `bc` the session's connection to `node`: from here on a
+    /// CancelRequest of the session's client reaches it.
+    pub(super) fn hold_conn(
+        conns: &mut ConnMap,
+        node: &str,
+        mut bc: BackendConn,
+        session: &ClientSession,
+    ) {
+        if let (Some(peer), Some(key)) = (bc.peer, bc.backend_key.as_ref()) {
+            bc.cancel_hold = Some(session.cancels.hold(peer, key.clone()));
+        }
+        conns.insert(node.to_string(), bc);
+    }
+
     /// Ensure the per-session cache holds an authenticated backend connection
     /// to `target`, dialing + silently re-authenticating one (with the
     /// client's pass-through credentials) only if absent. The cached
@@ -653,7 +718,25 @@ impl ProxyServer {
         config: &ProxyConfig,
         state: &Arc<ServerState>,
     ) -> Result<()> {
-        if conns.contains_key(target) {
+        Self::open_conn(conns, target, session, config, state, true).await
+    }
+
+    /// [`Self::ensure_conn`], where only `wait` waits for a server at its
+    /// `max_connections` to have room (`[pool] acquire_timeout_secs`). A read
+    /// that the home can serve does not: it gets `PoolExhausted` at once, and
+    /// for the next `[health] check_interval_secs` without asking the server.
+    pub(super) async fn open_conn(
+        conns: &mut ConnMap,
+        target: &str,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &Arc<ServerState>,
+        wait: bool,
+    ) -> Result<()> {
+        if let Some(bc) = conns.get(target) {
+            if let Some(hold) = bc.cancel_hold.as_ref() {
+                hold.settle().await;
+            }
             return Ok(());
         }
 
@@ -792,21 +875,28 @@ impl ProxyServer {
                             }
                         }
                     }
-                    conns.insert(target.to_string(), bc);
+                    Self::hold_conn(conns, target, bc, session);
                     return Ok(());
                 }
             }
         }
 
+        let pause = config.health.check_interval();
+        if !wait && state.offload_refusals.recently_full(target, pause) {
+            return Err(ProxyError::PoolExhausted(format!(
+                "backend {} (seen a moment ago)",
+                super::auth::FULL_SERVER_MARKER
+            )));
+        }
         // `[pool_mode] acquire_timeout_secs` (transaction / statement pooling):
         // one deadline over the whole dial (the slot waits, the connect, the
         // authentication, the 53300 retries).
         let mut bc = match config.pool_acquire_deadline() {
-            None => Self::dial_backend(target, session, config, state).await?,
+            None => Self::dial_backend(target, session, config, state, wait).await?,
             Some(deadline) => {
                 match tokio::time::timeout(
                     deadline,
-                    Self::dial_backend(target, session, config, state),
+                    Self::dial_backend(target, session, config, state, wait),
                 )
                 .await
                 {
@@ -849,7 +939,7 @@ impl ProxyServer {
                 bc.applied_guc_role = wanted_role;
             }
         }
-        conns.insert(target.to_string(), bc);
+        Self::hold_conn(conns, target, bc, session);
         Ok(())
     }
 
@@ -973,12 +1063,13 @@ impl ProxyServer {
     /// the connect, the startup packet from the session's parameters and the
     /// authentication (with the session's backend credential), retrying a
     /// backend that refuses at `max_connections` until `[pool]
-    /// acquire_timeout_secs`.
+    /// acquire_timeout_secs`, or not at all without `wait`.
     async fn dial_backend(
         target: &str,
         session: &Arc<ClientSession>,
         config: &ProxyConfig,
         state: &Arc<ServerState>,
+        wait: bool,
     ) -> Result<BackendConn> {
         let params = session.variables.read().await.clone();
         let startup = Self::build_startup_message(&params);
@@ -994,7 +1085,10 @@ impl ProxyServer {
         // H-05: at most `max_concurrent_reconnects_per_node` such dials to one
         // node at a time, from TCP connect through authentication.
         let dialing = Self::acquire_reconnect_slot(state, target).await?;
-        let capacity_deadline = tokio::time::Instant::now() + config.pool.acquire_timeout();
+        let mut capacity_deadline = tokio::time::Instant::now();
+        if wait {
+            capacity_deadline += config.pool.acquire_timeout();
+        }
         let seed = session.id.as_u128() as u64;
         let mut attempt: u32 = 0;
         let (backend, hot_standby, backend_key) = loop {
@@ -1021,6 +1115,7 @@ impl ProxyServer {
                     );
                 }
                 Err(ProxyError::PoolExhausted(msg)) => {
+                    state.offload_refusals.note_full(target);
                     if !Self::backend_capacity_backoff(
                         state,
                         target,
@@ -1030,10 +1125,12 @@ impl ProxyServer {
                     )
                     .await
                     {
-                        state
-                            .metrics
-                            .backend_capacity_refusals
-                            .fetch_add(1, Ordering::Relaxed);
+                        if wait {
+                            state
+                                .metrics
+                                .backend_capacity_refusals
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         return Err(ProxyError::PoolExhausted(msg));
                     }
                     attempt += 1;
@@ -1042,6 +1139,7 @@ impl ProxyServer {
             }
         };
         drop(dialing);
+        state.offload_refusals.full.remove(target);
         #[cfg(feature = "pool-modes")]
         if state.backend_pool.is_some() {
             tracing::debug!(target: "helios::pool", node = %target, "dialed fresh backend connection (pool miss)");
@@ -1221,13 +1319,13 @@ impl ProxyServer {
         key: crate::protocol::CancelKeyData,
         timeout: Duration,
     ) {
-        let peer = bc.stream.peer_addr().ok();
+        let peer = bc.peer.or_else(|| bc.stream.peer_addr().ok());
         let pid = key.pid;
         let sent = match peer {
             Some(peer) => Self::send_cancel_request_v32(peer, &key, timeout).await,
             None => Self::send_cancel_request_v32(node, &key, timeout).await,
         };
-        if sent {
+        if sent != super::cancel::CancelSent::Failed {
             tracing::info!(
                 node = %node,
                 peer = ?peer,
@@ -1620,31 +1718,64 @@ impl ProxyServer {
         false
     }
 
-    /// Startup parameters that change how the backend interprets or renders
-    /// values and are reset by `DISCARD ALL`/`RESET ALL` to the connection's
-    /// *startup* values. Two clients of the same `(node,user,db)` but different
-    /// values for any of these must NOT share a pooled connection, or the
-    /// borrower silently inherits the lender's encoding/date/number formatting.
-    /// This mirrors PgBouncer's `track_extra_parameters` intent.
+    /// The settings a client asked for in its startup packet, as one number
+    /// that depends neither on their order nor on the case of their names;
+    /// `None` when it asked for none.
+    ///
+    /// `DISCARD ALL` and `RESET ALL` restore the values a connection was
+    /// *started* with, so they stay with a pooled connection for its life:
+    /// `search_path`, `role`, `default_transaction_read_only`, `options`,
+    /// `TimeZone`, an application's own `app.*`. Two clients that differ in
+    /// any of them must not share one, or a statement runs with the other
+    /// client's settings. Every parameter counts except the user and the
+    /// database, which the key names, protocol extensions (`_pq_.`), which
+    /// are not settings, the causal position (`helios.min_lsn`,
+    /// `helios.resume_token`), which only the proxy reads and which differs
+    /// from client to client, and `application_name`, which changes no
+    /// result: a reused connection reports the name it was opened with.
+    ///
+    /// PostgreSQL minor releases from before November 2024 lose a `role`
+    /// given at startup at `DISCARD ALL`.
     #[cfg(feature = "pool-modes")]
-    const POOL_IDENTITY_PARAMS: &'static [&'static str] = &[
-        "client_encoding",
-        "DateStyle",
-        "TimeZone",
-        "IntervalStyle",
-        "standard_conforming_strings",
-        "options",
-    ];
+    fn startup_settings(vars: &HashMap<String, String>) -> Option<u64> {
+        use std::hash::Hasher;
+        let mut all: Option<u64> = None;
+        for (name, value) in vars {
+            let is = |other: &str| name.eq_ignore_ascii_case(other);
+            let position = is("helios.min_lsn") || is("helios.resume_token");
+            if is("user")
+                || is("database")
+                || is("application_name")
+                || position
+                || name.starts_with("_pq_.")
+            {
+                continue;
+            }
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut lower = [0u8; 32];
+            for part in name.as_bytes().chunks(lower.len()) {
+                let lower = &mut lower[..part.len()];
+                lower.copy_from_slice(part);
+                lower.make_ascii_lowercase();
+                h.write(lower);
+            }
+            // Neither a name nor a value holds a NUL.
+            h.write_u8(0);
+            h.write(value.as_bytes());
+            all = Some(all.unwrap_or(0).wrapping_add(h.finish()));
+        }
+        all
+    }
 
     /// Build the pool key for the current session's connection identity.
     /// Base identity is `(node, user, database)` — connections are reused only
     /// within an identity, so a borrower always matches the principal the parked
-    /// connection was authenticated as. When any routing-relevant startup GUC
-    /// (see `POOL_IDENTITY_PARAMS`) is set, a hash of those is folded in so the
-    /// borrower also matches the lender's value-formatting settings. The common
-    /// case (no custom GUCs) keeps the bare `(node,user,db)` key unchanged. A
-    /// tenant with pool settings of its own (W07) ends its keys with its
-    /// `\0t=<tenant>` suffix, so its connections are pooled and capped apart.
+    /// connection was authenticated as. When the client asked for settings at
+    /// its startup, their digest ([`Self::startup_settings`]) is folded in, so
+    /// the borrower asked for the same ones as the lender. A client that asked
+    /// for none keeps the bare `(node,user,db)` key. A tenant with pool
+    /// settings of its own (W07) ends its keys with its `\0t=<tenant>` suffix,
+    /// so its connections are pooled and capped apart.
     #[cfg(feature = "pool-modes")]
     pub(super) async fn pool_key_for(target: &str, session: &Arc<ClientSession>) -> String {
         let vars = session.variables.read().await;
@@ -1652,24 +1783,9 @@ impl ProxyServer {
         // PostgreSQL defaults the database to the role name when unset.
         let database = vars.get("database").map(|s| s.as_str()).unwrap_or(user);
         let mut key = crate::pool::pool_key(target, user, database);
-
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let mut any = false;
-        for k in Self::POOL_IDENTITY_PARAMS {
-            if let Some(v) = vars.get(*k).or_else(|| {
-                vars.iter()
-                    .find(|(vk, _)| vk.eq_ignore_ascii_case(k))
-                    .map(|(_, vv)| vv)
-            }) {
-                any = true;
-                k.hash(&mut h);
-                v.hash(&mut h);
-            }
-        }
-        if any {
+        if let Some(settings) = Self::startup_settings(&vars) {
             use std::fmt::Write as _;
-            let _ = write!(key, "\0{:016x}", h.finish());
+            let _ = write!(key, "\0{settings:016x}");
         }
         if let Some(suffix) = session.tenant.get().and_then(|p| p.pool_suffix()) {
             key.push_str(suffix);
@@ -2094,6 +2210,16 @@ impl ProxyServer {
             pool.note_handed_over();
             tracing::debug!(target: "helios::pool", node = %node, "closed a released backend connection: a session is waiting for its slot");
             return;
+        }
+
+        // A CancelRequest of this session's client that is still on its way
+        // to the backend must not stop the next session's statement (nor the
+        // reset below).
+        if let Some(hold) = bc.cancel_hold.take() {
+            if !hold.leave().await {
+                tracing::debug!(target: "helios::pool", node = %node, "closed a released backend connection: a CancelRequest sent to its backend was not confirmed in time");
+                return;
+            }
         }
 
         // Conditional reset: a connection that provably touched no session

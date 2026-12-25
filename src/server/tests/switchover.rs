@@ -579,6 +579,41 @@ fn migration(
     (info, cutover)
 }
 
+/// After a cutover the statements themselves go to the target. Mirroring them
+/// as well would run each write there twice.
+#[tokio::test]
+async fn a_write_after_the_cutover_is_not_mirrored() {
+    let (primary, target) = (ScriptedPg::start().await, ScriptedPg::start().await);
+    let mut config = single_node_config(primary.addr);
+    config.mirror.enabled = true;
+    // Where the mirror itself connects does not matter here.
+    config.mirror.backend_host = "127.0.0.1".into();
+    config.mirror.backend_port = 1;
+    let server = ProxyServer::new(config.clone()).unwrap();
+    let offered = || {
+        let metrics = &server.state.mirror.as_ref().unwrap().metrics;
+        metrics.enqueued.load(Ordering::Relaxed)
+    };
+    let write = "INSERT INTO public.events (id) VALUES (1)";
+    let mut client = PgClient::connect(&server, &config).await;
+    client.query(write).await;
+    assert_eq!((primary.count(write), offered()), (1, 1));
+
+    let promoted = crate::mirror::CutoverTarget {
+        addr: target.addr.to_string(),
+        user: "app".into(),
+        password: None,
+        database: None,
+    };
+    server
+        .state
+        .cutover
+        .store(Arc::new(Some(Arc::new(promoted))));
+    let mut client = PgClient::connect(&server, &config).await;
+    client.query(write).await;
+    assert_eq!((target.count(write), offered()), (1, 1));
+}
+
 #[tokio::test]
 async fn a_cutover_holds_writes_until_the_mirror_catches_up_and_expires_cleanly() {
     let metrics = Arc::new(crate::mirror::MirrorMetrics::default());

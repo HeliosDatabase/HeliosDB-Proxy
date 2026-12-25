@@ -9,7 +9,7 @@
 - **Core (enabled when `[mcp] enabled = true`):** `query`, `list_tables`, `explain`, `explain_route`
 - **Branch Sandboxes (`[mcp] branch_tools_enabled = true` + `[branch] enabled = true`):** `branch_create`, `branch_list`, `branch_switch`, `branch_drop`
   - **PostgreSQL backends (`route_mode = "database"`):** Executes `CREATE DATABASE "<name>" TEMPLATE "<base>"`.
-  - **HeliosDB-Nano backends (`route_mode = "nano"`, or auto-detected via `v3.3.2` handshake):** Executes unquoted `CREATE DATABASE BRANCH <name> FROM <parent>` (`base_branch = "main"` default), `SHOW BRANCHES` filtered to `Active`, and `DROP DATABASE BRANCH IF EXISTS <name>`, giving agents `~0.45 ms` Copy-on-Write branches.
+  - **HeliosDB-Nano backends (`route_mode = "nano"`, or auto-detected since 3.3.2):** Executes unquoted `CREATE DATABASE BRANCH <name> FROM <parent>` (`base_branch = "main"` default), `SHOW BRANCHES` filtered to `Active`, and `DROP DATABASE BRANCH IF EXISTS <name>`, giving agents Copy-on-Write branches.
 - **Persistent Agent Memory (`[mcp] memory_enabled = true`):** `memory_put`, `memory_get`, `memory_list`, `memory_search`, `memory_delete` (scoped per `(principal, tenant)` with TTLs).
 
 ---

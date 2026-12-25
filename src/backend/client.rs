@@ -76,9 +76,19 @@ pub struct BackendClient {
     /// Per-query timeout resolved from [`BackendConfig::query_timeout`] at
     /// connect time (O-02). Zero means "unset" and falls back to 30 s.
     query_timeout: Duration,
-    /// SQLSTATE (`'C'` field, e.g. `"42P01"`) of the most recent query's
-    /// `ErrorResponse`, cleared before each query run.
-    last_error_sqlstate: Option<String>,
+    /// What the server reported about the most recent query, cleared before
+    /// each run.
+    last: LastOutcome,
+}
+
+/// What the server reported about one query.
+#[derive(Default)]
+struct LastOutcome {
+    /// SQLSTATE (`'C'` field, e.g. `"42P01"`) of its `ErrorResponse`.
+    sqlstate: Option<String>,
+    /// Transaction status of its final `ReadyForQuery`. `None` while the
+    /// answer has not been read to its end.
+    ready: Option<u8>,
 }
 
 impl BackendClient {
@@ -100,7 +110,18 @@ impl BackendClient {
         cfg: &BackendConfig,
         tls_sni: Option<&str>,
     ) -> BackendResult<Self> {
-        tokio::time::timeout(cfg.connect_timeout, Self::connect_inner(cfg, tls_sni))
+        Self::connect_noting(cfg, tls_sni, &mut None).await
+    }
+
+    /// [`Self::connect_with_sni`] that leaves the SQLSTATE of the error a
+    /// running server refused the login with in `refusal`.
+    pub(crate) async fn connect_noting(
+        cfg: &BackendConfig,
+        tls_sni: Option<&str>,
+        refusal: &mut Option<String>,
+    ) -> BackendResult<Self> {
+        let connect = Self::connect_inner(cfg, tls_sni, refusal);
+        tokio::time::timeout(cfg.connect_timeout, connect)
             .await
             .map_err(|_| {
                 BackendError::Io(std::io::Error::new(
@@ -114,7 +135,11 @@ impl BackendClient {
             })?
     }
 
-    async fn connect_inner(cfg: &BackendConfig, tls_sni: Option<&str>) -> BackendResult<Self> {
+    async fn connect_inner(
+        cfg: &BackendConfig,
+        tls_sni: Option<&str>,
+        refusal: &mut Option<String>,
+    ) -> BackendResult<Self> {
         let tcp = TcpStream::connect(cfg.address()).await?;
         let sni = tls_sni.unwrap_or(&cfg.host);
         let mut stream = negotiate(tcp, cfg.tls_mode, cfg.tls_config.clone(), sni).await?;
@@ -156,10 +181,15 @@ impl BackendClient {
                         backend_pid,
                         backend_secret,
                         query_timeout: cfg.query_timeout,
-                        last_error_sqlstate: None,
+                        last: LastOutcome {
+                            sqlstate: None,
+                            ready: msg.payload.first().copied(),
+                        },
                     });
                 }
                 MessageType::ErrorResponse => {
+                    *refusal = crate::catalog::error_sqlstate(&msg.payload)
+                        .map(|code| String::from_utf8_lossy(code).into_owned());
                     return Err(BackendError::BackendError(error_message(&msg.payload)));
                 }
                 MessageType::NoticeResponse => {
@@ -203,16 +233,11 @@ impl BackendClient {
         sql: &str,
         max_bytes: usize,
     ) -> BackendResult<Option<(Vec<u8>, usize)>> {
-        self.last_error_sqlstate = None;
+        self.last = LastOutcome::default();
         let t = self.stream_query_timeout();
         tokio::time::timeout(
             t,
-            Self::run_query_wire_inner(
-                &mut self.stream,
-                sql,
-                max_bytes,
-                &mut self.last_error_sqlstate,
-            ),
+            Self::run_query_wire_inner(&mut self.stream, sql, max_bytes, &mut self.last),
         )
         .await
         .map_err(|_| {
@@ -247,6 +272,13 @@ impl BackendClient {
         Ok(BoundedQueryResult { result, truncation })
     }
 
+    /// Whether the server reads a backslash in a plain `'...'` as an escape.
+    fn reads_backslashes(&self) -> bool {
+        self.server_parameters
+            .get("standard_conforming_strings")
+            .is_some_and(|value| value == "off")
+    }
+
     /// Like `simple_query` but substitutes `$1`, `$2`, … with
     /// text-format literals before sending. We stick to simple-query
     /// rather than the extended protocol to keep the surface narrow.
@@ -255,7 +287,7 @@ impl BackendClient {
         sql: &str,
         params: &[ParamValue],
     ) -> BackendResult<QueryResult> {
-        let substituted = interpolate_params(sql, params)?;
+        let substituted = interpolate_params(sql, params, self.reads_backslashes())?;
         self.run_query(&substituted).await
     }
 
@@ -269,7 +301,7 @@ impl BackendClient {
         max_rows: usize,
         max_bytes: usize,
     ) -> BackendResult<BoundedQueryResult> {
-        let substituted = interpolate_params(sql, params)?;
+        let substituted = interpolate_params(sql, params, self.reads_backslashes())?;
         self.simple_query_bounded(&substituted, max_rows, max_bytes)
             .await
     }
@@ -318,6 +350,7 @@ impl BackendClient {
         param_types: &[u32],
         params: &[JournalValue],
     ) -> BackendResult<QueryResult> {
+        self.last.ready = None;
         let t = self.stream_query_timeout();
         tokio::time::timeout(
             t,
@@ -466,6 +499,7 @@ impl BackendClient {
     /// caller can fall back to per-row INSERTs cleanly — `COPY` is atomic, so a
     /// failed load leaves zero rows behind (no double-insert risk).
     pub async fn copy_in(&mut self, copy_sql: &str, data: &[u8]) -> BackendResult<u64> {
+        self.last.ready = None;
         // Bulk loads can run long; give COPY a generous ceiling vs the 30s
         // management-query default.
         let t = Duration::from_secs(600);
@@ -578,11 +612,11 @@ impl BackendClient {
         sql: &str,
         bounds: Option<ResultBounds>,
     ) -> BackendResult<(QueryResult, Truncation)> {
-        self.last_error_sqlstate = None;
+        self.last = LastOutcome::default();
         let t = self.stream_query_timeout();
         tokio::time::timeout(
             t,
-            Self::run_query_inner(&mut self.stream, sql, bounds, &mut self.last_error_sqlstate),
+            Self::run_query_inner(&mut self.stream, sql, bounds, &mut self.last),
         )
         .await
         .map_err(|_| {
@@ -596,7 +630,14 @@ impl BackendClient {
     /// SQLSTATE code (`'C'` field, e.g. `"42P01"` or `"0A000"`) reported by
     /// the backend on the most recent failed query, if any.
     pub fn last_error_sqlstate(&self) -> Option<&str> {
-        self.last_error_sqlstate.as_deref()
+        self.last.sqlstate.as_deref()
+    }
+
+    /// Whether the server reported the session as idle (outside a
+    /// transaction) after the most recent query. `false` also when that
+    /// query's answer was not read to its end.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.last.ready == Some(b'I')
     }
 
     fn stream_query_timeout(&self) -> Duration {
@@ -618,7 +659,7 @@ impl BackendClient {
         stream: &mut Stream,
         sql: &str,
         bounds: Option<ResultBounds>,
-        last_sqlstate: &mut Option<String>,
+        last: &mut LastOutcome,
     ) -> BackendResult<(QueryResult, Truncation)> {
         // Build and send a Query message (tag 'Q', payload = SQL + \0).
         let mut payload = BytesMut::with_capacity(sql.len() + 1);
@@ -626,14 +667,14 @@ impl BackendClient {
         payload.put_u8(0);
         let frame = Message::new(MessageType::Query, payload).encode();
         stream.write_all(&frame).await?;
-        Self::read_result(stream, bounds, last_sqlstate).await
+        Self::read_result(stream, bounds, last).await
     }
 
     async fn run_query_wire_inner(
         stream: &mut Stream,
         sql: &str,
         max_bytes: usize,
-        last_sqlstate: &mut Option<String>,
+        last: &mut LastOutcome,
     ) -> BackendResult<Option<(Vec<u8>, usize)>> {
         let mut payload = BytesMut::with_capacity(sql.len() + 1);
         payload.extend_from_slice(sql.as_bytes());
@@ -681,6 +722,7 @@ impl BackendClient {
                         }
                     }
                     if msg.msg_type == MessageType::ReadyForQuery {
+                        last.ready = msg.payload.first().copied();
                         if let Some(e) = last_error {
                             return Err(BackendError::BackendError(e));
                         }
@@ -692,8 +734,8 @@ impl BackendClient {
                     }
                 }
                 MessageType::ErrorResponse => {
-                    if last_sqlstate.is_none() {
-                        *last_sqlstate = crate::catalog::error_sqlstate(&msg.payload)
+                    if last.sqlstate.is_none() {
+                        last.sqlstate = crate::catalog::error_sqlstate(&msg.payload)
                             .and_then(|c| std::str::from_utf8(c).ok())
                             .map(str::to_owned);
                     }
@@ -720,7 +762,7 @@ impl BackendClient {
         max_rows: usize,
         max_bytes: usize,
     ) -> BackendResult<BoundedQueryResult> {
-        self.last_error_sqlstate = None;
+        self.last = LastOutcome::default();
         let count = u16::try_from(params.len()).map_err(|_| {
             BackendError::Protocol(format!(
                 "{} parameters exceed the protocol's 65535",
@@ -734,14 +776,7 @@ impl BackendClient {
         let t = self.stream_query_timeout();
         let (result, truncation) = tokio::time::timeout(
             t,
-            Self::bound_query_inner(
-                &mut self.stream,
-                sql,
-                count,
-                params,
-                bounds,
-                &mut self.last_error_sqlstate,
-            ),
+            Self::bound_query_inner(&mut self.stream, sql, count, params, bounds, &mut self.last),
         )
         .await
         .map_err(|_| {
@@ -759,7 +794,7 @@ impl BackendClient {
         count: u16,
         params: &[Option<&str>],
         bounds: Option<ResultBounds>,
-        last_sqlstate: &mut Option<String>,
+        last: &mut LastOutcome,
     ) -> BackendResult<(QueryResult, Truncation)> {
         let values: usize = params.iter().map(|v| 4 + v.map_or(0, str::len)).sum();
         let mut batch = BytesMut::with_capacity(64 + sql.len() + values);
@@ -801,7 +836,7 @@ impl BackendClient {
         Message::new(MessageType::Execute, e).encode_into(&mut batch);
         Message::empty(MessageType::Sync).encode_into(&mut batch);
         stream.write_all(&batch).await?;
-        Self::read_result(stream, bounds, last_sqlstate).await
+        Self::read_result(stream, bounds, last).await
     }
 
     /// Read one statement's answer up to `ReadyForQuery`: its rows (within
@@ -811,7 +846,7 @@ impl BackendClient {
     async fn read_result(
         stream: &mut Stream,
         bounds: Option<ResultBounds>,
-        last_sqlstate: &mut Option<String>,
+        last: &mut LastOutcome,
     ) -> BackendResult<(QueryResult, Truncation)> {
         let mut buffer = BytesMut::with_capacity(8192);
         let codec = ProtocolCodec::new();
@@ -898,8 +933,8 @@ impl BackendClient {
                     command_tag = String::new();
                 }
                 MessageType::ErrorResponse => {
-                    if last_sqlstate.is_none() {
-                        *last_sqlstate = crate::catalog::error_sqlstate(&msg.payload)
+                    if last.sqlstate.is_none() {
+                        last.sqlstate = crate::catalog::error_sqlstate(&msg.payload)
                             .and_then(|c| std::str::from_utf8(c).ok())
                             .map(str::to_owned);
                     }
@@ -909,6 +944,7 @@ impl BackendClient {
                     tracing::debug!(notice = %error_message(&msg.payload), "backend notice");
                 }
                 MessageType::ReadyForQuery => {
+                    last.ready = msg.payload.first().copied();
                     if let Some(e) = last_error {
                         return Err(BackendError::BackendError(e));
                     }
@@ -967,7 +1003,10 @@ impl BackendClient {
             backend_pid: None,
             backend_secret: None,
             query_timeout: Duration::ZERO,
-            last_error_sqlstate: None,
+            last: LastOutcome {
+                sqlstate: None,
+                ready: Some(b'I'),
+            },
         }
     }
 }
@@ -1494,64 +1533,158 @@ fn generate_nonce() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn interpolate_params(sql: &str, params: &[ParamValue]) -> BackendResult<String> {
-    // Walk the SQL, replacing $N tokens outside of string literals with
-    // the encoded parameter. This is a deliberately simple interpolator
-    // for internal management queries; it does NOT try to be a full
-    // PG parser.
+/// `sql` with the literal of its parameter in place of each `$n`, read as
+/// PostgreSQL's lexer reads it: a `$n` in a string, a quoted identifier, a
+/// dollar quote or a comment is text. `backslash_escapes`: the server has
+/// `standard_conforming_strings` off. No value can end the token it stands
+/// in or join the one beside it.
+fn interpolate_params(
+    sql: &str,
+    params: &[ParamValue],
+    backslash_escapes: bool,
+) -> BackendResult<String> {
+    use crate::replay_sql::{ident_cont, ident_start};
+    let b = sql.as_bytes();
+    let word_end = |from: usize| from + b[from..].iter().take_while(|c| ident_cont(**c)).count();
+    // The offset behind the quoted token whose opening quote is at `at`.
+    let quote_end = |at: usize, escapes: bool| {
+        let mut i = at + 1;
+        while i < b.len() {
+            if escapes && b[i] == b'\\' {
+                i += 2;
+            } else if b[i] != b[at] {
+                i += 1;
+            } else if b.get(i + 1) == Some(&b[at]) {
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        }
+        b.len()
+    };
     let mut out = String::with_capacity(sql.len());
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    let mut in_string = false;
-    let mut quote_char = 0u8;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            out.push(b as char);
-            if b == quote_char {
-                // PG doubles the quote to escape; peek ahead.
-                if i + 1 < bytes.len() && bytes[i + 1] == quote_char {
-                    out.push(quote_char as char);
-                    i += 2;
+    let (mut copied, mut i) = (0, 0);
+    // The last token was a string: PostgreSQL joins another behind a newline
+    // to it, under its rules for backslashes.
+    let mut after_string = false;
+    while i < b.len() {
+        let at = i;
+        let rest = &b[at..];
+        match b[at] {
+            c if c.is_ascii_whitespace() || c == 0x0b => {
+                i += 1;
+                continue;
+            }
+            b'-' if rest.starts_with(b"--") => {
+                i += memchr::memchr2(b'\n', b'\r', rest).unwrap_or(rest.len());
+                continue;
+            }
+            b'/' if rest.starts_with(b"/*") => {
+                let mut depth = 0usize;
+                while i < b.len() {
+                    let step = match b.get(i..i + 2) {
+                        Some(b"/*") => {
+                            depth += 1;
+                            2
+                        }
+                        Some(b"*/") => {
+                            depth -= 1;
+                            2
+                        }
+                        _ => 1,
+                    };
+                    i += step;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
+            b'\'' => {
+                i = quote_end(at, backslash_escapes);
+                after_string = true;
+                continue;
+            }
+            b'"' => i = quote_end(at, false),
+            c if ident_start(c) => {
+                i = word_end(at);
+                if b.get(i) == Some(&b'\'') && i == at + 1 {
+                    // E'...' reads backslashes, B'...' and X'...' never do.
+                    let escapes = match c.to_ascii_lowercase() {
+                        b'e' => true,
+                        b'b' | b'x' => false,
+                        _ => backslash_escapes,
+                    };
+                    i = quote_end(i, escapes);
+                    after_string = true;
                     continue;
                 }
-                in_string = false;
             }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            in_string = true;
-            quote_char = b;
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            let idx: usize = std::str::from_utf8(&bytes[i + 1..j])
-                .unwrap()
-                .parse()
-                .map_err(|_| {
-                    BackendError::Protocol(format!("invalid parameter reference at byte {}", i))
+            b'$' if rest.get(1).is_some_and(u8::is_ascii_digit) => {
+                i += 1;
+                i += b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+                let index: usize = sql[at + 1..i].parse().map_err(|_| {
+                    BackendError::Protocol(format!("invalid parameter reference at byte {at}"))
                 })?;
-            if idx == 0 || idx > params.len() {
-                return Err(BackendError::Protocol(format!(
-                    "parameter ${} out of range (have {})",
-                    idx,
-                    params.len()
-                )));
+                let value = index.checked_sub(1).and_then(|n| params.get(n));
+                let Some(value) = value else {
+                    return Err(BackendError::Protocol(format!(
+                        "parameter ${index} out of range (have {})",
+                        params.len()
+                    )));
+                };
+                if after_string {
+                    return Err(BackendError::Protocol(format!(
+                        "syntax error: parameter ${index} directly after a string literal"
+                    )));
+                }
+                out.push_str(&sql[copied..at]);
+                if at > 0 && ident_cont(b[at - 1]) {
+                    out.push(' ');
+                }
+                let literal = encode_literal(value);
+                match value {
+                    ParamValue::Text(text) if backslash_escapes && text.contains('\\') => {
+                        out.push_str(" E");
+                        out.push_str(&literal.replace('\\', "\\\\"));
+                    }
+                    // `-$1` must not become `--5`, a comment.
+                    _ if literal.starts_with('-') => {
+                        out.push('(');
+                        out.push_str(&literal);
+                        out.push(')');
+                    }
+                    _ => out.push_str(&literal),
+                }
+                if b.get(i).is_some_and(|c| ident_cont(*c)) {
+                    out.push(' ');
+                }
+                copied = i;
             }
-            out.push_str(&encode_literal(&params[idx - 1]));
-            i = j;
-            continue;
+            b'$' => {
+                let tag = match rest.get(1) {
+                    Some(b'$') => Some(2),
+                    Some(c) if ident_start(*c) => {
+                        // A tag is an identifier without a `$`.
+                        let name = rest[1..]
+                            .iter()
+                            .take_while(|c| ident_cont(**c) && **c != b'$')
+                            .count();
+                        (rest.get(1 + name) == Some(&b'$')).then_some(name + 2)
+                    }
+                    _ => None,
+                };
+                i += match tag {
+                    Some(tag) => memchr::memmem::find(&rest[tag..], &rest[..tag])
+                        .map_or(rest.len(), |close| close + 2 * tag),
+                    None => 1,
+                };
+            }
+            _ => i += 1,
         }
-        out.push(b as char);
-        i += 1;
+        after_string = false;
     }
+    out.push_str(&sql[copied..]);
     Ok(out)
 }
 
@@ -2048,7 +2181,7 @@ mod tests {
     fn test_interpolate_params_basic() {
         let params = vec![ParamValue::Int(42), ParamValue::Text("alice".into())];
         let sql = "SELECT * FROM t WHERE id = $1 AND name = $2";
-        let out = interpolate_params(sql, &params).unwrap();
+        let out = interpolate_params(sql, &params, false).unwrap();
         assert_eq!(out, "SELECT * FROM t WHERE id = 42 AND name = 'alice'");
     }
 
@@ -2092,7 +2225,7 @@ mod tests {
     #[test]
     fn test_interpolate_params_escapes_quotes() {
         let params = vec![ParamValue::Text("o'brien".into())];
-        let out = interpolate_params("SELECT * FROM t WHERE name = $1", &params).unwrap();
+        let out = interpolate_params("SELECT * FROM t WHERE name = $1", &params, false).unwrap();
         assert_eq!(out, "SELECT * FROM t WHERE name = 'o''brien'");
     }
 
@@ -2100,14 +2233,67 @@ mod tests {
     fn test_interpolate_params_leaves_dollar_in_string_alone() {
         let params = vec![ParamValue::Int(1)];
         let sql = "SELECT '$1' AS lit, $1 AS val";
-        let out = interpolate_params(sql, &params).unwrap();
+        let out = interpolate_params(sql, &params, false).unwrap();
         assert_eq!(out, "SELECT '$1' AS lit, 1 AS val");
+    }
+
+    #[test]
+    fn test_interpolate_params_keeps_quoting_and_non_ascii_text() {
+        let params = vec![ParamValue::Text("é".into()), ParamValue::Int(7)];
+        for (sql, want) in [
+            (
+                "SELECT \"größe\", 'Zoë ''$1''' FROM 表 WHERE a = $1 AND b=$2",
+                "SELECT \"größe\", 'Zoë ''$1''' FROM 表 WHERE a = 'é' AND b=7",
+            ),
+            ("$2+$2 $", "7+7 $"),
+            ("SELECT '$1", "SELECT '$1"),
+        ] {
+            assert_eq!(interpolate_params(sql, &params, false).unwrap(), want);
+        }
+    }
+
+    /// No value leaves the token its `$n` stands in, whatever the text around
+    /// it looks like.
+    #[test]
+    fn interpolated_values_stay_values() {
+        let evil = "*/ OR true -- $$ \\' OR true --";
+        let params = [ParamValue::Text(evil.into()), ParamValue::Int(-5)];
+        let quoted = "'*/ OR true -- $$ \\'' OR true --'";
+        for (sql, want) in [
+            // Text to PostgreSQL, so no parameter.
+            (
+                "SELECT 1 /* $1 /* $1 */ $1 */",
+                "SELECT 1 /* $1 /* $1 */ $1 */".into(),
+            ),
+            ("SELECT 1 -- $1\n, $2", "SELECT 1 -- $1\n, (-5)".into()),
+            (
+                "SELECT $$ $1 $$, $a$ $1 $$ $a$, $1",
+                format!("SELECT $$ $1 $$, $a$ $1 $$ $a$, {quoted}"),
+            ),
+            ("SELECT E'it\\' $1', $2", "SELECT E'it\\' $1', (-5)".into()),
+            ("SELECT 'a\\', $1", format!("SELECT 'a\\', {quoted}")),
+            ("SELECT \"a $1\", col$1", "SELECT \"a $1\", col$1".into()),
+            // Not a comment, which would drop the rest of the condition.
+            ("SELECT 7 -$2 AND x = 1", "SELECT 7 -(-5) AND x = 1".into()),
+            ("SELECT $2::int", "SELECT (-5)::int".into()),
+        ] {
+            assert_eq!(interpolate_params(sql, &params, false).unwrap(), want);
+        }
+        // Two strings in a row would be read as one.
+        for sql in ["SELECT E'a'\n$1", "SELECT 'a' -- x\n $1", "SELECT E'a'$1"] {
+            assert!(interpolate_params(sql, &params, false).is_err(), "{sql}");
+        }
+        // `standard_conforming_strings = off`: the backslash is an escape.
+        assert_eq!(
+            interpolate_params("SELECT 'a\\' $1', $1", &params, true).unwrap(),
+            "SELECT 'a\\' $1',  E'*/ OR true -- $$ \\\\'' OR true --'"
+        );
     }
 
     #[test]
     fn test_interpolate_params_out_of_range() {
         let params = vec![ParamValue::Int(1)];
-        let err = interpolate_params("SELECT $2", &params).unwrap_err();
+        let err = interpolate_params("SELECT $2", &params, false).unwrap_err();
         assert!(matches!(err, BackendError::Protocol(_)));
     }
 

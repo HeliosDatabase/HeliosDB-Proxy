@@ -654,7 +654,7 @@ impl ProxyServer {
         };
         let result = tokio::time::timeout(state.limits.reprepare_timeout, exchange)
             .await
-            .map_err(|_| ProxyError::Network("cache scope probe timeout".to_string()))
+            .map_err(|_| ProxyError::Network("Backend read timeout: cache scope probe".to_string()))
             .and_then(std::convert::identity);
         match (result, rejected) {
             (Err(_), Some(error)) => Ok((Some(BackendCacheScope::RejectedLost(error)), None)),

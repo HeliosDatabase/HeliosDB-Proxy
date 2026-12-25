@@ -1,7 +1,7 @@
 {
   "name": "heliosdb-proxy",
-  "version": "3.4.0",
-  "description": "Thin npx launcher for HeliosProxy — downloads and SHA-256 verifies the matching GitHub Release binary and executes it.",
+  "version": "3.5.0",
+  "description": "Thin Node.js launcher for HeliosProxy — downloads and SHA-256 verifies the matching GitHub Release binary and executes it. Linux needs glibc 2.28 or newer; musl is not supported.",
   "license": "Apache-2.0",
   "author": "HeliosDB <support@heliosdb.com>",
   "homepage": "https://www.heliosdb.com/heliosproxy.html",
@@ -15,6 +15,9 @@
   },
   "bin": {
     "heliosdb-proxy": "bin/heliosdb-proxy.js"
+  },
+  "scripts": {
+    "test": "node --test test/launcher.test.js"
   },
   "files": [
     "bin/heliosdb-proxy.js",

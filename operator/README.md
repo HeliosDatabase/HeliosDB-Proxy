@@ -1,7 +1,7 @@
 # `heliosdb-proxy-operator`
 
 Design contract and CRD reference for the Kubernetes operator + Helm chart
-([`HeliosDatabase/HDB-HeliosDB-Proxy-Operator`](https://github.com/HeliosDatabase/HDB-HeliosDB-Proxy-Operator), Apache-2.0), aligned with HeliosProxy `v3.4.0`/`v3.5.0`. This directory tracks the CRD schemas and expected controller behavior alongside the proxy so both evolve together.
+([`HeliosDatabase/HeliosDB-Proxy-Operator`](https://github.com/HeliosDatabase/HeliosDB-Proxy-Operator), Apache-2.0). This directory tracks the CRD schemas and expected controller behavior alongside the proxy so both evolve together. The operator has releases of its own: [Status](#status) says what operator 0.2.0 does not do yet.
 
 To run HeliosProxy on Kubernetes without the operator, follow the public
 [Kubernetes deployment guide](https://www.heliosdb.com/docs/proxy/deployment/kubernetes/).
@@ -16,7 +16,7 @@ kind: HeliosProxy
 metadata:
   name: analytics
 spec:
-  image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0
+  image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0
   replicas: 2
   listenPort: 5432
   adminPort: 9090
@@ -91,17 +91,17 @@ spec:
       key: secret
     quorumPromote: true
     fanoutTimeoutMs: 1500
-    sessionMigrateEnabled: false
+    sessionMigrateEnabled: false   # experimental, see the note on [fleet] below
     sessionMigrateMaxSessions: 10000
-    sessionMigrateTempTables: false
+    sessionMigrateTempTables: false # reserved, no effect
     sessionMigrateTokenTtlSecs: 300
 
   oads:
     enabled: false
     specVersion: "0.1"
-    emitHeaders: true
-    strictHeaders: false
-    enabledStandards: []
+    emitHeaders: true              # accepted by the proxy, not applied
+    strictHeaders: false           # accepted by the proxy, not applied
+    enabledStandards: []           # accepted by the proxy, not applied
 
   auth:
     mode: passthrough              # passthrough | scram | jwt | oauth | api_key | ldap | cert
@@ -148,6 +148,7 @@ spec:
 
   observability:
     enabled: false
+    otlpEndpoint: http://otel-collector:4318/v1/traces   # the full URL; without it nothing is exported
     serviceName: heliosdb-proxy
     sampleRatio: 1.0
     maxQueueSize: 4096
@@ -175,6 +176,19 @@ status:
       status: "True"
       reason: AllNodesHealthy
 ```
+
+Notes on these settings in the proxy:
+
+- **`observability`** — only requests to the HTTP SQL, GraphQL and MCP gateways are
+  traced. See [Tracing](../docs/configuration.md#tracing-observability).
+- **`[runtime]`** — there is no field for it: the proxy runs with the default,
+  `work_stealing`.
+- **`fleet.sessionMigrate*`** — experimental bookkeeping. A proxy that is drained with
+  SIGUSR2 tells its peers which sessions it had; nothing is restored to a client that
+  reconnects. Kubernetes stops a pod with SIGTERM, which sends nothing, so these fields
+  have no effect during a rollout.
+- **`fleet.nodeId`** — names one proxy of the fleet. The operator renders one
+  `proxy.toml` per `HeliosProxy`, so with `replicas` above 1 all pods get the same name.
 
 ### `PoolProfile`
 
@@ -279,6 +293,8 @@ Every reconcile pass:
 
 ## Topology auto-discovery
 
+Planned; operator 0.2.0 does not do this, so set `spec.nodes`.
+
 When `.spec.nodes` is empty, the operator discovers backend nodes via
 the `postgres-topology` provider baked into the proxy: it reads a
 `PostgresCluster` CR (from the CrunchyData or Zalando operators) or
@@ -288,25 +304,45 @@ for the underlying mechanics.
 
 ## Helm chart
 
-Auto-generated from the CRDs in [`HDB-HeliosDB-Proxy-Operator/charts/heliosdb-proxy-operator`](https://github.com/HeliosDatabase/HDB-HeliosDB-Proxy-Operator/tree/main/charts/heliosdb-proxy-operator):
+The chart is in [`HeliosDB-Proxy-Operator/charts/heliosdb-proxy-operator`](https://github.com/HeliosDatabase/HeliosDB-Proxy-Operator/tree/main/charts/heliosdb-proxy-operator). It installs the CRDs and the operator:
 
 ```sh
-helm repo add helios https://charts.heliosdb.com/
+git clone https://github.com/HeliosDatabase/HeliosDB-Proxy-Operator.git
+cd HeliosDB-Proxy-Operator
 helm install heliosdb-proxy-operator ./charts/heliosdb-proxy-operator
 ```
 
-Values YAML maps 1:1 to the `HeliosProxy` spec.
+Its values configure the operator. The proxies are `HeliosProxy` resources.
 
-## Acceptance (T1.1 exit)
+## Expected behavior
 
-- `helm install heliosdb-proxy-operator ./charts/heliosdb-proxy-operator` on fresh minikube
-  produces a working 3-node routing proxy in < 60 s.
+- A `HeliosProxy` resource produces a ConfigMap, a Deployment and a Service.
 - `kubectl get heliosproxy analytics -o yaml` shows
-  `status.phase = Ready` once node health is green.
-- Rolling the proxy image tag triggers a controlled rollout with
-  zero dropped connections (validated via the T0-IT2 harness inside
-  a kind cluster).
+  `status.phase = Ready` once all replicas are ready.
+- Changing the proxy image tag rolls the pods. A pod that is stopped gets SIGTERM: it
+  accepts no new connections, finishes what is in flight and then ends each session with
+  FATAL `57P01`. Clients must reconnect; the Service sends them to a pod that is ready.
 
 ## Status
 
-Public Apache-2.0 companion repository: [`HeliosDatabase/HDB-HeliosDB-Proxy-Operator`](https://github.com/HeliosDatabase/HDB-HeliosDB-Proxy-Operator) (kept separate so the Go toolchain stays out of the Rust build graph). Implements the 5-resource CRD control plane (`HeliosProxy`, `PoolProfile`, `RoutingRule`, `AuditPolicy` [Preview / Pending `audit-chain` plugin GA], `TenantQuota`), `proxy.toml` renderer, CRD YAML manifests (`config/crd/bases/`), and Helm chart (`charts/heliosdb-proxy-operator/`) aligned with HeliosProxy `v3.4.0`/`v3.5.0` (`sharding`, `fleet`, `oads`, `auth`, `switchover`, `batch`, `schemaRouting`, `observability`, `multiplex_session_settings`). See the [Kubernetes deployment guide](https://www.heliosdb.com/docs/proxy/deployment/kubernetes/) for deploying HeliosProxy with plain manifests.
+Apache-2.0 companion repository: [`HeliosDatabase/HeliosDB-Proxy-Operator`](https://github.com/HeliosDatabase/HeliosDB-Proxy-Operator) (kept separate so the Go toolchain stays out of the Rust build graph). It holds the five CRDs (`HeliosProxy`, `PoolProfile`, `RoutingRule`, `AuditPolicy` [Preview / Pending `audit-chain` plugin GA], `TenantQuota`), the `proxy.toml` renderer, CRD YAML manifests (`config/crd/bases/`), and the Helm chart (`charts/heliosdb-proxy-operator/`). The CRDs have fields for `sharding`, `fleet`, `oads`, `auth`, `switchover`, `batch`, `schemaRouting`, `observability` and `multiplex_session_settings`.
+
+What operator 0.2.0 does not do yet:
+
+- **It does not start the published proxy images.** It runs the command `/proxy` and
+  probes `/ready`; the images have `/usr/local/bin/heliosdb-proxy` and `/health/ready`.
+  Deploy with plain manifests until this is changed.
+- `RoutingRule`, `AuditPolicy` and `TenantQuota` references are only checked: they change
+  nothing in `proxy.toml`.
+- `cache.tier`, `cache.l1MaxEntries` and `cache.semanticCache` are not applied. Of
+  `features`, only `tr` has an effect.
+- The node role `read-replica` is written as it is, but the proxy knows it as `replica`
+  and refuses the file.
+- It creates one Service with both ports, and it does not annotate the Deployment when
+  the primary changes.
+- It asks the admin API without the token, so `status.currentPrimary` stays empty when
+  `admin.bearerTokenSecretRef` is set.
+- It sets no `terminationGracePeriodSeconds`, so Kubernetes kills a pod after 30 seconds
+  even if a transaction is still open.
+
+See the [Kubernetes deployment guide](https://www.heliosdb.com/docs/proxy/deployment/kubernetes/) for deploying HeliosProxy with plain manifests.

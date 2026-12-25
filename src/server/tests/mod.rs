@@ -24,6 +24,7 @@ mod pg_compat_matrix;
 mod prepared_commit_flush;
 mod read_offload;
 mod scripted_pg;
+mod sharded_tx;
 mod stage6_wire;
 mod startup_terminal;
 mod startup_wait;
@@ -69,14 +70,37 @@ fn is_backend_fault_excludes_client_and_slow_query_errors() {
     assert!(ProxyServer::is_backend_fault(
         "Backend write error: broken pipe"
     ));
-    assert!(ProxyServer::is_backend_fault("Backend write timeout"));
     assert!(ProxyServer::is_backend_fault(
         "Failed to connect to 127.0.0.1:5432: Connection refused"
     ));
     // Not backend faults — a client-side problem, or a merely slow but
     // healthy query, must NEVER take a backend out of rotation cluster-wide.
     assert!(!ProxyServer::is_backend_fault("Backend read timeout"));
+    assert!(!ProxyServer::is_backend_fault(
+        "Backend read timeout ahead of a batch"
+    ));
+    // Waiting for a lock, a backend reads nothing either.
+    assert!(!ProxyServer::is_backend_fault("Backend write timeout"));
+    assert!(!ProxyServer::is_backend_fault(
+        "Backend response timeout: whole-response deadline exceeded"
+    ));
+    // The same waits while a transaction is replayed on the replacement.
+    for wait in [
+        "Network error: replay drain read timeout",
+        "Network error: replay write timeout",
+        "Network error: recovery deadline exceeded",
+        "Network error: recovery deadline exceeded during replay",
+    ] {
+        assert!(!ProxyServer::is_backend_fault(wait), "{wait}");
+    }
+    // A replacement whose connection breaks during the replay is a fault.
+    assert!(ProxyServer::is_backend_fault(
+        "Network error: replay write error: broken pipe"
+    ));
     assert!(!ProxyServer::is_backend_fault("Client write timeout"));
+    assert!(!ProxyServer::is_backend_fault(
+        "backend is at max_connections (53300): sorry, too many clients already"
+    ));
     assert!(!ProxyServer::is_backend_fault(
         "Client write error: broken pipe"
     ));
@@ -248,6 +272,7 @@ fn make_test_session_mode(tr_mode: crate::config::TrMode) -> Arc<ClientSession> 
         cycle_counted: std::sync::atomic::AtomicBool::new(true),
         last_response_digest: std::sync::atomic::AtomicU64::new(0),
         last_response_unverifiable: std::sync::atomic::AtomicBool::new(false),
+        early_observation: std::sync::Mutex::new(None),
         tr_replay_tainted: std::sync::atomic::AtomicBool::new(false),
         backend_credential: RwLock::new(None),
         #[cfg(feature = "query-cache")]
@@ -311,6 +336,7 @@ fn make_test_session_mode(tr_mode: crate::config::TrMode) -> Arc<ClientSession> 
         last_write: parking_lot::Mutex::new(None),
         tenant_charge: std::sync::OnceLock::new(),
         cancel_key: std::sync::OnceLock::new(),
+        cancels: Default::default(),
         drain_waker: parking_lot::Mutex::new(None),
         batch_eligible: std::sync::atomic::AtomicBool::new(false),
         required_min_lsn: std::sync::atomic::AtomicU64::new(0),
@@ -326,6 +352,8 @@ fn make_test_session_mode(tr_mode: crate::config::TrMode) -> Arc<ClientSession> 
         pending_sharded_copy: parking_lot::Mutex::new(None),
         sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
         sharded_tx_ref_guc: parking_lot::Mutex::new(std::collections::HashSet::new()),
+        sharded_tx_begin: Default::default(),
+        flush_settled: std::sync::atomic::AtomicBool::new(false),
         #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
         response_error_code: std::sync::atomic::AtomicU64::new(0),
         #[cfg(feature = "query-analytics")]
@@ -660,9 +688,7 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         fleet: Arc::new(crate::fleet::FleetCoordinator::new(Arc::new(
             ProxyConfig::default(),
         ))),
-        cursor_restorer: None,
         session_migrate: None,
-        failover_controller: None,
         sharding: None,
     });
 
@@ -2291,6 +2317,31 @@ fn stmt_classifier_is_conservative() {
     assert!(clean("COPY t FROM STDIN"), "copy");
     assert!(clean("GRANT SELECT ON t TO bob"), "grant");
     assert!(clean("ALTER TABLE t ADD COLUMN c int"), "ddl");
+    // EXPLAIN runs its statement only with ANALYZE, in either spelling.
+    assert!(!clean("EXPLAIN SELECT 1"));
+    assert!(!clean("EXPLAIN (VERBOSE) SELECT * FROM t"));
+    assert!(
+        clean("EXPLAIN ANALYZE CREATE TEMP TABLE t AS SELECT 1"),
+        "explain analyze"
+    );
+    assert!(
+        clean("explain (analyze, buffers) create temp table t as select 1"),
+        "explain with the option in parentheses"
+    );
+    assert!(
+        clean("EXPLAIN ANALYSE SELECT * INTO TEMP t FROM src"),
+        "the other spelling"
+    );
+}
+
+/// `END` and `ABORT` are transaction control like `COMMIT` and `ROLLBACK`:
+/// no read routing may send them anywhere else.
+#[test]
+fn every_spelling_of_a_transaction_end_stays_with_the_writes() {
+    for sql in ["COMMIT", "END", "end;", "ROLLBACK", "ABORT", "abort work"] {
+        assert!(ProxyServer::is_write_query(sql), "{sql}");
+    }
+    assert!(!ProxyServer::is_write_query("SELECT 1"));
 }
 
 /// Regression for the single-lowercase-pass rewrite of the

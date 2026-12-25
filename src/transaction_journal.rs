@@ -5,8 +5,10 @@
 
 use super::{NodeId, ProxyError, Result};
 use crate::protocol::starts_with_ci;
+use crate::tenant_slots::TenantJournalBudget;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::RwLock;
@@ -332,19 +334,12 @@ impl TransactionJournalEntry {
         }
     }
 
-    /// Resize the transaction's shared tenant reservation to match its
-    /// current retained size. A failed growth leaves the prior charge intact.
-    pub(crate) fn settle_tenant_journal_budget(
-        &mut self,
-        budget: &Arc<crate::tenant_slots::TenantJournalBudget>,
-    ) -> bool {
-        self.settle_tenant_journal_size(self.retained_size_bytes(), budget)
-    }
-
-    pub(crate) fn settle_tenant_journal_size(
+    /// Resize the transaction's shared tenant reservation to `retained`
+    /// bytes. A failed growth leaves the prior charge intact.
+    fn settle_tenant_journal_size(
         &mut self,
         retained: usize,
-        budget: &Arc<crate::tenant_slots::TenantJournalBudget>,
+        budget: &Arc<TenantJournalBudget>,
     ) -> bool {
         if let Some(charge) = &self.tenant_journal_charge {
             charge.settle(retained)
@@ -422,9 +417,9 @@ impl TransactionJournalEntry {
         });
     }
 
-    /// Rollback to savepoint
+    /// Rollback to savepoint: the newest one of that name, as in PostgreSQL.
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Option<u64> {
-        if let Some(idx) = self.savepoints.iter().position(|s| s.name == name) {
+        if let Some(idx) = self.savepoints.iter().rposition(|s| s.name == name) {
             let savepoint = &self.savepoints[idx];
             let sequence = savepoint.sequence;
 
@@ -631,9 +626,70 @@ pub trait JournalSink: Send + Sync {
     /// sink's sync policy. Called once at shutdown; a sink that keeps no
     /// buffered state has nothing to do.
     fn flush(&self) {}
-    /// Persist a sticky loss-of-capture marker so committed-history replay
-    /// continues to fail closed across restarts (`PX-S04`).
-    fn mark_capture_gap(&self) {}
+    /// Records accepted by `append` that could not be written afterwards.
+    fn lost(&self) -> u64 {
+        0
+    }
+}
+
+/// Committed transactions that are not in memory: the range of their commit
+/// sequences and of their commit times. One range stands for all of them, so
+/// it may also span transactions that are still there.
+#[derive(Debug, Clone)]
+struct Missing {
+    first_seq: u64,
+    last_seq: u64,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+}
+
+impl Missing {
+    /// Add `other` to the range in `slot`.
+    fn widen(slot: &mut Option<Self>, other: Self) {
+        match slot {
+            Some(range) => {
+                range.first_seq = range.first_seq.min(other.first_seq);
+                range.last_seq = range.last_seq.max(other.last_seq);
+                range.from = range.from.min(other.from);
+                range.to = range.to.max(other.to);
+            }
+            None => *slot = Some(other),
+        }
+    }
+
+    /// Add one committed transaction to the range in `slot`.
+    fn add(slot: &mut Option<Self>, tx: &TransactionJournalEntry) {
+        if let (Some(seq), Some(at)) = (tx.commit_seq, tx.committed_at) {
+            Self::widen(
+                slot,
+                Missing {
+                    first_seq: seq,
+                    last_seq: seq,
+                    from: at,
+                    to: at,
+                },
+            );
+        }
+    }
+
+    /// Whether a replay of `from..=to` past `after` may need one of them.
+    fn concerns(&self, from: DateTime<Utc>, to: DateTime<Utc>, after: u64) -> bool {
+        self.last_seq > after && self.from <= to && self.to >= from
+    }
+}
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "commit sequences {} to {}, committed ",
+            self.first_seq, self.last_seq
+        )?;
+        if self.from > DateTime::<Utc>::MIN_UTC {
+            write!(f, "from {} ", self.from.to_rfc3339())?;
+        }
+        write!(f, "up to {}", self.to.to_rfc3339())
+    }
 }
 
 /// Committed transactions in commit order, bounded by count and bytes.
@@ -652,6 +708,28 @@ struct CommittedStore {
     txs: VecDeque<(Arc<TransactionJournalEntry>, usize)>,
     bytes: usize,
     entries: usize,
+    /// Commit sequences of the retained transactions that are charged to a
+    /// tenant's journal budget, oldest first, per tenant. Only configured
+    /// tenants have a budget, so the map stays small.
+    charged: HashMap<String, VecDeque<u64>>,
+    /// The start of the history: evicted past the caps, or already gone when
+    /// the journal was recovered.
+    evicted: Option<Missing>,
+    /// History missing elsewhere: evicted for its tenant's budget, too large
+    /// for it, or lost on its way to disk.
+    gap: Option<Missing>,
+}
+
+/// Whether `budget` has room for `bytes` more.
+fn has_room(budget: &TenantJournalBudget, bytes: usize) -> bool {
+    let limit = budget.limit();
+    limit == 0 || budget.used().saturating_add(bytes) <= limit
+}
+
+/// The tenant and commit sequence of a transaction charged to a tenant.
+fn charged_to(tx: &TransactionJournalEntry) -> Option<(&str, u64)> {
+    tx.tenant_journal_charge.as_ref()?;
+    Some((tx.source.tenant.as_deref()?, tx.commit_seq?))
 }
 
 impl CommittedStore {
@@ -667,6 +745,15 @@ impl CommittedStore {
     ) -> Evicted {
         self.bytes += size;
         self.entries += tx.entries.len();
+        if let Some((tenant, seq)) = charged_to(&tx) {
+            match self.charged.get_mut(tenant) {
+                Some(seqs) => seqs.push_back(seq),
+                None => {
+                    self.charged
+                        .insert(tenant.to_string(), VecDeque::from([seq]));
+                }
+            }
+        }
         self.txs.push_back((tx, size));
         let mut evicted = Evicted::default();
         while self.txs.len() > max_count.max(1) || (self.bytes > max_bytes && self.txs.len() > 1) {
@@ -674,12 +761,96 @@ impl CommittedStore {
                 Some((old, size)) => {
                     self.bytes = self.bytes.saturating_sub(size);
                     self.entries = self.entries.saturating_sub(old.entries.len());
+                    if let Some((tenant, seq)) = charged_to(&old) {
+                        if let Some(seqs) = self.charged.get_mut(tenant) {
+                            // The oldest of all is its tenant's oldest.
+                            if seqs.front() == Some(&seq) {
+                                seqs.pop_front();
+                            }
+                        }
+                    }
+                    Missing::add(&mut self.evicted, &old);
                     evicted.push(old);
                 }
                 None => break,
             }
         }
         evicted
+    }
+
+    /// Take the oldest transaction charged to `tenant` out of memory and give
+    /// its bytes back to the budget at once, as the caps above do: a writer
+    /// queue or a running replay may hold the record a little longer.
+    fn evict_oldest_of(&mut self, tenant: &str) -> Option<Arc<TransactionJournalEntry>> {
+        let seq = self.charged.get_mut(tenant)?.pop_front()?;
+        let first = self
+            .txs
+            .partition_point(|(tx, _)| tx.commit_seq < Some(seq));
+        // Processes that shared a journal directory may have used one number
+        // for two transactions.
+        let at = (first..self.txs.len())
+            .take_while(|&i| self.txs[i].0.commit_seq == Some(seq))
+            .find(|&i| charged_to(&self.txs[i].0) == Some((tenant, seq)))?;
+        let (tx, size) = self.txs.remove(at)?;
+        self.bytes = self.bytes.saturating_sub(size);
+        self.entries = self.entries.saturating_sub(tx.entries.len());
+        if let Some(charge) = &tx.tenant_journal_charge {
+            charge.settle(0);
+        }
+        Missing::add(&mut self.gap, &tx);
+        Some(tx)
+    }
+
+    /// Note, and report, what recovered history (sorted by `commit_seq`)
+    /// lacks: its start, and every number that is absent or was used twice.
+    fn note_missing(&mut self, txs: &[TransactionJournalEntry]) {
+        let (mut absent, mut used_again) = (0u64, 0u64);
+        let mut numbered = txs
+            .iter()
+            .filter_map(|tx| Some((tx.commit_seq?, tx.committed_at?)));
+        let Some((mut last, mut last_at)) = numbered.next() else {
+            return;
+        };
+        if last > 1 {
+            Missing::widen(
+                &mut self.evicted,
+                Missing {
+                    first_seq: 1,
+                    last_seq: last - 1,
+                    from: DateTime::<Utc>::MIN_UTC,
+                    to: last_at,
+                },
+            );
+        }
+        for (seq, at) in numbered {
+            if seq != last + 1 {
+                if seq == last {
+                    used_again += 1;
+                } else {
+                    absent += seq - last - 1;
+                }
+                // The neighbours' times bound the time of what is absent.
+                Missing::widen(
+                    &mut self.gap,
+                    Missing {
+                        first_seq: seq.min(last + 1),
+                        last_seq: last.max(seq.saturating_sub(1)),
+                        from: last_at.min(at),
+                        to: last_at.max(at),
+                    },
+                );
+            }
+            (last, last_at) = (seq, at);
+        }
+        if let Some(gap) = &self.gap {
+            tracing::warn!(
+                absent,
+                used_again,
+                %gap,
+                "recovered journal history has absent or reused commit numbers; \
+                 committed-history replay refuses windows that contain them"
+            );
+        }
     }
 
     fn iter(&self) -> impl Iterator<Item = &Arc<TransactionJournalEntry>> {
@@ -868,10 +1039,11 @@ pub struct TransactionJournal {
     rolled_back_total: AtomicU64,
     /// Committed transactions the sink could not accept.
     dropped_total: AtomicU64,
-    /// Sticky process-local loss-of-capture signal. If even a compact
-    /// incomplete marker cannot be retained, committed-history replay must
-    /// fail closed rather than treating a missing commit as a complete window.
+    /// Set by [`Self::mark_capture_gap`]: committed-history replay fails
+    /// closed for every window until the process ends.
     capture_gap: AtomicBool,
+    /// The first commit that did not fit its tenant's budget was reported.
+    unretained_warned: AtomicBool,
 }
 
 impl TransactionJournal {
@@ -893,6 +1065,7 @@ impl TransactionJournal {
             rolled_back_total: AtomicU64::new(0),
             dropped_total: AtomicU64::new(0),
             capture_gap: AtomicBool::new(false),
+            unretained_warned: AtomicBool::new(false),
         }
     }
 
@@ -945,12 +1118,10 @@ impl TransactionJournal {
     }
 
     /// Mark that a committed transaction could not be represented in retained
-    /// history, even as an incomplete marker.
+    /// history, even as an incomplete marker, by a caller that cannot tell
+    /// which one it was.
     pub fn mark_capture_gap(&self) {
         self.capture_gap.store(true, Ordering::Release);
-        if let Some(sink) = &self.sink {
-            sink.mark_capture_gap();
-        }
     }
 
     /// Whether committed-history replay must fail closed due to an unrecorded
@@ -959,27 +1130,56 @@ impl TransactionJournal {
         self.capture_gap.load(Ordering::Acquire)
     }
 
-    /// Reload committed transactions recovered from a durable sink, in the
-    /// order given (oldest first). Their `commit_seq` values are kept and
-    /// numbering continues after the highest one. Does not feed the sink.
+    /// Reload committed transactions recovered from a durable sink. Their
+    /// `commit_seq` values are kept and order them, and numbering continues
+    /// after the highest one. Does not feed the sink.
     pub async fn load_committed(&self, txs: Vec<TransactionJournalEntry>) {
-        let mut high = self.commit_seq_high();
-        {
-            let mut store = self.committed.lock();
-            for tx in txs {
-                if let Some(seq) = tx.commit_seq {
-                    high = high.max(seq);
+        self.restore_committed(txs, |_| None);
+    }
+
+    /// [`Self::load_committed`] with the tenants' journal budgets: recovered
+    /// history is charged like history recorded live, and the newest that
+    /// fits stays in memory. What is missing from it is noted, so that a
+    /// replay that needs it is refused. Returns how many transactions the
+    /// journal holds now.
+    pub(crate) fn restore_committed<'b>(
+        &self,
+        mut txs: Vec<TransactionJournalEntry>,
+        budget_of: impl Fn(&str) -> Option<&'b Arc<TenantJournalBudget>>,
+    ) -> usize {
+        txs.sort_by_key(|tx| tx.commit_seq);
+        let high = txs.last().and_then(|tx| tx.commit_seq).unwrap_or(0);
+        let mut store = self.committed.lock();
+        store.note_missing(&txs);
+        let mut full: HashSet<&'b str> = HashSet::new();
+        let mut kept = Vec::with_capacity(txs.len());
+        for mut tx in txs.into_iter().rev() {
+            if let Some(budget) = tx.source.tenant.as_deref().and_then(&budget_of) {
+                let size = tx.retained_size_bytes();
+                if full.contains(budget.tenant())
+                    || !has_room(budget, size)
+                    || !tx.settle_tenant_journal_size(size, budget)
+                {
+                    full.insert(budget.tenant());
+                    Missing::add(&mut store.gap, &tx);
+                    continue;
                 }
-                let size = tx.total_size();
-                let _ = store.push(
-                    Arc::new(tx),
-                    size,
-                    self.max_committed,
-                    self.max_committed_bytes,
-                );
             }
+            kept.push(tx);
         }
-        self.set_next_commit_seq(high + 1);
+        for tx in kept.into_iter().rev() {
+            let size = tx.total_size();
+            store.push(
+                Arc::new(tx),
+                size,
+                self.max_committed,
+                self.max_committed_bytes,
+            );
+        }
+        let retained = store.txs.len();
+        drop(store);
+        self.set_next_commit_seq(self.commit_seq_high().max(high) + 1);
+        retained
     }
 
     /// Configure maximum entries
@@ -1113,6 +1313,37 @@ impl TransactionJournal {
             .collect()
     }
 
+    /// What a committed-history replay applies: the transactions committed in
+    /// `[from, to]` with `commit_seq > after`, in commit order. An error when
+    /// some of that history is not in memory.
+    pub(crate) fn committed_for_replay(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        after: u64,
+    ) -> Result<Vec<Arc<TransactionJournalEntry>>> {
+        let store = self.committed.lock();
+        let missing = [&store.evicted, &store.gap]
+            .into_iter()
+            .flatten()
+            .find(|missing| missing.concerns(from, to, after));
+        if let Some(missing) = missing {
+            return Err(ProxyError::ReplayFailed(format!(
+                "committed history is incomplete: some of {missing}, are not in memory; \
+                 choose a window outside that time or set after_commit_seq to {} or higher",
+                missing.last_seq
+            )));
+        }
+        Ok(store
+            .iter()
+            .filter(|tx| {
+                tx.committed_at.is_some_and(|at| at >= from && at <= to)
+                    && tx.commit_seq.is_some_and(|seq| seq > after)
+            })
+            .cloned()
+            .collect())
+    }
+
     /// Committed transactions with `commit_seq > after`, in commit order.
     pub async fn committed_after(&self, after: u64) -> Vec<Arc<TransactionJournalEntry>> {
         let store = self.committed.lock();
@@ -1123,10 +1354,15 @@ impl TransactionJournal {
             .collect()
     }
 
-    /// Order and retain one committed transaction under the caller's write
-    /// guard (one lock acquisition per commit). Returns the sequence, the
-    /// shared record for the sink and what the caps evicted.
-    fn push_committed(&self, mut tx: TransactionJournalEntry, stamp: CommitStamp) -> Committed {
+    /// Order one committed transaction and, with `retain`, keep it in memory
+    /// (one lock acquisition per commit). Returns the sequence, the shared
+    /// record for the sink and what left memory.
+    fn push_committed(
+        &self,
+        mut tx: TransactionJournalEntry,
+        stamp: CommitStamp,
+        retain: bool,
+    ) -> Committed {
         // Everything that allocates or walks the entries happens before the
         // lock; under it: sequence assignment (so commit order == store
         // order), one push and the bounded eviction.
@@ -1142,7 +1378,15 @@ impl TransactionJournal {
             t.commit_seq = Some(seq);
         }
         let sink_tx = self.sink.is_some().then(|| Arc::clone(&tx));
-        let evicted = store.push(tx, size, self.max_committed, self.max_committed_bytes);
+        let evicted = if retain {
+            store.push(tx, size, self.max_committed, self.max_committed_bytes)
+        } else {
+            Missing::add(&mut store.gap, &tx);
+            Evicted {
+                first: Some(tx),
+                rest: Vec::new(),
+            }
+        };
         drop(store);
         Committed {
             seq,
@@ -1188,8 +1432,66 @@ impl TransactionJournal {
             return None;
         }
         let stamp = CommitStamp::now(commit_tag);
-        let committed = self.push_committed(tx, stamp);
+        let committed = self.push_committed(tx, stamp, true);
         Some(self.after_commit(committed))
+    }
+
+    /// Resize the reservation of `tx` in its tenant's budget to `retained`
+    /// bytes. The budget is a ring: when it is full, the tenant's own oldest
+    /// committed transactions make room. `false` when that is not enough; the
+    /// reservation then stays as it was.
+    pub(crate) fn settle_tenant_charge(
+        &self,
+        tx: &mut TransactionJournalEntry,
+        retained: usize,
+        budget: &Arc<TenantJournalBudget>,
+    ) -> bool {
+        let held = tx.tenant_journal_charge.as_ref().map_or(0, |c| c.bytes());
+        let growth = retained.saturating_sub(held);
+        // A record larger than the whole budget must not empty the ring.
+        while growth > 0 && retained <= budget.limit() {
+            if has_room(budget, growth) && tx.settle_tenant_journal_size(retained, budget) {
+                return true;
+            }
+            // Bound first, so that the record is freed after the lock.
+            let evicted = self.committed.lock().evict_oldest_of(budget.tenant());
+            if evicted.is_none() {
+                break;
+            }
+        }
+        tx.settle_tenant_journal_size(retained, budget)
+    }
+
+    /// Record a commit that its tenant's budget has no room for, not even as
+    /// an incomplete marker: the sink gets the marker, and committed-history
+    /// replay refuses the windows that contain the commit.
+    pub(crate) fn record_unretained_commit(
+        &self,
+        tx: TransactionJournalEntry,
+        commit_tag: &str,
+        budget: &TenantJournalBudget,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let committed = self.push_committed(tx, CommitStamp::now(commit_tag), false);
+        let commit_seq = self.after_commit(committed);
+        if self.unretained_warned.swap(true, Ordering::Relaxed) {
+            tracing::debug!(
+                tenant = budget.tenant(),
+                commit_seq,
+                "commit does not fit its tenant's recovery-journal budget"
+            );
+        } else {
+            tracing::warn!(
+                tenant = budget.tenant(),
+                limit = budget.limit(),
+                commit_seq,
+                "commit does not fit its tenant's recovery-journal budget; committed-history \
+                 replay refuses windows that contain it. Raise max_journal_bytes_per_tenant, or \
+                 tenant_max_journal_bytes for this tenant (later ones are logged at debug level)"
+            );
+        }
     }
 
     /// Start journaling a transaction
@@ -1488,7 +1790,7 @@ impl TransactionJournal {
             Some(tx) if tx.entries.is_empty() => return Ok(None),
             Some(tx) => tx,
         };
-        let committed = self.push_committed(tx, stamp);
+        let committed = self.push_committed(tx, stamp, true);
         tracing::debug!("Committed journal for transaction {:?}", tx_id);
         Ok(Some(self.after_commit(committed)))
     }
@@ -1548,7 +1850,8 @@ impl TransactionJournal {
             commit_seq_high: self.commit_seq_high(),
             committed_total: self.committed_total.load(Ordering::Relaxed),
             rolled_back_total: self.rolled_back_total.load(Ordering::Relaxed),
-            dropped_total: self.dropped_total.load(Ordering::Relaxed),
+            dropped_total: self.dropped_total.load(Ordering::Relaxed)
+                + self.sink.as_ref().map_or(0, |sink| sink.lost()),
             durable: self.is_durable(),
         }
     }
@@ -1621,7 +1924,7 @@ pub struct JournalStats {
     pub committed_total: u64,
     /// Rollbacks observed since process start.
     pub rolled_back_total: u64,
-    /// Committed transactions the durable sink could not accept.
+    /// Committed transactions the durable sink could not accept or write.
     pub dropped_total: u64,
     /// Committed transactions are handed to a durable sink.
     pub durable: bool,
@@ -1945,8 +2248,8 @@ mod tests {
             }
             .into_journal_entry(1),
         );
-        assert!(first.settle_tenant_journal_budget(&budget));
         let reserved = first.retained_size_bytes();
+        assert!(journal.settle_tenant_charge(&mut first, reserved, &budget));
         assert_eq!(budget.used(), reserved);
         journal.record_committed_sync(first, "COMMIT");
 
@@ -1974,6 +2277,107 @@ mod tests {
         );
         drop(held);
         assert_eq!(budget.used(), 0, "last record handle releases the charge");
+    }
+
+    /// The committed write `seq` of `tenant`, `seq` seconds after `start`, as
+    /// a durable sink hands it back.
+    fn recovered(seq: u64, tenant: &str, start: DateTime<Utc>) -> TransactionJournalEntry {
+        let mut tx = TransactionJournalEntry::new(Uuid::new_v4(), Uuid::new_v4(), NodeId::new(), 0);
+        tx.source.tenant = Some(tenant.into());
+        tx.commit_seq = Some(seq);
+        tx.committed_at = Some(start + chrono::Duration::seconds(seq as i64));
+        tx.add_entry(
+            NewEntry {
+                statement: format!("insert into t values ({seq})"),
+                parameters: Vec::new(),
+                param_types: Vec::new(),
+                result_checksum: None,
+                rows_affected: Some(1),
+                duration_ms: 1,
+                outcome: StatementOutcome::Unobserved,
+                protocol: WireProtocol::Simple,
+            }
+            .into_journal_entry(1),
+        );
+        tx
+    }
+
+    fn sequences(txs: &[Arc<TransactionJournalEntry>]) -> Vec<u64> {
+        txs.iter().filter_map(|tx| tx.commit_seq).collect()
+    }
+
+    #[test]
+    fn recovered_history_is_put_in_commit_order_and_charged_to_its_tenant() {
+        let start = Utc::now();
+        let end = start + chrono::Duration::seconds(60);
+        let size = recovered(1, "acme", start).retained_size_bytes();
+        let budget = TenantJournalBudget::new("acme", 2 * size);
+        let journal = TransactionJournal::new();
+        let txs = [
+            (2, "globex"),
+            (1, "acme"),
+            (4, "acme"),
+            (3, "acme"),
+            (5, "globex"),
+        ]
+        .map(|(seq, tenant)| recovered(seq, tenant, start));
+        let kept =
+            journal.restore_committed(txs.into(), |tenant| (tenant == "acme").then_some(&budget));
+        assert_eq!(kept, 4, "the newest of the tenant that fit");
+        assert_eq!((budget.used(), budget.refusals()), (2 * size, 0));
+        assert_eq!(journal.commit_seq_high(), 5);
+
+        let error = journal.committed_for_replay(start, end, 0).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("committed history is incomplete"), "{error}");
+        assert!(
+            error.contains("set after_commit_seq to 1 or higher"),
+            "{error}"
+        );
+        let rest = journal.committed_for_replay(start, end, 1).unwrap();
+        assert_eq!(sequences(&rest), [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn replay_refuses_windows_that_need_a_hole_in_recovered_history() {
+        let start = Utc::now();
+        let at = |seq: i64| start + chrono::Duration::seconds(seq);
+        let journal = TransactionJournal::new();
+        // The start is gone, 6 was lost and 8 was used twice.
+        let txs = [3, 4, 5, 7, 8, 8, 9].map(|seq| recovered(seq, "acme", start));
+        assert_eq!(journal.restore_committed(txs.into(), |_| None), 7);
+
+        let refusal = |after| {
+            let refused = journal.committed_for_replay(start, at(60), after);
+            refused.unwrap_err().to_string()
+        };
+        assert!(refusal(0).contains("set after_commit_seq to 2 or higher"));
+        assert!(refusal(2).contains("set after_commit_seq to 8 or higher"));
+        for (from, to, after, expected) in [
+            (at(4), at(4), 0, 4),
+            (at(9), at(60), 0, 9),
+            (start, at(60), 8, 9),
+        ] {
+            let found = journal.committed_for_replay(from, to, after).unwrap();
+            assert_eq!(sequences(&found), [expected]);
+        }
+    }
+
+    /// A savepoint name may be used again; the newest one is meant.
+    #[test]
+    fn rollback_to_savepoint_uses_the_newest_of_a_reused_name() {
+        let entry = recovered(1, "acme", Utc::now()).entries.remove(0);
+        let mut tx = TransactionJournalEntry::new(Uuid::nil(), Uuid::nil(), NodeId::new(), 0);
+        for sequence in 1..=3 {
+            tx.create_savepoint("s".into());
+            tx.add_entry(JournalEntry {
+                sequence,
+                ..entry.clone()
+            });
+        }
+        assert_eq!(tx.rollback_to_savepoint("s"), Some(2));
+        assert_eq!(tx.entries.len(), 2, "only the third write is undone");
+        assert_eq!(tx.savepoints.len(), 3, "the savepoint itself stays");
     }
 
     #[tokio::test]

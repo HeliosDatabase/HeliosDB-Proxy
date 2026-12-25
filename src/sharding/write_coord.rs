@@ -6,7 +6,7 @@
 //! - Reference-table broadcast (`SET LOCAL hdb.reference_broadcast = on`, `HD003`) & DDL 2PC fan-out.
 //! - S4 live range-move follower (`HoldScope::ShardRange` hold gate, map swap, cache invalidation).
 
-use crate::backend::{BackendClient, BackendConfig};
+use crate::backend::{BackendClient, BackendConfig, BackendResult};
 use crate::config::{ShardFunction, ShardKeyColumn};
 use crate::protocol::{Message, MessageType};
 use crate::switchover_buffer::{HoldReason, HoldScope, ReleaseCause, SwitchoverGate};
@@ -14,9 +14,10 @@ use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
 use super::extractor::resolve_shard_for_key;
@@ -97,6 +98,11 @@ where
         .collect()
 }
 
+/// [`ShardFailure`] for the library functions that name only common SQLSTATEs.
+fn with_static_sqlstate((code, message): ShardFailure) -> (Option<&'static str>, String) {
+    (map_backend_sqlstate(code.as_deref()), message)
+}
+
 fn map_backend_sqlstate(code: Option<&str>) -> Option<&'static str> {
     match code? {
         "HD001" => Some("HD001"),
@@ -115,29 +121,68 @@ fn map_backend_sqlstate(code: Option<&str>) -> Option<&'static str> {
         "55000" => Some("55000"),
         "0A000" => Some("0A000"),
         "08006" => Some("08006"),
+        "08007" => Some("08007"),
+        "25P02" => Some("25P02"),
+        "40P01" => Some("40P01"),
+        "42501" => Some("42501"),
+        "53100" => Some("53100"),
+        "53200" => Some("53200"),
+        "55P03" => Some("55P03"),
+        "57014" => Some("57014"),
+        "58000" => Some("58000"),
         _ => None,
     }
+}
+
+/// Why a shard did not do its part: the SQLSTATE for the client, `None` for the
+/// proxy's own refusal, and the message.
+pub(crate) type ShardFailure = (Option<String>, String);
+
+/// The SQLSTATE a shard answered with, or `unanswered` when no `ErrorResponse`
+/// came.
+fn answered_or(cli: &BackendClient, unanswered: &str) -> Option<String> {
+    Some(cli.last_error_sqlstate().unwrap_or(unanswered).to_string())
+}
+
+/// What the client learns when `shard` was asked to store something for good
+/// and did not answer.
+fn outcome_unknown(shard: &str, problem: impl std::fmt::Display) -> String {
+    format!("the outcome on shard {shard} is not known: {problem}")
+}
+
+/// Add to `message` which shards have stored their part of a statement that
+/// failed on another one.
+fn with_stored_parts(message: String, committed: &[String]) -> String {
+    if committed.is_empty() {
+        return message;
+    }
+    format!(
+        "{message} (without two-phase commit each shard commits by itself: shard {} has stored \
+         its part)",
+        committed.join(", ")
+    )
 }
 
 /// Execute per-shard SQL statements for one non-2PC participant, wrapping multi-statement
 /// batches (e.g. `SET LOCAL hdb.reference_broadcast = 'on'` + DML) in `BEGIN ... COMMIT`.
 async fn execute_one_phase_participant(
+    coord: &TwoPhaseCoordinator,
     sid: String,
     cfg: BackendConfig,
     stmts: Vec<String>,
-) -> Result<u64, (Option<&'static str>, String)> {
-    let mut cli = BackendClient::connect(&cfg)
-        .await
-        .map_err(|e| (Some("08006"), format!("shard {sid} connect error: {e}")))?;
+) -> Result<u64, ShardFailure> {
+    let mut cli = coord.connect(&cfg).await.map_err(|e| {
+        (
+            Some("08006".to_string()),
+            format!("shard {sid} connect error: {e}"),
+        )
+    })?;
     let multi = stmts.len() > 1;
     if multi {
         if let Err(e) = cli.simple_query("BEGIN").await {
-            let code = map_backend_sqlstate(cli.last_error_sqlstate());
+            let code = answered_or(&cli, "08006");
             cli.close().await;
-            return Err((
-                code.or(Some("08006")),
-                format!("shard {sid} BEGIN error: {e}"),
-            ));
+            return Err((code, format!("shard {sid} BEGIN error: {e}")));
         }
     }
     let mut rows = 0u64;
@@ -147,33 +192,82 @@ async fn execute_one_phase_participant(
                 rows = rows.saturating_add(parse_affected_rows(&res.command_tag));
             }
             Err(e) => {
-                let code = map_backend_sqlstate(cli.last_error_sqlstate());
+                // Alone, the statement commits by itself; after `BEGIN` it is
+                // rolled back with its connection.
+                let answered = cli.last_error_sqlstate().is_some();
+                let code = answered_or(&cli, if multi { "08006" } else { "08007" });
                 if multi {
                     let _ = cli.simple_query("ROLLBACK").await;
                 }
                 cli.close().await;
-                return Err((code, e.to_string()));
+                let message = if answered || multi {
+                    e.to_string()
+                } else {
+                    outcome_unknown(&sid, e)
+                };
+                return Err((code, message));
             }
         }
     }
     if multi {
         if let Err(e) = cli.simple_query("COMMIT").await {
-            let code = map_backend_sqlstate(cli.last_error_sqlstate());
+            let answered = cli.last_error_sqlstate().is_some();
+            let code = answered_or(&cli, "08007");
             let _ = cli.simple_query("ROLLBACK").await;
             cli.close().await;
-            return Err((code, format!("shard {sid} COMMIT error: {e}")));
+            let message = if answered {
+                format!("shard {sid} COMMIT error: {e}")
+            } else {
+                outcome_unknown(&sid, e)
+            };
+            return Err((code, message));
         }
     }
     cli.close().await;
     Ok(rows)
 }
 
+/// A cross-shard transaction without an end record.
+struct OpenTransaction {
+    record: TwoPhaseJournalRecord,
+    /// How to reach each participant again, in the order of
+    /// `record.participants`, with the login that prepared it. Empty for a
+    /// transaction read from the log of an earlier process.
+    logins: Arc<Vec<BackendConfig>>,
+    /// A session of this process is committing it right now, so recovery must
+    /// leave it alone.
+    running: bool,
+    /// The part whose `PREPARE TRANSACTION` got no answer, and when. Its shard
+    /// may still be working on it and know it only later.
+    preparing: Option<(String, std::time::Instant)>,
+}
+
+/// How long a part whose `PREPARE TRANSACTION` got no answer is looked for on
+/// its shard: it can wait there for a lock.
+const LOOK_FOR_UNANSWERED: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// How a request to end a prepared transaction went.
+enum EndedPrepared {
+    Now,
+    /// The shard knows no prepared transaction of this name (any more).
+    Gone,
+}
+
 /// Append-only CRC32-checksummed, `fsync`-enforced 2PC coordinator log.
 pub struct TwoPhaseCoordinator {
     log_path: Option<PathBuf>,
-    write_lock: parking_lot::Mutex<()>,
-    in_doubt_count: AtomicU64,
+    /// Serializes appends. `true` once the log is known to end with a line
+    /// break: after a crash its last line may be torn.
+    write_lock: parking_lot::Mutex<bool>,
     tx_seq: AtomicU64,
+    /// Transactions without an end: those being committed now, and those that
+    /// recovery has to finish.
+    open: parking_lot::Mutex<BTreeMap<String, OpenTransaction>>,
+    /// The locked lock file of the log directory ([`Self::adopt_log`]).
+    log_owner: parking_lot::Mutex<Option<File>>,
+    /// TLS server names that differ from the host, by `host:port`
+    /// (`[[nodes]] tls_sni`).
+    tls_names: parking_lot::RwLock<HashMap<String, String>>,
 }
 
 impl TwoPhaseCoordinator {
@@ -186,20 +280,83 @@ impl TwoPhaseCoordinator {
         };
         Ok(Self {
             log_path,
-            write_lock: parking_lot::Mutex::new(()),
-            in_doubt_count: AtomicU64::new(0),
+            write_lock: parking_lot::Mutex::new(false),
             tx_seq: AtomicU64::new(1),
+            open: parking_lot::Mutex::new(BTreeMap::new()),
+            log_owner: parking_lot::Mutex::new(None),
+            tls_names: parking_lot::RwLock::new(HashMap::new()),
         })
     }
 
+    /// Transactions that are neither finished nor being committed: a crash or
+    /// a lost shard left them for [`Self::recover_in_doubt`].
     pub fn in_doubt_count(&self) -> u64 {
-        self.in_doubt_count.load(Ordering::Relaxed)
+        self.open.lock().values().filter(|t| !t.running).count() as u64
+    }
+
+    /// Whether [`Self::recover_in_doubt`] has anything to do: a transaction in
+    /// doubt, or a log that this process has not taken over yet.
+    pub(crate) fn recovery_pending(&self) -> bool {
+        (self.log_path.is_some() && self.log_owner.lock().is_none()) || self.in_doubt_count() > 0
+    }
+
+    /// Set the TLS server names to verify, by `host:port`, where they differ
+    /// from the host.
+    pub(crate) fn set_tls_names(&self, names: HashMap<String, String>) {
+        *self.tls_names.write() = names;
+    }
+
+    async fn connect(&self, cfg: &BackendConfig) -> BackendResult<BackendClient> {
+        let name = self.tls_names.read().get(&cfg.address()).cloned();
+        BackendClient::connect_with_sni(cfg, name.as_deref()).await
     }
 
     pub fn next_tx_id(&self) -> String {
         let seq = self.tx_seq.fetch_add(1, Ordering::AcqRel);
         let id = uuid::Uuid::new_v4().simple().to_string();
         format!("hdb2pc_{seq}_{}", &id[..12])
+    }
+
+    /// Start a cross-shard transaction over `participants` (shard id, and how
+    /// to reach it): name each part and log it as `Preparing`. Fails when the
+    /// log cannot be written, since recovery would not know the transaction.
+    pub(crate) fn begin(
+        &self,
+        participants: Vec<(String, BackendConfig)>,
+    ) -> std::io::Result<CommittingTransaction<'_>> {
+        let tx_id = self.next_tx_id();
+        let (named, logins): (Vec<_>, Vec<_>) = participants
+            .into_iter()
+            .enumerate()
+            .map(|(i, (shard, login))| ((shard, format!("{tx_id}_{i}")), login))
+            .unzip();
+        let mut tx = CommittingTransaction {
+            coord: self,
+            record: TwoPhaseJournalRecord {
+                tx_id: tx_id.clone(),
+                state: TwoPhaseRecordState::Preparing,
+                participants: named,
+            },
+            logins: Arc::new(logins),
+            ended: false,
+        };
+        // Known here before it is in the log: whoever reads the log meanwhile
+        // finds it running.
+        self.open.lock().insert(
+            tx_id.clone(),
+            OpenTransaction {
+                record: tx.record.clone(),
+                logins: tx.logins.clone(),
+                running: true,
+                preparing: None,
+            },
+        );
+        if let Err(e) = self.append_fsync(&tx.record) {
+            tx.ended = true;
+            self.open.lock().remove(&tx_id);
+            return Err(e);
+        }
+        Ok(tx)
     }
 
     pub fn append_fsync(&self, rec: &TwoPhaseJournalRecord) -> std::io::Result<()> {
@@ -209,21 +366,54 @@ impl TwoPhaseCoordinator {
         let payload = serde_json::to_string(rec)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let crc = ieee_crc32(payload.as_bytes());
-        let line = format!("{crc:08x}|{payload}\n");
-        let _g = self.write_lock.lock();
-        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut line = format!("{crc:08x}|{payload}\n");
+        let mut whole_lines = self.write_lock.lock();
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        if !std::mem::take(&mut *whole_lines) && !ends_with_line_break(&mut f)? {
+            line.insert(0, '\n');
+        }
         f.write_all(line.as_bytes())?;
-        f.sync_all()
+        f.sync_all()?;
+        *whole_lines = true;
+        Ok(())
     }
 
     /// Replay the durable coordinator log on startup to compute the latest state per `tx_id`.
     pub fn load_latest_states(&self) -> std::io::Result<BTreeMap<String, TwoPhaseJournalRecord>> {
         let mut latest = BTreeMap::new();
+        self.read_log(|rec| {
+            latest.insert(rec.tx_id.clone(), rec);
+        })?;
+        Ok(latest)
+    }
+
+    /// The transactions of the log that have no end record.
+    fn load_unfinished(&self) -> std::io::Result<Vec<TwoPhaseJournalRecord>> {
+        let mut open = BTreeMap::new();
+        self.read_log(|rec| match rec.state {
+            TwoPhaseRecordState::Preparing | TwoPhaseRecordState::Committing => {
+                open.insert(rec.tx_id.clone(), rec);
+            }
+            TwoPhaseRecordState::Completed | TwoPhaseRecordState::RolledBack => {
+                open.remove(&rec.tx_id);
+            }
+        })?;
+        Ok(open.into_values().collect())
+    }
+
+    /// Pass every intact record of the log to `each`, oldest first.
+    fn read_log(&self, mut each: impl FnMut(TwoPhaseJournalRecord)) -> std::io::Result<()> {
         let Some(path) = &self.log_path else {
-            return Ok(latest);
+            return Ok(());
         };
-        let Ok(file) = File::open(path) else {
-            return Ok(latest);
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
         };
         let reader = BufReader::new(file);
         for line in reader.lines() {
@@ -241,10 +431,10 @@ impl TwoPhaseCoordinator {
                 continue;
             }
             if let Ok(rec) = serde_json::from_str::<TwoPhaseJournalRecord>(json) {
-                latest.insert(rec.tx_id.clone(), rec);
+                each(rec);
             }
         }
-        Ok(latest)
+        Ok(())
     }
 
     /// Execute per-shard SQL statements under 2PC (`PREPARE TRANSACTION` -> `fsync` log -> `COMMIT PREPARED`),
@@ -256,229 +446,701 @@ impl TwoPhaseCoordinator {
         two_phase: bool,
         fault: TwoPhaseFaultPoint,
     ) -> Result<u64, (Option<&'static str>, String)> {
+        self.execute_on_shards(participants, two_phase, fault)
+            .await
+            .map_err(with_static_sqlstate)
+    }
+
+    /// [`Self::execute_2pc`] with the SQLSTATE exactly as the shard sent it.
+    pub(crate) async fn execute_on_shards(
+        &self,
+        participants: Vec<(String, BackendConfig, Vec<String>)>,
+        two_phase: bool,
+        fault: TwoPhaseFaultPoint,
+    ) -> Result<u64, ShardFailure> {
         if participants.is_empty() {
             return Ok(0);
         }
         // Single-shard or non-2PC fast path: execute all participants concurrently, wrapping
         // multi-statement batches (`SET LOCAL hdb.reference_broadcast = 'on'` + DML) in BEGIN..COMMIT.
         if participants.len() == 1 || !two_phase {
+            let shards: Vec<String> = participants.iter().map(|(s, _, _)| s.clone()).collect();
             let futs: Vec<_> = participants
                 .into_iter()
-                .map(|(sid, cfg, stmts)| execute_one_phase_participant(sid, cfg, stmts))
+                .map(|(sid, cfg, stmts)| execute_one_phase_participant(self, sid, cfg, stmts))
                 .collect();
-            let outcomes = join_all_futures(futs).await;
             let mut total_rows = 0u64;
-            for outcome in outcomes {
-                total_rows = total_rows.saturating_add(outcome?);
+            let mut committed = Vec::new();
+            let mut failed: Option<ShardFailure> = None;
+            for (shard, outcome) in shards.into_iter().zip(join_all_futures(futs).await) {
+                match outcome {
+                    Ok(rows) => {
+                        total_rows = total_rows.saturating_add(rows);
+                        committed.push(shard);
+                    }
+                    // An unknown outcome matters more to the client than a
+                    // refusal elsewhere.
+                    Err(e) => {
+                        let unknown = |f: &ShardFailure| f.0.as_deref() == Some("08007");
+                        if failed.as_ref().is_none_or(|f| unknown(&e) && !unknown(f)) {
+                            failed = Some(e);
+                        }
+                    }
+                }
             }
-            return Ok(total_rows);
+            return match failed {
+                None => Ok(total_rows),
+                Some((code, message)) => Err((code, with_stored_parts(message, &committed))),
+            };
         }
 
-        let tx_id = self.next_tx_id();
-        let gids: Vec<(String, String)> = participants
-            .iter()
-            .enumerate()
-            .map(|(i, (sid, _, _))| (sid.clone(), format!("{tx_id}_{i}")))
-            .collect();
+        let mut tx = self
+            .begin(
+                participants
+                    .iter()
+                    .map(|(sid, cfg, _)| (sid.clone(), cfg.clone()))
+                    .collect(),
+            )
+            .map_err(log_write_error)?;
 
-        let _ = self.append_fsync(&TwoPhaseJournalRecord {
-            tx_id: tx_id.clone(),
-            state: TwoPhaseRecordState::Preparing,
-            participants: gids.clone(),
-        });
-
-        let mut prepared: Vec<(String, BackendConfig, String)> =
-            Vec::with_capacity(participants.len());
         let mut total_rows = 0u64;
-
-        for (i, (sid, cfg, stmts)) in participants.into_iter().enumerate() {
-            let gid = gids[i].1.clone();
-            let mut cli = match BackendClient::connect(&cfg).await {
-                Ok(c) => c,
-                Err(e) => {
-                    self.rollback_prepared(&prepared).await;
-                    let _ = self.append_fsync(&TwoPhaseJournalRecord {
-                        tx_id,
-                        state: TwoPhaseRecordState::RolledBack,
-                        participants: gids,
-                    });
-                    return Err((Some("08006"), format!("2PC shard {sid} connect error: {e}")));
-                }
-            };
-            if let Err(e) = cli.simple_query("BEGIN").await {
-                cli.close().await;
-                self.rollback_prepared(&prepared).await;
-                return Err((Some("08006"), format!("2PC shard {sid} BEGIN failed: {e}")));
+        for (i, (sid, cfg, stmts)) in participants.iter().enumerate() {
+            match self.prepare(sid, cfg, stmts, tx.gid(i)).await {
+                Ok(rows) => total_rows = total_rows.saturating_add(rows),
+                Err(e) => return Err(tx.undo(i, e).await),
             }
-            for sql in stmts {
-                match cli.simple_query(&sql).await {
-                    Ok(res) => {
-                        total_rows =
-                            total_rows.saturating_add(parse_affected_rows(&res.command_tag));
-                    }
-                    Err(e) => {
-                        let _ = cli.simple_query("ROLLBACK").await;
-                        cli.close().await;
-                        self.rollback_prepared(&prepared).await;
-                        let _ = self.append_fsync(&TwoPhaseJournalRecord {
-                            tx_id,
-                            state: TwoPhaseRecordState::RolledBack,
-                            participants: gids,
-                        });
-                        return Err((None, format!("2PC shard {sid} error: {e}")));
-                    }
-                }
-            }
-            if let Err(e) = cli
-                .simple_query(&format!(
-                    "PREPARE TRANSACTION '{}'",
-                    gid.replace('\'', "''")
-                ))
-                .await
-            {
-                let _ = cli.simple_query("ROLLBACK").await;
-                cli.close().await;
-                self.rollback_prepared(&prepared).await;
-                let _ = self.append_fsync(&TwoPhaseJournalRecord {
-                    tx_id,
-                    state: TwoPhaseRecordState::RolledBack,
-                    participants: gids,
-                });
-                return Err((Some("40001"), format!("2PC PREPARE failed on {sid}: {e}")));
-            }
-            cli.close().await;
-            prepared.push((sid, cfg, gid));
         }
 
         if fault == TwoPhaseFaultPoint::CrashAfterPrepareBeforeLog {
-            self.in_doubt_count.fetch_add(1, Ordering::Relaxed);
             return Err((
-                Some("58000"),
-                format!("injected fault after PREPARE before WAL log ({tx_id})"),
+                Some("58000".to_string()),
+                format!(
+                    "injected fault after PREPARE before WAL log ({})",
+                    tx.record.tx_id
+                ),
             ));
         }
 
-        self.append_fsync(&TwoPhaseJournalRecord {
-            tx_id: tx_id.clone(),
-            state: TwoPhaseRecordState::Committing,
-            participants: gids.clone(),
-        })
-        .map_err(|e| (Some("58000"), format!("2PC WAL fsync error: {e}")))?;
+        if let Err(e) = tx.decide_commit() {
+            let (code, message) = log_write_error(e);
+            let why = NotPrepared::refused(code.as_deref(), message);
+            return Err(tx.undo(participants.len(), why).await);
+        }
 
         if fault == TwoPhaseFaultPoint::CrashAfterLogBeforeCommit {
-            self.in_doubt_count.fetch_add(1, Ordering::Relaxed);
             return Err((
-                Some("58000"),
-                format!("injected fault after COMMITTING fsync before COMMIT PREPARED ({tx_id})"),
+                Some("58000".to_string()),
+                format!(
+                    "injected fault after COMMITTING fsync before COMMIT PREPARED ({})",
+                    tx.record.tx_id
+                ),
             ));
         }
 
-        let commit_futs: Vec<_> = prepared
-            .iter()
-            .map(|(sid, cfg, gid)| async move {
-                let mut cli = BackendClient::connect(cfg)
-                    .await
-                    .map_err(|e| (Some("08006"), format!("2PC commit connect {sid}: {e}")))?;
-                cli.simple_query(&format!("COMMIT PREPARED '{}'", gid.replace('\'', "''")))
-                    .await
-                    .map_err(|e| {
-                        (
-                            Some("58000"),
-                            format!("2PC COMMIT PREPARED {gid} on {sid}: {e}"),
-                        )
-                    })?;
-                cli.close().await;
-                Ok::<(), (Option<&'static str>, String)>(())
-            })
-            .collect();
-        for res in join_all_futures(commit_futs).await {
-            res?;
-        }
-
-        let _ = self.append_fsync(&TwoPhaseJournalRecord {
-            tx_id,
-            state: TwoPhaseRecordState::Completed,
-            participants: gids,
-        });
+        tx.commit(participants.len()).await?;
         Ok(total_rows)
     }
 
-    async fn rollback_prepared(&self, prepared: &[(String, BackendConfig, String)]) {
-        let rb_futs: Vec<_> = prepared
-            .iter()
-            .map(|(_sid, cfg, gid)| async move {
-                if let Ok(mut cli) = BackendClient::connect(cfg).await {
-                    let _ = cli
-                        .simple_query(&format!("ROLLBACK PREPARED '{}'", gid.replace('\'', "''")))
-                        .await;
-                    cli.close().await;
+    /// Run `stmts` on one shard in a transaction and prepare it as `gid`.
+    async fn prepare(
+        &self,
+        sid: &str,
+        cfg: &BackendConfig,
+        stmts: &[String],
+        gid: &str,
+    ) -> Result<u64, NotPrepared> {
+        let mut cli = self.connect(cfg).await.map_err(|e| {
+            NotPrepared::refused(Some("08006"), format!("2PC shard {sid} connect error: {e}"))
+        })?;
+        // Dropped on an error below, the connection takes its open
+        // transaction with it.
+        if let Err(e) = cli.simple_query("BEGIN").await {
+            return Err(NotPrepared::refused(
+                Some("08006"),
+                format!("2PC shard {sid} BEGIN failed: {e}"),
+            ));
+        }
+        let mut rows = 0u64;
+        for sql in stmts {
+            match cli.simple_query(sql).await {
+                Ok(res) => {
+                    rows = rows.saturating_add(parse_affected_rows(&res.command_tag));
                 }
-            })
-            .collect();
-        let _ = join_all_futures(rb_futs).await;
+                Err(e) => {
+                    let code = answered_or(&cli, "08006");
+                    let _ = cli.simple_query("ROLLBACK").await;
+                    cli.close().await;
+                    return Err(NotPrepared::refused(
+                        code.as_deref(),
+                        format!("2PC shard {sid} error: {e}"),
+                    ));
+                }
+            }
+        }
+        let prepared = prepare_transaction(&mut cli, sid, gid).await;
+        cli.close().await;
+        prepared.map(|()| rows)
     }
 
-    /// Reconcile `pg_prepared_xacts` across all shards against the durable coordinator WAL.
-    /// Commits transactions logged as `Committing` and rolls back orphaned `Preparing` transactions.
+    /// End the prepared transaction `gid` on its shard.
+    async fn end_prepared(
+        &self,
+        sid: &str,
+        cfg: &BackendConfig,
+        gid: &str,
+        commit: bool,
+    ) -> Result<EndedPrepared, String> {
+        let mut cli = self
+            .connect(cfg)
+            .await
+            .map_err(|e| format!("shard {sid} cannot be reached to finish '{gid}': {e}"))?;
+        let ended = end_prepared_on(&mut cli, sid, gid, commit).await;
+        cli.close().await;
+        ended
+    }
+
+    /// Finish the transactions that lost a shard or their session between
+    /// `PREPARE TRANSACTION` and the end: `COMMIT PREPARED` where the commit
+    /// was decided, else `ROLLBACK PREPARED`. This covers the transactions of
+    /// this process and, once the process that wrote the log before is gone,
+    /// those its log leaves open; they are looked up in `pg_prepared_xacts`
+    /// of `shard_cfgs`.
+    ///
+    /// Other prepared transactions are left alone, whatever their name: they
+    /// belong to another proxy, whose decision is not known here.
+    ///
+    /// Returns how many prepared transactions were ended, or what is still in
+    /// the way; a later call goes on from there.
     pub async fn recover_in_doubt(
         &self,
         shard_cfgs: &[(String, BackendConfig)],
     ) -> Result<usize, String> {
-        let states = self.load_latest_states().map_err(|e| e.to_string())?;
-        let mut commit_gids = std::collections::HashSet::new();
-        let mut active_txs = Vec::new();
-        for rec in states.values() {
-            match rec.state {
-                TwoPhaseRecordState::Committing => {
-                    for (_, gid) in &rec.participants {
-                        commit_gids.insert(gid.clone());
+        let mut problems = Vec::new();
+        let mut ended = self.finish_own(&mut problems).await;
+        if let Err(e) = self.adopt_log() {
+            problems.push(e);
+        }
+        ended += self.finish_from_log(shard_cfgs, &mut problems).await;
+        if problems.is_empty() {
+            Ok(ended)
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    /// Finish what this process left in doubt, with the logins that prepared it.
+    async fn finish_own(&self, problems: &mut Vec<String>) -> usize {
+        let left: Vec<_> = self
+            .open
+            .lock()
+            .values()
+            .filter(|t| !t.running && !t.logins.is_empty())
+            .map(|t| (t.record.clone(), t.logins.clone(), t.preparing.clone()))
+            .collect();
+        let mut ended = 0;
+        for (record, logins, preparing) in left {
+            let mut open = false;
+            let ends = self.end_parts(&record, &logins).await;
+            for (end, (sid, gid)) in ends.into_iter().zip(&record.participants) {
+                match end {
+                    Ok(EndedPrepared::Now) => ended += 1,
+                    Ok(EndedPrepared::Gone) if record.state == TwoPhaseRecordState::Committing => {
+                        tracing::warn!(
+                            shard = %sid,
+                            transaction = %gid,
+                            "a part that must commit is not prepared any more: an earlier COMMIT \
+                             PREPARED ended it unless the shard lost it; check its data"
+                        );
                     }
-                    active_txs.push(rec.clone());
-                }
-                TwoPhaseRecordState::Preparing => {
-                    active_txs.push(rec.clone());
-                }
-                TwoPhaseRecordState::Completed | TwoPhaseRecordState::RolledBack => {}
-            }
-        }
-
-        let mut recovered = 0usize;
-        for (_sid, cfg) in shard_cfgs {
-            let mut cli = BackendClient::connect(cfg)
-                .await
-                .map_err(|e| e.to_string())?;
-            let res = cli
-                .simple_query("SELECT gid FROM pg_prepared_xacts WHERE gid LIKE 'hdb2pc_%'")
-                .await
-                .map_err(|e| e.to_string())?;
-            for row in res.rows {
-                if let Some(crate::backend::TextValue::Text(gid)) = row.first() {
-                    let action = if commit_gids.contains(gid) {
-                        format!("COMMIT PREPARED '{}'", gid.replace('\'', "''"))
-                    } else {
-                        format!("ROLLBACK PREPARED '{}'", gid.replace('\'', "''"))
-                    };
-                    cli.simple_query(&action).await.map_err(|e| e.to_string())?;
-                    recovered += 1;
+                    Ok(EndedPrepared::Gone) => {
+                        match preparing.as_ref().filter(|(known, _)| known == gid) {
+                            Some((_, since)) if since.elapsed() < LOOK_FOR_UNANSWERED => {
+                                open = true;
+                                problems.push(format!(
+                                    "shard {sid} did not answer PREPARE TRANSACTION '{gid}' and \
+                                     may still prepare it"
+                                ));
+                            }
+                            Some(_) => tracing::warn!(
+                                shard = %sid,
+                                transaction = %gid,
+                                "gave up looking for a part whose PREPARE TRANSACTION got no \
+                                 answer; if pg_prepared_xacts lists it later, roll it back there"
+                            ),
+                            None => {}
+                        }
+                    }
+                    Err(e) => {
+                        open = true;
+                        problems.push(e);
+                    }
                 }
             }
-            cli.close().await;
+            if !open {
+                self.record_end(record);
+            }
         }
+        ended
+    }
 
-        for rec in active_txs {
-            let final_state = if rec.state == TwoPhaseRecordState::Committing {
-                TwoPhaseRecordState::Completed
-            } else {
-                TwoPhaseRecordState::RolledBack
+    /// End every part of `record`, as decided, on a connection of its own.
+    async fn end_parts(
+        &self,
+        record: &TwoPhaseJournalRecord,
+        logins: &[BackendConfig],
+    ) -> Vec<Result<EndedPrepared, String>> {
+        let commit = record.state == TwoPhaseRecordState::Committing;
+        join_all_futures(
+            record
+                .participants
+                .iter()
+                .zip(logins)
+                .map(|((sid, gid), cfg)| self.end_prepared(sid, cfg, gid, commit))
+                .collect(),
+        )
+        .await
+    }
+
+    /// Finish the transactions that the log of an earlier process leaves open.
+    async fn finish_from_log(
+        &self,
+        shard_cfgs: &[(String, BackendConfig)],
+        problems: &mut Vec<String>,
+    ) -> usize {
+        let left: Vec<TwoPhaseJournalRecord> = self
+            .open
+            .lock()
+            .values()
+            .filter(|t| !t.running && t.logins.is_empty())
+            .map(|t| t.record.clone())
+            .collect();
+        if left.is_empty() {
+            return 0;
+        }
+        let mut decisions: HashMap<&str, bool> = HashMap::new();
+        for record in &left {
+            let commit = record.state == TwoPhaseRecordState::Committing;
+            for (_, gid) in &record.participants {
+                decisions.insert(gid, commit);
+            }
+        }
+        let mut ended = 0;
+        let mut settled = std::collections::HashSet::new();
+        for (sid, cfg) in shard_cfgs {
+            match self.finish_on_shard(sid, cfg, &decisions, &mut ended).await {
+                Ok(()) => {
+                    settled.insert(sid.as_str());
+                }
+                Err(e) => problems.push(e),
+            }
+        }
+        for record in &left {
+            // Ended only when every shard it touched holds nothing of it.
+            match record
+                .participants
+                .iter()
+                .find(|(sid, _)| !settled.contains(sid.as_str()))
+            {
+                None => self.record_end(record.clone()),
+                Some((sid, gid)) if !shard_cfgs.iter().any(|(s, _)| s == sid) => {
+                    problems.push(format!(
+                        "transaction '{gid}' of the log is on shard {sid}, which is not \
+                         configured any more"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        ended
+    }
+
+    /// End every prepared transaction of `decisions` that `sid` lists.
+    async fn finish_on_shard(
+        &self,
+        sid: &str,
+        cfg: &BackendConfig,
+        decisions: &HashMap<&str, bool>,
+        ended: &mut usize,
+    ) -> Result<(), String> {
+        let mut cli = self
+            .connect(cfg)
+            .await
+            .map_err(|e| format!("shard {sid} cannot be reached for recovery: {e}"))?;
+        let listed = cli
+            .simple_query("SELECT gid, database FROM pg_prepared_xacts WHERE gid LIKE 'hdb2pc_%'")
+            .await;
+        let rows = match listed {
+            Ok(result) => result.rows,
+            Err(e) => {
+                cli.close().await;
+                return Err(format!(
+                    "shard {sid} does not list its prepared transactions: {e}"
+                ));
+            }
+        };
+        let text = |cell: Option<&crate::backend::TextValue>| match cell {
+            Some(crate::backend::TextValue::Text(text)) => Some(text.clone()),
+            _ => None,
+        };
+        let mut problem = None;
+        for row in &rows {
+            let Some(gid) = text(row.first()) else {
+                continue;
             };
-            let _ = self.append_fsync(&TwoPhaseJournalRecord {
-                tx_id: rec.tx_id,
-                state: final_state,
-                participants: rec.participants,
+            let Some(&commit) = decisions.get(gid.as_str()) else {
+                continue;
+            };
+            // A prepared transaction can only be ended from its own database.
+            let elsewhere = text(row.get(1)).filter(|db| cfg.database.as_ref() != Some(db));
+            let end = match elsewhere {
+                None => end_prepared_on(&mut cli, sid, &gid, commit).await,
+                Some(database) => {
+                    let mut cfg = cfg.clone();
+                    cfg.database = Some(database);
+                    self.end_prepared(sid, &cfg, &gid, commit).await
+                }
+            };
+            match end {
+                Ok(EndedPrepared::Now) => *ended += 1,
+                Ok(EndedPrepared::Gone) => {}
+                Err(e) => problem = problem.or(Some(e)),
+            }
+        }
+        cli.close().await;
+        problem.map_or(Ok(()), Err)
+    }
+
+    /// Log that `record`'s transaction is over and forget it.
+    fn record_end(&self, mut record: TwoPhaseJournalRecord) {
+        record.state = if record.state == TwoPhaseRecordState::Committing {
+            TwoPhaseRecordState::Completed
+        } else {
+            TwoPhaseRecordState::RolledBack
+        };
+        // Without this record the next process looks for the transaction once
+        // more and finds nothing prepared.
+        if let Err(e) = self.append_fsync(&record) {
+            tracing::warn!(tx = %record.tx_id, error = %e, "cannot log the end of a cross-shard transaction");
+        }
+        self.open.lock().remove(&record.tx_id);
+    }
+
+    /// Take over the log directory and read the transactions that its log
+    /// leaves open. The directory is locked for as long as this process lives:
+    /// while another process holds the lock (the old one of a zero-downtime
+    /// handoff), the open transactions are being committed there.
+    fn adopt_log(&self) -> Result<(), String> {
+        let Some(path) = &self.log_path else {
+            return Ok(());
+        };
+        let mut owner = self.log_owner.lock();
+        if owner.is_some() {
+            return Ok(());
+        }
+        let lock_path = path.with_extension("lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&lock_path)
+            .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+        #[cfg(unix)]
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                return Err(format!(
+                    "another process uses {}; the transactions it left open are finished after it \
+                     has ended",
+                    path.display()
+                ));
+            }
+            Err(e) => tracing::warn!(
+                path = %lock_path.display(),
+                error = %e,
+                "the two-phase commit log cannot be locked: do not share its directory between processes"
+            ),
+        }
+        let left = self
+            .load_unfinished()
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let mut open = self.open.lock();
+        for record in left {
+            open.entry(record.tx_id.clone()).or_insert(OpenTransaction {
+                record,
+                logins: Arc::default(),
+                running: false,
+                preparing: None,
             });
         }
-        self.in_doubt_count.store(0, Ordering::Release);
-        Ok(recovered)
+        *owner = Some(file);
+        Ok(())
+    }
+}
+
+/// Why a shard's part of a transaction is not prepared.
+pub(crate) struct NotPrepared {
+    sqlstate: Option<String>,
+    message: String,
+    /// `PREPARE TRANSACTION` was sent and its answer never came, so the part
+    /// may be prepared after all.
+    unanswered: bool,
+}
+
+impl NotPrepared {
+    fn refused(sqlstate: Option<&str>, message: String) -> Self {
+        Self {
+            sqlstate: sqlstate.map(str::to_string),
+            message,
+            unanswered: false,
+        }
+    }
+}
+
+/// `PREPARE TRANSACTION` on a connection with an open transaction.
+async fn prepare_transaction(
+    cli: &mut BackendClient,
+    sid: &str,
+    gid: &str,
+) -> Result<(), NotPrepared> {
+    match cli
+        .simple_query(&format!("PREPARE TRANSACTION {}", quoted(gid)))
+        .await
+    {
+        // PostgreSQL ends an aborted transaction with this tag and no error.
+        Ok(res) if res.command_tag == "ROLLBACK" => Err(NotPrepared::refused(
+            Some("25P02"),
+            format!("2PC PREPARE on {sid}: the transaction was already aborted there"),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let answered = cli.last_error_sqlstate().is_some();
+            let sqlstate = answered_or(cli, "40001");
+            let hint = prepare_hint(sqlstate.as_deref());
+            Err(NotPrepared {
+                message: format!("2PC PREPARE failed on {sid}: {e}{hint}"),
+                sqlstate,
+                unanswered: !answered,
+            })
+        }
+    }
+}
+
+/// What to add to a refused `PREPARE TRANSACTION`: 55000 is what PostgreSQL
+/// answers with its default settings.
+pub(crate) fn prepare_hint(sqlstate: Option<&str>) -> &'static str {
+    match sqlstate {
+        Some("55000") => {
+            " (two-phase commit needs max_prepared_transactions above 0 on every PostgreSQL shard)"
+        }
+        _ => "",
+    }
+}
+
+async fn end_prepared_on(
+    cli: &mut BackendClient,
+    sid: &str,
+    gid: &str,
+    commit: bool,
+) -> Result<EndedPrepared, String> {
+    let sql = end_prepared_sql(gid, commit);
+    match cli.simple_query(&sql).await {
+        Ok(_) => Ok(EndedPrepared::Now),
+        // undefined_object: no prepared transaction of this name.
+        Err(_) if cli.last_error_sqlstate() == Some("42704") => Ok(EndedPrepared::Gone),
+        Err(e) => Err(format!("shard {sid} refused {sql}: {e}")),
+    }
+}
+
+/// The statement that ends the prepared transaction `gid`.
+pub(crate) fn end_prepared_sql(gid: &str, commit: bool) -> String {
+    let verb = if commit { "COMMIT" } else { "ROLLBACK" };
+    format!("{verb} PREPARED {}", quoted(gid))
+}
+
+fn quoted(gid: &str) -> String {
+    format!("'{}'", gid.replace('\'', "''"))
+}
+
+fn log_write_error(e: std::io::Error) -> ShardFailure {
+    (
+        Some("58000".to_string()),
+        format!("the two-phase commit log cannot be written: {e}"),
+    )
+}
+
+/// Whether the log ends with a complete line (an empty log does).
+fn ends_with_line_break(log: &mut File) -> std::io::Result<bool> {
+    if log.seek(SeekFrom::End(0))? == 0 {
+        return Ok(true);
+    }
+    log.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    log.read_exact(&mut last)?;
+    Ok(last == *b"\n")
+}
+
+/// A cross-shard transaction that this process is committing. Recovery leaves
+/// it alone while this value exists. Dropped without an end, the transaction
+/// is in doubt, and recovery finishes it.
+pub(crate) struct CommittingTransaction<'a> {
+    coord: &'a TwoPhaseCoordinator,
+    record: TwoPhaseJournalRecord,
+    /// How to reach each participant on a connection of its own.
+    logins: Arc<Vec<BackendConfig>>,
+    ended: bool,
+}
+
+impl CommittingTransaction<'_> {
+    pub(crate) fn tx_id(&self) -> &str {
+        &self.record.tx_id
+    }
+
+    /// The name of the `i`-th participant's prepared transaction.
+    pub(crate) fn gid(&self, i: usize) -> &str {
+        &self.record.participants[i].1
+    }
+
+    /// Log the decision to commit: from here on every part must commit. On an
+    /// error every part must roll back.
+    pub(crate) fn decide_commit(&mut self) -> std::io::Result<()> {
+        let mut decided = self.record.clone();
+        decided.state = TwoPhaseRecordState::Committing;
+        if let Err(e) = self.coord.append_fsync(&decided) {
+            // The record may have reached the file all the same.
+            let _ = self.coord.append_fsync(&self.record);
+            return Err(e);
+        }
+        if let Some(open) = self.coord.open.lock().get_mut(&decided.tx_id) {
+            open.record.state = decided.state;
+        }
+        self.record = decided;
+        Ok(())
+    }
+
+    /// Every part has ended as decided: the transaction is over.
+    pub(crate) fn end(mut self) {
+        self.ended = true;
+        self.coord.record_end(self.record.clone());
+    }
+
+    /// End the parts `now` as decided, each on a connection of its own. The
+    /// part `later` is left to recovery: its shard may still be preparing it,
+    /// and would not find it yet. Every other part has ended already, or was
+    /// never prepared. On an error the transaction is in doubt and recovery
+    /// goes on with what is left. `asked`: those of `now` whose shard was
+    /// asked before and did not answer. Only there may a part that has to
+    /// commit be gone already; anywhere else its shard has lost it.
+    pub(crate) async fn finish(
+        mut self,
+        now: &[usize],
+        later: Option<usize>,
+        asked: &[usize],
+    ) -> Result<(), String> {
+        let commit = self.record.state == TwoPhaseRecordState::Committing;
+        let sure: Vec<bool> = now.iter().map(|i| commit && !asked.contains(i)).collect();
+        self.keep(&[now, later.as_slice()].concat());
+        if later.is_some() {
+            if let Some(open) = self.coord.open.lock().get_mut(&self.record.tx_id) {
+                let gid = self.record.participants[now.len()].1.clone();
+                open.preparing = Some((gid, std::time::Instant::now()));
+            }
+        }
+        let ends = self
+            .coord
+            .end_parts(&self.record, &self.logins[..now.len()])
+            .await;
+        let mut left = Vec::new();
+        let mut problems = Vec::new();
+        for (i, end) in ends.into_iter().enumerate() {
+            match end {
+                Err(e) => {
+                    left.push(i);
+                    problems.push(e);
+                }
+                Ok(EndedPrepared::Gone) if sure[i] => {
+                    let (sid, gid) = &self.record.participants[i];
+                    problems.push(format!(
+                        "shard {sid} does not have the prepared transaction '{gid}' any more: \
+                         its part is lost"
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+        if later.is_some() {
+            left.push(now.len());
+            problems.push(format!(
+                "shard {} did not answer PREPARE TRANSACTION",
+                self.record.participants[now.len()].0
+            ));
+        }
+        if left.is_empty() {
+            self.end();
+            return match problems.is_empty() {
+                true => Ok(()),
+                false => Err(problems.join("; ")),
+            };
+        }
+        self.keep(&left);
+        Err(problems.join("; "))
+    }
+
+    /// Reduce the transaction to the parts that have not ended.
+    fn keep(&mut self, parts: &[usize]) {
+        if parts.len() == self.logins.len() {
+            return;
+        }
+        self.record.participants = parts
+            .iter()
+            .map(|&i| self.record.participants[i].clone())
+            .collect();
+        self.logins = Arc::new(parts.iter().map(|&i| self.logins[i].clone()).collect());
+        if let Some(open) = self.coord.open.lock().get_mut(&self.record.tx_id) {
+            open.record.participants = self.record.participants.clone();
+            open.logins = self.logins.clone();
+        }
+    }
+
+    /// Roll back after participant `failed` could not be prepared; `failed` is
+    /// the number of participants when all were and the decision to commit
+    /// could not be logged.
+    async fn undo(self, failed: usize, why: NotPrepared) -> ShardFailure {
+        let prepared: Vec<usize> = (0..failed).collect();
+        let unanswered = why.unanswered.then_some(failed);
+        if let Err(e) = self.finish(&prepared, unanswered, &[]).await {
+            tracing::warn!(
+                error = %e,
+                "a cross-shard transaction is not rolled back on every shard yet; the proxy goes on"
+            );
+        }
+        (why.sqlstate, why.message)
+    }
+
+    /// Commit the `parts` prepared parts, the decision being logged.
+    async fn commit(self, parts: usize) -> Result<(), ShardFailure> {
+        let tx_id = self.record.tx_id.clone();
+        let parts: Vec<usize> = (0..parts).collect();
+        self.finish(&parts, None, &[])
+            .await
+            .map_err(|e| (Some("08007".to_string()), unconfirmed_commit(&tx_id, &e)))
+    }
+}
+
+/// What a client learns when the commit was decided but `problem` kept a shard
+/// from confirming it.
+pub(crate) fn unconfirmed_commit(tx_id: &str, problem: &str) -> String {
+    format!(
+        "the cross-shard transaction {tx_id} is committed, but not every shard has confirmed it \
+         yet ({problem}); the proxy goes on finishing it"
+    )
+}
+
+impl Drop for CommittingTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            if let Some(open) = self.coord.open.lock().get_mut(&self.record.tx_id) {
+                open.running = false;
+            }
+        }
     }
 }
 
@@ -607,6 +1269,23 @@ pub async fn execute_copy_split(
     two_phase: bool,
     coord: &TwoPhaseCoordinator,
 ) -> Result<u64, (Option<&'static str>, String)> {
+    copy_to_shards(
+        table, columns, delimiter, by_shard, shard_cfgs, two_phase, coord,
+    )
+    .await
+    .map_err(with_static_sqlstate)
+}
+
+/// [`execute_copy_split`] with the SQLSTATE exactly as the shard sent it.
+pub(crate) async fn copy_to_shards(
+    table: &str,
+    columns: &[String],
+    delimiter: char,
+    by_shard: BTreeMap<usize, Vec<(usize, String)>>,
+    shard_cfgs: &HashMap<usize, (String, BackendConfig)>,
+    two_phase: bool,
+    coord: &TwoPhaseCoordinator,
+) -> Result<u64, ShardFailure> {
     let col_list = if columns.is_empty() {
         String::new()
     } else {
@@ -623,90 +1302,68 @@ pub async fn execute_copy_split(
 
     if by_shard.len() <= 1 || !two_phase {
         let mut total = 0u64;
+        let mut stored = Vec::new();
         for (shard_idx, rows) in by_shard {
-            let (sid, cfg) = shard_cfgs.get(&shard_idx).ok_or((
-                Some("08006"),
-                format!("missing config for shard {shard_idx}"),
-            ))?;
-            let count = send_single_shard_copy(sid, cfg, &copy_stmt, &rows, None).await?;
+            let (sid, cfg) = shard_cfgs.get(&shard_idx).ok_or_else(|| {
+                let message = format!("missing config for shard {shard_idx}");
+                (
+                    Some("08006".to_string()),
+                    with_stored_parts(message, &stored),
+                )
+            })?;
+            let count = send_single_shard_copy(coord, sid, cfg, &copy_stmt, &rows, None)
+                .await
+                .map_err(|e| (e.sqlstate, with_stored_parts(e.message, &stored)))?;
             total = total.saturating_add(count);
+            stored.push(sid.clone());
         }
         return Ok(total);
     }
 
-    let tx_id = coord.next_tx_id();
-    let gids: Vec<(String, String)> = by_shard
-        .keys()
-        .enumerate()
-        .map(|(i, &idx)| {
-            let sid = shard_cfgs
-                .get(&idx)
-                .map(|(s, _)| s.clone())
-                .unwrap_or_default();
-            (sid, format!("{tx_id}_{i}"))
-        })
-        .collect();
-    let mut prepared = Vec::new();
+    let mut participants = Vec::with_capacity(by_shard.len());
+    for shard_idx in by_shard.keys() {
+        let (sid, cfg) = shard_cfgs.get(shard_idx).ok_or_else(|| {
+            (
+                Some("08006".to_string()),
+                format!("missing config for shard {shard_idx}"),
+            )
+        })?;
+        participants.push((sid.clone(), cfg.clone()));
+    }
+    let mut tx = coord.begin(participants.clone()).map_err(log_write_error)?;
     let mut total = 0u64;
-
-    for (i, (shard_idx, rows)) in by_shard.into_iter().enumerate() {
-        let (sid, cfg) = shard_cfgs.get(&shard_idx).ok_or((
-            Some("08006"),
-            format!("missing config for shard {shard_idx}"),
-        ))?;
-        let gid = gids[i].1.clone();
-        match send_single_shard_copy(sid, cfg, &copy_stmt, &rows, Some(&gid)).await {
-            Ok(cnt) => {
-                total = total.saturating_add(cnt);
-                prepared.push((sid.clone(), cfg.clone(), gid));
-            }
-            Err(e) => {
-                coord.rollback_prepared(&prepared).await;
-                return Err(e);
-            }
+    for (i, ((sid, cfg), rows)) in participants.iter().zip(by_shard.values()).enumerate() {
+        match send_single_shard_copy(coord, sid, cfg, &copy_stmt, rows, Some(tx.gid(i))).await {
+            Ok(cnt) => total = total.saturating_add(cnt),
+            Err(e) => return Err(tx.undo(i, e).await),
         }
     }
-
-    coord
-        .append_fsync(&TwoPhaseJournalRecord {
-            tx_id: tx_id.clone(),
-            state: TwoPhaseRecordState::Committing,
-            participants: gids.clone(),
-        })
-        .map_err(|e| (Some("58000"), e.to_string()))?;
-
-    for (sid, cfg, gid) in &prepared {
-        let mut cli = BackendClient::connect(cfg)
-            .await
-            .map_err(|e| (Some("08006"), format!("2PC copy commit connect {sid}: {e}")))?;
-        cli.simple_query(&format!("COMMIT PREPARED '{}'", gid.replace('\'', "''")))
-            .await
-            .map_err(|e| (Some("58000"), format!("2PC copy commit {gid}: {e}")))?;
-        cli.close().await;
+    if let Err(e) = tx.decide_commit() {
+        let (code, message) = log_write_error(e);
+        let why = NotPrepared::refused(code.as_deref(), message);
+        return Err(tx.undo(participants.len(), why).await);
     }
-
-    let _ = coord.append_fsync(&TwoPhaseJournalRecord {
-        tx_id,
-        state: TwoPhaseRecordState::Completed,
-        participants: gids,
-    });
+    tx.commit(participants.len()).await?;
     Ok(total)
 }
 
 async fn send_single_shard_copy(
+    coord: &TwoPhaseCoordinator,
     sid: &str,
     cfg: &BackendConfig,
     copy_stmt: &str,
     rows: &[(usize, String)],
     prepare_gid: Option<&str>,
-) -> Result<u64, (Option<&'static str>, String)> {
-    let mut cli = BackendClient::connect(cfg)
+) -> Result<u64, NotPrepared> {
+    let lost = |e: String| NotPrepared::refused(Some("08006"), format!("COPY shard {sid}: {e}"));
+    let mut cli = coord
+        .connect(cfg)
         .await
-        .map_err(|e| (Some("08006"), format!("COPY shard {sid} connect: {e}")))?;
+        .map_err(|e| lost(format!("connect: {e}")))?;
     if prepare_gid.is_some() {
         cli.simple_query("BEGIN")
             .await
-            .map_err(|e| (Some("08006"), e.to_string()))?;
+            .map_err(|e| lost(e.to_string()))?;
     }
 
     let mut q_body = BytesMut::new();
@@ -716,12 +1373,15 @@ async fn send_single_shard_copy(
     cli.stream_mut()
         .write_all(&q_frame)
         .await
-        .map_err(|e| (Some("08006"), e.to_string()))?;
+        .map_err(|e| lost(e.to_string()))?;
 
     // Wait for CopyInResponse ('G') or ErrorResponse ('E').
     drain_until_copy_in(cli.stream_mut())
         .await
-        .map_err(|msg| (None, format!("COPY shard {sid}: {msg}")))?;
+        .map_err(|(code, msg)| {
+            let code = code.as_deref().or(Some("08006"));
+            NotPrepared::refused(code, format!("COPY shard {sid}: {msg}"))
+        })?;
 
     let mut data_buf = String::new();
     for (_, line) in rows {
@@ -733,98 +1393,97 @@ async fn send_single_shard_copy(
     cli.stream_mut()
         .write_all(&cd)
         .await
-        .map_err(|e| (Some("08006"), e.to_string()))?;
+        .map_err(|e| lost(e.to_string()))?;
+    // Outside a transaction the shard stores the rows once it has the end of
+    // the data, whether its answer arrives or not.
+    let unanswered = |e: String| match prepare_gid {
+        Some(_) => lost(e),
+        None => NotPrepared::refused(Some("08007"), format!("COPY: {}", outcome_unknown(sid, e))),
+    };
     cli.stream_mut()
         .write_all(&ce)
         .await
-        .map_err(|e| (Some("08006"), e.to_string()))?;
+        .map_err(|e| unanswered(e.to_string()))?;
     cli.stream_mut()
         .flush()
         .await
-        .map_err(|e| (Some("08006"), e.to_string()))?;
+        .map_err(|e| unanswered(e.to_string()))?;
 
     let first_row = rows.first().map(|r| r.0).unwrap_or(1);
-    let tag = drain_until_rfq(cli.stream_mut()).await.map_err(|e| {
-        (
-            None,
-            format!("COPY shard {sid} near input row {first_row}: {e}"),
-        )
-    })?;
+    let tag = drain_until_rfq(cli.stream_mut())
+        .await
+        .map_err(|(code, e)| match code {
+            None => unanswered(e),
+            Some(code) => NotPrepared::refused(
+                Some(&code),
+                format!("COPY shard {sid} near input row {first_row}: {e}"),
+            ),
+        })?;
     let cnt = parse_affected_rows(&tag);
 
     if let Some(gid) = prepare_gid {
-        cli.simple_query(&format!(
-            "PREPARE TRANSACTION '{}'",
-            gid.replace('\'', "''")
-        ))
-        .await
-        .map_err(|e| (Some("40001"), format!("COPY shard {sid} PREPARE: {e}")))?;
+        prepare_transaction(&mut cli, sid, gid).await?;
     }
     cli.close().await;
     Ok(cnt)
 }
 
-async fn drain_until_copy_in(stream: &mut crate::backend::Stream) -> Result<(), String> {
+/// The type and body of the next message from a shard.
+async fn read_reply(stream: &mut crate::backend::Stream) -> std::io::Result<(u8, Vec<u8>)> {
     use tokio::io::AsyncReadExt;
+    let mut hdr = [0u8; 5];
+    stream.read_exact(&mut hdr).await?;
+    let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    let mut body = vec![0u8; len.saturating_sub(4)];
+    stream.read_exact(&mut body).await?;
+    Ok((hdr[0], body))
+}
+
+/// Wait until the shard takes the data. The error carries no SQLSTATE when the
+/// connection was lost before the shard answered.
+async fn drain_until_copy_in(stream: &mut crate::backend::Stream) -> Result<(), ShardFailure> {
     loop {
-        let mut hdr = [0u8; 5];
-        stream
-            .read_exact(&mut hdr)
-            .await
-            .map_err(|e| e.to_string())?;
-        let tag = hdr[0];
-        let len = i32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
-        let mut body = vec![0u8; len.saturating_sub(4)];
-        if !body.is_empty() {
-            stream
-                .read_exact(&mut body)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        match tag {
-            b'G' => return Ok(()),
-            b'E' => return Err(extract_error_msg(&body)),
-            b'Z' => return Err("unexpected ReadyForQuery before CopyInResponse".into()),
-            _ => {}
+        match read_reply(stream).await {
+            Ok((b'G', _)) => return Ok(()),
+            Ok((b'E', body)) => return Err(shard_error(&body)),
+            Ok((b'Z', _)) => {
+                let message = "unexpected ReadyForQuery before CopyInResponse".to_string();
+                return Err((Some("08P01".to_string()), message));
+            }
+            Ok(_) => {}
+            Err(e) => return Err((None, e.to_string())),
         }
     }
 }
 
-async fn drain_until_rfq(stream: &mut crate::backend::Stream) -> Result<String, String> {
-    use tokio::io::AsyncReadExt;
+/// Wait for the end of the `COPY` and return its command tag. The error
+/// carries no SQLSTATE when the connection was lost before the shard answered.
+async fn drain_until_rfq(stream: &mut crate::backend::Stream) -> Result<String, ShardFailure> {
     let mut cmd_tag = String::new();
-    let mut err_msg: Option<String> = None;
+    let mut refused = None;
     loop {
-        let mut hdr = [0u8; 5];
-        stream
-            .read_exact(&mut hdr)
-            .await
-            .map_err(|e| e.to_string())?;
-        let tag = hdr[0];
-        let len = i32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
-        let mut body = vec![0u8; len.saturating_sub(4)];
-        if !body.is_empty() {
-            stream
-                .read_exact(&mut body)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        match tag {
-            b'C' => {
+        match read_reply(stream).await {
+            Ok((b'C', body)) => {
                 cmd_tag = String::from_utf8_lossy(&body)
                     .trim_end_matches('\0')
                     .to_string()
             }
-            b'E' => err_msg = Some(extract_error_msg(&body)),
-            b'Z' => {
-                if let Some(m) = err_msg {
-                    return Err(m);
-                }
-                return Ok(cmd_tag);
-            }
-            _ => {}
+            Ok((b'E', body)) => refused = Some(shard_error(&body)),
+            Ok((b'Z', _)) => return refused.map_or(Ok(cmd_tag), Err),
+            Ok(_) => {}
+            // A shard that shuts down sends its error and no more.
+            Err(e) => return Err(refused.unwrap_or_else(|| (None, e.to_string()))),
         }
     }
+}
+
+/// SQLSTATE and message of an `ErrorResponse`; XX000 when it names no code.
+fn shard_error(body: &[u8]) -> ShardFailure {
+    let code = crate::catalog::error_sqlstate(body).unwrap_or(b"XX000");
+    (
+        Some(String::from_utf8_lossy(code).into_owned()),
+        extract_error_msg(body),
+    )
 }
 
 fn extract_error_msg(body: &[u8]) -> String {

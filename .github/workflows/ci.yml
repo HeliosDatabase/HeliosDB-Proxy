@@ -44,12 +44,13 @@ jobs:
           - "ha-tr"
           - "all-features"
           - "all-features,postgres-topology"
+          - "all-features,postgres-topology,oads,observability"  # release binaries and images
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: check-${{ matrix.features }}
+          key: check-${{ strategy.job-index }}  # a key with a comma is rejected
       - name: cargo check
         run: |
           if [ -z "${{ matrix.features }}" ]; then
@@ -57,6 +58,22 @@ jobs:
           else
             cargo check --features "${{ matrix.features }}"
           fi
+
+  # The other platforms release.yml builds for, with the features it builds.
+  check-platforms:
+    name: Check shipped features (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: check-${{ matrix.os }}
+      - run: cargo check --locked --features "all-features,postgres-topology,oads,observability"
 
   clippy:
     name: Clippy (${{ matrix.features }})
@@ -69,6 +86,7 @@ jobs:
           - "ha-tr"
           - "all-features"
           - "all-features,postgres-topology"
+          - "all-features,postgres-topology,oads,observability"
           - "msrv-features"
           - "wasm-plugins"
     steps:
@@ -78,7 +96,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: clippy-${{ matrix.features }}
+          key: clippy-${{ strategy.job-index }}
       - name: cargo clippy
         run: |
           if [ -z "${{ matrix.features }}" ]; then
@@ -101,12 +119,13 @@ jobs:
           - "ha-tr"
           - "all-features"
           - "all-features,postgres-topology"
+          - "all-features,postgres-topology,oads,observability"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: test-${{ matrix.features }}
+          key: test-${{ strategy.job-index }}
       - name: Prepare private test temp directory
         run: |
           mkdir -p -m 700 "$HOME/.cache/wt-tmp"
@@ -160,6 +179,12 @@ jobs:
           python3 scripts/tests/bench_gate_hot_test.py
           python3 scripts/tests/bench_gate_paired_test.py
           python3 scripts/tests/compare_usertp_test.py
+      - name: Release script tests
+        run: |
+          python3 scripts/tests/downstream_check_test.py
+          python3 scripts/tests/install_test.py
+          python3 scripts/tests/release_workflows_test.py
+          node --test packaging/npm/test/launcher.test.js
 
   # ── First-party WASM plugins through the proxy's runtime ─────────────
   plugin-e2e:
@@ -263,6 +288,9 @@ jobs:
           echo "HDB_TEST_TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
           echo "TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
           cargo build --features "all-features,postgres-topology"
+
+      - name: Shutdown drain of the built daemon (loopback fixture as backend)
+        run: python3 tests/integration/shutdown_drain.py target/debug/heliosdb-proxy
 
       - name: Integration tests against PostgreSQL 18
         continue-on-error: false

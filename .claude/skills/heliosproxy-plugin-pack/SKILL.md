@@ -162,18 +162,19 @@ helios-plugin sign my-plugin.wasm   --key keys/plugin-publisher.key   # writes m
 - **Don't reuse signing keys across environments.** One key per publisher
   per environment (dev, staging, prod). Compromise of one key doesn't
   taint others; removing a key from the trust root unloads what it signed.
-- **`--hooks` must match the module's exports.** The proxy refuses a
-  plugin that does not export a declared hook with the ABI signature, or
-  declares a hook it never calls; `helios-plugin inspect <module.wasm>`
-  lists the hooks a module exports.
+- **`--hooks` must match the module's exports.** The hooks are `pre_query`,
+  `rewrite` (since 3.5.0), `route`, `post_query` and `authenticate`. The
+  proxy refuses a plugin that does not export a declared hook with the ABI
+  signature, or declares a hook it never calls; `helios-plugin inspect
+  <module.wasm>` lists the hooks a module exports.
 
 ## See also
 
 - `heliosproxy-plugin-load` — drop the artefact into the proxy
 - `heliosproxy-plugin-catalog` — what each first-party plugin does
 - `heliosproxy-config` — `[plugins]` block
-- Demo: [`demos/v0.4.0/05-plugin-signatures/`](../../demos/v0.4.0/05-plugin-signatures/) — sig demo
-- Demo: [`demos/v0.4.0/06-plugin-oci/`](../../demos/v0.4.0/06-plugin-oci/) — pack-and-load
-- Demo: [`demos/v0.4.0/19-helios-plugin-cli/`](../../demos/v0.4.0/19-helios-plugin-cli/) — CLI walkthrough
-- Code: [`src/plugin_artefact.rs`](../../src/plugin_artefact.rs) — format, keys, trust roots
-- Code: [`src/bin/helios-plugin.rs`](../../src/bin/helios-plugin.rs) — the CLI
+- Demo: [`demos/v0.4.0/05-plugin-signatures/`](../../../demos/v0.4.0/05-plugin-signatures/) — sig demo
+- Demo: [`demos/v0.4.0/06-plugin-oci/`](../../../demos/v0.4.0/06-plugin-oci/) — pack-and-load
+- Demo: [`demos/v0.4.0/19-helios-plugin-cli/`](../../../demos/v0.4.0/19-helios-plugin-cli/) — CLI walkthrough
+- Code: [`src/plugin_artefact.rs`](../../../src/plugin_artefact.rs) — format, keys, trust roots
+- Code: [`src/bin/helios-plugin.rs`](../../../src/bin/helios-plugin.rs) — the CLI

@@ -1,6 +1,6 @@
 # HeliosProxy 3.2.0 Baseline & PgBouncer Comparison (December 2026)
 
-This report summarizes the **HeliosProxy `3.2.0` single-node regression baseline** (2 December 2026), the **PgBouncer read/latency comparison** (`COMPETITOR-BENCH-H01` / `PX-H01`, 3 December 2026), and the **durable fsync-bound OLTP pool note** from the `top-arena` durability-parity runs (6–8 December 2026). All measurements were recorded on a **dedicated AMD EPYC 7371 server, 32 threads, 125 GiB RAM**.
+This report summarizes the **HeliosProxy `3.2.0` single-node regression baseline** (2 December 2026), the **PgBouncer read/latency comparison** (3 December 2026), and the **durable fsync-bound OLTP pool note** from the `top-arena` durability-parity runs (6–8 December 2026). All measurements were recorded on a **dedicated AMD EPYC 7371 server, 32 threads, 125 GiB RAM**.
 
 > **Scope note:** The `3.2.0` baseline numbers below hit a **single-node PostgreSQL 18.4 primary** with `synchronous_commit = off` (CPU-bound `PGOPTIONS` mode per `scripts/regress/bench-usertp.sh`). They are **read/write TPS** throughput numbers, **not** standby read offload. For actual standby read offload measured with `top-arena`, see [`summary.json`](summary.json) and [`top-arena-durability-parity-2026-12.md`](top-arena-durability-parity-2026-12.md) (**`1,960.59 TPS`** with **`100.0%`** autocommit reads offloaded).
 
@@ -24,7 +24,7 @@ This report summarizes the **HeliosProxy `3.2.0` single-node regression baseline
 
 ---
 
-## 2. PgBouncer Read Comparison & Proxy Latency (`COMPETITOR-BENCH-H01` / `PX-H01`, 3 Dec 2026)
+## 2. PgBouncer Read Comparison & Proxy Latency (3 Dec 2026)
 
 - **Hardware:** Dedicated AMD EPYC 7371 server, 32 threads, 125 GiB RAM
 - **Backend:** PostgreSQL 18.4 (`16–64` clients, `pgbench -S` extended reads)

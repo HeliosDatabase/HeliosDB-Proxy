@@ -74,6 +74,38 @@ async fn cleared_and_restorable_state_does_not_block_a_failover() {
     );
 }
 
+/// A statement that releases what only the backend has counts once it was
+/// executed: one only prepared, or bound to a portal nothing executes, leaves
+/// the session's failover refused.
+#[tokio::test]
+async fn a_release_clears_the_marks_only_where_it_was_executed() {
+    let bind_p1 = wire(
+        b'B',
+        &[cstring("p1"), cstring("reset"), vec![0; 6]].concat(),
+    );
+    for (executed, frames) in [
+        (false, vec![sync()]),
+        (false, vec![bind_p1, cycle("select 1"), sync()]),
+        (true, vec![bind("reset"), execute(), sync()]),
+    ] {
+        let h = Harness::new(0, None, |c| c.tr_mode = crate::config::TrMode::Session).await;
+        let mut a = h.connect("acme").await;
+        assert_served(&a.query("SELECT pg_advisory_lock(1)").await, b'I');
+        a.send(&[parse("reset", "DISCARD ALL"), sync()].concat())
+            .await;
+        assert_served(&a.until_ready().await, b'I');
+        a.send(&frames.concat()).await;
+        assert_served(&a.until_ready().await, b'I');
+        let answer = after_backend_death(&h, &mut a).await;
+        if executed {
+            assert_eq!(answer[0], b'C', "re-homed: {answer:?}");
+        } else {
+            assert_eq!(sqlstate(&answer), "08006", "{answer:?}");
+            assert!(has_text(&answer, "advisory locks"), "{answer:?}");
+        }
+    }
+}
+
 /// Under `tr_mode = none` a session whose backend died idle is simply
 /// redialed only when it held nothing there: one with settings (or any other
 /// backend-only state) reports the loss and closes, as that mode promises.

@@ -1441,9 +1441,19 @@ impl Coalescer {
 mod tests {
     use super::*;
 
+    /// A batch that only its size seals: with the default of 10 ms, a pause of
+    /// the host between two calls would seal it.
+    fn sealed_by_size(max_batch_size: usize) -> Arc<InsertBatcher> {
+        Arc::new(InsertBatcher::new(BatchConfig {
+            max_batch_size,
+            max_wait_ms: 3_600_000,
+            ..Default::default()
+        }))
+    }
+
     #[tokio::test]
     async fn test_batch_add() {
-        let batcher = Arc::new(InsertBatcher::new(BatchConfig::default()));
+        let batcher = sealed_by_size(100);
 
         let _ticket = batcher
             .add(
@@ -1459,11 +1469,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_batch_flush_on_size() {
-        let config = BatchConfig {
-            max_batch_size: 2,
-            ..Default::default()
-        };
-        let batcher = Arc::new(InsertBatcher::new(config));
+        let batcher = sealed_by_size(2);
 
         batcher
             .add(

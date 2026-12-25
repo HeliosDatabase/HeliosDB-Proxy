@@ -8,9 +8,10 @@
 //!     plugins workspace.
 //!   - Skipped when the artefact is missing so `cargo test` on a
 //!     fresh checkout still works. The plugins are looked for under
-//!     `HELIOS_PLUGINS_DIR`, else in a sibling checkout of the plugins
-//!     repository. CI builds them and sets `HELIOS_PLUGINS_REQUIRED=1`,
-//!     which turns a missing artefact into a failure instead of a skip.
+//!     `HELIOS_PLUGINS_DIR`, else in a nearby checkout of the plugins
+//!     repository (see `plugin_dir`). CI builds them and sets
+//!     `HELIOS_PLUGINS_REQUIRED=1`, which turns a missing artefact into a
+//!     failure instead of a skip.
 //!
 //! What it proves:
 //!   - The plugin's exported `alloc` / `dealloc` / `memory` / hook
@@ -33,7 +34,9 @@ use heliosdb_proxy::plugins::{
 
 /// The directory the plugins workspace builds its `.wasm` files into:
 /// `HELIOS_PLUGINS_DIR`, else `target/wasm32-unknown-unknown/release` of a
-/// sibling checkout of the plugins repository.
+/// checkout of the plugins repository: a sibling of this one, or one under
+/// `satellites/proxy/` next to this checkout or, for a worktree at
+/// `worktrees/proxy/<topic>`, next to `worktrees/`.
 fn plugin_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("HELIOS_PLUGINS_DIR") {
         return Some(PathBuf::from(dir));
@@ -43,6 +46,8 @@ fn plugin_dir() -> Option<PathBuf> {
         "../HeliosDB-Proxy-Plugins",
         "../HDB-HeliosDB-Proxy-Plugins",
         "../heliosdb-proxy-plugins",
+        "../satellites/proxy/HDB-HeliosDB-Proxy-Plugins",
+        "../../../satellites/proxy/HDB-HeliosDB-Proxy-Plugins",
     ]
     .iter()
     .map(|sibling| {

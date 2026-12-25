@@ -1,4 +1,4 @@
-//! Open Agent Data Standards (OADS) Phases A/B/C hook seams.
+//! Open Agent Data Standards (OADS) hooks.
 //!
 //! Strictly additive, default-off (`#[cfg(feature = "oads")]`), `#![forbid(unsafe_code)]`,
 //! and zero-external-dependency seam layer allowing standalone OADS binaries
@@ -184,9 +184,9 @@ pub struct OadsQueryExecutionState {
     pub tables: Vec<String>,
 }
 
-// ── Phase A Hooks ────────────────────────────────────────────────────────────
+// ── Statement, response, MCP and HTTP hooks ─────────────────────────────────
 
-/// Phase A query lifecycle hook (`SpecTX`, `TrustTags`, policy gates, rewriters).
+/// Query lifecycle hook (`SpecTX`, `TrustTags`, policy gates, rewriters).
 pub trait OadsQueryHook: Send + Sync + 'static {
     fn pre_query<'a>(
         &'a self,
@@ -203,7 +203,7 @@ pub trait OadsQueryHook: Send + Sync + 'static {
     }
 }
 
-/// Phase A + B outbound response/row hook (`TrustTags` read tainting, `GhostBranch` masking).
+/// Outbound response/row hook (`TrustTags` read tainting, `GhostBranch` masking).
 pub trait OadsResponseHook: Send + Sync + 'static {
     fn on_data_row(
         &self,
@@ -216,7 +216,7 @@ pub trait OadsResponseHook: Send + Sync + 'static {
     fn on_response_complete(&self, _ctx: &OadsRequestContext, _summary: &OadsResponseSummary) {}
 }
 
-/// Phase A MCP gateway extension hook (`spectx/*`, `trusttags_*`, custom tool gating).
+/// MCP gateway extension hook (`spectx/*`, `trusttags_*`, custom tool gating).
 pub trait OadsMcpHook: Send + Sync + 'static {
     fn extra_tools(&self) -> Vec<OadsMcpToolDef> {
         Vec::new()
@@ -275,7 +275,7 @@ impl OadsHttpRouteResponse {
     }
 }
 
-/// Phase A/B/C HTTP gateway header and request hook.
+/// HTTP gateway header and request hook.
 pub trait OadsHttpHook: Send + Sync + 'static {
     fn before_request<'a>(
         &'a self,
@@ -301,9 +301,9 @@ pub trait OadsHttpHook: Send + Sync + 'static {
     }
 }
 
-// ── Phase B Hooks ────────────────────────────────────────────────────────────
+// ── Login, cache, rewrite and sandbox hooks ─────────────────────────────────
 
-/// Phase B startup authentication and lease verification hook (`DataLease` `dl1.*`).
+/// Startup authentication and lease verification hook (`DataLease` `dl1.*`).
 pub trait OadsAuthLeaseHook: Send + Sync + 'static {
     fn on_startup<'a>(
         &'a self,
@@ -317,7 +317,7 @@ pub trait OadsAuthLeaseHook: Send + Sync + 'static {
     }
 }
 
-/// Phase B semantic query cache hook (`SemCacheWire`).
+/// Semantic query cache hook (`SemCacheWire`).
 pub trait OadsSemCacheHook: Send + Sync + 'static {
     fn lookup<'a>(
         &'a self,
@@ -340,7 +340,7 @@ pub trait OadsSemCacheHook: Send + Sync + 'static {
     fn invalidate_tables(&self, _tables: &[String]) {}
 }
 
-/// Phase B schema-contract query rewrite hook (`ContractSQL`).
+/// Schema-contract query rewrite hook (`ContractSQL`).
 pub trait OadsContractRewriteHook: Send + Sync + 'static {
     fn rewrite_for_contract<'a>(
         &'a self,
@@ -352,16 +352,16 @@ pub trait OadsContractRewriteHook: Send + Sync + 'static {
     }
 }
 
-/// Phase B sandbox policy hook for WASM execution (`AgentWasm`).
+/// Sandbox policy hook for WASM execution (`AgentWasm`).
 pub trait OadsAgentWasmHook: Send + Sync + 'static {
     fn policy_for(&self, _ctx: &OadsRequestContext, _plugin_name: &str) -> OadsWasmPolicy {
         OadsWasmPolicy::default()
     }
 }
 
-// ── Phase C Hooks ────────────────────────────────────────────────────────────
+// ── Budget, trace, shadow and mesh hooks ────────────────────────────────────
 
-/// Phase C cost-budget and AP2 HTTP `402` enforcement hook (`BudgetSQL`).
+/// Cost-budget and AP2 HTTP `402` enforcement hook (`BudgetSQL`).
 pub trait OadsBudgetHook: Send + Sync + 'static {
     fn check_budget<'a>(
         &'a self,
@@ -390,7 +390,7 @@ pub trait OadsBudgetHook: Send + Sync + 'static {
     }
 }
 
-/// Phase C causal trace propagation hook (`CausalTrace`).
+/// Causal trace propagation hook (`CausalTrace`).
 pub trait OadsCausalTraceHook: Send + Sync + 'static {
     fn on_span_start(&self, ctx: &OadsRequestContext, sql: &str) -> OadsTraceSpan;
 
@@ -406,7 +406,7 @@ pub trait OadsCausalTraceHook: Send + Sync + 'static {
     }
 }
 
-/// Phase C shadow-execution parity and upgrade cutover gate hook (`ShadowCut`).
+/// Shadow-execution parity and upgrade cutover gate hook (`ShadowCut`).
 pub trait OadsShadowCutHook: Send + Sync + 'static {
     fn on_shadow_parity(&self, _event: &OadsShadowParityEvent) {}
 
@@ -421,7 +421,7 @@ pub trait OadsShadowCutHook: Send + Sync + 'static {
     }
 }
 
-/// Phase C cross-cluster replication mesh and semantic rewrite hook (`MeshSync` / `SemanticSQL`).
+/// Cross-cluster replication mesh and semantic rewrite hook (`MeshSync` / `SemanticSQL`).
 pub trait OadsMeshSemanticHook: Send + Sync + 'static {
     fn on_mesh_event(&self, _event: &OadsMeshEvent) {}
 

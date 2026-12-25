@@ -31,6 +31,7 @@ use crate::backend::types::TextValue;
 use crate::backend::BackendConfig;
 use crate::config::{McpConfig, MCP_DEFAULT_PRINCIPAL};
 use crate::gateway_policy::{GatewayPolicy, RequestIdentity};
+use crate::http_gateway::ResponseWriter;
 use crate::{ProxyError, Result};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -352,8 +353,8 @@ impl McpServer {
         })?;
         tracing::info!(addr = %self.config.listen_address, read_only = self.config.read_only,
             contract = ?self.contract.as_ref().map(|c| &c.id), "MCP agent gateway listening (SO_REUSEPORT)");
-        // H-06: read-only should be a role property, not only the GUC
-        // backstop + lexical guard (volatile functions can still write).
+        // H-06: read-only should be a role property, not only the read-only
+        // transaction + lexical guard (a function can act outside both).
         // Under `use_proxy_auth = true` each request runs under its own
         // mapped `[auth]` role rather than a static `backend_user`.
         if self.config.read_only && !self.config.use_proxy_auth {
@@ -369,8 +370,8 @@ impl McpServer {
                 Ok(true) => tracing::warn!(
                     backend_user = %self.config.backend_user,
                     "[mcp] read_only = true but the backend role can write user tables; \
-                     read-only rests on the default_transaction_read_only backstop and the \
-                     statement guard only (volatile functions can still write)"
+                     read-only rests on the read-only transaction of each call and the \
+                     statement guard only (a function can still act outside the transaction)"
                 ),
                 Ok(false) => {}
                 Err(e) => tracing::warn!(
@@ -414,6 +415,7 @@ impl McpServer {
                 "MCP agent memory tools enabled"
             );
         }
+        let accept_errors = crate::accept::AcceptErrors::new("MCP gateway");
         loop {
             let accepted = tokio::select! {
                 biased;
@@ -426,7 +428,7 @@ impl McpServer {
             let (stream, peer) = match accepted {
                 Ok(x) => x,
                 Err(e) => {
-                    tracing::warn!("MCP accept error: {}", e);
+                    accept_errors.settle(&e).await;
                     continue;
                 }
             };
@@ -508,7 +510,8 @@ impl McpServer {
                 return Ok(());
             }
         };
-        let (reader, mut writer) = tokio::io::split(client_stream);
+        let (reader, writer) = tokio::io::split(client_stream);
+        let mut writer = ResponseWriter::new(writer);
         let mut reader = BufReader::new(reader);
 
         // Bounded request read: overall deadline + header count/byte caps.
@@ -517,6 +520,11 @@ impl McpServer {
             Ok(h) => h,
             Err(_) => return Ok(()), // timeout / oversized headers / early close
         };
+        // A port probe connects and sends nothing.
+        #[cfg(feature = "observability")]
+        if !head.method.is_empty() {
+            writer.span = crate::observability::request_span("mcp.request", &head.headers);
+        }
 
         let (cfg, policy) = (&shared.cfg, &*shared.policy);
         let (principal, backend_auth, tenant) = if cfg.use_proxy_auth {
@@ -582,6 +590,10 @@ impl McpServer {
             };
             (principal, None, tenant)
         };
+        #[cfg(feature = "observability")]
+        if let Some(span) = &mut writer.span {
+            span.set_attribute("principal", &principal);
+        }
 
         let effective_user = if cfg.use_proxy_auth {
             principal.as_ref()
@@ -637,6 +649,11 @@ impl McpServer {
                     inbound.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
                 }
             }
+            // Its receipts belong to the trace that the response names.
+            #[cfg(feature = "observability")]
+            if let Some(traceparent) = writer.span.as_ref().and_then(|s| s.traceparent()) {
+                inbound.insert("traceparent".to_string(), traceparent);
+            }
             let sid = inbound
                 .get("x-oads-session")
                 .cloned()
@@ -666,36 +683,18 @@ impl McpServer {
             oads_out_headers: parking_lot::Mutex::new(Vec::new()),
         };
         let active_contract = shared.effective_contract(&principal);
-        #[cfg(feature = "observability")]
-        let trace_pair = crate::observability::prepare_gateway_trace(&head.headers, None);
-        #[cfg(feature = "observability")]
-        let response = {
-            use tracing::Instrument as _;
-            let fut = Self::dispatch_with(&body, cfg, active_contract, &gateway, &shared.admission);
-            if let Some((ref inbound_tp, _)) = trace_pair {
-                let span = tracing::info_span!(
-                    "mcp.request",
-                    traceparent = %inbound_tp,
-                    principal = %principal,
-                );
-                fut.instrument(span).await
-            } else {
-                fut.await
-            }
-        };
-        #[cfg(not(feature = "observability"))]
         let response =
             Self::dispatch_with(&body, cfg, active_contract, &gateway, &shared.admission).await;
-        #[cfg(any(feature = "oads", feature = "observability"))]
-        let mut extra = policy.commit_lsn_extra_header();
-        #[cfg(not(any(feature = "oads", feature = "observability")))]
-        let extra = policy.commit_lsn_extra_header();
         #[cfg(feature = "observability")]
-        if let Some((_, ref outbound_tp)) = trace_pair {
-            extra.push_str(&crate::observability::traceparent_response_header(Some(
-                outbound_tp.as_str(),
-            )));
+        if let (Some(span), Some(failure)) =
+            (&mut writer.span, response.as_ref().and_then(rpc_failure))
+        {
+            span.fail(failure);
         }
+        #[cfg(feature = "oads")]
+        let mut extra = policy.commit_lsn_extra_header();
+        #[cfg(not(feature = "oads"))]
+        let extra = policy.commit_lsn_extra_header();
         #[cfg(feature = "oads")]
         if let Some(reg) = policy.oads_registry() {
             for (k, v) in gateway.oads_out_headers.lock().drain(..) {
@@ -1136,7 +1135,9 @@ impl McpServer {
                                 contract,
                                 gateway,
                                 explicit_branch,
-                            ) {
+                            )
+                            .await
+                            {
                                 Err(e) => (Err(e), None),
                                 Ok(db_target) => {
                                     match Self::check_policy(cfg, contract, &effective_sql) {
@@ -1299,7 +1300,8 @@ impl McpServer {
                         }
                     }
                     #[cfg(not(feature = "oads"))]
-                    match Self::resolve_call_database(cfg, contract, gateway, explicit_branch) {
+                    match Self::resolve_call_database(cfg, contract, gateway, explicit_branch).await
+                    {
                         Err(e) => (Err(e), None),
                         Ok(db_target) => match Self::check_policy(cfg, contract, sql) {
                             Err(hint) => (Err(hint), None),
@@ -1318,20 +1320,22 @@ impl McpServer {
                     }
                 }
             }
-            "list_tables" => match Self::resolve_call_database(cfg, contract, gateway, None) {
-                Err(e) => (Err(e), None),
-                Ok(db_target) => {
-                    Self::run_tool_on_db(
-                        cfg,
-                        gateway,
-                        LIST_TABLES_SQL,
-                        db_target.as_ref(),
-                        read_only,
-                        (CachedTool::ListTables, fresh),
-                    )
-                    .await
+            "list_tables" => {
+                match Self::resolve_call_database(cfg, contract, gateway, None).await {
+                    Err(e) => (Err(e), None),
+                    Ok(db_target) => {
+                        Self::run_tool_on_db(
+                            cfg,
+                            gateway,
+                            LIST_TABLES_SQL,
+                            db_target.as_ref(),
+                            read_only,
+                            (CachedTool::ListTables, fresh),
+                        )
+                        .await
+                    }
                 }
-            },
+            }
             "explain" => {
                 let sql = args
                     .get("sql")
@@ -1347,13 +1351,13 @@ impl McpServer {
                 } else if let Err(refused) = memory_table_guard(gateway, sql) {
                     Err(refused)
                 } else {
-                    match Self::resolve_call_database(cfg, contract, gateway, explicit_branch) {
+                    match Self::resolve_call_database(cfg, contract, gateway, explicit_branch).await
+                    {
                         Err(e) => Err(e),
-                        Ok(db_target) => match Self::check_policy(cfg, contract, sql) {
+                        Ok(db_target) => match Self::check_explain_policy(cfg, contract, sql) {
                             Err(hint) => Err(hint),
-                            // Policy is checked against the RAW sql (so `EXPLAIN a;
-                            // DROP b` is caught as multi-statement); the `EXPLAIN `
-                            // prefix is applied only for execution. Never cached:
+                            // The `EXPLAIN ` prefix is applied only for
+                            // execution. Never cached:
                             // EXPLAIN ANALYZE runs the statement, and plans follow
                             // statistics no write generation tracks.
                             Ok(()) => Self::run_sql_on_db(
@@ -1556,7 +1560,10 @@ impl McpServer {
         )
     }
 
-    fn resolve_call_database(
+    /// The database a tool call runs on: the branch it names, else the
+    /// caller's switched branch, else the gateway's own. A branch is checked on
+    /// the server first ([`crate::branch::BranchManager::verify`]).
+    async fn resolve_call_database(
         cfg: &McpConfig,
         contract: Option<&AgentContract>,
         gateway: &Gateway<'_>,
@@ -1564,29 +1571,27 @@ impl McpServer {
     ) -> std::result::Result<DbTargetOwned, String> {
         if let Some(branch) = explicit_branch {
             check_branch_tools(cfg, contract)?;
-            if let Some(mgr) = gateway.policy.branch_manager() {
-                let owner = branch_owner_key(gateway);
-                let resolved =
-                    mgr.resolve_database(&owner, Some(branch), cfg.backend_database.as_deref())?;
-                return Ok(DbTargetOwned {
-                    db: resolved,
-                    on_branch: true,
-                });
-            }
-            if !crate::branch::valid_branch_name(branch) {
-                return Err(format!(
-                    "invalid branch name {branch:?} (must match [A-Za-z0-9_-]{{1,63}})"
-                ));
-            }
+            let mgr = gateway
+                .policy
+                .branch_manager()
+                .ok_or("branch databases are not configured on this gateway")?;
+            let base = cfg.backend_database.as_deref();
+            mgr.verify(gateway.pool, branch, base).await?;
+            let owner = branch_owner_key(gateway);
             return Ok(DbTargetOwned {
-                db: Some(branch.to_string()),
+                db: mgr.resolve_database(&owner, Some(branch), base)?,
                 on_branch: true,
             });
         }
         if branch_tools_allowed(cfg, contract) {
             if let Some(mgr) = gateway.policy.branch_manager() {
                 let owner = branch_owner_key(gateway);
-                let on_branch = mgr.active_branch(&owner).is_some();
+                let active = mgr.active_branch(&owner);
+                if let Some(branch) = &active {
+                    mgr.verify(gateway.pool, branch, cfg.backend_database.as_deref())
+                        .await?;
+                }
+                let on_branch = active.is_some();
                 let resolved =
                     mgr.resolve_database(&owner, None, cfg.backend_database.as_deref())?;
                 return Ok(DbTargetOwned {
@@ -1643,6 +1648,7 @@ impl McpServer {
                 if branch_name.is_empty() {
                     return Err("missing 'name'".to_string());
                 }
+                check_branch_name(branch_name)?;
                 let base = args
                     .get("base")
                     .and_then(|v| v.as_str())
@@ -1671,7 +1677,11 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let target = mgr.switch(&owner, branch_name, cfg.backend_database.as_deref())?;
+                let base = cfg.backend_database.as_deref();
+                if let Some(branch) = branch_name {
+                    mgr.verify(gateway.pool, branch, base).await?;
+                }
+                let target = mgr.switch(&owner, branch_name, base)?;
                 json!({
                     "switched": true,
                     "branch": target.branch,
@@ -1689,6 +1699,7 @@ impl McpServer {
                 if branch_name.is_empty() {
                     return Err("missing 'name'".to_string());
                 }
+                check_branch_name(branch_name)?;
                 mgr.drop(branch_name).await?;
                 json!({
                     "dropped": true,
@@ -1714,61 +1725,70 @@ impl McpServer {
     /// 2. data-modifying CTEs (`WITH x AS (INSERT ... RETURNING *) SELECT ...`)
     ///    — the head is WITH but the statement writes.
     ///
-    /// We close both here (a lexical guard) and again in `run_sql` (a backend
-    /// READ ONLY backstop).
+    /// We close both here (a lexical guard) and again in `execute_sql_on_db`,
+    /// where the server refuses every write of a read-only call. Comments
+    /// before the statement are skipped, and an `EXPLAIN ANALYZE` is judged as
+    /// the statement it runs.
     fn check_policy(
         cfg: &McpConfig,
         contract: Option<&AgentContract>,
         sql: &str,
     ) -> std::result::Result<(), String> {
-        // Universal: refuse multi-statement batches regardless of mode, since
-        // a second statement bypasses both the read-only check and contract
-        // allow-lists.
-        let stmts = split_statements(sql);
-        if stmts.len() > 1 {
-            return Err("multiple SQL statements are not permitted over the MCP \
-                        gateway; send one statement per call"
+        let stmt = one_statement(sql)?;
+        if effective_read_only(cfg, contract) && agent_contract::controls_transaction(stmt) {
+            return Err("transaction control refused: the MCP gateway or this \
+                        agent's contract is read-only"
                 .to_string());
         }
-        // The single statement to gate. If the splitter found none (e.g. a
-        // comment-only body), fall back to the raw trimmed input.
-        let stmt = stmts.first().copied().unwrap_or(sql).trim();
-
+        let changes_in_with = |stmt: &str| {
+            has_data_modifying_cte(stmt)
+                || agent_contract::analyzed_statement(stmt).is_some_and(has_data_modifying_cte)
+        };
         if let Some(c) = contract {
-            // `validate` only reads the leading verb; pass the single trimmed
-            // statement (not the raw multi-statement string).
             agent_contract::validate(stmt, c).map_err(|v| v.to_json())?;
             // `validate` covers the leading-verb write case but not a
             // data-modifying CTE, so backstop that for a read-only contract.
-            if c.read_only && has_data_modifying_cte(stmt) {
+            if c.read_only && changes_in_with(stmt) {
                 return Err("write via data-modifying CTE refused: this agent \
                             contract is read-only"
                     .to_string());
             }
             Ok(())
-        } else if cfg.read_only && (is_write_sql(stmt) || has_data_modifying_cte(stmt)) {
+        } else if cfg.read_only
+            && (is_write_sql(stmt)
+                || agent_contract::analyzed_statement(stmt).is_some_and(is_write_sql)
+                || changes_in_with(stmt))
+        {
             Err("write/DDL refused: the MCP gateway is read-only".to_string())
         } else {
             Ok(())
         }
     }
 
+    /// [`Self::check_policy`] for the text of the `explain` tool, which stands
+    /// after an `EXPLAIN` and may begin with its options: the statement they
+    /// apply to is judged, as if it were to run.
+    fn check_explain_policy(
+        cfg: &McpConfig,
+        contract: Option<&AgentContract>,
+        sql: &str,
+    ) -> std::result::Result<(), String> {
+        let (explained, _) = agent_contract::explained_statement(one_statement(sql)?);
+        Self::check_policy(cfg, contract, explained)
+    }
+
     /// Connect to the configured backend, run one statement, return rows.
     ///
-    /// When `read_only` is set, the fresh per-call connection is put into
-    /// `default_transaction_read_only = on` BEFORE the user statement runs.
-    /// This is the hard backstop behind the lexical guard: even if the guard
-    /// has a gap, the backend refuses any write. It is safe against
-    /// re-enabling — the guard rejects any statement starting with `SET` or
-    /// `RESET` (in `is_write_sql`) and rejects multi-statement, and each call
-    /// gets a fresh connection, so a single user statement cannot turn the GUC
-    /// back off. The user statement runs as its OWN `simple_query` (not
-    /// concatenated) so result parsing / command_tag stay correct.
+    /// When `read_only` is set, the statement runs between `BEGIN READ ONLY`
+    /// and `ROLLBACK` of the proxy, and it is sent with the extended protocol,
+    /// where the server takes exactly one statement. This is the hard backstop
+    /// behind the lexical guard: the server refuses writes, the one statement
+    /// cannot both leave the transaction and write, and nothing it changed is
+    /// kept, a session setting included.
     ///
-    /// Known limitation: `default_transaction_read_only` blocks DML/DDL but NOT
-    /// volatile functions with side effects (e.g. `SELECT nextval('s')`,
-    /// `setval`, superuser file/lo functions). Constrain the gateway's backend
-    /// role if that matters for your deployment.
+    /// Known limitation: a function can act outside the transaction (a
+    /// `dblink` connection, `pg_terminate_backend`, server files). Constrain
+    /// the gateway's backend role if that matters for your deployment.
     async fn run_sql_on_db(
         cfg: &McpConfig,
         gateway: &Gateway<'_>,
@@ -1829,7 +1849,7 @@ impl McpServer {
 
     /// Run the final statement ([`Self::prepare_sql_on_db`]) on the backend: the
     /// circuit breaker (only now, so a cache hit needs no backend), the
-    /// pooled connection, the read-only backstop and the bounded read.
+    /// pooled connection, the read-only transaction and the bounded read.
     async fn execute_sql_on_db(
         cfg: &McpConfig,
         gateway: &Gateway<'_>,
@@ -1885,13 +1905,7 @@ impl McpServer {
             }
         };
         if read_only {
-            // Re-assert on every checkout: this pool is MCP-only and every
-            // connection it retains has the GUC set, but asserting again is
-            // cheap and makes the backstop independent of pool history.
-            if let Err(e) = client
-                .execute("SET default_transaction_read_only = on")
-                .await
-            {
+            if let Err(e) = client.execute("BEGIN READ ONLY").await {
                 let backend_fault = matches!(&e, crate::backend::BackendError::Closed)
                     || matches!(
                         &e,
@@ -1908,9 +1922,14 @@ impl McpServer {
             }
         }
         let started = policy.has_analytics().then(std::time::Instant::now);
-        let res = client
-            .simple_query_bounded(sql, cfg.max_result_rows, cfg.max_result_bytes)
-            .await;
+        let (max_rows, max_bytes) = (cfg.max_result_rows, cfg.max_result_bytes);
+        let res = if read_only {
+            client
+                .query_bound_bounded(sql, &[], max_rows, max_bytes)
+                .await
+        } else {
+            client.simple_query_bounded(sql, max_rows, max_bytes).await
+        };
         // C-02: a write retires the cached reads of its tables, whatever the
         // outcome (a statement that timed out may still commit).
         policy
@@ -1932,11 +1951,16 @@ impl McpServer {
                         error: None,
                     });
                 }
-                // read_only connections are retained (their only state is the
-                // GUC, re-asserted on checkout); otherwise only session-neutral
-                // statements may be pooled (H-06). A capped result leaves the
-                // connection in sync, so it is pooled the same way.
-                if read_only || crate::gateway_pool::statement_is_session_neutral(sql) {
+                // Only a session-neutral statement's connection is pooled
+                // (H-06), after a read-only one once the server reports that
+                // no transaction is left (`ReadyForQuery` ends with its
+                // status). A capped result leaves the connection in sync.
+                let idle = !read_only
+                    || matches!(
+                        client.simple_query_wire("ROLLBACK", usize::MAX).await,
+                        Ok(Some((wire, _))) if wire.last() == Some(&b'I')
+                    );
+                if idle && crate::gateway_pool::statement_is_session_neutral(sql) {
                     pool.release(&bcfg, client);
                 } else {
                     pool.discard(client);
@@ -1979,7 +2003,7 @@ impl McpServer {
     }
 
     async fn write_http<W>(
-        writer: &mut W,
+        writer: &mut ResponseWriter<W>,
         status: u16,
         content_type: &str,
         body: &[u8],
@@ -1991,7 +2015,7 @@ impl McpServer {
     }
 
     async fn write_http_with_headers<W>(
-        writer: &mut W,
+        writer: &mut ResponseWriter<W>,
         status: u16,
         content_type: &str,
         extra_headers: &str,
@@ -2000,6 +2024,7 @@ impl McpServer {
     where
         W: tokio::io::AsyncWrite + Unpin,
     {
+        let (writer, extra_headers) = writer.answer(status, extra_headers);
         let head = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
             status,
@@ -2010,6 +2035,16 @@ impl McpServer {
         );
         crate::http_util::write_response_bounded(writer, head.as_bytes(), body, "MCP write").await
     }
+}
+
+/// How a JSON-RPC response says that the request failed, without its message,
+/// which can quote the statement.
+#[cfg(feature = "observability")]
+fn rpc_failure(response: &Value) -> Option<String> {
+    if let Some(code) = response["error"]["code"].as_i64() {
+        return Some(format!("JSON-RPC error {code}"));
+    }
+    (response["result"]["isError"] == true).then(|| "MCP tool error".to_string())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2050,6 +2085,18 @@ fn check_branch_tools(
              (allow_branch_tools = false)"
                 .to_string(),
         );
+    }
+    Ok(())
+}
+
+/// Refuse a name no branch can have. A read-only gateway may create and drop
+/// branches when the operator enabled the branch tools: they reach no other
+/// database (see [`crate::branch::BRANCH_MARK`]).
+fn check_branch_name(branch: &str) -> std::result::Result<(), String> {
+    if !crate::branch::valid_branch_name(branch) {
+        return Err(format!(
+            "invalid branch name {branch:?} (must match [A-Za-z0-9_-]{{1,63}})"
+        ));
     }
     Ok(())
 }
@@ -2178,12 +2225,26 @@ fn format_result(r: &QueryResult) -> String {
     out
 }
 
-/// First-keyword write/DDL detection (read-only guardrail). `SET`/`RESET` are
-/// included so that, in read-only mode, no single statement can flip the
-/// backend's `default_transaction_read_only` GUC back off (see `run_sql`).
+/// The one statement of `sql`, without comments before it. A batch is refused
+/// whatever the mode: its second statement would bypass the read-only check
+/// and the contract's lists.
+fn one_statement(sql: &str) -> std::result::Result<&str, String> {
+    let stmts = split_statements(sql);
+    if stmts.len() > 1 {
+        return Err("multiple SQL statements are not permitted over the MCP \
+                    gateway; send one statement per call"
+            .to_string());
+    }
+    // None for an empty text.
+    let stmt = stmts.first().copied().unwrap_or(sql);
+    Ok(crate::protocol::skip_leading_comments(stmt).trim())
+}
+
+/// First-keyword write/DDL detection (read-only guardrail), past comments.
+/// `SET`/`RESET` are included: a read-only call has no session to set.
 fn is_write_sql(sql: &str) -> bool {
     use crate::protocol::starts_with_ci;
-    let s = sql.trim_start();
+    let s = crate::protocol::skip_leading_comments(sql);
     for kw in [
         "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT", "REVOKE",
         "COPY", "MERGE", "CALL", "DO", "VACUUM", "REINDEX", "CLUSTER", "LOCK", "COMMENT", "SET",
@@ -2198,8 +2259,8 @@ fn is_write_sql(sql: &str) -> bool {
 
 /// Effective read-only decision for the gateway: its own `read_only` OR a
 /// read-only agent contract. Both the lexical guard (`has_data_modifying_cte`
-/// application in `check_policy`) and the backend READ ONLY backstop in
-/// `run_sql` key off this. Pure so it can be unit-tested without a backend.
+/// application in `check_policy`) and the read-only transaction of
+/// `execute_sql_on_db` key off this. Pure so it can be unit-tested without a backend.
 fn effective_read_only(cfg: &McpConfig, contract: Option<&AgentContract>) -> bool {
     cfg.read_only || contract.is_some_and(|c| c.read_only)
 }
@@ -2283,10 +2344,10 @@ fn skip_double_quoted(bytes: &[u8], i: usize) -> usize {
 }
 
 /// `bytes[i..]` starts a `--` line comment — return the index of the
-/// terminating newline (or end-of-input).
+/// line end that terminates it, `\n` or `\r` (or end-of-input).
 fn skip_line_comment(bytes: &[u8], i: usize) -> usize {
     let mut j = i + 2;
-    while j < bytes.len() && bytes[j] != b'\n' {
+    while j < bytes.len() && !matches!(bytes[j], b'\n' | b'\r') {
         j += 1;
     }
     j
@@ -2351,7 +2412,7 @@ fn skip_dollar_quoted(bytes: &[u8], i: usize) -> Option<usize> {
 
 /// Split `sql` on top-level `;`, skipping semicolons that fall inside
 /// single-quoted strings, double-quoted identifiers, dollar-quoted strings,
-/// line comments (`-- … \n`), and (nested) block comments (`/* … */`).
+/// line comments (`-- …` up to `\n` or `\r`), and (nested) block comments (`/* … */`).
 /// Returns trimmed, non-empty statement slices, so a trailing `;` does not
 /// produce an empty final statement.
 fn split_statements(sql: &str) -> Vec<&str> {
@@ -2492,6 +2553,8 @@ mod tests {
             split_statements("SELECT 1; DROP TABLE t"),
             vec!["SELECT 1", "DROP TABLE t"]
         );
+        // A `--` comment ends at a carriage return too.
+        assert_eq!(split_statements("SELECT 1 -- x\r; DROP TABLE t").len(), 2);
         // Whitespace / empty inputs → no statements.
         assert!(split_statements("   ").is_empty());
         assert!(split_statements(";;").is_empty());
@@ -2698,11 +2761,162 @@ mod tests {
             // A lone RESET must not un-flip the read-only GUC either.
             "RESET default_transaction_read_only",
             "RESET ALL",
+            // A comment before the verb, also one that a `\r` ends.
+            "/* x */ INSERT INTO t VALUES (1)",
+            "-- x\nDROP TABLE t",
+            "-- x\rDROP TABLE t",
+            "/* a /* b */ c */ SET default_transaction_read_only = off",
+            "SELECT 1 -- x\r; DROP TABLE t",
+            "WITH x AS ( -- y\r INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM x",
+            // What an `EXPLAIN ANALYZE` runs.
+            "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+            "EXPLAIN (VERBOSE, ANALYZE) /* x */ DELETE FROM t",
+            r#"EXPLAIN ("analyze") DELETE FROM t"#,
+            "EXPLAIN ANALYZE WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x",
+            // The transaction the statement runs in is the proxy's.
+            "COMMIT",
+            "/* x */ ROLLBACK",
+            "END",
+            "BEGIN READ WRITE",
+            "PREPARE TRANSACTION 'x'",
         ] {
             assert!(
                 McpServer::check_policy(&cfg, None, sql).is_err(),
                 "expected rejection for: {sql}"
             );
+        }
+        // The `explain` tool puts `EXPLAIN` before its text.
+        for sql in [
+            "ANALYZE INSERT INTO t VALUES (1)",
+            "(ANALYZE) DELETE FROM t",
+            "/* x */ (VERBOSE, ANALYZE TRUE) DROP TABLE t",
+            "(ANALYZE; DROP TABLE t) SELECT 1",
+            "SELECT 1; DROP TABLE t",
+        ] {
+            let refused = McpServer::check_explain_policy(&cfg, None, sql);
+            assert!(refused.is_err(), "expected rejection for: {sql}");
+        }
+        for sql in [
+            "SELECT 1",
+            "ANALYZE SELECT 1",
+            "(COSTS OFF) SELECT 1",
+            "(SELECT 1)",
+        ] {
+            let admitted = McpServer::check_explain_policy(&cfg, None, sql);
+            assert!(admitted.is_ok(), "expected admit for: {sql}");
+        }
+    }
+
+    /// The text of one tool call's answer.
+    async fn call_tool(shared: &Arc<McpShared>, tool: &str, arguments: Value) -> String {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}})
+        .to_string();
+        let request = format!(
+            "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        exchange(shared.clone(), request).await
+    }
+
+    fn gateway_on(port: u16, read_only: bool) -> McpConfig {
+        McpConfig {
+            backend_port: port,
+            backend_database: Some("appdb".into()),
+            read_only,
+            ..McpConfig::default()
+        }
+    }
+
+    /// A read-only call runs as one statement in a read-only transaction the
+    /// proxy opens and rolls back. Its connection is kept only when nothing of
+    /// the statement can be left in the session.
+    #[tokio::test]
+    async fn a_read_only_call_runs_in_a_transaction_of_the_proxy() {
+        let server = crate::gateway_pool::test_pg::spawn(|_| Ok(Some("x"))).await;
+        let pool: crate::gateway_pool::SharedBackendPool =
+            Arc::new(crate::gateway_pool::BackendClientPool::new(4));
+        let shared =
+            McpServer::new(gateway_on(server.port, true), None, pool.clone()).into_shared();
+        for _ in 0..2 {
+            let answer = call_tool(&shared, "query", json!({"sql": "SELECT 1"})).await;
+            assert!(answer.contains(r#""isError":false"#), "{answer}");
+        }
+        let one = ["BEGIN READ ONLY", "extended: SELECT 1", "ROLLBACK"];
+        assert_eq!(server.log(), [one, one].concat());
+        let dialed = || server.connections.load(Ordering::SeqCst);
+        assert_eq!((dialed(), pool.idle_count()), (1, 1));
+
+        let lock = json!({"sql": "SELECT pg_advisory_lock(1)"});
+        let answer = call_tool(&shared, "query", lock).await;
+        assert!(answer.contains(r#""isError":false"#), "{answer}");
+        assert_eq!(pool.idle_count(), 0);
+    }
+
+    /// A setting one request made is not there for the next.
+    #[tokio::test]
+    async fn a_connection_whose_session_changed_is_not_reused() {
+        let server = crate::gateway_pool::test_pg::spawn(|_| Ok(Some("x"))).await;
+        let pool: crate::gateway_pool::SharedBackendPool =
+            Arc::new(crate::gateway_pool::BackendClientPool::new(4));
+        let shared =
+            McpServer::new(gateway_on(server.port, false), None, pool.clone()).into_shared();
+        for (sql, idle) in [
+            ("SELECT set_config('app.user', 'bob', false)", 0),
+            ("/* x */ SET app.user = 'bob'", 0),
+            ("SELECT count(*) FROM t", 1),
+        ] {
+            let answer = call_tool(&shared, "query", json!({"sql": sql})).await;
+            assert!(answer.contains(r#""isError":false"#), "{answer}");
+            assert_eq!(pool.idle_count(), idle, "{sql}");
+        }
+    }
+
+    /// The branch tools and the `branch` argument reach no database that is
+    /// not a branch, and a read-only gateway creates and drops none.
+    #[tokio::test]
+    async fn branch_tools_stay_with_branches() {
+        for read_only in [true, false] {
+            let server = crate::gateway_pool::test_pg::spawn(|sql| {
+                let marked = sql.contains("datname = 'feat_1'");
+                Ok(marked.then_some(crate::branch::BRANCH_MARK))
+            })
+            .await;
+            let cfg = McpConfig {
+                branch_tools_enabled: true,
+                ..gateway_on(server.port, read_only)
+            };
+            let branches = crate::branch::BranchManager::new(crate::config::BranchConfig {
+                enabled: true,
+                backend_host: "127.0.0.1".into(),
+                backend_port: server.port,
+                base_database: "appdb".into(),
+                ..crate::config::BranchConfig::default()
+            });
+            let shared = McpServer::new(cfg, None, test_pool())
+                .with_branch_manager(Arc::new(branches))
+                .into_shared();
+            for (tool, arguments) in [
+                ("branch_switch", json!({"name": "payroll"})),
+                ("branch_drop", json!({"name": "payroll"})),
+                ("query", json!({"sql": "SELECT 1", "branch": "payroll"})),
+                ("explain", json!({"sql": "SELECT 1", "branch": "payroll"})),
+            ] {
+                let answer = call_tool(&shared, tool, arguments).await;
+                assert!(answer.contains(r#""isError":true"#), "{tool}: {answer}");
+            }
+            let asked = server.log();
+            assert!(
+                asked.iter().all(|sql| sql.contains("pg_database")),
+                "{asked:?}"
+            );
+
+            let switched = call_tool(&shared, "branch_switch", json!({"name": "feat_1"})).await;
+            assert!(switched.contains(r#""isError":false"#), "{switched}");
+            for tool in ["branch_create", "branch_drop"] {
+                let answer = call_tool(&shared, tool, json!({"name": "feat_1"})).await;
+                assert!(answer.contains(r#""isError":false"#), "{tool}: {answer}");
+            }
         }
     }
 
@@ -3041,6 +3255,63 @@ mod tests {
             "POST / HTTP/1.1\r\n{auth}Content-Length: {}\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    /// `[observability]`: each request has a span, which its response names,
+    /// also when an OADS hook adds a `traceparent` of its own. A JSON-RPC error
+    /// or a failed tool call fails the span, although the HTTP status is 200.
+    #[cfg(feature = "observability")]
+    #[tokio::test]
+    async fn each_request_has_a_span_and_a_failure_fails_it() {
+        use crate::observability::{traceparent::encode_hex, TestTracing};
+        let fake = crate::gateway_pool::test_pg::spawn(|_| Ok(Some("x"))).await;
+        let cfg = McpConfig {
+            backend_port: fake.port,
+            ..McpConfig::default()
+        };
+        let policy = GatewayPolicy::default();
+        #[cfg(feature = "oads")]
+        let policy = policy.with_oads_registry(Some(
+            crate::oads::OadsRegistry::builder()
+                .with_builtin_conformance_bundle("secret")
+                .build(),
+        ));
+        let shared = McpServer::new(cfg, None, test_pool())
+            .with_policy(Arc::new(policy))
+            .into_shared();
+        let call = |method: &str, params: Value| {
+            let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+            let body = body.to_string();
+            format!(
+                "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let query = |sql: &str| {
+            call(
+                "tools/call",
+                json!({"name": "query", "arguments": {"sql": sql}}),
+            )
+        };
+        let traces = TestTracing::start(1.0, true);
+        for (request, failure) in [
+            (ping(None), None),
+            (query("select 1"), None),
+            (query("drop table hunter2"), Some("MCP tool error")),
+            (call("nope", json!({})), Some("JSON-RPC error -32601")),
+        ] {
+            let response = exchange(shared.clone(), request).await;
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            let lines = response.to_ascii_lowercase();
+            let named = lines.matches("traceparent: ").count();
+            assert_eq!(named, 1, "{response}");
+            let spans = traces.spans();
+            assert_eq!(spans.len(), 1, "{response}");
+            assert_eq!(spans[0].name, "mcp.request");
+            let sent = format!("-{}-01\r\n", encode_hex(&spans[0].span_id));
+            assert!(response.contains(&sent), "{response}");
+            assert_eq!(spans[0].status_message.as_deref(), failure, "{response}");
+        }
     }
 
     /// A request whose token names no principal gets 401 before any work.

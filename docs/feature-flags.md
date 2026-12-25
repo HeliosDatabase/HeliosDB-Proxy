@@ -24,7 +24,7 @@ All of the following are **off by default**. Enable them individually or via the
 |---------|------------------|-------------|
 | `pool-modes` | None | Connection pooling modes (Session/Transaction/Statement). Enabled by default. |
 | `ha-tr` | None | **Deprecated no-op.** Transaction Replay (in-session recovery, journal, `/api/replay`, `/api/shadow`) ships in the default build and is toggled by `tr_enabled` in `proxy.toml`. The feature name is kept so downstream mappings keep resolving. |
-| `query-cache` | `lru`, `zstd`, `lz4_flex` | L1 hot / L2 warm / L3 semantic query result caching. `zstd` and `lz4_flex` back the opt-in L2 payload compression (`[cache] l2_compression`). |
+| `query-cache` | `lru`, `zstd`, `lz4_flex` | L1 hot / L2 warm / L3 semantic query result caching. Implies `pool-modes`. `zstd` and `lz4_flex` back the opt-in L2 payload compression (`[cache] l2_compression`). |
 | `routing-hints` | None | SQL comment-based query routing hints. |
 | `lag-routing` | None | Replica lag-aware routing with read-your-writes consistency. |
 | `rate-limiting` | None | Token bucket, opt-in sliding window, and per-bucket concurrency limiting. |
@@ -39,8 +39,8 @@ All of the following are **off by default**. Enable them individually or via the
 | `schema-routing` | None | Schema, OLAP (`olap_min_rows`), `pgvector` operator (`<->`, `<#>`, `<=>`, `<+>`), and regex rule routing backed by catalog discovery and `/api/schema_routing*`. |
 | `distribcache` | `zstd`, `lz4_flex` | Opt-in peer L2 cache synchronization and invalidation mesh (`[cache] peer_mesh_enabled = true`, `peer_mesh_listen`, `peer_mesh_peers`). |
 | `anomaly-detection` | None | In-process anomaly heuristics: rate spikes, credential stuffing, SQL-injection patterns, novel query shapes. |
-| `edge-proxy` | `lru` | Edge / geo proxy mode: cache-first handling, last-write-wins TTL coherence, pull-on-miss + invalidation push. |
-| `oads` | None | Opt-in Open Agent-Data Standards (`OADS v0.1`, Phases A/B/C) hook seams, HTTP custom route seam, and built-in engines (`SpecTX`, `TrustTags`, `GhostBranch`, `SemCacheWire`, `ContractSQL`, `DataLease`, `CausalTrace`, `BudgetSQL`, `ShadowCut`, plus catalog/conformance helpers) across wire, HTTP, MCP, and HA. Off by default; zero new external crates; zero-cost idle fast path. |
+| `edge-proxy` | `lru` | Edge / geo proxy mode: cache-first handling, last-write-wins TTL coherence, pull-on-miss + invalidation push. Implies `pool-modes`. |
+| `oads` | None | Opt-in hooks for the Open Agent-Data Standards (`OADS v0.1`): HTTP custom routes and built-in engines (`SpecTX`, `TrustTags`, `GhostBranch`, `SemCacheWire`, `ContractSQL`, `DataLease`, `CausalTrace`, `BudgetSQL`, `ShadowCut`, plus catalog/conformance helpers) across wire, HTTP, MCP, and HA. Off by default, and off in a build that has it until `[oads] enabled = true`. The keys `emit_headers`, `strict_headers` and `enabled_standards` are accepted but have no effect yet; changing one logs a warning. |
 
 ### Topology Providers
 
@@ -49,37 +49,41 @@ All of the following are **off by default**. Enable them individually or via the
 | `postgres-topology` | No | PostgreSQL primary discovery via `pg_is_in_recovery()` polling. Used throughout `src/primary_tracker.rs`. |
 | `heliosdb-topology` | No *(in `all-features`)* | Native HeliosDB HTTP endpoint topology polling (`[topology] provider = "heliosdb"`, `/ready` with `/health` fallback) plus workspace `TopologyManager` push bridge. |
 
-Topology providers are independent of each other. Choose one based on your backend. If neither is enabled, the daemon uses static topology: the configured `role = "primary"` node that passes its health check (or `auto_promote` / `role = "multi_writer"` when configured). The prebuilt release binaries and the Docker image are built with `all-features,postgres-topology`, so they include `postgres`, `patroni`, and `heliosdb` topology providers.
+Topology providers are independent of each other. Choose one based on your backend. If neither is enabled, the daemon uses static topology: the configured `role = "primary"` node that passes its health check (or `auto_promote` / `role = "multi_writer"` when configured). The prebuilt release binaries and the container images are built with `all-features,postgres-topology,oads,observability` (since `3.5.0`), so they include the `postgres`, `patroni`, and `heliosdb` topology providers.
 
-### Always-Compiled Core Subsystems (`v3.3.x`)
+### Always-Compiled Core Subsystems
 
-Several major subsystems ship unconditionally in the core binary (gated at runtime by `proxy.toml`, not Cargo flags) — verified by `src/capabilities.rs`:
+Several major subsystems ship unconditionally in the core binary. They are switched on in `proxy.toml`, not by Cargo flags:
 
 - **Pooling & Verified Transaction Replay (`tr_mode`):** always compiled (`ha-tr` is a deprecated no-op).
 - **SCRAM-SHA-256 client auth (`[auth] mode = "scram"`) & `[[hba]]` rules:** always compiled (`src/auth_scram.rs`).
 - **1-Hop Sharding (`[sharding]`, `heliosdb-proxy shard`):** `hdb_slot_v1`, `pg_hash`, list, range, schema, tenant routing, `-M prepared` fan-out, and per-shard standby offload.
-- **Multi-Proxy Fleet & Switchover (`[fleet]`, `[switchover]`, `heliosdb-proxy cluster`):** HMAC-SHA256 peer coordination, quorum-fenced auto-promote, and switchover hold gates.
+- **Multi-Proxy Fleet & Switchover (`[fleet]`, `[switchover]`, `heliosdb-proxy cluster`):** HMAC-SHA256 peer coordination, an optional majority vote before `[auto_promote]` promotes a standby, and switchover hold gates. The vote does not yet remember for whom a proxy has voted, so two proxies can both win in one outage: keep an external HA manager for fencing.
 - **HTTP SQL (`/sql`) & Governed MCP (`[http_gateway]`, `[mcp]`, `[branch]`):** `@neondatabase/serverless`-compatible `POST /sql`, 13-tool MCP server, and PG/Nano branch sandboxes (`[mcp] tool_cache_enabled` uses `query-cache`).
 - **Upgrade Orchestrator (`/api/upgrade*`):** admin-driven 6-step logical/standby cutover controller (`src/upgrade_orchestrator/`; polls `pg_subscription.subenabled` and validates table row-count samples while the operator drives traffic — not a single-click turnkey upgrader).
-- **Opt-in wired helpers & deprecated APIs (`v3.5.0`):** `cursor_restore` (`CursorRestorer`, `[tr] restore_cursors = true`), `session_migrate` (`[fleet] session_migrate_enabled = true` + `ResumeToken` bundles over `POST /api/fleet/session_handoff`), and `failover_controller` (unified with `[auto_promote]` / `[fleet]` quorum fencing) are wired into the daemon behind default-off config flags with zero overhead when disabled. `pipeline` (`src/pipeline.rs`) is `#[deprecated]` and library-only, scheduled for removal in `4.0` (PG wire pipelining is handled directly by the extended-protocol `Flush`/`Sync` relay). `distribcache` (`DistributedCache`) is wired as opt-in `peer_mesh` under `[cache] peer_mesh_enabled = true`; `[ha]` is rejected at startup in favor of `[topology]` + opt-in `[auto_promote]`.
+- **Runtime with one worker thread per CPU (`[runtime] mode = "thread_per_core"`, since `3.5.0`):** opt-in; the default stays `work_stealing`. Read at startup only. `GET /runtime` shows the workers, their CPUs and their connections. See [Runtime](configuration.md#runtime-runtime).
+- **Cursors and temporary tables across a failover (`[tr] restore_cursors`, `restore_temp_tables`):** both off by default. For a `WITH HOLD` cursor, transaction replay runs the cursor's query again and skips the rows already fetched, so the query needs a stable result order. A temporary table is created again only if it never received rows.
+- **Session list for fleet peers (`[fleet] session_migrate_enabled`, experimental):** off by default. When a proxy is drained with `SIGUSR2`, it sends the identity of each session (user, database and node) to its `[fleet] peers`, which keep it for `session_migrate_token_ttl_secs`. Nothing is restored to a client that reconnects: no settings, no prepared statements, no transaction.
+- **Library modules the daemon does not use:** `failover_controller` and the `CursorRestore` type of `cursor_restore`, for embedded use, and `pipeline`, which is `#[deprecated]` and will be removed in `4.0` (the extended-protocol `Flush`/`Sync` relay handles PG-wire pipelining).
+
+`[ha]` is rejected at startup in favor of `[topology]` + opt-in `[auto_promote]`.
 
 ### Observability
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `observability` | No | Reserved **no-op**. Historically pulled `prometheus`/`opentelemetry` without wiring any code; those unused dependencies were removed (they carried the protobuf advisory). `/metrics` and `/metrics/prometheus` are always served by the admin API. |
+| `observability` | No | Request tracing for the HTTP `/sql`, GraphQL and MCP gateways: one OpenTelemetry span per request, exported as OTLP over HTTP with JSON, with W3C `traceparent`. PostgreSQL-wire statements are not traced. Adds no dependency. See [below](#observability----request-tracing-for-the-gateways). |
 
-> **Note:** `observability = []` compiles nothing extra and activates no exporter,
-> tracer, or metrics wiring; grep still finds zero `#[cfg(feature = "observability")]`
-> guards in `src/`. Prometheus-style metrics are served regardless of this flag by the
-> Admin HTTP API at `GET /metrics` and `GET /metrics/prometheus` (`src/admin.rs`).
-> Wiring a real observability stack is tracked as P-03 in the reliability backlog.
+> **Note:** the Prometheus metrics do not depend on this feature, except those about the export
+> itself. The Admin HTTP API always serves `GET /metrics` and `GET /metrics/prometheus`
+> (`src/admin.rs`), including the latency histograms for failover and the replay queue and, with
+> `[cache]` enabled, for cache single-flight waits.
 
 ### Bundle Features
 
 | Feature | Description |
 |---------|-------------|
-| `all-features` | Every proxy feature module plus `heliosdb-topology`. Does **not** include `postgres-topology` or `observability` — add `postgres-topology` explicitly for PostgreSQL/Patroni polling. |
+| `all-features` | Every proxy feature module plus `heliosdb-topology`. Does **not** include `postgres-topology`, `oads`, or `observability` — add them explicitly for PostgreSQL/Patroni polling, OADS hooks, and OTLP tracing. |
 | `msrv-features` | MSRV CI verification bundle (`Rust 1.86`). Same as `all-features` **minus `wasm-plugins` and `ldap-auth`** (both pull heavy optional deps -- `wasmtime` and `ldap3` -- that slow the MSRV compile). |
 
 `all-features` expands to: `pool-modes`, `ha-tr`, `heliosdb-topology`, `query-cache`, `routing-hints`, `lag-routing`, `rate-limiting`, `circuit-breaker`, `query-analytics`, `multi-tenancy`, `auth-proxy`, `ldap-auth`, `query-rewriting`, `wasm-plugins`, `graphql-gateway`, `schema-routing`, `distribcache`, `anomaly-detection`, `edge-proxy`.
@@ -108,7 +112,7 @@ Includes prepared statement tracking, connection reset sequences, lease manageme
 
 **Modules (always compiled since the post-1.7.0 change):** `src/transaction_journal.rs`,
 `src/failover_replay.rs`, `src/replay/`, `src/session_migrate.rs`, `src/cursor_restore.rs`,
-`src/upgrade_orchestrator.rs`, `src/shadow_execute/`.
+`src/upgrade_orchestrator/`, `src/shadow_execute/`.
 
 Transaction Replay is **on by default**; the `ha-tr` cargo feature gates nothing. The
 runtime switch is `tr_enabled` in `proxy.toml` (`--tr=false` on the CLI). Setting it to
@@ -124,18 +128,21 @@ against what the client already saw. See [transaction-replay.md](transaction-rep
 
 The operator tooling built on the same journal:
 
-1. A post-response journal of write SQL, bounded in memory and not persisted.
+1. A post-response journal of write SQL, bounded in memory. It survives a restart only with
+   `[journal] dir`. When the queue to that directory is full, records are dropped, counted and
+   logged.
 2. The operator-driven `POST /api/replay` endpoint — replay a time window of that journal
    against a target backend, for failover validation, staging hydration or forensics.
 3. `POST /api/shadow` — dual-execute a query against two backends and diff the results.
-4. The `FailoverController`/`PrimaryTracker`/`SwitchoverBuffer` library components for
-   embedded use.
+4. The `PrimaryTracker` and `SwitchoverBuffer` components, which the daemon itself uses, and
+   `FailoverController`, which is there for embedded use only.
 
-`session_migrate` and `cursor_restore` are library modules and are **not** on the recovery
-path. Protocol-level prepared statements are re-prepared on the replacement backend, but a
-session holding SQL `PREPARE`d statements, `WITH HOLD` cursors, temporary tables, `LISTEN`
+Protocol-level prepared statements are re-prepared on the replacement backend. A session
+holding SQL `PREPARE`d statements, `WITH HOLD` cursors, temporary tables, `LISTEN`
 registrations or session-level advisory locks is ended with `08006` at a failover instead
-of continuing without them.
+of continuing without them. `[tr] restore_cursors` and `[tr] restore_temp_tables` (off by
+default) change that for simple cursors and for temporary tables that never received rows.
+The `session_migrate` module is **not** on the recovery path.
 
 Recovery is transparent where it can be. Where it cannot be — an unknown `COMMIT` outcome,
 a response already partly delivered, a snapshot-pinned transaction — the client gets a
@@ -165,6 +172,8 @@ SELECT /*helios:route=standby*/ * FROM analytics_data;
 ```
 
 The hint parser extracts directives from SQL comments and overrides the default routing decision made by the load balancer. Requires `[routing_hints] enabled = true` in `proxy.toml`.
+
+**Limit with prepared statements:** a hint in a prepared statement counts in the request that parses the statement. When the statement is bound again later without a new `Parse`, the proxy does not look at the hint, except for the first statement of a request while reads are offloaded to standbys. Where every execution must follow the hint, send the statement with the simple protocol or parse it each time.
 
 ### `lag-routing` -- Lag-Aware Routing
 
@@ -258,9 +267,13 @@ Rule-based SQL transformation engine. Rules are evaluated in order and can:
 Sandboxed WebAssembly plugin runtime:
 
 - **Hooks the proxy calls:** `pre_query` (block, rewrite or answer from a plugin cache),
-  `route` (node, branch or block), `post_query` and `authenticate`, on simple queries
-  and on every `Parse` (and later `Bind`) of the extended protocol. A plugin declaring
-  any other hook, or missing a declared export, is refused at load.
+  `rewrite` (change the statement, after `pre_query`), `route` (node, branch or block) and
+  `post_query`, on simple queries and on every `Parse` (and later `Bind`) of the extended
+  protocol, and `authenticate` at login. A plugin declaring any other hook, or missing a
+  declared export, is refused at load.
+- **PostgreSQL-wire sessions only:** requests to the HTTP `/sql`, GraphQL and MCP gateways
+  reach the plugins only when the gateway's `backend_host` and `backend_port` are the
+  proxy's own `listen_address`. Otherwise startup logs a warning.
 - **Distribution:** bare `.wasm` modules (with `.sig`, `.yaml` / `.json` sidecars) or
   signed `.tar.gz` artefacts built with the `helios-plugin` CLI (`keygen`, `pack`,
   `sign`, `inspect`, `verify`, `install`, `list`, `new`); `[plugins] trust_root` and
@@ -343,6 +356,26 @@ security guarantee.
 
 Cache-first edge/geo mode: home-authoritative clock, last-write-wins TTL coherence, pull-on-miss with server-pushed (SSE) invalidation over a PG-wire data plane. Edges register with, subscribe to, and receive invalidation from the home proxy via the Admin API `/api/edge` routes (`/register`, `/subscribe`, `/invalidate`) and the `[edge]` `proxy.toml` section.
 
+### `observability` -- Request Tracing for the Gateways
+
+**Modules:** `src/observability/`
+
+Exports one span for each request to the HTTP `/sql`, GraphQL and MCP gateways, as OTLP over HTTP with JSON:
+
+```toml
+[observability]
+enabled = true
+otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+```
+
+- **Endpoint:** the full URL of the collector, including `/v1/traces`. Without it nothing is exported, and startup logs a warning.
+- **Scope:** gateway requests only. Statements that arrive over the PostgreSQL protocol are not traced, and no trace context is passed on to a backend.
+- **Trace context:** a W3C `traceparent` header on the request, or on `/sql` a `traceparent` in an SQL comment, makes the span a child of the caller's span, and the response carries a `traceparent` with the ids of the new span. `propagate_traceparent = false` switches both off.
+- **Sampling:** `sample_ratio` (default `1.0`) applies to requests without a trace context. For the others, the caller's sampled flag decides.
+- **Restart:** a change to the section takes effect after a restart, not on `SIGHUP`.
+
+[configuration.md](configuration.md) lists every key.
+
 ---
 
 ## Recommended Combinations
@@ -387,20 +420,19 @@ cargo build --release --features "pool-modes,ha-tr,postgres-topology,query-cache
 
 ### Full-Featured Proxy
 
-Every proxy module enabled. Add a topology provider explicitly (the bundle omits it).
+Every proxy module enabled, with the same features as the prebuilt release binaries and container images. `all-features` includes `heliosdb-topology` only, so `postgres-topology` is added for PostgreSQL and Patroni.
 
 ```bash
-cargo build --release --features "all-features,postgres-topology"
+cargo build --release --features "all-features,postgres-topology,oads,observability"
 ```
+
+Leave out `oads` or `observability` if you do not need them. In a build that has them, both stay off until they are configured.
 
 For the HeliosDB-Lite workspace build, swap the topology provider:
 
 ```bash
 cargo build --release --features "all-features,heliosdb-topology"
 ```
-
-> `observability` may be appended, but it is a no-op: it compiles nothing extra and
-> wires no code (see the Observability note). The `/metrics` endpoints work without it.
 
 ### MSRV Verification
 

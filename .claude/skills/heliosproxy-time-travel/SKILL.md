@@ -105,6 +105,18 @@ curl -s -X POST http://127.0.0.1:9090/api/replay \
   live in memory up to `max_committed_transactions` and
   `max_committed_bytes` and clear on restart. Set `[journal] dir` to
   persist CRC-checked segments across restarts.
+- **The window can have gaps** — the memory caps push out old
+  transactions, and when `[journal] writer_queue` is full or the disk
+  write fails, records are lost (`coverage.dropped_transactions` counts
+  them since the proxy started). `"mode": "committed_history"` refuses a
+  window that needs transactions which are no longer in memory, and names
+  the commit sequence to set `after_commit_seq` to. The default mode
+  (`time_window`) replays what is there and does not check. Compare the
+  target with the source before you rely on it.
+- **One target for every database** — the replay sends the statements of
+  all databases and users that the proxy served to the one
+  `target_database`, and without the `SET` statements of their sessions
+  (`SET search_path`, for example).
 - **503 on `/api/replay`** means `tr_enabled = false` in `proxy.toml`
   (not a missing Cargo feature).
 
@@ -113,4 +125,4 @@ curl -s -X POST http://127.0.0.1:9090/api/replay \
 - `heliosproxy-shadow-execute` — dual-execute + result diff (`POST /api/shadow`)
 - `heliosproxy-switchover` — failover & hold-gate behavior
 - `heliosproxy-config` — `[journal]` and `tr_enabled` configuration
-- Code: [`src/admin.rs`](../../src/admin.rs), [`src/replay_sql.rs`](../../src/replay_sql.rs), [`src/transaction_journal.rs`](../../src/transaction_journal.rs), [`src/journal_store.rs`](../../src/journal_store.rs)
+- Code: [`src/admin.rs`](../../../src/admin.rs), [`src/replay_sql.rs`](../../../src/replay_sql.rs), [`src/transaction_journal.rs`](../../../src/transaction_journal.rs), [`src/journal_store.rs`](../../../src/journal_store.rs)

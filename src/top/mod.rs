@@ -532,7 +532,7 @@ fn summarize_rpc_results(
             .first()
             .and_then(|(_, r)| r.as_ref().ok())
             .and_then(|v| v["config_sha256"].as_str())
-            .map(|s| format!(" (#{})", &s[..s.len().min(7)]))
+            .map(|s| format!(" (#{})", s.get(..7).unwrap_or(s)))
             .unwrap_or_default();
         (format!("✓ {label}{sha} [{ok_n}/{total}]"), false)
     } else {
@@ -598,4 +598,22 @@ pub fn frame_to_json(frame: &ClusterFrame) -> serde_json::Value {
             "message": a.message,
         })).collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod rpc_summary_tests {
+    use super::*;
+
+    #[test]
+    fn a_config_hash_is_shortened_between_characters() {
+        for (hash, shown) in [
+            ("0123456789", "(#0123456)"),
+            ("0123", "(#0123)"),
+            ("表表表", "(#表表表)"),
+        ] {
+            let answer = ("p1".to_string(), Ok(json!({ "config_sha256": hash })));
+            let (line, failed) = summarize_rpc_results("reload", &[answer]);
+            assert!(line.contains(shown) && !failed, "{line}");
+        }
+    }
 }

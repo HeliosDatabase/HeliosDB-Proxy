@@ -11,9 +11,10 @@ If your verb isn't here, start with [`heliosproxy-overview`](../heliosproxy-over
 |---|---|
 | install, build, `cargo install`, system requirements | `heliosproxy-install` |
 | start, run, daemon, `--config`, systemd, foreground | `heliosproxy-start` |
-| configure, `proxy.toml`, `[auth]`, `[cache]`, `[rate_limit]`, `[circuit_breaker]`, `[analytics]`, `[schema_routing]`, `[graphql_gateway]`, `[mcp]` | `heliosproxy-config` |
+| configure, `proxy.toml`, `[auth]`, `[cache]`, `[rate_limit]`, `[circuit_breaker]`, `[analytics]`, `[schema_routing]`, `[graphql_gateway]`, `[mcp]`, `[runtime]`, `[observability]`, `[oads]` | `heliosproxy-config` |
 | validate config offline, pre-flight, `heliosdb-proxy check` | `heliosproxy-config` |
 | reload config live (`SIGHUP`) | `heliosproxy-config` |
+| `thread_per_core`, worker threads, CPU pinning, `--runtime-mode` | `heliosproxy-start` |
 | stop, shutdown, drain, SIGTERM, SIGUSR2 handoff | `heliosproxy-shutdown` |
 
 ## Connectivity, Routing & Inspection
@@ -31,6 +32,7 @@ If your verb isn't here, start with [`heliosproxy-overview`](../heliosproxy-over
 | health, `/health`, `/health/ready`, `/health/live`, `/version`, `/capabilities` | `heliosproxy-health` |
 | metrics, Prometheus, `/metrics`, `/metrics/prometheus`, `/api/stats`, `/sessions`, `/pools` | `heliosproxy-health` |
 | rate limit, circuit breaker, slow queries, N+1 patterns, query intents | `heliosproxy-health` |
+| tracing, OpenTelemetry, OTLP, `traceparent`, `otlp_endpoint` | `heliosproxy-health` |
 
 ## Failure handling & Switchover
 
@@ -95,15 +97,16 @@ If your verb isn't here, start with [`heliosproxy-overview`](../heliosproxy-over
 |---|---|
 | `GET /health`, `/healthz`, `/health/ready`, `/readyz`, `/health/live`, `/livez` | `heliosproxy-health` |
 | `GET /version`, `/capabilities`, `/sessions`, `/pools`, `/api/stats` | `heliosproxy-health` |
+| `GET /runtime`, `/api/runtime` | `heliosproxy-health` |
 | `GET /metrics`, `/metrics/prometheus` (`?format=json`) | `heliosproxy-health` |
 | `GET /api/rate_limit`, `GET/POST /api/circuit`, `GET /api/analytics` (+`/slow`, `/patterns`, `/intents`) | `heliosproxy-health` |
 | `GET /api/cache/heatmap`, `GET /api/mcp/cache`, `POST /api/mcp/cache/clear` | `heliosproxy-health` |
 | `GET /topology`, `/nodes`, `/nodes/{addr}`, `/config` | `heliosproxy-topology` |
 | `POST /nodes/{addr}/{enable,disable}` | `heliosproxy-topology` |
 | `GET /api/schema_routing` (+`/tables`, `POST /analyze`, `POST /refresh`) | `heliosproxy-topology` |
-| `GET /api/sharding/{status,skew,advisor}`, `POST /api/sharding/{map,what_if}` | `heliosproxy-topology` |
-| `GET /api/fleet/status`, `POST /api/fleet/{promote_claim,invalidate}`, `POST /api/admin/{drain,undrain,reload}` | `heliosproxy-switchover` |
-| `POST /api/upgrade`, `GET /api/upgrade/{id}`, `POST /api/upgrade/{id}/{tick,cancel}` | `heliosproxy-switchover` |
+| `GET /api/sharding/{status,skew,advisor}`, `POST /api/sharding/{map,what_if}` | `heliosproxy-sharding` |
+| `GET /api/fleet/status`, `POST /api/fleet/{promote_claim,invalidate,session_handoff}`, `POST /api/admin/{drain,undrain,reload}` | `heliosproxy-switchover` |
+| `POST /api/upgrade/start`, `GET /api/upgrade`, `/api/upgrade/{id}`, `POST /api/upgrade/{id}/{tick,cancel}` | `heliosproxy-switchover` |
 | `GET /api/chaos`, `POST /api/chaos` | `heliosproxy-chaos` |
 | `GET /api/switchover`, `POST /api/switchover`, `GET /api/promotion` | `heliosproxy-switchover` |
 | `POST /api/replay` | `heliosproxy-time-travel` |

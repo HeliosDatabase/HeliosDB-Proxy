@@ -5,7 +5,8 @@ Usage: python3 tests/integration/shutdown_drain.py PROXY [--output evidence.json
 Uses a disposable loopback protocol fixture as the backend: no database, no
 Docker, no third-party packages. SQL is captured, not executed.
 
-Cases (each starts its own daemon and fixture):
+Cases (each starts its own daemon and fixture, once with work-stealing worker
+threads and once with [runtime] mode = "thread_per_core"):
   sigterm        an idle session and a session inside a transaction, then SIGTERM:
                  the listener closes and /readyz answers 503 "Proxy is draining";
                  the idle session gets FATAL 57P01 at once; the transaction's next
@@ -56,7 +57,7 @@ def get_json(admin, path):
 
 
 @contextlib.contextmanager
-def daemon(binary, drain_secs, extra=""):
+def daemon(command, drain_secs, extra=""):
     backend = wire.Backend()
     process = None
     try:
@@ -74,7 +75,7 @@ port = {backend.port}
 role = "primary"
 {extra}''')
             with (directory / "proxy.log").open("w+") as log:
-                process = subprocess.Popen([binary, "--config", str(config)],
+                process = subprocess.Popen([*command, "--config", str(config)],
                                            stdout=log, stderr=log)
                 deadline = time.monotonic() + 12
                 while True:
@@ -150,8 +151,8 @@ def wait_exit(process, within):
     return code, round(time.monotonic() - started, 2)
 
 
-def case_drain(binary, signum):
-    with daemon(binary, 20) as (process, port, admin, backend, log):
+def case_drain(command, signum):
+    with daemon(command, 20) as (process, port, admin, backend, log):
         idle = connect(port)
         served(idle, "SELECT 1", b"I")
         busy = None
@@ -190,8 +191,8 @@ def case_drain(binary, signum):
         return report
 
 
-def case_handoff(binary):
-    with daemon(binary, 20) as (process, port, admin, backend, log):
+def case_handoff(command):
+    with daemon(command, 20) as (process, port, admin, backend, log):
         idle = connect(port)
         served(idle, "SELECT 1", b"I")
         busy = connect(port)
@@ -221,13 +222,13 @@ def http_get_health(stream):
         data += chunk
 
 
-def case_gateway(binary):
+def case_gateway(command):
     gateway = wire.free_port()
     extra = f'''[http_gateway]
 enabled = true
 listen_address = "127.0.0.1:{gateway}"
 '''
-    with daemon(binary, 20, extra) as (process, port, admin, backend, log):
+    with daemon(command, 20, extra) as (process, port, admin, backend, log):
         deadline = time.monotonic() + 10
         while True:
             try:
@@ -238,7 +239,9 @@ listen_address = "127.0.0.1:{gateway}"
                 assert time.monotonic() < deadline, "the HTTP gateway never listened"
                 time.sleep(0.05)
         held = socket.create_connection(("127.0.0.1", gateway), timeout=7)
-        time.sleep(0.2)  # accepted, request not sent yet
+        # Accepted once one behind it is answered; its request is not sent yet.
+        with socket.create_connection(("127.0.0.1", gateway), timeout=7) as later:
+            assert http_get_health(later).startswith("HTTP/1.1 200")
         process.send_signal(signal.SIGTERM)
         refused_at = time.monotonic() + 5
         while True:
@@ -257,8 +260,8 @@ listen_address = "127.0.0.1:{gateway}"
                 "exit_seconds_after_request": seconds}
 
 
-def case_deadline(binary):
-    with daemon(binary, 1) as (process, port, admin, backend, log):
+def case_deadline(command):
+    with daemon(command, 1) as (process, port, admin, backend, log):
         busy = connect(port)
         served(busy, "BEGIN", b"T")
         process.send_signal(signal.SIGTERM)
@@ -273,8 +276,8 @@ def case_deadline(binary):
         return {"exit_code": code, "exit_seconds": seconds}
 
 
-def case_second_signal(binary):
-    with daemon(binary, 60) as (process, port, admin, backend, log):
+def case_second_signal(command):
+    with daemon(command, 60) as (process, port, admin, backend, log):
         busy = connect(port)
         served(busy, "BEGIN", b"T")
         process.send_signal(signal.SIGTERM)
@@ -298,20 +301,28 @@ def main():
     with open(args.binary, "rb") as binary_file:
         for chunk in iter(lambda: binary_file.read(1024 * 1024), b""):
             digest.update(chunk)
+    runtimes = {
+        "work_stealing": [],
+        "thread_per_core": ["--runtime-mode", "thread_per_core", "--runtime-workers", "2",
+                            "--runtime-pin-cores", "true"],
+    }
+    runs = [
+        ("sigterm", lambda command: case_drain(command, signal.SIGTERM)),
+        ("sigint", lambda command: case_drain(command, signal.SIGINT)),
+        ("deadline", case_deadline),
+        ("second_signal", case_second_signal),
+        ("handoff", case_handoff),
+        ("gateway", case_gateway),
+    ]
     cases, failed = [], False
-    for name, run in [
-        ("sigterm", lambda: case_drain(args.binary, signal.SIGTERM)),
-        ("sigint", lambda: case_drain(args.binary, signal.SIGINT)),
-        ("deadline", lambda: case_deadline(args.binary)),
-        ("second_signal", lambda: case_second_signal(args.binary)),
-        ("handoff", lambda: case_handoff(args.binary)),
-        ("gateway", lambda: case_gateway(args.binary)),
-    ]:
-        try:
-            cases.append({"case": name, "passed": True, **run()})
-        except Exception as error:  # noqa: BLE001 - every failure is reported
-            failed = True
-            cases.append({"case": name, "passed": False, "error": repr(error)})
+    for runtime, flags in runtimes.items():
+        for name, run in runs:
+            case = {"case": name, "runtime": runtime}
+            try:
+                cases.append({**case, "passed": True, **run([args.binary, *flags])})
+            except Exception as error:  # noqa: BLE001 - every failure is reported
+                failed = True
+                cases.append({**case, "passed": False, "error": repr(error)})
     report = {"binary": args.binary, "sha256": digest.hexdigest(),
               "version": subprocess.check_output([args.binary, "--version"], text=True).strip(),
               "scope": "real daemon and signals with a protocol fixture; SQL is not executed",

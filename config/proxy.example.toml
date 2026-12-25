@@ -27,7 +27,7 @@ listen_address = "${HELIOS_PROXY_LISTEN:-0.0.0.0:6432}"
 # env var AND set a token, e.g. HELIOS_PROXY_ADMIN=0.0.0.0:9090 + admin_token.
 admin_address = "${HELIOS_PROXY_ADMIN:-127.0.0.1:9090}"
 
-# Opt-in strict configuration (D-05): fail startup when an enabled subsystem was
+# Opt-in strict configuration: fail startup when an enabled subsystem was
 # not compiled in, or when an unknown top-level key is present.
 # strict_config = false
 
@@ -43,8 +43,9 @@ admin_address = "${HELIOS_PROXY_ADMIN:-127.0.0.1:9090}"
 #                  state; a never-delivered autocommit statement is re-run, else
 #                  ONE error (57P01 / 08007) and the transaction is aborted
 #   select      -> session + unknown-outcome reads re-executed transparently, but
-#                  only when every function they call is known side-effect-free
-#                  (built-in allowlist + tr_read_functions); anything else -> 08007
+#                  only when every function they call is listed in
+#                  tr_read_functions, built-in ones such as count included;
+#                  anything else -> 08007
 #   transaction -> select + uncommitted transactions replayed from BEGIN and the
 #                  in-flight statement re-executed. The replay is verified against
 #                  a digest of what the client already saw — divergence rolls back
@@ -57,7 +58,7 @@ admin_address = "${HELIOS_PROXY_ADMIN:-127.0.0.1:9090}"
 # config/proxy.full.toml for the full table.
 tr_enabled = false
 tr_mode = "session"   # none | session | select | transaction
-# tr_read_functions = []   # extra side-effect-free UDFs a `select`-mode re-execution may call
+# tr_read_functions = []   # side-effect-free functions a `select`-mode re-execution may call
 
 # Maximum time (seconds) to wait for a new primary during failover before
 # returning an error to the client.
@@ -75,7 +76,7 @@ write_timeout_secs = 30
 # function_call = "large-objects"
 
 # -----------------------------------------------------------------------------
-# Authoritative topology (H-01)
+# Authoritative topology
 # -----------------------------------------------------------------------------
 # `static` (default) = the daemon picks the first enabled node with
 # role = "primary" whose health check passes, as it always has. `postgres`
@@ -88,7 +89,7 @@ write_timeout_secs = 30
 # provider = "static"          # static | postgres
 # poll_interval_secs = 2       # >= 1
 # lease_timeout_secs = 10      # >= 1: authority expires this long after the
-#                              # last successful provider observation (H-02)
+#                              # last successful provider observation
 # user = "postgres"            # credentials for the provider's probe connections
 # password = "${HELIOS_PROXY_TOPOLOGY_PASSWORD}"   # optional
 # database = "postgres"
@@ -175,7 +176,7 @@ prepared_statement_mode = "track"
 
 # Multiplex session-level SET / RESET GUCs (including custom RLS GUCs such as
 # `SET app.tenant_id = '42'`) across pooled transaction/statement connections
-# via a 256-bit SHA-256 settings digest (0 extra RTTs on matching checkout).
+# via a 256-bit SHA-256 settings digest.
 # multiplex_session_settings = true
 # skip_clean_reset = false
 
@@ -234,7 +235,7 @@ success_threshold = 2
 # credential-less protocol probe.
 check_query = "SELECT 1"
 
-# Optional credentials for the daemon's health and WAL-lag probes (H-03/H-04).
+# Optional credentials for the daemon's health and WAL-lag probes.
 # user     = "postgres"
 # password = "${HELIOS_PROXY_HEALTH_PASSWORD}"
 # database = "postgres"
@@ -590,7 +591,7 @@ max_cacheable_response_bytes = 4194304
 # token = "${MCP_ETL_TOKEN}"     # unique, non-empty; never logged
 
 # -----------------------------------------------------------------------------
-# Multi-Proxy Fleet & Distributed Sharding (`PX-H01`, `PX-W09`)
+# Multi-Proxy Fleet & Distributed Sharding
 # -----------------------------------------------------------------------------
 # [fleet]
 # enabled           = false

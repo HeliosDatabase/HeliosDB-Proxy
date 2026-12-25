@@ -1,25 +1,26 @@
 //! Statement hooks on the extended protocol.
 //!
-//! A simple `Query` passes the pre-query and route plugin hooks, the
-//! `[query_rewrite]` rules and the `[multi_tenancy]` row filter on its way to
-//! a backend. The same statement sent as `Parse`/`Bind`/`Execute`, which is
-//! how most drivers send every statement, passes them here:
+//! A simple `Query` passes the pre-query, rewrite and route plugin hooks,
+//! the `[query_rewrite]` rules and the `[multi_tenancy]` row filter on its
+//! way to a backend. The same statement sent as `Parse`/`Bind`/`Execute`,
+//! which is how most drivers send every statement, passes them here:
 //!
-//! - every `Parse` runs the pre-query plugin hook, the route plugin hook,
-//!   the rewrite rules and the tenant row filter on its SQL, in the simple
+//! - every `Parse` runs the pre-query, rewrite and route plugin hooks, the
+//!   rewrite rules and the tenant row filter on its SQL, in the simple
 //!   path's order, before the proxy records anything of it. A rewrite
 //!   replaces the SQL of the `Parse` the proxy registers and forwards, so
 //!   routing, the caches, Transaction Replay and a later re-prepare all see
 //!   the statement that runs; a refusal refuses the cycle
 //!   ([`StmtGate::Refuse`]).
 //! - a `Bind` that executes a statement Parsed in an earlier cycle runs the
-//!   two plugin hooks again, on the client's text of that statement (not the
+//!   plugin hooks again, on the client's text of that statement (not the
 //!   text the rewrite rules or the row filter registered), for their refusal:
 //!   a plugin that counts or limits executions sees each one, not only the
-//!   `Parse` of a prepared statement. A pre-query plugin that now rewrites
-//!   the statement differently than at its `Parse` refuses the execution
-//!   with `0A000` (the statement must be prepared again): what runs on the
-//!   backend is the earlier rewrite, and running it would ignore the plugin.
+//!   `Parse` of a prepared statement. When the pre-query and rewrite hooks
+//!   together now leave another text than at the `Parse`, the execution is
+//!   refused with `0A000` (the statement must be prepared again): what runs
+//!   on the backend is the earlier rewrite, and running it would ignore the
+//!   plugins.
 //! - a statement whose text is not valid UTF-8 (a client encoding such as
 //!   LATIN1) cannot be read by any of these hooks: while one of them is
 //!   active it is refused with `22021`, on both protocols, instead of passing
@@ -96,10 +97,10 @@ pub(super) enum StmtGate {
 #[cfg(feature = "wasm-plugins")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StmtTexts {
-    /// The client's statement text: what the pre-query hook reads.
+    /// The client's statement text: what the first plugin hook reads.
     client: Box<str>,
-    /// The text the pre-query plugin rewrote it to, when it did: what the
-    /// route hook reads. `None`: the client's text.
+    /// The text the pre-query and rewrite plugins left, when they changed
+    /// it: what the route hook reads. `None`: the client's text.
     after_plugin: Option<Box<str>>,
 }
 
@@ -111,6 +112,18 @@ impl StmtTexts {
             after_plugin: after_plugin.map(String::into_boxed_str),
         }
     }
+}
+
+/// The session's unnamed statement as the plugin hooks can read it.
+#[cfg(feature = "wasm-plugins")]
+#[derive(Debug)]
+enum UnnamedTexts {
+    /// None Parsed, or destroyed since.
+    Absent,
+    /// Its text is not UTF-8.
+    Unreadable,
+    /// What the hooks saw at its `Parse`.
+    Read(StmtTexts),
 }
 
 /// The texts an execution of a prepared statement is checked on.
@@ -141,22 +154,22 @@ impl<'a> ExecTexts<'a> {
 struct ParseVerdict {
     gate: StmtGate,
     route: RouteOverride,
-    /// The pre-query plugin's rewrite of the client's text, if any.
+    /// The plugins' rewrite of the client's text, if any.
     #[cfg(feature = "wasm-plugins")]
     plugin_rewrite: Option<String>,
-    /// The pre-query plugin's cached result for the statement, if any.
+    /// A plugin's cached result for the statement, if any.
     #[cfg(feature = "wasm-plugins")]
     cached: Option<Vec<u8>>,
 }
 
-/// What the two plugin hooks decided for a `Parse`'s statement.
+/// What the plugin hooks decided for a `Parse`'s statement.
 #[cfg(feature = "wasm-plugins")]
 struct PluginVerdict {
-    /// The pre-query plugin's rewrite.
+    /// The text the pre-query and rewrite plugins left, when they changed it.
     rewritten: Option<String>,
     /// The route plugin's override.
     route: RouteOverride,
-    /// The pre-query plugin's cached result.
+    /// A plugin's cached result.
     cached: Option<Vec<u8>>,
 }
 
@@ -278,7 +291,7 @@ impl CycleRoute {
 #[cfg(feature = "wasm-plugins")]
 type OriginalStmtEntry = (Box<str>, StmtTexts);
 
-/// The session's hook state between the messages of an extended cycle.
+/// The OADS part of [`ExtHooks`].
 #[cfg(feature = "oads")]
 #[derive(Default)]
 struct OadsExtState {
@@ -292,23 +305,24 @@ struct OadsExtState {
     unnamed_sql: Option<String>,
 }
 
+/// The session's hook state between the messages of an extended cycle.
 pub(super) struct ExtHooks {
     /// The route plugin's answer for the first `Parse` of the open cycle,
     /// which the cycle is routed by (`pending_route_sql`).
     pub(super) route: RouteOverride,
     /// The open cycle Parsed the unnamed statement: its hooks ran then.
     parsed_unnamed: bool,
-    /// The texts of the unnamed statement as last Parsed, for a `Bind` of it
-    /// in a later cycle (also when a plugin is loaded only after the Parse).
+    /// The unnamed statement as last Parsed, for a `Bind` of it in a later
+    /// cycle (also when a plugin is loaded only after the Parse).
     #[cfg(feature = "wasm-plugins")]
-    unnamed: Option<StmtTexts>,
+    unnamed: UnnamedTexts,
     /// Named statements whose registered text is not the client's: the
     /// registered text, and what the plugin hooks saw at the `Parse`.
     #[cfg(feature = "wasm-plugins")]
     originals: HashMap<String, OriginalStmtEntry>,
     /// Undo snapshot for `unnamed` while `tr.tx_aborted` is active (`PX-F10`).
     #[cfg(feature = "wasm-plugins")]
-    unnamed_undo: Option<Option<StmtTexts>>,
+    unnamed_undo: Option<UnnamedTexts>,
     /// Undo log for `originals` writes while `tr.tx_aborted` is active (`PX-F10`).
     #[cfg(feature = "wasm-plugins")]
     originals_undo: Vec<(String, Option<OriginalStmtEntry>)>,
@@ -329,7 +343,7 @@ impl ExtHooks {
             route: RouteOverride::None,
             parsed_unnamed: false,
             #[cfg(feature = "wasm-plugins")]
-            unnamed: None,
+            unnamed: UnnamedTexts::Absent,
             #[cfg(feature = "wasm-plugins")]
             originals: HashMap::new(),
             #[cfg(feature = "wasm-plugins")]
@@ -452,7 +466,7 @@ impl ExtHooks {
     pub(super) fn clear_unnamed(&mut self) {
         #[cfg(feature = "wasm-plugins")]
         {
-            self.unnamed = None;
+            self.unnamed = UnnamedTexts::Absent;
         }
         #[cfg(feature = "oads")]
         if let Some(oads) = self.oads.as_mut() {
@@ -506,7 +520,14 @@ impl ExtHooks {
                     return StmtGate::Pass;
                 };
                 let Ok(sql) = std::str::from_utf8(text) else {
-                    return ProxyServer::unreadable_statement(state);
+                    let gate = ProxyServer::unreadable_statement(state);
+                    // Forwarded while no hook is active: a plugin loaded
+                    // later cannot read it at its Bind either.
+                    #[cfg(feature = "wasm-plugins")]
+                    if name.is_empty() && matches!(gate, StmtGate::Pass) {
+                        self.keep_unnamed(UnnamedTexts::Unreadable, record_aborted_undo);
+                    }
+                    return gate;
                 };
                 let mut verdict = ProxyServer::gate_parse(sql, session, state).await;
                 #[cfg(any(
@@ -581,9 +602,12 @@ impl ExtHooks {
                         }
                         None if self.parsed_unnamed => return StmtGate::Pass,
                         None => match &self.unnamed {
-                            Some(texts) => ExecTexts::of(texts),
+                            UnnamedTexts::Read(texts) => ExecTexts::of(texts),
+                            UnnamedTexts::Unreadable => {
+                                return ProxyServer::unreadable_statement(state);
+                            }
                             // Nothing Parsed: the backend answers the Bind.
-                            None => return StmtGate::Pass,
+                            UnnamedTexts::Absent => return StmtGate::Pass,
                         },
                     };
                     match ProxyServer::gate_execution(&texts, session, state) {
@@ -666,10 +690,8 @@ impl ExtHooks {
         state: &ServerState,
     ) {
         if name.is_empty() {
-            if record_aborted_undo && self.unnamed_undo.is_none() {
-                self.unnamed_undo = Some(self.unnamed.clone());
-            }
-            self.unnamed = Some(StmtTexts::new(sql, verdict.plugin_rewrite.clone()));
+            let texts = StmtTexts::new(sql, verdict.plugin_rewrite.clone());
+            self.keep_unnamed(UnnamedTexts::Read(texts), record_aborted_undo);
             return;
         }
         let name = String::from_utf8_lossy(name);
@@ -704,6 +726,16 @@ impl ExtHooks {
             }
         }
     }
+
+    /// `texts` are the unnamed statement's from here on.
+    #[cfg(feature = "wasm-plugins")]
+    fn keep_unnamed(&mut self, texts: UnnamedTexts, record_aborted_undo: bool) {
+        let previous = std::mem::replace(&mut self.unnamed, texts);
+        if record_aborted_undo && self.unnamed_undo.is_none() {
+            self.unnamed_undo = Some(previous);
+        }
+    }
+
     #[cfg(feature = "oads")]
     #[inline(never)]
     async fn run_oads_parse(
@@ -919,8 +951,8 @@ impl ProxyServer {
         on
     }
 
-    /// Whether a plugin or OADS hook that decides per execution (pre-query, route)
-    /// is loaded now.
+    /// Whether a plugin or OADS hook that decides per execution (pre-query,
+    /// rewrite, route) is loaded now.
     #[cfg(any(
         feature = "wasm-plugins",
         feature = "multi-tenancy",
@@ -929,10 +961,12 @@ impl ProxyServer {
     ))]
     fn execution_hooks_on(state: &ServerState) -> bool {
         #[cfg(feature = "wasm-plugins")]
-        if let Some(pm) = state.plugin_manager.as_ref() {
-            if pm.has_hook(HookType::PreQuery) || pm.has_hook(HookType::Route) {
-                return true;
-            }
+        if state
+            .plugin_manager
+            .as_ref()
+            .is_some_and(|pm| pm.has_execution_hook())
+        {
+            return true;
         }
         #[cfg(feature = "oads")]
         if state.oads_active()
@@ -948,9 +982,10 @@ impl ProxyServer {
         false
     }
 
-    /// Whether a hook that reads statement text is active now: a pre-query
-    /// or route plugin, the query rewrite rules, the tenant row filter. A
-    /// statement none of them can read (not UTF-8) is refused while one is.
+    /// Whether a hook that reads statement text is active now: a pre-query,
+    /// rewrite or route plugin, the query rewrite rules, the tenant row
+    /// filter. A statement none of them can read (not UTF-8) is refused while
+    /// one is.
     #[cfg(any(
         feature = "wasm-plugins",
         feature = "multi-tenancy",
@@ -1017,9 +1052,9 @@ impl ProxyServer {
     }
 
     /// The hooks of a statement entering through a `Parse`, in the simple
-    /// path's order: pre-query plugin, route plugin, rewrite rules, tenant
-    /// row filter. Also returns the route plugin's override and the
-    /// pre-query plugin's rewrite.
+    /// path's order: pre-query, rewrite and route plugins, rewrite rules,
+    /// tenant row filter. Also returns the route plugin's override and the
+    /// plugins' rewrite.
     async fn gate_parse(
         sql: &str,
         session: &Arc<ClientSession>,
@@ -1116,9 +1151,10 @@ impl ProxyServer {
         }
     }
 
-    /// The two plugin hooks on a `Parse`'s SQL: the pre-query hook (its
-    /// rewrite or cached result is returned, its Block refuses), then the
-    /// route hook on the statement the first one left.
+    /// The plugin hooks on a `Parse`'s SQL: the pre-query hook, then the
+    /// rewrite hook on the statement the first one left (their rewrite or
+    /// cached result is returned, a Block refuses), then the route hook on
+    /// the statement both left.
     #[cfg(feature = "wasm-plugins")]
     fn gate_plugins(
         sql: &str,
@@ -1174,12 +1210,12 @@ impl ProxyServer {
         })
     }
 
-    /// The two plugin hooks on a prepared statement a `Bind` executes again,
-    /// each on the text it read at the `Parse`: a Block refuses; a pre-query
-    /// rewrite other than the one the statement was prepared with refuses
-    /// with `0A000` (the backend holds the earlier one). Returns the route
-    /// plugin's answer, which routes the cycle with its other statements',
-    /// and the pre-query plugin's cached result for this execution.
+    /// The plugin hooks on a prepared statement a `Bind` executes again: a
+    /// Block refuses; so does, with `0A000`, a text left by the pre-query and
+    /// rewrite hooks other than the one the statement was prepared with (the
+    /// backend holds the earlier one). Returns the route plugin's answer,
+    /// which routes the cycle with its other statements', and a plugin's
+    /// cached result for this execution.
     #[cfg(feature = "wasm-plugins")]
     fn gate_execution(
         texts: &ExecTexts<'_>,
@@ -1189,42 +1225,38 @@ impl ProxyServer {
         let mut route = RouteOverride::None;
         let mut cached = None;
         if let Some(pm) = state.plugin_manager.as_ref() {
-            let mut active_sql: std::borrow::Cow<'_, str> =
-                std::borrow::Cow::Borrowed(texts.client);
+            let mut rewritten: Option<String> = None;
             if pm.has_hook(HookType::PreQuery) {
                 match pm.execute_pre_query(&Self::build_query_context(
-                    &active_sql,
+                    texts.client,
                     session,
                     Some(state),
                 )) {
                     PreQueryResult::Block(reason) => {
                         return Err(Self::plugin_refusal("plugin", &reason))
                     }
-                    PreQueryResult::Rewrite(sql) => {
-                        if !pm.has_hook(HookType::Rewrite) && sql != texts.after_plugin {
-                            return Err(Self::plugin_rewrite_changed());
-                        }
-                        active_sql = std::borrow::Cow::Owned(sql);
-                    }
+                    PreQueryResult::Rewrite(sql) => rewritten = Some(sql),
                     PreQueryResult::Cached(bytes) => cached = Some(bytes),
-                    _ => {}
+                    PreQueryResult::Continue => {}
                 }
             }
             if cached.is_none() && pm.has_hook(HookType::Rewrite) {
                 match pm.execute_rewrite(&Self::build_query_context(
-                    &active_sql,
+                    rewritten.as_deref().unwrap_or(texts.client),
                     session,
                     Some(state),
                 )) {
                     PreQueryResult::Block(reason) => {
                         return Err(Self::plugin_refusal("rewrite plugin", &reason))
                     }
-                    PreQueryResult::Rewrite(sql) if sql != texts.after_plugin => {
-                        return Err(Self::plugin_rewrite_changed())
-                    }
+                    PreQueryResult::Rewrite(sql) => rewritten = Some(sql),
                     PreQueryResult::Cached(bytes) => cached = Some(bytes),
-                    _ => {}
+                    PreQueryResult::Continue => {}
                 }
+            }
+            // Only the text both hooks leave is the statement's.
+            if rewritten.is_some_and(|sql| sql != texts.after_plugin) {
+                return Err(Self::plugin_rewrite_changed());
             }
             if pm.has_hook(HookType::Route) {
                 let ctx = Self::build_query_context(texts.after_plugin, session, Some(state));
@@ -1343,7 +1375,7 @@ impl ProxyServer {
     #[cfg(feature = "wasm-plugins")]
     fn plugin_rewrite_changed() -> StmtGate {
         tracing::info!(
-            "a pre-query plugin rewrites a prepared statement differently than at its Parse; \
+            "a plugin rewrites a prepared statement differently than at its Parse; \
              execution refused"
         );
         StmtGate::Refuse {
@@ -1534,11 +1566,11 @@ mod ext_hooks_unit_tests {
         hooks.remember_texts(b"s1", "SELECT 2", &aborted_verdict, true, &server.state);
         hooks.remember_texts(b"s2", "SELECT 3", &aborted_verdict, true, &server.state);
 
-        assert_eq!(hooks.unnamed.as_ref().unwrap().client.as_ref(), "SELECT 99");
+        assert!(matches!(&hooks.unnamed, UnnamedTexts::Read(t) if &*t.client == "SELECT 99"));
         assert!(hooks.originals.contains_key("s2"));
 
         hooks.rollback_aborted();
-        assert_eq!(hooks.unnamed.as_ref().unwrap().client.as_ref(), "SELECT 0");
+        assert!(matches!(&hooks.unnamed, UnnamedTexts::Read(t) if &*t.client == "SELECT 0"));
         assert_eq!(
             hooks.originals.get("s1").unwrap().1.client.as_ref(),
             "SELECT 1"

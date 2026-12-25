@@ -66,6 +66,18 @@ fn daemon_cache_config_carries_semantic_keys_and_table_ttls() {
     assert_eq!(exclusions.names(), ["payroll", "secret"]);
 }
 
+/// `[limits] latency_buckets_ms` also sets the buckets of the cache's
+/// single-flight wait histogram.
+#[test]
+fn single_flight_waits_use_the_configured_latency_buckets() {
+    let mut config = test_config();
+    config.cache.enabled = true;
+    config.limits.latency_buckets_ms = vec![0.1, 5.0];
+    let server = ProxyServer::new(config).unwrap();
+    let qc = server.state.query_cache.as_ref().expect("cache enabled");
+    assert_eq!(qc.single_flight_wait_snapshot().bounds_us, [100, 5_000]);
+}
+
 /// The startup probe runs only when the semantic tier may contact its
 /// endpoint (threshold below 1.0), and reports the endpoint's state.
 #[tokio::test]
@@ -2057,7 +2069,8 @@ mod gateway_writes {
     const FAIL: &str = "/* fail */";
 
     /// A PG-wire backend for the gateways' pooled clients: every connection
-    /// gets `AuthenticationOk` + `ReadyForQuery`, then each simple query a
+    /// gets `AuthenticationOk` + `ReadyForQuery`, then each simple query, or
+    /// `Parse` to `Sync` batch of the extended protocol, a
     /// one-row result (a `SELECT`), an `ErrorResponse` (a text holding
     /// [`FAIL`]) or a command tag (anything else). The texts it ran are
     /// recorded.
@@ -2084,6 +2097,7 @@ mod gateway_writes {
                 if sock.write_all(&hello).await.is_err() {
                     return;
                 }
+                let mut parsed = String::new();
                 loop {
                     let mut head = [0u8; 5];
                     if sock.read_exact(&mut head).await.is_err() {
@@ -2094,10 +2108,17 @@ mod gateway_writes {
                     if sock.read_exact(&mut body).await.is_err() {
                         return;
                     }
-                    if head[0] != b'Q' {
-                        return;
-                    }
-                    let sql = String::from_utf8_lossy(&body[..n.saturating_sub(1)]).into_owned();
+                    let sql = match head[0] {
+                        b'Q' => String::from_utf8_lossy(&body[..n.saturating_sub(1)]).into_owned(),
+                        b'P' => {
+                            let text = body.split(|&b| b == 0).nth(1).unwrap_or_default();
+                            parsed = String::from_utf8_lossy(text).into_owned();
+                            continue;
+                        }
+                        b'B' | b'D' | b'E' => continue,
+                        b'S' => std::mem::take(&mut parsed),
+                        _ => return,
+                    };
                     let verb = sql
                         .split_whitespace()
                         .next()

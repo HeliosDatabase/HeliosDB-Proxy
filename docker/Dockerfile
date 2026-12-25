@@ -4,7 +4,8 @@
 # =============================================================================
 # Stage 1: Build
 # =============================================================================
-FROM rust:latest AS builder
+# The Debian release of the runtime stage: a newer one would link against a newer glibc.
+FROM rust:1-bookworm AS builder
 
 WORKDIR /build
 
@@ -21,9 +22,9 @@ RUN apt-get update && apt-get install -y \
 # Copy source code
 COPY . .
 
-# Build release binary with all features + postgres topology provider
+# Build release binary with all features + postgres topology, OADS, and observability
 RUN cargo build --release \
-    --features "all-features,postgres-topology" \
+    --features "all-features,postgres-topology,oads,observability" \
     -p heliosdb-proxy
 
 # =============================================================================
@@ -31,12 +32,12 @@ RUN cargo build --release \
 # =============================================================================
 FROM debian:bookworm-slim
 
-ARG VERSION=3.4.0
+ARG VERSION=3.5.0
 ARG REVISION=unknown
 ARG CREATED=unknown
 
 LABEL org.opencontainers.image.title="HeliosProxy" \
-      org.opencontainers.image.description="Apache-2.0 Rust PostgreSQL wire proxy: failover-safe Transaction Replay, 0-RTT RLS pooling, causal LSN reads, 1-hop 16,384-slot sharding, catalog-verified cache, WASM plugins, and HTTP/GraphQL/MCP gateways." \
+      org.opencontainers.image.description="Apache-2.0 Rust PostgreSQL wire proxy: failover-safe Transaction Replay, RLS-aware pooling, causal LSN reads, 1-hop 16,384-slot sharding, catalog-verified cache, WASM plugins, and HTTP/GraphQL/MCP gateways." \
       org.opencontainers.image.source="https://github.com/HeliosDatabase/HeliosDB-Proxy" \
       org.opencontainers.image.url="https://www.heliosdb.com/heliosproxy.html" \
       org.opencontainers.image.documentation="https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/docs" \
@@ -44,7 +45,8 @@ LABEL org.opencontainers.image.title="HeliosProxy" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
-      org.opencontainers.image.created="${CREATED}"
+      org.opencontainers.image.created="${CREATED}" \
+      io.modelcontextprotocol.server.name="io.github.HeliosDatabase/heliosdb-proxy"
 
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y \

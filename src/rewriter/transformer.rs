@@ -3,6 +3,7 @@
 //! Applies transformations to SQL queries.
 
 use super::rules::Transformation;
+use crate::sql_lex::{Piece, Pieces};
 use regex::Regex;
 
 /// Transformation engine
@@ -43,9 +44,8 @@ impl TransformationEngine {
 
             Transformation::AddLimit(limit) => self.add_limit(query, *limit),
 
-            Transformation::AddWhereClause(condition) => self.add_where_clause(query, condition),
-
-            Transformation::AppendWhereAnd(condition) => self.append_where_and(query, condition),
+            Transformation::AddWhereClause(condition)
+            | Transformation::AppendWhereAnd(condition) => self.add_condition(query, condition),
 
             Transformation::ReplaceTable { from, to } => self.replace_table(query, from, to),
 
@@ -82,6 +82,14 @@ impl TransformationEngine {
         }
     }
 
+    /// The text a clause is added to (`query` without final semicolons and the
+    /// space around it), and that text in ASCII upper case: every byte offset
+    /// found in one is valid in the other, whatever characters it holds.
+    fn trimmed_and_upper(query: &str) -> (&str, String) {
+        let trimmed = query.trim_end_matches(';').trim();
+        (trimmed, trimmed.to_ascii_uppercase())
+    }
+
     /// Add index hint to query
     fn add_index_hint(
         &self,
@@ -91,7 +99,7 @@ impl TransformationEngine {
     ) -> Result<String, TransformError> {
         // PostgreSQL style: /*+ IndexScan(table index) */
         // Insert after SELECT keyword
-        let upper = query.to_uppercase();
+        let upper = query.to_ascii_uppercase();
 
         if let Some(pos) = upper.find("SELECT") {
             let insert_pos = pos + 6;
@@ -139,15 +147,12 @@ impl TransformationEngine {
 
     /// Add LIMIT clause
     fn add_limit(&self, query: &str, limit: u32) -> Result<String, TransformError> {
-        let upper = query.to_uppercase();
+        let (trimmed, upper) = Self::trimmed_and_upper(query);
 
         // Don't add if LIMIT already exists
         if upper.contains(" LIMIT ") {
             return Ok(query.to_string());
         }
-
-        // Remove trailing semicolon if present
-        let trimmed = query.trim_end_matches(';').trim();
 
         // Add LIMIT before potential FOR UPDATE/SHARE clause
         if upper.contains(" FOR ") {
@@ -159,60 +164,34 @@ impl TransformationEngine {
         }
     }
 
-    /// Add WHERE clause
-    fn add_where_clause(&self, query: &str, condition: &str) -> Result<String, TransformError> {
-        let upper = query.to_uppercase();
-
-        // Remove trailing semicolon
-        let trimmed = query.trim_end_matches(';').trim();
-
-        if upper.contains(" WHERE ") {
-            // Add to existing WHERE with AND
-            self.append_where_and(trimmed, condition)
-        } else {
-            // Find position to insert WHERE (before GROUP BY, ORDER BY, LIMIT, etc.)
-            let insert_keywords = [" GROUP BY", " ORDER BY", " LIMIT ", " OFFSET ", " FOR "];
-            let mut insert_pos = trimmed.len();
-
-            for keyword in &insert_keywords {
-                if let Some(pos) = upper.find(keyword) {
-                    if pos < insert_pos {
-                        insert_pos = pos;
-                    }
-                }
-            }
-
-            let (before, after) = trimmed.split_at(insert_pos);
-            Ok(format!("{} WHERE {}{};", before, condition, after))
+    /// Restrict the rows a statement reads or changes by `condition`, besides
+    /// what it asks for itself.
+    fn add_condition(&self, query: &str, condition: &str) -> Result<String, TransformError> {
+        let (sql, _) = Self::trimmed_and_upper(query);
+        let places = Place::all(sql);
+        if places.is_empty() {
+            return Ok(query.to_string());
         }
-    }
-
-    /// Append to existing WHERE clause with AND
-    fn append_where_and(&self, query: &str, condition: &str) -> Result<String, TransformError> {
-        let upper = query.to_uppercase();
-        let trimmed = query.trim_end_matches(';').trim();
-
-        if let Some(where_pos) = upper.find(" WHERE ") {
-            // Find end of WHERE clause
-            let after_where = &upper[where_pos + 7..];
-            let end_keywords = [" GROUP BY", " ORDER BY", " LIMIT ", " OFFSET ", " FOR "];
-
-            let mut end_pos = trimmed.len();
-            for keyword in &end_keywords {
-                if let Some(pos) = after_where.find(keyword) {
-                    let abs_pos = where_pos + 7 + pos;
-                    if abs_pos < end_pos {
-                        end_pos = abs_pos;
-                    }
+        let (mut out, mut from) = (String::with_capacity(sql.len() + condition.len()), 0);
+        for place in places {
+            let (at, added) = match place {
+                // `a OR b` binds weaker than the AND: without its parentheses
+                // only the last alternative would be restricted.
+                Place::Condition(start, end) => {
+                    out.push_str(&sql[from..start]);
+                    from = end;
+                    let own = sql[start..end].trim_start();
+                    (end, format!(" ({own}) AND ({condition})"))
                 }
-            }
-
-            let (before, after) = trimmed.split_at(end_pos);
-            Ok(format!("{} AND ({}){}; ", before, condition, after))
-        } else {
-            // No WHERE, add new WHERE clause
-            self.add_where_clause(trimmed, condition)
+                Place::Missing(at) => (at, format!(" WHERE {condition}")),
+            };
+            out.push_str(&sql[from..at]);
+            out.push_str(&added);
+            from = at;
         }
+        out.push_str(&sql[from..]);
+        out.push(';');
+        Ok(out)
     }
 
     /// Replace table name
@@ -231,8 +210,7 @@ impl TransformationEngine {
         column: &str,
         descending: bool,
     ) -> Result<String, TransformError> {
-        let upper = query.to_uppercase();
-        let trimmed = query.trim_end_matches(';').trim();
+        let (trimmed, upper) = Self::trimmed_and_upper(query);
 
         // Don't add if ORDER BY already exists
         if upper.contains(" ORDER BY ") {
@@ -272,6 +250,124 @@ pub trait CustomTransform: Send + Sync {
     /// Transform the query
     fn transform(&self, query: &str) -> Result<String, TransformError>;
 }
+
+/// Where a condition belongs in a statement.
+enum Place {
+    /// Around the condition that stands in this byte range.
+    Condition(usize, usize),
+    /// No WHERE stands there: the offset where one goes.
+    Missing(usize),
+}
+
+impl Place {
+    /// The places of `sql`, by its own clauses: not those of a sub-select, nor
+    /// words in a literal or a comment. Of a set operation the last SELECT
+    /// counts. An upsert has one for the rows it changes, besides that of its
+    /// SELECT; an INSERT that reads and changes no rows has none.
+    fn all(sql: &str) -> Vec<Self> {
+        let mut places = Vec::new();
+        // Behind WHERE; behind what it holds; behind the last token.
+        let (mut start, mut stop, mut end) = (None, None, 0);
+        // The word before, and the end of what stands before that.
+        let mut last = ("", 0);
+        let (mut inserts, mut values, mut selects) = (false, false, false);
+        let (mut reads, mut updates, mut depth) = (false, false, 0usize);
+        let place = |start: Option<usize>, stop: Option<usize>, end| match start {
+            Some(start) => Self::Condition(start, stop.unwrap_or(end)),
+            None => Self::Missing(stop.unwrap_or(end)),
+        };
+        for (at, piece) in Pieces::new(sql) {
+            let (text, word) = match piece {
+                Piece::Space(_) | Piece::Comment(_) => continue,
+                Piece::Text(text) => (text, text),
+                Piece::Ident(text)
+                | Piece::Str(text)
+                | Piece::Number(text)
+                | Piece::Dollar(text, _) => (text, ""),
+                // Backends may read the rest differently: its clauses are
+                // looked for as plain text.
+                Piece::Rest(rest) => {
+                    let upper = rest.to_ascii_uppercase();
+                    let upserts = upper.contains(" DO UPDATE ");
+                    reads |= upserts || upper.contains(" FROM ");
+                    values &= !upserts;
+                    let mut from = 0;
+                    if let (None, None, Some(found)) = (start, stop, upper.find(" WHERE ")) {
+                        from = found + " WHERE ".len();
+                        start = Some(at + from);
+                    }
+                    let clauses = [
+                        " GROUP BY",
+                        " ORDER BY",
+                        " LIMIT ",
+                        " OFFSET ",
+                        " FOR ",
+                        " RETURNING ",
+                    ];
+                    let next = clauses.iter().filter_map(|c| upper[from..].find(c)).min();
+                    stop = stop.or(next.map(|found| at + from + found));
+                    end = sql.len();
+                    break;
+                }
+            };
+            let after = |first: &str| last.0.eq_ignore_ascii_case(first);
+            // `t.limit` and `AS limit` name a column.
+            let named = last.0 == "." || (after("AS") && !word.eq_ignore_ascii_case("SELECT"));
+            let is = |other: &str| !named && word.eq_ignore_ascii_case(other);
+            reads |= is("FROM");
+            match text {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                _ if depth > 0 => {}
+                _ if is("INSERT") => inserts = true,
+                _ if is("VALUES") => values |= inserts && !selects,
+                _ if is("SELECT") => {
+                    selects = true;
+                    (start, stop) = (None, None);
+                }
+                _ if inserts && is("UPDATE") && after("DO") => {
+                    if reads && !values {
+                        places.push(place(start, stop, end));
+                    }
+                    updates = true;
+                    (start, stop) = (None, None);
+                }
+                _ if stop.is_some() => {}
+                _ if is("WHERE") => start = Some(at + text.len()),
+                _ => {
+                    if (is("BY") && (after("GROUP") || after("ORDER")))
+                        || (is("CONFLICT") && after("ON"))
+                    {
+                        stop = Some(last.1);
+                    } else if NEXT_CLAUSE.iter().any(|clause| is(clause)) {
+                        stop = Some(end);
+                    }
+                }
+            }
+            last = (word, end);
+            end = at + text.len();
+        }
+        if updates || !inserts || (reads && !values) {
+            places.push(place(start, stop, end));
+        }
+        places
+    }
+}
+
+/// What can follow a statement's WHERE, besides GROUP BY, ORDER BY and ON
+/// CONFLICT.
+const NEXT_CLAUSE: [&str; 10] = [
+    "HAVING",
+    "WINDOW",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "LIMIT",
+    "OFFSET",
+    "FETCH",
+    "FOR",
+    "RETURNING",
+];
 
 /// Transform error
 #[derive(Debug, Clone)]
@@ -321,20 +417,143 @@ mod tests {
         assert!(!result2.contains("LIMIT 100"));
     }
 
+    /// A condition is added to the statement's own WHERE, where one stands or
+    /// belongs, and restricts every alternative the statement has.
     #[test]
-    fn test_add_where() {
+    fn a_condition_restricts_the_whole_statement() {
         let engine = TransformationEngine::new();
+        for (sql, expected) in [
+            ("SELECT * FROM t", "SELECT * FROM t WHERE <c>;"),
+            (
+                "SELECT * FROM t WHERE id = 1;",
+                "SELECT * FROM t WHERE (id = 1) AND (<c>);",
+            ),
+            (
+                "SELECT * FROM t WHERE a = 1 OR b = 2 ORDER BY a",
+                "SELECT * FROM t WHERE (a = 1 OR b = 2) AND (<c>) ORDER BY a;",
+            ),
+            (
+                "select *\nfrom t\nwhere a = 1\norder by a",
+                "select *\nfrom t\nwhere (a = 1) AND (<c>)\norder by a;",
+            ),
+            (
+                "SELECT a, count(*) FROM t\nGROUP BY a HAVING count(*) > 1",
+                "SELECT a, count(*) FROM t WHERE <c>\nGROUP BY a HAVING count(*) > 1;",
+            ),
+            // Not the WHERE of a sub-select, a literal or a comment.
+            (
+                "SELECT * FROM (SELECT * FROM t WHERE a = 1) s WHERE b = 2 LIMIT 3",
+                "SELECT * FROM (SELECT * FROM t WHERE a = 1) s WHERE (b = 2) AND (<c>) LIMIT 3;",
+            ),
+            (
+                "SELECT * FROM t JOIN (SELECT 1 WHERE true) s ON true",
+                "SELECT * FROM t JOIN (SELECT 1 WHERE true) s ON true WHERE <c>;",
+            ),
+            (
+                "SELECT ' WHERE ' FROM t /* WHERE */ WHERE a = ' ORDER BY ' -- all",
+                "SELECT ' WHERE ' FROM t /* WHERE */ WHERE (a = ' ORDER BY ') AND (<c>) -- all;",
+            ),
+            (
+                "SELECT 1 FROM a WHERE x = 1 UNION SELECT 1 FROM t WHERE y = 2 OR z = 3",
+                "SELECT 1 FROM a WHERE x = 1 UNION SELECT 1 FROM t WHERE (y = 2 OR z = 3) AND (<c>);",
+            ),
+            (
+                "DECLARE c CURSOR FOR SELECT * FROM t WHERE a = 1 FOR UPDATE",
+                "DECLARE c CURSOR FOR SELECT * FROM t WHERE (a = 1) AND (<c>) FOR UPDATE;",
+            ),
+            (
+                "UPDATE t SET a = 1 RETURNING a",
+                "UPDATE t SET a = 1 WHERE <c> RETURNING a;",
+            ),
+            // A column of a clause's name.
+            (
+                "SELECT p.limit, a AS limit FROM p WHERE p.offset > 5 AND b = 1",
+                "SELECT p.limit, a AS limit FROM p WHERE (p.offset > 5 AND b = 1) AND (<c>);",
+            ),
+            // The rows an upsert changes.
+            (
+                "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1 RETURNING a",
+                "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1 WHERE <c> RETURNING a;",
+            ),
+            (
+                "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1 WHERE t.b OR t.c",
+                "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1 WHERE (t.b OR t.c) AND (<c>);",
+            ),
+            (
+                "INSERT INTO t SELECT * FROM b WHERE x ON CONFLICT (id) DO UPDATE SET a = 1",
+                "INSERT INTO t SELECT * FROM b WHERE (x) AND (<c>) ON CONFLICT (id) DO UPDATE SET a = 1 WHERE <c>;",
+            ),
+            (
+                "INSERT INTO t VALUES (extract(year FROM now())) ON CONFLICT DO NOTHING",
+                "INSERT INTO t VALUES (extract(year FROM now())) ON CONFLICT DO NOTHING",
+            ),
+            // The backend refuses it rather than read every row.
+            (
+                "INSERT INTO a (SELECT * FROM b)",
+                "INSERT INTO a (SELECT * FROM b) WHERE <c>;",
+            ),
+            (
+                "DELETE FROM t WHERE a = 1 RETURNING a",
+                "DELETE FROM t WHERE (a = 1) AND (<c>) RETURNING a;",
+            ),
+            (
+                "INSERT INTO t SELECT * FROM u ON CONFLICT (a) DO UPDATE SET b = 1 WHERE t.b = 2",
+                "INSERT INTO t SELECT * FROM u WHERE <c> ON CONFLICT (a) DO UPDATE SET b = 1 WHERE (t.b = 2) AND (<c>);",
+            ),
+            // No row is read.
+            (
+                "INSERT INTO t VALUES (1) RETURNING a",
+                "INSERT INTO t VALUES (1) RETURNING a",
+            ),
+            // Text backends read differently.
+            (
+                "SELECT * FROM t WHERE a = E'\\'' OR b = 2 ORDER BY a",
+                "SELECT * FROM t WHERE (a = E'\\'' OR b = 2) AND (<c>) ORDER BY a;",
+            ),
+        ] {
+            for rule in [
+                Transformation::AddWhereClause("<c>".into()),
+                Transformation::AppendWhereAnd("<c>".into()),
+            ] {
+                assert_eq!(engine.apply(sql, &rule).unwrap(), expected);
+            }
+        }
+    }
 
-        let result = engine
-            .add_where_clause("SELECT * FROM users", "active = true")
-            .unwrap();
-        assert!(result.contains("WHERE active = true"));
-
-        // Should add AND to existing WHERE
-        let result2 = engine
-            .add_where_clause("SELECT * FROM users WHERE id = 1", "active = true")
-            .unwrap();
-        assert!(result2.contains("AND (active = true)"));
+    /// A clause goes where it belongs whatever stands before it: characters
+    /// whose upper case has another length, or space around the statement.
+    #[test]
+    fn clauses_are_placed_by_the_offsets_of_the_statement() {
+        let engine = TransformationEngine::new();
+        let steps = [
+            Transformation::AddLimit(5),
+            Transformation::AddWhereClause("a = 1".to_string()),
+            Transformation::AppendWhereAnd("a = 1".to_string()),
+            Transformation::AddOrderBy {
+                column: "a".to_string(),
+                descending: false,
+            },
+            Transformation::AddIndexHint {
+                table: "t".to_string(),
+                index: "i".to_string(),
+            },
+        ];
+        for sql in [
+            "/* # */ SELECT '#' FROM t FOR UPDATE",
+            "SELECT # FROM t WHERE # = 2 FOR UPDATE;",
+        ] {
+            for step in &steps {
+                let plain = engine.apply(sql, step).unwrap();
+                for wide in ["é", "ŉ", "ﬁ", "ı", "表", "🦀"] {
+                    let got = engine.apply(&sql.replace('#', wide), step).unwrap();
+                    assert_eq!(got, plain.replace('#', wide), "{step:?}");
+                }
+            }
+        }
+        assert_eq!(
+            engine.add_limit("   SELECT 1 FOR UPDATE", 5).unwrap(),
+            "SELECT 1 LIMIT 5 FOR UPDATE;"
+        );
     }
 
     #[test]

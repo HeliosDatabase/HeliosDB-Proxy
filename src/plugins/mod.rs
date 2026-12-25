@@ -361,6 +361,8 @@ pub enum RouteResult {
 #[derive(Default)]
 struct HookTable {
     by_hook: HashMap<HookType, Arc<[Arc<LoadedPlugin>]>>,
+    /// See [`PluginManager::has_execution_hook`].
+    on_execution: bool,
 }
 
 /// The last load attempt of one plugin file.
@@ -650,11 +652,15 @@ impl PluginManager {
                 by_hook.entry(*hook).or_default().push(Arc::clone(plugin));
             }
         }
+        let on_execution = [HookType::PreQuery, HookType::Rewrite, HookType::Route]
+            .iter()
+            .any(|hook| by_hook.contains_key(hook));
         self.hooks.store(Arc::new(HookTable {
             by_hook: by_hook
                 .into_iter()
                 .map(|(hook, list)| (hook, Arc::from(list)))
                 .collect(),
+            on_execution,
         }));
         self.runtime
             .retain_modules(plugins.iter().map(|p| p.wasm_sha256()));
@@ -1068,6 +1074,13 @@ impl PluginManager {
             .is_some_and(|plugins| !plugins.is_empty())
     }
 
+    /// Whether any loaded plugin decides on each execution of a statement:
+    /// one with a `pre_query`, `rewrite` or `route` hook. A single read of
+    /// the published table, for the check at every `Bind`.
+    pub(crate) fn has_execution_hook(&self) -> bool {
+        self.hooks.load().on_execution
+    }
+
     /// Execute query-rewrite hooks (`HookType::Rewrite`), chaining any
     /// returned SQL rewrites across registered plugins in dispatch order.
     pub fn execute_rewrite(&self, ctx: &QueryContext) -> PreQueryResult {
@@ -1372,10 +1385,13 @@ mod tests {
         let pm = manager(dir.path(), |_| {});
         assert_eq!(pm.rescan(true).loaded, ["rw-one"]);
         assert!(pm.has_hook(HookType::Rewrite));
+        assert!(pm.has_execution_hook());
         match pm.execute_rewrite(&ctx()) {
             PreQueryResult::Rewrite(sql) => assert_eq!(sql, "SELECT 2"),
             other => panic!("expected Rewrite, got {other:?}"),
         }
+        pm.unload_plugin("rw-one").unwrap();
+        assert!(!pm.has_execution_hook());
     }
 
     #[test]

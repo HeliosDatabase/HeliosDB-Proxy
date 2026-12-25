@@ -12,18 +12,18 @@ gateway, the GraphQL gateway and the MCP agent gateway.
 | PG-wire | `listen_address` (default `:5432`) | `[limits]`, `[rate_limit]`, `[circuit_breaker]`, `[multi_tenancy]`, `[query_rewrite]`, TR | Session holds backend connections (session/txn/statement pooling); H-05 admission applies |
 | HTTP SQL (`POST /sql`) | `[http_gateway] listen_address` | gateway config + `[limits] gateway_pool_max_idle` + the shared gateway policy (`[rate_limit]`, `[query_rewrite]`, `[circuit_breaker]`) | Per-request checkout from its own idle pool (H-06); session-neutral statements return the connection |
 | GraphQL | `[graphql_gateway] listen_address` | gateway config + same pool rule | Engine checks out per generated query, releases when the generated SQL is session-neutral |
-| MCP | `[mcp] listen_address` | gateway config (+ optional agent contract) + same pool rule | Per-tool-call checkout; read-only mode re-asserts `default_transaction_read_only` on every checkout and retains those connections |
+| MCP | `[mcp] listen_address` | gateway config (+ optional agent contract) + same pool rule | Per-tool-call checkout; a read-only call runs in a `BEGIN READ ONLY` ... `ROLLBACK` of the proxy |
 
 ## Contract
 
 - **Transaction scope.** One gateway request is one autocommit unit unless its SQL
   contains explicit transaction control. A connection is returned to a gateway pool only
-  when `gateway_pool::statement_is_session_neutral` accepts the SQL (no `BEGIN/START/
-  COMMIT/ROLLBACK/SET/RESET/DISCARD/DECLARE/LISTEN/PREPARE`, no `CREATE TEMP*`, no
-  interior `;`). Everything else is discarded, so a request can never inherit another
+  when `gateway_pool::statement_is_session_neutral` accepts the SQL (one plain read or
+  write that calls only listed built-in functions) and the server reported an idle
+  session after it. Everything else is discarded, so a request can never inherit another
   request's transaction or session state.
-- **Pools are per gateway.** HTTP, MCP and GraphQL each own a pool; a connection that
-  carries one gateway's session policy (MCP read-only GUC) is never handed to another.
+- **Pools are per gateway.** HTTP, MCP and GraphQL each own a pool; a connection of one
+  gateway is never handed to another.
   Retention is bounded by `gateway_pool_max_idle` per identity; a dead idle client is
   detected on checkout and dropped.
 - **Auth / tenant identity.** PG-wire identity comes from the startup packet and `[auth]`;

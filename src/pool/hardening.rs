@@ -478,13 +478,16 @@ pub struct HardeningStats {
     pub stale_cleaned: u64,
 }
 
-/// Truncate SQL for logging
+/// Truncate SQL for logging, to at most `max_len` bytes of whole characters
 fn truncate_sql(sql: &str, max_len: usize) -> String {
     if sql.len() <= max_len {
-        sql.to_string()
-    } else {
-        format!("{}...", &sql[..max_len])
+        return sql.to_string();
     }
+    let mut end = max_len;
+    while !sql.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &sql[..end])
 }
 
 #[cfg(test)]
@@ -523,6 +526,19 @@ mod tests {
         let leaked = detector.check_for_leaks();
         assert_eq!(leaked.len(), 1);
         assert_eq!(leaked[0], client1);
+    }
+
+    #[test]
+    fn a_long_statement_is_cut_between_characters() {
+        assert_eq!(truncate_sql("SELECT 1", 6), "SELECT...");
+        for (text, _) in crate::protocol::multibyte_twins("SELECT 1") {
+            for max_len in 0..text.len() {
+                let cut = truncate_sql(&text, max_len);
+                let kept = cut.strip_suffix("...").unwrap();
+                assert!(text.starts_with(kept) && kept.len() <= max_len, "{cut}");
+                assert!(max_len - kept.len() < 4, "{cut}");
+            }
+        }
     }
 
     #[test]

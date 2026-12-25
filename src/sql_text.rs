@@ -1806,10 +1806,10 @@ mod read_relations {
             return false;
         };
         let before = text[..open_paren].trim_end();
-        let start = before
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |idx| idx + 1);
-        let fn_word = &before[start..];
+        let fn_word = before
+            .rsplit(|c: char| c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or(before);
         EXPRESSION_FROM_CALLS
             .iter()
             .any(|kw| fn_word.eq_ignore_ascii_case(kw))
@@ -2249,6 +2249,21 @@ mod read_relations {
                 ["app.orders_v", "local_cte", "\"Mixed\"", "active_users_srf",]
             );
             assert!(!got.unresolvable);
+        }
+
+        #[test]
+        fn a_multibyte_call_name_is_read_like_an_ascii_one() {
+            let inside = |sql: &str| {
+                let from = sql.find("FROM a");
+                from.map(|at| is_expression_from(sql, at))
+            };
+            let base = "SELECT extract(year FROM a) FROM t";
+            assert_eq!(inside(base), Some(true));
+            for (text, twin) in crate::protocol::multibyte_twins(base) {
+                assert_eq!(inside(&text), inside(&twin), "{text}");
+            }
+            let got = read_spellings("SELECT calculé(SELECT max(x) FROM t)");
+            assert_eq!(got.spellings, ["t"]);
         }
 
         #[test]
@@ -3156,6 +3171,27 @@ pub(crate) fn unicode_escaped_identifier(sql: &[u8]) -> bool {
 #[cfg(all(test, any(feature = "query-cache", feature = "edge-proxy")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clock_literal_is_a_word_of_a_string() {
+        for sql in [
+            "select 'now'",
+            "select timestamp 'today 12:00'",
+            "select $$Tomorrow$$::date",
+            "select 'now()'::text, 'x'",
+        ] {
+            assert!(has_clock_literal(sql.as_bytes()), "{sql}");
+        }
+        for sql in [
+            "select now()",
+            "select now() where a = 'x'",
+            "select 'known'",
+            "select 'nowhere' where id = $1",
+            "select id from today where id = $1",
+        ] {
+            assert!(!has_clock_literal(sql.as_bytes()), "{sql}");
+        }
+    }
     use crate::sql_lex::*;
     use std::collections::hash_map::DefaultHasher;
 
@@ -4977,6 +5013,39 @@ const VOLATILE_FUNCTION_PATTERNS: &[&str] = &[
     "'tomorrow'",
     "'yesterday'",
 ];
+
+/// Whether the statement `sql` may hold a date or time literal that names a
+/// moment, such as `'now'` or `timestamp 'today 12:00'`: PostgreSQL replaces it
+/// by its value when it parses the statement, not when it runs it.
+pub(crate) fn has_clock_literal(sql: &[u8]) -> bool {
+    static WORDS: once_cell::sync::Lazy<Option<aho_corasick::AhoCorasick>> =
+        once_cell::sync::Lazy::new(|| {
+            aho_corasick::AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(["now", "today", "tomorrow", "yesterday"])
+                .ok()
+        });
+    // A literal needs a quote; `$1` opens none.
+    let quote = |at: usize| sql[at] == b'\'' || !sql.get(at + 1).is_some_and(u8::is_ascii_digit);
+    if !memchr::memchr2_iter(b'\'', b'$', sql).any(quote) {
+        return false;
+    }
+    let Some(words) = WORDS.as_ref() else {
+        return true;
+    };
+    let letter = |at: usize| {
+        sql.get(at)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || !b.is_ascii())
+    };
+    words.find_iter(sql).any(|word| {
+        if (word.start() > 0 && letter(word.start() - 1)) || letter(word.end()) {
+            return false;
+        }
+        // `now()` is a call, which runs each time, unless it is in a literal.
+        sql.get(word.end()) != Some(&b'(')
+            || memchr::memchr_iter(b'\'', &sql[..word.start()]).count() % 2 == 1
+    })
+}
 
 /// Row-locking clauses: a locking read must reach the primary and is never
 /// served from a cache.

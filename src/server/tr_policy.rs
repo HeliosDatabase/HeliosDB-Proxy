@@ -463,27 +463,106 @@ pub(super) struct Observation {
     pub(super) bytes: usize,
     pub(super) cap: usize,
     pub(super) overflow: bool,
+    /// Whether the transaction the observed results belong to is open.
+    pub(super) in_transaction: bool,
 }
 
 impl Observation {
+    /// The observation of a request sent inside a transaction.
     pub(super) fn new(cap: usize) -> Self {
         Self {
             hasher: std::collections::hash_map::DefaultHasher::new(),
             bytes: 0,
             cap,
             overflow: false,
+            in_transaction: true,
         }
     }
 
-    /// Frames that carry what the client sees of a result. Notices, parameter
-    /// status and notifications are asynchronous and excluded; ReadyForQuery is
-    /// the recorder's own bookkeeping.
+    /// The observation of a request sent outside a transaction, which may
+    /// open one: many drivers send `BEGIN` and the first statement together.
+    /// What follows the completion of `BEGIN` belongs to the transaction.
+    pub(super) fn from_begin(cap: usize) -> Self {
+        Self {
+            in_transaction: false,
+            ..Self::new(cap)
+        }
+    }
+
+    fn records(session: &super::ClientSession) -> bool {
+        use crate::config::TrMode;
+        matches!(session.tr_mode, TrMode::Select | TrMode::Transaction)
+    }
+
+    fn of_request(session: &super::ClientSession, cap: usize) -> Self {
+        if session
+            .in_transaction
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            Self::new(cap)
+        } else {
+            Self::from_begin(cap)
+        }
+    }
+
+    /// The observation of the response that ends `session`'s request, going on
+    /// from what [`Self::note_early`] saw of it. `None` unless the session's
+    /// `tr_mode` records transactions.
+    pub(super) fn of_response(session: &super::ClientSession, cap: usize) -> Option<Self> {
+        Self::records(session)
+            .then(|| Self::take_early(session).unwrap_or_else(|| Self::of_request(session, cap)))
+    }
+
+    /// Note whole frames the client is shown before its request ends: the
+    /// output of a Flush. A replay sends the cycle at once and compares all of
+    /// its results.
+    pub(super) fn note_early(session: &super::ClientSession, cap: usize, frames: &[u8]) {
+        if !Self::records(session) {
+            return;
+        }
+        let mut early = session
+            .early_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut rest = frames;
+        while let Some(&[tag, a, b, c, d]) = rest.first_chunk::<5>() {
+            let (frame, next) = rest.split_at(1 + u32::from_be_bytes([a, b, c, d]) as usize);
+            if Self::observes(tag) {
+                early
+                    .get_or_insert_with(|| Self::of_request(session, cap))
+                    .note(frame);
+            }
+            rest = next;
+        }
+    }
+
+    /// Take what [`Self::note_early`] has seen of the open request.
+    pub(super) fn take_early(session: &super::ClientSession) -> Option<Self> {
+        session
+            .early_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Frames that carry what the client sees of a result, the rows of a
+    /// `COPY ... TO STDOUT` (`d`) included. Notices, parameter status and
+    /// notifications are asynchronous and excluded; ReadyForQuery is the
+    /// recorder's own bookkeeping.
     pub(super) fn observes(mtype: u8) -> bool {
-        matches!(mtype, b'T' | b'D' | b'C' | b'I')
+        matches!(mtype, b'T' | b'D' | b'C' | b'I' | b'd')
     }
 
     pub(super) fn note(&mut self, frame: &[u8]) {
-        if self.overflow || !Self::observes(frame[0]) {
+        if !self.in_transaction {
+            self.in_transaction = frame[0] == b'C'
+                && frame.get(5..).is_some_and(|tag| {
+                    ["BEGIN", "START"]
+                        .iter()
+                        .any(|word| crate::protocol::leads_with_keyword(tag, word))
+                });
+        }
+        if self.overflow || !self.in_transaction || !Self::observes(frame[0]) {
             return;
         }
         if self.bytes.saturating_add(frame.len()) > self.cap {
@@ -496,7 +575,8 @@ impl Observation {
     }
 
     /// `None` when the response exceeded the budget (unverifiable); otherwise a
-    /// non-zero digest (zero is reserved for "none recorded").
+    /// non-zero digest (zero is reserved for "none recorded"). Only meaningful
+    /// once `in_transaction` is set.
     pub(super) fn finish(&self) -> Option<u64> {
         use std::hash::Hasher as _;
         (!self.overflow).then(|| self.hasher.finish().max(1))

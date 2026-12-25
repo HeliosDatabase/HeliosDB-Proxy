@@ -658,6 +658,23 @@ impl ShardMap {
         self.current.store(Arc::new(next));
     }
 
+    /// Why shards and tables pushed at runtime cannot be served, by the rules
+    /// of the `[sharding]` section (`None`: not part of the update).
+    pub fn check_update(
+        &self,
+        shards: Option<&[ShardGroupConfig]>,
+        tables: Option<&[ShardedTableConfig]>,
+    ) -> Result<(), String> {
+        let section = ShardingConfig {
+            enabled: shards.is_some(),
+            default_function: self.default_fn,
+            shards: shards.unwrap_or_default().to_vec(),
+            tables: tables.unwrap_or_default().to_vec(),
+            ..Default::default()
+        };
+        section.validate().map_err(|e| e.to_string())
+    }
+
     /// Publish a new shard ownership map (`POST /api/sharding/map` or database move follower `S4`).
     pub fn apply_update(
         &self,

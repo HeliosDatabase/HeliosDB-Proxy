@@ -24,7 +24,7 @@ MCP JSON-RPC (`127.0.0.1:9092`) gateways.
 
 | Surface | Notes |
 |---|---|
-| `psql`, `pgx`, `asyncpg`, `tokio-postgres`, JDBC | Standard PG wire (`5432` default); prepared statements and session `SET` GUCs work in Transaction mode out of the box |
+| `psql`, `pgx`, `asyncpg`, `tokio-postgres`, JDBC | Standard PG wire (`5432` default). In Transaction mode prepared statements work by default; session `SET` GUCs need `[pool_mode] multiplex_session_settings = true` |
 | `EXPLAIN (HELIOS) <sql>` | In-proxy SQL diagnostic (`FORMAT TEXT` or `FORMAT JSON`), answered directly on PG wire without touching a backend |
 | `POST /api/route/explain` | Admin HTTP dry-run route, cache, cost, and tenant-isolation explainer |
 | `POST /api/sql` | Admin HTTP SQL execution returning `{query_type, routed_to, node_role, result}` |
@@ -84,9 +84,9 @@ When `[lag_routing] enabled = true` and `causal_lsn = true` (default):
 
 ### Recipe 5: Transaction pooling with prepared statements and RLS GUCs
 
-Unlike PgBouncer's historical Transaction-mode restrictions, HeliosProxy defaults to:
-- `[pool_mode] prepared_statement_mode = "track"` in Transaction/Statement modes (tracks both protocol-level named `Parse` and SQL `PREPARE`, transparently re-preparing on any pooled backend connection that lacks the statement), and
-- `[pool_mode] multiplex_session_settings = true` (tracks session-level `SET`/`RESET`, including custom RLS settings like `SET app.tenant_id = '42'`, matching pooled backends by 256-bit SHA-256 digest with zero extra RTTs on hit).
+Two `[pool_mode]` settings matter here:
+- `prepared_statement_mode = "track"`, the default in Transaction/Statement modes (tracks both protocol-level named `Parse` and SQL `PREPARE`, transparently re-preparing on any pooled backend connection that lacks the statement), and
+- `multiplex_session_settings = true`, off by default (tracks session-level `SET`/`RESET`, including custom RLS settings like `SET app.tenant_id = '42'`, matching pooled backends by 256-bit SHA-256 digest).
 
 ```bash
 psql "host=127.0.0.1 port=5432 user=app dbname=app_db sslmode=require" \
@@ -105,6 +105,7 @@ curl -s -X POST http://127.0.0.1:9090/api/sql \
 
 - **`FATAL: TLS required for proxy authentication`** — `[auth] require_tls = true` is active (default for `jwt`/`oauth`/`api_key`/`ldap`); connect with `sslmode=require` (or `verify-full`).
 - **A transaction stays on one connection** — once `BEGIN` runs, all statements inside that transaction execute on the connection chosen at transaction start; place routing hints before or outside explicit transactions.
+- **A routing hint in a prepared statement counts only for the request that parses it** — when the statement is executed again without a `Parse`, `route`, `node`, `consistency`, `max_lag`, `min_lsn` and `branch` are not looked at. Send the statement unprepared to choose the node of every execution.
 - **`POST /api/sql` is an administrative endpoint** — protect non-loopback admin ports with `admin_token` and use PG wire or `[http_gateway]` for application traffic.
 
 ## See also
@@ -112,4 +113,4 @@ curl -s -X POST http://127.0.0.1:9090/api/sql \
 - `heliosproxy-topology` — inspect `/topology`, `/nodes`, and `/api/schema_routing`
 - `heliosproxy-health` — verify `/health/ready`, `/capabilities`, and `/api/stats`
 - `heliosproxy-config` — `[tls]`, `[auth]`, `[pool_mode]`, `[routing_hints]`, `[lag_routing]`
-- Code: [`src/server/explain_helios.rs`](../../src/server/explain_helios.rs), [`src/server/mod.rs`](../../src/server/mod.rs)
+- Code: [`src/server/explain_helios.rs`](../../../src/server/explain_helios.rs), [`src/server/mod.rs`](../../../src/server/mod.rs)

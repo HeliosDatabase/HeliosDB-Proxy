@@ -666,6 +666,20 @@ impl QueryCache {
     /// clock the daemon shares with every other path that writes (the
     /// gateways) or caches (the MCP tool cache).
     pub fn with_generations(config: CacheConfig, generations: Arc<TableGenerations>) -> Self {
+        Self::with_latency_buckets(
+            config,
+            generations,
+            &crate::metrics_hist::default_latency_buckets_ms(),
+        )
+    }
+
+    /// [`Self::with_generations`], with histograms that have the buckets
+    /// `bounds_ms` (`[limits] latency_buckets_ms`).
+    pub(crate) fn with_latency_buckets(
+        config: CacheConfig,
+        generations: Arc<TableGenerations>,
+        bounds_ms: &[f64],
+    ) -> Self {
         let l2_cache = if config.l2.enabled {
             Some(Arc::new(L2WarmCache::new(config.l2.clone())))
         } else {
@@ -679,7 +693,7 @@ impl QueryCache {
         };
 
         let invalidator = Arc::new(InvalidationManager::new(config.invalidation.clone()));
-        let metrics = Arc::new(CacheMetrics::new());
+        let metrics = Arc::new(CacheMetrics::with_latency_buckets(bounds_ms));
 
         // Purges run on the connection that acknowledged a write; dropping a
         // table's key set there (10^5-10^6 keys after a read-heavy phase)

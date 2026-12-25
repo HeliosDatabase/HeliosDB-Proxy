@@ -185,7 +185,7 @@ pub fn run_check_at(opts: &CheckOptions, now_epoch: i64) -> CheckReport {
         .collect();
     for feat in &unavailable {
         let msg = format!(
-            "subsystem `{feat}` is enabled in config, but cargo feature `{feat}` is not compiled into this binary"
+            "`{feat}` is set in config, but the cargo feature it needs is not compiled into this binary"
         );
         if effective_strict {
             report.error("capabilities", msg);
@@ -219,9 +219,21 @@ pub fn run_check_at(opts: &CheckOptions, now_epoch: i64) -> CheckReport {
 
     // 7. `[plugins]` directory artefacts (`.tar.gz`, `.wasm`) and Ed25519 `trust_root` signatures.
     check_plugins(&config, &mut report);
+    let unseen = config.gateways_without_plugins();
+    if !unseen.is_empty() {
+        let unseen = unseen.join(", ");
+        report.warn(
+            "plugins",
+            format!(
+                "plugins run for PostgreSQL-wire sessions only: requests to {unseen} are not \
+                 blocked, masked or audited by any plugin"
+            ),
+        );
+    }
 
     // 8. `[sharding]` 2PC compatibility diagnostics.
     check_sharding(&config, effective_strict, &mut report);
+    check_oads(&config, &mut report);
 
     // 9. `[lag_routing]` / causal-LSN `[health] user` diagnostics.
     check_lag_routing(&config, &mut report);
@@ -263,20 +275,22 @@ fn check_lag_routing(config: &ProxyConfig, report: &mut CheckReport) {
 }
 
 fn check_sharding(config: &ProxyConfig, strict: bool, report: &mut CheckReport) {
-    if !config.sharding.enabled {
+    let Some(message) = config.sharding.two_phase_without_log() else {
         return;
+    };
+    let on = config.sharding.resolved_two_phase_mode() == crate::config::TwoPhaseCommitMode::On;
+    if strict && on {
+        report.error("sharding", message.to_string());
+    } else {
+        report.warn("sharding", message.to_string());
     }
-    if config.sharding.resolved_two_phase_mode() == crate::config::TwoPhaseCommitMode::On
-        && config.sharding.two_phase_journal_dir.is_none()
-    {
-        let msg = "sharding.two_phase_commit_mode = \"on\" without sharding.two_phase_journal_dir: \
-                   multi-shard PREPARE TRANSACTION requires backend 2PC support (use \"auto\" for HeliosDB-Nano) \
-                   and a persistent journal directory for crash recovery"
-            .to_string();
-        if strict {
-            report.error("sharding", msg);
-        } else {
-            report.warn("sharding", msg);
+}
+
+fn check_oads(config: &ProxyConfig, report: &mut CheckReport) {
+    if config.oads.enabled {
+        for key in config.oads.unapplied_keys() {
+            let message = format!("oads.{key} is accepted but not applied by this version");
+            report.warn("oads", message);
         }
     }
 }
@@ -692,6 +706,47 @@ role = "primary"
         let parsed: serde_json::Value = serde_json::from_str(&report.to_json_pretty()).unwrap();
         assert_eq!(parsed["valid"], true);
         assert_eq!(parsed["summary"]["nodes"], 1);
+    }
+
+    #[test]
+    fn keys_without_effect_are_reported() {
+        let dir = crate::test_tmp::tempdir();
+        let config_path = dir.path().join("proxy.toml");
+        let toml = "[oads]\nenabled = true\nstrict_headers = true\n";
+        std::fs::write(&config_path, minimal_valid_toml() + toml).unwrap();
+        let report = run_check(&CheckOptions {
+            config_path,
+            strict: false,
+            json: false,
+        });
+        assert!(report.valid, "errors: {:?}", report.errors);
+        let warnings = report.warnings.iter().filter(|w| w.subsystem == "oads");
+        let warnings: Vec<_> = warnings.map(|w| w.message.as_str()).collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("oads.strict_headers"), "{warnings:?}");
+    }
+
+    /// No plugin sees the requests of a gateway: `check` names it.
+    #[test]
+    fn gateways_that_skip_the_plugins_are_reported() {
+        let dir = crate::test_tmp::tempdir();
+        let config_path = dir.path().join("proxy.toml");
+        let toml = format!(
+            "[plugins]\nenabled = true\nplugin_dir = {:?}\n[mcp]\nenabled = true\n",
+            dir.path()
+        );
+        std::fs::write(&config_path, minimal_valid_toml() + &toml).unwrap();
+        let report = run_check(&CheckOptions {
+            config_path,
+            strict: false,
+            json: false,
+        });
+        let mut warnings = report.warnings.iter();
+        assert!(
+            warnings.any(|w| w.subsystem == "plugins" && w.message.contains("[mcp]")),
+            "{:?}",
+            report.warnings
+        );
     }
 
     #[test]

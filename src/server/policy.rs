@@ -525,23 +525,45 @@ impl ProxyServer {
     ///
     /// Excluded (return `false`, no penalty):
     /// * `Client …` — a failed or timed-out client write is the client's fault.
-    /// * `Backend read timeout` — a backend that emits no bytes within the
-    ///   streaming read window is indistinguishable from a legitimately slow but
-    ///   healthy query (large sort/aggregate, lock wait, bulk DML). Demoting the
-    ///   whole node — cluster-wide, for every session, bypassing the configured
-    ///   `failure_threshold` — over one slow query is a false positive; a
-    ///   genuinely unresponsive-but-connected backend is still caught by the
-    ///   periodic protocol-level health probe.
+    /// * `Backend read timeout`, `Backend write timeout`, `Backend response
+    ///   timeout` — a backend that takes or emits no bytes in time is
+    ///   indistinguishable from a healthy one that runs a slow statement
+    ///   (large sort/aggregate, bulk DML) or waits for a lock, which also a
+    ///   `Parse` does; meanwhile it does not read the rest of a pipeline or a
+    ///   COPY either. Demoting the whole node — cluster-wide, for every
+    ///   session, bypassing the configured `failure_threshold` — over one
+    ///   such statement is a false positive; a genuinely
+    ///   unresponsive-but-connected backend is still caught by the periodic
+    ///   protocol-level health probe.
+    /// * `replay drain read timeout`, `replay write timeout`, `recovery
+    ///   deadline exceeded` — the same waits while a transaction is replayed
+    ///   on the replacement: a replayed statement may run long there or wait
+    ///   for a lock, and the deadline is this session's, not the node's.
+    /// * A refused login: a wrong password, or a database that does not exist.
+    /// * A server at `max_connections`: it serves the connections it has.
+    /// * A refused setting of this session or of its tenant.
     ///
     /// Still faults (return `true`): a backend read/write *error* (reset, EOF,
-    /// broken pipe), a backend *write* timeout (the backend is not draining its
-    /// socket), and any connect-time failure.
+    /// broken pipe), and any connect-time failure.
     pub(super) fn is_backend_fault(err: &str) -> bool {
+        const WAITS: [&str; 6] = [
+            "Backend read timeout",
+            "Backend write timeout",
+            "Backend response timeout",
+            "replay drain read timeout",
+            "replay write timeout",
+            "recovery deadline exceeded",
+        ];
         !err.contains("Client")
-            && !err.contains("Backend read timeout")
+            && !WAITS.iter().any(|wait| err.contains(wait))
             // H-05: this proxy's own per-node cap refused a connection; the
             // node itself is fine.
             && !err.contains(crate::node_slots::REFUSAL_MARKER)
+            // The backend answered this one login with a refusal: the node
+            // itself is fine, and other users still log in.
+            && !super::auth::login_was_answered(err)
+            && !err.contains(super::auth::FULL_SERVER_MARKER)
+            && !err.contains(super::tr::REPLAY_REFUSED_MARKER)
     }
 
     /// Errors that do not demote a backend are filtered via `is_backend_fault`:

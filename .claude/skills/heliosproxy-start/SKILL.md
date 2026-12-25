@@ -102,7 +102,7 @@ systemd hard-kills.
 # docker-compose.yml
 services:
   heliosproxy:
-    image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.2.0
+    image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0
     stop_grace_period: 70s   # longer than shutdown_drain_timeout_secs
     volumes:
       - ./proxy.toml:/etc/heliosproxy/proxy.toml:ro
@@ -122,7 +122,7 @@ docker compose logs -f heliosproxy
 
 ```bash
 curl -s http://127.0.0.1:9090/health        # {"status":"ok","ignored_config_keys":0}
-curl -s http://127.0.0.1:9090/version | jq  # {"version":"3.2.0","build_time":"3.2.0"}
+curl -s http://127.0.0.1:9090/version | jq  # {"version":"3.5.0","build_time":"3.5.0"}
 psql -h 127.0.0.1 -p 5432 -U postgres -c "SELECT 1"
 ```
 
@@ -134,17 +134,42 @@ logging, and `HELIOS_DRAIN_TIMEOUT_SECS` overrides
 `shutdown_drain_timeout_secs`:
 
 ```bash
-ADMIN_TOKEN=... RUST_LOG=heliosdb_proxy=debug \
+ADMIN_TOKEN=... RUST_LOG=helios=debug \
 heliosdb-proxy --config proxy.toml   # proxy.toml: admin_token = "${ADMIN_TOKEN}"
+```
+
+`RUST_LOG=heliosdb_proxy=...` alone hides the messages about failover, pools
+and tenants: their targets begin with `helios::`.
+
+### Recipe 7: One worker thread per CPU (opt-in, since 3.5.0)
+
+```toml
+[runtime]
+mode      = "thread_per_core"   # default: work_stealing
+workers   = 0                   # as many as the process may run at once
+pin_cores = true                # Linux only
+```
+
+Each worker thread has its own event loop. A new connection goes to the
+worker with the fewest connections and stays there. The flags
+`--runtime-mode`, `--runtime-workers`, `--runtime-driver` and
+`--runtime-pin-cores` do the same, with and without `--config`. Measure it
+with your own workload before you use it.
+
+```bash
+curl -s http://127.0.0.1:9090/runtime | jq '{mode, workers, pinned_cores}'
 ```
 
 ## Pitfalls
 
 - **SIGHUP reloads `proxy.toml`, but startup-only keys need a restart.**
   Run `heliosdb-proxy check -c proxy.toml --strict` before `SIGHUP`.
-  Startup-only keys (`listen_address`, `admin_address`, `[cache]` tier
-  sizing, `[edge]`, `[limits]`, `[plugins]` config) require `SIGTERM`
-  drain + start or `SIGUSR2` binary handoff.
+  Among the startup-only settings are `listen_address`, `admin_address`,
+  `[runtime]`, `[observability]`, `[cache]`, `[limits]`, `[topology]`,
+  `[switchover]`, `[batch]`, `[journal]`, `[plugins]`, `[edge]` and the
+  gateways: stop with `SIGTERM` and start again, or use a `SIGUSR2`
+  handoff. The full list is in `docs/configuration.md`, "What a SIGHUP
+  does not apply".
 - **`Address already in use` on 5432 or 9090.** Check with
   `ss -tnlp | grep -E ':5432|:9090'`.
 - **`--admin 127.0.0.1:9090` (the default) binds loopback only.**
@@ -153,6 +178,14 @@ heliosdb-proxy --config proxy.toml   # proxy.toml: admin_token = "${ADMIN_TOKEN}
   `admin_allow_insecure = true`.
 - **`--primary` / `--standby` / `--admin-token` apply only without `--config`.**
   With `--config`, `[[nodes]]` and `admin_token` in `proxy.toml` are authoritative.
+  The `--runtime-*` flags override `[runtime]` in both cases.
+- **Pass-through authentication limits the pooled modes.** With `[auth] mode =
+  "passthrough"` (the default) the proxy holds no passwords. In transaction and
+  statement pooling it can open a new connection for a session only if the
+  backend asks for none. Otherwise the request waits for one that another
+  session of the same user releases, for one `[health] check_interval_secs` at
+  most, and then the session ends with an error. Use `mode = "scram"` with an
+  `auth_file` that holds the passwords in plain text.
 
 ## See also
 
@@ -160,5 +193,5 @@ heliosdb-proxy --config proxy.toml   # proxy.toml: admin_token = "${ADMIN_TOKEN}
 - `heliosproxy-shutdown` — graceful stop and `SIGUSR2` handoff semantics
 - `heliosproxy-health` — verify the daemon responds
 - `heliosproxy-connect` — first SQL round-trip after start
-- Code: [`src/main.rs`](../../src/main.rs) — CLI parsing
-- Code: [`src/server/mod.rs`](../../src/server/mod.rs) — runtime entry
+- Code: [`src/main.rs`](../../../src/main.rs) — CLI parsing
+- Code: [`src/server/mod.rs`](../../../src/server/mod.rs) — runtime entry

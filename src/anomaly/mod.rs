@@ -98,6 +98,34 @@ impl AnomalyEvent {
             AnomalyEvent::NovelQuery { .. } => Severity::Info,
         }
     }
+
+    /// This event for the log, without the statement's text: its values can be
+    /// credentials or personal data. `GET /anomalies` keeps the text.
+    pub(crate) fn without_sql(mut self) -> Self {
+        const LEFT_OUT: &str = "(see GET /anomalies)";
+        match &mut self {
+            AnomalyEvent::SqlInjection { sql_excerpt, .. } => *sql_excerpt = LEFT_OUT.into(),
+            AnomalyEvent::NovelQuery {
+                fingerprint,
+                sql_excerpt,
+                ..
+            } => {
+                *sql_excerpt = LEFT_OUT.into();
+                // A fingerprint has `?` for each value, but it reads neither
+                // `E'\\''`, dollar quotes nor comments (a quote in one shifts
+                // what it takes for a value, as one in `"it's"` does).
+                let after_dollar = |rest: &str| rest.starts_with('?');
+                let misread = ["\\", "--", "/*", "\""];
+                if misread.iter().any(|mark| fingerprint.contains(mark))
+                    || !fingerprint.split('$').skip(1).all(after_dollar)
+                {
+                    *fingerprint = LEFT_OUT.into();
+                }
+            }
+            AnomalyEvent::RateSpike { .. } | AnomalyEvent::AuthBurst { .. } => {}
+        }
+        self
+    }
 }
 
 /// Tunables. Defaults match production-friendly behaviour: spike
@@ -603,6 +631,27 @@ mod tests {
         assert!(!evs2
             .iter()
             .any(|e| matches!(e, AnomalyEvent::NovelQuery { .. })));
+    }
+
+    /// The log gets no value of a statement. Where the fingerprint may still
+    /// hold one, the log leaves it out as well.
+    #[test]
+    fn a_logged_event_has_no_statement_text() {
+        let d = AnomalyDetector::new(AnomalyConfig::default());
+        let sql = "SELECT * FROM users WHERE name = 'Ada' OR 1=1 --";
+        for (fingerprint, kept) in [
+            ("select * from users where name = $? or ? = ?", true),
+            (r"select e?Ada\'", false),
+            ("select $$Ada$$", false),
+        ] {
+            let events = d.record_query(&obs("acme", fingerprint, sql));
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert!(format!("{events:?}").contains("Ada"));
+            let logged = events.into_iter().map(AnomalyEvent::without_sql);
+            let logged = format!("{:?}", logged.collect::<Vec<_>>());
+            assert!(!logged.contains("Ada"), "{logged}");
+            assert_eq!(logged.contains(fingerprint), kept, "{logged}");
+        }
     }
 
     #[test]

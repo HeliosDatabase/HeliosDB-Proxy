@@ -220,14 +220,14 @@ pub fn manifest(config: &ProxyConfig) -> Vec<Capability> {
             cfg!(feature = "oads"),
             config.oads.enabled,
             cfg!(feature = "oads"),
-            Some("Open Agent Data Standards (OADS) Phases A/B/C hook seams (SpecTX, TrustTags, DataLease, ContractSQL, SemCacheWire, GhostBranch, AgentWasm, BudgetSQL, CausalTrace, ShadowCut, MeshSync)"),
+            Some("[oads] enabled = true; experimental engines for the Open Agent Data Standards (SpecTX, TrustTags, DataLease, ContractSQL, SemCacheWire, GhostBranch, AgentWasm, BudgetSQL, CausalTrace, ShadowCut, MeshSync)"),
         ),
         c(
             "observability",
             cfg!(feature = "observability"),
             config.observability.enabled,
             cfg!(feature = "observability"),
-            Some("[observability] enabled = true; OTLP/HTTP JSON span export, W3C traceparent propagation, and extended Prometheus latency histograms"),
+            Some("[observability] enabled = true; one OTLP/HTTP JSON span per HTTP /sql, GraphQL and MCP gateway request, with W3C traceparent propagation (PostgreSQL-wire sessions are not traced)"),
         ),
         c(
             "ha-tr",

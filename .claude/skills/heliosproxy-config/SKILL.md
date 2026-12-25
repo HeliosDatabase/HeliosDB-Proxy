@@ -1,6 +1,6 @@
 ---
 name: heliosproxy-config
-description: Author, edit, or validate `proxy.toml` (`heliosdb-proxy check -c proxy.toml`). Walk through every block (top-level keys, nodes, pool_mode, switchover, batch, auth, cache, rate_limit, circuit_breaker, analytics, schema_routing, graphql_gateway, mcp, plugins, anomaly, edge, multi_tenancy). Use when the user asks "how do I configure X", "where do I put Y in proxy.toml", or pastes a TOML snippet that doesn't load.
+description: Author, edit, or validate `proxy.toml` (`heliosdb-proxy check -c proxy.toml`). Walk through every block (top-level keys, nodes, pool_mode, switchover, batch, auth, cache, rate_limit, circuit_breaker, analytics, schema_routing, graphql_gateway, mcp, plugins, anomaly, edge, multi_tenancy, runtime, observability). Use when the user asks "how do I configure X", "where do I put Y in proxy.toml", or pastes a TOML snippet that doesn't load.
 allowed-tools: Read, Grep, Glob, Bash(heliosdb-proxy *), Bash(curl *)
 related: [heliosproxy-overview, heliosproxy-start, heliosproxy-install]
 ---
@@ -39,8 +39,10 @@ Logging is `--log-level` / `--json-logs` / `RUST_LOG`, not TOML.
 | `[load_balancer]`, `[health]` | Read strategy, `standby_reads`, latency gate; health/LSN probes | core |
 | `[lag_routing]` | Replica lag ceiling + causal LSN read-your-writes (`causal_lsn = true`, `causal_token_secret`) | `lag-routing` |
 | `[routing_hints]` | SQL-comment hints (`/*helios:route=primary\|standby\|vector*/`, `vector_fallback`) | `routing-hints` |
-| `[topology]`, `[auto_promote]` | `static` (default), `postgres`, `patroni`, `heliosdb`; quorum-fenced single-proxy standby promotion | `postgres-topology` / `heliosdb-topology` |
-| `[fleet]`, `[sharding]` | Multi-proxy HMAC peer mesh + quorum promotion; `hdb_slot_v1`/`pg_hash` sharding, scatter-gather, 2PC, S4 handovers | core |
+| `[tr]` | Temporary tables and `WITH HOLD` cursors after a failover (`restore_temp_tables`, `restore_cursors`, both off) | core |
+| `[runtime]` | Threads for client connections: `mode = "work_stealing"` (default) or `"thread_per_core"` (opt-in, since 3.5.0), `workers`, `pin_cores`. Startup only | core |
+| `[topology]`, `[auto_promote]` | `static` (default), `postgres`, `patroni`, `heliosdb`; opt-in standby promotion, in one proxy only | `postgres-topology` / `heliosdb-topology` |
+| `[fleet]`, `[sharding]` | Signed requests between proxies, promotion votes (not a fence); `hdb_slot_v1`/`pg_hash` sharding, scatter-gather, 2PC, slot-range handovers | core |
 | `[switchover]`, `[batch]` | Switchover hold gate (`/api/switchover`) + reconnect backoffs; opt-in autocommit `INSERT` coalescing | core |
 | `[tls]` | Client TLS termination + outbound `backend_tls_mode` / `backend_ca_path` | core |
 | `[auth]`, `[[hba]]` | `mode = "passthrough" \| "scram" \| "jwt" \| "oauth" \| "api_key" \| "ldap" \| "cert"`, `[[auth.role_map]]`, `tenant_binding`; HBA rules | core (`scram`), `auth-proxy`, `ldap-auth` |
@@ -55,6 +57,8 @@ Logging is `--log-level` / `--json-logs` / `RUST_LOG`, not TOML.
 | `[anomaly]` | SQLi heuristics, auth bursts, rate spikes, novel fingerprints | `anomaly-detection` |
 | `[edge]` | `role = "home" \| "edge"` geo cache + SSE invalidation | `edge-proxy` |
 | `[http_gateway]`, `[graphql_gateway]`, `[mcp]`, `[[agent_contracts]]` | Serverless `/sql`, GraphQL (`introspect`, `read_only`, `cache_enabled`), MCP (`explain_route`, memory, `branch_tools_enabled`), `use_proxy_auth` | core (`graphql-gateway` for GraphQL) |
+| `[observability]` | OpenTelemetry traces of HTTP `/sql`, GraphQL and MCP requests; exports only with `otlp_endpoint` (full URL with `/v1/traces`). Startup only | `observability` |
+| `[oads]` | Open Agent Data Standards hooks. Startup only | `oads` |
 | `[branch]`, `[mirror]`, `[limits]`, `[journal]`, `[admin]` | Branch databases, traffic mirroring, wire bounds, recovery journal, `/api/stats` cap | core |
 
 `[ha]` is **rejected** at startup (promotion is external or via opt-in
@@ -265,7 +269,21 @@ default_ttl_secs = 60
 max_entries      = 10000
 ```
 
-### Recipe 7: Validate and apply config changes (`SIGHUP`)
+### Recipe 7: Traces of gateway requests (OpenTelemetry)
+
+```toml
+[observability]
+enabled       = true
+otlp_endpoint = "http://otel-collector:4318/v1/traces"
+service_name  = "heliosdb-proxy"
+sample_ratio  = 0.1
+```
+
+One span per request to the HTTP SQL, GraphQL and MCP gateways. A request
+with a `traceparent` header continues the trace of its caller. PostgreSQL-wire
+traffic is not traced. Without `otlp_endpoint` nothing is exported.
+
+### Recipe 8: Validate and apply config changes (`SIGHUP`)
 
 ```bash
 heliosdb-proxy check -c /etc/heliosproxy/proxy.toml --strict
@@ -273,11 +291,16 @@ sudo systemctl reload heliosproxy   # ExecReload=/bin/kill -HUP $MAINPID
 # or: kill -HUP $(pgrep -x heliosdb-proxy)
 ```
 
-`SIGHUP` reloads live-mutable settings (node list, `[tls]` certificates,
-`[auth]` / `[[hba]]`, `[rate_limit]` limits/costs/overrides,
-`[circuit_breaker]` thresholds, `[analytics]` thresholds/sampling,
-`[switchover]`, `[batch]`, `tr_mode` for new sessions, per-tenant caps,
-and `[plugins]` directory files) and logs warnings for startup-only keys.
+`SIGHUP` applies the node list, `[tls]` certificates, `[[hba]]`,
+`admin_token`, the files and role mappings of `[auth]`, `[rate_limit]`
+limits/costs/overrides, `[circuit_breaker]` thresholds, `[analytics]`
+thresholds/sampling, `tr_mode` for new sessions and the size of per-tenant
+caps, and it rescans the plugin directory. It does not apply `[runtime]`,
+`[observability]`, `[oads]`, `[cache]`, `[limits]`, `[topology]`,
+`[switchover]`, `[batch]`, `[journal]`, the gateways and other sections that
+are read at startup: the proxy keeps the running values and, for most of
+them, logs a warning. The full list is in `docs/configuration.md`, "What a
+SIGHUP does not apply".
 
 ## Pitfalls
 
@@ -294,10 +317,10 @@ and `[plugins]` directory files) and logs warnings for startup-only keys.
 
 ## See also
 
-- [`config/proxy.minimal.toml`](../../config/proxy.minimal.toml) — smallest valid file
-- [`config/proxy.example.toml`](../../config/proxy.example.toml) — commented starter
-- [`config/proxy.full.toml`](../../config/proxy.full.toml) — every section, commented
-- [`docs/configuration.md`](../../docs/configuration.md) — every key with its default
+- [`config/proxy.minimal.toml`](../../../config/proxy.minimal.toml) — smallest valid file
+- [`config/proxy.example.toml`](../../../config/proxy.example.toml) — commented starter
+- [`config/proxy.full.toml`](../../../config/proxy.full.toml) — every section, commented
+- [`docs/configuration.md`](../../../docs/configuration.md) — every key with its default
 - `heliosproxy-start` — launch with the validated config
 - `heliosproxy-shutdown` — drain semantics of a restart
-- Code: [`src/config.rs`](../../src/config.rs), [`src/check_cli.rs`](../../src/check_cli.rs)
+- Code: [`src/config.rs`](../../../src/config.rs), [`src/check_cli.rs`](../../../src/check_cli.rs)

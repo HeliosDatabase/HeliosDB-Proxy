@@ -10,7 +10,7 @@ Copy-paste, ready-to-run `docker-compose.yml` + validated `proxy.toml` starter t
 
 | Starter | Topology & Capabilities Demonstrated | Ports | Link |
 |---|---|---|---|
-| **R/W Split + HA Failover** | PG 18 primary + streaming standby, `postgres` topology tracking, `0-RTT` `guc_digest` transaction pooling, causal WAL LSN reads, verified Transaction Replay (`tr_mode`), switchover hold gate | `:6432` PG wire, `:9090` Admin | [`rw-split-ha-failover/`](rw-split-ha-failover/README.md) |
+| **R/W Split + HA Failover** | PG 18 primary + streaming standby, `postgres` topology tracking, `guc_digest` transaction pooling, causal WAL LSN reads, verified Transaction Replay (`tr_mode`), switchover hold gate | `:6432` PG wire, `:9090` Admin | [`rw-split-ha-failover/`](rw-split-ha-failover/README.md) |
 | **1-Hop 16K-Slot Sharding** | Coordinator-free `16,384`-slot `hdb_slot_v1` sharding across 2 vanilla PG 18 backends, `SHARD REFERENCE` table broadcast, `EXPLAIN SHARD`, `-M prepared` fan-out, `KeyFamily::Auto` | `:6432` PG wire, `:9090` Admin | [`sharded-16k-cluster/`](sharded-16k-cluster/README.md) |
 | **WASM Plugin Starter** | Sandboxed Wasmtime plugin configuration (`memory_limit_mb`, `timeout_ms`, fuel metering, hot reload), Ed25519 trust-root workflow via `helios-plugin` CLI | `:6432` PG wire, `:9090` Admin | [`wasm-plugin-starter/`](wasm-plugin-starter/README.md) |
 | **AI Agent Governance** | Contract-governed 13-tool MCP gateway (`[[agent_contracts]]`), isolated PostgreSQL/Nano `[branch]` sandboxes, `[mcp]` persistent memory, `[multi_tenancy]`, SQL-cost `[rate_limit]` | `:6432` PG wire, `:9090` Admin, `:9092` MCP | [`ai-agent-governance/`](ai-agent-governance/README.md) |

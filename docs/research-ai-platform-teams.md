@@ -1,9 +1,9 @@
 # Research interview script — AI-platform teams running on PostgreSQL
 
-**Goal**: 10 interviews × 30 minutes. Validate (or kill) the T2.2
-plugin bundle: AI-traffic classifier, token budget, LLM guardrail,
-pgvector router. Also collect signal for T2.4-P1 (column mask) since
-PII enters AI workflows hard.
+**Goal**: 10 interviews × 30 minutes. Validate (or kill) the plugin
+bundle for AI traffic: AI-traffic classifier, token budget, LLM
+guardrail, pgvector router. Also collect signal for the column-mask
+plugin since PII enters AI workflows hard.
 
 **Recruiting**: r/PostgreSQL, r/MachineLearning, Hacker News "Who's
 Hiring", LinkedIn DMs to AI-platform leads at companies in our
@@ -13,8 +13,7 @@ with LLM features rather than greenfield.
 ## Logistics
 
 - 30 min over Zoom / Meet. Recorded with consent.
-- Notes go in `/Helios/research/<company>-<date>.md` (separate
-  private repo).
+- Notes go in a separate private repository, one file per interview.
 - Anonymised quotes only in any public artefact.
 
 ## Target list (seed — refine after first 3 interviews)
@@ -75,7 +74,7 @@ Listen for:
 
 ### 5. Validation: would they buy this? (8 min)
 
-Walk through the four T2.2 plugins:
+Walk through the four plugins of the bundle:
 
 - **ai-classifier**: detects LLM-generated queries via heuristics +
   explicit tags.
@@ -99,8 +98,8 @@ they show us the gap between our story and their reality.
 > - Time-travel replay (replay yesterday's queries against staging
 >   to debug) — would you use it?
 
-These are T2.4 + T2.5 features; we want signal even though they
-weren't the headline.
+These features are not part of the bundle; we want signal even though
+they weren't the headline.
 
 ## Adoption-signal score
 
@@ -114,7 +113,7 @@ After every interview, fill:
 | Would install in 3 months |  |  |
 | Would pay for support |  |  |
 
-Aggregate: ≥ 3.0/5 across ≥ 7 interviews → ship T2.2.
+Aggregate: ≥ 3.0/5 across ≥ 7 interviews → ship the bundle.
 Below that → restructure or kill the bundle.
 
 ## Output
@@ -132,6 +131,6 @@ After 10 interviews, a 1-2 page memo in
 - [ ] Calendar invite with 30-min Zoom link.
 - [ ] One-line "what we're building" pre-read in the invite.
 - [ ] Recording consent confirmation in the meeting.
-- [ ] Notes template open in `/Helios/research/`.
+- [ ] Notes template open.
 - [ ] Five-minute hard stop before the budgeted hour to write the
       adoption-signal score while context is fresh.

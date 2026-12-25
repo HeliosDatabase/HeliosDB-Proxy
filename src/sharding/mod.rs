@@ -226,37 +226,50 @@ impl ShardRuntime {
     ) -> HashMap<usize, (String, BackendConfig)> {
         let snap = self.map.snapshot();
         let mut out = HashMap::with_capacity(indices.len());
-        let timeout = Duration::from_millis(self.config.max_scatter_wait_ms.max(100));
         for &idx in indices {
             let Some(s) = snap.shards.get(idx) else {
                 continue;
             };
-            let Some((host, port_str)) = s.primary.rsplit_once(':') else {
-                continue;
-            };
-            let Ok(port) = port_str.parse::<u16>() else {
-                continue;
-            };
-            out.insert(
-                idx,
-                (
-                    s.id.clone(),
-                    BackendConfig {
-                        host: host.to_string(),
-                        port,
-                        user: user.to_string(),
-                        password: password.map(str::to_string),
-                        database: database.map(str::to_string),
-                        application_name: Some("heliosdb-proxy-shard".into()),
-                        tls_mode,
-                        connect_timeout: timeout,
-                        query_timeout: timeout,
-                        tls_config: tls_config.clone(),
-                    },
-                ),
+            let login = self.backend_config(
+                &s.primary,
+                user,
+                password,
+                database,
+                tls_mode,
+                tls_config.clone(),
             );
+            if let Some(login) = login {
+                out.insert(idx, (s.id.clone(), login));
+            }
         }
         out
+    }
+
+    /// How to reach the shard node at `addr` with this login; `None` when
+    /// `addr` is not `host:port`.
+    pub(crate) fn backend_config(
+        &self,
+        addr: &str,
+        user: &str,
+        password: Option<&str>,
+        database: Option<&str>,
+        tls_mode: TlsMode,
+        tls_config: Arc<rustls::ClientConfig>,
+    ) -> Option<BackendConfig> {
+        let (host, port) = addr.rsplit_once(':')?;
+        let timeout = Duration::from_millis(self.config.max_scatter_wait_ms.max(100));
+        Some(BackendConfig {
+            host: host.to_string(),
+            port: port.parse().ok()?,
+            user: user.to_string(),
+            password: password.map(str::to_string),
+            database: database.map(str::to_string),
+            application_name: Some("heliosdb-proxy-shard".into()),
+            tls_mode,
+            connect_timeout: timeout,
+            query_timeout: timeout,
+            tls_config,
+        })
     }
 
     pub fn format_prometheus(&self, out: &mut String) {

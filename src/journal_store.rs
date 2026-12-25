@@ -4,17 +4,19 @@
 //! current segment file `journal-<first-commit-seq>.log` under
 //! `[journal] dir`. A segment is closed once it reaches `segment_bytes`; the
 //! oldest whole segments are deleted once the directory exceeds
-//! `retain_bytes`. At startup the segments are read back (a torn or corrupt
-//! tail is truncated at the last intact record) and the newest transactions
-//! are reloaded into the journal's committed store, with commit numbering
-//! continuing after the highest recovered sequence.
+//! `retain_bytes`. At startup the segments are read back, each up to a torn or
+//! corrupt record (the newest segment is truncated there), and the newest
+//! transactions are reloaded in commit order into the journal's committed
+//! store, with commit numbering continuing after the highest recovered
+//! sequence.
 //!
 //! Records are written by one dedicated writer thread fed through a bounded
 //! queue, so the data path never blocks on disk: when the queue is full the
-//! record is dropped and counted (`journal_dropped_total`,
-//! `coverage.dropped_transactions`) instead of stalling a client. The fsync
-//! policy (`commit` / `interval` / `none`) decides when appended records
-//! reach stable storage.
+//! record is dropped, counted (`coverage.dropped_transactions`) and logged
+//! instead of stalling a client. The fsync policy (`commit` / `interval` /
+//! `none`) decides when appended records reach stable storage. A record that
+//! was dropped or could not be written leaves a hole in the commit numbers,
+//! which shows at the next startup.
 //!
 //! Record layout: `MAGIC(4) | len(4, BE) | crc32(4, BE) | postcard(payload)`,
 //! MAGIC = `HJ02`. `HJ01` (bincode 1 payloads) was only ever written by
@@ -27,7 +29,7 @@
 
 use crate::config::{JournalFsync, JournalToml};
 use crate::transaction_journal::{JournalSink, TransactionJournalEntry};
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -42,6 +44,8 @@ const LEGACY_MAGIC: [u8; 4] = *b"HJ01";
 const HEADER: usize = 12;
 const SEGMENT_PREFIX: &str = "journal-";
 const SEGMENT_SUFFIX: &str = ".log";
+/// Dropped records are logged at most this often.
+const DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// CRC-32 (IEEE 802.3), table-driven; no extra dependency.
 fn crc32(data: &[u8]) -> u32 {
@@ -97,7 +101,7 @@ impl StoreConfig {
 /// What startup recovery found.
 #[derive(Debug, Default)]
 pub struct Recovered {
-    /// The newest transactions, oldest first, bounded by the caller's caps.
+    /// The newest transactions in commit order, bounded by the caller's caps.
     pub transactions: Vec<TransactionJournalEntry>,
     /// Records read across all segments (including ones not retained).
     pub records_read: u64,
@@ -107,13 +111,7 @@ pub struct Recovered {
     pub truncated_bytes: u64,
     /// Segments found.
     pub segments: usize,
-    /// True when a durable `capture.gap` marker exists (an unrepresented
-    /// transaction loss occurred under a bounded tenant budget; replay must
-    /// fail closed until the operator clears/rebuilds the journal).
-    pub capture_gap: bool,
 }
-
-const CAPTURE_GAP_FILE: &str = "capture.gap";
 
 enum Msg {
     Record(Arc<TransactionJournalEntry>),
@@ -123,9 +121,10 @@ enum Msg {
 /// The `JournalSink` half: hands records to the writer thread.
 pub struct SegmentSink {
     tx: SyncSender<Msg>,
-    dropped: AtomicU64,
+    dropped: Arc<AtomicU64>,
+    /// Records taken from the queue that could not be written.
+    lost: Arc<AtomicU64>,
     healthy: Arc<AtomicBool>,
-    capture_gap_persisted: AtomicBool,
     dir: PathBuf,
 }
 
@@ -170,33 +169,35 @@ impl JournalSink for SegmentSink {
         SegmentSink::flush(self);
     }
 
-    fn mark_capture_gap(&self) {
-        if self.capture_gap_persisted.swap(true, Ordering::AcqRel) {
+    fn lost(&self) -> u64 {
+        self.lost.load(Ordering::Relaxed)
+    }
+}
+
+/// Logs the records the full queue refused.
+struct DropLog {
+    dropped: Arc<AtomicU64>,
+    logged: u64,
+    logged_at: Option<Instant>,
+}
+
+impl DropLog {
+    /// Log what was dropped since the last time, if that is long enough ago
+    /// or `now` is set.
+    fn log(&mut self, now: bool) {
+        let dropped = self.dropped.load(Ordering::Relaxed);
+        let due = |at: Instant| at.elapsed() >= DROP_LOG_INTERVAL;
+        if dropped == self.logged || !(now || self.logged_at.is_none_or(due)) {
             return;
         }
-        let path = self.dir.join(CAPTURE_GAP_FILE);
-        let result = (|| -> io::Result<()> {
-            let mut opts = OpenOptions::new();
-            opts.create(true).write(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-            }
-            f.write_all(b"capture_gap\n")?;
-            f.sync_all()
-        })();
-        if let Err(e) = result {
-            self.capture_gap_persisted.store(false, Ordering::Release);
-            self.healthy.store(false, Ordering::Relaxed);
-            tracing::error!(path = %path.display(), error = %e, "failed to persist journal capture.gap marker");
-        }
+        tracing::warn!(
+            dropped = dropped - self.logged,
+            total = dropped,
+            "journal writer queue was full: committed transactions are missing from the \
+             journal directory. Raise [journal] writer_queue or use faster storage"
+        );
+        self.logged = dropped;
+        self.logged_at = Some(Instant::now());
     }
 }
 
@@ -236,11 +237,13 @@ fn list_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf, u64)>> {
 /// `Err` on a torn or corrupt record.
 fn read_record(r: &mut BufReader<File>) -> io::Result<Option<TransactionJournalEntry>> {
     let mut header = [0u8; HEADER];
-    match r.read_exact(&mut header) {
+    // The file may only end before the first byte of a record.
+    match r.read_exact(&mut header[..1]) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
     }
+    r.read_exact(&mut header[1..])?;
     if header[..4] == LEGACY_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -291,12 +294,10 @@ fn ensure_journal_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)
 }
 
+/// Open a segment for appending; with `create`, one that does not exist yet.
 fn open_segment_append(path: &Path, create: bool) -> io::Result<File> {
     let mut opts = OpenOptions::new();
-    if create {
-        opts.create(true);
-    }
-    opts.append(true);
+    opts.create_new(create).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -311,6 +312,19 @@ fn open_segment_append(path: &Path, create: bool) -> io::Result<File> {
     Ok(file)
 }
 
+/// Create the segment for the records from `first_seq` on. If another process
+/// that writes to the same directory took its name, the next free one is used.
+fn create_segment(dir: &Path, first_seq: u64) -> io::Result<(PathBuf, File)> {
+    let mut seq = first_seq;
+    loop {
+        let path = segment_path(dir, seq);
+        match open_segment_append(&path, true) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => seq += 1,
+            opened => return opened.map(|file| (path, file)),
+        }
+    }
+}
+
 impl SegmentStore {
     /// Open (creating the directory) and recover the newest transactions,
     /// bounded by `max_txs` / `max_bytes` (the journal's committed caps).
@@ -320,13 +334,12 @@ impl SegmentStore {
         max_bytes: usize,
     ) -> io::Result<(Self, Recovered)> {
         ensure_journal_dir(&cfg.dir)?;
-        let mut rec = Recovered {
-            capture_gap: cfg.dir.join(CAPTURE_GAP_FILE).exists(),
-            ..Default::default()
-        };
+        let mut rec = Recovered::default();
         let segments = list_segments(&cfg.dir)?;
         rec.segments = segments.len();
-        let mut ring: VecDeque<TransactionJournalEntry> = VecDeque::new();
+        // By commit sequence, then file position: sessions that commit at the
+        // same time may reach the writer queue in another order.
+        let mut ring: BTreeMap<(Option<u64>, u64), TransactionJournalEntry> = BTreeMap::new();
         let mut ring_bytes = 0usize;
         let last_idx = segments.len().saturating_sub(1);
         for (i, (_, path, _)) in segments.iter().enumerate() {
@@ -342,11 +355,11 @@ impl SegmentStore {
                             rec.commit_seq_high = rec.commit_seq_high.max(seq);
                         }
                         ring_bytes += tx.total_size();
-                        ring.push_back(tx);
+                        ring.insert((tx.commit_seq, rec.records_read), tx);
                         while ring.len() > max_txs.max(1)
                             || (ring_bytes > max_bytes && ring.len() > 1)
                         {
-                            if let Some(old) = ring.pop_front() {
+                            if let Some((_, old)) = ring.pop_first() {
                                 ring_bytes = ring_bytes.saturating_sub(old.total_size());
                             }
                         }
@@ -382,7 +395,7 @@ impl SegmentStore {
                 }
             }
         }
-        rec.transactions = ring.into_iter().collect();
+        rec.transactions = ring.into_values().collect();
         Ok((Self { cfg }, rec))
     }
 
@@ -390,11 +403,17 @@ impl SegmentStore {
     pub fn spawn_writer(self) -> io::Result<Arc<SegmentSink>> {
         let (tx, rx) = mpsc::sync_channel::<Msg>(self.cfg.queue);
         let healthy = Arc::new(AtomicBool::new(true));
+        let lost = Arc::new(AtomicU64::new(0));
+        let mut drops = DropLog {
+            dropped: Arc::new(AtomicU64::new(0)),
+            logged: 0,
+            logged_at: None,
+        };
         let sink = Arc::new(SegmentSink {
             tx,
-            dropped: AtomicU64::new(0),
+            dropped: drops.dropped.clone(),
+            lost: lost.clone(),
             healthy: healthy.clone(),
-            capture_gap_persisted: AtomicBool::new(self.cfg.dir.join(CAPTURE_GAP_FILE).exists()),
             dir: self.cfg.dir.clone(),
         });
         let cfg = self.cfg;
@@ -422,11 +441,17 @@ impl SegmentStore {
                                 }
                             }
                             Err(e) => {
-                                tracing::error!(error = %e, "journal append failed");
+                                tracing::error!(
+                                    error = %e,
+                                    commit_seq = tx.commit_seq.unwrap_or(0),
+                                    "journal append failed"
+                                );
+                                lost.fetch_add(1, Ordering::Relaxed);
                                 healthy.store(false, Ordering::Relaxed);
                             }
                         },
                         Ok(Msg::Flush(done)) => {
+                            drops.log(true);
                             if let Err(e) = writer.flush_all() {
                                 tracing::error!(error = %e, "journal flush failed");
                                 healthy.store(false, Ordering::Relaxed);
@@ -437,10 +462,12 @@ impl SegmentStore {
                         }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => {
+                            drops.log(true);
                             let _ = writer.flush_all();
                             return;
                         }
                     }
+                    drops.log(false);
                     if dirty
                         && cfg.fsync == JournalFsync::Interval
                         && last_sync.elapsed() >= cfg.fsync_interval
@@ -463,7 +490,13 @@ struct Writer {
     cfg: StoreConfig,
     file: File,
     path: PathBuf,
+    /// Where the last complete record ends.
     len: u64,
+    /// The segment ends in a partial record that could not be cut off.
+    torn: bool,
+    /// Tests: fail the next write after this many bytes.
+    #[cfg(test)]
+    fail_after: Option<usize>,
 }
 
 impl Writer {
@@ -473,35 +506,32 @@ impl Writer {
         // Continue the newest segment when it has room; else start a new one
         // named after the next sequence (unknown here: use high+1 of the
         // file names, refined on the first append).
-        if let Some((_, path, len)) = segments.last() {
-            if *len < cfg.segment_bytes {
-                let file = open_segment_append(path, false)?;
-                return Ok(Self {
-                    cfg,
-                    file,
-                    path: path.clone(),
-                    len: *len,
-                });
+        let (path, file, len) = match segments.last() {
+            Some((_, path, len)) if *len < cfg.segment_bytes => {
+                (path.clone(), open_segment_append(path, false)?, *len)
             }
-        }
-        let next = segments.last().map(|(s, _, _)| s + 1).unwrap_or(1);
-        let path = segment_path(&cfg.dir, next);
-        let file = open_segment_append(&path, true)?;
+            newest => {
+                let next = newest.map_or(1, |(seq, _, _)| seq + 1);
+                let (path, file) = create_segment(&cfg.dir, next)?;
+                (path, file, 0)
+            }
+        };
         Ok(Self {
             cfg,
             file,
             path,
-            len: 0,
+            len,
+            torn: false,
+            #[cfg(test)]
+            fail_after: None,
         })
     }
 
     fn rotate(&mut self, first_seq: u64) -> io::Result<()> {
         self.file.sync_all()?;
-        let path = segment_path(&self.cfg.dir, first_seq);
-        let file = open_segment_append(&path, true)?;
-        self.file = file;
-        self.path = path;
+        (self.path, self.file) = create_segment(&self.cfg.dir, first_seq)?;
         self.len = 0;
+        self.torn = false;
         self.enforce_retention()
     }
 
@@ -530,7 +560,7 @@ impl Writer {
     fn append(&mut self, tx: &TransactionJournalEntry) -> io::Result<()> {
         let payload = postcard::to_stdvec(tx)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        if self.len >= self.cfg.segment_bytes && self.len > 0 {
+        if self.torn || (self.len >= self.cfg.segment_bytes && self.len > 0) {
             self.rotate(tx.commit_seq.unwrap_or(0))?;
         } else if self.len == 0 {
             // A fresh segment carries the first record's sequence in its name.
@@ -544,9 +574,46 @@ impl Writer {
         buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         buf.extend_from_slice(&crc32(&payload).to_be_bytes());
         buf.extend_from_slice(&payload);
-        self.file.write_all(&buf)?;
+        let mut written = 0;
+        while written < buf.len() {
+            let error: io::Error = match self.write(&buf[written..]) {
+                Ok(0) => io::ErrorKind::WriteZero.into(),
+                Ok(n) => {
+                    written += n;
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => e,
+            };
+            self.cut_back(written as u64);
+            return Err(error);
+        }
         self.len += buf.len() as u64;
         Ok(())
+    }
+
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(left) = self.fail_after.take() {
+            if left == 0 {
+                return Err(io::Error::other("injected write error"));
+            }
+            self.fail_after = Some(0);
+            return self.file.write(&buf[..left]);
+        }
+        self.file.write(buf)
+    }
+
+    /// Cut off a record of which only `written` bytes were written: recovery
+    /// reads a segment up to the first torn record, so nothing may follow it.
+    /// If that fails, or another process appended to the segment as well, the
+    /// next record starts a new segment.
+    fn cut_back(&mut self, written: u64) {
+        let ours = self
+            .file
+            .metadata()
+            .is_ok_and(|meta| meta.len() == self.len + written);
+        self.torn = !ours || self.file.set_len(self.len).is_err();
     }
 
     fn sync(&mut self) -> io::Result<()> {
@@ -739,18 +806,14 @@ mod tests {
         journal.flush_sink();
         let (_, rec) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
         assert_eq!(rec.records_read, 3, "flushed before the writer thread ends");
-        assert!(!rec.capture_gap);
 
-        // PX-S04: incomplete tenant-budget entries persist in segments and
-        // capture.gap persists across restart so replay fails closed.
+        // The marker of a transaction that was not captured is a record too.
         let mut incomplete =
             TransactionJournalEntry::new(Uuid::new_v4(), Uuid::new_v4(), NodeId::new(), 0);
         incomplete.mark_incomplete("tenant journal byte budget exceeded");
         journal.record_committed_sync(incomplete, "COMMIT");
-        journal.mark_capture_gap();
         journal.flush_sink();
         let (_, reopened) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
-        assert!(reopened.capture_gap);
         assert!(
             reopened
                 .transactions
@@ -927,14 +990,114 @@ mod tests {
         let (tx_ch, _rx) = mpsc::sync_channel::<Msg>(1);
         let sink = SegmentSink {
             tx: tx_ch,
-            dropped: AtomicU64::new(0),
+            dropped: Arc::new(AtomicU64::new(0)),
+            lost: Arc::new(AtomicU64::new(0)),
             healthy: Arc::new(AtomicBool::new(true)),
-            capture_gap_persisted: AtomicBool::new(false),
             dir: c.dir,
         };
         assert!(sink.append(&Arc::new(tx(1, "a"))));
         assert!(!sink.append(&Arc::new(tx(2, "b"))));
         assert_eq!(sink.dropped(), 1);
+
+        // The writer thread logs the count, but not for every record.
+        let mut drops = DropLog {
+            dropped: sink.dropped.clone(),
+            logged: 0,
+            logged_at: None,
+        };
+        drops.log(false);
+        assert_eq!(drops.logged, 1);
+        assert!(!sink.append(&Arc::new(tx(3, "c"))));
+        drops.logged_at = Some(Instant::now() + Duration::from_secs(3600));
+        drops.log(false);
+        assert_eq!(drops.logged, 1, "logged a moment ago");
+        drops.log(true);
+        assert_eq!(drops.logged, 2);
+    }
+
+    /// The commit sequences a restart recovers from `dir`.
+    fn recovered(dir: &Path, max_txs: usize) -> Vec<u64> {
+        let (_, rec) = SegmentStore::open(cfg(dir), max_txs, usize::MAX).unwrap();
+        rec.transactions
+            .iter()
+            .map(|t| t.commit_seq.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_short_write_costs_only_its_own_record() {
+        let dir = crate::test_tmp::tempdir();
+        let mut writer = Writer::open(cfg(dir.path())).unwrap();
+        writer.append(&tx(1, "insert")).unwrap();
+        for (seq, written) in [(2, 0), (3, 5), (4, HEADER + 5)] {
+            writer.fail_after = Some(written);
+            assert!(writer.append(&tx(seq, "insert")).is_err());
+        }
+        writer.append(&tx(5, "insert")).unwrap();
+        assert_eq!(list_segments(dir.path()).unwrap().len(), 1);
+        assert_eq!(recovered(dir.path(), 1000), [1, 5]);
+    }
+
+    /// What another process appended is not cut off with a partial record:
+    /// the segment ends there and the next record starts a new one.
+    #[test]
+    fn a_tear_that_cannot_be_cut_off_ends_only_its_segment() {
+        let dir = crate::test_tmp::tempdir();
+        let mut writer = Writer::open(cfg(dir.path())).unwrap();
+        writer.append(&tx(1, "insert")).unwrap();
+        let mut other = Writer::open(cfg(dir.path())).unwrap();
+        other.append(&tx(2, "insert")).unwrap();
+        writer.fail_after = Some(5);
+        assert!(writer.append(&tx(3, "insert")).is_err());
+        writer.append(&tx(4, "insert")).unwrap();
+        assert_eq!(list_segments(dir.path()).unwrap().len(), 2);
+        assert_eq!(recovered(dir.path(), 1000), [1, 2, 4]);
+    }
+
+    /// A crash may leave less than a record header. Records appended behind
+    /// it would never be read.
+    #[test]
+    fn a_torn_record_header_is_cut_off_at_startup() {
+        for torn in [1, HEADER as u64 - 1] {
+            let dir = crate::test_tmp::tempdir();
+            let mut writer = Writer::open(cfg(dir.path())).unwrap();
+            writer.append(&tx(1, "insert")).unwrap();
+            let end = writer.len;
+            writer.append(&tx(2, "insert")).unwrap();
+            truncate_file(&writer.path, end + torn).unwrap();
+            assert_eq!(recovered(dir.path(), 1000), [1]);
+
+            let mut writer = Writer::open(cfg(dir.path())).unwrap();
+            writer.append(&tx(2, "insert")).unwrap();
+            assert_eq!(recovered(dir.path(), 1000), [1, 2]);
+        }
+    }
+
+    #[test]
+    fn records_written_out_of_order_are_recovered_in_commit_order() {
+        let dir = crate::test_tmp::tempdir();
+        let mut writer = Writer::open(cfg(dir.path())).unwrap();
+        for seq in [2, 1, 4, 3] {
+            writer.append(&tx(seq, "insert")).unwrap();
+        }
+        assert_eq!(recovered(dir.path(), 1000), [1, 2, 3, 4]);
+        assert_eq!(recovered(dir.path(), 2), [3, 4], "the newest are kept");
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_written_is_counted_as_dropped() {
+        let dir = crate::test_tmp::tempdir();
+        let mut c = cfg(&dir.path().join("journal"));
+        c.segment_bytes = 1; // every record after the first needs a new file
+        let (store, _) = SegmentStore::open(c.clone(), 1000, usize::MAX).unwrap();
+        let journal = TransactionJournal::new().with_sink(store.spawn_writer().unwrap());
+        fs::remove_dir_all(&c.dir).unwrap();
+        for _ in 0..3 {
+            journal.record_committed_sync(tx(0, "insert"), "COMMIT");
+        }
+        journal.flush_sink();
+        assert_eq!(journal.stats().await.dropped_total, 2);
+        assert!(!journal.is_durable());
     }
 
     #[cfg(unix)]

@@ -1,6 +1,6 @@
 # Recipe: Survive PostgreSQL Primary Failover Without Dropping Sessions (`tr_mode`)
 
-> **Use case:** You run PostgreSQL with Patroni, repmgr, Stolon, Amazon RDS/Aurora, or Cloud SQL and want client sessions — including interrupted reads and uncommitted multi-statement transactions — to survive a planned switchover or sudden primary crash (`kill -9`) with zero application retries.
+> **Use case:** You run PostgreSQL with Patroni, repmgr, Stolon, Amazon RDS/Aurora, or Cloud SQL and want client sessions — including interrupted reads and uncommitted multi-statement transactions — to survive a planned switchover or sudden primary crash (`kill -9`). [Limits](#limits) lists the cases in which the application still gets an error.
 
 ---
 
@@ -59,7 +59,24 @@ role = "primary"
 host = "pg-2"
 port = 5432
 role = "standby"
+
+# The proxy itself logs in to the new primary. Unless the backends trust its address, it
+# needs the passwords (see Limits):
+# [auth]
+# mode = "scram"
+# auth_file = "/etc/heliosproxy/userlist.txt"
 ```
+
+---
+
+## Limits
+
+- **Unknown outcomes.** An autocommit write or a `COMMIT` that was sent when the connection broke may have been applied. The proxy does not send it again: the client gets `08007` and has to check the outcome. An interrupted read outside a transaction is repeated only if `tr_read_functions` lists every word in front of a `(`, built-in functions such as `count` and forms such as `IN (...)` included; otherwise it gets `08007` as well.
+- **Partial results.** When a part of the result has reached the client, the statement is not repeated: the client gets an error or its session is closed.
+- **Pass-through authentication.** With `[auth] mode = "passthrough"` (the default) the proxy does not hold the users' passwords. If the new primary asks for one, the session ends with `08006`. Use `[auth] mode = "scram"` with an `auth_file` that holds the passwords in plain text, or let the backends trust the proxy's address.
+- **State that only the old primary had.** A session that holds temporary tables, `WITH HOLD` cursors, SQL `PREPARE` statements, `LISTEN` registrations or session-level advisory locks is ended with `08006`. `[tr] restore_temp_tables` and `[tr] restore_cursors`, both off by default, recreate [some temporary tables and cursors](../configuration.md#temporary-tables-and-cursors-after-a-failover-tr). A cursor is restored by running its query again, so the query needs a stable result order.
+- **Isolation levels.** A transaction at `REPEATABLE READ` or `SERIALIZABLE` is not replayed.
+- **Promotion.** The proxy follows the new leader. Patroni or another HA manager promotes it and fences the old one.
 
 ---
 

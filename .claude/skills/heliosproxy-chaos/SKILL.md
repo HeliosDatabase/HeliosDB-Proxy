@@ -100,4 +100,4 @@ See `heliosproxy-switchover` for `[switchover]`, `[topology]`, and
 - `heliosproxy-topology` — observe node state and cordoning (`/nodes/{addr}/disable`)
 - `heliosproxy-switchover` — `[switchover]` hold gate and primary promotion
 - `heliosproxy-time-travel` — replay committed journal windows (`/api/replay`)
-- Code: [`src/admin.rs`](../../src/admin.rs), [`src/server/mod.rs`](../../src/server/mod.rs)
+- Code: [`src/admin.rs`](../../../src/admin.rs), [`src/server/mod.rs`](../../../src/server/mod.rs)

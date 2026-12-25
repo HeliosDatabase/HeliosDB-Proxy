@@ -141,6 +141,9 @@ pub struct PooledBackendConn {
     /// Handed back with the connection, so the borrower can cancel a
     /// statement it abandons on it.
     pub backend_key: Option<crate::protocol::CancelKeyData>,
+    /// The address the connection is open to, which `backend_key` belongs to
+    /// (`None`: the borrower asks the socket).
+    pub peer: Option<std::net::SocketAddr>,
     /// What is known about its settings ([`ParkedSettings`]).
     pub settings: ParkedSettings,
     /// The connection's slot under its tenant's `pool_max_connections`.
@@ -156,6 +159,7 @@ impl PooledBackendConn {
             stream: stream.into(),
             slot: None,
             backend_key: None,
+            peer: None,
             settings: ParkedSettings::default(),
             tenant_slot: None,
             opened_at: Instant::now(),
@@ -174,6 +178,7 @@ impl PooledBackendConn {
             backend_key: conn
                 .backend_key
                 .map(|(pid, key)| crate::protocol::CancelKeyData::from_legacy(pid, key)),
+            peer: None,
             settings: conn.settings,
             tenant_slot: conn.tenant_slot,
             opened_at: conn.opened_at,
@@ -301,10 +306,9 @@ pub struct BackendIdlePool {
     handed_over: AtomicU64,
     /// The no-credential warning was logged.
     no_credential_warned: std::sync::atomic::AtomicBool,
-    /// Lazily initialized per-worker cache-padded idle stacks for
-    /// `thread_per_core` mode. Kept at the end of the struct so default
-    /// `work_stealing` mode preserves the baseline field layout and pays zero
-    /// shard allocations or locks.
+    /// `[runtime] mode = "thread_per_core"`: one shard per worker, which then
+    /// holds every parked connection instead of `idle`
+    /// ([`Self::shard_by_worker`]). Never set in the default mode.
     worker_shards: std::sync::OnceLock<Box<super::local_pool::WorkerShards>>,
 }
 
@@ -421,60 +425,53 @@ impl BackendIdlePool {
         self.checkout_parked(key, opts, Some(wanted_guc_digest), false)
     }
 
+    /// Park connections in one shard per worker from now on
+    /// (`thread_per_core`). Called once, before anything is parked.
+    pub(crate) fn shard_by_worker(&self, workers: usize) {
+        debug_assert!(self.idle.is_empty(), "connections are already parked");
+        self.worker_shards
+            .get_or_init(|| Box::new(super::local_pool::WorkerShards::new(workers)));
+    }
+
+    /// [`Self::checkout_parked`] with one shard per worker: the current
+    /// worker's own connection first, then one another worker parked.
     #[inline(never)]
-    fn checkout_worker_shard(
+    fn checkout_sharded(
         &self,
+        shards: &super::local_pool::WorkerShards,
         key: &str,
         opts: LeaseOptions,
         wanted_guc_digest: Option<[u8; 32]>,
         plain_only: bool,
     ) -> Option<PooledBackendConn> {
-        let worker_id = crate::runtime::worker_id()?;
-        let shards = self.worker_shards.get()?;
-        let conn = shards.pop_for_worker(
-            worker_id,
-            key,
-            wanted_guc_digest,
-            plain_only,
-            opts.max_lifetime,
-            opts.probe,
-            Self::probe_alive,
-            |expired, stale| {
-                self.total_idle.fetch_sub(1, Ordering::Relaxed);
-                if expired {
-                    self.lifetime_expired.fetch_add(1, Ordering::Relaxed);
-                } else if stale {
-                    self.stale_evicted.fetch_add(1, Ordering::Relaxed);
-                }
-            },
-        )?;
-        self.total_idle.fetch_sub(1, Ordering::Relaxed);
-        self.reuses.fetch_add(1, Ordering::Relaxed);
-        Some(conn)
-    }
-
-    #[inline(never)]
-    fn checkin_worker_shard(
-        &self,
-        worker_id: usize,
-        key: &str,
-        conn: PooledBackendConn,
-        max_idle: usize,
-    ) -> bool {
-        let shards = self
-            .worker_shards
-            .get_or_init(|| Box::new(super::local_pool::WorkerShards::new()));
-        let local_cap = max_idle
-            .max(1)
-            .div_ceil(crate::runtime::num_workers().max(1))
-            .max(1);
-        if !shards.push_for_worker(worker_id, key, conn, local_cap) {
+        let worker = crate::runtime::worker_id();
+        while let Some(parked) = shards.take(worker, key, wanted_guc_digest, plain_only) {
             self.total_idle.fetch_sub(1, Ordering::Relaxed);
-            self.over_capacity.fetch_add(1, Ordering::Relaxed);
-            return false;
+            let mut conn = parked.conn;
+            if conn.expired(opts.max_lifetime) {
+                self.lifetime_expired.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // Probed on the event loop that watched it while it was parked,
+            // and once more on its way to another one.
+            let alive = !opts.probe || Self::probe_alive(&mut conn.stream);
+            let leased = if !alive {
+                None
+            } else if parked.home == worker {
+                Some(conn)
+            } else {
+                match conn.stream.into_current_runtime(opts.probe) {
+                    Ok(stream) => Some(PooledBackendConn { stream, ..conn }),
+                    Err(_) => None,
+                }
+            };
+            if leased.is_some() {
+                self.reuses.fetch_add(1, Ordering::Relaxed);
+                return leased;
+            }
+            self.stale_evicted.fetch_add(1, Ordering::Relaxed);
         }
-        self.parked.fetch_add(1, Ordering::Relaxed);
-        true
+        None
     }
 
     fn checkout_parked(
@@ -484,11 +481,8 @@ impl BackendIdlePool {
         wanted_guc_digest: Option<[u8; 32]>,
         plain_only: bool,
     ) -> Option<PooledBackendConn> {
-        if crate::runtime::tpc_active() {
-            if let Some(conn) = self.checkout_worker_shard(key, opts, wanted_guc_digest, plain_only)
-            {
-                return Some(conn);
-            }
+        if let Some(shards) = self.worker_shards.get() {
+            return self.checkout_sharded(shards, key, opts, wanted_guc_digest, plain_only);
         }
         let mut guard = self.idle.get_mut(key)?;
         if let Some(wanted) = wanted_guc_digest {
@@ -624,10 +618,15 @@ impl BackendIdlePool {
             self.over_capacity.fetch_add(1, Ordering::Relaxed);
             return false; // `conn` dropped here → socket closed.
         }
-        if crate::runtime::tpc_active() {
-            if let Some(worker_id) = crate::runtime::worker_id() {
-                return self.checkin_worker_shard(worker_id, key, conn, max_idle);
+        if let Some(shards) = self.worker_shards.get() {
+            let parked = shards.park(crate::runtime::worker_id(), key, conn, max_idle);
+            if parked {
+                self.parked.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.total_idle.fetch_sub(1, Ordering::Relaxed);
+                self.over_capacity.fetch_add(1, Ordering::Relaxed);
             }
+            return parked;
         }
         let mut entry = self.idle.entry(key.to_string()).or_default();
         if entry.len() >= max_idle.max(1) {
@@ -644,49 +643,14 @@ impl BackendIdlePool {
         true
     }
 
-    /// Reap idle/lifetime-expired connections from the current `thread_per_core`
-    /// worker's shard without contending on other workers.
-    pub fn reap_local_for_worker(
-        &self,
-        idle_ttl: Option<Duration>,
-        max_lifetime: Option<Duration>,
-        keep_newest: usize,
-    ) -> (usize, usize) {
-        let Some(worker_id) = crate::runtime::worker_id() else {
-            return (0, 0);
-        };
-        let Some(shards) = self.worker_shards.get() else {
-            return (0, 0);
-        };
-        let (idle_closed, expired) =
-            shards.reap_for_worker(worker_id, idle_ttl, max_lifetime, keep_newest);
-        let total = idle_closed + expired;
-        if total > 0 {
-            self.total_idle.fetch_sub(total, Ordering::Relaxed);
-        }
-        if idle_closed > 0 {
-            self.reaped.fetch_add(idle_closed as u64, Ordering::Relaxed);
-        }
-        if expired > 0 {
-            self.lifetime_expired
-                .fetch_add(expired as u64, Ordering::Relaxed);
-        }
-        (idle_closed, expired)
-    }
-
-    /// Close all idle connections owned by the current `thread_per_core` worker
-    /// on worker shutdown.
-    pub fn drain_local_for_worker(&self) -> usize {
-        let Some(worker_id) = crate::runtime::worker_id() else {
-            return 0;
-        };
-        let Some(shards) = self.worker_shards.get() else {
-            return 0;
-        };
-        let closed = shards.drain_for_worker(worker_id);
-        if closed > 0 {
-            self.total_idle.fetch_sub(closed, Ordering::Relaxed);
-        }
+    /// Close the connections `worker` parked, as that worker exits: their
+    /// sockets are registered with its runtime. Returns how many.
+    pub(crate) fn drain_worker(&self, worker: usize) -> usize {
+        let closed = self
+            .worker_shards
+            .get()
+            .map_or(0, |shards| shards.drain(worker));
+        self.total_idle.fetch_sub(closed, Ordering::Relaxed);
         closed
     }
 
@@ -704,7 +668,9 @@ impl BackendIdlePool {
     /// (`[pool_mode] min_idle`) and, with `closable`, beyond the number of
     /// idle closes each node may still take (its open connections above
     /// `[pool] min_connections`; a node not listed has no floor); and every
-    /// one older than `max_lifetime` (`None`: no limit), kept or not.
+    /// one older than `max_lifetime` (`None`: no limit), kept or not. A key
+    /// left without a parked connection is forgotten, so the pool does not
+    /// grow with the number of identities it has ever seen.
     /// Returns how many were closed.
     pub fn reap(
         &self,
@@ -714,6 +680,7 @@ impl BackendIdlePool {
         mut closable: Option<&mut std::collections::HashMap<String, usize>>,
     ) -> usize {
         if idle_ttl.is_none() && max_lifetime.is_none() {
+            self.forget_empty_keys();
             return 0;
         }
         let (mut idle_closed, mut expired) = (0usize, 0usize);
@@ -750,6 +717,12 @@ impl BackendIdlePool {
                 false
             });
         }
+        self.forget_empty_keys();
+        if let Some(shards) = self.worker_shards.get() {
+            let (idle, old) = shards.reap(idle_ttl, max_lifetime, keep_newest, closable);
+            idle_closed += idle;
+            expired += old;
+        }
         let closed = idle_closed + expired;
         if closed > 0 {
             self.total_idle.fetch_sub(closed, Ordering::Relaxed);
@@ -758,6 +731,12 @@ impl BackendIdlePool {
                 .fetch_add(expired as u64, Ordering::Relaxed);
         }
         closed
+    }
+
+    /// Remove the keys that hold no parked connection. The map locks a shard
+    /// while it looks at it, so a check-in is never lost.
+    fn forget_empty_keys(&self) {
+        self.idle.retain(|_, stack| !stack.is_empty());
     }
 
     /// Liveness probe for an idle parked connection: a clean idle backend has
@@ -1333,6 +1312,32 @@ mod tests {
         assert!(pool.checkout(&key).is_none());
     }
 
+    #[tokio::test]
+    async fn reaper_forgets_the_keys_without_a_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool = BackendIdlePool::new(4, 100);
+        let mut peers = Vec::new();
+        for user in ["a", "b", "c"] {
+            let (client, peer) = live_pair(&listener).await;
+            pool.checkin(&pool_key("n", user, "d"), client);
+            peers.push(peer);
+        }
+        // Taken out by a client: its key is empty, with or without a TTL.
+        assert!(pool.checkout(&pool_key("n", "a", "d")).is_some());
+        assert_eq!(pool.reap(None, None, 0, None), 0);
+        assert_eq!(pool.idle.len(), 2);
+
+        // Closed by the reaper itself.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(pool.reap_idle(Duration::from_millis(5)), 2);
+        assert_eq!(pool.idle.len(), 0);
+
+        // The key is usable again.
+        let key = pool_key("n", "a", "d");
+        pool.checkin(&key, live_stream(&listener).await);
+        assert_eq!(pool.idle_count_for(&key), 1);
+    }
+
     /// A parked connection opened `age` ago.
     fn aged(stream: TcpStream, age: Duration) -> PooledConn {
         PooledConn {
@@ -1565,6 +1570,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sem = Arc::new(tokio::sync::Semaphore::new(2));
         let pool = BackendIdlePool::new(8, 1000);
+        pool.shard_by_worker(4);
         let key_a = pool_key("10.0.0.1:5432", "u", "d");
         let key_b = pool_key("10.0.0.2:5432", "u", "d");
         let mut server_halves = Vec::new();
@@ -1602,5 +1608,259 @@ mod tests {
         // Off-worker calls (e.g., health failover) also evict across shards.
         assert_eq!(pool.evict_idle_for_node("10.0.0.2:5432"), 1);
         assert_eq!(pool.idle_count(), 0);
+    }
+
+    /// What a worker of a four-worker `thread_per_core` server does with the
+    /// pool, on a thread and an event loop of its own as there.
+    fn on_worker<T: Send>(id: usize, work: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let _entered = rt.enter();
+                let _worker = crate::runtime::enter_worker_context(id, 4);
+                work()
+            });
+            worker.join().unwrap()
+        })
+    }
+
+    /// A connected pair whose client half belongs to the current event loop,
+    /// and the server half as a plain socket the test keeps.
+    fn sharded_conn(listener: &std::net::TcpListener) -> (TcpStream, std::net::TcpStream) {
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        // A test whose client half never writes fails instead of waiting.
+        server
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        (TcpStream::from_std(client).unwrap(), server)
+    }
+
+    /// A worker without an idle connection of the identity leases the one
+    /// another worker parked, and it works on the borrower's event loop. A
+    /// connection the proxy cannot open again (pass-through authentication)
+    /// must not be out of reach of the clients of other workers.
+    #[test]
+    fn a_worker_leases_what_another_worker_parked() {
+        use std::io::{Read, Write};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pool = BackendIdlePool::new(8, 100);
+        pool.shard_by_worker(4);
+        let key = pool_key("n", "u", "d");
+
+        let home = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut server = {
+            let _entered = home.enter();
+            let _worker = crate::runtime::enter_worker_context(3, 4);
+            let (client, server) = sharded_conn(&listener);
+            assert!(pool.checkin(&key, client));
+            server
+        };
+
+        std::thread::scope(|scope| {
+            let borrower = scope.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let _worker = crate::runtime::enter_worker_context(1, 4);
+                    let mut conn = pool.checkout(&key).expect("parked by worker 3");
+                    assert!(pool.checkout(&key).is_none(), "handed out once");
+                    // The home loop is not running: it cannot be what wakes this.
+                    conn.write_all(b"ping").await.unwrap();
+                    let mut reply = [0u8; 4];
+                    conn.read_exact(&mut reply).await.unwrap();
+                    reply
+                })
+            });
+            let mut request = [0u8; 4];
+            server.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"ping");
+            server.write_all(b"pong").unwrap();
+            assert_eq!(&borrower.join().unwrap(), b"pong");
+        });
+        assert_eq!(pool.idle_count(), 0);
+        assert_eq!(pool.reuses(), 1);
+    }
+
+    /// The idle cap of an identity is one for the pool, not one per worker,
+    /// and a worker leases its own newest connection first.
+    #[test]
+    fn the_idle_cap_counts_the_connections_of_all_workers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pool = BackendIdlePool::new(3, 100);
+        pool.shard_by_worker(4);
+        let key = pool_key("n", "u", "d");
+        let mut servers = Vec::new();
+        let mut parked = Vec::new();
+        for worker in [0, 1, 2, 3, 0] {
+            let (kept, local, server) = on_worker(worker, || {
+                let (client, server) = sharded_conn(&listener);
+                let local = client.local_addr().unwrap();
+                (pool.checkin(&key, client), local, server)
+            });
+            servers.push(server);
+            parked.push((worker, kept, local));
+        }
+        let kept: Vec<bool> = parked.iter().map(|(_, kept, _)| *kept).collect();
+        assert_eq!(kept, [true, true, true, false, false]);
+        assert_eq!(pool.idle_count(), 3);
+        assert_eq!(pool.idle_count_for(&key), 3);
+
+        // Every worker parks by turns; each is given its own back first.
+        let own = on_worker(2, || pool.checkout(&key).unwrap().local_addr().unwrap());
+        assert_eq!(own, parked[2].2);
+        assert_eq!(pool.idle_count_for(&key), 2);
+        // A place is free again, whichever worker wants it.
+        let again = on_worker(3, || {
+            let (client, server) = sharded_conn(&listener);
+            (pool.checkin(&key, client), server)
+        });
+        assert!(again.0);
+        assert_eq!(pool.idle_count_for(&key), 3);
+    }
+
+    /// The idle reaper's rules hold over all shards together: the newest
+    /// `keep_newest` of an identity stay wherever they are parked, and a node
+    /// loses connections only down to its floor.
+    #[test]
+    fn the_reaper_applies_its_floors_over_all_workers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pool = BackendIdlePool::new(8, 100);
+        pool.shard_by_worker(4);
+        let key = pool_key("n", "u", "d");
+        let mut servers = Vec::new();
+        for worker in 0..4 {
+            servers.push(on_worker(worker, || {
+                let (client, server) = sharded_conn(&listener);
+                assert!(pool.checkin(&key, client));
+                server
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        let ttl = Some(Duration::from_millis(5));
+        assert_eq!(pool.reap(ttl, None, 2, None), 2, "keeps the newest two");
+        assert_eq!(pool.idle_count_for(&key), 2);
+
+        let mut closable = std::collections::HashMap::from([("n".to_string(), 1usize)]);
+        assert_eq!(pool.reap(ttl, None, 0, Some(&mut closable)), 1);
+        assert_eq!(
+            pool.reap(ttl, None, 0, Some(&mut closable)),
+            0,
+            "at the floor"
+        );
+        assert_eq!(pool.idle_count_for_node("n"), 1);
+        // The lifetime limit closes it nevertheless.
+        assert_eq!(pool.reap(None, Some(Duration::from_millis(1)), 1, None), 1);
+        assert_eq!(pool.idle_count(), 0);
+        assert_eq!(pool.reaped(), 3);
+        assert_eq!(pool.lifetime_expired(), 1);
+    }
+
+    /// A connection the peer closed while another worker had it parked is
+    /// dropped, not moved to the borrower and handed out: also when that
+    /// worker is busy and its event loop does not know of the close yet.
+    #[test]
+    fn a_dead_connection_of_another_worker_is_not_handed_out() {
+        for home_turns in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let pool = BackendIdlePool::new(8, 100);
+            pool.shard_by_worker(4);
+            let key = pool_key("n", "u", "d");
+            let home = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let server = home.block_on(async {
+                let _worker = crate::runtime::enter_worker_context(0, 4);
+                let (client, server) = sharded_conn(&listener);
+                assert!(pool.checkin(&key, client));
+                server
+            });
+            drop(server);
+            if home_turns {
+                home.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
+            }
+            assert!(
+                on_worker(1, || pool.checkout(&key).is_none()),
+                "{home_turns}"
+            );
+            assert_eq!(pool.stale_evicted(), 1);
+            assert_eq!(pool.idle_count(), 0);
+            assert_eq!(pool.idle_count_for(&key), 0);
+        }
+    }
+
+    /// With multiplexed settings the connection that already has the
+    /// session's settings is leased, also when another worker parked it; only
+    /// when no worker has one does the session get another connection.
+    #[test]
+    fn matching_settings_are_looked_for_in_every_shard() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pool = BackendIdlePool::new(8, 100);
+        pool.shard_by_worker(4);
+        let key = pool_key("n", "u", "d");
+        let _servers: Vec<_> = [(0, 1), (2, 2)]
+            .into_iter()
+            .map(|(worker, digest)| {
+                on_worker(worker, || {
+                    let (stream, server) = sharded_conn(&listener);
+                    let conn = PooledConn {
+                        stream,
+                        slot: None,
+                        backend_key: None,
+                        settings: ParkedSettings {
+                            guc_digest: [digest; 32],
+                            ..ParkedSettings::default()
+                        },
+                        tenant_slot: None,
+                        opened_at: Instant::now(),
+                    };
+                    assert!(pool.checkin_conn_capped(&key, conn, 8));
+                    server
+                })
+            })
+            .collect();
+        let lease = |digest: u8| {
+            on_worker(0, || {
+                pool.checkout_backend_matching(&key, LeaseOptions::PROBED, [digest; 32])
+                    .map(|conn| conn.settings.guc_digest[0])
+            })
+        };
+        assert_eq!(lease(2), Some(2), "not the worker's own");
+        assert_eq!(lease(3), Some(1), "none matches");
+        assert_eq!(lease(1), None);
+    }
+
+    /// A worker that exits closes what it parked, and only that.
+    #[test]
+    fn an_exiting_worker_closes_only_its_own_connections() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pool = BackendIdlePool::new(8, 100);
+        pool.shard_by_worker(4);
+        let key = pool_key("n", "u", "d");
+        let _servers: Vec<_> = [0, 0, 1]
+            .into_iter()
+            .map(|worker| {
+                on_worker(worker, || {
+                    let (client, server) = sharded_conn(&listener);
+                    assert!(pool.checkin(&key, client));
+                    server
+                })
+            })
+            .collect();
+        assert_eq!(pool.drain_worker(0), 2);
+        assert_eq!(pool.idle_count(), 1);
+        assert_eq!(pool.idle_count_for(&key), 1);
+        assert_eq!(pool.drain_worker(0), 0);
     }
 }

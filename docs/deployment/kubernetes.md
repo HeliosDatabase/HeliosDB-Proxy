@@ -93,6 +93,9 @@ data:
     name = "standby-1"
 ```
 
+Transaction pooling with pass-through authentication (the default) has a limit: see
+[Pool Mode](../configuration.md#pool-mode-pool_mode).
+
 ---
 
 ## Deployment Pattern
@@ -135,7 +138,7 @@ spec:
         fsGroup: 65534
       containers:
         - name: heliosproxy
-          image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0
+          image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0
           args:
             - "--config"
             - "/etc/heliosproxy/config.toml"
@@ -148,7 +151,7 @@ spec:
               protocol: TCP
           env:
             - name: RUST_LOG
-              value: "heliosdb_proxy=info"
+              value: "info"
           volumeMounts:
             - name: config
               mountPath: /etc/heliosproxy
@@ -197,6 +200,9 @@ On pod termination the proxy closes its listeners, `/health/ready` answers 503 (
 pod leaves the Service endpoints), and each session ends with FATAL `57P01` once nothing
 of it is in flight. Set `terminationGracePeriodSeconds` above
 `shutdown_drain_timeout_secs`, or lower that key.
+
+With `[runtime] mode = "thread_per_core"` (off by default) and `workers = 0`, the proxy starts
+as many worker threads as `limits.cpu` allows: two in this example.
 
 ### Service
 
@@ -289,7 +295,7 @@ spec:
 
         # ── HeliosProxy Sidecar ───────────────────────────────
         - name: heliosproxy
-          image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0
+          image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0
           args:
             - "--config"
             - "/etc/heliosproxy/config.toml"
@@ -300,7 +306,7 @@ spec:
               containerPort: 9090
           env:
             - name: RUST_LOG
-              value: "heliosdb_proxy=info"
+              value: "info"
           volumeMounts:
             - name: proxy-config
               mountPath: /etc/heliosproxy
@@ -353,8 +359,8 @@ HeliosProxy provides three health endpoints for Kubernetes probes:
 | Probe | Endpoint | Purpose |
 |-------|----------|---------|
 | Liveness | `GET /health/live` | Restart the Pod if the proxy process is unresponsive. |
-| Readiness | `GET /health/ready` | Remove from Service endpoints if no healthy backends are available. |
-| Startup | `GET /health` | Allow extra time for initial backend connection establishment. |
+| Readiness | `GET /health/ready` | Remove from Service endpoints while the primary is unknown or unhealthy, or the proxy is draining. |
+| Startup | `GET /health` | Allow extra time for the process to start. |
 
 ### Probe Configuration
 
@@ -387,15 +393,23 @@ startupProbe:
   failureThreshold: 15
 ```
 
-The startup probe allows up to 30 seconds (15 failures at 2-second intervals) for the proxy to establish backend connections before the liveness probe begins.
+The startup probe allows up to 30 seconds (15 failures at 2-second intervals) for the admin API to answer before the liveness probe begins. `/health` and `/health/live` do not check the backends. The health paths need no token.
 
 ---
 
 ## Prometheus ServiceMonitor
 
-For Prometheus Operator-based monitoring, create a ServiceMonitor to scrape proxy metrics.
+For Prometheus Operator-based monitoring, create a ServiceMonitor to scrape proxy metrics. `/metrics/prometheus` needs the admin token, so the monitor reads it from a Secret in its own namespace. The value is the `admin_token` of the configuration.
 
 ```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: heliosproxy-admin
+  namespace: default
+stringData:
+  token: replace-with-a-secret
+---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -413,7 +427,14 @@ spec:
       path: /metrics/prometheus
       interval: 15s
       scrapeTimeout: 10s
+      authorization:
+        type: Bearer
+        credentials:
+          name: heliosproxy-admin
+          key: token
 ```
+
+A scrape job that follows the `prometheus.io/*` annotations of the examples above has to send the same token.
 
 ### Available Metrics
 
@@ -426,9 +447,11 @@ spec:
 | `heliosdb_proxy_bytes_sent_total` | Counter | Total bytes sent to clients. |
 | `heliosdb_proxy_failovers_total` | Counter | Total failover events. |
 
+The [Admin API Reference](../admin-api.md#get-metricsprometheus) lists all series.
+
 ### Grafana Dashboard
 
-A sample Grafana dashboard JSON can be imported from the project repository. Key panels include:
+Useful panels for a dashboard:
 
 - Active connections over time
 - Query throughput (read vs. write)
@@ -609,7 +632,7 @@ resources:
 
 commonLabels:
   app.kubernetes.io/name: heliosproxy
-  app.kubernetes.io/version: "3.4.0"
+  app.kubernetes.io/version: "3.5.0"
   app.kubernetes.io/managed-by: kustomize
 ```
 
@@ -630,8 +653,8 @@ kubectl apply -k .
 kubectl logs deployment/heliosproxy -c heliosproxy
 
 # Common causes:
-# - Invalid configuration file (TOML parse error)
-# - Backend nodes unreachable (DNS resolution failure)
+# - Invalid configuration file (check it with `heliosdb-proxy check --config <file>`)
+# - An admin address other than loopback without an `admin_token`
 # - Port conflict with another container
 ```
 
@@ -639,17 +662,17 @@ kubectl logs deployment/heliosproxy -c heliosproxy
 
 ```bash
 # Check if backends are reachable from the proxy Pod
-kubectl exec deployment/heliosproxy -- curl -s http://localhost:9090/nodes
+kubectl exec deployment/heliosproxy -- curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/nodes
 
 # Verify backend DNS resolution
-kubectl exec deployment/heliosproxy -- nslookup heliosdb-primary.default.svc.cluster.local
+kubectl exec deployment/heliosproxy -- getent hosts heliosdb-primary.default.svc.cluster.local
 ```
 
 ### Connection Timeouts
 
 ```bash
 # Check proxy metrics for pool exhaustion
-kubectl exec deployment/heliosproxy -- curl -s http://localhost:9090/pools
+kubectl exec deployment/heliosproxy -- curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/pools
 
 # Increase pool size or switch to transaction pooling mode
 # Edit the ConfigMap and restart the Pods

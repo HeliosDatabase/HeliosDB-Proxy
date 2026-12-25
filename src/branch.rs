@@ -7,6 +7,14 @@
 //! other session is connected to the template, so the base database must be
 //! idle when a branch is created. This is not an instant copy-on-write clone.
 //!
+//! Every PostgreSQL branch database the proxy creates carries [`BRANCH_MARK`]
+//! as its comment. The governed tools ([`BranchManager`]) use and drop only
+//! databases with that mark, or those `[branch] route_allow` lists, so an
+//! agent cannot reach another database by calling it a branch. The mark is in
+//! the database cluster and does not depend on the proxy's memory. A database
+//! without it, such as a branch of a release before 3.5.0, is taken over with
+//! `COMMENT ON DATABASE "<name>" IS 'heliosdb-proxy branch'`.
+//!
 //! HeliosDB-Nano does not use this path. Nano selects a branch per connection:
 //! a client connects with the startup parameter `database=<db>@<branch>`. The
 //! proxy relays startup parameters unchanged, and its pool key, query-cache
@@ -22,6 +30,46 @@ use std::time::Duration;
 use crate::backend::types::TextValue;
 use crate::backend::{tls::default_client_config, BackendClient, BackendConfig, TlsMode};
 use crate::config::BranchConfig;
+
+/// The comment on a PostgreSQL database that the proxy created as a branch.
+pub(crate) const BRANCH_MARK: &str = "heliosdb-proxy branch";
+
+/// Whether the PostgreSQL database `name` (a valid branch name) is marked.
+async fn is_marked(c: &mut BackendClient, name: &str) -> Result<bool, String> {
+    let sql = format!(
+        "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = '{name}'"
+    );
+    let res = c
+        .simple_query(&sql)
+        .await
+        .map_err(|e| format!("look up branch: {e}"))?;
+    let mark = res.rows.first().and_then(|row| row.first());
+    Ok(matches!(mark, Some(TextValue::Text(mark)) if mark == BRANCH_MARK))
+}
+
+/// Create the PostgreSQL database `name` from `template` and mark it. One that
+/// cannot be marked is dropped again.
+async fn create_marked(c: &mut BackendClient, name: &str, template: &str) -> Result<(), String> {
+    c.execute(&build_create_branch_sql(false, name, template))
+        .await
+        .map_err(|e| format!("create branch: {e}"))?;
+    let mark = format!("COMMENT ON DATABASE \"{name}\" IS '{BRANCH_MARK}'");
+    let Err(e) = c.execute(&mark).await else {
+        return Ok(());
+    };
+    let kept = match c.execute(&build_drop_branch_sql(false, name)).await {
+        Ok(_) => String::new(),
+        Err(drop) => format!("; database {name:?} is left behind: {drop}"),
+    };
+    Err(format!("mark branch: {e}{kept}"))
+}
+
+fn not_a_branch(name: &str) -> String {
+    format!(
+        "database {name:?} is not a branch this proxy created (an operator can mark it with \
+         COMMENT ON DATABASE \"{name}\" IS '{BRANCH_MARK}', or list it in [branch] route_allow)"
+    )
+}
 
 fn admin_cfg(cfg: &BranchConfig) -> BackendConfig {
     BackendConfig {
@@ -152,6 +200,11 @@ fn extract_branch_list_rows(is_nano: bool, rows: Vec<Vec<TextValue>>) -> Vec<Str
         .collect()
 }
 
+/// The databases of [`list_branches_query`] with their comments.
+const LIST_MARKS: &str = "SELECT datname, shobj_description(oid, 'pg_database') FROM pg_database \
+     WHERE datistemplate = false AND datname NOT IN ('postgres','template0','template1') \
+     ORDER BY datname";
+
 fn list_branches_query(is_nano: bool) -> &'static str {
     if is_nano {
         "SHOW BRANCHES"
@@ -179,6 +232,9 @@ pub struct BranchManager {
         std::sync::Arc<rustls::ClientConfig>,
     )>,
     active: dashmap::DashMap<String, Option<String>>,
+    /// The HeliosDB-Nano branches this manager created: Nano has no comment
+    /// to read back, so nothing else tells them from other branches.
+    created_on_nano: dashmap::DashMap<String, ()>,
 }
 
 impl BranchManager {
@@ -190,6 +246,7 @@ impl BranchManager {
             detected_nano: AtomicBool::new(initial_nano),
             tls: None,
             active: dashmap::DashMap::new(),
+            created_on_nano: dashmap::DashMap::new(),
         }
     }
 
@@ -235,6 +292,62 @@ impl BranchManager {
         Ok(())
     }
 
+    /// Whether `[branch] route_allow` lists `name`. Once it lists anything it
+    /// is the whole set of usable names ([`Self::check_allowed`]).
+    fn is_listed(&self, name: &str) -> bool {
+        self.config.route_allow.iter().any(|a| a == name)
+    }
+
+    /// Whether `name` asks for the base database, not for a branch.
+    fn names_base(&self, name: &str, base: &str) -> bool {
+        name == base
+            || (self.effective_is_nano() && (name == self.config.base_branch || name == "main"))
+    }
+
+    /// Check that `name` may be used as a branch: the base database, a name
+    /// in `route_allow`, a branch of the base database on HeliosDB-Nano, or a
+    /// PostgreSQL database with the proxy's mark, asked for on a connection of
+    /// `pool`. [`Self::switch`] and [`Self::resolve_database`] do not ask the
+    /// server: call this first with a name that a client gave.
+    pub async fn verify(
+        &self,
+        pool: &crate::gateway_pool::BackendClientPool,
+        name: &str,
+        fallback_base: Option<&str>,
+    ) -> Result<(), String> {
+        let name = name.trim();
+        let base = fallback_base
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.config.base_database);
+        if name.is_empty() || self.names_base(name, base) {
+            return Ok(());
+        }
+        self.check_allowed(name)?;
+        if self.is_listed(name) || self.effective_is_nano() {
+            return Ok(());
+        }
+        let cfg = self.dial_cfg();
+        let mut c = pool
+            .acquire(&cfg)
+            .await
+            .map_err(|e| format!("admin connect: {e}"))?;
+        if is_nano_client(&c) {
+            self.detected_nano.store(true, Ordering::Release);
+            pool.release(&cfg, c);
+            return Ok(());
+        }
+        match is_marked(&mut c, name).await {
+            Ok(marked) => {
+                pool.release(&cfg, c);
+                marked.then_some(()).ok_or_else(|| not_a_branch(name))
+            }
+            Err(e) => {
+                pool.discard(c);
+                Err(e)
+            }
+        }
+    }
+
     /// Effective database target string for `branch` (or `base` when `None`).
     pub fn format_target(&self, branch: Option<&str>, fallback_base: Option<&str>) -> BranchTarget {
         let base = fallback_base
@@ -266,6 +379,8 @@ impl BranchManager {
     }
 
     /// Create a sandbox branch `name` from `base` (or `config.base_database` / `config.base_branch`).
+    /// On PostgreSQL `base` is the base database, an empty template, a name in
+    /// `route_allow` or another branch: a branch is a copy its user can read.
     pub async fn create(&self, name: &str, base: Option<&str>) -> Result<BranchTarget, String> {
         self.check_allowed(name)?;
         let mut c = BackendClient::connect(&self.dial_cfg())
@@ -289,17 +404,35 @@ impl BranchManager {
                 "invalid base/parent {target_ref:?} (must match [A-Za-z0-9_-]{{1,63}})"
             ));
         }
-        let sql = build_create_branch_sql(is_nano, name, target_ref);
-        let r = c
-            .execute(&sql)
-            .await
-            .map_err(|e| format!("create branch: {e}"));
+        let r = if is_nano {
+            c.execute(&build_create_branch_sql(true, name, target_ref))
+                .await
+                .map(|_| {
+                    self.created_on_nano.insert(name.to_string(), ());
+                })
+                .map_err(|e| format!("create branch: {e}"))
+        } else {
+            let usable = if target_ref == self.config.base_database
+                || matches!(target_ref, "template0" | "template1")
+                || self.is_listed(target_ref)
+            {
+                Ok(true)
+            } else {
+                is_marked(&mut c, target_ref).await
+            };
+            match usable {
+                Ok(true) => create_marked(&mut c, name, target_ref).await,
+                Ok(false) => Err(not_a_branch(target_ref)),
+                Err(e) => Err(e),
+            }
+        };
         c.close().await;
         r?;
         Ok(self.format_target(Some(name), Some(base_db)))
     }
 
-    /// List existing branches/databases on the backend.
+    /// List the branches the governed tools can use: on PostgreSQL the marked
+    /// databases, or those `route_allow` lists once it lists any.
     pub async fn list(&self) -> Result<Vec<String>, String> {
         let mut c = BackendClient::connect(&self.dial_cfg())
             .await
@@ -308,13 +441,27 @@ impl BranchManager {
             self.detected_nano.store(true, Ordering::Release);
         }
         let is_nano = self.effective_is_nano();
+        let query = if is_nano {
+            list_branches_query(true)
+        } else {
+            LIST_MARKS
+        };
         let res = c
-            .simple_query(list_branches_query(is_nano))
+            .simple_query(query)
             .await
             .map_err(|e| format!("list branches: {e}"));
         c.close().await;
-        let res = res?;
-        Ok(extract_branch_list_rows(is_nano, res.rows))
+        let mut rows = res?.rows;
+        if !is_nano {
+            rows.retain(|row| match (row.first(), row.get(1)) {
+                (Some(TextValue::Text(name)), _) if !self.config.route_allow.is_empty() => {
+                    self.is_listed(name)
+                }
+                (_, Some(TextValue::Text(mark))) => mark == BRANCH_MARK,
+                _ => false,
+            });
+        }
+        Ok(extract_branch_list_rows(is_nano, rows))
     }
 
     /// Switch `owner`'s active sandbox branch (`""` or `"main"` / `base_database` resets to base).
@@ -327,13 +474,12 @@ impl BranchManager {
         let base = fallback_base
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.config.base_database);
-        let is_nano = self.effective_is_nano();
         match name.map(str::trim).filter(|s| !s.is_empty()) {
             None => {
                 self.active.remove(owner);
                 Ok(self.format_target(None, Some(base)))
             }
-            Some(b) if b == base || (is_nano && (b == self.config.base_branch || b == "main")) => {
+            Some(b) if self.names_base(b, base) => {
                 self.active.remove(owner);
                 Ok(self.format_target(None, Some(base)))
             }
@@ -362,10 +508,7 @@ impl BranchManager {
             let base = fallback_db
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&self.config.base_database);
-            if explicit == base
-                || (self.effective_is_nano()
-                    && (explicit == self.config.base_branch || explicit == "main"))
-            {
+            if self.names_base(explicit, base) {
                 return Ok(Some(base.to_string()));
             }
             self.check_allowed(explicit)?;
@@ -383,7 +526,10 @@ impl BranchManager {
         Ok(fallback_db.map(str::to_string))
     }
 
-    /// Drop sandbox branch `name` (refusing protected base/system databases and `"main"` on Nano).
+    /// Drop sandbox branch `name`. Refused are protected base/system databases
+    /// and `"main"` on Nano, and every name that is neither in `route_allow`
+    /// nor created by the proxy: on PostgreSQL the mark of the database tells,
+    /// on Nano, which has none, the branches this process created.
     pub async fn drop(&self, name: &str) -> Result<(), String> {
         self.check_allowed(name)?;
         if is_protected_target(&self.config, self.effective_is_nano(), name) {
@@ -404,20 +550,41 @@ impl BranchManager {
                 "refusing to drop protected database/branch {name:?}"
             ));
         }
-        let sql = build_drop_branch_sql(is_nano, name);
-        let r = c
-            .execute(&sql)
-            .await
-            .map_err(|e| format!("drop branch: {e}"));
+        let ours = if self.is_listed(name) {
+            Ok(())
+        } else if is_nano {
+            let created = self.created_on_nano.contains_key(name);
+            created.then_some(()).ok_or_else(|| {
+                format!(
+                    "refusing to drop branch {name:?}: this proxy did not create it since it \
+                     started (list it in [branch] route_allow, or drop it on the server)"
+                )
+            })
+        } else {
+            is_marked(&mut c, name)
+                .await
+                .and_then(|marked| marked.then_some(()).ok_or_else(|| not_a_branch(name)))
+        };
+        let r = match ours {
+            Ok(()) => c
+                .execute(&build_drop_branch_sql(is_nano, name))
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("drop branch: {e}")),
+            Err(e) => Err(e),
+        };
         c.close().await;
         r?;
+        self.created_on_nano.remove(name);
         self.active
             .retain(|_, active| active.as_deref() != Some(name));
         Ok(())
     }
 }
 
-/// Create a branch database/branch from `base` (or the configured default).
+/// Create a branch database/branch from `base` (or the configured default) for
+/// the operator, who may name any database. On PostgreSQL it is marked, so the
+/// governed tools can use it.
 pub async fn create(cfg: &BranchConfig, name: &str, base: Option<&str>) -> Result<(), String> {
     if !valid_ident(name) {
         return Err(format!(
@@ -446,16 +613,20 @@ pub async fn create(cfg: &BranchConfig, name: &str, base: Option<&str>) -> Resul
     } else {
         base.unwrap_or(&cfg.base_database)
     };
-    let sql = build_create_branch_sql(is_nano, name, target);
-    let r = c
-        .execute(&sql)
-        .await
-        .map_err(|e| format!("create branch: {}", e));
+    let r = if is_nano {
+        c.execute(&build_create_branch_sql(true, name, target))
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("create branch: {}", e))
+    } else {
+        create_marked(&mut c, name, target).await
+    };
     c.close().await;
-    r.map(|_| ())
+    r
 }
 
-/// Drop a branch database or Nano branch.
+/// Drop a branch database or Nano branch for the operator: any database but
+/// the protected ones.
 pub async fn drop(cfg: &BranchConfig, name: &str) -> Result<(), String> {
     if !valid_ident(name) {
         return Err(format!("invalid branch name '{}'", name));
@@ -607,5 +778,133 @@ mod tests {
             "postgres@feat-1"
         );
         assert_eq!(mgr.switch("u1", Some("main"), None).unwrap().branch, None);
+    }
+
+    use crate::gateway_pool::{test_pg, BackendClientPool};
+
+    /// A server on which `feat_1` carries the proxy's mark and `payroll` a
+    /// comment of its own.
+    async fn server() -> test_pg::TestPg {
+        test_pg::spawn(|sql| {
+            Ok(if sql.contains("datname = 'feat_1'") {
+                Some(BRANCH_MARK)
+            } else if sql.contains("datname = 'payroll'") {
+                Some("salaries")
+            } else {
+                None
+            })
+        })
+        .await
+    }
+
+    fn cfg_of(server: &test_pg::TestPg) -> BranchConfig {
+        BranchConfig {
+            enabled: true,
+            backend_host: "127.0.0.1".into(),
+            backend_port: server.port,
+            base_database: "appdb".into(),
+            ..BranchConfig::default()
+        }
+    }
+
+    /// Only a database with the proxy's mark is dropped, switched to or used.
+    #[tokio::test]
+    async fn a_database_the_proxy_did_not_create_is_no_branch() {
+        let server = server().await;
+        let mgr = BranchManager::new(cfg_of(&server));
+        let pool = BackendClientPool::new(2);
+        for name in ["payroll", "unknown"] {
+            let refused = mgr.drop(name).await.unwrap_err();
+            assert!(refused.contains("is not a branch"), "{refused}");
+            let refused = mgr.verify(&pool, name, Some("appdb")).await.unwrap_err();
+            assert!(refused.contains("is not a branch"), "{refused}");
+            let refused = mgr.create("copy", Some(name)).await.unwrap_err();
+            assert!(refused.contains("is not a branch"), "{refused}");
+        }
+        let changes = |log: Vec<String>| {
+            log.into_iter()
+                .filter(|sql| !sql.starts_with("SELECT"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(changes(server.log()), Vec::<String>::new());
+
+        mgr.verify(&pool, "feat_1", Some("appdb")).await.unwrap();
+        mgr.verify(&pool, "appdb", Some("appdb")).await.unwrap();
+        mgr.drop("feat_1").await.unwrap();
+        assert_eq!(
+            changes(server.log()),
+            [r#"DROP DATABASE IF EXISTS "feat_1""#]
+        );
+    }
+
+    /// The names of `route_allow` need no mark, and are then the only ones.
+    #[tokio::test]
+    async fn route_allow_names_the_usable_databases() {
+        let server = server().await;
+        let mgr = BranchManager::new(BranchConfig {
+            route_allow: vec!["payroll".into(), "appdb".into()],
+            ..cfg_of(&server)
+        });
+        let pool = BackendClientPool::new(2);
+        mgr.verify(&pool, "payroll", None).await.unwrap();
+        assert!(mgr.verify(&pool, "feat_1", None).await.is_err());
+        mgr.drop("payroll").await.unwrap();
+        assert!(mgr.drop("feat_1").await.is_err());
+        let refused = mgr.drop("appdb").await.unwrap_err();
+        assert!(refused.contains("protected"), "{refused}");
+        assert_eq!(server.log(), [r#"DROP DATABASE IF EXISTS "payroll""#]);
+    }
+
+    /// Both ways to create a branch mark it, and one that cannot be marked
+    /// does not stay.
+    #[tokio::test]
+    async fn a_created_branch_is_marked() {
+        let created = r#"CREATE DATABASE "new_1" TEMPLATE "appdb""#;
+        let marked = r#"COMMENT ON DATABASE "new_1" IS 'heliosdb-proxy branch'"#;
+        for operator in [false, true] {
+            let server = server().await;
+            let cfg = cfg_of(&server);
+            if operator {
+                create(&cfg, "new_1", None).await.unwrap();
+            } else {
+                BranchManager::new(cfg).create("new_1", None).await.unwrap();
+            }
+            assert_eq!(server.log(), [created, marked]);
+        }
+
+        let server = test_pg::spawn(|sql| match sql.starts_with("COMMENT") {
+            true => Err("must be owner"),
+            false => Ok(None),
+        })
+        .await;
+        let mgr = BranchManager::new(cfg_of(&server));
+        let refused = mgr.create("new_1", None).await.unwrap_err();
+        assert!(refused.contains("must be owner"), "{refused}");
+        assert_eq!(
+            server.log(),
+            [created, marked, r#"DROP DATABASE IF EXISTS "new_1""#]
+        );
+    }
+
+    /// HeliosDB-Nano has no mark: only branches this process created, or the
+    /// operator listed, are dropped.
+    #[tokio::test]
+    async fn a_nano_branch_of_unknown_origin_is_not_dropped() {
+        let server = server().await;
+        let mgr = BranchManager::new(BranchConfig {
+            route_mode: crate::config::BranchRouteMode::Nano,
+            ..cfg_of(&server)
+        });
+        assert!(mgr.drop("feat_1").await.is_err());
+        mgr.create("new-1", None).await.unwrap();
+        mgr.drop("new-1").await.unwrap();
+        assert!(mgr.drop("new-1").await.is_err());
+        assert_eq!(
+            server.log(),
+            [
+                "CREATE DATABASE BRANCH new-1 FROM main",
+                "DROP DATABASE BRANCH IF EXISTS new-1"
+            ]
+        );
     }
 }

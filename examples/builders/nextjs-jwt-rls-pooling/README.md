@@ -1,6 +1,6 @@
-# Next.js / Clerk / Auth0 / Supabase Auth JWT -> 0-RTT RLS Pooling Starter
+# Next.js / Clerk / Auth0 / Supabase Auth JWT -> RLS Pooling Starter
 
-> Terminate OIDC/JWKS JSON Web Tokens directly at HeliosProxy, bind verified `tenant_id` claims (`tenant_binding = "from_claim"`), enforce per-tenant pool caps and row filters (`[multi_tenancy]`), and multiplex PostgreSQL `SET ROLE` / `SET app.tenant_id` in transaction mode with **0 extra RTTs** on digest hits.
+> Terminate OIDC/JWKS JSON Web Tokens directly at HeliosProxy, bind verified `tenant_id` claims (`tenant_binding = "from_claim"`), enforce per-tenant pool caps and row filters (`[multi_tenancy]`), and multiplex PostgreSQL `SET ROLE` / `SET app.tenant_id` in transaction mode.
 
 ## Quick Start
 

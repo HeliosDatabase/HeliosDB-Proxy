@@ -698,7 +698,7 @@ fn comment_cost_hint(comment: &str) -> Option<u32> {
         .map(|b| b.strip_suffix("*/").unwrap_or(b))
         .or_else(|| comment.strip_prefix("--"))?
         .trim();
-    if body.len() >= 7 && body[..7].eq_ignore_ascii_case("helios:") {
+    if crate::protocol::starts_with_ci(body, "helios:") {
         let hints = &body[7..];
         return hints.split(',').find_map(|kv| {
             let (k, v) = kv.split_once('=').or_else(|| kv.split_once(':'))?;
@@ -708,7 +708,7 @@ fn comment_cost_hint(comment: &str) -> Option<u32> {
                 .flatten()
         });
     }
-    if body.len() >= 4 && body[..4].eq_ignore_ascii_case("cost") {
+    if crate::protocol::starts_with_ci(body, "cost") {
         let rest = body[4..].trim_start();
         let val = rest
             .strip_prefix('=')
@@ -925,6 +925,24 @@ mod tests {
         assert_eq!(
             estimator.extract_cost_hint("SELECT '/*helios:cost=10*/'"),
             None
+        );
+    }
+
+    #[test]
+    fn a_multibyte_comment_is_read_like_an_ascii_one() {
+        for base in [
+            "/*helios:route=primary,cost=50*/",
+            "/*cost=50*/",
+            "--cost=50",
+        ] {
+            assert_eq!(comment_cost_hint(base), Some(50), "{base}");
+            for (text, twin) in crate::protocol::multibyte_twins(base) {
+                assert_eq!(comment_cost_hint(&text), comment_cost_hint(&twin), "{text}");
+            }
+        }
+        assert_eq!(
+            QueryCostEstimator::new().cost("/* Привет, мир */ SELECT 1", CostHints::RaiseOnly),
+            1
         );
     }
 

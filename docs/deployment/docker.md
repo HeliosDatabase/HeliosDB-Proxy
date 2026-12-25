@@ -8,16 +8,17 @@ This guide covers building and running HeliosProxy in Docker, including Docker C
 
 ### Published Image
 
-Each release tag publishes `ghcr.io/heliosdatabase/hdb-heliosdb-proxy` (tags `3.4.0`,
-`3.4`, `latest`), built from [`docker/Dockerfile`](../../docker/Dockerfile) with
-`all-features,postgres-topology`. Its entrypoint is `heliosdb-proxy` and its default
+Each release tag publishes multi-arch `ghcr.io/heliosdatabase/hdb-heliosdb-proxy` (tags `3.5.0`,
+`3.5`, `latest`; `linux/amd64` and `linux/arm64`), packaged from verified `manylinux_2_28`
+release binaries via [`docker/Dockerfile.binary`](../../docker/Dockerfile.binary) with
+`all-features,postgres-topology,oads,observability`. Its entrypoint is `heliosdb-proxy` and its default
 command `--config /etc/helios/proxy.toml`:
 
 ```bash
 docker run -d --name heliosproxy --stop-timeout 70 \
   -p 6432:6432 -p 127.0.0.1:9090:9090 \
   -v $(pwd)/proxy.toml:/etc/helios/proxy.toml:ro \
-  ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0
+  ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0
 ```
 
 ### Graceful Stop
@@ -36,13 +37,13 @@ declares benches and tests):
 
 ```dockerfile
 # Stage 1: Build
-FROM rust:1.86-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
 WORKDIR /app
 COPY . .
 
 # Build with desired features
-ARG FEATURES="all-features,postgres-topology"
+ARG FEATURES="all-features,postgres-topology,oads,observability"
 RUN cargo build --release --features "${FEATURES}"
 
 # Stage 2: Runtime
@@ -79,13 +80,20 @@ docker build --build-arg FEATURES="pool-modes,ha-tr,postgres-topology" \
     -t heliosdb/proxy:ha .
 ```
 
-### Image Variants
+The repository's own [`docker/Dockerfile`](../../docker/Dockerfile) builds the full feature set
+as well; it reads its configuration from `/etc/helios/proxy.toml`.
 
-| Tag | Features | Size |
-|-----|----------|------|
-| `latest` | All features + PostgreSQL topology | ~35 MB |
-| `ha` | Pool modes + HA-TR + PostgreSQL topology | ~25 MB |
-| `minimal` | Pool modes only | ~20 MB |
+### Feature Sets
+
+Only the image with the full feature set is published. For a smaller one, build it yourself:
+
+| `FEATURES` | Contents |
+|------------|----------|
+| `all-features,postgres-topology,oads,observability` | Everything; the same set as the published image |
+| `pool-modes,ha-tr,postgres-topology` | Pooling, Transaction Replay, primary tracking through `[topology]` |
+| `pool-modes` | Pooling and Transaction Replay only |
+
+See [Feature Flags](../feature-flags.md).
 
 ---
 
@@ -110,27 +118,48 @@ docker run -d \
     heliosdb/proxy:latest \
     --listen 0.0.0.0:6432 \
     --admin 0.0.0.0:9090 \
+    --admin-token "$ADMIN_TOKEN" \
     --primary db-primary:5432 \
     --standby db-standby-1:5432
 ```
 
 ### Environment Variables
 
-Configuration values can be overridden with environment variables:
+The configuration file can take values from the environment, as `${NAME}` or
+`${NAME:-default}`:
+
+```toml
+listen_address = "0.0.0.0:6432"
+admin_address = "0.0.0.0:9090"
+admin_token = "${ADMIN_TOKEN}"
+
+[pool_mode]
+mode = "session"
+max_pool_size = ${MAX_POOL_SIZE:-100}
+
+[[nodes]]
+host = "${DB_HOST}"
+port = 5432
+role = "primary"
+```
 
 ```bash
 docker run -d \
     --name heliosproxy \
     -p 6432:6432 \
     -p 9090:9090 \
-    -e HELIOS_PROXY_LISTEN_ADDRESS=0.0.0.0:6432 \
-    -e HELIOS_PROXY_ADMIN_ADDRESS=0.0.0.0:9090 \
-    -e HELIOS_PROXY_POOL_MODE=transaction \
-    -e HELIOS_PROXY_MAX_POOL_SIZE=200 \
-    -e RUST_LOG=heliosdb_proxy=info \
+    -e ADMIN_TOKEN=replace-with-a-secret \
+    -e DB_HOST=db-primary \
+    -e MAX_POOL_SIZE=200 \
+    -e RUST_LOG=info \
     -v $(pwd)/config.toml:/etc/heliosproxy/config.toml:ro \
     heliosdb/proxy:latest
 ```
+
+`RUST_LOG` sets the log level and `HELIOS_DRAIN_TIMEOUT_SECS` replaces
+`shutdown_drain_timeout_secs`. No other variable changes a setting by its name: there is no
+`HELIOS_PROXY_*` scheme. See
+[Environment-variable substitution](../configuration.md#environment-variable-substitution).
 
 ### Health Checks
 
@@ -141,8 +170,8 @@ docker exec heliosproxy curl -s http://localhost:9090/health
 # Readiness
 docker exec heliosproxy curl -s http://localhost:9090/health/ready
 
-# Node status
-docker exec heliosproxy curl -s http://localhost:9090/nodes
+# Node status (needs the admin token)
+docker exec heliosproxy curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/nodes
 ```
 
 ---
@@ -156,7 +185,7 @@ version: "3.8"
 
 services:
   heliosproxy:
-    image: heliosdb/proxy:latest      # built above; or ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0 (config at /etc/helios/proxy.toml)
+    image: heliosdb/proxy:latest      # built above; or ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0 (config at /etc/helios/proxy.toml)
     stop_grace_period: 70s            # longer than shutdown_drain_timeout_secs (60)
     ports:
       - "6432:6432"
@@ -235,11 +264,14 @@ role = "primary"
 name = "primary"
 ```
 
+Transaction pooling with pass-through authentication (the default) has a limit: see
+[Pool Mode](../configuration.md#pool-mode-pool_mode).
+
 ---
 
 ## Docker Compose: 3-Node HA Cluster
 
-A production-grade setup with a primary, two standbys, and a proxy.
+A setup with a primary, two standbys, and a proxy.
 
 ```yaml
 version: "3.8"
@@ -261,7 +293,7 @@ services:
       db-standby-2:
         condition: service_healthy
     environment:
-      RUST_LOG: heliosdb_proxy=info
+      RUST_LOG: info
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9090/health/ready"]
       interval: 5s
@@ -442,31 +474,33 @@ docker compose up -d
 # View logs
 docker compose logs -f heliosproxy
 
-# Verify cluster health
-curl http://localhost:9090/nodes | jq .
+# Verify cluster health (the token is `admin_token` of the configuration)
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/nodes | jq .
 
 # Connect through the proxy
 psql -h localhost -p 6432 -U helios -d appdb
 ```
 
-### Testing Failover
+### Testing an Outage of the Primary
 
 ```bash
-# 1. Verify current primary
-curl -s http://localhost:9090/nodes | jq '.[] | select(.address | startswith("db-primary"))'
+# 1. Verify the current primary
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/topology | jq .currentPrimary
 
 # 2. Stop the primary
 docker compose stop db-primary
 
-# 3. Watch failover in proxy logs
+# 3. Watch the proxy mark it as unhealthy
 docker compose logs -f heliosproxy
 
-# 4. Verify new primary detected
-curl -s http://localhost:9090/nodes | jq .
-
-# 5. Restart the old primary
+# 4. Start it again
 docker compose start db-primary
 ```
+
+While the primary is down, writes wait for up to `write_timeout_secs` and then fail. The proxy
+does not promote a standby in this configuration. For a failover, let an HA manager promote
+one and set `[topology]`, so that the proxy follows it (see
+[Topology Providers](../topology-providers.md)).
 
 ---
 
@@ -552,8 +586,8 @@ docker compose logs -f heliosproxy
 # View last 200 lines
 docker compose logs --tail 200 heliosproxy
 
-# Filter by log level (requires RUST_LOG=debug)
-docker compose logs heliosproxy 2>&1 | grep -i error
+# Errors only
+docker compose logs heliosproxy 2>&1 | grep ERROR
 ```
 
 ### Enable Debug Logging
@@ -562,7 +596,7 @@ docker compose logs heliosproxy 2>&1 | grep -i error
 services:
   heliosproxy:
     environment:
-      RUST_LOG: heliosdb_proxy=debug
+      RUST_LOG: helios=debug
 ```
 
 ### Enable JSON Structured Logging

@@ -189,7 +189,8 @@ pub struct ProxyLatency {
     /// connected and authenticated.
     pub failover_reconnect: LatencyHistogram,
     /// End-to-end failover handling time from backend fault detection until
-    /// recovery finishes (reconnect + optional replay queue wait + replay).
+    /// recovery finishes (reconnect + optional replay queue wait + replay), or
+    /// until it is given up: a session that could not be recovered counts too.
     pub failover_duration: LatencyHistogram,
     /// Time spent queued waiting for a per-node replay permit
     /// (`max_concurrent_replays_per_node`).
@@ -283,7 +284,7 @@ impl ProxyLatency {
             (
                 &self.failover_duration,
                 "heliosdb_proxy_failover_duration_seconds",
-                "End-to-end failover duration from backend fault detection until recovery completes",
+                "End-to-end failover duration from backend fault detection until recovery completes or fails",
             ),
             (
                 &self.replay_queue_wait,

@@ -8,7 +8,7 @@ use super::*;
 
 /// Transaction pooling, without the harness's tenants (their active-query
 /// caps would serialize the sessions these tests run side by side).
-fn pooled(c: &mut ProxyConfig) {
+pub(super) fn pooled(c: &mut ProxyConfig) {
     c.multi_tenancy.enabled = false;
     c.pool_mode.mode = crate::config::PoolingMode::Transaction;
 }
@@ -35,7 +35,7 @@ fn dials(h: &Harness) -> usize {
 }
 
 /// Wait until `cond` holds.
-async fn eventually(what: &str, cond: impl Fn() -> bool) {
+pub(super) async fn eventually(what: &str, cond: impl Fn() -> bool) {
     let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
     while !cond() {
         assert!(
@@ -47,7 +47,7 @@ async fn eventually(what: &str, cond: impl Fn() -> bool) {
 }
 
 /// Wait until exactly `n` connections are parked.
-async fn until_idle(h: &Harness, n: usize) {
+pub(super) async fn until_idle(h: &Harness, n: usize) {
     eventually(&format!("{n} parked connections"), || {
         pool(h).idle_count() == n
     })

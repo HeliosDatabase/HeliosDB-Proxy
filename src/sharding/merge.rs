@@ -8,7 +8,7 @@
 
 use crate::backend::{BackendClient, BackendConfig, ColumnMeta, QueryResult, TextValue};
 use crate::config::PartialResultPolicy;
-use crate::protocol::{Message, MessageType};
+use crate::protocol::{ErrorResponse, Message, MessageType};
 use crate::sql_lex::{Piece, Pieces};
 use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
@@ -485,7 +485,7 @@ fn find_top_level_from(s: &str) -> Option<usize> {
             b'\'' => in_single = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && s[i..i + 4].eq_ignore_ascii_case("FROM") => {
+            _ if depth == 0 && bytes[i..i + 4].eq_ignore_ascii_case(b"FROM") => {
                 let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
                 let next_ok = i + 4 == bytes.len() || bytes[i + 4].is_ascii_whitespace();
                 if prev_ok && next_ok {
@@ -579,13 +579,7 @@ impl MergedQueryResult {
         let mut rd = BytesMut::new();
         rd.put_u16(ncols as u16);
         for (idx, col) in self.columns.iter().enumerate() {
-            let fmt = if result_formats.is_empty() {
-                0
-            } else if result_formats.len() == 1 {
-                result_formats[0]
-            } else {
-                result_formats.get(idx).copied().unwrap_or(0)
-            };
+            let fmt = result_format(result_formats, idx);
             rd.extend_from_slice(col.name.as_bytes());
             rd.put_u8(0);
             rd.put_i32(0);
@@ -601,7 +595,29 @@ impl MergedQueryResult {
     }
 
     /// Encode `NoticeResponse*` + `DataRow*` + `CommandComplete` without `RowDescription` or `ReadyForQuery`.
+    /// An `ErrorResponse` instead if a column cannot be given in the format asked for.
     pub fn encode_execute_frames(&self, result_formats: &[i16]) -> Vec<u8> {
+        let refused = |message: &str| {
+            let fields = [
+                ('S', "ERROR"),
+                ('V', "ERROR"),
+                ('C', "0A000"),
+                ('M', message),
+            ];
+            let fields = fields.map(|(field, value): (char, &str)| (field, value.to_string()));
+            let error = ErrorResponse {
+                fields: fields.into(),
+            };
+            error.encode().encode().to_vec()
+        };
+        self.execute_frames(result_formats)
+            .unwrap_or_else(|message| refused(&message))
+    }
+
+    /// [`Self::encode_execute_frames`], or why the client cannot have a column
+    /// in the format it asked for: the shards answer in text, and not every
+    /// type can be converted from that.
+    pub(crate) fn execute_frames(&self, result_formats: &[i16]) -> Result<Vec<u8>, String> {
         let mut reply = Vec::with_capacity(256 + self.rows.len() * 64);
         for notice in &self.notices {
             let mut n = BytesMut::new();
@@ -619,23 +635,22 @@ impl MergedQueryResult {
             let mut dr = BytesMut::new();
             dr.put_u16(row.len() as u16);
             for (idx, cell) in row.iter().enumerate() {
-                let fmt = if result_formats.is_empty() {
-                    0
-                } else if result_formats.len() == 1 {
-                    result_formats[0]
-                } else {
-                    result_formats.get(idx).copied().unwrap_or(0)
-                };
                 match cell {
                     TextValue::Null => dr.put_i32(-1),
-                    TextValue::Text(s) => {
-                        let oid = self.columns.get(idx).map(|c| c.type_oid).unwrap_or(25);
-                        if fmt == 1 {
-                            encode_binary_cell(oid, s, &mut dr);
-                        } else {
-                            dr.put_i32(s.len() as i32);
-                            dr.extend_from_slice(s.as_bytes());
+                    TextValue::Text(s) if result_format(result_formats, idx) == 1 => {
+                        let column = self.columns.get(idx);
+                        let (name, oid) =
+                            column.map_or(("", 25), |c| (c.name.as_str(), c.type_oid));
+                        if !put_binary_cell(oid, s, &mut dr) {
+                            return Err(format!(
+                                "column \"{name}\" (type {oid}) of a read over several shards \
+                                 cannot be returned in binary format: ask for text"
+                            ));
                         }
+                    }
+                    TextValue::Text(s) => {
+                        dr.put_i32(s.len() as i32);
+                        dr.extend_from_slice(s.as_bytes());
                     }
                 }
             }
@@ -645,7 +660,7 @@ impl MergedQueryResult {
         cc.extend_from_slice(format!("SELECT {}", self.rows.len()).as_bytes());
         cc.put_u8(0);
         reply.extend_from_slice(&Message::new(MessageType::CommandComplete, cc).encode());
-        reply
+        Ok(reply)
     }
 
     /// Encode the merged result as a full PG wire response (`NoticeResponse* + RowDescription + DataRow* + CommandComplete + ReadyForQuery`).
@@ -666,39 +681,57 @@ impl MergedQueryResult {
     }
 }
 
-fn encode_binary_cell(oid: u32, text: &str, out: &mut BytesMut) {
-    match oid {
-        20 => {
-            if let Ok(v) = text.parse::<i64>() {
-                out.put_i32(8);
-                out.put_i64(v);
-                return;
-            }
-        }
-        23 => {
-            if let Ok(v) = text.parse::<i32>() {
-                out.put_i32(4);
-                out.put_i32(v);
-                return;
-            }
-        }
-        21 => {
-            if let Ok(v) = text.parse::<i16>() {
-                out.put_i32(2);
-                out.put_i16(v);
-                return;
-            }
-        }
-        16 => {
-            let b = u8::from(matches!(text, "t" | "true" | "1"));
-            out.put_i32(1);
-            out.put_u8(b);
-            return;
-        }
-        _ => {}
+/// The format asked for column `idx`: text if none is given, and a single one
+/// counts for every column.
+fn result_format(formats: &[i16], idx: usize) -> i16 {
+    match formats {
+        [] => 0,
+        [all] => *all,
+        each => each.get(idx).copied().unwrap_or(0),
     }
-    out.put_i32(text.len() as i32);
-    out.extend_from_slice(text.as_bytes());
+}
+
+/// Append `text`, which is how PostgreSQL prints a value of type `oid`, in the
+/// binary form of that type. `false`, with nothing appended, if that form is
+/// not known here.
+fn put_binary_cell(oid: u32, text: &str, out: &mut BytesMut) -> bool {
+    fn put(value: Option<impl AsRef<[u8]>>, out: &mut BytesMut) -> bool {
+        let Some(value) = value else {
+            return false;
+        };
+        let value = value.as_ref();
+        out.put_i32(value.len() as i32);
+        out.extend_from_slice(value);
+        true
+    }
+    match oid {
+        16 => put(Some([u8::from(matches!(text, "t" | "true" | "1"))]), out),
+        17 => put(text.strip_prefix("\\x").and_then(bytes_of_hex), out),
+        20 => put(text.parse().ok().map(i64::to_be_bytes), out),
+        21 => put(text.parse().ok().map(i16::to_be_bytes), out),
+        23 => put(text.parse().ok().map(i32::to_be_bytes), out),
+        26 => put(text.parse().ok().map(u32::to_be_bytes), out),
+        700 => put(text.parse().ok().map(f32::to_be_bytes), out),
+        701 => put(text.parse().ok().map(f64::to_be_bytes), out),
+        2950 => put(text.parse().ok().map(uuid::Uuid::into_bytes), out),
+        // jsonb: a version number, then the text.
+        3802 => put(Some([b"\x01", text.as_bytes()].concat()), out),
+        // The binary form of "char", name, text, json, xml, unknown, bpchar,
+        // varchar, cstring and void is the text. So is that of an enum, for
+        // which a type that is not built in is taken.
+        18 | 19 | 25 | 114 | 142 | 705 | 1042 | 1043 | 2275 | 2278 | 16_384.. => {
+            put(Some(text), out)
+        }
+        _ => false,
+    }
+}
+
+fn bytes_of_hex(hex: &str) -> Option<Vec<u8>> {
+    let digits = |pair| std::str::from_utf8(pair).ok();
+    hex.as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(digits(pair)?, 16).ok())
+        .collect()
 }
 
 fn estimate_result_bytes(res: &QueryResult) -> usize {
@@ -1274,6 +1307,71 @@ mod tests {
         ColumnMeta {
             name: name.into(),
             type_oid: oid,
+        }
+    }
+
+    #[test]
+    fn a_multibyte_select_list_is_read_like_an_ascii_one() {
+        for (text, twin) in crate::protocol::multibyte_twins("SELECT a, b FROM t WHERE c = 1") {
+            assert_eq!(
+                find_top_level_from(&text),
+                find_top_level_from(&twin),
+                "{text}"
+            );
+        }
+        assert_eq!(find_top_level_from("numéro FROM 表"), Some(8));
+    }
+
+    /// The shards answer in text: what a client wants in binary is converted,
+    /// or the result is refused.
+    #[test]
+    fn a_binary_column_is_converted_or_refused() {
+        let converted: &[(u32, &str, &[u8])] = &[
+            (16, "t", &[1]),
+            (17, "\\x00ff", &[0, 255]),
+            (20, "-2", &(-2i64).to_be_bytes()),
+            (21, "7", &7i16.to_be_bytes()),
+            (23, "7", &7i32.to_be_bytes()),
+            (26, "4000000000", &4_000_000_000u32.to_be_bytes()),
+            (700, "1.5", &1.5f32.to_be_bytes()),
+            (701, "-Infinity", &f64::NEG_INFINITY.to_be_bytes()),
+            (1043, "é", "é".as_bytes()),
+            (
+                2950,
+                "00000000-0000-0000-0000-0000000000ff",
+                &255u128.to_be_bytes(),
+            ),
+            (3802, "{}", b"\x01{}"),
+            (16_384, "an enum's label", b"an enum's label"),
+        ];
+        for (oid, text, binary) in converted {
+            let mut cell = BytesMut::new();
+            assert!(put_binary_cell(*oid, text, &mut cell), "{oid}");
+            assert_eq!(cell[..4], (binary.len() as u32).to_be_bytes(), "{oid}");
+            assert_eq!(&cell[4..], *binary, "{oid}");
+        }
+        // numeric, date, timestamp, int4[], and bytea in its escape format.
+        let refused = [
+            (1700, "12.5"),
+            (1082, "2026-12-24"),
+            (1114, "2026-12-24 00:00:00"),
+            (1007, "{1}"),
+            (17, "a\\000"),
+        ];
+        for (oid, text) in refused {
+            let result = MergedQueryResult {
+                columns: vec![meta("a", 23), meta("b", oid)],
+                rows: vec![vec![
+                    TextValue::Text("1".into()),
+                    TextValue::Text(text.into()),
+                ]],
+                notices: Vec::new(),
+            };
+            let error = result.execute_frames(&[1, 1]).unwrap_err();
+            assert!(error.contains("column \"b\""), "{error}");
+            assert_eq!(result.encode_execute_frames(&[1])[0], b'E', "{oid}");
+            assert!(result.execute_frames(&[1, 0]).is_ok(), "{oid}");
+            assert!(result.execute_frames(&[]).is_ok(), "{oid}");
         }
     }
 

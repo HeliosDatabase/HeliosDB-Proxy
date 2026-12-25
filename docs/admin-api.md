@@ -23,7 +23,7 @@ This guard lives in `ProxyConfig::validate` (`src/config.rs`) and only fires for
 
 ### Bearer-token authentication
 
-When `admin_token` is set, **every route requires** `Authorization: Bearer <token>`, verified with a constant-time compare, **except** the token-exempt liveness paths (below) and the static web-UI shell (`GET /`, `/ui`) — the shell holds no privileged data and injects the token into its own API calls client-side (see [Web UI](#web-ui)). Requests without a valid token get `401 Unauthorized` with body `{"error":"missing or invalid admin bearer token"}`.
+When `admin_token` is set, **every route requires** `Authorization: Bearer <token>`, verified with a constant-time compare, **except** the token-exempt health paths (below) and the static web-UI shell (`GET /`, `/ui`) — the shell holds no privileged data and injects the token into its own API calls client-side (see [Web UI](#web-ui)). Requests without a valid token get `401 Unauthorized` with body `{"error":"missing or invalid admin bearer token"}`.
 
 ```bash
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/nodes
@@ -33,24 +33,22 @@ When `admin_token` is **unset**, no route requires a token (rely on the loopback
 
 ### Token-exempt health paths
 
-The auth gate exempts a fixed set of `GET` liveness paths so orchestrators can probe without the token:
+The auth gate exempts a fixed set of `GET` health paths so orchestrators can probe without the token:
 
 ```
-/health   /healthz   /livez   /readyz
+/health   /health/live   /health/ready   /healthz   /livez   /readyz
 ```
 
 The static web-UI shell (`GET /`, `/ui`) is also served without a token (it holds no privileged data); see [Web UI](#web-ui).
 
-All four are routed and token-exempt. The z-suffixed paths are Kubernetes-style aliases of the slash-form health routes and return byte-for-byte the same responses:
+All six are routed and token-exempt. The z-suffixed paths are Kubernetes-style aliases of the slash-form health routes and return byte-for-byte the same responses:
 
 | Path | Alias of | Response |
 |------|----------|----------|
 | `/health` | — | 200 `{"status":"ok"}` |
 | `/healthz` | `/health` | 200 `{"status":"ok"}` |
 | `/livez` | `/health/live` | 200 `{"alive":true}` |
-| `/readyz` | `/health/ready` | 200 if ≥1 healthy backend and the proxy is not draining, else 503 |
-
-The slash-form `/health/live` and `/health/ready` routes are **not** token-exempt, so when `admin_token` is set they require the bearer token like any other route — use the z-suffixed aliases (`/livez`, `/readyz`) for unauthenticated probes.
+| `/readyz` | `/health/ready` | 200 if the current primary is healthy and the proxy is not draining, else 503 |
 
 **Recommendation for Kubernetes probes:** point the liveness probe at `/healthz` (or `/livez`) and the readiness probe at `/readyz` — all three are open (no token) and always routed.
 
@@ -61,6 +59,7 @@ The admin listener is hardened against slow-loris and oversized-request abuse wi
 | Cap | Value | Meaning |
 |-----|-------|---------|
 | `MAX_ADMIN_CONNS` | 256 | Max concurrent admin connections (semaphore-bounded). |
+| `RESERVED_PROBE_CONNS` | 64 | Further connections for the health paths only, so that probes are answered while the 256 are in use. Any other request then gets `503 {"error":"admin connection limit reached"}`. |
 | `ADMIN_READ_TIMEOUT` | 15 s | Bounds the request-line/header/body read phase; a stalled reader is dropped. |
 | `MAX_ADMIN_HEADERS` | 100 | Max header lines per request. |
 | `MAX_ADMIN_HEADER_BYTES` | 64 KiB | Max total header bytes. |
@@ -71,7 +70,7 @@ The admin listener is hardened against slow-loris and oversized-request abuse wi
 
 ## Feature gating
 
-The default build (`default = ["pool-modes"]`) compiles in only a subset of routes. Feature-gated routes are **always present in the dispatch table**, but return **`503 Service Unavailable`** with an explanatory `error` message when their cargo feature is not compiled in (a full build uses `--features all-features`). A handful of routes are always routed but return `503` when the corresponding subsystem is not configured at runtime (mirror/migration, branch databases, plugin manager).
+The default build (`default = ["pool-modes"]`) compiles in only a subset of routes. Feature-gated routes are **always present in the dispatch table**, but return **`503 Service Unavailable`** with an explanatory `error` message when their cargo feature is not compiled in. The prebuilt binaries and images are built with `--features all-features,postgres-topology,oads,observability`. A handful of routes are always routed but return `503` when the corresponding subsystem is not configured at runtime (mirror/migration, branch databases, plugin manager).
 
 ---
 
@@ -83,9 +82,9 @@ Auth column: **token** = requires bearer token when `admin_token` is set; **open
 |--------|------|---------|--------------|------|
 | `GET` | `/health` | Liveness (`{"status":"ok"}`) | — | open |
 | `GET` | `/healthz` | Liveness — alias of `/health` | — | open |
-| `GET` | `/health/live` | Liveness (`{"alive":true}`) | — | token |
+| `GET` | `/health/live` | Liveness (`{"alive":true}`) | — | open |
 | `GET` | `/livez` | Liveness — alias of `/health/live` | — | open |
-| `GET` | `/health/ready` | Readiness — 200 if ≥1 healthy backend, else 503 | — | token |
+| `GET` | `/health/ready` | Readiness — 200 if the current primary is healthy, else 503 | — | open |
 | `GET` | `/readyz` | Readiness — alias of `/health/ready` | — | open |
 | `GET` | `/metrics` | Server metrics (JSON) | — | token |
 | `GET` | `/metrics/prometheus` | Prometheus text exposition (`text/plain; version=0.0.4`, or `{"text":…}` with `?format=json`) | — | token |
@@ -93,6 +92,7 @@ Auth column: **token** = requires bearer token when `admin_token` is set; **open
 | `GET` | `/version` | Proxy version | — | token |
 | `GET` | `/capabilities` | Per-subsystem compiled/enabled/wired manifest + `strict_config` flag (D-05); also at `/api/capabilities` | — | token |
 | `GET` | `/config` | Current configuration snapshot | — | token |
+| `GET` | `/runtime`, `/api/runtime` | How the threads that serve client connections are set up: mode, workers, pinned CPUs, connections of each worker. See [GET /runtime](#get-runtime) | — | token |
 | `GET` | `/topology` | Primary + healthy/unhealthy node sets in one call | — | token |
 | `GET` | `/nodes` | All backend nodes with health and WAL LSNs | — | token |
 | `GET` | `/nodes/{addr}` | Single node health (404 if unknown) | — | token |
@@ -119,13 +119,15 @@ Auth column: **token** = requires bearer token when `admin_token` is set; **open
 | `POST` | `/api/schema_routing/analyze` | Classify a SQL query's schema/vector routing decision (`{"sql":…}`) | `schema-routing` | token |
 | `POST` | `/api/schema_routing/refresh` | Trigger an immediate catalog metadata refresh | `schema-routing` | token |
 | `GET` | `/api/cache/heatmap` | Per-table query-cache heatmap + recommendations (`{"enabled":false}` while off) | `query-cache` | token |
+| `POST` | `/api/cache/warm` | Run `[cache] warm_queries`, or the statements in `{"queries":[…]}`, now and store their results | `query-cache` | token |
+| `POST` | `/api/cache/invalidate`, `/api/cache/flush` | Drop the cached results of `{"tables":[…]}`, or all of them; passed on to the `[fleet] peers` | `query-cache` or `edge-proxy` | token |
 | `GET` | `/api/mcp/cache` | MCP tool-result cache counters, totals and per-owner (principal, tenant) usage (`{"enabled":false}` while off) | `query-cache` | token |
 | `POST` | `/api/mcp/cache/clear` | Clear the MCP tool-result cache: `{}` all, or the owners `{"principal","tenant"}` select (503 while off) | `query-cache` | token |
 | `GET` | `/api/chaos` | Read current chaos overrides | — | token |
 | `POST` | `/api/chaos` | Inject/clear a fault (`force_unhealthy`/`restore`/`reset`) | — | token |
 | `GET` | `/api/switchover` | Switchover hold-gate state, held waiters, and counters | — | token |
 | `POST` | `/api/switchover` | Begin or release a switchover hold (`{"action":"hold"\|"release","scope"?:…}`) | — | token |
-| `GET` | `/api/promotion` | Automatic standby promotion (`[auto_promote]`) state | — | token |
+| `GET` | `/api/promotion`, `/api/promotion/candidates`, `/api/promotion/history` | Automatic standby promotion (`[auto_promote]`): state, ranked standbys, past attempts | — | token |
 | `POST` | `/api/replay` | Replay a journal window against a target backend (503 when `tr_enabled = false`) | *(default build)* | token |
 | `POST` | `/api/shadow` | Dual-execute a query and diff the results | *(default build)* | token |
 | `GET` | `/api/circuit` | Per-node circuit-breaker state, adaptive stats, and recent transitions | `circuit-breaker` | token |
@@ -141,9 +143,20 @@ Auth column: **token** = requires bearer token when `admin_token` is set; **open
 | `GET` | `/api/branch`, `/branch` | List branch databases (503 if branching off) | — | token |
 | `POST` | `/api/branch`, `/branch` | Create a branch database | — | token |
 | `DELETE` | `/api/branch`, `/branch` | Drop a branch database (`?name=…`) | — | token |
+| `GET` | `/api/sharding/status`, `/skew`, `/advisor` | Shard map, load per shard, shard-key advice (`[sharding]`). See [Sharding, fleet and upgrades](#sharding-fleet-and-upgrades) | — | token |
+| `POST` | `/api/sharding/map`, `/what_if` | Change the running shard map, simulate another layout | — | token |
+| `GET` | `/api/fleet/status` | This proxy in its fleet (`[fleet]`): identity, peers, quorum size, draining | — | token |
+| `POST` | `/api/fleet/promote_claim`, `/invalidate`, `/session_handoff` | Requests between the proxies of a fleet, not for operators | — | token or fleet signature |
+| `POST` | `/api/admin/drain`, `/undrain` | Put the proxy into or out of a drain without stopping it. See [fleet-and-ha.md](fleet-and-ha.md) | — | token |
+| `POST` | `/api/admin/reload` | Reload the configuration file, as a SIGHUP does | — | token |
+| `GET` | `/api/admin/tune` | Settings that can be changed at runtime | — | token |
+| `POST` | `/api/admin/tune`, `/api/admin/tune/undo` | Change such settings, or take back the last change | — | token |
+| `GET` | `/api/db/vitals` | Activity of the database nodes (`[admin.db_vitals]`) | — | token |
+| `GET` | `/api/upgrade`, `/api/upgrade/{id}` | Major-version upgrade jobs | — | token |
+| `POST` | `/api/upgrade/start`, `/api/upgrade/{id}/tick`, `/api/upgrade/{id}/cancel` | Start, advance or cancel such a job | — | token |
 | `GET` | `/`, `/ui` | Embedded admin web UI (HTML) — static shell only; its API calls are gated | — | open |
 
-> The `/api/migration/*` and `/api/branch` routes also accept the same paths without the `/api` prefix (e.g. `/migration/cutover`, `/branch`) — both spellings are wired.
+> The `/api/migration/*` and `/api/branch` routes also accept the same paths without the `/api` prefix (e.g. `/migration/cutover`, `/branch`).
 
 Any path/method not in this table returns `404 {"error":"Not found"}`.
 
@@ -166,10 +179,10 @@ curl http://localhost:9090/healthz
 
 ### GET /health/live, GET /livez
 
-Simple alive indicator. Always 200. `/health/live` **requires the bearer token** when `admin_token` is set (it is *not* in the token-exempt list); its `/livez` alias is **token-exempt** — prefer `/livez` for unauthenticated probes.
+Simple alive indicator. Always 200. **Token-exempt**, both spellings.
 
 ```bash
-curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/health/live
+curl http://localhost:9090/health/live
 curl http://localhost:9090/livez
 ```
 
@@ -179,11 +192,12 @@ curl http://localhost:9090/livez
 
 ### GET /health/ready, GET /readyz
 
-Readiness. Returns 200 if at least one backend node is healthy, `503` otherwise, and `503` with `"message": "Proxy is draining"` once the proxy has closed its listener for a drain (SIGUSR2, SIGTERM, SIGINT). `/health/ready` **requires the bearer token** when `admin_token` is set; its `/readyz` alias is **token-exempt** — prefer `/readyz` for unauthenticated probes.
+Readiness. Returns 200 if the proxy knows the current primary and that node is healthy, `503` otherwise: healthy standbys alone do not make it ready. It returns `503` with `"message": "Proxy is draining"` once a drain has begun (SIGUSR2, SIGTERM, SIGINT, or `POST /api/admin/drain`). **Token-exempt**, both spellings.
 
 ```bash
-curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/health/ready
+curl http://localhost:9090/health/ready
 curl http://localhost:9090/readyz
+```
 
 ```json
 { "ready": true, "message": "Proxy is ready" }
@@ -375,15 +389,19 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
 
 Inspect or control the switchover hold gate (`[switchover]` in `proxy.toml`). While a hold
 is active, incoming request-boundary writes (and reads when `[switchover] hold_reads = true`)
-wait up to `max_hold_ms` (bounded by `max_held_requests`, `53400` above it); sessions
+wait until the hold ends (at most `max_held_requests` of them, `53400` above that); sessions
 already inside an explicit `BEGIN ...` transaction are never held so lock holders can
-finish.
+finish. A hold ends by `release`, when the tracked write leader moves to another node, when what
+began it is over (a cutover, a promotion, the loss of the leader), or by itself after
+`max_hold_ms`. The waiting requests then run against the write leader of that moment. A request
+that has waited `write_timeout_secs` is answered with SQLSTATE `57P03` and not run.
 
 ```bash
 # Inspect state, held waiter count, and counters
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/api/switchover
 
-# Begin a global switchover hold (optional "scope" restricts to database / table / tenant)
+# Begin a hold of all writes (with [sharding], a "scope" such as
+# {"type":"shard_range","shard_id":"s2","start_slot":0,"end_slot":4095} limits it to a slot range)
 curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"action":"hold"}' \
@@ -456,7 +474,8 @@ copy_idle_timeout_secs`, `query_cache_context_bypassed` cacheable reads not look
 because their session may have changed its execution context, and `sessions_drained`
 sessions ended by a shutdown or handoff drain; `draining` is `true` once a SIGTERM,
 SIGINT or SIGUSR2 drain has started. With the MCP memory tools on, `mcp_memory` carries
-their counters. The other fields are as in the Prometheus table below.
+their counters. The example is shortened: more objects follow, described with the
+Prometheus table below.
 
 `connections_active` is computed as `accepted − closed`. `connections_rejected`
 counts connections refused because the `[limits] max_client_connections` cap was
@@ -473,11 +492,13 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/metrics/prome
 
 Pass `?format=json` (`GET /metrics/prometheus?format=json`) when a JSON caller wants the legacy `{"text": "# HELP heliosdb_proxy_connections_total ...\n..."}` envelope.
 
-Besides the counters above, the body carries (P-03):
+Besides the counters above, the body carries:
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `heliosdb_proxy_failover_reconnect_seconds` | histogram | — | Backend fault on a live session until a replacement backend is connected and authenticated. |
+| `heliosdb_proxy_failover_duration_seconds` | histogram | — | Backend fault on a live session until its recovery ended, successful or not: the reconnect, a wait for a replay permit and the replay of an open transaction. Running the interrupted statement again is not included. |
+| `heliosdb_proxy_replay_queue_wait_seconds` | histogram | — | Time a transaction replay waited for a permit at `[limits] max_concurrent_replays_per_node` (only replays that had to wait). |
 | `heliosdb_proxy_tr_replay_seconds` | histogram | — | Replaying an open transaction's statements on the replacement backend (successful or not). |
 | `heliosdb_proxy_admission_wait_seconds` | histogram | — | Time a client waited for a slot at `[limits] max_client_connections` (only connections that had to wait). |
 | `heliosdb_proxy_journal_apply_seconds` | histogram | — | Applying a response's captured operations to the recovery journal. |
@@ -495,6 +516,8 @@ Besides the counters above, the body carries (P-03):
 | `heliosdb_proxy_cache_refresh_hint_total` | counter | — | Reads hinted `cache_refresh` (also `refresh`, `nocache_read`, `cache=refresh`): no tier looked up, the result stored (not counted as misses); see [Cache hints](configuration.md#cache-hints). |
 | `heliosdb_proxy_cache_refresh_ahead_claims_total` | counter | — | Reads that claimed the refill of an entry past `[cache] refresh_ahead_ratio` of its TTL (each is also a miss); see [Refresh-ahead](configuration.md#refresh-ahead). |
 | `heliosdb_proxy_cache_refresh_ahead_completed_total`, `_abandoned_total` | counter | — | Claims whose refill was stored, and claims that ended without a stored refill (error response, oversized result, a write racing the fetch, a standby's answer, a lost client) or were taken over after `refresh_ahead_claim_timeout_ms`. `claims − completed − abandoned` are in flight. |
+| `heliosdb_proxy_cache_single_flight_collapsed_total`, `_timeouts_total`, `_unfilled_total` | counter | — | Reads that missed the cache while another read of the same entry was being fetched, and waited for it (`[cache] single_flight`): served from that fetch; not served within `single_flight_wait_ms`; not served because it ended without a result they could use. The last two go to the backend. |
+| `heliosdb_proxy_cache_single_flight_wait_seconds` | histogram | — | How long these reads waited, whatever the outcome. |
 | `heliosdb_proxy_cache_retained_bytes` | gauge | `tier` | Bytes the query cache retains per tier (L1 includes per-entry overhead; L3 counts entries plus remembered embeddings). |
 | `heliosdb_proxy_cache_evictions_total` | counter | `tier` = `l1`, `l2`, `l3` | Entries a tier dropped to stay within its bounds: L1 `[cache] l1_max_entries` / `l1_max_bytes` (per connection, summed), L2 `l2_max_bytes` (including the expired and write-retired entries an eviction pass sheds), L3 `semantic_max_entries` / `semantic_max_bytes` / `semantic_max_variants`. Not counted: expiry found by a lookup, hits refused as stale (`_stale_rejected_total`), replacements of the same key. |
 | `heliosdb_proxy_cache_entries` | gauge | `tier` | Entries the query cache retains per tier (L1: every connection's). |
@@ -559,11 +582,21 @@ Besides the counters above, the body carries (P-03):
 | `heliosdb_proxy_pool_topped_up_total`, `_topup_failures_total` | counter | — | Connections the idle reaper opened ahead of use (`min_idle`, `min_connections`), and such dials that failed. |
 | `heliosdb_proxy_pool_handed_over_total` | counter | — | Released connections closed instead of parked because a session was waiting for their node's slot (`max_connections`) or their tenant's (`pool_max_connections`): the waiter gets the slot at once. |
 | `heliosdb_proxy_tenant_query_wait_seconds` | histogram | — | How long requests waited for a tenant active-query permit (only requests that waited; every wait, whether it ended admitted, refused, cancelled or abandoned). One series for all tenants, not labelled by tenant: its `_count` is the sum of `heliosdb_proxy_tenant_query_waits_total` over all tenants. |
+| `heliosdb_proxy_rate_limit_wait_seconds` | histogram | — | How long requests waited for rate-limit capacity with `[rate_limit] on_limit = "queue"` or `"throttle"` (only requests that waited). |
+| `heliosdb_proxy_journal_committed_total`, `_rolled_back_total` | counter | — | Transactions the recovery journal recorded as committed, and captured transactions the backend rolled back. |
+| `heliosdb_proxy_journal_statements_total` | counter | — | Statements added to the recovery journal. |
+| `heliosdb_proxy_observability_enabled` | gauge | — | `1` when tracing is on (`[observability] enabled = true`), else `0`. This and the next rows only in builds with the `observability` feature. |
+| `heliosdb_proxy_otlp_exported_spans_total` | counter | — | Trace spans the collector accepted. |
+| `heliosdb_proxy_otlp_dropped_spans_total` | counter | — | Spans that were to be exported and were lost: the queue was full, the export failed, the collector rejected them, or they were left over at the end of the last export. |
+| `heliosdb_proxy_otlp_export_failures_total` | counter | — | Export requests that failed. |
+| `heliosdb_proxy_otlp_queued_spans` | gauge | — | Spans waiting for export now, at most `[observability] max_queue_size`. |
 
 Histogram buckets are `[limits] latency_buckets_ms`, exported in seconds as `_bucket{le="…"}`,
 `_sum` and `_count`. `GET /metrics` carries the same data as JSON under `latency`
-(`bounds_us`, cumulative counts, `sum_us`, `count`, and `tr_replay_refusals`),
-`gateway_pools`, `query_cache`, `edge_cache`, `tenant_slots`, `tenant_budgets`,
+(`bounds_us`, cumulative counts, `sum_us` and `count` for each of `failover_reconnect`,
+`failover_duration`, `replay_queue_wait`, `tr_replay`, `admission_wait`, `journal_apply`,
+`operator_replay`, `backend_slot_wait`, `tenant_query_wait` and `rate_limit_wait`, and
+`tr_replay_refusals`), `gateway_pools`, `query_cache`, `edge_cache`, `tenant_slots`, `tenant_budgets`,
 `tenant_pools` and `backend_pool` (the pool counters above, unsuffixed).
 `query_cache` carries `entries`, `evictions` (each by `l1`, `l2`, `l3`) and
 `compression_saved_bytes` next to the counters above.
@@ -571,11 +604,17 @@ Histogram buckets are `[limits] latency_buckets_ms`, exported in seconds as `_bu
 `embed_errors`, `embed_skipped`, `embed_seconds_sum`, `embed_seconds_count`,
 `approximate_hits`, `ineligible`, `too_large`, `entries`, `embeddings`), `null` when the
 tier is off; `query_cache.refresh_hint` and `query_cache.refresh_ahead` (`claims`,
-`completed`, `abandoned`; zeros while refresh-ahead is off) are the refresh counters above;
+`completed`, `abandoned`; zeros while refresh-ahead is off) are the refresh counters above,
+and `query_cache.single_flight` (`collapsed`, `timeouts`, `unfilled`, and the histogram as
+`wait`) the single-flight ones. `replay_slots` is the state of
+`[limits] max_concurrent_replays_per_node` (absent when it is `0`). In builds with the
+`observability` feature, `observability` holds `enabled`, `propagate_traceparent`,
+`endpoint_configured`, `exported_spans`, `dropped_spans`, `export_failures` and
+`queued_spans`;
 the server counters carry `cache_excluded`, `cache_catalog_skipped`,
 `cache_time_travel_skipped` and `cache_ambiguous_skipped`.
 
-> `GET /metrics/prometheus` returns raw `text/plain; version=0.0.4; charset=utf-8` directly scrapable by Prometheus; pass `?format=json` to receive `{"text": "..."}` as JSON. In addition to the series above, enabled subsystems export `heliosdb_proxy_rate_limit_decisions_total{decision}`, `heliosdb_proxy_rate_limit_buckets`, `heliosdb_proxy_rate_limit_overflow_requests_total`, `heliosdb_proxy_circuit_state{node}`, `heliosdb_proxy_circuit_opens_total{node}`, `heliosdb_proxy_circuit_fast_fail_total{node}`, `heliosdb_proxy_analytics_*`, `heliosdb_proxy_auth_*`, `heliosdb_proxy_switchover_*`, `heliosdb_proxy_batch_*`, `heliosdb_proxy_schema_routing_*`, `heliosdb_proxy_cache_single_flight_*`, and `heliosdb_proxy_cache_dependencies_*`. This endpoint is served unconditionally (the `observability` feature is a reserved no-op — see the feature-flags reference).
+> `GET /metrics/prometheus` returns raw `text/plain; version=0.0.4; charset=utf-8` directly scrapable by Prometheus; pass `?format=json` to receive `{"text": "..."}` as JSON. In addition to the series above, enabled subsystems export `heliosdb_proxy_rate_limit_decisions_total{decision}`, `heliosdb_proxy_rate_limit_buckets`, `heliosdb_proxy_rate_limit_overflow_requests_total`, `heliosdb_proxy_circuit_state{node}`, `heliosdb_proxy_circuit_opens_total{node}`, `heliosdb_proxy_circuit_fast_fail_total{node}`, `heliosdb_proxy_analytics_*`, `heliosdb_proxy_auth_*`, `heliosdb_proxy_switchover_*`, `heliosdb_proxy_batch_*`, `heliosdb_proxy_schema_routing_*`, `heliosdb_proxy_cache_single_flight_*`, and `heliosdb_proxy_cache_dependencies_*`. Every build serves this endpoint; the `observability` cargo feature only adds the `heliosdb_proxy_observability_enabled` and `heliosdb_proxy_otlp_*` series.
 
 ### GET /sessions
 
@@ -604,7 +643,7 @@ Useful for watching a single-node drain complete.
 ### GET /version
 
 ```json
-{ "version": "3.4.0", "build_time": "3.4.0" }
+{ "version": "3.5.0", "build_time": "3.5.0" }
 ```
 
 > Both fields derive from the crate version (`CARGO_PKG_VERSION`); `build_time` is the version string, not a wall-clock timestamp.
@@ -612,6 +651,63 @@ Useful for watching a single-node drain complete.
 ### GET /config
 
 Returns a snapshot of the running configuration (secrets such as `admin_token` and TLS material that serialize as `None` are omitted). `ignored_config_keys` lists the keys the loaded file carried that the proxy does not know (each was warned at load with the key it most likely meant; `strict_config = true` refuses them); it follows a SIGHUP reload. `GET /health` reports their count as `ignored_config_keys` and `/metrics/prometheus` the gauge `heliosdb_proxy_config_ignored_keys`, so a monitor can alert on a policy that silently runs at its defaults.
+
+### GET /runtime
+
+How the threads that serve PostgreSQL-wire client connections are set up (`[runtime]`, see
+the [configuration reference](configuration.md#runtime-runtime)). `GET /api/runtime` is the
+same. Since 3.5.0.
+
+```bash
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/runtime
+```
+
+With the default `mode = "work_stealing"`:
+
+```json
+{
+  "mode": "work_stealing",
+  "configured_driver": "auto",
+  "active_driver": "tokio_work_stealing",
+  "dispatch_policy": "work_stealing",
+  "listen_address": "0.0.0.0:5432",
+  "workers": 8,
+  "pin_cores": false,
+  "pinned_cores": [],
+  "worker_active_connections": [],
+  "worker_dispatched_connections": []
+}
+```
+
+With `mode = "thread_per_core"` and four workers:
+
+```json
+{
+  "mode": "thread_per_core",
+  "configured_driver": "auto",
+  "active_driver": "epoll",
+  "dispatch_policy": "least_loaded",
+  "listen_address": "0.0.0.0:5432",
+  "workers": 4,
+  "pin_cores": true,
+  "pinned_cores": [0, 1, 2, 3],
+  "worker_active_connections": [12, 11, 12, 11],
+  "worker_dispatched_connections": [340, 338, 341, 339]
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `mode` | The mode the proxy runs in: `work_stealing` or `thread_per_core`. A SIGHUP does not change it. |
+| `configured_driver` | `[runtime] driver` or `--runtime-driver`: `auto` or `epoll`. |
+| `active_driver` | The I/O driver of the workers: `epoll` on Linux, `kqueue` elsewhere; `tokio_work_stealing` in the default mode. |
+| `dispatch_policy` | How a new connection finds its thread: `least_loaded` (the worker with the fewest connections) or `work_stealing` (no fixed thread). |
+| `listen_address` | The address the client listener is bound to. |
+| `workers` | Number of worker threads. In `work_stealing` mode, the threads of the default runtime. |
+| `pin_cores` | Whether pinning was asked for (`[runtime] pin_cores`); always `false` in `work_stealing` mode. |
+| `pinned_cores` | The CPU of each worker that is pinned, in worker order. Shorter than `workers` when a worker could not be pinned, empty without pinning. With `workers = 0` and a container CPU limit below the number of CPUs, no worker is pinned. |
+| `worker_active_connections` | Client connections each worker serves now, in worker order. Empty in `work_stealing` mode. |
+| `worker_dispatched_connections` | Client connections each worker has been given since startup. Empty in `work_stealing` mode. |
 
 ---
 
@@ -664,7 +760,7 @@ Example (abridged; the example fixture has every field):
 ```json
 {
   "schema_version": 1,
-  "proxy_version": "3.4.0",
+  "proxy_version": "3.5.0",
   "generated_at": "2026-11-06T10:15:02.123Z",
   "uptime_secs": 86400,
   "nodes": {
@@ -876,11 +972,11 @@ gateway is off (`[http_gateway] enabled`; `[graphql_gateway] enabled` with the
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `state` | string | `"open"` or `"holding"`. |
-| `reason` | string, nullable | Reason for an active hold (`"manual"`, `"cutover"`, `"auto_promote"`, `"leader_loss"`), or `null` when open. |
-| `held_for_ms` | integer, nullable | Milliseconds the current hold has been active (`null` when open). |
+| `state` | string | `"passthrough"` (no hold) or `"holding"`. |
+| `reason` | string, nullable | Reason for an active hold (`"manual"`, `"cutover"`, `"promotion"`, `"leader_lost"`), or `null` without a hold. |
+| `held_for_ms` | integer, nullable | Milliseconds the current hold has been active (`null` without a hold). |
 | `held_requests`, `max_hold_ms`, `max_held_requests` | integer | Waiters held now, and the configured bounds. |
-| `holds_total`, `held_total`, `hold_timeouts_total`, `hold_refused_total`, `forced_releases_total` | counter | Lifetime hold sessions, held requests, expired holds, cap refusals (`53400`), and forced releases. |
+| `holds_total`, `held_total`, `hold_timeouts_total`, `hold_refused_total`, `forced_releases_total` | counter | Since start: holds, requests held, held requests answered `57P03` because the hold outlasted `write_timeout_secs`, requests refused with `53400` because `max_held_requests` were waiting, and holds ended by `max_hold_ms`. |
 
 **`batch`**: disabled while `[batch] enabled = false`.
 
@@ -1016,7 +1112,7 @@ Read, write, delete, and list a loaded plugin's key-value state — the same per
 | `PUT` | `/admin/kv/{plugin}/{key}` | `200 {"ok":true}`, or `413` when a cap is exceeded |
 | `DELETE` | `/admin/kv/{plugin}/{key}` | `200 {"ok":true}` — idempotent (200 even when the key is absent); deleting a namespace's last key frees its slot |
 
-- **`{key}` may contain `/`.** The first path segment after `/admin/kv/` is the plugin name; everything after it is the key (e.g. `budget/tenant-a`). Any query string is stripped before the split, so `?…` never leaks into a key or plugin name; on a list request `?prefix=<p>` (percent-decoded) filters the returned keys.
+- **`{key}` may contain `/`.** The first path segment after `/admin/kv/` is the plugin name; everything after it is the key. Any query string is stripped before the split, so `?…` never leaks into a key or plugin name; on a list request `?prefix=<p>` (percent-decoded) filters the returned keys.
 - **Values are UTF-8 text.** PUT bodies are decoded with `String::from_utf8_lossy` (the admin body limit still applies), and GET returns the value as a JSON string. Store binary blobs base64-encoded.
 - **Caps** guard against runaway writes; all four are tunable in `[plugins]` and `0` means unlimited. `kv_max_value_bytes` (default 65536) bounds a single key's OR value's length; `kv_max_keys_per_plugin` (default 1024) bounds the distinct keys per namespace; `kv_max_plugins` (default 256) bounds how many `<plugin>` namespaces can exist at once (so a token-holder cannot exhaust memory by writing to unboundedly-many namespace names); and `kv_max_total_bytes` (default 67108864 / 64 MiB) bounds the TOTAL retained size across all namespaces (each entry's key + value bytes plus each live namespace's name bytes) — the single backstop that keeps the whole store within a survivable ceiling regardless of the per-axis product `kv_max_plugins × kv_max_keys_per_plugin × kv_max_value_bytes` (which can otherwise reach tens of GiB). Overwriting an existing key never trips the key-count cap, and writing to an already-present namespace never trips the namespace cap. A PUT that would exceed a cap returns `413` (`{"error":"kv_max_value_bytes exceeded"}` for an oversized body, or `{"error":"kv_max_value_bytes, kv_max_keys_per_plugin, kv_max_plugins, or kv_max_total_bytes exceeded"}`).
 - **Keys containing `?` are not addressable here.** The query string is stripped before the plugin/key split (that is what lets `?prefix=` filter a listing), so a key that itself contains `?` — a plugin can create one through `kv_set` — cannot be read or deleted through this endpoint: the strip eats everything from the first `?`, and path segments are not percent-decoded, so `%3F` does not reach it either. Such a key still appears in the trailing-slash listing. Avoid `?` in KV keys.
@@ -1027,11 +1123,11 @@ Read, write, delete, and list a loaded plugin's key-value state — the same per
 
 ```bash
 curl -H "Authorization: Bearer $ADMIN_TOKEN" -X PUT \
-  http://localhost:9090/admin/kv/helios-plugin-cost-governor/budget/tenant-a \
-  --data-raw '{"queries_per_minute":1000}'
+  http://localhost:9090/admin/kv/helios-plugin-cost-governor/tenant:tenant-a:budget \
+  --data-raw '{"minute":1.0,"hour":10.0,"day":100.0}'
 curl -H "Authorization: Bearer $ADMIN_TOKEN" \
-  http://localhost:9090/admin/kv/helios-plugin-cost-governor/budget/tenant-a
-# {"plugin":"helios-plugin-cost-governor","key":"budget/tenant-a","value":"{\"queries_per_minute\":1000}"}
+  http://localhost:9090/admin/kv/helios-plugin-cost-governor/tenant:tenant-a:budget
+# {"plugin":"helios-plugin-cost-governor","key":"tenant:tenant-a:budget","value":"{\"minute\":1.0,\"hour\":10.0,\"day\":100.0}"}
 ```
 
 ### GET /anomalies
@@ -1187,11 +1283,19 @@ session-scoped prepared statement, in builds with a result cache (`query-cache` 
 `edge-proxy`) a statement whose leading comment the backends end in
 different places (`/* a /* b */ …`, or `/* it's */ …` before a later `;`, which
 HeliosDB-Lite's comment-blind splitter reads as the start of a literal; a leading
-sqlcommenter tag whose quotes all close is no such comment), a statement whose first word
+sqlcommenter tag whose quotes all close is no such comment), a statement whose text is not
+UTF-8, a statement whose first word
 holds a non-ASCII character other than a space (HeliosDB-Lite runs `ınsert …` as an
 INSERT), a statement over `[journal] max_statement_bytes`, a per-transaction cap) is
 refused before it starts. `last_commit_seq` in the response is the
-resume point for the next call.
+resume point for the next call. A window that needs transactions which are no longer in
+memory (evicted by a cap or a tenant's budget, deleted from disk, or missing) is refused with
+HTTP 500 before anything runs, and the error names the commit sequence to set
+`after_commit_seq` to. `time_window` does not check this.
+
+Both modes send the statements of every database and user that the proxy served in the window
+to the one target database. `SET` statements of a session, such as `SET search_path`, are not in
+the journal and are not replayed.
 
 ```json
 {
@@ -1286,8 +1390,11 @@ These routes are always compiled in but return `503 {"error":"traffic mirroring 
 ### GET /api/migration/status
 
 Mirror lag/backlog/drop counters plus a `cutover_active` flag. `migration_ready` is
-true only when `lag == 0`, `dropped == 0` **and** `errors == 0`: a mirrored write whose
+true only when `lag`, `dropped`, `errors` **and** `unmirrored` are all 0. A mirrored write whose
 apply failed stays visible in both `errors` and `lag`, and blocks an unforced cutover.
+`unmirrored` counts writes that the mirror did not take, for example those of prepared
+statements. It does not see all of them: read the
+[limits of the mirror](configuration.md#traffic-mirror-mirror).
 
 ### POST /api/migration/snapshot
 
@@ -1295,7 +1402,7 @@ Snapshot-bootstrap named tables from the source into the mirror. Body: `{"tables
 
 ### POST /api/migration/cutover
 
-Promote the mirror target to primary — new connections route there. If the mirror is not `migration_ready` (backlog/drops present) the call returns `409` with the current status; pass `force=true` (query string or `{"force":true}` body) to override.
+Promote the mirror target to primary — new connections and every later request of open ones go there, and statements are not mirrored any more. A transaction that is open on the old primary is split: stop the writers first. If the mirror is not `migration_ready` (backlog, drops, errors or writes that were not mirrored) the call returns `409` with the current status; pass `force=true` (query string or `{"force":true}` body) to override.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
@@ -1369,9 +1476,8 @@ All JSON errors share the shape `{"error":"<description>"}`.
 # Liveness — open path, no token needed
 curl -sf http://localhost:9090/health >/dev/null && echo "alive"
 
-# Readiness — token required when admin_token is set
-if curl -sf -H "Authorization: Bearer $ADMIN_TOKEN" \
-     http://localhost:9090/health/ready >/dev/null; then
+# Readiness — open path, no token needed
+if curl -sf http://localhost:9090/health/ready >/dev/null; then
   echo "ready"
 else
   echo "NOT ready" >&2; exit 1
@@ -1427,11 +1533,13 @@ curl -X POST -H "$AUTH" -H "Content-Type: application/json" \
 scrape_configs:
   - job_name: heliosproxy
     metrics_path: /metrics/prometheus
+    authorization:                       # only when admin_token is set
+      credentials_file: /etc/prometheus/heliosproxy.token
     static_configs:
       - targets: ["heliosproxy:9090"]
 ```
 
-Note: `/metrics/prometheus` wraps the exposition text in a JSON `text` field, so the scrape job must unwrap `text` before parsing. There is no build flag that emits raw Prometheus text (the `observability` feature adds the `prometheus`/`opentelemetry` crates but wires no exporter). If `admin_token` is set, add the bearer token to the scrape job's `authorization` config.
+`/metrics/prometheus` answers with plain Prometheus text, which Prometheus reads without any conversion. Do not add `?format=json` to the scrape job: it wraps the text in a JSON `text` field.
 
 ---
 
@@ -1453,14 +1561,53 @@ returns `{"enabled": false, ...}`.
 
 ---
 
-## Sharding, Fleet & Upgrade Orchestration (`PX-W09`, `PX-H01`, `PX-W11`)
+## Sharding, fleet and upgrades
 
 - `GET /api/sharding/status` — active shard map version, shard epochs, handover ranges, in-doubt 2PC count, and query/fan-out totals.
-- `POST /api/sharding/map` — push shard map updates directly or coordinate S4 live slot range moves (`begin_handover` / `complete_move`).
+- `POST /api/sharding/map` — push shard map updates directly or coordinate live slot range moves (`begin_handover` / `complete_move`).
 - `GET /api/sharding/skew` — per-shard request counters, 16,384-slot counts, and max-to-median skew ratio.
 - `GET /api/sharding/advisor` & `POST /api/sharding/what_if` — shard-key/colocation recommendations and candidate layout simulation (`docs/sharding.md`).
 - `GET /api/fleet/status`, `POST /api/fleet/{promote_claim,invalidate}`, and `POST /api/admin/{drain,undrain,reload}` — multi-proxy fleet state, quorum voting, cache invalidation fan-out, draining, and live reload (`docs/fleet-and-ha.md`).
-- `POST /api/upgrade`, `GET /api/upgrade`, `GET /api/upgrade/{id}`, `POST /api/upgrade/{id}/{tick,cancel}` — admin-driven 6-step upgrade cutover orchestration (`physical_standby` and `logical_subscriber`; polls subscription state & row-count samples while the operator/runner drives shadow traffic).
+- `POST /api/upgrade/start`, `GET /api/upgrade`, `GET /api/upgrade/{id}`, `POST /api/upgrade/{id}/{tick,cancel}` — a PostgreSQL major-version upgrade by logical replication, advanced one step per `tick` (see [fleet-and-ha.md](fleet-and-ha.md#major-version-upgrades-apiupgrade)).
+
+### GET /api/fleet/status
+
+```json
+{
+  "enabled": true,
+  "node_id": "proxy-1",
+  "config_sha256": "9f2b0c…",
+  "draining": false,
+  "primary": "db-a:5432",
+  "peers": ["http://10.0.0.12:9090", "http://10.0.0.13:9090"],
+  "last_voted_term": 0,
+  "quorum_size": 2,
+  "session_migrate_sessions": 0
+}
+```
+
+`config_sha256` is a digest of the running configuration, without the addresses, names and
+passwords in which the proxies of a fleet may differ; `heliosdb-proxy cluster drift` compares
+it. The digest covers every key a version knows, so compare only proxies of the same version.
+`quorum_size` is the number of votes a promotion needs. `session_migrate_sessions` counts
+the sessions recorded with `[fleet] session_migrate_enabled`, this proxy's own and those its
+peers sent; it is `0` while that is off.
+
+### POST /api/fleet/session_handoff
+
+Experimental. A proxy that is drained with SIGUSR2 sends the identity of each of its sessions
+(user, database, node) to this endpoint of its `[fleet] peers`, when
+`[fleet] session_migrate_enabled = true` on both sides. Proxies call it, not operators. The
+receiver keeps the entry until `session_migrate_token_ttl_secs` has passed. **Nothing is
+restored to a client that reconnects**: see the
+[fleet keys](configuration.md#fleet-keys).
+
+| Status | Meaning |
+|--------|---------|
+| `200` | `{"accepted": true, "session_id": "…", "min_lsn": 0}`: the entry is kept. |
+| `400` | `{"error": "…"}`: invalid JSON, `session_migrate_enabled` is off on this proxy, the signed token in the body is invalid or too old, or `session_migrate_max_sessions` entries are held already. |
+| `401` | The request carries neither the admin bearer token nor a valid fleet signature. Proxies sign with the `[fleet]` secret (HMAC-SHA256) in the headers `X-Helios-Fleet-Timestamp` and `X-Helios-Fleet-Signature`; a signature is valid for 60 seconds, so the clocks of the proxies must agree. |
+| `503` | The fleet coordinator is not running. |
 
 ---
 

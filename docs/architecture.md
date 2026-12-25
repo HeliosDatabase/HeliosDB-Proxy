@@ -1,6 +1,6 @@
 # HeliosProxy Architecture
 
-This document describes the internal architecture of HeliosProxy (`v3.3.2`), including its core and feature-gated subsystems, data-flow pipeline, and topology provider abstraction.
+This document describes the internal architecture of HeliosProxy (`v3.5.0`), including its core and feature-gated subsystems, data-flow pipeline, and topology provider abstraction.
 
 ---
 
@@ -17,7 +17,7 @@ HeliosProxy is a PostgreSQL wire-protocol proxy that sits between client applica
   (PostgreSQL wire)   |     |          |            |           |  (Primary, Standby,
                       |     v          v            v           |   Replica nodes)
                       |  Auth     Query Cache   Failover       |
-                      |  Proxy    (L1/L2/L3)    Controller     |
+                      |  Proxy    (L1/L2/L3)    & Replay       |
                       |     |          |            |           |
                       |     v          v            v           |
                       |  Rate      Analytics    Switchover     |
@@ -41,6 +41,7 @@ These modules form the standalone proxy foundation. They are compiled unconditio
 |--------|--------|----------------|
 | `server` | `src/server/` | TCP listener, client session management, PostgreSQL startup handshake (`mod.rs` lifecycle/state; `client.rs`, `auth.rs`, `relay.rs`, `backend_conn.rs`, `routing.rs`, `tr.rs`, `journal_hooks.rs`, …) |
 | `protocol` | `src/protocol.rs` | PostgreSQL wire-protocol codec (`v3.0` and PG 18 `v3.2` frontend/backend framing) |
+| `runtime` | `src/runtime.rs`, `src/server/worker_local.rs` | Opt-in `[runtime] mode = "thread_per_core"`: one worker thread with its own event loop per CPU, pinned on Linux; a new connection goes to the worker with the fewest connections. Without it the daemon runs on Tokio's work-stealing runtime |
 | `config` | `src/config.rs` | TOML configuration loading, validation (`check_cli.rs`), and environment variable overrides |
 | `admin` | `src/admin.rs` | REST API server on the admin port, Prometheus metrics, replay/shadow/sharding/upgrade APIs |
 | `connection_pool` | `src/connection_pool.rs` | Basic connection pool with min/max sizing, idle timeout, and health-on-acquire |
@@ -50,10 +51,10 @@ These modules form the standalone proxy foundation. They are compiled unconditio
 | `switchover_buffer` | `src/switchover_buffer.rs` | Request-boundary hold gate during planned switchovers (`[switchover]`), drains to new primary |
 | `primary_tracker` | `src/primary_tracker.rs` | Pluggable topology discovery, primary change events |
 | `sharding` | `src/sharding/`, `src/shard_cli.rs` | 1-hop `16,384`-slot sharding (`hdb_slot_v1`/`pg_hash`/range/list/schema/tenant), `-M prepared` fan-out, `COPY` split, 2PC / `auto_1pc_nano`, standby offload |
-| `fleet` | `src/fleet.rs`, `src/cluster_cli.rs` | Multi-proxy HMAC-SHA256 peer coordination, quorum-fenced `[auto_promote]`, cache invalidation fan-out |
+| `fleet` | `src/fleet.rs`, `src/cluster_cli.rs` | Multi-proxy HMAC-SHA256 peer coordination, optional majority vote before `[auto_promote]` promotes, cache invalidation fan-out |
 | `http_gateway` & `mcp` & `branch` | `src/http_gateway.rs`, `src/mcp.rs`, `src/branch.rs`, `src/agent_contract.rs` | `@neondatabase/serverless`-compatible `POST /sql`, 13-tool contract-governed MCP gateway, and PG/Nano branch sandboxes |
 | `upgrade_orchestrator` | `src/upgrade_orchestrator/` | Admin-driven 6-step logical/standby cutover controller (`/api/upgrade*`; polls `pg_subscription.subenabled`, validates row-count samples, operator/runner drives workload; per-row checksums are a follow-on) |
-| `pipeline` | `src/pipeline.rs` | Extended query protocol pipeline helper library (optional library API; live Extended batches stream in `server/relay.rs`) |
+| `pipeline` | `src/pipeline.rs` | Deprecated library module that the daemon does not use, to be removed in `4.0` (live Extended batches stream in `server/relay.rs`) |
 | `batch` | `src/batch.rs` | Opt-in autocommit `INSERT` coalescing into multi-row batches (`[batch]`) |
 
 ### Connection Pooling Modes (`pool-modes`)
@@ -82,8 +83,8 @@ The recovery path a live client takes and the journal/operator tooling both ship
 | Replay SQL lexer | *(core)* | `src/replay_sql.rs` | Bounded statement scan: commit boundaries, transaction ends, function calls — decides what may be re-executed |
 | `transaction_journal` | *(default)* | `src/transaction_journal.rs` | Post-response journal of write SQL, for operator replay |
 | `failover_replay` | *(default)* | `src/failover_replay.rs` | Replay coordinator for embedded/programmatic use |
-| `session_migrate` | *(default)* | `src/session_migrate.rs` | Session state capture/restore library. **Not on the recovery path** — the core path does its own `SET` tracking |
-| `cursor_restore` | *(default)* | `src/cursor_restore.rs` | `restore_statements` helper wired into `src/server/tr.rs` for opt-in `[tr]` read-only cursor restoration; `CursorRestorer` manager is library-only |
+| `session_migrate` | *(default)* | `src/session_migrate.rs` | Session state capture/restore library. **Not on the recovery path** — the core path does its own `SET` tracking. The daemon uses it only for the experimental `[fleet] session_migrate_enabled`: it holds the list of sessions that a peer sends when it is drained with `SIGUSR2` |
+| `cursor_restore` | *(default)* | `src/cursor_restore.rs` | The `restore_statements` helper, which `src/server/tr.rs` uses for the opt-in `[tr] restore_cursors`; the `CursorRestore` manager type is library-only |
 
 ### Query Intelligence
 
@@ -111,6 +112,7 @@ The recovery path a live client takes and the journal/operator tooling both ship
 | Multi-Tenancy | `multi-tenancy` | `src/multi_tenancy/`, `src/tenant_slots.rs` | Tenant identification, row filters, dedicated per-tenant `schema`/`database`/`branch` isolation (`[[multi_tenancy.tenant_settings]]`), per-tenant backend pools, and budgets |
 | WASM Plugins | `wasm-plugins` | `src/plugins/`, `src/plugin_artefact.rs`, `src/bin/helios-plugin.rs` | Sandboxed WASM runtime, Ed25519-signed artefacts, hot reload, `helios-plugin` CLI |
 | GraphQL Gateway | `graphql-gateway` | `src/graphql/`, `src/graphql_gateway.rs` | GraphQL-to-SQL with live catalog introspection (`__schema`), `$variables`, fragments, opt-in mutations, and shared `[cache]` integration |
+| Request Tracing | `observability` | `src/observability/` | One OTLP/HTTP span per request to the HTTP `/sql`, GraphQL and MCP gateways, with W3C `traceparent` (`[observability]`). PostgreSQL-wire statements are not traced |
 
 ### Distributed Caching
 
@@ -139,7 +141,8 @@ Client connection (TCP / TLS, PostgreSQL wire protocol)
         |
         v  (per request)
   [anomaly-detection]   record the statement as the client sent it
-  [wasm-plugins]        pre_query hook: block (42000), rewrite, or a cached answer
+  [wasm-plugins]        pre_query hook, then rewrite hook: block (42000), rewrite,
+                        or a cached answer
   [multi-tenancy]       take the tenant's active-query permit (waits / 53300)
   [rate-limiting]       token bucket, optional window, in-flight cap (53400)
   [wasm-plugins]        route hook: node, branch or block
@@ -167,7 +170,8 @@ Client connection (TCP / TLS, PostgreSQL wire protocol)
 
 The HTTP SQL, MCP and GraphQL gateways run their requests through the same admission,
 tenant, rate-limit, circuit and cache-invalidation policy (`src/gateway_policy.rs`) on
-backend connections of their own.
+backend connections of their own. Plugins do not see these requests, unless the gateway's
+backend is the proxy's own listener.
 
 ### Shutdown and signals
 
@@ -176,7 +180,8 @@ start a drain: the PG-wire and gateway listeners close, `/health/ready` answers 
 session ends with FATAL `57P01` once nothing of it is in flight, accepted gateway
 requests are answered, the recovery journal is flushed and the process exits 0, at the
 latest after `shutdown_drain_timeout_secs`. SIGUSR2 runs the same drain for a binary
-handoff to a new process bound to the same addresses (`SO_REUSEPORT`).
+upgrade: a new process already listens on the same addresses (`SO_REUSEPORT`) and takes
+the new connections. Client connections are not handed over; clients reconnect.
 
 ---
 
@@ -215,7 +220,7 @@ pub enum TopologyEvent {
 |----------|-------------|------------------|--------------------|
 | PostgreSQL | `postgres-topology` | Polls `pg_is_in_recovery()` on each node | Detects role change across polling intervals |
 | HeliosDB | `heliosdb-topology` | Polls native HeliosDB `/ready` (with `/health` fallback) + optional workspace `TopologyManager` push bridge | Role/readiness tracking across HeliosDB nodes |
-| Manual / Standalone | *(none)* | Static `[[nodes]]` roles or in-process `PrimaryTracker` / `[auto_promote]` (fenced by `[fleet]`) | Embedding application or `[auto_promote]` quorum |
+| Manual / Standalone | *(none)* | Static `[[nodes]]` roles or in-process `PrimaryTracker` / `[auto_promote]` | Embedding application or `[auto_promote]` (with `[fleet]`, after a majority vote) |
 
 ### PrimaryTracker Operating Modes
 
@@ -233,7 +238,7 @@ pub enum TopologyEvent {
                              +─────────────────────────────────────+
 ```
 
-Events are broadcast to all subscribers (load balancer, failover controller, switchover buffer) on each transition.
+Events are broadcast to all subscribers on each transition.
 
 ---
 
@@ -249,8 +254,10 @@ build; `tr_enabled = false` disables it (`tr_mode` is forced to `none`).
       |
 2. Classify how far the statement got:
    a. Not delivered            -> safe to recover
-   b. Outcome unknown          -> NEVER re-executed; client gets 08007
-   c. Response already visible -> session closed rather than append a second result
+   b. Outcome unknown          -> an autocommit write or a COMMIT is NEVER re-executed;
+                                  client gets 08007
+   c. Response partly visible  -> not re-executed; client gets 08007, or the session is
+                                  closed if it has seen the statement's completion
       |
 3. One deadline starts (write_timeout_secs) and covers steps 4-7
       |
@@ -273,8 +280,9 @@ cap. See [transaction-replay.md](transaction-replay.md#in-session-replay-the-cor
 
 ### Controller sequence (embedded / library use)
 
-`FailoverController`, `PrimaryTracker` and `SwitchoverBuffer` are library components
-for embedded use; the standalone daemon does not drive them. They orchestrate:
+`FailoverController` is a library component for embedded use; the standalone daemon does
+not run this sequence. (It uses `PrimaryTracker` and `SwitchoverBuffer` on their own, for
+`[topology]` and `[switchover]`.) Together the three orchestrate:
 
 ```
 1. Health checker detects primary failure (failure_threshold consecutive failures)
@@ -294,11 +302,12 @@ for embedded use; the standalone daemon does not drive them. They orchestrate:
       |
 7. [TR] Failover replay re-executes journaled statements on new primary
       |
-8. [library, not wired] Session migrate would restore SET parameters and prepared
-   statements. The core path restores SET state itself; prepared statements and
-   cursors are not restored by either path
+8. [library only] Session migrate would restore SET parameters and prepared
+   statements. The core path restores SET state and re-prepares protocol-level
+   prepared statements itself
       |
-9. [library, not wired] Cursor restore would reposition open cursors
+9. [library only] Cursor restore would reposition open cursors. The core path does
+   that for simple WITH HOLD cursors with [tr] restore_cursors (off by default)
       |
 10. Primary tracker confirmed, switchover buffer drains to new primary
       |
@@ -369,6 +378,7 @@ The admin server runs on a separate TCP listener (default port 9090) and exposes
         +-- GET  /sessions       --> Active session count
         +-- GET  /pools          --> Pool statistics
         +-- GET  /version        --> Proxy version
+        +-- GET  /runtime        --> Runtime mode, workers and their connections
         +-- GET  /api/stats      --> Versioned stats document (schema_version 1)
         +-- POST /api/sql        --> SQL execution with TWR routing
         +-- ...                  --> plugins, cache, edge, chaos, replay, shadow,

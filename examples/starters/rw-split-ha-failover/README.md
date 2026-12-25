@@ -1,7 +1,7 @@
 # Starter: Read/Write Split + Causal LSN + HA Failover Replay
 
 One command launches a streaming PostgreSQL 18 primary/standby pair fronted by **HeliosProxy `v3.3.2`** with:
-- Transaction pooling (`prepared_statement_mode = "track"`) + `0-RTT` RLS/GUC multiplexing (`multiplex_session_settings = true`)
+- Transaction pooling (`prepared_statement_mode = "track"`) + RLS/GUC multiplexing (`multiplex_session_settings = true`)
 - Automatic primary/standby tracking (`[topology] provider = "postgres"`)
 - Exact WAL LSN causal read-your-writes (`[lag_routing] causal_lsn = true` + `[health] user = "postgres"`)
 - Failover-safe Transaction Replay (`tr_mode = "transaction"`) and request-boundary switchover hold gate (`[switchover]`)

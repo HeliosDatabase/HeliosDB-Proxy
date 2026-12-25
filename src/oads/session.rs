@@ -283,8 +283,7 @@ pub fn maybe_handle_oads_guc(sql: &str, session: &OadsSessionState) -> Option<Oa
         return None;
     }
 
-    if trimmed.len() > 5
-        && trimmed[..4].eq_ignore_ascii_case("SHOW")
+    if crate::protocol::starts_with_ci(trimmed, "SHOW")
         && trimmed[4..].starts_with(|c: char| c.is_ascii_whitespace())
     {
         let key = trimmed[4..].trim().to_ascii_lowercase();
@@ -305,14 +304,12 @@ pub fn maybe_handle_oads_guc(sql: &str, session: &OadsSessionState) -> Option<Oa
         )));
     }
 
-    if trimmed.len() > 4
-        && trimmed[..3].eq_ignore_ascii_case("SET")
+    if crate::protocol::starts_with_ci(trimmed, "SET")
         && trimmed[3..].starts_with(|c: char| c.is_ascii_whitespace())
     {
         let mut rest = trimmed[3..].trim_start();
         for scope in ["SESSION", "LOCAL"] {
-            if rest.len() > scope.len()
-                && rest[..scope.len()].eq_ignore_ascii_case(scope)
+            if crate::protocol::starts_with_ci(rest, scope)
                 && rest[scope.len()..].starts_with(|c: char| c.is_ascii_whitespace())
             {
                 rest = rest[scope.len()..].trim_start();
@@ -370,4 +367,27 @@ pub fn maybe_handle_oads_guc(sql: &str, session: &OadsSessionState) -> Option<Oa
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multibyte_guc_statements_are_read_like_ascii_ones() {
+        let session = OadsSessionState::new("s", "127.0.0.1");
+        let kind = |sql: &str| {
+            maybe_handle_oads_guc(sql, &session).map(|o| matches!(o, OadsGucOutcome::Reply(_)))
+        };
+        for base in [
+            "SHOW oads.session_id",
+            "SET oads.model_id TO 'm'",
+            "SET SESSION oads.model_id = 'm'",
+        ] {
+            assert_eq!(kind(base), Some(true), "{base}");
+            for (text, twin) in crate::protocol::multibyte_twins(base) {
+                assert_eq!(kind(&text), kind(&twin), "{text}");
+            }
+        }
+    }
 }

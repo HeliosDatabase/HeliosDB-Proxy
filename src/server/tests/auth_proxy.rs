@@ -216,6 +216,8 @@ impl RoleBackend {
             return;
         }
         let mut in_tx = false;
+        // The text of the last `Parse`, run by the next `Sync`.
+        let mut parsed: Option<String> = None;
         loop {
             let mut header = [0u8; 5];
             if stream.read_exact(&mut header).await.is_err() {
@@ -227,8 +229,15 @@ impl RoleBackend {
                 return;
             }
             match header[0] {
-                b'Q' => {
-                    let sql = String::from_utf8_lossy(&payload[..payload.len() - 1]).into_owned();
+                b'P' => {
+                    let text = payload.split(|&b| b == 0).nth(1).unwrap_or_default();
+                    parsed = Some(String::from_utf8_lossy(text).into_owned());
+                }
+                b'S' if parsed.is_none() => {}
+                b'Q' | b'S' => {
+                    let sql = parsed.take().unwrap_or_else(|| {
+                        String::from_utf8_lossy(&payload[..payload.len() - 1]).into_owned()
+                    });
                     let upper = sql.trim().to_ascii_uppercase();
                     queries.lock().unwrap().push(sql);
                     let mut reply = Vec::new();
@@ -636,6 +645,28 @@ async fn a_valid_jwt_logs_in_as_mapped_role_and_attributes_journal_and_analytics
     read_startup_success(&mut client).await;
     assert_eq!(backend.logins()[1].database.as_deref(), Some("alice"));
     terminate(client, handler).await;
+}
+
+/// A role whose password was changed on the server but not in `auth_file`
+/// cannot log in. The node stays in service for everybody else.
+#[tokio::test]
+async fn a_stale_role_password_does_not_take_the_node_out_for_others() {
+    let backend = RoleBackend::start_for(OTHER_ROLE, OTHER_PASSWORD).await;
+    let dir = crate::test_tmp::tempdir();
+    let config = jwt_config(backend.addr, &dir);
+    let server = ProxyServer::new(config.clone()).unwrap();
+    let secret = token(&test_keys::claims(""));
+    let login = [("user", "alice"), ("database", "appdb")];
+    let (mut answer, mut client, handler) = login_with(&server, &config, &login, &secret).await;
+    answer.extend(through_eof(&mut client).await);
+    let _ = finish(handler).await;
+    assert_single_error(&answer, "08006");
+    assert_eq!(backend.logins()[0].user, ROLE);
+    let health = server.state.health.load_full();
+    assert!(
+        health.values().all(|node| node.healthy),
+        "a refused login is not a node failure: {health:?}"
+    );
 }
 
 #[tokio::test]

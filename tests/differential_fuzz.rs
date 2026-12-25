@@ -1,6 +1,6 @@
 //! Differential fuzzing & property-based tests (using `proptest`) across
 //! HeliosProxy's PG wire codec, quote-aware SQL scanner, shard key hashing &
-//! routing plan cache, and transaction journal savepoint stack.
+//! routing plan cache, and transaction journal savepoint stack and capture.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +10,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use heliosdb_proxy::config::{
     KeyFamily, KeylessWritePolicy, ShardFunction, ShardKeyColumn, TableShardClass,
 };
+use heliosdb_proxy::journal_capture::{apply_ops, Completion, ResponseOutcome, SessionCapture};
 use heliosdb_proxy::protocol::{
     build_negotiate_protocol_version_frame, parse_shard_error_frame, BindMessage, CommandComplete,
     ErrorResponse, ExecuteMessage, Message, MessageType, ParseMessage, ProtocolCodec,
@@ -24,7 +25,8 @@ use heliosdb_proxy::sharding::hash::{
 use heliosdb_proxy::sharding::map::{ShardGroupState, ShardMapSnapshot, TablePlacement};
 use heliosdb_proxy::sql_text::{cache_refusal, names_system_catalog, uncacheable_text};
 use heliosdb_proxy::transaction_journal::{
-    NewEntry, StatementOutcome, TransactionJournalEntry, WireProtocol,
+    NewEntry, SourceIdentity, StatementOutcome, TransactionJournal, TransactionJournalEntry,
+    WireProtocol,
 };
 use heliosdb_proxy::NodeId;
 use proptest::prelude::*;
@@ -87,8 +89,245 @@ fn test_shard_snapshot() -> ShardMapSnapshot {
     ShardMapSnapshot::compile(1, None, shards, tables, vec![])
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    Write,
+    /// A write that fails.
+    Fail,
+    Read,
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint,
+    Release,
+    RollbackTo,
+}
+
+impl Step {
+    /// The savepoint commands.
+    const NAMED: [Step; 3] = [Step::Savepoint, Step::Release, Step::RollbackTo];
+
+    fn sql(self, name: &str, number: usize) -> String {
+        match self {
+            Step::Write => format!("insert into t values ({number})"),
+            Step::Fail => "insert into t values (null)".into(),
+            Step::Read => "select 1".into(),
+            Step::Begin => "begin".into(),
+            Step::Commit => "commit".into(),
+            Step::Rollback => "rollback".into(),
+            Step::Savepoint => format!("savepoint {name}"),
+            Step::Release => format!("release savepoint {name}"),
+            Step::RollbackTo => format!("rollback to {name}"),
+        }
+    }
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        6 => Just(Step::Write),
+        1 => Just(Step::Fail),
+        1 => Just(Step::Read),
+        1 => Just(Step::Begin),
+        2 => Just(Step::Commit),
+        1 => Just(Step::Rollback),
+        6 => Just(Step::Savepoint),
+        3 => Just(Step::Release),
+        5 => Just(Step::RollbackTo),
+    ]
+}
+
+/// Savepoint names as a client spells them and as PostgreSQL stores them.
+const NAMES: [(&str, &str); 3] = [("s", "s"), ("S", "s"), ("\"S\"", "S")];
+
+/// A PostgreSQL session, as far as the recovery journal cares.
+#[derive(Default)]
+struct PgSession {
+    tx: Option<PgTransaction>,
+    /// Writes outside BEGIN ... COMMIT in the current request.
+    implicit: Vec<String>,
+    /// The writes of each committed transaction that has any, or `None` for
+    /// one that the journal must mark incomplete.
+    committed: Vec<Option<Vec<String>>>,
+}
+
+#[derive(Default)]
+struct PgTransaction {
+    writes: Vec<String>,
+    /// Name, and how many writes precede it.
+    savepoints: Vec<(String, usize)>,
+    failed: bool,
+    incomplete: bool,
+}
+
+impl PgSession {
+    fn status(&self) -> u8 {
+        match &self.tx {
+            None => b'I',
+            Some(tx) if tx.failed => b'E',
+            Some(_) => b'T',
+        }
+    }
+
+    fn commit_implicit(&mut self) {
+        let writes = std::mem::take(&mut self.implicit);
+        if !writes.is_empty() {
+            self.committed.push(Some(writes));
+        }
+    }
+
+    /// The command tag of a statement, or `None` when it fails.
+    fn run(&mut self, step: Step, name: &str, sql: &str) -> Option<&'static str> {
+        let Some(tx) = self.tx.as_mut() else {
+            match step {
+                Step::Write => self.implicit.push(sql.into()),
+                Step::Begin => {
+                    self.tx = Some(PgTransaction {
+                        writes: std::mem::take(&mut self.implicit),
+                        ..PgTransaction::default()
+                    })
+                }
+                Step::Commit => self.commit_implicit(),
+                Step::Rollback => self.implicit.clear(),
+                Step::Read => {}
+                Step::Fail | Step::Savepoint | Step::Release | Step::RollbackTo => return None,
+            }
+            return Some(match step {
+                Step::Write => "INSERT 0 1",
+                Step::Begin => "BEGIN",
+                Step::Commit => "COMMIT",
+                Step::Rollback => "ROLLBACK",
+                _ => "SELECT 1",
+            });
+        };
+        let newest = tx.savepoints.iter().rposition(|(n, _)| n == name);
+        match step {
+            Step::Commit | Step::Rollback => {
+                let commits = step == Step::Commit && !tx.failed;
+                let tx = self.tx.take()?;
+                if !commits {
+                    return Some("ROLLBACK");
+                }
+                if tx.incomplete {
+                    self.committed.push(None);
+                } else if !tx.writes.is_empty() {
+                    self.committed.push(Some(tx.writes));
+                }
+                Some("COMMIT")
+            }
+            Step::RollbackTo => {
+                let at = newest?;
+                tx.writes.truncate(tx.savepoints[at].1);
+                tx.savepoints.truncate(at + 1);
+                tx.failed = false;
+                Some("ROLLBACK")
+            }
+            _ if tx.failed => None,
+            Step::Write => {
+                tx.writes.push(sql.into());
+                Some("INSERT 0 1")
+            }
+            Step::Fail => None,
+            Step::Read => Some("SELECT 1"),
+            Step::Begin => Some("BEGIN"),
+            Step::Savepoint => {
+                tx.savepoints.push((name.into(), tx.writes.len()));
+                Some("SAVEPOINT")
+            }
+            Step::Release => {
+                tx.savepoints.truncate(newest?);
+                Some("RELEASE")
+            }
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Whatever a session sends, one statement or several in a string or an
+    /// extended batch, the journal holds exactly the writes that committed.
+    #[test]
+    fn prop_journal_capture_keeps_exactly_the_committed_writes(
+        requests in proptest::collection::vec(
+            (any::<bool>(), proptest::collection::vec((step(), 0..NAMES.len()), 1..5)),
+            1..32,
+        ),
+    ) {
+        let mut postgres = PgSession::default();
+        let mut capture = SessionCapture::default();
+        let journal = TransactionJournal::new();
+        let source = SourceIdentity::default();
+        let mut number = 0;
+        for (extended, request) in requests {
+            let was_open = postgres.tx.is_some();
+            let mut steps = Vec::new();
+            let mut sent = Vec::new();
+            let mut completions = Vec::new();
+            let mut failed = false;
+            for (mut step, name) in request {
+                // Savepoint commands fail outside a transaction: open one.
+                if postgres.tx.is_none() && Step::NAMED.contains(&step) {
+                    step = Step::Begin;
+                }
+                number += 1;
+                let (spelled, name) = NAMES[name];
+                let sql = step.sql(spelled, number);
+                if !failed {
+                    match postgres.run(step, name, &sql) {
+                        Some(tag) => completions.push(Completion::Tag(tag.into())),
+                        None => failed = true,
+                    }
+                }
+                steps.push(step);
+                sent.push(sql);
+            }
+            // A string whose statements share one fate is journaled as one
+            // entry: when it fails half-way, what it did is not known.
+            let one_entry = !extended
+                && !steps.iter().any(|s| *s == Step::Rollback || Step::NAMED.contains(s))
+                && !steps[..steps.len() - 1].contains(&Step::Commit);
+            if !failed {
+                postgres.commit_implicit();
+            } else {
+                postgres.implicit.clear();
+                if let Some(tx) = postgres.tx.as_mut() {
+                    tx.failed = true;
+                    tx.incomplete |= one_entry && was_open && !completions.is_empty();
+                }
+            }
+
+            capture.begin_cycle();
+            if extended {
+                for sql in &sent {
+                    capture.note_parse("", sql, vec![]);
+                    // Unnamed portal and statement, no parameters.
+                    capture.note_bind(&[0; 8]);
+                    capture.note_execute("");
+                }
+            } else {
+                capture.register_simple(&sent.join("; "));
+            }
+            let ops = capture.observe(&ResponseOutcome {
+                status: postgres.status(),
+                completions,
+                error: failed.then(|| ("23502".into(), "null value".into())),
+            });
+            let local = capture.active_mut();
+            apply_ops(&journal, ops, Uuid::nil(), NodeId::new(), &source, local);
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let journaled: Vec<Option<Vec<String>>> = runtime
+            .block_on(journal.committed_after(0))
+            .iter()
+            .map(|tx| {
+                let statements = tx.entries.iter().flat_map(|e| e.statement.split("; "));
+                let writes = statements.filter(|sql| sql.starts_with("insert"));
+                tx.incomplete_reason.is_none().then(|| writes.map(String::from).collect())
+            })
+            .collect();
+        prop_assert_eq!(journaled, postgres.committed);
+    }
 
     #[test]
     fn prop_protocol_never_panics_on_arbitrary_bytes(data in proptest::collection::vec(any::<u8>(), 0..512)) {

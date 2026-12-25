@@ -14,7 +14,8 @@
 //! continuing. `DISCARD ALL` (and the narrower statements below) clears the
 //! marks again. Marks are conservative: a statement counts once it reached a
 //! backend, also when it failed, and an object dropped one by one stays
-//! counted until its whole kind is cleared.
+//! counted until its whole kind is cleared. One that clears marks counts only
+//! once it was executed without an error, not when it is prepared or bound.
 //!
 //! Inside a transaction the marks wait for its end ([`Bound::pending`]): a
 //! transaction replay re-runs the statements that made them on the
@@ -62,6 +63,19 @@ impl Effect {
             sets: self.sets | next.sets,
             sequential: (self.sequential & !next.clears) | next.sets,
             clears: self.clears | next.clears,
+        }
+    }
+
+    /// This effect of an extended-protocol batch's statements, of which only
+    /// the texts in `ran` were executed: the others clear nothing.
+    pub(super) fn executed(self, ran: &[String]) -> Effect {
+        let ran = ran
+            .iter()
+            .fold(Effect::default(), |acc, s| acc.then(text_effect(s)));
+        Effect {
+            sets: self.sets,
+            sequential: ran.sequential | (self.sets & !ran.sets),
+            clears: ran.clears,
         }
     }
 
@@ -321,7 +335,7 @@ pub(super) fn selects_into_temporary(sql: &str) -> bool {
         };
         name.eq_ignore_ascii_case("pg_temp")
             || (name.len() > 8
-                && name[..8].eq_ignore_ascii_case("pg_temp_")
+                && crate::protocol::starts_with_ci(name, "pg_temp_")
                 && name[8..].bytes().all(|b| b.is_ascii_digit()))
     }
 
@@ -474,6 +488,24 @@ mod tests {
     }
 
     #[test]
+    fn a_multibyte_into_target_is_read_like_an_ascii_one() {
+        for base in [
+            "SELECT 1 INTO pg_temp_1.t",
+            "SELECT 1 INTO \"pg_temp_1\".t",
+            "SELECT 1 INTO t FROM x",
+        ] {
+            for (text, twin) in crate::protocol::multibyte_twins(base) {
+                assert_eq!(
+                    selects_into_temporary(&text),
+                    selects_into_temporary(&twin),
+                    "{text}"
+                );
+            }
+        }
+        assert!(!selects_into_temporary("SELECT 1 INTO 表名前"));
+    }
+
+    #[test]
     fn statements_that_clear_them() {
         for (sql, kinds) in [
             ("DISCARD ALL", ALL),
@@ -534,6 +566,25 @@ mod tests {
             (e.sets, e.sequential, e.clears),
             (LISTENING, LISTENING, ALL)
         );
+    }
+
+    #[test]
+    fn a_batch_clears_only_what_it_executed() {
+        let batch = text_effect("LISTEN jobs; DISCARD ALL");
+        for (ran, sequential, clears) in [
+            ("LISTEN jobs; DISCARD ALL", 0, ALL),
+            ("DISCARD ALL; LISTEN jobs", LISTENING, ALL),
+            ("LISTEN jobs", LISTENING, 0),
+            ("", LISTENING, 0),
+        ] {
+            let ran: Vec<String> = ran.split("; ").map(str::to_string).collect();
+            let e = batch.executed(&ran);
+            assert_eq!(
+                (e.sets, e.sequential, e.clears),
+                (LISTENING, sequential, clears),
+                "{ran:?}"
+            );
+        }
     }
 
     #[test]

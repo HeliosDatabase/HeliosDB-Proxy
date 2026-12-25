@@ -10,7 +10,7 @@
 **Verified Transaction Replay for high availability: open transactions survive primary failover and switchover transparently (Oracle Application Continuity-style, for PostgreSQL and HeliosDB), free under Apache 2.0, in a Layer 7 PostgreSQL wire-aware, single lightweight Rust binary.** — plus PgBouncer-class connection pooling, HAProxy-class routing, and coordinator-free horizontal sharding.
 
 - **Replace PgBouncer + HAProxy** — session/transaction/statement pooling with prepared statements, automatic read/write splitting, causal lag-aware reads, and Transaction Replay across primary failovers.
-- **Scale horizontally in 1 hop** — hash/range/tenant sharding (`hdb_slot_v1` & `pg_hash`) with native Extended Protocol (`-M prepared`) fan-out, streaming `COPY` splits, and per-shard physical standby read offload — no coordinator bottleneck.
+- **Scale horizontally in 1 hop** — hash/range/tenant sharding (`hdb_slot_v1` & `pg_hash`) with native Extended Protocol (`-M prepared`) fan-out, `COPY` splits, and per-shard physical standby read offload — no coordinator bottleneck. Read its [limits](docs/sharding.md#limits) first.
 - **Operate live, not blind** — built-in `heliosdb-proxy top` TUI + hot control plane, strict offline `check` validator, and optional commit-aware query cache, zero-trust auth, WASM plugins, and HTTP/GraphQL/MCP gateways.
 
 HeliosProxy works at the PostgreSQL wire protocol level (`v3.0` / PG 18 `v3.2`), so it fronts PostgreSQL 14–18, HeliosDB-Nano v5.0, Citus, CockroachDB, YugabyteDB, and RDS/Aurora without application changes. It pairs with your HA manager (Patroni, RDS, etc.) and does **not** promote or fence databases by default.
@@ -21,22 +21,22 @@ HeliosProxy works at the PostgreSQL wire protocol level (`v3.0` / PG 18 `v3.2`),
 
 ## Why HeliosProxy
 
-1. **Transaction Replay for High Availability → no lost transactions or retry storms during failover.** Open transactions and sessions survive primary failovers and switchovers transparently (an open-source, proxy-layer analogy to Oracle Application Continuity for PostgreSQL and HeliosDB, no driver change). Full transaction replay requires `tr_mode = "transaction"` (the default `tr_mode` is `"session"`, and the example config ships `tr_enabled = false`); it fails closed on ambiguity (`SQLSTATE 08007`), digest divergence (`40001`), and unreplayable state (`08006`; `SERIALIZABLE`/`REPEATABLE READ` and `COPY` are not replayed). Verified in the [HA chaos lab](docs/ha-lab-results.md): **`2,452/2,454`** and **`2,367/2,371`** transfers committed with **`0` lost, `0` phantom, and `0` unknown**. Pairs with an external HA manager and does **not** promote or fence databases by default ([Transaction Replay](docs/transaction-replay.md) · [`config/proxy.ha-continuity.toml`](config/proxy.ha-continuity.toml)).
+1. **Transaction Replay for High Availability → no lost transactions or retry storms during failover.** Open transactions and sessions survive primary failovers and switchovers transparently (an open-source, proxy-layer analogy to Oracle Application Continuity for PostgreSQL and HeliosDB, no driver change). Full transaction replay requires `tr_mode = "transaction"` (the default `tr_mode` is `"session"`, and the example config ships `tr_enabled = false`); it fails closed on ambiguity (`SQLSTATE 08007`), digest divergence (`40001`), and unreplayable state (`08006`; `SERIALIZABLE`/`REPEATABLE READ` and `COPY` are not replayed). Measured in the [HA chaos lab](docs/ha-lab-results.md) on 13 October 2026 with a pre-release build of `2.1.0`: **`2,452/2,454`** and **`2,367/2,371`** transfers committed with **`0` lost, `0` phantom, and `0` unknown**. Pairs with an external HA manager and does **not** promote or fence databases by default ([Transaction Replay](docs/transaction-replay.md) · [`config/proxy.ha-continuity.toml`](config/proxy.ha-continuity.toml)).
 
 2. **Layer 7 vs Layer 4 → SQL, transaction, and session awareness a TCP load balancer cannot provide.**
 
 | Layer | Sees on the wire | Enables |
 |---|---|---|
 | **Layer 4 TCP (e.g., HAProxy TCP mode)** | Raw TCP sockets, IPs & ports only | Connection forwarding; severs open transactions on failover, blind to SQL and tenant state |
-| **Layer 7 HeliosProxy (PG wire-aware)** | SQL statements, transactions, `SET` / RLS GUCs & WAL LSNs | Verified Transaction Replay, on-the-wire SQL-injection/anomaly inspection, causal WAL-LSN read routing & `0-RTT` RLS multiplexing |
+| **Layer 7 HeliosProxy (PG wire-aware)** | SQL statements, transactions, `SET` / RLS GUCs & WAL LSNs | Verified Transaction Replay, on-the-wire SQL-injection/anomaly inspection, causal WAL-LSN read routing & RLS multiplexing |
 
 3. **On-the-wire anomaly & SQL-injection detection → early security visibility at the database edge.** Built-in in-process anomaly detector (Cargo feature `anomaly-detection`, included in `all-features`) runs pattern-based heuristics to **detect and report** SQL-injection patterns, credential-stuffing bursts, rate spikes, and novel queries — defense in depth **alongside a WAF, not a blocking firewall or substitute for a WAF**. Events appear at Admin API `GET /anomalies` and in the embedded Admin Web UI **`Anomalies` panel** (auto-refresh every `5 s`). See [Admin API](docs/admin-api.md) and [Feature Flags](docs/feature-flags.md).
 
 4. **`heliosdb-proxy top` live terminal TUI → SQL Spotlight-style real-time visibility from the terminal without deploying external APM.** Inspect proxy and database vitals across six views (`Topology`, `Cluster/Shards`, `Sessions&Locks`, `SlowSQL`, `Cache`, `Pools&HA`), scrub backward through the **15-minute DVR ring buffer**, and apply live hot tuning (`/api/admin/tune`, 32-step undo ring). See [Fleet & HA](docs/fleet-and-ha.md).
 
-5. **Enterprise proxy features free under Apache 2.0, drop-in, 7 tools in 1 → zero license fees and `< 60 s` rollback.** Verified Transaction Replay, `0-RTT` `guc_digest` RLS multiplexing, exact WAL-LSN causal reads, 1-hop sharding, Ed25519-signed OCI WASM plugins, zero-trust auth, GraphQL + governed MCP, and staged **PG 12 EOL** major-version upgrades (live shadow comparator + time-travel traffic replay) — standalone proxy with zero app rewrites in front of RDS, Aurora, Cloud SQL, or self-hosted PostgreSQL.
+5. **Enterprise proxy features free under Apache 2.0, drop-in, 7 tools in 1 → zero license fees and `< 60 s` rollback.** Verified Transaction Replay, `guc_digest` RLS multiplexing, exact WAL-LSN causal reads, 1-hop sharding, Ed25519-signed OCI WASM plugins, zero-trust auth, GraphQL + governed MCP, and staged **PG 12 EOL** major-version upgrades (live shadow comparator + time-travel traffic replay) — standalone proxy with zero app rewrites in front of RDS, Aurora, Cloud SQL, or self-hosted PostgreSQL.
 
-6. **Verified performance & zero-drop `SIGUSR2` upgrades → predictable throughput without dropped client sockets.** **`2–3.5×` faster than PgBouncer** on PG 18.4 extended reads (`55,157–95,793` vs. `25,852–27,838 TPS` at `16–64c`) with **sub-millisecond average proxy overhead (`+0.10 to +0.83 ms` at `16–64c`)**, **`102,431.6` read / `19,949.5` committed-write TPS** (`3.2.0 r3 prepared`, single-node PG 18.4 `synchronous_commit = off`), `9,240.15 TPS` co-located 1-hop OLTP, `3,919.78 TPS` multi-shard, `100.0%` standby read offload (`1,960.59 TPS` in `top-arena`), `1.31×–1.90×` vs PG 18.4 HA / Citus 13 under strict fsync parity (`571.44` vs. `357.15` / `361.56 TPS` at `c=64`), a single lightweight Rust binary, offline `heliosdb-proxy check --strict`, zero-drop `SIGUSR2` upgrades, and Ed25519-signed WASM sandbox — see [Proof & Benchmarks](#proof--benchmarks), [bench-competitors.sh](https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/scripts/regress/bench-competitors.sh), [demos/top-arena](https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/demos/top-arena), [repo benchmarks](https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/docs/benchmarks), and [heliosdb.com/benchmarks.html](https://www.heliosdb.com/benchmarks.html).
+6. **Measured performance & `SIGUSR2` upgrades → no refused connections, nothing in flight is cut.** With `3.2.0`: **`2–3.5×` faster than PgBouncer** on PG 18.4 extended reads (`55,157–95,793` vs. `25,852–27,838 TPS` at `16–64c`) with **sub-millisecond average proxy overhead (`+0.10 to +0.83 ms` at `16–64c`)**, and **`102,431.6` read / `19,949.5` committed-write TPS** (`r3 prepared`, single-node PG 18.4 `synchronous_commit = off`). With `3.3.1` and HeliosDB-Nano `5.0.0`: `9,240.15 TPS` co-located 1-hop OLTP, `3,919.78 TPS` multi-shard, `100.0%` standby read offload (`1,960.59 TPS` in `top-arena`), and `1.31×–1.90×` vs PG 18.4 HA / Citus 13 under strict fsync parity (`571.44` vs. `357.15` / `361.56 TPS` at `c=64`). For an upgrade, start the new process on the same addresses and send `SIGUSR2` to the old one: it finishes what is in flight, for `shutdown_drain_timeout_secs` at most (default `60`), and closes its client connections, and the clients reconnect to the new process. All in a single lightweight Rust binary with an offline `heliosdb-proxy check --strict` and an Ed25519-signed WASM sandbox — see [Proof & Benchmarks](#proof--benchmarks), [bench-competitors.sh](https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/scripts/regress/bench-competitors.sh), [demos/top-arena](https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/demos/top-arena), [repo benchmarks](https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/docs/benchmarks), and [heliosdb.com/benchmarks.html](https://www.heliosdb.com/benchmarks.html).
 
 ---
 
@@ -44,7 +44,7 @@ HeliosProxy works at the PostgreSQL wire protocol level (`v3.0` / PG 18 `v3.2`),
 
 ```
 ┌──────────────┐     ┌───────────────────────────────────────────────┐     ┌──────────────────┐
-│              │     │                HeliosProxy 3.4.0              │     │ Primary / Shards │
+│              │     │                HeliosProxy 3.5.0              │     │ Primary / Shards │
 │  Application ├────►│  Pooling · R/W Split · 1-Hop Sharding · TR    ├────►│ (PG / HeliosDB)  │
 │  (any PG     │     │  ───────────────────────────────────────────  │     └──────────────────┘
 │   driver)    │     │  Optional: Cache · Auth · WASM · HTTP/GQL/MCP │     ┌──────────────────┐
@@ -59,7 +59,8 @@ HeliosProxy works at the PostgreSQL wire protocol level (`v3.0` / PG 18 `v3.2`),
 | **1-Hop Sharding & Standby Offload** | `hdb_slot_v1` / `pg_hash` / list / range / tenant routing, deadlock-free `-M prepared` `SHARD REFERENCE` fan-out, `COPY` splits, `auto_1pc_nano` / 2PC, and per-shard standby read offload | [docs/sharding.md](docs/sharding.md) |
 | **Live Control Plane & Fleet** | `heliosdb-proxy top` TUI + live hot tuning, `heliosdb-proxy check --strict`, switchover hold gates, `heliosdb-proxy shard` / `cluster` CLIs, and multi-proxy `[fleet]` coordination | [docs/fleet-and-ha.md](docs/fleet-and-ha.md) |
 | **Programmable Platform (Opt-In)** | Commit-aware L1/L2/L3 cache (catalog view/RLS invalidation), zero-trust auth (`jwt`/`oauth`/`ldap`/`cert`), rate limiting, signed WASM plugins, edge mode, and HTTP `/sql`, GraphQL & MCP gateways | [docs/feature-flags.md](docs/feature-flags.md) |
-| **Open Agent-Data Standards (`oads`, Opt-In)** | Default-off zero-dep Phases A/B/C hook seams (`OADS-001`–`020` HTTP custom route seam, built-in engines, PG wire/MCP/HA hooks) backing the 9 standalone drop-in proxies (`spectx`, `trusttags`, `agent-data-tools`) with zero-cost idle fast path (`-0.59%` TPS / `+0.53%` p99 prepared, `+0.24%` TPS default-off) | [docs/feature-flags.md](docs/feature-flags.md) |
+| **Runtime & Gateway Tracing (Opt-In)** | `[runtime] mode = "thread_per_core"` with one worker thread per CPU (the default stays `work_stealing`), and `[observability]` with one OTLP span per request to the HTTP `/sql`, GraphQL & MCP gateways (PostgreSQL-wire statements are not traced) | [docs/configuration.md](docs/configuration.md) |
+| **Open Agent-Data Standards (`oads`, Opt-In)** | Default-off hooks for the `OADS-001`–`020` specifications (HTTP custom routes, built-in engines, PG wire/MCP/HA hooks) backing the 9 standalone drop-in proxies (`spectx`, `trusttags`, `agent-data-tools`). Measured with `3.4.0`, prepared statements, `oads` on but idle: `-0.59%` TPS / `+0.53%` p99 | [docs/feature-flags.md](docs/feature-flags.md) |
 
 ---
 
@@ -81,7 +82,7 @@ heliosdb-proxy top --admin http://127.0.0.1:9090 --once --ascii
 docker rm -f hp-demo-pg
 ```
 
-- **Prebuilt binaries & Docker (`all-features,postgres-topology`):** grab Linux/macOS binaries from [GitHub Releases](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases) or run `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0`.
+- **Prebuilt binaries, installer & multi-arch Docker (`all-features,postgres-topology,oads,observability`):** grab Linux/macOS binaries from [GitHub Releases](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases) (or run `scripts/install.sh`), install via Homebrew (`brew tap heliosdatabase/tap && brew install heliosdb-proxy`), or run multi-arch `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0` (`linux/amd64`, `linux/arm64`).
 - **Config-file setup:** start from [config/proxy.ha-continuity.toml](config/proxy.ha-continuity.toml) (`tr_enabled = true`, `tr_mode = "transaction"`) for HA continuity, or [config/proxy.minimal.toml](config/proxy.minimal.toml) for a bare pooler — validate offline with `heliosdb-proxy check --strict -c config/proxy.ha-continuity.toml`.
 - **Live 3-cluster arena:** compare HeliosDB-Nano v5.0, PostgreSQL 18.4 HA, and Citus 13 side-by-side in `heliosdb-proxy top` with `./demos/top-arena/demo.sh up` ([demos/top-arena](demos/top-arena/README.md)).
 
@@ -100,7 +101,7 @@ If HeliosProxy saves you a PgBouncer plus an HAProxy, a ⭐ helps others find it
 | Follows promoted primary | Yes (`postgres`, `patroni`, `heliosdb` providers) | No (re-point config/DNS) [2] | Via external health checks [4][5] |
 | Query cache & extensibility | Opt-in commit-aware cache; sandboxed WASM plugins | None | HTTP cache only; Lua [5] |
 | Promotes / fences databases | No by default (pairs with Patroni / HA manager) | No | No |
-| Maturity & ecosystem | `v3.4.0` · `#![forbid(unsafe_code)]` · `3,537` Rust tests · `13`-engine live matrix (newer ecosystem) | Very mature (decades) | Very mature (decades) |
+| Maturity & ecosystem | `v3.5.0` · `#![forbid(unsafe_code)]` · `3,761` Rust tests passed · `13`-engine live matrix, recorded for `3.3.2` (newer ecosystem) | Very mature (decades) | Very mature (decades) |
 
 *Competitor cells checked against official docs on 2026-10-12: [1] [PgBouncer features](https://www.pgbouncer.org/features.html) · [2] [PgBouncer config](https://www.pgbouncer.org/config.html) · [3] [PgBouncer 1.24](https://www.pgbouncer.org/2025/01/pgbouncer-1.24.0) · [4] [Patroni REST API](https://patroni.readthedocs.io/en/latest/rest_api.html) · [5] [HAProxy 3.0 manual](https://docs.haproxy.org/3.0/configuration.html).*
 
@@ -108,15 +109,16 @@ If HeliosProxy saves you a PgBouncer plus an HAProxy, a ⭐ helps others find it
 
 ## Proof & Benchmarks
 
-- **Production Hardening (`3,537` Rust tests · `#![forbid(unsafe_code)]` · `13` PG-wire engines):** Verified across `3,419` unit tests (`src/`) + `107` integration/DST/fuzz/E2E/WASM tests (`tests/`) + `11` binary tests, `124/124` live container matrix checks across `13` engines ([docs/compatibility.md](docs/compatibility.md)), and the PostgreSQL `18.4` HA/chaos lab ([docs/ha-lab-results.md](docs/ha-lab-results.md): `2,452 / 2,454` transfers committed under `SIGKILL` primary promotion and `2,367 / 2,371` under unfenced old-primary return — **`0` lost, `0` phantom, `0` unknown**, `0` split-brain writes acknowledged).
+- **Tests of `3.5.0`:** `3,761` Rust tests passed: `3,639` in `src/`, `20` in the binaries, `101` in `tests/` (integration, deterministic simulation, fuzz), and `1` documentation test. Plugin end-to-end tests: `13 of 13` passed. `oads-tck 0.2.0` against the `oads` build: `11/11`. The crate enforces `#![forbid(unsafe_code)]`.
+- **Runs with earlier versions, not repeated for `3.5.0`:** `124/124` live container matrix checks across `13` PG-wire engines, recorded for `3.3.2` ([docs/compatibility.md](docs/compatibility.md)), and the PostgreSQL `18.4` HA/chaos lab on 13 October 2026 with a pre-release build of `2.1.0` ([docs/ha-lab-results.md](docs/ha-lab-results.md): `2,452 / 2,454` transfers committed under `SIGKILL` primary promotion and `2,367 / 2,371` under unfenced old-primary return — **`0` lost, `0` phantom, `0` unknown**, `0` split-brain writes acknowledged).
 - **Live Patroni Failover Replay:** [examples/patroni-failover](examples/patroni-failover/README.md) verifies an open transaction surviving both a planned Patroni switchover and a killed leader container on PostgreSQL 18.4, committing each row once ([log](examples/patroni-failover/evidence-2026-10-12-after-fix.log)).
 - **Sharded `3.3.1` + HeliosDB-Nano `v5.0.0` Drills (`0` failed txns):**
   - **9,240.15 TPS** co-located 1-hop `-M prepared` OLTP (`c=64`, `1M` accounts seeded via Proxy `COPY FROM STDIN`).
   - **3,919.78 TPS** multi-shard `pgbench -b tpcb-like -M prepared` (`c=64`, canonical `SHARD REFERENCE` fan-out, `auto_1pc_nano`).
   - **100.0% standby read offload** (`35,295 / 35,295` autocommit point + scatter reads across 3 per-shard standbys verified via `heliosdb_require_ready()`), plus **6,070.35 TPS (`0` failed)** during a live mid-traffic standby kill.
-- **PgBouncer Read Comparison & Sub-ms Proxy Overhead (`COMPETITOR-BENCH-H01` / `PX-H01`, 3 Dec 2026, dedicated AMD EPYC 7371 server, 32 threads, 125 GiB RAM):** **`2–3.5×` faster than PgBouncer** on PostgreSQL 18.4 `pgbench -S` extended reads (`16–64c`) with **sub-millisecond proxy overhead (`+0.10 to +0.83 ms` avg at `16–64c`)**. At `c=64` extended: Direct PG 18.4 **`192,108 TPS` (`0.333 ms`)** · HeliosProxy session **`95,793 TPS` (`0.668 ms`, `+0.335 ms`)** · HeliosProxy tx **`55,157 TPS` (`1.160 ms`, `+0.827 ms`)** · PgBouncer **`25,852–27,838 TPS` (`16–64c`)**. On pure single-row point reads, the proxy is the bottleneck vs. direct PG (`28.7%–56.0%` of direct PG 18.4 TPS) — no blanket "zero proxy overhead" claim. Reproducible script: [scripts/regress/bench-competitors.sh](https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/scripts/regress/bench-competitors.sh).
-- **Single-Node `3.2.0` Regression Baseline (2 Dec 2026, `synchronous_commit = off`, single PG 18.4 primary — NOT standby read offload):** Preferred passing **`r3` `prepared`** run hit **`102,431.6` read TPS** (`p99 1.1 ms`) and **`19,949.5` committed-write TPS** (`p99 4.6 ms`). Historical `r1`: `cache-prepared` recorded `98,268.43` read TPS / `19,151.4` write TPS (failed gate on 1 cell: `session/16` write p99 `+3.6%`); separate `r1` `prepared` recorded `19,712.19` committed-write TPS (passed). Actual standby read offload in `top-arena` is **`1,960.59 TPS`** (`100.0%` autocommit offload; [summary.json](docs/benchmarks/summary.json)). Full summary: [docs/benchmarks/proxy-3.2.0-baseline-2026-12.md](docs/benchmarks/proxy-3.2.0-baseline-2026-12.md) · [All repo benchmarks](https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/docs/benchmarks) · [Website benchmarks](https://www.heliosdb.com/benchmarks.html).
-- **Durability-Parity Arena (`2026-12`, `9` suites, `27` runs, `0` failed txns):** Under strict `fsync` parity (Option A, `c=8..64`), `HeliosProxy 3.3.1` + `HeliosDB-Nano v5.0.0` leads PostgreSQL 18.4 HA and Citus 13 by **`1.31×–1.90×`** (`c=64` simultaneous: **`571.44`** vs. **`357.15`** / **`361.56 TPS`**). Full methodology, JSON summary, and demo setup live in [docs/benchmarks/](docs/benchmarks/README.md), [docs/benchmarks/summary.json](docs/benchmarks/summary.json), [top-arena-durability-parity-2026-12.md](docs/benchmarks/top-arena-durability-parity-2026-12.md), and [demos/top-arena](https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/demos/top-arena).
+- **PgBouncer Read Comparison & Sub-ms Proxy Overhead (HeliosProxy `3.2.0`, 3 Dec 2026, dedicated AMD EPYC 7371 server, 32 threads, 125 GiB RAM):** **`2–3.5×` faster than PgBouncer** on PostgreSQL 18.4 `pgbench -S` extended reads (`16–64c`) with **sub-millisecond proxy overhead (`+0.10 to +0.83 ms` avg at `16–64c`)**. At `c=64` extended: Direct PG 18.4 **`192,108 TPS` (`0.333 ms`)** · HeliosProxy session **`95,793 TPS` (`0.668 ms`, `+0.335 ms`)** · HeliosProxy tx **`55,157 TPS` (`1.160 ms`, `+0.827 ms`)** · PgBouncer **`25,852–27,838 TPS` (`16–64c`)**. On pure single-row point reads, the proxy is the bottleneck vs. direct PG (`28.7%–56.0%` of direct PG 18.4 TPS) — no blanket "zero proxy overhead" claim. Reproducible script: [scripts/regress/bench-competitors.sh](https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/scripts/regress/bench-competitors.sh).
+- **Single-Node `3.2.0` Regression Baseline (2 Dec 2026, `synchronous_commit = off`, single PG 18.4 primary — NOT standby read offload):** Preferred passing **`r3` `prepared`** run hit **`102,431.6` read TPS** (`p99 1.1 ms`) and **`19,949.5` committed-write TPS** (`p99 4.6 ms`). Historical `r1`: `cache-prepared` recorded `98,268.43` read TPS / `19,151.4` write TPS (failed gate on 1 cell: `session/16` write p99 `+3.6%`); separate `r1` `prepared` recorded `19,712.19` committed-write TPS (passed). Actual standby read offload in `top-arena` (HeliosProxy `3.3.1`) is **`1,960.59 TPS`** (`100.0%` autocommit offload; [summary.json](docs/benchmarks/summary.json)). Full summary: [docs/benchmarks/proxy-3.2.0-baseline-2026-12.md](docs/benchmarks/proxy-3.2.0-baseline-2026-12.md) · [All repo benchmarks](https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/docs/benchmarks) · [Website benchmarks](https://www.heliosdb.com/benchmarks.html).
+- **Durability-Parity Arena (`2026-12`, `9` suites, `27` runs, `0` failed txns):** Under strict `fsync` parity (Option A, `c=8..64`), `HeliosProxy 3.3.1` + `HeliosDB-Nano v5.0.0` leads PostgreSQL 18.4 HA and Citus 13 by **`1.31×–1.90×`** (`c=64` simultaneous: **`571.44`** vs. **`357.15`** / **`361.56 TPS`**). Full methodology, JSON summary (`3.3.x` results), and demo setup live in [docs/benchmarks/](docs/benchmarks/README.md), [docs/benchmarks/summary.json](docs/benchmarks/summary.json), [top-arena-durability-parity-2026-12.md](docs/benchmarks/top-arena-durability-parity-2026-12.md), and [demos/top-arena](https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/demos/top-arena).
 
 > On durable OLTP writes, PostgreSQL fsync hits its ceiling long before the proxy pool saturates — pair HeliosProxy with [HeliosDB-Nano](https://github.com/HeliosDatabase/HeliosDB-Nano) for up to 8.25× the durable pgbench TPC-B throughput of PostgreSQL 18.4 (c=128, Commit-Sync ON). (`top-arena`, 6 Dec 2026, 8c, pool cap 64: `100.1 ms` on PG 18.4 HA vs. `1.4–2.5 ms` on 3-shard Nano; `100.0%` pool reuse, `0` slot/admission waits across `86.5M+` reuses.)
 
@@ -124,17 +126,18 @@ If HeliosProxy saves you a PgBouncer plus an HAProxy, a ⭐ helps others find it
 
 ## Honest Guarantees & Boundaries
 
-- **External HA manager required for promotion & fencing.** The daemon tracks the promoted primary; `[ha] auto_failover` is rejected at startup. Opt-in `[auto_promote]` is single-proxy (or fleet-quorum fenced under `[fleet]`) and not a general STONITH substitute for Patroni.
+- **External HA manager required for promotion & fencing.** The daemon tracks the promoted primary; `[ha] auto_failover` is rejected at startup. Opt-in `[auto_promote]` is meant for a single proxy. With `[fleet]` it first asks its peers for a majority vote, but the vote does not rule out that two proxies both win in one outage, so it is no substitute for fencing by Patroni or another HA manager.
 - **Zero-hardcoded-secret opt-in security design.** Client/backend TLS (`[tls]`), identity auth (`[auth]`, `admin_token`), gateway contracts (`[[agent_contracts]]`), and `[cache]` are explicitly operator-configured with zero built-in secrets; non-loopback admin and gateway listeners fail closed at startup unless authenticated (`heliosdb-proxy check --strict`).
-- **Transaction Replay is bounded and self-checking.** Unknown `COMMIT` outcomes are never retried (`08007`), diverging replays roll back (`40001`), and sessions holding cursors, temp tables, `LISTEN`, or advisory locks fail closed (`08006`) rather than continuing unsafely.
+- **Transaction Replay is bounded and self-checking.** Unknown `COMMIT` outcomes are never retried (`08007`), diverging replays roll back (`40001`), and by default sessions holding cursors, temp tables, `LISTEN`, or advisory locks fail closed (`08006`) rather than continuing unsafely. `[tr] restore_cursors` and `[tr] restore_temp_tables` (both off by default) cover simple `WITH HOLD` cursors and temp tables that never received rows.
 - **No zero-RPO claim on async replicas.** Use synchronous replication if your workload requires zero RPO.
-- **Query cache is opt-in and fail-closed.** Keys include startup params and `SHOW ALL` settings proofs; non-scalar caching requires `trust_backend_read_effects = true`. Internal programmatic modules `failover_controller`, `session_migrate`, and `pipeline` (plus the reserved `observability` no-op) remain library-only; `cursor_restore::restore_statements` is wired for opt-in `[tr]` read-only cursor restoration (`CursorRestorer` is library-only), `distribcache` (`DistributedCache`) is wired as opt-in `[cache] peer_mesh_enabled`, and `upgrade_orchestrator` (`/api/upgrade*`) is an admin-driven 6-step cutover controller where the operator drives traffic — see [docs/feature-flags.md](docs/feature-flags.md).
+- **Query cache is opt-in and fail-closed.** Keys include startup params and `SHOW ALL` settings proofs; non-scalar caching requires `trust_backend_read_effects = true`.
+- **Build features and what the daemon uses.** Each of the `28` build-time capabilities is reachable from the daemon when it is compiled in; `GET /capabilities` shows which ones are compiled and enabled. Request tracing (`observability`) covers the HTTP `/sql`, GraphQL & MCP gateways only. `[fleet] session_migrate_enabled` is experimental: at a `SIGUSR2` drain it sends the list of sessions to the fleet peers, and nothing is restored to a client that reconnects. `failover_controller` and `pipeline` are library modules the daemon does not use; `pipeline` is deprecated and will be removed in `4.0`. See [docs/feature-flags.md](docs/feature-flags.md).
 
 ---
 
 ## Supported Backends & Ecosystem
 
-Verified against **13 PG-wire targets** (PostgreSQL 14–18, HeliosDB-Nano 4.42+ / v5.0, HeliosDB-Lite 2.0, CockroachDB, YugabyteDB, Citus, PgBouncer, CrateDB, QuestDB) — see the full matrix in [docs/compatibility.md](docs/compatibility.md).
+Tested against **13 PG-wire targets** (last recorded for `3.3.2`: PostgreSQL 14–18, HeliosDB-Nano 4.42+ / v5.0, HeliosDB-Lite 2.0, CockroachDB, YugabyteDB, Citus, PgBouncer, CrateDB, QuestDB) — see the full matrix in [docs/compatibility.md](docs/compatibility.md).
 
 Part of the **HeliosDatabase** family: [HeliosDB-Nano](https://github.com/HeliosDatabase/HeliosDB-Nano) (Apache-2.0 embedded/sharded DB) · [HeliosDB-SDKs](https://github.com/HeliosDatabase/HeliosDB-SDKs) · [Any2HeliosDB](https://github.com/HeliosDatabase/Any2HeliosDB) · [HeliosDB-Proxy-Plugins](https://github.com/HeliosDatabase/HeliosDB-Proxy-Plugins) · [HeliosDB-CodeKB-MCP](https://github.com/HeliosDatabase/HeliosDB-CodeKB-MCP) · [HeliosDB Lite](https://www.heliosdb.com/lite.html) & [Full](https://www.heliosdb.com/full.html).
 
@@ -147,7 +150,7 @@ Part of the **HeliosDatabase** family: [HeliosDB-Nano](https://github.com/Helios
 | Comparisons (PgBouncer, PgDoorman, Pgpool-II, PgCat / PgDog AGPL, ProxySQL, Odyssey, Citus) | [docs/comparisons.md](docs/comparisons.md) · [Focused guides](docs/comparisons/README.md) |
 | Frequently Asked Questions (14 AEO answers + honest boundaries) | [docs/FAQ.md](docs/FAQ.md) |
 | Zero-friction Docker starters (R/W HA, 16K sharding, WASM, MCP) | [examples/starters/README.md](examples/starters/README.md) · [Builder apps](examples/builders/README.md) |
-| Task recipes (Failover Replay, 0-RTT RLS, Causal Replicas, 1-Hop Sharding, MCP) | [docs/recipes/README.md](docs/recipes/README.md) |
+| Task recipes (Failover Replay, RLS, Causal Replicas, 1-Hop Sharding, MCP) | [docs/recipes/README.md](docs/recipes/README.md) |
 | Complete configuration reference (`proxy.toml`) | [docs/configuration.md](docs/configuration.md) |
 | Intelligent sharding (`hdb_slot_v1`, `pg_hash`, 2PC, `shard` CLI) | [docs/sharding.md](docs/sharding.md) |
 | Live TUI (`top`), hot tuning, fleet coordination & `cluster` CLI | [docs/fleet-and-ha.md](docs/fleet-and-ha.md) |
@@ -156,7 +159,8 @@ Part of the **HeliosDatabase** family: [HeliosDB-Nano](https://github.com/Helios
 | Admin REST API, `/api/stats`, Prometheus & Web UI | [docs/admin-api.md](docs/admin-api.md) |
 | Cargo feature flags & subsystem wiring (`src/capabilities.rs`) | [docs/feature-flags.md](docs/feature-flags.md) |
 | 13-engine compatibility matrix | [docs/compatibility.md](docs/compatibility.md) |
-| `3.4.0` release notes & machine-readable benchmarks | [docs/releases/3.4.0.md](docs/releases/3.4.0.md) · [v3.4.0 JSON-LD](docs/release-notes/v3.4.0.jsonld) · [summary.json](docs/benchmarks/summary.json) |
+| `3.5.0` release notes | [docs/releases/3.5.0.md](docs/releases/3.5.0.md) · [v3.5.0 JSON-LD](docs/release-notes/v3.5.0.jsonld) |
+| Machine-readable benchmark summary (`3.3.x` results) | [summary.json](docs/benchmarks/summary.json) |
 | LLM & MCP agent machine specs | [`llms.txt`](llms.txt) · [`docs/llms.txt`](docs/llms.txt) · [`context7.json`](context7.json) · [`server.json`](server.json) · [`smithery.yaml`](smithery.yaml) |
 
 ---
@@ -173,10 +177,10 @@ Apache-2.0 ([LICENSE](LICENSE)). Community contributions are welcome — open an
 
 ```yaml
 project: heliosdb-proxy
-version: 3.4.0
+version: 3.5.0
 msrv: "1.86"
 license: Apache-2.0
-image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0
+image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0
 default_ports:
   pg_wire: 6432
   admin_http: 9090 # loopback-only unless admin_token or admin_allow_insecure is set
@@ -186,9 +190,9 @@ default_ports:
 
 ```bash
 # Build full production binary (matches release artifacts & Docker image)
-cargo build --release --features "all-features,postgres-topology"
+cargo build --release --features "all-features,postgres-topology,oads,observability"
 
-# Validate config offline (exit 0 = ok, 1 = strict warnings, 2 = invalid)
+# Validate config offline (exit 0 = valid, 1 = not valid, 2 = no file given)
 heliosdb-proxy check --strict -c proxy.toml
 
 # Machine-readable live telemetry snapshot
@@ -205,7 +209,7 @@ heliosdb-proxy install skills
 - `llms.txt` & `docs/llms.txt` — compact LLM/crawler capability specs and validated `proxy.toml` recipes
 - `context7.json` / `server.json` / `smithery.yaml` / `glama.json` — Context7 & MCP Registry manifests
 - `docs/FAQ.md` — 14 citation-ready technical Q&As and explicit non-use-case boundaries
-- `docs/release-notes/v3.4.0.jsonld` & `docs/benchmarks/summary.json` — Schema.org `@graph` metadata and structured benchmark JSON
+- `docs/release-notes/v3.5.0.jsonld` & `docs/benchmarks/summary.json` — Schema.org `@graph` metadata and structured benchmark JSON (`3.3.x` results)
 - `config/proxy.minimal.toml` / `config/proxy.full.toml` — minimal and full config schemas
 - `docs/comparisons.md` & `docs/comparisons/` — competitor matrices and focused 1-v-1 guides
 - `examples/starters/` & `examples/builders/` — validated Docker Compose starters and TypeScript/JWT/MCP stacks
@@ -214,11 +218,11 @@ heliosdb-proxy install skills
 - `docs/sharding.md` — shard keys, `SHARD REFERENCE`, `two_phase_commit_mode`, standby offload
 - `docs/admin-api.md` — all HTTP admin, metrics, chaos, shadow, replay, upgrade, and sharding endpoints
 - `docs/fleet-and-ha.md` — `heliosdb-proxy top`, `/api/admin/tune`, `[fleet]`, `[switchover]`
-- `docs/releases/3.4.0.md` & `CHANGELOG.md` — exact `3.4.0` release delta
+- `docs/releases/3.5.0.md` & `CHANGELOG.md` — exact `3.5.0` release delta
 - `docs/benchmarks/top-arena-durability-parity-2026-12.json` — full 27-run parity + drill dataset
 - `AGENTS.md` — repository build, test, clippy, and style rules
 
-### Non-Negotiable `3.4.0` Config Invariants
+### Non-Negotiable `3.5.0` Config Invariants
 
 - Top-level keys (`listen_address`, `admin_address`) live at the TOML root — there is **no** `[proxy]` table.
 - Pooling mode lives under `[pool_mode] mode = "session" | "transaction" | "statement"`, not `[pool]`.

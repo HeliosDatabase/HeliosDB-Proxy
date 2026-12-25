@@ -48,7 +48,7 @@ max_lifetime_secs    = 1800
 acquire_timeout_secs = 5
 test_on_acquire      = true
 
-# ── Pool Mode (Transaction Pooling + 0-RTT RLS GUC Multiplexing) ─────────────
+# ── Pool Mode (Transaction Pooling + RLS GUC Multiplexing) ─────────────
 [pool_mode]
 mode                       = "transaction"
 max_pool_size              = 100

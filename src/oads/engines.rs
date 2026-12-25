@@ -175,7 +175,9 @@ struct ProposalRecord {
 }
 
 /// Lightweight in-process `OADS-001 SpecTX` control-plane engine for conformance
-/// and standalone proxy testing (for full shadow-branch isolation use `spectx-proxy`).
+/// and standalone proxy testing. It keeps the proposals' records only: it opens
+/// no branch, refuses to prove a proposal that has guards, and promoting one
+/// changes no data (for all of that use `spectx-proxy`).
 #[derive(Debug, Default)]
 pub struct SpecTxControlEngine {
     proposals: RwLock<HashMap<String, ProposalRecord>>,
@@ -248,11 +250,23 @@ impl OadsHttpHook for SpecTxControlEngine {
                     let Some(rec) = map.get_mut(name) else {
                         return Some(OadsHttpRouteResponse::json(
                             404,
-                            json!({"error": "proposal not found", "sqlstate": "ST002"}),
+                            json!({"error": "proposal not found", "sqlstate": "SX001"}),
                         ));
                     };
                     match action {
                         "prove" => {
+                            // Nothing here can evaluate a guard, so a proposal
+                            // that has one is never reported as verified.
+                            if !rec.guards.is_empty() {
+                                return Some(OadsHttpRouteResponse::json(
+                                    501,
+                                    json!({
+                                        "error": "the built-in engine does not evaluate guards; \
+                                                  prove this proposal with spectx-proxy",
+                                        "sqlstate": "0A000",
+                                    }),
+                                ));
+                            }
                             let canonical = format!(
                                 "spectx:v1:{}:{}:{}",
                                 rec.name,
@@ -1628,7 +1642,8 @@ impl OadsHttpHook for CausalTraceEngine {
 /// when `ap2_mode` is enabled for agentic payment protocols).
 pub struct BudgetSqlEngine {
     signing_secret: Vec<u8>,
-    remaining_budget: AtomicU64,
+    /// What a statement may cost when its request names no `Query-Budget`.
+    default_budget: u64,
     total_spent: AtomicU64,
     default_max_rows: u64,
     ap2_mode: AtomicBool,
@@ -1637,21 +1652,23 @@ pub struct BudgetSqlEngine {
 impl BudgetSqlEngine {
     pub fn new(
         signing_secret: impl Into<Vec<u8>>,
-        initial_budget: u64,
+        default_budget: u64,
         default_max_rows: u64,
         ap2_mode: bool,
     ) -> Self {
         Self {
             signing_secret: signing_secret.into(),
-            remaining_budget: AtomicU64::new(initial_budget),
+            default_budget,
             total_spent: AtomicU64::new(0),
             default_max_rows,
             ap2_mode: AtomicBool::new(ap2_mode),
         }
     }
 
+    /// The budget of the next statement. Each one has its own: what others
+    /// have spent does not lower it.
     pub fn remaining(&self) -> u64 {
-        self.remaining_budget.load(Ordering::Acquire)
+        self.default_budget
     }
 
     fn receipt_header(&self, resv_id: &str, cost: u64, remaining: u64) -> String {
@@ -1682,51 +1699,29 @@ impl OadsBudgetHook for BudgetSqlEngine {
             } else {
                 429
             };
-            if let Some(cap) = header_cap {
-                if estimated_cost > cap {
-                    return Err(OadsRefusal::new(
-                        "BS001",
-                        format!(
-                            "BS001: estimated cost {estimated_cost} exceeds Query-Budget {cap}"
-                        ),
-                        status,
-                    )
-                    .with_header("Query-Budget", cap.to_string()));
-                }
-            }
-            loop {
-                let current = self.remaining_budget.load(Ordering::Acquire);
-                if current < estimated_cost {
-                    return Err(OadsRefusal::new(
-                        "BS001",
-                        format!(
-                            "BS001: budget exhausted (remaining={current}, cost={estimated_cost})"
-                        ),
-                        status,
-                    )
-                    .with_header("Query-Budget", current.to_string()));
-                }
-                let next = current - estimated_cost;
-                if self
-                    .remaining_budget
-                    .compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    self.total_spent
-                        .fetch_add(estimated_cost, Ordering::Relaxed);
-                    let id = uuid::Uuid::new_v4().to_string();
-                    let receipt = self.receipt_header(&id, estimated_cost, next);
-                    return Ok(OadsBudgetReservation {
-                        id,
-                        estimated_cost,
-                        remaining_budget: next,
-                        extra_headers: vec![
-                            ("Query-Budget".to_string(), next.to_string()),
-                            ("Query-Cost-Receipt".to_string(), receipt),
-                        ],
-                    });
-                }
-            }
+            // A client can lower the budget, not raise it.
+            let budget = header_cap.map_or(self.default_budget, |cap| cap.min(self.default_budget));
+            let Some(remaining) = budget.checked_sub(estimated_cost) else {
+                return Err(OadsRefusal::new(
+                    "BS001",
+                    format!("BS001: estimated cost {estimated_cost} exceeds Query-Budget {budget}"),
+                    status,
+                )
+                .with_header("Query-Budget", budget.to_string()));
+            };
+            self.total_spent
+                .fetch_add(estimated_cost, Ordering::Relaxed);
+            let id = uuid::Uuid::new_v4().to_string();
+            let receipt = self.receipt_header(&id, estimated_cost, remaining);
+            Ok(OadsBudgetReservation {
+                id,
+                estimated_cost,
+                remaining_budget: remaining,
+                extra_headers: vec![
+                    ("Query-Budget".to_string(), remaining.to_string()),
+                    ("Query-Cost-Receipt".to_string(), receipt),
+                ],
+            })
         })
     }
 
@@ -2214,6 +2209,26 @@ mod tests {
         ));
         assert!(eng.revoke("l1"));
         assert_eq!(eng.verify_token(&tok).unwrap_err().sqlstate, "DL002");
+    }
+
+    /// A proxy does not stop serving because of the statements it has served.
+    #[tokio::test]
+    async fn each_statement_has_a_budget_of_its_own() {
+        let budget = BudgetSqlEngine::new(b"bkey", 100, 10, false);
+        let ctx = test_ctx(vec![]);
+        for _ in 0..3 {
+            let granted = budget.check_budget(&ctx, "SELECT 1", 60).await.unwrap();
+            assert_eq!(granted.remaining_budget, 40);
+        }
+        let refused = budget.check_budget(&ctx, "SELECT 1", 101).await;
+        assert_eq!(refused.unwrap_err().sqlstate, "BS001");
+        let capped = test_ctx(vec![("query-budget", "50")]);
+        let refused = budget.check_budget(&capped, "SELECT 1", 60).await;
+        assert_eq!(refused.unwrap_err().sqlstate, "BS001");
+        let raised = test_ctx(vec![("query-budget", "1000")]);
+        let refused = budget.check_budget(&raised, "SELECT 1", 101).await;
+        assert_eq!(refused.unwrap_err().sqlstate, "BS001");
+        assert_eq!(budget.total_spent.load(Ordering::Relaxed), 180);
     }
 
     #[tokio::test]

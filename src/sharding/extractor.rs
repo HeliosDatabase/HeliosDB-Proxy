@@ -335,13 +335,11 @@ pub fn substitute_pg_binds_typed(sql: &str, binds: &[BindValue], param_oids: &[u
     let mut i = 0usize;
     while i < b.len() {
         if b[i] == b'\'' {
-            out.push('\'');
+            let start = i;
             i += 1;
             while i < b.len() {
-                out.push(b[i] as char);
                 if b[i] == b'\'' {
                     if b.get(i + 1) == Some(&b'\'') {
-                        out.push('\'');
                         i += 2;
                         continue;
                     }
@@ -350,23 +348,24 @@ pub fn substitute_pg_binds_typed(sql: &str, binds: &[BindValue], param_oids: &[u
                 }
                 i += 1;
             }
+            out.push_str(&sql[start..i]);
             continue;
         }
         if b[i] == b'"' {
-            out.push('"');
+            let start = i;
             i += 1;
             while i < b.len() {
-                out.push(b[i] as char);
                 if b[i] == b'"' {
                     i += 1;
                     break;
                 }
                 i += 1;
             }
+            out.push_str(&sql[start..i]);
             continue;
         }
         if b[i] == b'-' && b.get(i + 1) == Some(&b'-') {
-            while i < b.len() && b[i] != b'\n' {
+            while i < b.len() && !matches!(b[i], b'\n' | b'\r') {
                 let ch = sql[i..].chars().next().unwrap_or('\0');
                 out.push(ch);
                 i += ch.len_utf8();
@@ -428,10 +427,10 @@ fn preceding_numeric_context(prefix: &str) -> bool {
     if trimmed.ends_with(['+', '-', '*', '/', '%']) {
         return true;
     }
-    let word_start = trimmed
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .map_or(0, |p| p + 1);
-    let last_word = &trimmed[word_start..];
+    let last_word = trimmed
+        .rsplit(|c: char| c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or(trimmed);
     last_word.eq_ignore_ascii_case("LIMIT") || last_word.eq_ignore_ascii_case("OFFSET")
 }
 
@@ -780,6 +779,14 @@ fn tokenize_sql<'a>(sql: &'a str) -> (Vec<Tok<'a>>, Option<String>) {
     (toks, shard_hint)
 }
 
+/// Whether a comment of `sql` can name a shard for the statement
+/// (`/*helios:shard=…*/`).
+#[cfg(feature = "routing-hints")]
+pub(crate) fn has_shard_hint(sql: &str) -> bool {
+    crate::sql_lex::comments(sql, usize::MAX)
+        .any(|(_, comment)| parse_shard_comment_hint(comment).is_some())
+}
+
 fn parse_shard_comment_hint(comment: &str) -> Option<String> {
     let body = comment.strip_prefix("/*")?.strip_suffix("*/")?.trim();
     let lower = body.to_ascii_lowercase();
@@ -814,7 +821,54 @@ pub struct CachedShape {
     pub is_write: bool,
 }
 
+/// Whether the statement is a `WITH` query that changes data: `INSERT`,
+/// `UPDATE`, `DELETE` or `MERGE` opens one of its parts or follows them. In
+/// `FOR UPDATE` and `DO UPDATE` the word stands behind another word. Over
+/// several shards such a query runs and is merged like a read, because it
+/// returns rows.
+pub(crate) fn writes_in_with(sql: &str) -> bool {
+    crate::protocol::leads_with_keyword(sql.as_bytes(), "WITH")
+        && has_write_in_with(&tokenize_sql(sql).0)
+}
+
+fn has_write_in_with(toks: &[Tok<'_>]) -> bool {
+    toks.first().is_some_and(|t| t.is_kw("WITH"))
+        && toks.windows(2).any(|pair| {
+            matches!(pair[0], Tok::Sym("(" | ")"))
+                && ["INSERT", "UPDATE", "DELETE", "MERGE"]
+                    .iter()
+                    .any(|kw| pair[1].is_kw(kw))
+        })
+}
+
+/// Whether `sql` is one statement of transaction control. It belongs to the
+/// session's transaction, wherever that runs, and not to shards that a hint
+/// or `helios.shard` names. `COMMIT PREPARED` and `ROLLBACK PREPARED` end the
+/// part of another transaction on the shard that holds it.
+fn is_tx_control(sql: &str) -> bool {
+    let lead = crate::protocol::skip_leading_comments(sql);
+    let mut words = lead
+        .split(|c: char| c.is_ascii_whitespace() || c == ';')
+        .filter(|word| !word.is_empty());
+    let first = words.next().unwrap_or_default();
+    let second = words.next().unwrap_or_default();
+    let is = |word: &str, any: &[&str]| any.iter().any(|w| word.eq_ignore_ascii_case(w));
+    let control = is(first, &["BEGIN", "START", "SAVEPOINT", "RELEASE"])
+        || (is(first, &["COMMIT", "END", "ROLLBACK", "ABORT"]) && !is(second, &["PREPARED"]))
+        || (is(first, &["SET", "PREPARE"]) && is(second, &["TRANSACTION"]));
+    control && crate::replay_sql::single_statement(sql)
+}
+
 impl CachedShape {
+    /// An INSERT with a row of its own data (one without a parameter): its
+    /// text hardly ever comes again, and may be as large as a bulk load.
+    fn carries_data(&self) -> bool {
+        let rows = self.insert_tuples.iter().flat_map(|(_, _, rows)| rows);
+        let is_param = |value: &ExtractedExpr| matches!(value, ExtractedExpr::Param(_));
+        rows.into_iter()
+            .any(|(_, values)| !values.iter().any(is_param))
+    }
+
     fn analyze(sql: &str, toks: &[Tok<'_>]) -> Self {
         let first = toks.first();
         let kind = match first {
@@ -1073,6 +1127,7 @@ fn parse_insert_structure(
 fn find_keyword_byte_offset(sql: &str, kw: &str) -> Option<usize> {
     let bytes = sql.as_bytes();
     let klen = kw.len();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
     let mut in_single = false;
     let mut in_double = false;
     let mut i = 0usize;
@@ -1106,10 +1161,9 @@ fn find_keyword_byte_offset(sql: &str, kw: &str) -> Option<usize> {
             i += 1;
             continue;
         }
-        if sql[i..i + klen].eq_ignore_ascii_case(kw) {
-            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
-            let after_ok = i + klen == bytes.len()
-                || !bytes[i + klen].is_ascii_alphanumeric() && bytes[i + klen] != b'_';
+        if bytes[i..i + klen].eq_ignore_ascii_case(kw.as_bytes()) {
+            let before_ok = i == 0 || !ident(bytes[i - 1]);
+            let after_ok = i + klen == bytes.len() || !ident(bytes[i + klen]);
             if before_ok && after_ok {
                 return Some(i);
             }
@@ -1122,6 +1176,11 @@ fn find_keyword_byte_offset(sql: &str, kw: &str) -> Option<usize> {
 fn split_values_tuples(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
+    let leads = |at: usize, kw: &str| {
+        bytes
+            .get(at..at + kw.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(kw.as_bytes()))
+    };
     let mut i = 0usize;
     let mut depth = 0usize;
     let mut in_single = false;
@@ -1157,11 +1216,7 @@ fn split_values_tuples(s: &str) -> Vec<String> {
                     out.push(s[st..=i].trim().to_string());
                 }
             }
-        } else if depth == 0
-            && (b == b';'
-                || s[i..].len() >= 9 && s[i..i + 9].eq_ignore_ascii_case("RETURNING")
-                || s[i..].len() >= 2 && s[i..i + 2].eq_ignore_ascii_case("ON"))
-        {
+        } else if depth == 0 && (b == b';' || leads(i, "RETURNING") || leads(i, "ON")) {
             // Stop at trailing ON CONFLICT / RETURNING / ;
             if !s[i..].starts_with(|c: char| c.is_ascii_whitespace() || c == ',') {
                 break;
@@ -1278,14 +1333,30 @@ impl RoutingPlanCache {
             hit.clone()
         } else {
             let analyzed = CachedShape::analyze(sql, &toks);
-            if self.entries.len() < PLAN_CACHE_CAP {
+            if !analyzed.carries_data() {
+                // Full: what is still in use comes back at once.
+                if self.entries.len() >= PLAN_CACHE_CAP {
+                    self.entries.clear();
+                }
                 self.entries.insert(sql.to_string(), analyzed.clone());
             }
             analyzed
         };
 
+        // On one shard, a `WITH` query that writes is a write like any other.
+        let writes = shape.is_write || has_write_in_with(&toks);
+
         if let Some((target, reason)) = explicit_override {
-            return resolve_explicit_override(target, reason, &shape, snap);
+            // One named shard may open the transaction; it is the first one
+            // to take part in it.
+            let opens_there = !target.eq_ignore_ascii_case("all")
+                && ["BEGIN", "START"]
+                    .iter()
+                    .any(|kw| crate::protocol::leads_with_keyword(sql.as_bytes(), kw));
+            if shape.kind == StmtKind::Control && !opens_there && is_tx_control(sql) {
+                return RoutePlan::Passthrough;
+            }
+            return resolve_explicit_override(target, reason, &shape, writes, snap);
         }
 
         if let Err((t1, t2, msg)) = snap.check_colocated_join(&shape.raw_tables) {
@@ -1363,7 +1434,7 @@ impl RoutingPlanCache {
                             slot: None,
                             reason: RouteReason::KeyFoundSql,
                             table: Some(raw_t.clone()),
-                            is_write: shape.is_write,
+                            is_write: writes,
                             set_broadcaster_guc: false,
                         };
                     }
@@ -1390,7 +1461,7 @@ impl RoutingPlanCache {
                     slot: None,
                     reason: RouteReason::ReferenceLocalRead,
                     table: Some(policy.name.clone()),
-                    is_write: false,
+                    is_write: writes,
                     set_broadcaster_guc: false,
                 };
             }
@@ -1403,7 +1474,7 @@ impl RoutingPlanCache {
                     slot: None,
                     reason: RouteReason::LocalTable,
                     table: Some(policy.name.clone()),
-                    is_write: shape.is_write,
+                    is_write: writes,
                     set_broadcaster_guc: false,
                 };
             }
@@ -1614,7 +1685,7 @@ impl RoutingPlanCache {
                         slot: None,
                         reason: RouteReason::KeyFoundSql,
                         table: Some(policy.name.clone()),
-                        is_write: shape.is_write,
+                        is_write: writes,
                         set_broadcaster_guc: false,
                     };
                 }
@@ -1654,7 +1725,7 @@ impl RoutingPlanCache {
                             RouteReason::KeyFoundSql
                         },
                         table: Some(policy.name.clone()),
-                        is_write: shape.is_write,
+                        is_write: writes,
                         set_broadcaster_guc: false,
                     }
                 } else {
@@ -1765,6 +1836,7 @@ fn resolve_explicit_override(
     target: &str,
     reason: RouteReason,
     shape: &CachedShape,
+    writes: bool,
     snap: &ShardMapSnapshot,
 ) -> RoutePlan {
     if target.eq_ignore_ascii_case("all") {
@@ -1798,7 +1870,7 @@ fn resolve_explicit_override(
         slot: None,
         reason,
         table: shape.raw_tables.first().cloned(),
-        is_write: shape.is_write,
+        is_write: writes,
         set_broadcaster_guc: false,
     }
 }
@@ -2020,7 +2092,7 @@ pub fn resolve_shard_for_key(
 /// Detect `EXPLAIN SHARD <inner>` prefix and return `Some(inner_sql)` when present.
 pub fn parse_explain_shard(sql: &str) -> Option<&str> {
     let trimmed = crate::protocol::skip_leading_comments(sql).trim();
-    if trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("EXPLAIN") {
+    if !crate::protocol::starts_with_ci(trimmed, "EXPLAIN") {
         return None;
     }
     let after_exp = &trimmed[7..];
@@ -2028,8 +2100,7 @@ pub fn parse_explain_shard(sql: &str) -> Option<&str> {
         return None;
     }
     let rest = after_exp.trim_start();
-    if rest.len() > 5
-        && rest[..5].eq_ignore_ascii_case("SHARD")
+    if crate::protocol::starts_with_ci(rest, "SHARD")
         && rest[5..].starts_with(|c: char| c.is_ascii_whitespace())
     {
         return Some(rest[5..].trim());
@@ -2041,23 +2112,21 @@ pub fn parse_explain_shard(sql: &str) -> Option<&str> {
 fn parse_set_guc_value(sql: &str, guc_name: &str) -> Option<String> {
     let trimmed = crate::protocol::skip_leading_comments(sql).trim();
     let stmt = trimmed.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
-    if stmt.len() <= 3
-        || !stmt[..3].eq_ignore_ascii_case("SET")
+    if !crate::protocol::starts_with_ci(stmt, "SET")
         || !stmt[3..].starts_with(|c: char| c.is_ascii_whitespace())
     {
         return None;
     }
     let mut rest = stmt[3..].trim_start();
     for scope in ["SESSION", "LOCAL"] {
-        if rest.len() > scope.len()
-            && rest[..scope.len()].eq_ignore_ascii_case(scope)
+        if crate::protocol::starts_with_ci(rest, scope)
             && rest[scope.len()..].starts_with(|c: char| c.is_ascii_whitespace())
         {
             rest = rest[scope.len()..].trim_start();
             break;
         }
     }
-    if rest.len() <= guc_name.len() || !rest[..guc_name.len()].eq_ignore_ascii_case(guc_name) {
+    if !crate::protocol::starts_with_ci(rest, guc_name) {
         return None;
     }
     let after = &rest[guc_name.len()..];
@@ -2065,8 +2134,7 @@ fn parse_set_guc_value(sql: &str, guc_name: &str) -> Option<String> {
         Some(s.trim())
     } else if after.starts_with(|c: char| c.is_ascii_whitespace()) {
         let s = after.trim_start();
-        if s.len() > 2
-            && s[..2].eq_ignore_ascii_case("TO")
+        if crate::protocol::starts_with_ci(s, "TO")
             && s[2..].starts_with(|c: char| c.is_ascii_whitespace())
         {
             Some(s[2..].trim())
@@ -2082,8 +2150,7 @@ fn parse_set_guc_value(sql: &str, guc_name: &str) -> Option<String> {
 fn is_reset_guc(sql: &str, guc_name: &str) -> bool {
     let trimmed = crate::protocol::skip_leading_comments(sql).trim();
     let stmt = trimmed.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
-    stmt.len() > 5
-        && stmt[..5].eq_ignore_ascii_case("RESET")
+    crate::protocol::starts_with_ci(stmt, "RESET")
         && stmt[5..].starts_with(|c: char| c.is_ascii_whitespace())
         && stmt[5..].trim().eq_ignore_ascii_case(guc_name)
 }
@@ -2118,8 +2185,7 @@ pub fn parse_set_helios_tenant(sql: &str) -> Option<Option<String>> {
 pub fn is_show_helios_tenant(sql: &str) -> bool {
     let trimmed = crate::protocol::skip_leading_comments(sql).trim();
     let stmt = trimmed.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
-    stmt.len() > 4
-        && stmt[..4].eq_ignore_ascii_case("SHOW")
+    crate::protocol::starts_with_ci(stmt, "SHOW")
         && stmt[4..].starts_with(|c: char| c.is_ascii_whitespace())
         && stmt[4..].trim().eq_ignore_ascii_case("helios.tenant")
 }
@@ -2486,6 +2552,36 @@ mod tests {
         ShardMapSnapshot::from_config(&cfg)
     }
 
+    /// The cache holds statements that come again: no bulk load, and never
+    /// more than its limit.
+    /// PostgreSQL ends a `--` comment at a carriage return too.
+    #[test]
+    fn a_value_after_a_comment_ended_by_a_carriage_return_is_set() {
+        let binds = [BindValue::Text("a".into())];
+        assert_eq!(
+            substitute_pg_binds("SELECT 1 -- $1\r, $1", &binds),
+            "SELECT 1 -- $1\r, 'a'"
+        );
+    }
+
+    #[test]
+    fn plan_cache_keeps_what_can_come_again() {
+        let cache = RoutingPlanCache::new();
+        let snap = test_snapshot();
+        let plan = |sql: &str| cache.plan(sql, &[], &snap, None, None);
+        plan("INSERT INTO orders (customer_id, v) VALUES (1, 'a'), (2, 'b')");
+        assert_eq!(cache.entries.len(), 0);
+        plan("INSERT INTO orders (customer_id, v) VALUES ($1, 'new'), ($2, 'new')");
+        plan("SELECT * FROM orders");
+        assert_eq!(cache.entries.len(), 2);
+        for id in 0..PLAN_CACHE_CAP {
+            plan(&format!("SELECT * FROM orders WHERE customer_id = {id}"));
+        }
+        assert!(cache.entries.len() <= PLAN_CACHE_CAP);
+        plan("SELECT * FROM orders");
+        assert!(cache.entries.contains_key("SELECT * FROM orders"));
+    }
+
     #[test]
     fn routes_sql_bind_hints_list_range_reference_and_refuses_keyless_writes() {
         let snap = test_snapshot();
@@ -2684,6 +2780,72 @@ mod tests {
             substitute_pg_binds_typed("UPDATE t SET bal = bal + $1 WHERE name = $2", &binds, &[]),
             "UPDATE t SET bal = bal + -13543 WHERE name = '1077'"
         );
+    }
+
+    #[test]
+    fn multibyte_statements_are_read_like_ascii_ones() {
+        let twins = crate::protocol::multibyte_twins;
+        for (text, twin) in twins("EXPLAIN SHARD SELECT 1") {
+            let inner = |sql: &str| parse_explain_shard(sql).map(str::len);
+            assert_eq!(inner(&text), inner(&twin), "{text}");
+        }
+        for base in [
+            "SET helios.tenant TO 'acme'",
+            "SET SESSION helios.tenant = 'acme'",
+            "SET LOCAL helios.shard = 's1'",
+            "RESET helios.shard",
+            "SHOW helios.tenant",
+        ] {
+            let read = |sql: &str| {
+                (
+                    parse_set_helios_tenant(sql).map(|v| v.map(|v| v.len())),
+                    parse_set_helios_shard(sql).map(|r| r.map(|v| v.map(|v| v.len()))),
+                    is_show_helios_tenant(sql),
+                )
+            };
+            for (text, twin) in twins(base) {
+                assert_eq!(read(&text), read(&twin), "{text}");
+            }
+        }
+        for (text, twin) in twins("INSERT INTO t (a) VALUES (1)") {
+            let at = |sql: &str| find_keyword_byte_offset(sql, "VALUES");
+            assert_eq!(at(&text), at(&twin), "{text}");
+        }
+        for base in [" (1), (2) ON CONFLICT DO NOTHING", " (1) RETURNING id"] {
+            let tuples = |sql: &str| split_values_tuples(sql).join("|").len();
+            for (text, twin) in twins(base) {
+                assert_eq!(tuples(&text), tuples(&twin), "{text}");
+            }
+        }
+        for base in ["SELECT a FROM t LIMIT", "SELECT a FROM t WHERE b ="] {
+            for (text, twin) in twins(base) {
+                assert_eq!(
+                    preceding_numeric_context(&text),
+                    preceding_numeric_context(&twin),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bound_values_leave_the_text_around_them_unchanged() {
+        let binds = [BindValue::Text("1".into())];
+        assert_eq!(
+            substitute_pg_binds(
+                "SELECT 'é''é', \"表\" /* 🦀 */ FROM \"é\" WHERE n = 'ß' AND é = $1 -- é",
+                &binds
+            ),
+            "SELECT 'é''é', \"表\" /* 🦀 */ FROM \"é\" WHERE n = 'ß' AND é = '1' -- é"
+        );
+        let base = "SELECT 'a', \"b\" FROM t WHERE c = $1";
+        for (text, twin) in crate::protocol::multibyte_twins(base) {
+            assert_eq!(
+                substitute_pg_binds(&text, &binds).len(),
+                substitute_pg_binds(&twin, &binds).len(),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -3081,5 +3243,101 @@ key_columns = [{ name = "k" }]
             }
             other => panic!("expected ScatterRead: {other:?}"),
         }
+    }
+
+    /// A `WITH` query that changes data counts as a write on its shard: it
+    /// takes part in the two-phase commit and never runs on a replica.
+    #[test]
+    fn a_with_query_that_writes_is_a_write_on_its_shard() {
+        let snap = test_snapshot();
+        let cache = RoutingPlanCache::new();
+        for (sql, writes) in [
+            (
+                "WITH d AS (DELETE FROM orders WHERE customer_id = 7 RETURNING total) \
+                 SELECT * FROM d",
+                true,
+            ),
+            (
+                "with d as (select 1) insert into log select * from orders where customer_id = 7",
+                true,
+            ),
+            (
+                "WITH d AS (SELECT * FROM orders WHERE customer_id = 7) SELECT * FROM d",
+                false,
+            ),
+            (
+                "WITH d AS (SELECT * FROM orders WHERE customer_id = 7 FOR UPDATE) \
+                 SELECT * FROM d",
+                false,
+            ),
+            (
+                "WITH d AS (SELECT '(DELETE' AS t FROM orders WHERE customer_id = 7) \
+                 SELECT * FROM d",
+                false,
+            ),
+        ] {
+            match cache.plan(sql, &[], &snap, None, None) {
+                RoutePlan::SingleShard { is_write, .. } => assert_eq!(is_write, writes, "{sql}"),
+                other => panic!("expected one shard for {sql}: {other:?}"),
+            }
+            assert_eq!(writes_in_with(sql), writes, "{sql}");
+        }
+        // Over several shards its rows are still merged like those of a read.
+        let all = "/*helios:shard=all*/ WITH d AS (DELETE FROM orders RETURNING total) \
+                   SELECT * FROM d";
+        assert!(matches!(
+            cache.plan(all, &[], &snap, None, None),
+            RoutePlan::ScatterRead { .. }
+        ));
+        assert!(writes_in_with(all));
+        assert!(!writes_in_with("UPDATE orders SET total = 0"));
+    }
+
+    /// `helios.shard` does not place transaction control: a `BEGIN` that runs
+    /// as a read of every shard would open a transaction the client is not in.
+    #[test]
+    fn a_shard_override_does_not_place_transaction_control() {
+        let snap = test_snapshot();
+        let cache = RoutingPlanCache::new();
+        let plan = |sql: &str, shard: &str| cache.plan(sql, &[], &snap, Some(shard), None);
+        for sql in [
+            "BEGIN",
+            "start transaction isolation level serializable;",
+            "SAVEPOINT a",
+            "RELEASE a",
+            "ROLLBACK TO a",
+            "SET TRANSACTION READ ONLY",
+            "COMMIT",
+            "END;",
+            "ABORT",
+        ] {
+            assert!(matches!(plan(sql, "all"), RoutePlan::Passthrough), "{sql}");
+        }
+        assert!(matches!(
+            cache.plan("/*helios:shard=all*/ BEGIN", &[], &snap, None, None),
+            RoutePlan::Passthrough
+        ));
+        assert!(matches!(
+            plan("SAVEPOINT a", "shard-1"),
+            RoutePlan::Passthrough
+        ));
+        // One named shard opens the transaction, and holds the prepared one.
+        for sql in ["BEGIN", "ROLLBACK PREPARED 'gid'"] {
+            match plan(sql, "shard-1") {
+                RoutePlan::SingleShard { shard_id, .. } => assert_eq!(shard_id, "shard-1"),
+                other => panic!("expected shard-1 for {sql}: {other:?}"),
+            }
+        }
+        // Everything else goes where the session says.
+        for sql in ["VACUUM", "BEGIN; UPDATE orders SET total = 0; COMMIT"] {
+            assert!(
+                matches!(plan(sql, "all"), RoutePlan::ScatterRead { .. }),
+                "{sql}"
+            );
+        }
+        assert!(matches!(
+            plan("UPDATE orders SET total = 0", "all"),
+            RoutePlan::BroadcastWrite { .. }
+        ));
     }
 }

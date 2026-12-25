@@ -93,7 +93,6 @@ pub(super) fn validate_backend_frame_len(len: usize, max: usize) -> Result<()> {
 /// The next frontend frame of `rest` (a buffer of whole frontend messages):
 /// its tag and payload, advancing `rest` past it. `None` when `rest` does
 /// not start with a whole, well-formed frame.
-#[cfg(feature = "wasm-plugins")]
 pub(super) fn next_frontend_frame<'a>(rest: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
     let (head, tail) = rest.split_first_chunk::<5>()?;
     let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
@@ -104,7 +103,6 @@ pub(super) fn next_frontend_frame<'a>(rest: &mut &'a [u8]) -> Option<(u8, &'a [u
 
 /// `payload` split after its leading C string: the string's bytes and the
 /// rest. `None` when the string is unterminated.
-#[cfg(feature = "wasm-plugins")]
 pub(super) fn split_cstring(payload: &[u8]) -> Option<(&[u8], &[u8])> {
     let end = payload.iter().position(|b| *b == 0)?;
     Some((&payload[..end], &payload[end + 1..]))

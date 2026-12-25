@@ -7,7 +7,7 @@ with Transaction Replay (`tr_mode = "transaction"`). The proxy does not promote 
 ## Run it
 
 ```bash
-cargo build --release --features all-features,postgres-topology   # the prebuilt release binary lacks the Patroni provider
+cargo build --release --features all-features,postgres-topology   # a prebuilt release binary (3.0.0 or newer) works too
 cd examples/patroni-failover
 ./run-demo.sh ../../target/release/heliosdb-proxy
 ```
@@ -18,7 +18,7 @@ members on loopback ports 35601-35625, starts the proxy on 35600 (admin 35690) a
 creates is named `hp-patroni-demo-*` and is removed when the script exits (exact names; it never uses
 `down -v` and never touches other containers). Demo only: loopback `trust` authentication.
 
-### H-02 drills (`./run-demo.sh <binary> h02`)
+### Failover-control drills (`./run-demo.sh <binary> h02`)
 
 Same cluster, but the proxy polls Patroni through two killable TCP relays
 (`scripts/regress/tcp-relay.py`, 35631/35632 -> 35611/35612), and two drills run under
@@ -36,7 +36,7 @@ load (three writers, one fresh session per `INSERT`, plus a `/topology` sampler)
 
 ### DCS and control-path drills (`./run-demo.sh <binary> dcs`, `./run-demo.sh <binary> delay`)
 
-Same cluster and load as the H-02 drills:
+Same cluster and load as the drills above:
 
 - `dcs`: `etcd1` is stopped (two of three members remain: quorum kept), 20 s later `etcd2`
   (quorum lost: Patroni cannot renew the leader key and demotes after `ttl`; the proxy's

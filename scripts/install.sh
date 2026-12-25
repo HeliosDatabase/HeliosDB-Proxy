@@ -6,8 +6,8 @@
 #
 # Examples:
 #   scripts/install.sh
-#   scripts/install.sh --version v3.4.0 --prefix "$HOME/.local"
-#   scripts/install.sh --dry-run --version v3.4.0
+#   scripts/install.sh --version v3.5.0 --prefix "$HOME/.local"
+#   scripts/install.sh --dry-run --version v3.5.0
 set -euo pipefail
 
 REPO="${HELIOS_PROXY_REPO:-HeliosDatabase/HeliosDB-Proxy}"
@@ -23,7 +23,7 @@ Usage:
   install.sh [OPTIONS]
 
 Options:
-  --version <ver>   Release version to install (e.g. v3.4.0 or 3.4.0; default: latest)
+  --version <ver>   Release version to install (e.g. v3.5.0 or 3.5.0; default: latest)
   --prefix <dir>    Installation prefix; binary is placed in <dir>/bin/heliosdb-proxy
                     (default: /usr/local when running as root, otherwise ~/.local)
   --dry-run         Print detected platform, URLs, and install target without downloading
@@ -87,7 +87,7 @@ fi
 
 if [ "$VERSION" != "latest" ]; then
   if ! [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-    fail "invalid version format: $VERSION (expected 'latest' or semver such as v3.4.0)"
+    fail "invalid version format: $VERSION (expected 'latest' or semver such as v3.5.0)"
   fi
   case "$VERSION" in
     v*) ;;
@@ -115,8 +115,25 @@ detect_arch() {
   esac
 }
 
+# The Linux binaries are linked against glibc: they do not start on musl or an older glibc.
+check_libc() {
+  local need="the Linux binaries need glibc 2.28 or newer" found
+  found="$(getconf GNU_LIBC_VERSION 2>/dev/null || ldd --version 2>&1 || true)"
+  if [[ "$found" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]]; then
+    if [ "${BASH_REMATCH[1]}" -lt 2 ] ||
+      { [ "${BASH_REMATCH[1]}" -eq 2 ] && [ "${BASH_REMATCH[2]}" -lt 28 ]; }; then
+      fail "${need}; this system has ${found}"
+    fi
+  elif [[ "$found" == *musl* ]]; then
+    fail "${need}; musl is not supported"
+  fi
+}
+
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
+if [ "$OS" = "linux" ]; then
+  check_libc
+fi
 ARTIFACT="heliosdb-proxy-${OS}-${ARCH}"
 TARBALL="${ARTIFACT}.tar.gz"
 CHECKSUM_FILE="${TARBALL}.sha256"
@@ -211,10 +228,13 @@ mkdir -p "$BIN_DIR"
 STAGED="$(mktemp "${BIN_DIR}/.heliosdb-proxy.tmp.XXXXXX")"
 cp "$EXTRACTED" "$STAGED"
 chmod 0755 "$STAGED"
+# Before it replaces an installed version, which stays in place if this one does not run.
+INSTALLED_VERSION="$("$STAGED" --version 2>&1)" ||
+  fail "the downloaded binary does not run on this system: ${INSTALLED_VERSION}"
 mv -f "$STAGED" "$DEST"
 STAGED=""
 
-printf 'Installed heliosdb-proxy to %s\n' "$DEST"
+printf 'Installed %s to %s\n' "$INSTALLED_VERSION" "$DEST"
 case ":${PATH:-}:" in
   *":${BIN_DIR}:"*) ;;
   *) printf 'Note: add %s to your PATH to invoke heliosdb-proxy directly.\n' "$BIN_DIR" ;;

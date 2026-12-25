@@ -166,6 +166,7 @@ impl ProxyServer {
             Ok((stream, frames)) => {
                 Self::note_backend_startup(state, &spec.node, &frames);
                 let conn = crate::pool::PooledBackendConn {
+                    peer: stream.peer_addr().ok(),
                     stream,
                     slot,
                     tenant_slot,

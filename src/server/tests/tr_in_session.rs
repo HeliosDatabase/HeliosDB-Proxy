@@ -994,13 +994,18 @@ async fn fake_backend(listener: tokio::net::TcpListener, seen: Arc<std::sync::Mu
                     .unwrap_or("")
                     .to_string();
                 let fail = q.contains("boom");
+                let status = match () {
+                    _ if fail => b"E",
+                    _ if q.contains("outside") => b"I",
+                    _ => b"T",
+                };
                 seen.lock().unwrap().push(q);
                 let mut out = if fail {
                     frame(b'E', &[b'C', b'4', b'2', b'0', b'0', b'0', 0, 0])
                 } else {
                     frame(b'C', &cstr("OK"))
                 };
-                out.extend_from_slice(&frame(b'Z', if fail { b"E" } else { b"T" }));
+                out.extend_from_slice(&frame(b'Z', status));
                 sock.write_all(&out).await.unwrap();
             }
         }
@@ -1064,6 +1069,16 @@ async fn tr_replay_transaction_replays_in_order_and_reports_rejections() {
         5,
         "replay stopped at the failure"
     );
+    // So does one that leaves no transaction open: what follows would commit
+    // statement by statement.
+    let entries = vec![simple_log("SELECT outside"), simple_log("INSERT later")];
+    let r =
+        ProxyServer::tr_replay_transaction(&mut conns, &addr, &entries, &registry, &state).await;
+    match r {
+        Err(ReplayFailure::Statement(d)) => assert!(d.contains("closed"), "{d}"),
+        _ => panic!("expected statement failure"),
+    }
+    assert!(!seen.lock().unwrap().iter().any(|q| q == "INSERT later"));
     // A missing connection is a Backend failure.
     let r =
         ProxyServer::tr_replay_transaction(&mut conns, "127.0.0.1:1", &entries, &registry, &state)
@@ -2178,7 +2193,7 @@ async fn tr_recorder_attaches_observations_and_refuses_unverifiable() {
     o.note(&frame(b'C', b"SELECT 1\0"));
     let d = o.finish().unwrap();
     ProxyServer::note_ready_for_query(&session, b'T', false);
-    ProxyServer::note_observation(&session, Some(&o));
+    ProxyServer::note_observation(&session, b'T', Some(&o));
     ProxyServer::tr_after_simple(&mut tr, &qmsg("SELECT 1"), &session, &state).await;
     {
         let ts = session.tx_state.read().await;
@@ -2195,7 +2210,7 @@ async fn tr_recorder_attaches_observations_and_refuses_unverifiable() {
     big.note(&frame(b'D', b"too large"));
     assert!(big.finish().is_none());
     ProxyServer::note_ready_for_query(&session, b'T', false);
-    ProxyServer::note_observation(&session, Some(&big));
+    ProxyServer::note_observation(&session, b'T', Some(&big));
     ProxyServer::tr_after_simple(&mut tr, &qmsg("SELECT 2"), &session, &state).await;
     let ts = session.tx_state.read().await;
     assert!(ts.non_replayable && ts.statements.is_empty());
@@ -2271,7 +2286,7 @@ async fn tr_run_discard_verifies_the_observed_result() {
         Duration::from_secs(1),
         Duration::from_secs(1),
         usize::MAX,
-        Some((want, usize::MAX)),
+        Some((want, Observation::new(usize::MAX))),
     )
     .await;
     assert_eq!(r.unwrap(), b'T', "matching observation replays");
@@ -2290,7 +2305,7 @@ async fn tr_run_discard_verifies_the_observed_result() {
         Duration::from_secs(1),
         Duration::from_secs(1),
         usize::MAX,
-        Some((want, usize::MAX)),
+        Some((want, Observation::new(usize::MAX))),
     )
     .await;
     assert!(matches!(r, Err(ProxyError::Protocol(_))), "{r:?}");
@@ -3084,6 +3099,81 @@ async fn tr_recorder_taint_marks_non_replayable() {
     assert!(!session
         .tr_replay_tainted
         .load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// A statement that is not UTF-8 cannot be recorded, so a transaction it
+/// opens or is part of is never run again.
+#[tokio::test]
+async fn tr_recorder_refuses_text_it_cannot_read() {
+    let server = ProxyServer::new(test_config()).unwrap();
+    let state = server.state.clone();
+    let latin1 = |sql: &[u8]| Message::new(MessageType::Query, BytesMut::from(sql));
+    for opening in [
+        latin1(b"BEGIN; INSERT INTO t VALUES ('Jos\xe9')\0"),
+        qmsg("BEGIN"),
+    ] {
+        let session = make_test_session();
+        let mut tr = TrSession::new(TrMode::Transaction);
+        ProxyServer::note_ready_for_query(&session, b'T', false);
+        ProxyServer::tr_after_simple(&mut tr, &opening, &session, &state).await;
+        let second = latin1(b"INSERT INTO t VALUES ('Jos\xe9')\0");
+        ProxyServer::tr_after_simple(&mut tr, &second, &session, &state).await;
+        let ts = session.tx_state.read().await;
+        assert!(ts.non_replayable && ts.statements.is_empty());
+    }
+}
+
+/// The observation of a request sent outside a transaction covers what
+/// follows its `BEGIN`, and nothing when it opens none.
+#[test]
+fn an_observation_starts_with_the_begin_of_the_request() {
+    let digest = |frames: &[Vec<u8>]| {
+        let mut o = Observation::from_begin(usize::MAX);
+        frames.iter().for_each(|f| o.note(f));
+        o.in_transaction.then(|| o.finish().unwrap())
+    };
+    let (set, row) = (frame(b'C', b"SET\0"), frame(b'D', b"row"));
+    let (begin, start) = (frame(b'C', b"BEGIN\0"), frame(b'C', b"START TRANSACTION\0"));
+    assert_eq!(digest(&[set.clone(), row.clone()]), None);
+    let read = digest(&[begin.clone(), row.clone()]);
+    assert!(read.is_some());
+    assert_eq!(read, digest(&[set, begin.clone(), row.clone()]));
+    assert_ne!(read, digest(&[begin.clone(), frame(b'D', b"other")]));
+    assert_ne!(read, digest(&[begin]));
+    assert!(digest(&[start, row]).is_some());
+}
+
+/// A transaction whose `BEGIN` was not observed cannot be compared, so it is
+/// marked unverifiable; what a Flush showed belongs to the same observation.
+#[test]
+fn an_observation_spans_the_output_of_a_flush() {
+    let (begin, row) = (frame(b'C', b"BEGIN\0"), frame(b'D', b"row"));
+    let whole = {
+        let mut o = Observation::from_begin(usize::MAX);
+        [&begin, &row].iter().for_each(|f| o.note(f));
+        o.finish().unwrap()
+    };
+    let mut session = ClientSession::new_for_test();
+    let published = |s: &ClientSession, last: &[u8]| {
+        let mut o = Observation::of_response(s, usize::MAX);
+        if let Some(o) = o.as_mut() {
+            o.note(last);
+        }
+        ProxyServer::note_observation(s, b'T', o.as_ref());
+        (
+            s.last_response_digest.load(Ordering::Relaxed),
+            s.last_response_unverifiable.load(Ordering::Relaxed),
+        )
+    };
+    // The default mode records nothing.
+    Observation::note_early(&session, usize::MAX, &begin);
+    assert_eq!(published(&session, &row), (0, false));
+    Arc::get_mut(&mut session).unwrap().tr_mode = TrMode::Transaction;
+    let early = [frame(b'1', b""), begin.clone(), frame(b'N', b"note")].concat();
+    Observation::note_early(&session, usize::MAX, &early);
+    assert_eq!(published(&session, &row), (whole, false));
+    assert!(Observation::take_early(&session).is_none());
+    assert_eq!(published(&session, &row), (0, true), "no BEGIN was seen");
 }
 
 /// Extended-protocol cycles: Flush-terminated batches accumulate and the
@@ -4029,6 +4119,63 @@ async fn complete_backend_auth_reports_capacity_refusal() {
     }
 }
 
+/// A refusal of one login says nothing about the node: other users still log
+/// in. A server that is starting up, stopping, failing or out of resources is
+/// a node fault.
+#[tokio::test]
+async fn a_refused_login_is_no_node_fault() {
+    for (code, node_fault) in [
+        ("28P01", false),
+        ("28000", false),
+        ("3D000", false),
+        ("42501", false),
+        ("42704", false),
+        ("22023", false),
+        ("55000", false),
+        ("0A000", false),
+        // A login trigger, a library in the role's settings.
+        ("P0001", false),
+        ("58P01", false),
+        ("08P01", false),
+        ("57P01", true),
+        ("57P03", true),
+        ("53200", true),
+        ("58030", true),
+        ("XX000", true),
+    ] {
+        let (mut proxy_side, mut backend_side) = tokio::io::duplex(8192);
+        backend_side
+            .write_all(&fatal(code, "the reason"))
+            .await
+            .unwrap();
+        let error =
+            ProxyServer::complete_backend_auth(&mut proxy_side, 1 << 20, "bench", Some("pw"))
+                .await
+                .unwrap_err();
+        // Not an answer about this login: another attempt may succeed.
+        let not_now = matches!(error, ProxyError::Connection(_));
+        assert_eq!(not_now, node_fault, "{code}: {error:?}");
+        let error = error.to_string();
+        assert!(error.contains("the reason"), "{code}: {error}");
+        assert_eq!(
+            ProxyServer::is_backend_fault(&error),
+            node_fault,
+            "{code}: {error}"
+        );
+    }
+}
+
+/// So is a server that takes the connection and then says nothing.
+#[tokio::test(start_paused = true)]
+async fn a_login_without_an_answer_is_a_node_fault() {
+    let (mut proxy_side, _backend_side) = tokio::io::duplex(8192);
+    let error = ProxyServer::complete_backend_auth(&mut proxy_side, 1 << 20, "bench", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ProxyError::Connection(_)), "{error:?}");
+    assert!(ProxyServer::is_backend_fault(&error.to_string()));
+}
+
 /// Pass-through relay: a 53300 first frame is held back from the client
 /// (so the caller can free idle capacity and redial) and reported as
 /// capacity.
@@ -4377,7 +4524,10 @@ async fn complete_backend_auth_without_credential() {
         .unwrap();
     let r = ProxyServer::complete_backend_auth(&mut proxy_side, 1 << 20, "bench", None).await;
     match r {
-        Err(ProxyError::Auth(m)) => assert!(m.contains("holds no credential"), "{m}"),
+        Err(ProxyError::Auth(m)) => {
+            assert!(m.contains("holds no credential"), "{m}");
+            assert!(!ProxyServer::is_backend_fault(&m), "the backend is fine");
+        }
         other => panic!("expected Auth error, got {other:?}"),
     }
     // Trust backend: AuthenticationOk straight away.
@@ -5453,6 +5603,7 @@ fn f2_names(set: &std::collections::HashSet<String>) -> Vec<&str> {
 async fn f2_fake_backend(
     listener: tokio::net::TcpListener,
     tag: &'static [u8],
+    status: u8,
 ) -> Vec<(u8, Vec<u8>)> {
     let (mut sock, _) = listener.accept().await.unwrap();
     let mut seen = Vec::new();
@@ -5464,7 +5615,7 @@ async fn f2_fake_backend(
             b'B' => frame(b'2', &[]),
             b'E' => frame(b'C', tag),
             b'H' => Vec::new(),
-            b'S' => frame(b'Z', b"I"),
+            b'S' => frame(b'Z', &[status]),
             other => panic!("unexpected frame {}", other as char),
         };
         let done = f.0 == b'S';
@@ -5539,7 +5690,8 @@ async fn f2_stale_statement_is_closed_before_the_batch_uses_it() {
             batch: bytes::Bytes::from(bind_batch),
             reprepare: vec!["s1".to_string()],
             defines: Vec::new(),
-            want: b"CHPHBES",
+            // Closed and prepared in one round trip.
+            want: b"CPHBES",
         },
         Case {
             batch: bytes::Bytes::from(parse_batch),
@@ -5551,7 +5703,7 @@ async fn f2_stale_statement_is_closed_before_the_batch_uses_it() {
     for case in cases {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let fake = tokio::spawn(f2_fake_backend(listener, b"SELECT 1\0"));
+        let fake = tokio::spawn(f2_fake_backend(listener, b"SELECT 1\0", b'I'));
         let config = test_config();
         let server = ProxyServer::new(config.clone()).unwrap();
         let state = server.state.clone();
@@ -5600,7 +5752,8 @@ async fn f2_stale_statement_is_closed_before_the_batch_uses_it() {
         let seen = fake.await.unwrap();
         assert_eq!(seen.iter().map(|(t, _)| *t).collect::<Vec<_>>(), case.want);
         assert_eq!(seen[0].1, b"Ss1\0");
-        assert_eq!(frame(b'P', &seen[2].1), current, "the current definition");
+        let parsed = seen.iter().find(|(tag, _)| *tag == b'P').unwrap();
+        assert_eq!(frame(b'P', &parsed.1), current, "the current definition");
         let bc = &conns[&addr];
         assert!(bc.prepared.contains("s1") && bc.stale.is_empty());
 
@@ -5626,7 +5779,7 @@ async fn f2_stale_statement_is_closed_before_the_batch_uses_it() {
 async fn f2_replay_closes_a_stale_statement_first() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let fake = tokio::spawn(f2_fake_backend(listener, b"INSERT 0 1\0"));
+    let fake = tokio::spawn(f2_fake_backend(listener, b"INSERT 0 1\0", b'T'));
     let server = ProxyServer::new(test_config()).unwrap();
     let state = server.state.clone();
     let mut conns: ConnMap = ConnMap::default();

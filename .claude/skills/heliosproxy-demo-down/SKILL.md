@@ -97,4 +97,4 @@ ss -tnlp | grep -E ':5432|:6432|:9090'
 
 - `heliosproxy-demo-up` — starting demos
 - `heliosproxy-shutdown` — graceful daemon stop outside Docker demos
-- [`demos/README.md`](../../demos/README.md) — top-level demo index
+- [`demos/README.md`](../../../demos/README.md) — top-level demo index

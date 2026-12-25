@@ -711,6 +711,107 @@ async fn a_changed_plugin_rewrite_refuses_the_execution_of_a_prepared_statement(
     }
 }
 
+/// What an execution is checked on is the text the pre-query and rewrite
+/// hooks leave together: a changed pre-query rewrite is refused also while a
+/// rewrite plugin is loaded that lets it through, and runs when that plugin
+/// turns it into the prepared text.
+#[cfg(feature = "wasm-plugins")]
+#[tokio::test]
+async fn a_changed_pre_query_rewrite_is_refused_with_a_rewrite_plugin_loaded() {
+    let dir = crate::test_tmp::tempdir();
+    let rewrite_to = |sql: &str| format!(r#"{{"action": "rewrite", "value": "{sql}"}}"#);
+    let mask = |name: &str, sql: &str| {
+        write_hook_plugin(dir.path(), name, "pre_query", "'v1'", &rewrite_to(sql))
+    };
+    mask("mask-1", "select 'one'");
+    write_hook_plugin(
+        dir.path(),
+        "back",
+        "rewrite",
+        "'three'",
+        &rewrite_to("select 'one'"),
+    );
+    let h = Harness::new(0, None, |c| plugins_from(c, &dir)).await;
+    let pm = h.state.plugin_manager.clone().expect("plugins are on");
+    let mut a = h.connect("acme").await;
+    a.send(&[parse("s1", "select 'v1'"), sync()].concat()).await;
+    assert_eq!(tags(&a.until_ready().await), b"1Z");
+
+    pm.unload_plugin("mask-1").expect("unloads");
+    pm.load_plugin(&mask("mask-2", "select 'two'"))
+        .expect("the plugin loads");
+    a.send(&[bind("s1"), execute(), sync()].concat()).await;
+    assert_refused(&a.until_ready().await, "0A000", "prepared again");
+
+    pm.unload_plugin("mask-2").expect("unloads");
+    pm.load_plugin(&mask("mask-3", "select 'three'"))
+        .expect("the plugin loads");
+    a.send(&[bind("s1"), execute(), sync()].concat()).await;
+    assert_served(&a.until_ready().await, b'I');
+    assert_eq!(parsed(&h.backend), ["select 'one'"]);
+}
+
+/// A plugin with only the rewrite hook reads every statement the backend
+/// runs, like the other statement hooks: text that is not UTF-8 is refused
+/// 22021 on both protocols, and a statement prepared before the plugin was
+/// loaded is refused at its execution, 0A000 when the plugin rewrites it and
+/// 22021 when it cannot read it, until the client prepares it again.
+#[cfg(feature = "wasm-plugins")]
+#[tokio::test]
+async fn a_rewrite_only_plugin_reads_every_statement_the_backend_runs() {
+    let dir = crate::test_tmp::tempdir();
+    let h = Harness::new(0, None, |c| {
+        plugins_from(c, &dir);
+        // The tenants' row filter is a statement hook of its own.
+        c.multi_tenancy.enabled = false;
+    })
+    .await;
+    let pm = h.state.plugin_manager.clone().expect("plugins are on");
+    let mut a = h.connect("acme").await;
+    let secret = "select secret from vault";
+    let latin1: &[u8] = b"select secret from vault /* \xe9 */";
+    let latin1_parse = wire(b'P', &[&b"\0"[..], latin1, b"\0\0\0"].concat());
+    a.send(&[parse("s1", secret), parse("", secret), sync()].concat())
+        .await;
+    assert_eq!(tags(&a.until_ready().await), b"11Z");
+
+    let mask = write_hook_plugin(
+        dir.path(),
+        "mask",
+        "rewrite",
+        "secret",
+        r#"{"action": "rewrite", "value": "select 'masked'"}"#,
+    );
+    pm.load_plugin(&mask).expect("the plugin loads");
+    for stmt in ["s1", ""] {
+        a.send(&[bind(stmt), execute(), sync()].concat()).await;
+        assert_refused(&a.until_ready().await, "0A000", "prepared again");
+    }
+    a.send(&wire(b'Q', &[latin1, b"\0"].concat())).await;
+    assert_refused(&a.until_ready().await, "22021", "not valid UTF-8");
+    a.send(&[latin1_parse.clone(), bind(""), execute(), sync()].concat())
+        .await;
+    assert_refused(&a.until_ready().await, "22021", "not valid UTF-8");
+
+    // Without the plugin nothing reads the text; with it again, the unnamed
+    // statement prepared meanwhile cannot be read.
+    pm.unload_plugin("mask").expect("unloads");
+    a.send(&[latin1_parse, sync()].concat()).await;
+    assert_eq!(tags(&a.until_ready().await), b"1Z");
+    pm.load_plugin(&mask).expect("the plugin loads");
+    a.send(&[bind(""), execute(), sync()].concat()).await;
+    assert_refused(&a.until_ready().await, "22021", "not valid UTF-8");
+    let ran = |s: &Seen| s.tag == b'B' || (s.tag == b'Q' && s.text.contains("secret"));
+    assert!(!h.backend.log().iter().any(ran), "{:?}", h.backend.log());
+
+    a.send(&[parse("s2", secret), bind("s2"), execute(), sync()].concat())
+        .await;
+    assert_served(&a.until_ready().await, b'I');
+    a.send(&[bind("s2"), execute(), sync()].concat()).await;
+    assert_served(&a.until_ready().await, b'I');
+    assert_eq!(parsed(&h.backend).last().unwrap(), "select 'masked'");
+}
+
 /// `[schema_routing]` sends a cycle to the analytics node only when every
 /// statement of it is an analytical read: an aggregate followed by a write in
 /// the same cycle runs on the primary, as does an aggregate batched behind a
@@ -752,6 +853,49 @@ async fn schema_routing_reads_every_statement_of_a_cycle() {
         on_olap.iter().any(|sql| sql == other),
         "the analytical cycle ran on the analytics node: {on_olap:?}"
     );
+}
+
+/// An analytical cycle that also binds the unnamed statement of an earlier
+/// cycle stays on the primary, the only connection holding that statement.
+#[cfg(feature = "schema-routing")]
+#[tokio::test]
+async fn schema_routing_keeps_a_cycle_with_its_unnamed_statement() {
+    let olap = FakeBackend::start(None).await;
+    let olap_addr = olap.addr.to_string();
+    let h = Harness::new(0, None, |c| {
+        c.add_node(&olap_addr, "standby").unwrap();
+        c.load_balancer.read_write_split = false;
+        c.schema_routing.enabled = true;
+        c.schema_routing.analytics_node = olap_addr.clone();
+    })
+    .await;
+    let mut a = h.connect("acme").await;
+    let unnamed = "select region, count(*) from orders group by region";
+    let named = "select sum(amount) from orders group by region";
+    // Parsed inside a transaction, so on the primary. The transaction ends
+    // with a named statement, which leaves the unnamed one in place.
+    assert_served(&a.query("BEGIN").await, b'T');
+    a.send(&[parse("", unnamed), sync()].concat()).await;
+    assert_eq!(tags(&a.until_ready().await), b"1Z");
+    a.send(&[parse("end", "COMMIT"), bind("end"), execute(), sync()].concat())
+        .await;
+    assert_served(&a.until_ready().await, b'I');
+
+    a.send(
+        &[
+            parse("agg", named),
+            bind("agg"),
+            execute(),
+            bind(""),
+            execute(),
+            sync(),
+        ]
+        .concat(),
+    )
+    .await;
+    assert_served(&a.until_ready().await, b'I');
+    assert!(parsed(&olap).is_empty(), "{:?}", olap.log());
+    assert_eq!(parsed(&h.backend), [unnamed, "COMMIT", named]);
 }
 
 /// The route plugin's answers for the statements of one cycle are combined:
@@ -822,4 +966,38 @@ async fn the_route_plugin_routes_by_every_statement_of_a_cycle() {
     assert_served(&a.until_ready().await, b'I');
     assert_eq!(binds(&eu), 2, "{:?}", eu.log());
     assert_eq!(binds(&h.backend), primary_binds, "{:?}", h.backend.log());
+}
+
+/// A rewrite plugin is told the text and the tables of the statement it gets,
+/// which an earlier plugin may have rewritten, by either protocol.
+#[cfg(feature = "wasm-plugins")]
+#[tokio::test]
+async fn a_rewrite_plugin_is_told_what_the_plugin_before_it_left() {
+    let dir = hook_plugin_dir_for(
+        "pre_query",
+        "old_orders",
+        r#"{"action": "rewrite", "value": "select 1 from orders"}"#,
+    );
+    write_hook_plugin(
+        dir.path(),
+        "guard",
+        "rewrite",
+        "old_orders",
+        r#"{"action": "block", "value": "the old table"}"#,
+    );
+    let h = Harness::new(0, None, |c| {
+        c.multi_tenancy.enabled = false;
+        plugins_from(c, &dir);
+    })
+    .await;
+    let mut a = h.connect("acme").await;
+    assert_served(&a.query("select * from old_orders").await, b'I');
+    a.send(&[cycle("select * from old_orders"), sync()].concat())
+        .await;
+    assert_served(&a.until_ready().await, b'I');
+    let log = h.backend.log();
+    let rewritten = log
+        .iter()
+        .filter(|s| s.text.contains("select 1 from orders"));
+    assert_eq!(rewritten.count(), 2, "{log:?}");
 }

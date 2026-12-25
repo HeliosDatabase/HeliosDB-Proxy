@@ -119,9 +119,9 @@ enum Command {
     },
     /// Validate a proxy.toml configuration offline (HBA, auth files, TLS PEM + expiry, WASM plugin signatures).
     Check(CheckArgs),
-    /// Coordinate a fleet of HeliosProxy instances via admin APIs (`PX-H02`).
+    /// Coordinate a fleet of HeliosProxy instances via admin APIs.
     Cluster(heliosdb_proxy::cluster_cli::ClusterArgs),
-    /// Create, inspect, simulate and manage sharding topologies (`PX-W09`).
+    /// Create, inspect, simulate and manage sharding topologies.
     Shard(Box<heliosdb_proxy::shard_cli::ShardArgs>),
     /// Live terminal topology monitor & hot control plane.
     Top(Box<heliosdb_proxy::top::TopArgs>),
@@ -240,17 +240,59 @@ async fn main() -> Result<()> {
     let config = load_config(&cli)?;
     #[cfg(feature = "observability")]
     heliosdb_proxy::observability::install_config(&config.observability)?;
+    tracing::info!("Starting proxy server on {}", config.listen_address);
     // Retain the config path so SIGHUP can re-read it for a live reload.
-    let server = ProxyServer::new(config)?.with_config_path(cli.config.clone());
-
-    tracing::info!("Starting proxy server on {}", cli.listen);
-    server.run().await?;
-
-    #[cfg(feature = "observability")]
-    heliosdb_proxy::observability::shutdown().await;
+    let server = ProxyServer::new(config)?
+        .with_config_path(cli.config.clone())
+        .with_config_overrides(move |config| apply_runtime_flags(&cli, config));
+    serve(server.run()).await?;
 
     tracing::info!("Proxy server stopped");
     Ok(())
+}
+
+/// Run the daemon, then send the trace spans it still holds, also when it
+/// failed: its last requests may show why.
+async fn serve(run: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+    let result = run.await;
+    flush_spans().await;
+    result
+}
+
+/// Send the queued trace spans, for at most `[observability] export_timeout_ms`
+/// or until the next stop signal. The signal needs a listener of its own: since
+/// the server listened for it, it no longer ends the process by itself.
+#[cfg(feature = "observability")]
+async fn flush_spans() {
+    tokio::select! {
+        () = heliosdb_proxy::observability::shutdown() => {}
+        () = stop_signal() => {
+            tracing::warn!("stop signal during the last trace export: exiting without it");
+        }
+    }
+}
+
+/// This build records no trace spans.
+#[cfg(not(feature = "observability"))]
+async fn flush_spans() {}
+
+/// Wait for a SIGTERM or SIGINT (Ctrl-C).
+#[cfg(feature = "observability")]
+async fn stop_signal() {
+    let terminate = async {
+        #[cfg(unix)]
+        if let Ok(mut signals) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signals.recv().await;
+            return;
+        }
+        std::future::pending().await
+    };
+    tokio::select! {
+        () = terminate => {}
+        Ok(()) = tokio::signal::ctrl_c() => {}
+    }
 }
 
 fn run_check_command(args: CheckArgs, top_level_config: Option<&str>) -> i32 {
@@ -352,42 +394,53 @@ fn run_install_skills(args: SkillsArgs) -> Result<()> {
 fn init_logging(level: &str, json: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
+    log_dispatch(filter, json).init();
+}
 
+/// The process-wide log subscriber. It has no layer that wants more than
+/// `filter` lets through, in any build: `tracing` then switches a refused
+/// callsite off once (`Interest::never`) instead of asking about it each time a
+/// request passes it. Trace spans are therefore recorded without a layer, see
+/// `heliosdb_proxy::observability`.
+fn log_dispatch(filter: tracing_subscriber::EnvFilter, json: bool) -> tracing::Dispatch {
     let subscriber = tracing_subscriber::registry().with(filter);
-    #[cfg(feature = "observability")]
-    let subscriber = subscriber.with(heliosdb_proxy::observability::global_layer());
-
     if json {
         subscriber
             .with(tracing_subscriber::fmt::layer().json())
-            .init();
+            .into()
     } else {
-        subscriber.with(tracing_subscriber::fmt::layer()).init();
+        subscriber.with(tracing_subscriber::fmt::layer()).into()
     }
 }
 
 fn load_config(cli: &Cli) -> Result<ProxyConfig> {
-    let mut config = if let Some(ref path) = cli.config {
-        ProxyConfig::from_file(path)?
-    } else {
-        let mut config = ProxyConfig {
-            listen_address: cli.listen.clone(),
-            admin_address: cli.admin.clone(),
-            admin_token: cli.admin_token.clone(),
-            admin_allow_insecure: cli.admin_allow_insecure,
-            tr_enabled: cli.tr,
-            ..ProxyConfig::default()
-        };
+    if let Some(ref path) = cli.config {
+        return ProxyConfig::from_file_with(path, |config| apply_runtime_flags(cli, config));
+    }
 
-        if let Some(ref primary) = cli.primary {
-            config.add_node(primary, "primary")?;
-        }
-        for standby in &cli.standby {
-            config.add_node(standby, "standby")?;
-        }
-        config
+    let mut config = ProxyConfig {
+        listen_address: cli.listen.clone(),
+        admin_address: cli.admin.clone(),
+        admin_token: cli.admin_token.clone(),
+        admin_allow_insecure: cli.admin_allow_insecure,
+        tr_enabled: cli.tr,
+        ..ProxyConfig::default()
     };
 
+    if let Some(ref primary) = cli.primary {
+        config.add_node(primary, "primary")?;
+    }
+    for standby in &cli.standby {
+        config.add_node(standby, "standby")?;
+    }
+    apply_runtime_flags(cli, &mut config);
+
+    config.validate()?;
+    Ok(config)
+}
+
+/// Apply the `--runtime-*` flags, which win over `[runtime]`.
+fn apply_runtime_flags(cli: &Cli, config: &mut ProxyConfig) {
     if let Some(mode) = cli.runtime_mode {
         config.runtime.mode = match mode {
             CliRuntimeMode::WorkStealing => heliosdb_proxy::config::RuntimeMode::WorkStealing,
@@ -406,14 +459,103 @@ fn load_config(cli: &Cli) -> Result<ProxyConfig> {
     if let Some(pin_cores) = cli.runtime_pin_cores {
         config.runtime.pin_cores = pin_cores;
     }
-
-    config.validate()?;
-    Ok(config)
 }
+
+#[cfg(test)]
+mod test_tmp;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Most log callsites on the relay path are disabled ones, and `tracing`
+    /// remembers only `Interest::never`: any other answer has it ask again at
+    /// each request.
+    #[test]
+    fn a_callsite_the_log_filter_refuses_is_off_for_good() {
+        let everything = tracing_subscriber::registry();
+        let (debug, info) = tracing::subscriber::with_default(everything, || {
+            (
+                tracing::debug_span!("refused").metadata().unwrap(),
+                tracing::info_span!("wanted").metadata().unwrap(),
+            )
+        });
+        for json in [false, true] {
+            let log = log_dispatch(tracing_subscriber::EnvFilter::new("info"), json);
+            assert!(log.register_callsite(debug).is_never(), "json: {json}");
+            assert!(!log.register_callsite(info).is_never(), "json: {json}");
+        }
+    }
+
+    /// `--config` is validated once and as it will run, so with the
+    /// `--runtime-*` flags applied: a warning about it is logged one time.
+    #[test]
+    fn a_config_file_is_validated_once_with_the_flags_applied() {
+        let dir = test_tmp::tempdir();
+        let file = dir.path().join("proxy.toml");
+        std::fs::write(
+            &file,
+            r#"
+                nodes = [{ host = "127.0.0.1", role = "primary" }]
+                health = { check_interval_secs = 2, check_timeout_secs = 2 }
+                runtime = { workers = 5000 }
+            "#,
+        )
+        .unwrap();
+        let args = ["heliosdb-proxy", "--config", file.to_str().unwrap()];
+        let refused = load_config(&Cli::try_parse_from(args).unwrap()).unwrap_err();
+        assert!(refused.to_string().contains("runtime.workers"), "{refused}");
+
+        let flags = ["--runtime-workers", "4"];
+        let cli = Cli::try_parse_from(args.into_iter().chain(flags)).unwrap();
+        let log = dir.path().join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&log).unwrap())
+            .finish();
+        let config = tracing::subscriber::with_default(subscriber, || load_config(&cli)).unwrap();
+        assert_eq!(config.runtime.workers, 4);
+        let log = std::fs::read_to_string(&log).unwrap();
+        let warned = log.matches("health.check_timeout_secs >=").count();
+        assert_eq!(warned, 1, "{log}");
+    }
+
+    /// A daemon that ends with an error sends its last spans too.
+    #[cfg(feature = "observability")]
+    #[tokio::test]
+    async fn a_failed_run_still_sends_the_queued_spans() {
+        use heliosdb_proxy::{config::ObservabilityConfig, observability, ProxyError};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let collector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = collector.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = collector.accept().await.unwrap();
+            let mut batch = Vec::new();
+            // How an OTLP batch ends.
+            while !batch.ends_with(b"]}]}]}") {
+                assert_ne!(socket.read_buf(&mut batch).await.unwrap(), 0);
+            }
+            let taken = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+            socket.write_all(taken).await.unwrap();
+            // Open until the exporter has read the reply.
+            let _ = socket.read_buf(&mut batch).await;
+        });
+        observability::install_config(&ObservabilityConfig {
+            enabled: true,
+            otlp_endpoint: Some(format!("http://{address}/v1/traces")),
+            // Too long for any export but the last one.
+            export_interval_ms: 3_600_000,
+            export_timeout_ms: 60_000,
+            ..Default::default()
+        })
+        .unwrap();
+        // Let the exporter's first look at its empty queue pass.
+        tokio::task::yield_now().await;
+        drop(observability::request_span("http_gateway.sql", &[]));
+        let failed = async { Err(ProxyError::Internal("no listener".to_string())) };
+        assert!(serve(failed).await.is_err());
+        let sent = observability::metrics_snapshot();
+        assert_eq!((sent.exported_spans, sent.dropped_spans), (1, 0));
+    }
 
     #[test]
     fn deployment_issue9_admin_cli_credentials_are_enforced() {

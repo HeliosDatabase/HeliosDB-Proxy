@@ -371,6 +371,7 @@ impl AdminServer {
         let probe_limit =
             std::sync::Arc::new(tokio::sync::Semaphore::new(Self::RESERVED_PROBE_CONNS));
         let drain = self.drain.clone();
+        let accept_errors = crate::accept::AcceptErrors::new("admin");
 
         loop {
             tokio::select! {
@@ -410,9 +411,7 @@ impl AdminServer {
                                 }
                             });
                         }
-                        Err(e) => {
-                            tracing::error!("Admin accept error: {}", e);
-                        }
+                        Err(e) => accept_errors.settle(&e).await,
                     }
                 }
             }
@@ -2186,9 +2185,8 @@ impl AdminServer {
 
     /// Handle `POST /api/replay`. Body is a JSON `ReplayRequestBody`.
     /// Returns 503 when no replay engine is attached, 400 on a malformed
-    /// body, inverted window or unknown `mode`, 501 when the requested
-    /// `"committed_history"` mode is asked for (not implemented — the journal
-    /// cannot back it, TR-07), and 200 with the replay summary on success.
+    /// body, inverted window or unknown `mode`, and 200 with the replay
+    /// summary on success.
     async fn handle_replay_request(
         body: Option<&str>,
         state: &Arc<AdminState>,
@@ -2819,7 +2817,7 @@ impl AdminServer {
                 409,
                 serde_json::json!({
                     "ok": false,
-                    "error": "not migration_ready (backlog/drops/apply errors present); pass force=true to override",
+                    "error": "not migration_ready (backlog, dropped or failed statements, or writes the mirror did not take); pass force=true to override",
                     "status": st,
                     "held_ms": held_ms,
                 }),
@@ -5087,6 +5085,12 @@ impl AdminServer {
                 serde_json::json!({ "error": format!("unknown sharding map action: {other:?}") }),
             )),
             None => {
+                if let Err(e) = sh
+                    .map
+                    .check_update(req.shards.as_deref(), req.tables.as_deref())
+                {
+                    return Ok((400, serde_json::json!({ "error": e })));
+                }
                 let version =
                     sh.map
                         .apply_update(req.version, req.shards, req.handover_ranges, req.tables);
@@ -6912,6 +6916,41 @@ struct VersionResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A map that no statement could be routed by is refused, as it is in the
+    /// configuration file, and the one in use stays.
+    #[tokio::test]
+    async fn a_pushed_shard_map_is_checked() {
+        let shard = |id: &str, slots| crate::config::ShardGroupConfig {
+            id: id.into(),
+            primary: "127.0.0.1:5431".into(),
+            slot_ranges: vec![slots],
+            ..Default::default()
+        };
+        let sharding = crate::sharding::ShardRuntime::new(crate::config::ShardingConfig {
+            enabled: true,
+            shards: vec![shard("s0", (0, 16383))],
+            ..Default::default()
+        });
+        let sharding = Arc::new(sharding.unwrap());
+        let state = Arc::new(AdminState::new());
+        state.with_sharding(Some(Arc::clone(&sharding))).await;
+        let two = [shard("s0", (0, 8191)), shard("s1", (8192, 16383))];
+        let overlapping = [shard("s0", (0, 8191)), shard("s1", (8191, 16383))];
+        for (map, status, shards) in [
+            (serde_json::json!({ "shards": [] }), 400, 1),
+            (serde_json::json!({ "shards": overlapping }), 400, 1),
+            (serde_json::json!({ "tables": [{ "name": "" }] }), 400, 1),
+            (serde_json::json!({ "shards": two }), 200, 2),
+            (serde_json::json!({ "tables": [] }), 200, 2),
+        ] {
+            let body = map.to_string();
+            let answer = AdminServer::handle_sharding_map_update(Some(&body), &state).await;
+            let (code, answer) = answer.unwrap();
+            assert_eq!(code, status, "{body}: {answer}");
+            assert_eq!(sharding.map.snapshot().shards.len(), shards, "{body}");
+        }
+    }
 
     #[test]
     fn gateway_result_refusal_counter_is_labelled_by_gateway() {
@@ -10473,6 +10512,6 @@ mod session_policy_counter_tests {
         let ok_resp = admin_http_exchange(state, false, &signed_req).await;
         assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_resp}");
         assert!(ok_resp.contains("\"accepted\":true"), "{ok_resp}");
-        assert!(migrator.get_session(&sid).await.is_some());
+        assert!(migrator.received_session(&sid).await.is_some());
     }
 }

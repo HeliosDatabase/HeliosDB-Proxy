@@ -1,15 +1,16 @@
 # `terraform-provider-heliosproxy`
 
 Resource schema reference for the Terraform + Pulumi providers
-([`HeliosDatabase/terraform-provider-HDB-HeliosDB-Proxy`](https://github.com/HeliosDatabase/terraform-provider-HDB-HeliosDB-Proxy)
-and [`HeliosDatabase/pulumi-HDB-HeliosDB-Proxy`](https://github.com/HeliosDatabase/pulumi-HDB-HeliosDB-Proxy),
-Apache-2.0), aligned with HeliosProxy `v3.4.0`/`v3.5.0`. This directory captures
+([`HeliosDatabase/terraform-provider-HeliosDB-Proxy`](https://github.com/HeliosDatabase/terraform-provider-HeliosDB-Proxy)
+and [`HeliosDatabase/pulumi-HeliosDB-Proxy`](https://github.com/HeliosDatabase/pulumi-HeliosDB-Proxy),
+Apache-2.0). This directory captures
 the resource schema alongside the Rust repo so Terraform, Pulumi, and the
 operator CRDs stay coherent.
 
 Providers thin-wrap the operator CRDs (`HeliosProxy`, `PoolProfile`,
 `RoutingRule`, `AuditPolicy`, `TenantQuota`): apply against a Kubernetes
-cluster where `heliosdb-proxy-operator` is installed.
+cluster where `heliosdb-proxy-operator` is installed. What the operator does
+not do yet applies here too, see its [Status](../operator/README.md#status).
 
 ## Provider configuration
 
@@ -38,7 +39,7 @@ provider "heliosproxy" {
 resource "heliosproxy_instance" "analytics" {
   name     = "analytics"
   replicas = 2
-  image    = "ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.4.0"
+  image    = "ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0"
 
   nodes = [
     { host = "pg-primary.db.svc",   port = 5432, role = "primary", weight = 100 },
@@ -109,7 +110,7 @@ resource "heliosproxy_instance" "analytics" {
   oads = {
     enabled      = false
     spec_version = "0.1"
-    emit_headers = true
+    emit_headers = true # accepted by the proxy, not applied
   }
 
   auth = {
@@ -137,6 +138,7 @@ resource "heliosproxy_instance" "analytics" {
 
   observability = {
     enabled               = false
+    otlp_endpoint         = "http://otel-collector:4318/v1/traces" # the full URL; without it nothing is exported
     service_name          = "heliosdb-proxy"
     sample_ratio          = 1.0
     propagate_traceparent = true
@@ -148,6 +150,10 @@ resource "heliosproxy_instance" "analytics" {
   tenant_quota_refs = [heliosproxy_tenant_quota.free_tier.name]
 }
 ```
+
+`observability` traces only requests to the HTTP SQL, GraphQL and MCP gateways of the
+proxy, see [Tracing](../docs/configuration.md#tracing-observability). There is no
+attribute for `[runtime]`: the proxy runs with the default, `work_stealing`.
 
 ### `heliosproxy_pool_profile`
 
@@ -246,24 +252,25 @@ module "helios_3node" {
 }
 ```
 
-`terraform apply` on this module stands up the full triangle (proxy
-instance + CRDs) and blocks on the operator reporting
+`terraform apply` on this module creates the proxy instance and the
+resources it refers to. It does not wait until the operator reports
 `status.phase = Ready`.
 
-## Acceptance (T1.3 exit)
+## Expected behavior
 
-- `terraform init && terraform apply` on the reference module stands
-  up a working 3-node cluster in a kind/minikube test environment.
-- `terraform destroy` returns the cluster to pristine state.
-- `terraform import` works for each resource type (required for
-  brownfield adoption).
+- `terraform init && terraform apply` on the reference module creates the
+  proxy instance and the resources it refers to in a cluster where the
+  operator is installed.
+- `terraform destroy` removes them again.
+- `terraform import` works for each resource type, to take over resources
+  that exist already.
 
 ## Pulumi equivalent
 
-A Pulumi provider ([`HeliosDatabase/pulumi-HDB-HeliosDB-Proxy`](https://github.com/HeliosDatabase/pulumi-HDB-HeliosDB-Proxy)) exposes the same resources
+A Pulumi provider ([`HeliosDatabase/pulumi-HeliosDB-Proxy`](https://github.com/HeliosDatabase/pulumi-HeliosDB-Proxy)) exposes the same resources
 with identical schemas, generated from the Terraform provider via
 `pulumi-terraform-bridge/pf`.
 
 ## Status
 
-Public Apache-2.0 companion repositories: [`HeliosDatabase/terraform-provider-HDB-HeliosDB-Proxy`](https://github.com/HeliosDatabase/terraform-provider-HDB-HeliosDB-Proxy) and [`HeliosDatabase/pulumi-HDB-HeliosDB-Proxy`](https://github.com/HeliosDatabase/pulumi-HDB-HeliosDB-Proxy) (kept separate so Go doesn't leak into the Rust build graph). Both implement all 5 CRD resources (`heliosproxy_instance`, `heliosproxy_pool_profile`, `heliosproxy_routing_rule`, `heliosproxy_audit_policy` [Preview / Pending `audit-chain` plugin GA], `heliosproxy_tenant_quota`) aligned with HeliosProxy `v3.4.0`/`v3.5.0` (`sharding`, `fleet`, `oads`, `auth`, `switchover`, `batch`, `schema_routing`, `observability`).
+Apache-2.0 companion repositories: [`HeliosDatabase/terraform-provider-HeliosDB-Proxy`](https://github.com/HeliosDatabase/terraform-provider-HeliosDB-Proxy) and [`HeliosDatabase/pulumi-HeliosDB-Proxy`](https://github.com/HeliosDatabase/pulumi-HeliosDB-Proxy) (kept separate so Go doesn't leak into the Rust build graph). Both implement all 5 CRD resources (`heliosproxy_instance`, `heliosproxy_pool_profile`, `heliosproxy_routing_rule`, `heliosproxy_audit_policy` [Preview / Pending `audit-chain` plugin GA], `heliosproxy_tenant_quota`) with attributes for `sharding`, `fleet`, `oads`, `auth`, `switchover`, `batch`, `schema_routing` and `observability`.

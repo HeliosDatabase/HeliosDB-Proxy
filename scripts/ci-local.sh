@@ -38,16 +38,20 @@ step() { # name cmd...
 features_of() { case $1 in "") echo "";; *) echo "--features $1";; esac; }
 job_fmt()     { step fmt cargo +"$STABLE" fmt --check; }
 job_license() { step license python3 scripts/check-licenses.py; }
-job_check()   { for f in "" ha-tr all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology; do
+job_check()   { for f in "" ha-tr all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology \
+                         all-features,postgres-topology,oads,observability; do
                   step "check-${f:-default}" cargo +"$STABLE" check $(features_of "$f"); done; }
-job_clippy()  { for f in "" ha-tr all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology msrv-features; do
+job_clippy()  { for f in "" ha-tr all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology \
+                         all-features,postgres-topology,oads,observability msrv-features; do
                   step "clippy-${f:-default}" cargo +"$STABLE" clippy $(features_of "$f") --tests -- -D warnings; done
                 step clippy-wasm-plugins cargo +"$STABLE" clippy --no-default-features --features wasm-plugins --tests -- -D warnings; }
-job_test()    { for f in "" ha-tr all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology; do
+job_test()    { for f in "" ha-tr all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology \
+                         all-features,postgres-topology,oads,observability; do
                   step "test-${f:-default}" cargo +"$STABLE" test $(features_of "$f"); done; }
 job_msrv()   { step msrv cargo +"$MSRV" check --locked --features msrv-features; }
 job_bench()  { step bench-compile cargo +"$STABLE" bench --features all-features --no-run
-               step gate-comparators bash -c 'python3 scripts/tests/bench_gate_compare_test.py && python3 scripts/tests/bench_gate_confirm_test.py && python3 scripts/tests/bench_gate_hot_test.py && python3 scripts/tests/bench_gate_paired_test.py && python3 scripts/tests/compare_usertp_test.py'; }
+               step gate-comparators bash -c 'python3 scripts/tests/bench_gate_compare_test.py && python3 scripts/tests/bench_gate_confirm_test.py && python3 scripts/tests/bench_gate_hot_test.py && python3 scripts/tests/bench_gate_paired_test.py && python3 scripts/tests/compare_usertp_test.py'
+               step release-scripts bash -c 'python3 scripts/tests/downstream_check_test.py && python3 scripts/tests/install_test.py && python3 scripts/tests/release_workflows_test.py && node --test packaging/npm/test/launcher.test.js'; }
 # The first-party plugins come from the HeliosDB-Proxy-Plugins repository (CI checks
 # out its default branch into ./plugins); PLUGINS_DIR points at a checkout of it.
 job_plugins() {

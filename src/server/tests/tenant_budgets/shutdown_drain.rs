@@ -65,6 +65,34 @@ async fn a_drain_ends_idle_sessions_at_once() {
     }
 }
 
+/// A binary handoff offers the fleet's peers the sessions that are open when
+/// it starts. One that a drain ended is forgotten, so that a proxy whose
+/// drain is called off again does not keep it.
+#[tokio::test]
+async fn a_drained_session_is_no_longer_offered_to_peers() {
+    let h = Harness::new(0, None, |c| {
+        c.fleet.enabled = true;
+        c.fleet.session_migrate_enabled = true;
+        c.fleet.peers = vec!["http://127.0.0.1:9".into()];
+    })
+    .await;
+    let offered = |stop| {
+        let state = h.state.clone();
+        async move { ProxyServer::sessions_to_hand_off(&state, stop).await.len() }
+    };
+    let idle = h.connect("acme").await;
+    assert_eq!(offered(Stop::Handoff).await, 1);
+    assert_eq!(
+        offered(Stop::Shutdown).await,
+        0,
+        "only a handoff offers any"
+    );
+
+    ProxyServer::begin_drain(&h.state);
+    assert_drained(idle, "session offered to peers").await;
+    assert_eq!(offered(Stop::Handoff).await, 0);
+}
+
 /// A session inside a transaction keeps running it: its statements are
 /// served, and the session ends once the transaction is over.
 #[tokio::test]

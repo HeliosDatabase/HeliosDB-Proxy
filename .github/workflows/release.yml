@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build and re-attach/re-publish (e.g. v3.5.0)"
+        description: "Existing tag to build again (e.g. v3.5.0): completes a release that lacks files, never replaces those of a complete one"
         required: true
         type: string
 
@@ -63,7 +63,7 @@ jobs:
           key: release-manylinux-${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} --features "all-features,postgres-topology"
+        run: cargo build --release --locked --target ${{ matrix.target }} --features "all-features,postgres-topology,oads,observability"
 
       - name: Verify glibc <= 2.28 symbol floor
         run: |
@@ -131,7 +131,7 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} --features "all-features,postgres-topology"
+        run: cargo build --release --locked --target ${{ matrix.target }} --features "all-features,postgres-topology,oads,observability"
 
       - name: Package artifact
         shell: bash
@@ -194,12 +194,51 @@ jobs:
           notes="docs/releases/${TAG#v}.md"
           if [ -f "$notes" ]; then echo "body_path=$notes" >> "$GITHUB_OUTPUT"; fi
 
+      # GitHub marks an updated release as the latest one unless told otherwise, and
+      # scripts/install.sh installs the latest one.
+      - name: Compare with the published releases
+        id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          published="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')"
+          newest="$(printf '%s\n' "$RELEASE_TAG" "$published" |
+            sed -nE '/^v[0-9]+\.[0-9]+\.[0-9]+$/p' | sort -V | tail -n1)"
+          if [ "$RELEASE_TAG" = "$newest" ]; then latest=true; else latest=false; fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+
+      # The Homebrew formula names the checksums of the published files, and the images hold
+      # their binaries: building a tag again must not put other files in their place.
+      - name: Look for a complete release
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          published="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq ".[] | select(.tag_name == \"${RELEASE_TAG}\" and (.draft | not)) | .assets[]
+              | select(.state == \"uploaded\") | .name")"
+          missing="$(cd artifacts && printf '%s\n' * | grep -vxF "$published" || true)"
+          if [ -n "$missing" ]; then
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::${RELEASE_TAG} is already published with all of its files; they stay as they are."
+          fi
+
       - name: Create release
+        if: ${{ steps.files.outputs.complete == 'false' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: true
+          make_latest: ${{ steps.newest.outputs.latest }}
           files: artifacts/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -229,6 +268,16 @@ jobs:
           sha_lin_x64=$(grep "heliosdb-proxy-linux-x86_64.tar.gz$" dl/SHA256SUMS | awk '{print $1}')
           sha_lin_arm=$(grep "heliosdb-proxy-linux-aarch64.tar.gz$" dl/SHA256SUMS | awk '{print $1}')
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/HeliosDatabase/homebrew-tap.git" tap
+          # Running an older release again must not move the formula back. Checked after the
+          # clone: if a newer release updates the tap from here on, the push below is rejected.
+          published="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')"
+          newest="$(printf '%s\n' "$RELEASE_TAG" "$published" |
+            sed -nE '/^v[0-9]+\.[0-9]+\.[0-9]+$/p' | sort -V | tail -n1)"
+          if [ "$RELEASE_TAG" != "$newest" ]; then
+            echo "$RELEASE_TAG is older than $newest; leaving the formula as it is."
+            exit 0
+          fi
           mkdir -p tap/Formula
           VERSION="$version" MAC_ARM="$sha_mac_arm" MAC_X64="$sha_mac_x64" LIN_X64="$sha_lin_x64" LIN_ARM="$sha_lin_arm" python3 - <<'PY' > tap/Formula/heliosdb-proxy.rb
           import os, textwrap

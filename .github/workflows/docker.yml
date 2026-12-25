@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional existing release tag to package from manylinux_2_28 tarballs (e.g. v3.5.0); omit to build from main"
+        description: "Existing release tag to package from its manylinux_2_28 tarballs (e.g. v3.5.0); leave empty on main to build the :main image"
         required: false
         type: string
         default: ""
@@ -16,6 +16,12 @@ on:
 permissions:
   contents: read
   packages: write
+
+# One run at a time per release tag or branch: a slow older run must not finish after a newer
+# one and move the image tags back.
+concurrency:
+  group: docker-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
@@ -67,8 +73,9 @@ jobs:
             "heliosdb-proxy-linux-aarch64.tar.gz.sha256"
           )
 
-          # Release workflow builds tarballs in parallel after tag push; poll until ready.
-          max_attempts=90
+          # Release workflow builds tarballs in parallel after tag push; poll until ready. It
+          # publishes them after its macOS builds, which can wait over an hour for a runner.
+          max_attempts=360
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             max_attempts=6
           fi
@@ -114,35 +121,24 @@ jobs:
           chmod 0755 "$ctx_dir/bin/amd64/heliosdb-proxy" "$ctx_dir/bin/arm64/heliosdb-proxy"
           rm -rf "$dl_dir"
 
-      - name: Compute image tags and OCI metadata
+      - name: Compute image name and OCI metadata
         id: meta
         env:
-          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
           VERSION: ${{ steps.tag.outputs.version }}
           REGISTRY: ${{ env.REGISTRY }}
           IMAGE_NAME: ${{ env.IMAGE_NAME }}
         run: |
           set -euo pipefail
           revision="$(git rev-parse HEAD)"
-          short_sha="$(git rev-parse --short=7 HEAD)"
           created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          major_minor="$(printf '%s' "$VERSION" | cut -d. -f1,2)"
-          image="${REGISTRY}/${IMAGE_NAME}"
 
           {
+            echo "image=${REGISTRY}/${IMAGE_NAME}"
             echo "revision=$revision"
             echo "created=$created"
-            echo "tags<<EOF"
-            echo "${image}:${VERSION}"
-            if [[ "$RELEASE_TAG" != *-* ]]; then
-              echo "${image}:${major_minor}"
-              echo "${image}:latest"
-            fi
-            echo "${image}:sha-${short_sha}"
-            echo "EOF"
             echo "labels<<EOF"
             echo "org.opencontainers.image.title=HeliosProxy"
-            echo "org.opencontainers.image.description=Apache-2.0 Rust PostgreSQL wire proxy: failover-safe Transaction Replay, 0-RTT RLS pooling, causal LSN reads, 1-hop 16,384-slot sharding, catalog-verified cache, WASM plugins, and HTTP/GraphQL/MCP gateways."
+            echo "org.opencontainers.image.description=Apache-2.0 Rust PostgreSQL wire proxy: failover-safe Transaction Replay, RLS-aware pooling, causal LSN reads, 1-hop 16,384-slot sharding, catalog-verified cache, WASM plugins, and HTTP/GraphQL/MCP gateways."
             echo "org.opencontainers.image.source=https://github.com/HeliosDatabase/HeliosDB-Proxy"
             echo "org.opencontainers.image.url=https://www.heliosdb.com/heliosproxy.html"
             echo "org.opencontainers.image.documentation=https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/docs"
@@ -168,25 +164,80 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push multi-arch GHCR image
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: docker-ctx
           file: docker/Dockerfile.binary
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.tag.outputs.version }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.tag.outputs.version }}
             REVISION=${{ steps.meta.outputs.revision }}
             CREATED=${{ steps.meta.outputs.created }}
 
+      - name: Run the pushed image on each platform
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          for platform in linux/amd64 linux/arm64; do
+            found="$(docker run --rm --pull always --platform "$platform" "$IMAGE" --version)"
+            echo "${platform}: ${found}"
+            # A pre-release tag may be set on the version that it leads up to.
+            if [ "$found" != "heliosdb-proxy ${VERSION}" ] && [ "$found" != "heliosdb-proxy ${VERSION%%-*}" ]; then
+              echo "::error::The ${platform} image reports '${found}' instead of version ${VERSION}."
+              exit 1
+            fi
+            # The next platform is another image under the same digest.
+            docker image rm "$IMAGE" >/dev/null
+          done
+
+      - name: Move the floating tags
+        id: floating
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          tags=("${IMAGE}:${VERSION}")
+          if [[ "$RELEASE_TAG" != *-* ]]; then
+            # Packaging an older release again must not move these tags back.
+            published="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')"
+            newest() { # of the releases whose tag starts with $1
+              printf '%s\n' "$RELEASE_TAG" "$published" |
+                sed -nE '/^v[0-9]+\.[0-9]+\.[0-9]+$/p' | grep -F "$1" | sort -V | tail -n1
+            }
+            major_minor="${VERSION%.*}"
+            if [ "$(newest "v${major_minor}.")" = "$RELEASE_TAG" ]; then
+              tags+=("${IMAGE}:${major_minor}")
+            fi
+            if [ "$(newest v)" = "$RELEASE_TAG" ]; then
+              tags+=("${IMAGE}:latest")
+            fi
+          fi
+          for tag in "${tags[@]:1}"; do
+            docker buildx imagetools create -t "$tag" "${IMAGE}@${DIGEST}"
+          done
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${tags[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Mirror multi-arch tags to Docker Hub (optional)
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
-          TAGS: ${{ steps.meta.outputs.tags }}
+          TAGS: ${{ steps.floating.outputs.tags }}
           REGISTRY: ${{ env.REGISTRY }}
           IMAGE_NAME: ${{ env.IMAGE_NAME }}
         run: |
@@ -208,9 +259,10 @@ jobs:
             docker buildx imagetools create -t "$dst_tag" "$src_primary"
           done <<< "$TAGS"
 
+  # This job and the next one are the only ones that write :main and :sha-<commit>.
   docker-from-source-build:
     name: Build from source (${{ matrix.platform }})
-    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.tag == '') }}
+    if: ${{ github.ref == 'refs/heads/main' && !inputs.tag }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -238,7 +290,7 @@ jobs:
             echo "created=${created}"
             echo "labels<<EOF"
             echo "org.opencontainers.image.title=HeliosProxy"
-            echo "org.opencontainers.image.description=Apache-2.0 Rust PostgreSQL wire proxy: failover-safe Transaction Replay, 0-RTT RLS pooling, causal LSN reads, 1-hop 16,384-slot sharding, catalog-verified cache, WASM plugins, and HTTP/GraphQL/MCP gateways."
+            echo "org.opencontainers.image.description=Apache-2.0 Rust PostgreSQL wire proxy: failover-safe Transaction Replay, RLS-aware pooling, causal LSN reads, 1-hop 16,384-slot sharding, catalog-verified cache, WASM plugins, and HTTP/GraphQL/MCP gateways."
             echo "org.opencontainers.image.source=https://github.com/HeliosDatabase/HeliosDB-Proxy"
             echo "org.opencontainers.image.url=https://www.heliosdb.com/heliosproxy.html"
             echo "org.opencontainers.image.documentation=https://github.com/HeliosDatabase/HeliosDB-Proxy/tree/main/docs"
@@ -276,6 +328,20 @@ jobs:
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      # The next job gives the image its tags; one that does not start gets none.
+      - name: Run the pushed image
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          found="$(docker run --rm --pull always "$IMAGE" --version)"
+          echo "$found"
+          if [ "$found" != "heliosdb-proxy ${VERSION}" ]; then
+            echo "::error::The image reports '${found}' instead of version ${VERSION}."
+            exit 1
+          fi
 
       - name: Export image digest
         env:

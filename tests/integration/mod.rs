@@ -21,6 +21,8 @@ mod fixture;
 mod fleet_cluster_cli;
 #[cfg(feature = "postgres-topology")]
 mod ha_fault_drills;
+#[cfg(all(unix, feature = "observability"))]
+mod observability;
 mod shard_cli;
 mod sharding_e2e;
 mod top_cli;

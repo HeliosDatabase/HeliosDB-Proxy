@@ -1,5 +1,45 @@
 use super::*;
 
+/// Part of the error of a login the proxy cannot answer: the backend asks for
+/// a password and the session has none (pass-through authentication).
+pub(super) const NO_CREDENTIAL_MARKER: &str = "the proxy holds no credential";
+
+/// Part of the error of a login the backend answered with a refusal.
+pub(super) const LOGIN_REFUSED_MARKER: &str = "the backend refused this login";
+
+/// Part of the error of a login that the proxy cannot complete, although the
+/// backend answers: it asks for a method the proxy does not know, or the two
+/// do not agree on the password.
+pub(super) const LOGIN_EXCHANGE_MARKER: &str = "cannot authenticate to the backend";
+
+/// Whether the SQLSTATE `code` of a refused login is about the server: it is
+/// starting up or stopping (57P01 to 57P03), has run out of something (53), or
+/// is failing (58000, 58030, XX). Any other is about this one login: a wrong
+/// password, no `pg_hba.conf` entry, no such database, a startup option the
+/// server does not accept, a library or a login trigger of this role that
+/// fails.
+fn server_refuses_logins(code: &str) -> bool {
+    matches!(code, "" | "57P01" | "57P02" | "57P03" | "58000" | "58030")
+        || code.starts_with("53")
+        || code.starts_with("XX")
+}
+
+/// Part of the error of a login refused with 53300. The server has no room for
+/// another connection and goes on serving those it has.
+pub(super) const FULL_SERVER_MARKER: &str = "is at max_connections";
+
+/// Whether `err` is of a login that a working backend answered, with a refusal
+/// or with a request the proxy cannot satisfy.
+pub(super) fn login_was_answered(err: &str) -> bool {
+    [
+        LOGIN_REFUSED_MARKER,
+        NO_CREDENTIAL_MARKER,
+        LOGIN_EXCHANGE_MARKER,
+    ]
+    .iter()
+    .any(|marker| err.contains(marker))
+}
+
 /// How the proxy authenticates a freshly dialed backend connection.
 pub(crate) enum BackendLogin {
     /// Relay the client's own authentication exchange (`passthrough`).
@@ -20,20 +60,9 @@ pub(super) enum StartupAttemptError {
 pub(super) trait BackendIo:
     tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
 {
-    fn peer_socket_addr(&self) -> Option<SocketAddr>;
 }
 
-impl BackendIo for TcpStream {
-    fn peer_socket_addr(&self) -> Option<SocketAddr> {
-        self.peer_addr().ok()
-    }
-}
-
-impl BackendIo for crate::backend::Stream {
-    fn peer_socket_addr(&self) -> Option<SocketAddr> {
-        self.peer_addr().ok()
-    }
-}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> BackendIo for T {}
 
 impl ProxyServer {
     /// Read one startup-phase message (`Startup`, `SSLRequest` or
@@ -1135,12 +1164,7 @@ impl ProxyServer {
                 Self::note_backend_startup(state, node_addr, &post_auth);
                 Self::note_session_backend_startup(session, &post_auth);
                 if let Some(cancel_key) = Self::backend_cancel_key_data(&post_auth) {
-                    Self::register_cancel_key(
-                        state,
-                        cancel_key.clone(),
-                        node_addr,
-                        backend.peer_socket_addr(),
-                    );
+                    Self::register_cancel_key(state, cancel_key.clone(), session);
                     if session.cancel_key.set(cancel_key.clone()).is_ok() {
                         state.tenant_slots.session_key_relayed_v32(&cancel_key);
                     }
@@ -1300,132 +1324,6 @@ impl ProxyServer {
     // resolved once at startup into `ServerState::limits` (`ResolvedLimits`).
     // Defaults are byte-for-byte the prior constants; see that struct.
 
-    /// Record the backend that owns a BackendKeyData (pid, secret) key:
-    /// its node, and `peer`, the address of the connection that issued it
-    /// (see [`CancelTarget`]).
-    pub(super) fn register_cancel_key(
-        state: &Arc<ServerState>,
-        key: crate::protocol::CancelKeyData,
-        node_addr: &str,
-        peer: Option<SocketAddr>,
-    ) {
-        // FIFO-evict the oldest registrations when at capacity, rather than
-        // dropping all of them. Evict a small batch so we don't churn the lock
-        // on every insert once full.
-        {
-            let mut order = state.cancel_order.lock();
-            while state.cancel_map.len() >= state.limits.max_cancel_keys {
-                match order.pop_front() {
-                    Some(old) => {
-                        state.cancel_map.remove(&old);
-                    }
-                    None => {
-                        // Order queue empty but map full (shouldn't happen) —
-                        // fall back to a clear to stay bounded.
-                        state.cancel_map.clear();
-                        break;
-                    }
-                }
-            }
-            order.push_back(key.clone());
-        }
-        state.cancel_map.insert(
-            key,
-            CancelTarget {
-                node: node_addr.to_string(),
-                peer,
-            },
-        );
-    }
-
-    /// Forward a client CancelRequest to the backend that issued the
-    /// matching BackendKeyData.
-    pub(super) async fn forward_cancel_request(
-        state: &Arc<ServerState>,
-        key: &crate::protocol::CancelKeyData,
-    ) {
-        if state.tenant_slots.cancel_query_wait_v32(key) {
-            tracing::debug!(
-                target: "helios::tenant",
-                pid = key.pid,
-                "cancel request ended a tenant active-query wait"
-            );
-            // The statement never reached a backend.
-            return;
-        }
-        let Some(target) = state.cancel_map.get(key).map(|e| e.clone()) else {
-            tracing::debug!(pid = key.pid, "cancel request for unknown key; ignoring");
-            return;
-        };
-        let timeout = state.limits.backend_cancel_timeout;
-        match target.peer {
-            Some(peer) => Self::send_cancel_request_v32(peer, key, timeout).await,
-            None => Self::send_cancel_request_v32(target.node.as_str(), key, timeout).await,
-        };
-    }
-
-    /// Send a legacy 4-byte `CancelRequest` to `addr`.
-    #[allow(dead_code)]
-    pub(super) async fn send_cancel_request<A>(
-        addr: A,
-        pid: u32,
-        key: u32,
-        timeout: Duration,
-    ) -> bool
-    where
-        A: tokio::net::ToSocketAddrs + std::fmt::Display + Copy,
-    {
-        Self::send_cancel_request_v32(
-            addr,
-            &crate::protocol::CancelKeyData::from_legacy(pid, key),
-            timeout,
-        )
-        .await
-    }
-
-    /// Send a v3.0 or v3.2 `CancelRequest` to `addr` and wait for EOF.
-    pub(super) async fn send_cancel_request_v32<A>(
-        addr: A,
-        key: &crate::protocol::CancelKeyData,
-        timeout: Duration,
-    ) -> bool
-    where
-        A: tokio::net::ToSocketAddrs + std::fmt::Display + Copy,
-    {
-        let msg = key.encode_cancel_frame();
-        let mut written = false;
-        let sent = tokio::time::timeout(timeout, async {
-            let mut conn = TcpStream::connect(addr).await?;
-            let _ = conn.set_nodelay(true);
-            conn.write_all(&msg).await?;
-            written = true;
-            let _ = conn.shutdown().await;
-            let mut rest = [0u8; 64];
-            while conn.read(&mut rest).await? > 0 {}
-            Ok::<(), std::io::Error>(())
-        })
-        .await;
-        match sent {
-            Ok(Ok(())) => true,
-            Ok(Err(e)) if written => {
-                tracing::debug!(node = %addr, error = %e, "CancelRequest sent; the backend reset its connection");
-                true
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(node = %addr, error = %e, "could not send a CancelRequest");
-                false
-            }
-            Err(_) if written => {
-                tracing::debug!(node = %addr, "CancelRequest sent; the backend did not close its connection in time");
-                true
-            }
-            Err(_) => {
-                tracing::warn!(node = %addr, ?timeout, "could not send a CancelRequest in time");
-                false
-            }
-        }
-    }
-
     /// Proxy authentication messages between client and backend.
     #[allow(dead_code)]
     pub(super) async fn proxy_authentication<B: BackendIo>(
@@ -1475,7 +1373,6 @@ impl ProxyServer {
             .policy
             .forward_hdb_params
             .load(Ordering::Relaxed);
-        let peer = backend_stream.peer_socket_addr();
 
         loop {
             tokio::select! {
@@ -1525,8 +1422,7 @@ impl ProxyServer {
                                 && code == SQLSTATE_TOO_MANY_CONNECTIONS
                             {
                                 return Err(StartupAttemptError::Fatal(ProxyError::PoolExhausted(format!(
-                                    "backend {} is at max_connections ({}): {}",
-                                    node_addr, code, message
+                                    "backend {node_addr} {FULL_SERVER_MARKER} ({code}): {message}"
                                 ))));
                             }
                             if allow_v30_fallback
@@ -1564,12 +1460,7 @@ impl ProxyServer {
                                 if let Some(cancel_key) =
                                     crate::protocol::CancelKeyData::parse_backend_key_data(&frame[5..])
                                 {
-                                    Self::register_cancel_key(
-                                        state,
-                                        cancel_key.clone(),
-                                        node_addr,
-                                        peer,
-                                    );
+                                    Self::register_cancel_key(state, cancel_key.clone(), session);
                                     if session.cancel_key.set(cancel_key.clone()).is_ok() {
                                         state.tenant_slots.session_key_relayed_v32(&cancel_key);
                                     }
@@ -1633,7 +1524,9 @@ impl ProxyServer {
     /// `credential` when it has any: SCRAM-SHA-256 (the RFC-5802 client in
     /// `backend::auth`), MD5 and cleartext password. Without a credential
     /// only a non-challenging (trust) backend can be completed — a challenge
-    /// then fails fast with `ProxyError::Auth` instead of timing out.
+    /// then fails fast with `ProxyError::Auth` instead of timing out. A server
+    /// that does not answer in time, or answers that it cannot take logins now
+    /// (57P03 while it starts), fails with `ProxyError::Connection`.
     ///
     /// Returns the post-authentication frames the backend sent (ParameterStatus,
     /// BackendKeyData, ReadyForQuery — every frame except the `R` auth
@@ -1668,7 +1561,7 @@ impl ProxyServer {
 
         loop {
             if start.elapsed() > timeout {
-                return Err(StartupAttemptError::Fatal(ProxyError::Auth(
+                return Err(StartupAttemptError::Fatal(ProxyError::Connection(
                     "Backend authentication timeout".to_string(),
                 )));
             }
@@ -1677,7 +1570,7 @@ impl ProxyServer {
             let n = tokio::time::timeout(Duration::from_secs(5), backend.read_buf(&mut buffer))
                 .await
                 .map_err(|_| {
-                    StartupAttemptError::Fatal(ProxyError::Auth(
+                    StartupAttemptError::Fatal(ProxyError::Connection(
                         "Read timeout during backend auth".to_string(),
                     ))
                 })?
@@ -1724,7 +1617,7 @@ impl ProxyServer {
                             .unwrap_or_else(|| "authentication failed".to_string());
                         if code == SQLSTATE_TOO_MANY_CONNECTIONS {
                             return Err(StartupAttemptError::Fatal(ProxyError::PoolExhausted(
-                                format!("backend is at max_connections ({}): {}", code, err),
+                                format!("backend {FULL_SERVER_MARKER} ({code}): {err}"),
                             )));
                         }
                         if allow_v30_fallback && code == "0A000" {
@@ -1733,7 +1626,11 @@ impl ProxyServer {
                                 code, err
                             )));
                         }
-                        return Err(StartupAttemptError::Fatal(ProxyError::Auth(err)));
+                        return Err(StartupAttemptError::Fatal(if server_refuses_logins(code) {
+                            ProxyError::Connection(format!("{err} ({code})"))
+                        } else {
+                            ProxyError::Auth(format!("{LOGIN_REFUSED_MARKER} ({code}): {err}"))
+                        }));
                     }
                     b'R' if frame.len() >= 9 => {
                         let kind = u32::from_be_bytes([frame[5], frame[6], frame[7], frame[8]]);
@@ -1744,7 +1641,7 @@ impl ProxyServer {
                                 let Some(password) = credential else {
                                     return Err(StartupAttemptError::Fatal(ProxyError::Auth(
                                         format!(
-                                            "backend requires authentication (type {}) for user '{}' but the proxy holds no credential: pass-through auth cannot open a fresh backend connection — configure [auth] mode = \"scram\" with a plaintext auth_file entry, or a trust backend",
+                                            "backend requires authentication (type {}) for user '{}' but {NO_CREDENTIAL_MARKER}: pass-through auth cannot open a fresh backend connection — configure [auth] mode = \"scram\" with a plaintext auth_file entry, or a trust backend",
                                             kind, user
                                         ),
                                     )));
@@ -1773,10 +1670,10 @@ impl ProxyServer {
                                             body.split(|&b| b == 0).any(|m| m == b"SCRAM-SHA-256");
                                         if !offered {
                                             return Err(StartupAttemptError::Fatal(
-                                                ProxyError::Auth(
-                                                    "backend offers no SCRAM-SHA-256 SASL mechanism"
-                                                        .to_string(),
-                                                ),
+                                                ProxyError::Auth(format!(
+                                                    "{LOGIN_EXCHANGE_MARKER}: it offers no \
+                                                     SCRAM-SHA-256 SASL mechanism"
+                                                )),
                                             ));
                                         }
                                         let (client, first) =
@@ -1799,7 +1696,9 @@ impl ProxyServer {
                                                 .client_final(body, password)
                                                 .map_err(|e| {
                                                     StartupAttemptError::Fatal(ProxyError::Auth(
-                                                        format!("SCRAM: {}", e),
+                                                        format!(
+                                                            "{LOGIN_EXCHANGE_MARKER}: SCRAM: {e}"
+                                                        ),
                                                     ))
                                                 })?
                                                 .0,
@@ -1815,8 +1714,7 @@ impl ProxyServer {
                                         };
                                         client.verify_server(body).map_err(|e| {
                                             StartupAttemptError::Fatal(ProxyError::Auth(format!(
-                                                "SCRAM: {}",
-                                                e
+                                                "{LOGIN_EXCHANGE_MARKER}: SCRAM: {e}"
                                             )))
                                         })?;
                                         None
@@ -1825,8 +1723,8 @@ impl ProxyServer {
                             }
                             other => {
                                 return Err(StartupAttemptError::Fatal(ProxyError::Auth(format!(
-                                    "unsupported backend authentication method {}",
-                                    other
+                                    "{LOGIN_EXCHANGE_MARKER}: it asks for the unsupported \
+                                     authentication method {other}"
                                 ))));
                             }
                         };

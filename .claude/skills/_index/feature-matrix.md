@@ -52,26 +52,32 @@ branch sandbox tools), `heliosdb-proxy check`, and Prometheus metrics
 | `schema-routing` | `[schema_routing]` background catalog discovery, node `tags`, `route=vector`, `/api/schema_routing*` |
 | `anomaly-detection` | `heliosproxy-anomaly` (`[anomaly]`, `GET /anomalies`) |
 | `edge-proxy` | `heliosproxy-edge` (`[edge]`, `/api/edge*`) |
+| `distribcache` | `[cache] peer_mesh_enabled = true` (L2 entries shared between proxies, without authentication or encryption) |
+| `heliosdb-topology` | `[topology] provider = "heliosdb"` |
+| `oads` | `[oads]` Open Agent Data Standards hooks |
+| `observability` | `[observability]` OpenTelemetry traces of HTTP `/sql`, GraphQL and MCP requests, exported to `otlp_endpoint` (`heliosproxy-health`) |
 
-Note: `ha-tr` and `observability` are retained as compatibility no-ops
-for downstream Cargo manifests (Transaction Replay and `/metrics/prometheus`
-are always compiled in). `distribcache` (`[cache] peer_mesh_enabled = true`)
-and `heliosdb-topology` (`[topology] provider = "heliosdb"`) are wired into
-the daemon alongside the core `[sharding]` and `[fleet]` subsystems.
+Note: `ha-tr` is retained as a compatibility no-op for downstream Cargo
+manifests: Transaction Replay is always compiled in. `/metrics` and
+`/metrics/prometheus` are always compiled in too, and their latency
+histograms do not depend on `observability`. `[runtime]`, `[sharding]` and
+`[fleet]` need no feature.
 
 ## All daemon features at once
 
 ```bash
-cargo install heliosdb-proxy --locked --features all-features,postgres-topology
+cargo install heliosdb-proxy --locked --features all-features,postgres-topology,oads,observability
 ```
 
-`all-features` enables: `pool-modes`, `ha-tr`, `query-cache`,
+`all-features` enables: `pool-modes`, `ha-tr`, `heliosdb-topology`, `query-cache`,
 `routing-hints`, `lag-routing`, `rate-limiting`, `circuit-breaker`,
 `query-analytics`, `multi-tenancy`, `auth-proxy`, `ldap-auth`,
 `query-rewriting`, `wasm-plugins`, `graphql-gateway`, `schema-routing`,
-`distribcache`, `anomaly-detection`, `edge-proxy`. Add
-`postgres-topology` for PostgreSQL / Patroni primary tracking and
-`[auto_promote]` (the release binaries and container images include both).
+`distribcache`, `anomaly-detection`, `edge-proxy`. Three features are
+not part of it: `postgres-topology` (PostgreSQL / Patroni primary tracking
+and `[auto_promote]`), `oads` and `observability`. The release binaries and
+container images include all of them since 3.5.0; those of 3.4.0 and before
+have neither `oads` nor `observability`.
 
 ## How to check at runtime or offline
 
@@ -81,7 +87,7 @@ curl -s http://127.0.0.1:9090/capabilities | jq .
 
 # Daemon version
 curl -s http://127.0.0.1:9090/version | jq .
-# {"version": "3.2.0", "build_time": "3.2.0"}
+# {"version": "3.5.0", "build_time": "3.5.0"}
 
 # Offline pre-flight check before starting or sending SIGHUP
 heliosdb-proxy check -c proxy.toml --strict

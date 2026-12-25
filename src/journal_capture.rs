@@ -23,6 +23,11 @@
 //! when the tag that closed it was `COMMIT`. A `COMMIT` issued in an aborted
 //! transaction returns `ROLLBACK` and is treated as one.
 //!
+//! A multi-statement string is journaled as one entry, unless its statements
+//! can have different fates (it holds a savepoint command or a `ROLLBACK`, or
+//! goes on after a `COMMIT`). Such a string is journaled statement by
+//! statement, each with its own completion.
+//!
 //! What is captured is the set of statements that changed data: DML, DDL and
 //! the control statements needed to reproduce savepoint structure. Reads are
 //! not journaled (a read with side effects — `nextval`, `set_config`, a
@@ -35,12 +40,14 @@
 //! The state machine is pure (no I/O, no async) so every transition is unit
 //! tested; [`apply_ops`] applies the resulting operations to the journal.
 
-use crate::protocol::contains_ci;
+use crate::protocol::{contains_ci, skip_leading_comments};
+use crate::tenant_slots::TenantJournalBudget;
 use crate::transaction_journal::{
     next_auto_commit_tx_id, JournalValue, NewEntry, SourceIdentity, StatementOutcome,
     TransactionJournal, TransactionJournalEntry, WireProtocol,
 };
 use crate::NodeId;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -135,15 +142,82 @@ pub(crate) fn first_word_not_ascii(s: &str) -> bool {
         .is_some_and(|c| !c.is_ascii() && !c.is_whitespace())
 }
 
-/// Savepoint name: the next identifier, optionally quoted, after `rest`.
-fn savepoint_name(rest: &str) -> String {
-    let rest = rest.trim_start();
-    if let Some(q) = rest.strip_prefix('"') {
-        let end = q.find('"').unwrap_or(q.len());
-        return q[..end].to_string();
+/// The savepoint name `s` consists of, as PostgreSQL stores an identifier:
+/// in lower case unless it is quoted, and at most 63 bytes long. Empty when
+/// it is spelled in a way that is not read here (`U&"..."`).
+fn savepoint_name(s: &str) -> String {
+    const MAX_BYTES: usize = 63;
+    let s = skip_leading_comments(s);
+    let mut name = String::new();
+    let rest = if let Some(mut quoted) = s.strip_prefix('"') {
+        loop {
+            let Some((part, rest)) = quoted.split_once('"') else {
+                return String::new();
+            };
+            name.push_str(part);
+            // Two quotes stand for one inside the name.
+            let Some(more) = rest.strip_prefix('"') else {
+                break rest;
+            };
+            name.push('"');
+            quoted = more;
+        }
+    } else {
+        let end = s
+            .bytes()
+            .position(|b| !crate::replay_sql::ident_cont(b))
+            .unwrap_or(s.len());
+        name.push_str(&s[..end]);
+        name.make_ascii_lowercase();
+        &s[end..]
+    };
+    if !skip_leading_comments(rest).is_empty() {
+        return String::new();
     }
-    let (w, _) = first_word(rest);
-    w.to_string()
+    let mut end = name.len().min(MAX_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name.truncate(end);
+    name
+}
+
+/// The name in `[SAVEPOINT] name`. The keyword is a valid name itself.
+fn named_savepoint(s: &str) -> String {
+    let (word, rest) = next_word(s);
+    let is_keyword = word_eq(word, "SAVEPOINT")
+        && !rest
+            .bytes()
+            .next()
+            .is_some_and(crate::replay_sql::ident_cont)
+        && !skip_leading_comments(rest).is_empty();
+    savepoint_name(if is_keyword { rest } else { s })
+}
+
+/// `COMMIT` / `END`, given what follows the verb.
+fn commit_control(rest: &str) -> Control {
+    if word_eq(next_word(rest).0, "PREPARED") {
+        Control::Passive
+    } else {
+        Control::Commit
+    }
+}
+
+/// `ROLLBACK` / `ABORT`, given what follows the verb: `PREPARED 'gid'` or
+/// `[WORK|TRANSACTION] [TO [SAVEPOINT] name]`.
+fn rollback_control(rest: &str) -> Control {
+    let (mut word, mut rest) = next_word(rest);
+    if word_eq(word, "PREPARED") {
+        return Control::Passive;
+    }
+    if word_eq(word, "WORK") || word_eq(word, "TRANSACTION") {
+        (word, rest) = next_word(rest);
+    }
+    if word_eq(word, "TO") {
+        Control::RollbackTo(named_savepoint(rest))
+    } else {
+        Control::Rollback
+    }
 }
 
 /// `sql` past its leading whitespace and comments, a Unicode space (U+00A0,
@@ -151,14 +225,19 @@ fn savepoint_name(rest: &str) -> String {
 /// whitespace and run the statement after it (`\u{a0}UPDATE kv …` writes
 /// `kv` there), while PostgreSQL fails such a statement.
 fn statement_body(sql: &str) -> &str {
-    let mut s = crate::protocol::skip_leading_comments(sql);
+    let mut s = skip_leading_comments(sql);
     loop {
         let rest = s.trim_start_matches(char::is_whitespace);
         if rest.len() == s.len() {
             return s;
         }
-        s = crate::protocol::skip_leading_comments(rest);
+        s = skip_leading_comments(rest);
     }
+}
+
+/// The next SQL word of `s`, past spaces and comments, and the remainder.
+fn next_word(s: &str) -> (&str, &str) {
+    first_word(statement_body(s))
 }
 
 /// Classify one statement (no interior `;`).
@@ -205,85 +284,22 @@ fn classify_single(sql: &str) -> StmtKind {
         return StmtKind::Read;
     }
     let (w, rest) = first_word(s);
-    let (w2, rest2) = first_word(rest.trim_start());
     let first_upper = w.as_bytes().first().map(|b| b & !0x20).unwrap_or(0);
     match first_upper {
         b'B' if word_eq(w, "BEGIN") => return StmtKind::Control(Control::Begin),
         b'S' if word_eq(w, "START") => return StmtKind::Control(Control::Begin),
-        b'C' if word_eq(w, "COMMIT") => {
-            return if word_eq(w2, "PREPARED") {
-                StmtKind::Control(Control::Passive)
-            } else {
-                StmtKind::Control(Control::Commit)
-            };
-        }
-        b'E' if word_eq(w, "END") => {
-            return if word_eq(w2, "PREPARED") {
-                StmtKind::Control(Control::Passive)
-            } else {
-                StmtKind::Control(Control::Commit)
-            };
-        }
-        b'R' if word_eq(w, "ROLLBACK") => {
-            if word_eq(w2, "PREPARED") {
-                return StmtKind::Control(Control::Passive);
-            }
-            // ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] name
-            let mut w2 = w2;
-            let mut rest2 = rest2;
-            if word_eq(w2, "WORK") || word_eq(w2, "TRANSACTION") {
-                let (a, b) = first_word(rest2.trim_start());
-                w2 = a;
-                rest2 = b;
-            }
-            if word_eq(w2, "TO") {
-                let after = rest2.trim_start();
-                let (w3, rest3) = first_word(after);
-                let name = if word_eq(w3, "SAVEPOINT") {
-                    savepoint_name(rest3)
-                } else {
-                    savepoint_name(after)
-                };
-                return StmtKind::Control(Control::RollbackTo(name));
-            }
-            return StmtKind::Control(Control::Rollback);
-        }
-        b'A' if word_eq(w, "ABORT") => {
-            if word_eq(w2, "PREPARED") {
-                return StmtKind::Control(Control::Passive);
-            }
-            let mut w2 = w2;
-            let mut rest2 = rest2;
-            if word_eq(w2, "WORK") || word_eq(w2, "TRANSACTION") {
-                let (a, b) = first_word(rest2.trim_start());
-                w2 = a;
-                rest2 = b;
-            }
-            if word_eq(w2, "TO") {
-                let after = rest2.trim_start();
-                let (w3, rest3) = first_word(after);
-                let name = if word_eq(w3, "SAVEPOINT") {
-                    savepoint_name(rest3)
-                } else {
-                    savepoint_name(after)
-                };
-                return StmtKind::Control(Control::RollbackTo(name));
-            }
-            return StmtKind::Control(Control::Rollback);
-        }
+        b'C' if word_eq(w, "COMMIT") => return StmtKind::Control(commit_control(rest)),
+        b'E' if word_eq(w, "END") => return StmtKind::Control(commit_control(rest)),
+        b'R' if word_eq(w, "ROLLBACK") => return StmtKind::Control(rollback_control(rest)),
+        b'A' if word_eq(w, "ABORT") => return StmtKind::Control(rollback_control(rest)),
         b'S' if word_eq(w, "SAVEPOINT") => {
             return StmtKind::Control(Control::Savepoint(savepoint_name(rest)));
         }
         b'R' if word_eq(w, "RELEASE") => {
-            let name = if word_eq(w2, "SAVEPOINT") {
-                savepoint_name(rest2)
-            } else {
-                savepoint_name(rest)
-            };
-            return StmtKind::Control(Control::Release(name));
+            return StmtKind::Control(Control::Release(named_savepoint(rest)));
         }
         b'P' if word_eq(w, "PREPARE") => {
-            return if word_eq(w2, "TRANSACTION") {
+            return if word_eq(next_word(rest).0, "TRANSACTION") {
                 StmtKind::Control(Control::PrepareTransaction)
             } else {
                 // PREPARE name AS ... defines a session-scoped statement; the
@@ -372,11 +388,7 @@ fn read_unless_it_calls(sql: &str) -> StmtKind {
     }
 }
 
-/// Split a simple-query string into statements on `;` outside quotes,
-/// dollar-quoted strings and comments (a `--` comment ends at `\n` or `\r`,
-/// as PostgreSQL ends it; HeliosDB-Nano runs on to `\n`, so this splits at
-/// least where either does). Returns the string itself when it holds a
-/// single statement.
+/// Call `on_part` with each statement of `sql` ([`split_statements`]).
 fn for_each_statement<'a>(sql: &'a str, mut on_part: impl FnMut(&'a str)) {
     let b = sql.as_bytes();
     let mut emitted = false;
@@ -472,6 +484,11 @@ fn for_each_statement<'a>(sql: &'a str, mut on_part: impl FnMut(&'a str)) {
     }
 }
 
+/// Split a simple-query string into statements on `;` outside quotes,
+/// dollar-quoted strings and comments (a `--` comment ends at `\n` or `\r`,
+/// as PostgreSQL ends it; HeliosDB-Nano runs on to `\n`, so this splits at
+/// least where either does). Returns the string itself when it holds a
+/// single statement.
 pub fn split_statements(sql: &str) -> Vec<&str> {
     let mut out = Vec::new();
     for_each_statement(sql, |piece| out.push(piece));
@@ -480,20 +497,58 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
 
 /// Classify a statement string. A multi-statement string classifies as the
 /// strongest of its parts (`Copy` > `Opaque` > `Write` > `Read`); control
-/// statements inside a multi-statement string are not modelled individually —
-/// the backend's `ReadyForQuery` status and closing tag decide the
-/// transaction transition instead, and the string is journaled whole.
+/// statements inside it do not show in its kind.
 pub fn classify(sql: &str) -> (StmtKind, bool) {
+    let (kind, multi, _) = classify_string(sql);
+    (kind, multi)
+}
+
+/// The transaction control inside a multi-statement string.
+#[derive(Debug, Clone, Copy, Default)]
+struct StringControl {
+    /// It sets, releases or rolls back to a savepoint.
+    savepoint: bool,
+    /// It ends the transaction it runs in.
+    ends: bool,
+    /// Some of its statements may commit and others not, or not together:
+    /// one entry cannot stand for all of them. Otherwise the backend's
+    /// `ReadyForQuery` status and closing tag tell what became of the string.
+    split: bool,
+}
+
+/// [`classify`], and the transaction control of a multi-statement string.
+fn classify_string(sql: &str) -> (StmtKind, bool, StringControl) {
     // Fast path: when there is no `;` byte, there is guaranteed to be a single
     // statement, so avoid walking the statement splitter entirely.
     if memchr::memchr(b';', sql.as_bytes()).is_none() {
-        return (classify_single(sql.trim()), false);
+        return (classify_single(sql.trim()), false, StringControl::default());
     }
     let mut count = 0usize;
     let mut kind = StmtKind::Read;
+    let mut control = StringControl::default();
+    let mut committed = false;
     for_each_statement(sql, |p| {
         count += 1;
         let k = classify_single(p);
+        // What follows a COMMIT is in another transaction.
+        control.split |= committed;
+        if let StmtKind::Control(c) = &k {
+            match c {
+                Control::Savepoint(_) | Control::Release(_) | Control::RollbackTo(_) => {
+                    control.savepoint = true;
+                    control.split = true;
+                }
+                Control::Rollback | Control::PrepareTransaction => {
+                    control.ends = true;
+                    control.split = true;
+                }
+                Control::Commit => {
+                    control.ends = true;
+                    committed = true;
+                }
+                Control::Begin | Control::Passive => {}
+            }
+        }
         if count == 1 {
             kind = k;
         } else {
@@ -507,15 +562,15 @@ pub fn classify(sql: &str) -> (StmtKind, bool) {
         }
     });
     if count <= 1 {
-        return (kind, false);
+        return (kind, false, StringControl::default());
     }
     // A multi-statement string that is only control (e.g. "BEGIN; COMMIT")
-    // is handled by the status reconciliation, not per control.
+    // changes no data.
     let kind = match kind {
         StmtKind::Control(_) => StmtKind::Read,
         k => k,
     };
-    (kind, true)
+    (kind, true, control)
 }
 
 /// One `CommandComplete`-class completion the backend produced.
@@ -527,6 +582,12 @@ pub enum Completion {
     Suspended,
     /// `EmptyQueryResponse`.
     Empty,
+}
+
+impl Completion {
+    fn is_tag(&self, tag: &str) -> bool {
+        matches!(self, Completion::Tag(t) if t.eq_ignore_ascii_case(tag))
+    }
 }
 
 /// What the relay observed for one request/response cycle.
@@ -563,6 +624,8 @@ impl ResponseOutcome {
 struct Prepared {
     /// Statement text; `None` for a read (never journaled, so never copied).
     sql: Option<Arc<str>>,
+    /// Why the text of a journaled statement was not kept (`sql` is empty).
+    unkept: Option<&'static str>,
     kind: StmtKind,
     multi: bool,
     param_types: Vec<u32>,
@@ -588,11 +651,13 @@ struct Pending {
     params: Vec<JournalValue>,
     param_types: Vec<u32>,
     protocol: WireProtocol,
-    /// Index among the `Execute`s of the batch (simple protocol: 0).
+    /// A string to journal statement by statement ([`StringControl::split`]).
+    by_statement: bool,
+    /// How many `Execute`s of the cycle precede it, each with a completion.
     exec_index: usize,
     started: Instant,
-    /// The statement exceeded `max_statement_bytes`; its text was not kept.
-    oversize: bool,
+    /// Why its text was not kept (`sql` is empty).
+    unkept: Option<&'static str>,
 }
 
 #[derive(Debug)]
@@ -600,6 +665,58 @@ struct OpenTx {
     tx_id: Uuid,
     aborted: bool,
 }
+
+/// A savepoint of the open transaction that has not been released.
+#[derive(Debug)]
+struct LiveSavepoint {
+    name: String,
+    /// How many older live savepoints have the same name.
+    older: usize,
+}
+
+impl LiveSavepoint {
+    /// Its name in the journal, which no other live savepoint has. The
+    /// journal keeps released savepoints and rolls back to the newest of a
+    /// name; with SQL's names that could be a released one that hid this one.
+    fn label(&self) -> String {
+        match self.older {
+            0 => self.name.clone(),
+            n => format!("{}\0{n}", self.name),
+        }
+    }
+}
+
+/// What ran outside `BEGIN` ... `COMMIT` since the last commit: statements
+/// sent together, which commit or roll back together.
+#[derive(Debug, Default)]
+struct ImplicitBlock {
+    entries: Vec<NewEntry>,
+    /// Why `entries` are not all that it wrote.
+    incomplete: Option<String>,
+}
+
+impl ImplicitBlock {
+    /// The block committed: record it, unless it wrote nothing.
+    fn commit(&mut self, tag: &str, ops: &mut Vec<JournalOp>) {
+        let block = std::mem::take(self);
+        if !block.entries.is_empty() || block.incomplete.is_some() {
+            ops.push(JournalOp::AutoCommit {
+                entries: block.entries,
+                tag: tag.to_string(),
+                incomplete: block.incomplete,
+            });
+        }
+    }
+
+    fn mark_incomplete(&mut self, reason: &str) {
+        self.incomplete.get_or_insert_with(|| reason.to_string());
+    }
+}
+
+const UNMATCHED_STRING_REASON: &str =
+    "the results of a multi-statement string with transaction control do not match its statements";
+const STRING_SETTING_REASON: &str =
+    "a multi-statement string with transaction control changed a setting before it wrote";
 
 /// Journal operation produced by [`SessionCapture::observe`].
 #[derive(Debug, Clone, PartialEq)]
@@ -635,6 +752,8 @@ pub enum JournalOp {
 pub struct SessionCapture {
     prev_status: u8,
     open: Option<OpenTx>,
+    /// Live savepoints of `open`, oldest first.
+    savepoints: Vec<LiveSavepoint>,
     prepared: HashMap<String, Arc<Prepared>>,
     unnamed: Option<Arc<Prepared>>,
     portals: HashMap<String, Portal>,
@@ -658,13 +777,10 @@ impl Default for SessionCapture {
 }
 
 impl NewEntry {
-    fn from_pending(p: &Pending, outcome: StatementOutcome) -> Self {
+    /// `statement`: what `p` sent, or one statement of it.
+    fn from_pending(p: &Pending, statement: &str, outcome: StatementOutcome) -> Self {
         NewEntry {
-            statement: if p.oversize {
-                String::new()
-            } else {
-                p.sql.to_string()
-            },
+            statement: statement.to_string(),
             parameters: p.params.clone(),
             param_types: p.param_types.clone(),
             result_checksum: None,
@@ -689,6 +805,7 @@ impl SessionCapture {
         Self {
             prev_status: b'I',
             open: None,
+            savepoints: Vec::new(),
             prepared: HashMap::new(),
             unnamed: None,
             portals: HashMap::new(),
@@ -721,43 +838,83 @@ impl SessionCapture {
         self.execs = 0;
     }
 
+    /// The text to keep of a journaled statement, or why it is not kept.
+    fn keep(&self, sql: &str, readable: bool) -> (Arc<str>, Option<&'static str>) {
+        let unkept = if !readable {
+            "statement text is not UTF-8"
+        } else if sql.len() > self.max_statement_bytes {
+            "statement text exceeds journal.max_statement_bytes"
+        } else {
+            return (Arc::from(sql), None);
+        };
+        (Arc::from(""), Some(unkept))
+    }
+
     /// Register a simple-query string. Returns `true` when its outcome must
     /// be observed (it is a write, a COPY, an EXECUTE or transaction control).
     pub fn register_simple(&mut self, sql: &str) -> bool {
-        let (kind, multi) = classify(sql);
+        self.register_string(sql, true)
+    }
+
+    /// [`Self::register_simple`] for a string that may not be UTF-8 (the
+    /// client uses another encoding). Its keywords still tell what it does,
+    /// but its text is not kept, so its transaction is incomplete.
+    pub(crate) fn register_simple_bytes(&mut self, sql: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(sql);
+        self.register_string(&text, matches!(text, Cow::Borrowed(_)))
+    }
+
+    fn register_string(&mut self, sql: &str, readable: bool) -> bool {
+        let (kind, multi, control) = classify_string(sql);
         if kind == StmtKind::Read {
-            return false;
+            // Reads and control only: it matters if it changes the savepoints
+            // or ends a transaction that may have written.
+            let in_transaction = self.open.is_some() || !self.pending.is_empty();
+            let matters = control.savepoint || (control.ends && in_transaction);
+            if !matters {
+                return false;
+            }
         }
-        let oversize = sql.len() > self.max_statement_bytes;
+        let (sql, unkept) = self.keep(sql, readable);
         self.pending.push(Pending {
-            sql: if oversize {
-                Arc::from("")
-            } else {
-                Arc::from(sql)
-            },
+            sql,
             kind,
             multi,
             params: Vec::new(),
             param_types: Vec::new(),
             protocol: WireProtocol::Simple,
-            exec_index: 0,
+            by_statement: control.split,
+            exec_index: self.execs,
             started: Instant::now(),
-            oversize,
+            unkept,
         });
         true
     }
 
     /// Register a `Parse` (`name`, statement text, declared parameter OIDs).
     pub fn note_parse(&mut self, name: &str, sql: &str, param_types: Vec<u32>) {
+        self.define(name, sql, true, param_types);
+    }
+
+    /// [`Self::note_parse`] for a text that may not be UTF-8, as
+    /// [`Self::register_simple_bytes`].
+    pub(crate) fn note_parse_bytes(&mut self, name: &str, sql: &[u8], param_types: Vec<u32>) {
+        let text = String::from_utf8_lossy(sql);
+        let readable = matches!(text, Cow::Borrowed(_));
+        self.define(name, &text, readable, param_types);
+    }
+
+    fn define(&mut self, name: &str, sql: &str, readable: bool, param_types: Vec<u32>) {
         let (kind, multi) = classify(sql);
+        let (sql, unkept) = if kind == StmtKind::Read {
+            (None, None)
+        } else {
+            let (sql, unkept) = self.keep(sql, readable);
+            (Some(sql), unkept)
+        };
         let prepared = Arc::new(Prepared {
-            sql: if kind == StmtKind::Read {
-                None
-            } else if sql.len() > self.max_statement_bytes {
-                Some(Arc::from(""))
-            } else {
-                Some(Arc::from(sql))
-            },
+            sql,
+            unkept,
             kind,
             multi,
             param_types,
@@ -814,7 +971,6 @@ impl SessionCapture {
         p.executed = true;
         let prepared = p.prepared.clone();
         let sql = prepared.sql.clone().unwrap_or_else(|| Arc::from(""));
-        let oversize = prepared.sql.as_deref() == Some("") && prepared.kind.is_journaled();
         self.pending.push(Pending {
             sql,
             kind: prepared.kind.clone(),
@@ -822,9 +978,10 @@ impl SessionCapture {
             params: std::mem::take(&mut p.params),
             param_types: prepared.param_types.clone(),
             protocol: WireProtocol::Extended,
+            by_statement: false,
             exec_index,
             started: Instant::now(),
-            oversize,
+            unkept: prepared.unkept,
         });
         true
     }
@@ -986,11 +1143,14 @@ impl SessionCapture {
         }
         let pending = std::mem::take(&mut self.pending);
         self.execs = 0;
-        let mut implicit: Vec<NewEntry> = Vec::new();
-        let mut implicit_incomplete: Option<String> = None;
+        let mut block = ImplicitBlock::default();
 
-        for p in &pending {
-            match Self::resolve(p, outcome) {
+        for p in pending {
+            if p.by_statement {
+                self.observe_string(&p, outcome, &mut block, &mut ops);
+                continue;
+            }
+            match Self::resolve(&p, outcome) {
                 Resolved::Unresolved => {}
                 Resolved::Failed(code, msg) => {
                     if let Some(o) = self.open.as_mut() {
@@ -1012,64 +1172,22 @@ impl SessionCapture {
                         }
                     }
                 }
-                Resolved::Ok(tag) => match &p.kind {
+                Resolved::Ok(tag) => match p.kind {
                     StmtKind::Read => {}
-                    StmtKind::Control(c) => {
-                        if prefix
-                            && (tag.eq_ignore_ascii_case("ROLLBACK")
-                                || matches!(c, Control::PrepareTransaction))
-                        {
-                            // A preceding implicit transaction was rolled
-                            // back or prepared, not committed by this boundary.
-                            implicit.clear();
-                            implicit_incomplete = None;
-                        }
-                        let opening = matches!(c, Control::Begin) && self.open.is_none();
-                        self.apply_control(c, &tag, &mut ops, &mut implicit);
-                        if opening {
-                            // BEGIN moves prior implicit entries into the
-                            // new journal. Their existing incomplete reason
-                            // belongs to that journal as well (also at RFQ).
-                            if let Some(reason) = implicit_incomplete.take() {
-                                if let Some(open) = self.open.as_ref() {
-                                    ops.push(JournalOp::Incomplete {
-                                        tx_id: open.tx_id,
-                                        reason,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    StmtKind::Control(c) => self.apply_control(c, &tag, &mut block, &mut ops),
                     StmtKind::Write | StmtKind::Copy | StmtKind::Opaque => {
                         let suspended = matches!(
                             outcome.completions.get(p.exec_index),
                             Some(Completion::Suspended)
                         );
-                        let entry = NewEntry::from_pending(p, StatementOutcome::Succeeded { tag });
+                        let entry =
+                            NewEntry::from_pending(&p, &p.sql, StatementOutcome::Succeeded { tag });
                         let reason = if prefix && suspended {
-                            Some("mutation portal suspended before explicit commit; full statement effects unproven".to_string())
-                        } else if p.oversize {
-                            Some("statement text exceeds journal.max_statement_bytes".to_string())
+                            Some("mutation portal suspended before explicit commit; full statement effects unproven")
                         } else {
-                            p.kind.incomplete_reason().map(str::to_string)
+                            p.unkept.or(p.kind.incomplete_reason())
                         };
-                        if let Some(o) = self.open.as_ref() {
-                            ops.push(JournalOp::Log {
-                                tx_id: o.tx_id,
-                                entry,
-                            });
-                            if let Some(r) = reason {
-                                ops.push(JournalOp::Incomplete {
-                                    tx_id: o.tx_id,
-                                    reason: r,
-                                });
-                            }
-                        } else {
-                            implicit.push(entry);
-                            if implicit_incomplete.is_none() {
-                                implicit_incomplete = reason;
-                            }
-                        }
+                        self.log(entry, reason, &mut block, &mut ops);
                     }
                 },
             }
@@ -1079,7 +1197,8 @@ impl SessionCapture {
         match outcome.status {
             b'I' => {
                 if let Some(o) = self.open.take() {
-                    let committed = outcome.error.is_none()
+                    let committed = !o.aborted
+                        && outcome.error.is_none()
                         && outcome
                             .last_tag()
                             .map(|t| t.eq_ignore_ascii_case("COMMIT"))
@@ -1093,117 +1212,228 @@ impl SessionCapture {
                         ops.push(JournalOp::Rollback { tx_id: o.tx_id });
                     }
                 }
-                if !implicit.is_empty() && outcome.error.is_none() {
-                    let tag = outcome.last_tag().unwrap_or("").to_string();
-                    ops.push(JournalOp::AutoCommit {
-                        entries: implicit,
-                        tag,
-                        incomplete: implicit_incomplete,
-                    });
+                if outcome.error.is_none() {
+                    block.commit(outcome.last_tag().unwrap_or(""), &mut ops);
                 }
                 self.portals.clear();
             }
-            b'T' => {
-                if self.open.is_none() {
-                    let tx_id = next_auto_commit_tx_id();
-                    self.open = Some(OpenTx {
-                        tx_id,
-                        aborted: false,
-                    });
-                    ops.push(JournalOp::Begin { tx_id });
-                    for entry in implicit.drain(..) {
-                        ops.push(JournalOp::Log { tx_id, entry });
-                    }
-                    if let Some(r) = implicit_incomplete.take() {
-                        ops.push(JournalOp::Incomplete { tx_id, reason: r });
-                    }
-                } else if !implicit.is_empty() {
-                    // Cannot happen (writes go to the open tx), kept for safety.
-                    let tx_id = self.open.as_ref().map(|o| o.tx_id).unwrap_or_default();
-                    for entry in implicit.drain(..) {
-                        ops.push(JournalOp::Log { tx_id, entry });
-                    }
-                }
-            }
-            b'E' => {
-                match self.open.as_mut() {
-                    Some(o) => o.aborted = true,
-                    None => {
-                        // The backend is in a failed transaction we never saw
-                        // open: track it so its eventual end is observed.
-                        let tx_id = next_auto_commit_tx_id();
-                        self.open = Some(OpenTx {
-                            tx_id,
-                            aborted: true,
-                        });
-                        ops.push(JournalOp::Begin { tx_id });
-                    }
-                }
-            }
+            b'T' => match self.open.as_mut() {
+                Some(o) => o.aborted = false,
+                None => self.open_tx(false, &mut block, &mut ops),
+            },
+            // A failed transaction we never saw open is tracked, so that its
+            // eventual end is observed.
+            b'E' => match self.open.as_mut() {
+                Some(o) => o.aborted = true,
+                None => self.open_tx(true, &mut block, &mut ops),
+            },
             _ => {}
         }
         self.prev_status = outcome.status;
         ops
     }
 
+    /// Journal a string statement by statement: those that ran are the first
+    /// ones, and each has a completion.
+    fn observe_string(
+        &mut self,
+        p: &Pending,
+        outcome: &ResponseOutcome,
+        block: &mut ImplicitBlock,
+        ops: &mut Vec<JournalOp>,
+    ) {
+        let done = outcome.completions.get(p.exec_index..).unwrap_or(&[]);
+        let failed = outcome.error.is_some();
+        // A text that was not kept has no statements here.
+        let statements = crate::replay_sql::split_statements(&p.sql)
+            .ok()
+            .filter(|all| done.len() == all.len() || (failed && done.len() < all.len()));
+        let Some(statements) = statements else {
+            if !(failed && done.is_empty()) {
+                self.observe_unmatched(done, block, ops);
+            }
+            return;
+        };
+        let mut setting = false;
+        for (sql, completion) in statements.into_iter().zip(done) {
+            let Completion::Tag(tag) = completion else {
+                continue;
+            };
+            match classify_single(sql) {
+                // A setting is not journaled, and the writes after it may
+                // depend on it.
+                StmtKind::Read => {
+                    let word = next_word(sql).0;
+                    setting |= word_eq(word, "SET") || word_eq(word, "RESET");
+                }
+                StmtKind::Control(c) => self.apply_control(c, tag, block, ops),
+                kind => {
+                    let outcome = StatementOutcome::Succeeded { tag: tag.clone() };
+                    let entry = NewEntry::from_pending(p, sql, outcome);
+                    let reason = kind
+                        .incomplete_reason()
+                        .or(setting.then_some(STRING_SETTING_REASON));
+                    self.log(entry, reason, block, ops);
+                }
+            }
+        }
+    }
+
+    /// Which statements of a string ran is unknown: every transaction it may
+    /// have written to is incomplete.
+    fn observe_unmatched(
+        &mut self,
+        done: &[Completion],
+        block: &mut ImplicitBlock,
+        ops: &mut Vec<JournalOp>,
+    ) {
+        if let Some(o) = self.open.as_ref() {
+            ops.push(JournalOp::Incomplete {
+                tx_id: o.tx_id,
+                reason: UNMATCHED_STRING_REASON.to_string(),
+            });
+        }
+        for _ in done.iter().filter(|c| c.is_tag("COMMIT")) {
+            match self.open.take() {
+                Some(o) => ops.push(JournalOp::Commit {
+                    tx_id: o.tx_id,
+                    tag: "COMMIT".to_string(),
+                }),
+                None => {
+                    block.mark_incomplete(UNMATCHED_STRING_REASON);
+                    block.commit("COMMIT", ops);
+                }
+            }
+        }
+        // What follows the last of these may be in a transaction of its own.
+        if !done
+            .last()
+            .is_some_and(|c| c.is_tag("COMMIT") || c.is_tag("ROLLBACK"))
+        {
+            block.mark_incomplete(UNMATCHED_STRING_REASON);
+        }
+    }
+
+    /// Log a completed statement in the transaction it ran in, with the
+    /// `reason` if the journal cannot reproduce it.
+    fn log(
+        &self,
+        entry: NewEntry,
+        reason: Option<&str>,
+        block: &mut ImplicitBlock,
+        ops: &mut Vec<JournalOp>,
+    ) {
+        let Some(tx_id) = self.open.as_ref().map(|o| o.tx_id) else {
+            block.entries.push(entry);
+            if let Some(reason) = reason {
+                block.mark_incomplete(reason);
+            }
+            return;
+        };
+        ops.push(JournalOp::Log { tx_id, entry });
+        if let Some(reason) = reason {
+            ops.push(JournalOp::Incomplete {
+                tx_id,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    /// Follow a transaction that `BEGIN` opened. What ran in the implicit
+    /// block before belongs to it.
+    fn open_tx(&mut self, aborted: bool, block: &mut ImplicitBlock, ops: &mut Vec<JournalOp>) {
+        let tx_id = next_auto_commit_tx_id();
+        self.open = Some(OpenTx { tx_id, aborted });
+        self.savepoints.clear();
+        ops.push(JournalOp::Begin { tx_id });
+        for entry in block.entries.drain(..) {
+            ops.push(JournalOp::Log { tx_id, entry });
+        }
+        if let Some(reason) = block.incomplete.take() {
+            ops.push(JournalOp::Incomplete { tx_id, reason });
+        }
+    }
+
+    /// Follow a control statement that the backend completed with `tag`.
     fn apply_control(
         &mut self,
-        c: &Control,
+        c: Control,
         tag: &str,
+        block: &mut ImplicitBlock,
         ops: &mut Vec<JournalOp>,
-        implicit: &mut Vec<NewEntry>,
     ) {
+        let Some(open) = self.open.as_mut() else {
+            match c {
+                Control::Begin => self.open_tx(false, block, ops),
+                Control::Commit if !tag.eq_ignore_ascii_case("ROLLBACK") => block.commit(tag, ops),
+                // Outside a transaction block PostgreSQL may prepare nothing:
+                // it answers ROLLBACK and commits what ran before.
+                Control::PrepareTransaction if tag.eq_ignore_ascii_case("ROLLBACK") => {
+                    block.commit("COMMIT", ops);
+                }
+                Control::Commit | Control::Rollback | Control::PrepareTransaction => {
+                    *block = ImplicitBlock::default();
+                }
+                Control::RollbackTo(_) => {
+                    block.mark_incomplete("ROLLBACK TO in a transaction that is not followed");
+                }
+                Control::Savepoint(_) | Control::Release(_) | Control::Passive => {}
+            }
+            return;
+        };
+        let tx_id = open.tx_id;
         match c {
-            Control::Begin => {
-                if self.open.is_none() {
-                    let tx_id = next_auto_commit_tx_id();
-                    self.open = Some(OpenTx {
-                        tx_id,
-                        aborted: false,
-                    });
-                    ops.push(JournalOp::Begin { tx_id });
-                    // Statements that preceded BEGIN in the same implicit
-                    // transaction block become part of the explicit one.
-                    for entry in implicit.drain(..) {
-                        ops.push(JournalOp::Log { tx_id, entry });
-                    }
-                }
+            Control::Begin | Control::Passive => {}
+            Control::Commit if tag.eq_ignore_ascii_case("COMMIT") && !open.aborted => {
+                self.open = None;
+                ops.push(JournalOp::Commit {
+                    tx_id,
+                    tag: tag.to_string(),
+                });
             }
-            Control::Commit => {
-                if let Some(o) = self.open.take() {
-                    if tag.eq_ignore_ascii_case("COMMIT") && !o.aborted {
-                        ops.push(JournalOp::Commit {
-                            tx_id: o.tx_id,
-                            tag: tag.to_string(),
-                        });
-                    } else {
-                        ops.push(JournalOp::Rollback { tx_id: o.tx_id });
-                    }
-                }
+            Control::Commit | Control::Rollback | Control::PrepareTransaction => {
+                self.open = None;
+                ops.push(JournalOp::Rollback { tx_id });
             }
-            Control::Rollback | Control::PrepareTransaction => {
-                if let Some(o) = self.open.take() {
-                    ops.push(JournalOp::Rollback { tx_id: o.tx_id });
-                }
+            Control::Savepoint(name) if !name.is_empty() => {
+                let same = self.savepoints.iter().rfind(|s| s.name == name);
+                let older = same.map_or(0, |s| s.older + 1);
+                let savepoint = LiveSavepoint { name, older };
+                ops.push(JournalOp::Savepoint {
+                    tx_id,
+                    name: savepoint.label(),
+                });
+                self.savepoints.push(savepoint);
             }
-            Control::Savepoint(name) => {
-                if let Some(o) = self.open.as_ref() {
-                    ops.push(JournalOp::Savepoint {
-                        tx_id: o.tx_id,
-                        name: name.clone(),
-                    });
-                }
-            }
+            Control::Savepoint(_) => ops.push(JournalOp::Incomplete {
+                tx_id,
+                reason: "SAVEPOINT with a name the journal cannot read".to_string(),
+            }),
+            // Releasing a savepoint also destroys the ones after it; rolling
+            // back to it destroys only those.
+            Control::Release(name) => match self.savepoints.iter().rposition(|s| s.name == name) {
+                Some(at) => self.savepoints.truncate(at),
+                None => ops.push(JournalOp::Incomplete {
+                    tx_id,
+                    reason: format!("RELEASE of unknown journal savepoint {name:?}"),
+                }),
+            },
             Control::RollbackTo(name) => {
-                if let Some(o) = self.open.as_mut() {
-                    o.aborted = false;
-                    ops.push(JournalOp::RollbackTo {
-                        tx_id: o.tx_id,
-                        name: name.clone(),
-                    });
+                open.aborted = false;
+                match self.savepoints.iter().rposition(|s| s.name == name) {
+                    Some(at) => {
+                        ops.push(JournalOp::RollbackTo {
+                            tx_id,
+                            name: self.savepoints[at].label(),
+                        });
+                        self.savepoints.truncate(at + 1);
+                    }
+                    None => ops.push(JournalOp::Incomplete {
+                        tx_id,
+                        reason: format!("ROLLBACK TO unknown journal savepoint {name:?}"),
+                    }),
                 }
             }
-            Control::Release(_) | Control::Passive => {}
         }
     }
 
@@ -1222,6 +1452,9 @@ impl SessionCapture {
             if let Some(o) = self.open.take() {
                 self.deferred.push(JournalOp::Rollback { tx_id: o.tx_id });
             }
+        } else if let Some(o) = self.open.as_mut() {
+            // It failed: no later tag may commit it.
+            o.aborted |= status == b'E';
         }
     }
 
@@ -1381,45 +1614,81 @@ pub fn apply_ops(
 
 const TENANT_JOURNAL_BUDGET_REASON: &str = "tenant recovery-journal byte budget exceeded";
 
-/// Drop captured payloads after a tenant reservation failure and keep a
-/// charged incomplete marker if the configured budget can hold it.
-fn retain_incomplete_marker(
-    tx: &mut TransactionJournalEntry,
-    budget: Option<&std::sync::Arc<crate::tenant_slots::TenantJournalBudget>>,
-) -> bool {
+/// Whether `tx` is only the marker of a transaction that did not fit its
+/// tenant's budget: nothing more is captured for it.
+fn is_over_budget(tx: &TransactionJournalEntry) -> bool {
+    tx.incomplete_reason.as_deref() == Some(TENANT_JOURNAL_BUDGET_REASON)
+}
+
+/// Reduce a transaction that does not fit its tenant's budget to an
+/// incomplete marker, and give the bytes of what it had captured back.
+fn strip_to_marker(tx: &mut TransactionJournalEntry) {
     tx.clear_entries();
     tx.savepoints.clear();
     tx.current_sequence = 0;
     tx.has_mutations = false;
     tx.incomplete_reason = Some(TENANT_JOURNAL_BUDGET_REASON.to_string());
-    budget.is_none_or(|budget| tx.settle_tenant_journal_budget(budget))
+    if let Some(charge) = &tx.tenant_journal_charge {
+        charge.settle(tx.retained_size_bytes().min(charge.bytes()));
+    }
 }
 
-/// Include the backend's commit tag in the tenant charge. If a complete
-/// record no longer fits, retain only a charged incomplete marker; if that
-/// marker plus its commit metadata also cannot fit, fail closed with a sticky
-/// capture gap.
-fn settle_commit_tag(
+/// Fit the reservation of the open `tx` to its size after something other
+/// than a statement changed it. A transaction in which nothing was captured
+/// has none: most of them only read.
+fn settle_open(
+    journal: &TransactionJournal,
     tx: &mut TransactionJournalEntry,
-    budget: &std::sync::Arc<crate::tenant_slots::TenantJournalBudget>,
-    tag: &str,
-) -> bool {
-    let projected = tx.retained_size_bytes().saturating_add(tag.len());
-    if tx.settle_tenant_journal_size(projected, budget) {
-        return true;
+    budget: Option<&Arc<TenantJournalBudget>>,
+) {
+    let Some(budget) = budget else { return };
+    let empty = tx.entries.is_empty() && tx.incomplete_reason.is_none();
+    if empty && tx.tenant_journal_charge.is_none() {
+        return;
     }
-    if !retain_incomplete_marker(tx, Some(budget)) {
+    let retained = tx.retained_size_bytes();
+    if !journal.settle_tenant_charge(tx, retained, budget) {
+        strip_to_marker(tx);
+    }
+}
+
+/// Record a committed transaction, charged to its tenant's budget with the
+/// commit tag. One that does not fit is kept as an incomplete marker, and if
+/// there is no room for that either, replay refuses the time around it.
+/// `false` when there was nothing to record.
+fn record_commit(
+    journal: &TransactionJournal,
+    mut tx: TransactionJournalEntry,
+    tag: &str,
+    budget: Option<&Arc<TenantJournalBudget>>,
+) -> bool {
+    if tx.entries.is_empty() && tx.incomplete_reason.is_none() {
         return false;
     }
-    let marker_with_tag = tx.retained_size_bytes().saturating_add(tag.len());
-    tx.settle_tenant_journal_size(marker_with_tag, budget)
+    if let Some(budget) = budget {
+        let fits = |tx: &mut TransactionJournalEntry| {
+            let retained = tx.retained_size_bytes().saturating_add(tag.len());
+            journal.settle_tenant_charge(tx, retained, budget)
+        };
+        let mut fitted = fits(&mut tx);
+        if !fitted && !is_over_budget(&tx) {
+            strip_to_marker(&mut tx);
+            fitted = fits(&mut tx);
+        }
+        if !fitted {
+            journal.record_unretained_commit(tx, tag, budget);
+            return true;
+        }
+    }
+    journal.record_committed_sync(tx, tag).is_some()
 }
 
-/// Apply capture operations while reserving recovery-journal bytes against
-/// the tenant's shared budget. Compatible with durable `[journal] dir` sinks
-/// (`PX-S04`): compact incomplete markers are written as segment records, and
-/// unrepresented capture gaps persist a `capture.gap` sentinel file so replay
-/// continues to fail closed across restarts.
+/// Apply capture operations while charging recovery-journal bytes to the
+/// tenant's shared budget. The budget is a ring: the tenant's own oldest
+/// committed transactions leave memory for new ones, and a transaction that
+/// does not fit even then is kept as an incomplete marker. Committed-history
+/// replay refuses what it would need of either. A transaction that wrote
+/// nothing or was rolled back leaves no trace.
 pub fn apply_ops_with_tenant_budget(
     journal: &TransactionJournal,
     ops: Vec<JournalOp>,
@@ -1427,7 +1696,7 @@ pub fn apply_ops_with_tenant_budget(
     node_id: NodeId,
     source: &SourceIdentity,
     local: &mut Option<TransactionJournalEntry>,
-    budget: Option<&std::sync::Arc<crate::tenant_slots::TenantJournalBudget>>,
+    budget: Option<&Arc<TenantJournalBudget>>,
 ) -> Applied {
     let mut applied = Applied::default();
     for op in ops {
@@ -1439,149 +1708,66 @@ pub fn apply_ops_with_tenant_budget(
                     journal.local_end();
                     journal.note_rollback();
                 }
-                let mut tx = TransactionJournalEntry::new(tx_id, session_id, node_id, 0)
-                    .with_source(source.clone());
-                if budget.is_some_and(|budget| !tx.settle_tenant_journal_budget(budget)) {
-                    // The backend transaction proceeds, but no uncharged
-                    // recovery record is retained. Remember the loss of
-                    // capture so committed-history replay cannot skip it.
-                    journal.mark_capture_gap();
-                    *local = None;
-                } else {
-                    *local = Some(tx);
-                    journal.local_begin();
-                }
+                *local = Some(
+                    TransactionJournalEntry::new(tx_id, session_id, node_id, 0)
+                        .with_source(source.clone()),
+                );
+                journal.local_begin();
             }
             JournalOp::Log { tx_id, entry } => {
                 applied.statements += 1;
-                let mut remove_local = false;
-                if let Some(tx) = local.as_mut().filter(|t| {
-                    t.tx_id == tx_id
-                        && t.incomplete_reason.as_deref() != Some(TENANT_JOURNAL_BUDGET_REASON)
-                }) {
-                    // With no tenant journal budget this path must remain
+                let Some(tx) = open_journal(local, tx_id) else {
+                    continue;
+                };
+                if let Some(budget) = budget {
+                    // Without a tenant journal budget this path must remain
                     // independent of retained-history accounting. Rewalking
                     // every prior entry for each statement makes a long
                     // transaction quadratic. A charged transaction already
                     // owns its exact reservation, so grow it by this entry's
                     // deterministic size instead of rescanning its history.
-                    let previous_size = tx
-                        .tenant_journal_charge
-                        .as_ref()
-                        .map(|charge| charge.bytes());
-                    let reserved = match (budget, tx.tenant_journal_charge.as_ref()) {
-                        (_, Some(charge)) => charge
-                            .settle(charge.bytes().saturating_add(entry.retained_size_bytes())),
-                        (None, None) => true,
-                        (Some(budget), None) => tx.settle_tenant_journal_size(
-                            tx.retained_size_bytes()
-                                .saturating_add(entry.retained_size_bytes()),
-                            budget,
-                        ),
+                    let held = match &tx.tenant_journal_charge {
+                        Some(charge) => charge.bytes(),
+                        None => tx.retained_size_bytes(),
                     };
-                    if !reserved {
-                        remove_local = !retain_incomplete_marker(tx, budget);
-                    } else if let Err(e) = journal.append_entry(tx, entry) {
-                        if let (Some(charge), Some(previous_size)) =
-                            (&tx.tenant_journal_charge, previous_size)
-                        {
-                            let _ = charge.settle(previous_size);
-                        }
-                        tx.mark_incomplete(format!("journal cap: {}", e));
-                        if let Some(budget) = budget {
-                            if !tx.settle_tenant_journal_budget(budget) {
-                                remove_local = !retain_incomplete_marker(tx, Some(budget));
-                            }
-                        }
+                    let retained = held.saturating_add(entry.retained_size_bytes());
+                    if !journal.settle_tenant_charge(tx, retained, budget) {
+                        strip_to_marker(tx);
+                        continue;
                     }
                 }
-                if remove_local {
-                    journal.mark_capture_gap();
-                    local.take();
-                    journal.local_end();
+                if let Err(e) = journal.append_entry(tx, entry) {
+                    tx.mark_incomplete(format!("journal cap: {}", e));
+                    settle_open(journal, tx, budget);
                 }
             }
             JournalOp::Savepoint { tx_id, name } => {
-                let mut remove_local = false;
-                if let Some(tx) = local.as_mut().filter(|t| {
-                    t.tx_id == tx_id
-                        && t.incomplete_reason.as_deref() != Some(TENANT_JOURNAL_BUDGET_REASON)
-                }) {
-                    // Only a budgeted transaction needs its prior size: without
-                    // a tenant budget a SAVEPOINT must not walk every entry.
-                    let previous_size = budget.map_or(0, |_| tx.retained_size_bytes());
+                if let Some(tx) = open_journal(local, tx_id) {
                     tx.create_savepoint(name);
-                    if let Some(budget) = budget {
-                        if !tx.settle_tenant_journal_budget(budget) {
-                            tx.savepoints.pop();
-                            let _ = tx.settle_tenant_journal_size(previous_size, budget);
-                            remove_local = !retain_incomplete_marker(tx, Some(budget));
-                        }
-                    }
-                }
-                if remove_local {
-                    journal.mark_capture_gap();
-                    local.take();
-                    journal.local_end();
+                    settle_open(journal, tx, budget);
                 }
             }
             JournalOp::RollbackTo { tx_id, name } => {
-                let mut remove_local = false;
-                if let Some(tx) = local.as_mut().filter(|t| {
-                    t.tx_id == tx_id
-                        && t.incomplete_reason.as_deref() != Some(TENANT_JOURNAL_BUDGET_REASON)
-                }) {
+                if let Some(tx) = open_journal(local, tx_id) {
                     if tx.rollback_to_savepoint(&name).is_none() {
                         tx.mark_incomplete(format!(
                             "ROLLBACK TO unknown journal savepoint {:?}",
                             name
                         ));
                     }
-                    if let Some(budget) = budget {
-                        if !tx.settle_tenant_journal_budget(budget) {
-                            remove_local = !retain_incomplete_marker(tx, Some(budget));
-                        }
-                    }
-                }
-                if remove_local {
-                    journal.mark_capture_gap();
-                    local.take();
-                    journal.local_end();
+                    settle_open(journal, tx, budget);
                 }
             }
             JournalOp::Incomplete { tx_id, reason } => {
-                let mut remove_local = false;
-                if let Some(tx) = local.as_mut().filter(|t| t.tx_id == tx_id) {
+                if let Some(tx) = open_journal(local, tx_id) {
                     tx.mark_incomplete(reason);
-                    if let Some(budget) = budget {
-                        if !tx.settle_tenant_journal_budget(budget) {
-                            remove_local = !retain_incomplete_marker(tx, Some(budget));
-                        }
-                    }
-                }
-                if remove_local {
-                    journal.mark_capture_gap();
-                    local.take();
-                    journal.local_end();
+                    settle_open(journal, tx, budget);
                 }
             }
             JournalOp::Commit { tx_id, tag } => {
-                let mut tx = local.take_if(|t| t.tx_id == tx_id);
-                let had_active = tx.is_some();
-                if let Some(entry) = tx.as_mut() {
-                    if let Some(budget) = budget {
-                        if !settle_commit_tag(entry, budget, &tag) {
-                            tx = None;
-                            journal.mark_capture_gap();
-                        }
-                    }
-                }
-                // Pair local_end with Begin even if the record cannot fit.
-                if had_active {
+                if let Some(tx) = local.take_if(|t| t.tx_id == tx_id) {
                     journal.local_end();
-                }
-                if let Some(tx) = tx {
-                    if journal.record_committed_sync(tx, &tag).is_some() {
+                    if record_commit(journal, tx, &tag, budget) {
                         applied.committed += 1;
                     }
                 }
@@ -1613,25 +1799,23 @@ pub fn apply_ops_with_tenant_budget(
                 if let Some(r) = incomplete {
                     tx.mark_incomplete(r);
                 }
-                if let Some(budget) = budget {
-                    if !tx.settle_tenant_journal_budget(budget)
-                        && !retain_incomplete_marker(&mut tx, Some(budget))
-                    {
-                        journal.mark_capture_gap();
-                        continue;
-                    }
-                    if !settle_commit_tag(&mut tx, budget, &tag) {
-                        journal.mark_capture_gap();
-                        continue;
-                    }
-                }
-                if journal.record_committed_sync(tx, &tag).is_some() {
+                if record_commit(journal, tx, &tag, budget) {
                     applied.committed += 1;
                 }
             }
         }
     }
     applied
+}
+
+/// The session's open journal, if it is that of `tx_id` and still captures.
+fn open_journal(
+    local: &mut Option<TransactionJournalEntry>,
+    tx_id: Uuid,
+) -> Option<&mut TransactionJournalEntry> {
+    local
+        .as_mut()
+        .filter(|tx| tx.tx_id == tx_id && !is_over_budget(tx))
 }
 
 #[cfg(test)]
@@ -1663,6 +1847,120 @@ mod tests {
         c.begin_cycle();
         c.register_simple(sql);
         c.observe(&o)
+    }
+
+    /// A session of `tenant` that journals what the backend answers to it.
+    struct Session<'a> {
+        journal: &'a TransactionJournal,
+        budget: Option<&'a Arc<TenantJournalBudget>>,
+        source: SourceIdentity,
+        capture: SessionCapture,
+        local: Option<TransactionJournalEntry>,
+    }
+
+    impl<'a> Session<'a> {
+        fn new(
+            journal: &'a TransactionJournal,
+            tenant: &str,
+            budget: Option<&'a Arc<TenantJournalBudget>>,
+        ) -> Self {
+            Self {
+                journal,
+                budget,
+                source: SourceIdentity {
+                    tenant: Some(tenant.into()),
+                    ..SourceIdentity::default()
+                },
+                capture: SessionCapture::default(),
+                local: None,
+            }
+        }
+
+        fn run(&mut self, sql: &str, answer: ResponseOutcome) {
+            self.send(&[sql], false, answer);
+        }
+
+        /// One request: an extended batch, or one string.
+        fn send(&mut self, statements: &[&str], extended: bool, answer: ResponseOutcome) {
+            self.capture.begin_cycle();
+            if extended {
+                for sql in statements {
+                    self.capture.note_parse("", sql, vec![]);
+                    self.capture.note_bind(&bind_payload("", "", &[], &[]));
+                    self.capture.note_execute("");
+                }
+            } else {
+                self.capture.register_simple(&statements.join("; "));
+            }
+            let ops = self.capture.observe(&answer);
+            apply_ops_with_tenant_budget(
+                self.journal,
+                ops,
+                Uuid::nil(),
+                NodeId::new(),
+                &self.source,
+                &mut self.local,
+                self.budget,
+            );
+        }
+    }
+
+    /// The whole committed history after `after`, as a replay gets it.
+    fn history(
+        journal: &TransactionJournal,
+        after: u64,
+    ) -> crate::Result<Vec<Arc<TransactionJournalEntry>>> {
+        use chrono::{DateTime, Utc};
+        journal.committed_for_replay(DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC, after)
+    }
+
+    fn sequences(journal: &TransactionJournal, after: u64) -> Vec<u64> {
+        let history = history(journal, after).unwrap();
+        history.iter().filter_map(|tx| tx.commit_seq).collect()
+    }
+
+    /// Run `script`, statements separated by `;` of which `insert bad` fails,
+    /// and return the statements of each committed transaction in the
+    /// journal. Every statement is a request, or with `batched` all up to one
+    /// that fails are.
+    fn journaled(script: &str, extended: bool, batched: bool) -> Vec<Vec<String>> {
+        let journal = TransactionJournal::new();
+        let mut session = Session::new(&journal, "t", None);
+        let mut status = b'I';
+        let statements: Vec<&str> = script.split(';').map(str::trim).collect();
+        for request in statements.split_inclusive(|sql| !batched || *sql == "insert bad") {
+            let mut answer = ResponseOutcome::default();
+            for sql in request {
+                let (tag, after) = match first_word(sql).0 {
+                    "insert" if *sql == "insert bad" => {
+                        answer.error = Some(("23505".into(), "duplicate key".into()));
+                        status = if status == b'I' { b'I' } else { b'E' };
+                        break;
+                    }
+                    "begin" => ("BEGIN", b'T'),
+                    "commit" if status == b'E' => ("ROLLBACK", b'I'),
+                    "commit" => ("COMMIT", b'I'),
+                    "rollback" if sql.contains(" to ") => ("ROLLBACK", b'T'),
+                    "rollback" => ("ROLLBACK", b'I'),
+                    "savepoint" => ("SAVEPOINT", status),
+                    "release" => ("RELEASE", status),
+                    _ => ("INSERT 0 1", status),
+                };
+                answer.completions.push(Completion::Tag(tag.into()));
+                status = after;
+            }
+            answer.status = status;
+            session.send(request, extended, answer);
+        }
+        assert!(session.local.is_none(), "{script}");
+        let history = history(&journal, 0).unwrap();
+        history
+            .iter()
+            .map(|tx| {
+                assert_eq!(tx.incomplete_reason, None, "{script}");
+                tx.entries.iter().map(|e| e.statement.clone()).collect()
+            })
+            .collect()
     }
 
     #[test]
@@ -2073,6 +2371,213 @@ mod tests {
         .is_empty());
     }
 
+    /// PostgreSQL's savepoint rules: a name may be used again, the newest
+    /// one is meant, ROLLBACK TO keeps it, and RELEASE also takes the ones
+    /// after it away. What committed is in the journal, and nothing else.
+    #[test]
+    fn reused_savepoint_names_and_strings_keep_exactly_what_committed() {
+        let cases: [(&str, &[&[&str]]); 12] = [
+            // Nested transactions of an ORM.
+            (
+                "begin; savepoint s; insert a; release savepoint s; \
+                 savepoint s; insert bad; rollback to savepoint s; commit",
+                &[&["insert a"]],
+            ),
+            (
+                "begin; savepoint s; insert a; savepoint s; insert b; rollback to s; \
+                 insert c; commit",
+                &[&["insert a", "insert c"]],
+            ),
+            (
+                "begin; savepoint s; insert a; savepoint s; insert b; release s; \
+                 rollback to s; insert c; commit",
+                &[&["insert c"]],
+            ),
+            (
+                "begin; savepoint s; insert a; savepoint t; insert b; savepoint s; release t; \
+                 rollback to s; insert c; commit",
+                &[&["insert c"]],
+            ),
+            (
+                "begin; savepoint s; insert a; rollback to s; insert b; rollback to s; \
+                 insert c; commit",
+                &[&["insert c"]],
+            ),
+            (
+                "begin; insert a; savepoint s; insert bad; rollback to s; insert b; commit",
+                &[&["insert a", "insert b"]],
+            ),
+            ("begin; insert a; savepoint s; rollback", &[]),
+            ("begin; savepoint s; release s; commit", &[]),
+            ("begin; insert a; rollback; insert b", &[&["insert b"]]),
+            (
+                "begin; insert a; commit; insert b",
+                &[&["insert a"], &["insert b"]],
+            ),
+            (
+                "begin; insert a; commit; begin; insert b; rollback",
+                &[&["insert a"]],
+            ),
+            (
+                "begin; insert a; insert bad; commit; insert b",
+                &[&["insert b"]],
+            ),
+        ];
+        let requests = [(false, false), (true, false), (false, true), (true, true)];
+        for (script, committed) in cases {
+            for (extended, batched) in requests {
+                assert_eq!(
+                    journaled(script, extended, batched),
+                    committed,
+                    "extended={extended} batched={batched}: {script}"
+                );
+            }
+        }
+    }
+
+    /// Two spellings of one name must not look like two names, nor the other
+    /// way round.
+    #[test]
+    fn savepoint_names_are_read_as_postgresql_stores_them() {
+        let long = "\u{e9}".repeat(40);
+        let stored = "\u{e9}".repeat(31);
+        for (spelled, name) in [
+            ("Abc", "abc"),
+            ("\"Abc\"", "Abc"),
+            ("\"a\"\"b\"", "a\"b"),
+            ("/* c */ s$1 -- x", "s$1"),
+            ("savepoint", "savepoint"),
+            (long.as_str(), stored.as_str()),
+            // Not read: no name.
+            ("U&\"a\"", ""),
+            ("\"open", ""),
+        ] {
+            let name = || name.to_string();
+            for (sql, control) in [
+                (format!("SAVEPOINT {spelled}"), Control::Savepoint(name())),
+                (format!("RELEASE {spelled}"), Control::Release(name())),
+                (
+                    format!("RELEASE SAVEPOINT {spelled}"),
+                    Control::Release(name()),
+                ),
+                (
+                    format!("ROLLBACK TO {spelled}"),
+                    Control::RollbackTo(name()),
+                ),
+                (
+                    format!("ROLLBACK WORK /* c */ TO SAVEPOINT {spelled}"),
+                    Control::RollbackTo(name()),
+                ),
+            ] {
+                assert_eq!(classify(&sql).0, StmtKind::Control(control), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_savepoint_the_journal_does_not_know_makes_its_transaction_incomplete() {
+        for sql in ["SAVEPOINT U&\"a\"", "RELEASE a", "ROLLBACK TO a"] {
+            let mut c = SessionCapture::default();
+            simple(&mut c, "BEGIN", ok(b'T', &["BEGIN"]));
+            let ops = simple(&mut c, sql, ok(b'T', &["OK"]));
+            assert!(
+                matches!(&ops[..], [JournalOp::Incomplete { .. }]),
+                "{sql}: {ops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_string_without_a_write_can_end_the_transaction() {
+        let mut c = SessionCapture::default();
+        simple(&mut c, "BEGIN", ok(b'T', &["BEGIN"]));
+        c.begin_cycle();
+        assert!(c.register_simple("select 1; commit"));
+        let ops = c.observe(&ok(b'I', &["SELECT 1", "COMMIT"]));
+        assert!(matches!(&ops[..], [JournalOp::Commit { .. }]), "{ops:?}");
+        c.begin_cycle();
+        assert!(!c.register_simple("select 1; commit"), "nothing to end");
+
+        simple(&mut c, "BEGIN", ok(b'T', &["BEGIN"]));
+        let ops = simple(&mut c, "commit; begin", ok(b'T', &["COMMIT", "BEGIN"]));
+        assert!(
+            matches!(
+                &ops[..],
+                [JournalOp::Commit { .. }, JournalOp::Begin { .. }]
+            ),
+            "{ops:?}"
+        );
+    }
+
+    #[test]
+    fn a_setting_in_a_split_string_makes_the_writes_after_it_incomplete() {
+        let ops = simple(
+            &mut SessionCapture::default(),
+            "begin; insert a; commit; set search_path = x; insert b",
+            ok(
+                b'I',
+                &["BEGIN", "INSERT 0 1", "COMMIT", "SET", "INSERT 0 1"],
+            ),
+        );
+        assert!(
+            matches!(
+                &ops[..],
+                [
+                    JournalOp::Begin { .. },
+                    JournalOp::Log { .. },
+                    JournalOp::Commit { .. },
+                    JournalOp::AutoCommit {
+                        incomplete: Some(_),
+                        ..
+                    }
+                ]
+            ),
+            "{ops:?}"
+        );
+    }
+
+    /// Without its text a string cannot be split: what it may have written
+    /// is marked incomplete, and what it rolled back is not.
+    #[test]
+    fn a_string_that_cannot_be_split_makes_its_transactions_incomplete() {
+        let mut c = SessionCapture::new(16);
+        simple(&mut c, "BEGIN", ok(b'T', &["BEGIN"]));
+        let ops = simple(
+            &mut c,
+            "savepoint s; insert into t values (1); release s",
+            ok(b'T', &["SAVEPOINT", "INSERT 0 1", "RELEASE"]),
+        );
+        assert!(
+            matches!(&ops[..], [JournalOp::Incomplete { .. }]),
+            "{ops:?}"
+        );
+        let ops = simple(
+            &mut c,
+            "commit; insert into t values (2)",
+            ok(b'I', &["COMMIT", "INSERT 0 1"]),
+        );
+        assert!(
+            matches!(
+                &ops[..],
+                [
+                    JournalOp::Incomplete { .. },
+                    JournalOp::Commit { .. },
+                    JournalOp::AutoCommit {
+                        incomplete: Some(_),
+                        ..
+                    }
+                ]
+            ),
+            "{ops:?}"
+        );
+        let ops = simple(
+            &mut c,
+            "begin; insert into t values (3); rollback",
+            ok(b'I', &["BEGIN", "INSERT 0 1", "ROLLBACK"]),
+        );
+        assert!(ops.is_empty(), "{ops:?}");
+    }
+
     #[test]
     fn prepared_commit_extended_completion_survives_later_error() {
         let mut c = SessionCapture::default();
@@ -2252,6 +2757,48 @@ mod tests {
             }
             o => panic!("{:?}", o),
         }
+    }
+
+    /// A client with another encoding sends text the proxy cannot read. Its
+    /// writes are journaled without it, and mark their transaction.
+    #[test]
+    fn a_write_that_is_not_utf8_marks_incomplete() {
+        const SQL: &[u8] = b"insert into t values ('caf\xe9')";
+        let mut c = SessionCapture::default();
+        let entry = |ops: Vec<JournalOp>| match <[JournalOp; 1]>::try_from(ops) {
+            Ok(
+                [JournalOp::AutoCommit {
+                    mut entries,
+                    incomplete,
+                    ..
+                }],
+            ) => {
+                assert_eq!(entries.len(), 1);
+                (entries.remove(0).statement, incomplete)
+            }
+            o => panic!("{o:?}"),
+        };
+        let unkept = Some("statement text is not UTF-8".to_string());
+        c.begin_cycle();
+        assert!(c.register_simple_bytes(SQL));
+        let ops = c.observe(&ok(b'I', &["INSERT 0 1"]));
+        assert_eq!(entry(ops), (String::new(), unkept.clone()));
+
+        // It replaces the statement the session had under the same name.
+        c.note_parse("", "insert into other values (1)", vec![]);
+        c.note_parse_bytes("", SQL, vec![]);
+        c.begin_cycle();
+        c.note_bind(&bind_payload("", "", &[], &[]));
+        assert!(c.note_execute(""));
+        let ops = c.observe(&ok(b'I', &["INSERT 0 1"]));
+        assert_eq!(entry(ops), (String::new(), unkept));
+
+        // A read changes nothing, and readable bytes are kept.
+        c.begin_cycle();
+        assert!(!c.register_simple_bytes(b"select 'caf\xe9'"));
+        assert!(c.register_simple_bytes(b"delete from t"));
+        let ops = c.observe(&ok(b'I', &["DELETE 1"]));
+        assert_eq!(entry(ops), ("delete from t".to_string(), None));
     }
 
     #[test]
@@ -2457,33 +3004,86 @@ mod tests {
         assert_eq!(budget.used(), committed[0].retained_size_bytes());
     }
 
-    #[tokio::test]
-    async fn tenant_budget_that_cannot_hold_marker_sets_sticky_capture_gap() {
+    #[test]
+    fn a_full_tenant_budget_evicts_only_the_tenants_own_oldest_history() {
+        let write = |s: &mut Session| s.run("INSERT INTO t VALUES (1)", ok(b'I', &["INSERT 0 1"]));
+        let probe = TransactionJournal::new();
+        write(&mut Session::new(&probe, "acme", None));
+        let size = history(&probe, 0).unwrap()[0].retained_size_bytes();
+
         let journal = TransactionJournal::new();
-        let mut capture = SessionCapture::default();
-        let source = SourceIdentity {
-            tenant: Some("t".into()),
-            ..SourceIdentity::default()
-        };
-        let ops = simple(
-            &mut capture,
-            "BEGIN; INSERT INTO t VALUES (1); COMMIT",
+        let budget = TenantJournalBudget::new("acme", 2 * size);
+        let mut acme = Session::new(&journal, "acme", Some(&budget));
+        let mut globex = Session::new(&journal, "globex", None);
+        write(&mut acme);
+        write(&mut globex);
+        write(&mut acme);
+        assert_eq!(sequences(&journal, 0), [1, 2, 3]);
+        write(&mut acme);
+        assert_eq!((budget.used(), budget.refusals()), (2 * size, 0));
+        let error = history(&journal, 0).unwrap_err().to_string();
+        assert!(
+            error.contains("set after_commit_seq to 1 or higher"),
+            "{error}"
+        );
+        assert_eq!(sequences(&journal, 1), [2, 3, 4]);
+    }
+
+    /// Records what a durable sink is handed.
+    #[derive(Default)]
+    struct Disk(std::sync::Mutex<Vec<Arc<TransactionJournalEntry>>>);
+
+    impl crate::transaction_journal::JournalSink for Disk {
+        fn append(&self, tx: &Arc<TransactionJournalEntry>) -> bool {
+            self.0.lock().unwrap().push(Arc::clone(tx));
+            true
+        }
+        fn durable(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn only_a_committed_write_that_a_tenant_budget_cannot_hold_is_missing() {
+        let disk = Arc::new(Disk::default());
+        let journal = TransactionJournal::new().with_sink(disk.clone());
+        let budget = TenantJournalBudget::new("acme", 1);
+        let mut acme = Session::new(&journal, "acme", Some(&budget));
+        for (sql, end) in [
+            ("SAVEPOINT s", "COMMIT"),
+            ("INSERT INTO t VALUES (1)", "ROLLBACK"),
+        ] {
+            acme.run("BEGIN", ok(b'T', &["BEGIN"]));
+            acme.run(sql, ok(b'T', &["OK"]));
+            acme.run(end, ok(b'I', &[end]));
+        }
+        assert!(sequences(&journal, 0).is_empty());
+        assert!(disk.0.lock().unwrap().is_empty());
+
+        acme.run(
+            "BEGIN; INSERT INTO t VALUES (2); COMMIT",
             ok(b'I', &["BEGIN", "INSERT 0 1", "COMMIT"]),
         );
-        let budget = crate::tenant_slots::TenantJournalBudget::new("t", 1);
-        let mut local = None;
-        apply_ops_with_tenant_budget(
-            &journal,
-            ops,
-            Uuid::new_v4(),
-            NodeId::new(),
-            &source,
-            &mut local,
-            Some(&budget),
+        let mut globex = Session::new(&journal, "globex", None);
+        globex.run("INSERT INTO t VALUES (3)", ok(b'I', &["INSERT 0 1"]));
+        let error = history(&journal, 0).unwrap_err().to_string();
+        assert!(
+            error.contains("set after_commit_seq to 1 or higher"),
+            "{error}"
         );
-        assert!(journal.has_capture_gap());
-        assert!(local.is_none());
-        assert!(journal.committed_after(0).await.is_empty());
+        assert_eq!(sequences(&journal, 1), [2]);
+        assert!(!journal.has_capture_gap(), "other windows can be replayed");
+        assert_eq!(budget.used(), 0);
+
+        // Its marker stands for it on disk.
+        let disk = disk.0.lock().unwrap();
+        assert_eq!(disk.len(), 2);
+        assert_eq!(disk[0].commit_seq, Some(1));
+        assert!(disk[0].entries.is_empty());
+        assert_eq!(
+            disk[0].incomplete_reason.as_deref(),
+            Some(TENANT_JOURNAL_BUDGET_REASON)
+        );
     }
 
     #[tokio::test]
@@ -2553,45 +3153,39 @@ mod tests {
 
     #[tokio::test]
     async fn tenant_budget_is_shared_by_active_sessions() {
-        let journal = TransactionJournal::new();
-        let source = SourceIdentity {
-            client_addr: "c".into(),
-            user: "u".into(),
-            database: "d".into(),
-            backend: "b".into(),
-            tenant: Some("t".into()),
+        let write = |s: &mut Session| {
+            s.run("BEGIN", ok(b'T', &["BEGIN"]));
+            s.run("INSERT INTO t VALUES (1)", ok(b'T', &["INSERT 0 1"]));
         };
-        let cap = TransactionJournalEntry::new(Uuid::nil(), Uuid::nil(), NodeId::new(), 0)
-            .with_source(source.clone())
-            .retained_size_bytes();
-        let budget = crate::tenant_slots::TenantJournalBudget::new("t", cap);
-        let mut first = None;
-        let mut second = None;
-        let first_id = Uuid::new_v4();
-        let second_id = Uuid::new_v4();
-        apply_ops_with_tenant_budget(
-            &journal,
-            vec![JournalOp::Begin { tx_id: first_id }],
-            Uuid::new_v4(),
-            NodeId::new(),
-            &source,
-            &mut first,
-            Some(&budget),
+        let probe = TransactionJournal::new();
+        let mut open = Session::new(&probe, "t", None);
+        write(&mut open);
+        let size = open.local.unwrap().retained_size_bytes();
+
+        // Room for one transaction.
+        let journal = TransactionJournal::new();
+        let budget = TenantJournalBudget::new("t", size + "COMMIT".len());
+        let mut first = Session::new(&journal, "t", Some(&budget));
+        let mut second = Session::new(&journal, "t", Some(&budget));
+        write(&mut first);
+        write(&mut second);
+        assert_eq!((budget.used(), budget.refusals()), (size, 1));
+        assert_eq!(journal.active_count().await, 2);
+
+        first.run("COMMIT", ok(b'I', &["COMMIT"]));
+        let committed = journal.committed_after(0).await;
+        assert_eq!(committed[0].entries.len(), 1);
+        assert_eq!(committed[0].incomplete_reason, None);
+        // The marker of the second takes the place of the first.
+        second.run("COMMIT", ok(b'I', &["COMMIT"]));
+        let committed = journal.committed_after(0).await;
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].commit_seq, Some(2));
+        assert_eq!(
+            committed[0].incomplete_reason.as_deref(),
+            Some(TENANT_JOURNAL_BUDGET_REASON)
         );
-        apply_ops_with_tenant_budget(
-            &journal,
-            vec![JournalOp::Begin { tx_id: second_id }],
-            Uuid::new_v4(),
-            NodeId::new(),
-            &source,
-            &mut second,
-            Some(&budget),
-        );
-        assert!(first.is_some());
-        assert!(second.is_none());
-        assert_eq!(budget.used(), cap);
-        assert_eq!(journal.active_count().await, 1);
-        assert!(journal.has_capture_gap());
+        assert!(history(&journal, 0).is_err());
     }
 
     #[tokio::test]

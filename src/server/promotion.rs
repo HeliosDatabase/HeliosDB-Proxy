@@ -34,7 +34,14 @@ impl ProxyServer {
                 if !ap.enabled {
                     continue;
                 }
-                let leader = Self::authoritative_leader(&config, &state.primary_tracker);
+                // A leader whose node is disabled here gets no traffic from
+                // this proxy, but it runs: there is no outage to end.
+                let leader =
+                    Self::authoritative_leader(&config, &state.primary_tracker).or_else(|| {
+                        let tracker = &state.primary_tracker;
+                        let known = tracker.authority_valid();
+                        known.then(|| tracker.get_primary_address()).flatten()
+                    });
                 if leader.is_some() {
                     last_leader = leader.clone();
                     attempts = 0;
@@ -90,9 +97,6 @@ impl ProxyServer {
                     let mut st = state.promoter.lock();
                     st.candidates = candidates;
                 }
-                if let Some(fc) = state.failover_controller.as_ref() {
-                    fc.sync_promotion_candidates(&nodes).await;
-                }
                 let old_primary = last_leader.clone().unwrap_or_else(|| {
                     config
                         .nodes
@@ -135,22 +139,16 @@ impl ProxyServer {
                             quorum.votes_for, quorum.total_members, quorum.quorum_needed
                         );
                         tracing::warn!(reason = %msg, "auto_promote: promotion fenced by fleet quorum");
-                        {
-                            let mut st = state.promoter.lock();
-                            st.last_result = Some(msg.clone());
-                            st.record_history(crate::auto_promote::PromotionHistoryEntry {
-                                at: chrono::Utc::now(),
-                                old_primary: old_primary.clone(),
-                                target: None,
-                                outcome: msg.clone(),
-                                fenced: true,
-                            });
-                            st.state = "primary_absent".into();
-                        }
-                        if let Some(fc) = state.failover_controller.as_ref() {
-                            fc.record_promotion_outcome(&old_primary, None, false, Some(msg), 0)
-                                .await;
-                        }
+                        let mut st = state.promoter.lock();
+                        st.last_result = Some(msg.clone());
+                        st.record_history(crate::auto_promote::PromotionHistoryEntry {
+                            at: chrono::Utc::now(),
+                            old_primary: old_primary.clone(),
+                            target: None,
+                            outcome: msg,
+                            fenced: true,
+                        });
+                        st.state = "primary_absent".into();
                         continue;
                     }
                 }
@@ -158,10 +156,8 @@ impl ProxyServer {
                     .switchover
                     .gate
                     .begin_hold(crate::switchover_buffer::HoldReason::Promotion);
-                let attempt_started = std::time::Instant::now();
                 let outcome =
                     auto_promote::attempt(ap, &config.topology, &nodes, &old_primary).await;
-                let attempt_ms = attempt_started.elapsed().as_millis() as u64;
                 match hold_gen {
                     Some(g) => {
                         state.switchover.gate.release_generation(
@@ -176,66 +172,47 @@ impl ProxyServer {
                         );
                     }
                 }
-                let fc_record = match &outcome {
-                    Ok(p) => Some((Some(p.target.clone()), true, None)),
-                    Err(Refusal::PrimaryAlive(_)) => None,
-                    Err(r) => Some((None, false, Some(r.to_string()))),
-                };
-                {
-                    let mut st = state.promoter.lock();
-                    match outcome {
-                        Ok(p) => {
-                            tracing::warn!(target = %p.target, fenced = p.fenced, "auto_promote: standby promoted");
-                            st.promotions_total += 1;
-                            st.last_target = Some(p.target.clone());
-                            st.last_result = Some("promoted".into());
+                let mut st = state.promoter.lock();
+                match outcome {
+                    Ok(p) => {
+                        tracing::warn!(target = %p.target, fenced = p.fenced, "auto_promote: standby promoted");
+                        st.promotions_total += 1;
+                        st.last_target = Some(p.target.clone());
+                        st.last_result = Some("promoted".into());
+                        st.record_history(crate::auto_promote::PromotionHistoryEntry {
+                            at: chrono::Utc::now(),
+                            old_primary: old_primary.clone(),
+                            target: Some(p.target),
+                            outcome: "promoted".into(),
+                            fenced: p.fenced,
+                        });
+                        st.state = "cooldown".into();
+                        cooldown_until = Some(
+                            tokio::time::Instant::now() + Duration::from_secs(ap.cooldown_secs),
+                        );
+                        // The topology provider rediscovers the new primary;
+                        // restart the outage clock so we do not re-fire.
+                        clock = OutageClock::default();
+                    }
+                    Err(r) => {
+                        // A live primary is not a failure of the promoter:
+                        // do not burn the attempt budget on it.
+                        if matches!(r, Refusal::PrimaryAlive(_)) {
+                            attempts = attempts.saturating_sub(1);
+                        }
+                        tracing::error!(refusal = %r, "auto_promote: promotion refused");
+                        st.last_result = Some(r.to_string());
+                        if !matches!(r, Refusal::PrimaryAlive(_)) {
                             st.record_history(crate::auto_promote::PromotionHistoryEntry {
                                 at: chrono::Utc::now(),
                                 old_primary: old_primary.clone(),
-                                target: Some(p.target),
-                                outcome: "promoted".into(),
-                                fenced: p.fenced,
+                                target: None,
+                                outcome: r.to_string(),
+                                fenced: matches!(r, Refusal::FenceFailed(_)),
                             });
-                            st.state = "cooldown".into();
-                            cooldown_until = Some(
-                                tokio::time::Instant::now() + Duration::from_secs(ap.cooldown_secs),
-                            );
-                            // The topology provider rediscovers the new primary;
-                            // restart the outage clock so we do not re-fire.
-                            clock = OutageClock::default();
                         }
-                        Err(r) => {
-                            // A live primary is not a failure of the promoter:
-                            // do not burn the attempt budget on it.
-                            if matches!(r, Refusal::PrimaryAlive(_)) {
-                                attempts = attempts.saturating_sub(1);
-                            }
-                            tracing::error!(refusal = %r, "auto_promote: promotion refused");
-                            st.last_result = Some(r.to_string());
-                            if !matches!(r, Refusal::PrimaryAlive(_)) {
-                                st.record_history(crate::auto_promote::PromotionHistoryEntry {
-                                    at: chrono::Utc::now(),
-                                    old_primary: old_primary.clone(),
-                                    target: None,
-                                    outcome: r.to_string(),
-                                    fenced: matches!(r, Refusal::FenceFailed(_)),
-                                });
-                            }
-                            st.state = "primary_absent".into();
-                        }
+                        st.state = "primary_absent".into();
                     }
-                }
-                if let (Some(fc), Some((target, success, err))) =
-                    (state.failover_controller.as_ref(), fc_record)
-                {
-                    fc.record_promotion_outcome(
-                        &old_primary,
-                        target.as_deref(),
-                        success,
-                        err,
-                        attempt_ms,
-                    )
-                    .await;
                 }
             }
         }))

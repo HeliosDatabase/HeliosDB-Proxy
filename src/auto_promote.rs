@@ -83,7 +83,7 @@ pub enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refusal::PrimaryAlive(a) => write!(f, "{a} answers as a writable primary"),
+            Refusal::PrimaryAlive(a) => write!(f, "{a} answers as a writable primary, or runs but could not be asked"),
             Refusal::NoCandidate => write!(f, "no reachable standby to promote"),
             Refusal::LagTooHigh { node, lag_bytes } => {
                 write!(f, "best standby {node} lags {lag_bytes} bytes (over max_lag_bytes)")
@@ -235,9 +235,24 @@ fn first_text(res: &crate::backend::QueryResult) -> Option<&str> {
 
 /// Probe one node directly (not through the health snapshot).
 pub async fn probe_node(topo: &TopologyConfig, node: &PromoNode, timeout: Duration) -> NodeProbe {
+    probe(topo, node, timeout).await.0
+}
+
+/// [`probe_node`], and for an `Unreachable` node whether its server runs all
+/// the same: it refused the login (no free connection, a wrong password) or
+/// did not answer the query.
+async fn probe(topo: &TopologyConfig, node: &PromoNode, timeout: Duration) -> (NodeProbe, bool) {
     let cfg = backend_cfg(topo, &node.host, node.port, timeout);
-    let Ok(Ok(mut c)) = tokio::time::timeout(timeout, BackendClient::connect(&cfg)).await else {
-        return NodeProbe::Unreachable;
+    let mut refusal = None;
+    let connect = BackendClient::connect_noting(&cfg, None, &mut refusal);
+    let mut c = match tokio::time::timeout(timeout, connect).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(crate::backend::BackendError::Auth(_))) => return (NodeProbe::Unreachable, true),
+        // 57P01-57P03: it is stopping, crashed or still starting.
+        _ => {
+            let runs = refusal.is_some_and(|code| !code.starts_with("57P0"));
+            return (NodeProbe::Unreachable, runs);
+        }
     };
     let rec = tokio::time::timeout(timeout, c.simple_query("SELECT pg_is_in_recovery()::text"))
         .await
@@ -245,12 +260,12 @@ pub async fn probe_node(topo: &TopologyConfig, node: &PromoNode, timeout: Durati
         .and_then(|r| r.ok());
     let Some(rec) = rec else {
         c.close().await;
-        return NodeProbe::Unreachable;
+        return (NodeProbe::Unreachable, true);
     };
     let in_recovery = matches!(first_text(&rec), Some("true") | Some("t"));
     if !in_recovery {
         c.close().await;
-        return NodeProbe::Primary;
+        return (NodeProbe::Primary, true);
     }
     let lsn = tokio::time::timeout(
         timeout,
@@ -262,7 +277,7 @@ pub async fn probe_node(topo: &TopologyConfig, node: &PromoNode, timeout: Durati
     .and_then(|r| first_text(&r).and_then(crate::server::parse_pg_lsn))
     .unwrap_or(0);
     c.close().await;
-    NodeProbe::Standby { replay_lsn: lsn }
+    (NodeProbe::Standby { replay_lsn: lsn }, true)
 }
 
 /// Run a hook argv (no shell) with a bounded runtime and the promote env.
@@ -348,6 +363,10 @@ async fn do_promote(
 }
 
 /// One full promotion attempt: probe, choose, fence, promote, verify.
+///
+/// Every configured node is probed. A disabled one gets no traffic from this
+/// proxy and is never promoted, but while it runs as a primary other clients
+/// may write to it: no standby is promoted beside it.
 pub async fn attempt(
     cfg: &AutoPromoteConfig,
     topo: &TopologyConfig,
@@ -356,15 +375,23 @@ pub async fn attempt(
 ) -> Result<Promoted, Refusal> {
     let probe_timeout = Duration::from_secs(cfg.promote_timeout_secs.clamp(1, 10));
     let mut cands = Vec::new();
-    for (i, n) in nodes.iter().enumerate().filter(|(_, n)| n.enabled) {
-        match probe_node(topo, n, probe_timeout).await {
+    for (i, n) in nodes.iter().enumerate() {
+        let (found, runs) = probe(topo, n, probe_timeout).await;
+        match found {
             NodeProbe::Primary => return Err(Refusal::PrimaryAlive(n.address())),
-            NodeProbe::Standby { replay_lsn } if n.role == NodeRole::Standby => {
+            NodeProbe::Standby { replay_lsn } if n.enabled && n.role == NodeRole::Standby => {
                 cands.push(Candidate {
                     index: i,
                     replay_lsn,
                     lag_bytes: n.lag_bytes,
                 });
+            }
+            // A primary that is full, for example, still takes the writes of
+            // the sessions it has: a second one would split the data.
+            NodeProbe::Unreachable
+                if runs && (n.role != NodeRole::Standby || n.address() == old_primary) =>
+            {
+                return Err(Refusal::PrimaryAlive(n.address()));
             }
             _ => {}
         }
@@ -572,6 +599,163 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// A server that refuses every login with `code`.
+    async fn refusing(code: &'static str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    loop {
+                        let len = sock.read_u32().await.ok()? as usize;
+                        let mut body = vec![0; len - 4];
+                        sock.read_exact(&mut body).await.ok()?;
+                        if body[..4] != 80_877_103u32.to_be_bytes() {
+                            break;
+                        }
+                        sock.write_all(b"N").await.ok()?;
+                    }
+                    let body = format!("SFATAL\0VFATAL\0C{code}\0Mno\0\0");
+                    sock.write_u8(b'E').await.ok()?;
+                    sock.write_u32(body.len() as u32 + 4).await.ok()?;
+                    sock.write_all(body.as_bytes()).await.ok()
+                });
+            }
+        });
+        port
+    }
+
+    /// A primary that is full still takes the writes of the clients it has:
+    /// promoting a standby would make two. One that is starting up does not.
+    #[tokio::test]
+    async fn a_running_primary_is_not_replaced() {
+        for (code, runs) in [("53300", true), ("28P01", true), ("57P03", false)] {
+            let mut primary = node(refusing(code).await, NodeRole::Primary);
+            primary.host = "127.0.0.1".into();
+            let (cfg, topo) = (AutoPromoteConfig::default(), TopologyConfig::default());
+            let old = primary.address();
+            let refused = attempt(&cfg, &topo, &[primary], &old).await.err();
+            let expected = match runs {
+                true => Refusal::PrimaryAlive(old),
+                false => Refusal::NoCandidate,
+            };
+            assert_eq!(
+                refused.map(|r| r.to_string()),
+                Some(expected.to_string()),
+                "{code}"
+            );
+        }
+    }
+
+    /// A server that answers `pg_is_in_recovery()` with `recovery`, and how
+    /// often it was asked to promote.
+    async fn answering(
+        recovery: &'static str,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
+            let mut f = vec![kind];
+            f.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+            f.extend_from_slice(body);
+            f
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let promoted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = promoted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let count = count.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let len = sock.read_u32().await.ok()? as usize;
+                        let mut body = vec![0; len - 4];
+                        sock.read_exact(&mut body).await.ok()?;
+                        if body[..4] != 80_877_103u32.to_be_bytes() {
+                            break;
+                        }
+                        sock.write_all(b"N").await.ok()?;
+                    }
+                    let mut hello = frame(b'R', &[0, 0, 0, 0]);
+                    hello.extend(frame(b'Z', b"I"));
+                    sock.write_all(&hello).await.ok()?;
+                    while let Ok(kind) = sock.read_u8().await {
+                        let len = sock.read_u32().await.ok()? as usize;
+                        let mut body = vec![0; len - 4];
+                        sock.read_exact(&mut body).await.ok()?;
+                        if kind != b'Q' {
+                            continue;
+                        }
+                        let sql = String::from_utf8_lossy(&body);
+                        let cell = if sql.contains("pg_promote") {
+                            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            "true"
+                        } else if sql.contains("pg_is_in_recovery") {
+                            recovery
+                        } else {
+                            "0/10"
+                        };
+                        // One text column named "c", one row.
+                        let mut column = b"\0\x01c\0\0\0\0\0\0\0".to_vec();
+                        column.extend_from_slice(&25u32.to_be_bytes());
+                        column.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0]);
+                        let mut row = vec![0, 1];
+                        row.extend_from_slice(&(cell.len() as u32).to_be_bytes());
+                        row.extend_from_slice(cell.as_bytes());
+                        let mut out = frame(b'T', &column);
+                        out.extend(frame(b'D', &row));
+                        out.extend(frame(b'C', b"SELECT 1\0"));
+                        out.extend(frame(b'Z', b"I"));
+                        sock.write_all(&out).await.ok()?;
+                    }
+                    Some(())
+                });
+            }
+        });
+        (port, promoted)
+    }
+
+    /// Disabling a primary stops this proxy's traffic, not the server: while
+    /// it takes writes, or runs but cannot be asked, no standby is promoted.
+    #[tokio::test]
+    async fn a_disabled_primary_that_runs_is_not_replaced() {
+        let (writable, _) = answering("false").await;
+        for port in [writable, refusing("53300").await] {
+            let (standby_port, promoted) = answering("true").await;
+            let mut primary = node(port, NodeRole::Primary);
+            let mut standby = node(standby_port, NodeRole::Standby);
+            primary.host = "127.0.0.1".into();
+            primary.enabled = false;
+            standby.host = "127.0.0.1".into();
+            let cfg = AutoPromoteConfig {
+                promote_timeout_secs: 1,
+                ..AutoPromoteConfig::default()
+            };
+            let old = primary.address();
+            let refused = attempt(&cfg, &TopologyConfig::default(), &[standby, primary], &old)
+                .await
+                .err();
+            assert_eq!(refused, Some(Refusal::PrimaryAlive(old)));
+            assert_eq!(promoted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    /// A disabled standby is probed, never promoted.
+    #[tokio::test]
+    async fn a_disabled_standby_is_no_candidate() {
+        let (port, promoted) = answering("true").await;
+        let mut standby = node(port, NodeRole::Standby);
+        standby.host = "127.0.0.1".into();
+        standby.enabled = false;
+        let cfg = AutoPromoteConfig::default();
+        let refused = attempt(&cfg, &TopologyConfig::default(), &[standby], "")
+            .await
+            .err();
+        assert_eq!(refused, Some(Refusal::NoCandidate));
+        assert_eq!(promoted.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

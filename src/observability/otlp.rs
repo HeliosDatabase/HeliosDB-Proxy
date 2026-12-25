@@ -4,7 +4,7 @@
 //! the `observability` feature adds zero protobuf/gRPC crates and zero new
 //! transitive licenses or advisories.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 use super::traceparent::encode_hex;
 use crate::config::ObservabilityConfig;
@@ -156,7 +157,7 @@ pub fn encode_export_request(
 }
 
 /// Snapshot of exporter counters for `/metrics` and `/metrics/prometheus`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ExporterStats {
     pub endpoint_configured: bool,
     pub exported_spans: u64,
@@ -167,17 +168,22 @@ pub struct ExporterStats {
 
 /// Bounded, non-blocking batching OTLP/HTTP JSON exporter.
 pub struct OtlpExporter {
-    endpoint: Option<String>,
+    /// Where spans go; `None` without an `otlp_endpoint`.
+    collector: Option<(reqwest::Client, reqwest::Url)>,
     service_name: String,
     deployment_environment: Option<String>,
     max_queue_size: usize,
     max_batch_size: usize,
     export_interval: Duration,
-    headers: BTreeMap<String, String>,
-    client: Option<reqwest::Client>,
+    export_timeout: Duration,
     queue: Mutex<VecDeque<SpanRecord>>,
     notify: Notify,
+    /// Set and read under the queue lock: nothing is queued after it.
     shutdown: AtomicBool,
+    /// The background task, until [`Self::shutdown`] ends it.
+    worker: Mutex<Option<JoinHandle<()>>>,
+    /// Whether the last export went wrong, which has been logged then.
+    failing: AtomicBool,
     exported_spans: AtomicU64,
     dropped_spans: AtomicU64,
     export_failures: AtomicU64,
@@ -186,7 +192,7 @@ pub struct OtlpExporter {
 impl std::fmt::Debug for OtlpExporter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OtlpExporter")
-            .field("endpoint_configured", &self.endpoint.is_some())
+            .field("endpoint_configured", &self.collector.is_some())
             .field("service_name", &self.service_name)
             .field("max_queue_size", &self.max_queue_size)
             .field("max_batch_size", &self.max_batch_size)
@@ -197,56 +203,57 @@ impl std::fmt::Debug for OtlpExporter {
 
 impl OtlpExporter {
     /// Construct a new exporter from validated `[observability]` config.
-    pub fn new(cfg: &ObservabilityConfig) -> Result<Self, String> {
-        let endpoint = cfg
-            .otlp_endpoint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let client = if endpoint.is_some() {
-            Some(
-                reqwest::Client::builder()
-                    .timeout(Duration::from_millis(cfg.export_timeout_ms.max(1)))
+    pub fn new(cfg: &ObservabilityConfig) -> crate::Result<Self> {
+        let export_timeout = Duration::from_millis(cfg.export_timeout_ms.max(1));
+        let collector = match cfg.collector_url()? {
+            Some(url) => {
+                let client = reqwest::Client::builder()
+                    .timeout(export_timeout)
+                    // A redirect would take the configured headers, API keys
+                    // included, to another host, and drop the spans.
+                    .redirect(reqwest::redirect::Policy::none())
+                    .default_headers(cfg.collector_headers()?)
                     .build()
-                    .map_err(|e| format!("failed to build OTLP HTTP client: {e}"))?,
-            )
-        } else {
-            None
+                    .map_err(|e| {
+                        crate::ProxyError::Config(format!("failed to build OTLP HTTP client: {e}"))
+                    })?;
+                Some((client, url))
+            }
+            None => None,
         };
         Ok(Self {
-            endpoint,
+            collector,
             service_name: cfg.service_name.clone(),
             deployment_environment: cfg.deployment_environment.clone(),
             max_queue_size: cfg.max_queue_size.max(1),
             max_batch_size: cfg.max_batch_size.max(1),
             export_interval: Duration::from_millis(cfg.export_interval_ms.max(1)),
-            headers: cfg.headers.clone(),
-            client,
+            export_timeout,
             queue: Mutex::new(VecDeque::new()),
             notify: Notify::new(),
             shutdown: AtomicBool::new(false),
+            worker: Mutex::new(None),
+            failing: AtomicBool::new(false),
             exported_spans: AtomicU64::new(0),
             dropped_spans: AtomicU64::new(0),
             export_failures: AtomicU64::new(0),
         })
     }
 
-    /// Whether a remote OTLP HTTP endpoint is configured.
-    #[inline]
-    pub fn has_endpoint(&self) -> bool {
-        self.endpoint.is_some()
+    /// The configured OTLP/HTTP endpoint.
+    pub fn endpoint(&self) -> Option<&reqwest::Url> {
+        self.collector.as_ref().map(|(_, url)| url)
     }
 
-    /// Non-blocking enqueue; drops newest span and increments `dropped_spans`
-    /// if the queue is at capacity.
+    /// Non-blocking enqueue. A span that finds the queue full, or closed by
+    /// [`Self::shutdown`], only adds to `dropped_spans`.
     pub fn enqueue(&self, span: SpanRecord) {
-        if self.endpoint.is_none() || self.shutdown.load(Ordering::Relaxed) {
+        if self.collector.is_none() {
             return;
         }
         let should_notify = {
             let mut q = self.queue.lock();
-            if q.len() >= self.max_queue_size {
+            if q.len() >= self.max_queue_size || self.shutdown.load(Ordering::Relaxed) {
                 self.dropped_spans.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -261,7 +268,7 @@ impl OtlpExporter {
     /// Snapshot current exporter counters.
     pub fn stats(&self) -> ExporterStats {
         ExporterStats {
-            endpoint_configured: self.endpoint.is_some(),
+            endpoint_configured: self.collector.is_some(),
             exported_spans: self.exported_spans.load(Ordering::Relaxed),
             dropped_spans: self.dropped_spans.load(Ordering::Relaxed),
             export_failures: self.export_failures.load(Ordering::Relaxed),
@@ -270,19 +277,44 @@ impl OtlpExporter {
     }
 
     /// Spawn the background periodic batch exporter when an endpoint is set.
-    pub fn spawn_background(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
-        self.endpoint.as_ref()?;
-        let exporter = Arc::clone(self);
-        Some(tokio::spawn(async move {
-            exporter.run_loop().await;
-        }))
+    pub fn spawn_background(self: &Arc<Self>) {
+        if self.collector.is_some() {
+            let exporter = Arc::clone(self);
+            let worker = tokio::spawn(async move { exporter.run_loop().await });
+            *self.worker.lock() = Some(worker);
+        }
     }
 
-    /// Mark shutdown and flush all queued spans.
+    /// Let the background task send the batch it is at and what is queued, and
+    /// end it. All of that has one `export_timeout_ms`; the spans that are left
+    /// after it are dropped.
     pub async fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
-        self.notify.notify_waiters();
-        self.flush_all().await;
+        let dropped_before = self.dropped_spans.load(Ordering::Relaxed);
+        {
+            let _queue = self.queue.lock();
+            self.shutdown.store(true, Ordering::Release);
+        }
+        // Also reaches a task that is exporting: it does not wait again.
+        self.notify.notify_one();
+        let worker = self.worker.lock().take();
+        if let Some(mut worker) = worker {
+            let ended = tokio::time::timeout(self.export_timeout, &mut worker).await;
+            if ended.is_err() {
+                worker.abort();
+                // Until the spans of the batch it was at are counted.
+                let _ = worker.await;
+            }
+        }
+        let left = self.queue.lock().drain(..).count() as u64;
+        self.dropped_spans.fetch_add(left, Ordering::Relaxed);
+        let lost = self.dropped_spans.load(Ordering::Relaxed) - dropped_before;
+        if lost > 0 {
+            tracing::warn!(
+                target: "helios::observability",
+                spans = lost,
+                "trace spans lost at shutdown: the collector did not take them in time"
+            );
+        }
     }
 
     /// Drain and POST all currently queued spans in batches.
@@ -304,66 +336,136 @@ impl OtlpExporter {
                 _ = ticker.tick() => {}
                 _ = self.notify.notified() => {}
             }
+            // Read before the flush, so that the last flush finds every span.
+            let last = self.shutdown.load(Ordering::Acquire);
             self.flush_all().await;
-            if self.shutdown.load(Ordering::Acquire) {
+            if last {
                 break;
             }
         }
     }
 
-    fn drain_batch(&self) -> Vec<SpanRecord> {
+    pub(super) fn drain_batch(&self) -> Vec<SpanRecord> {
         let mut q = self.queue.lock();
         let n = q.len().min(self.max_batch_size);
         q.drain(..n).collect()
     }
 
     async fn post_batch(&self, batch: &[SpanRecord]) {
-        let (Some(client), Some(endpoint)) = (self.client.as_ref(), self.endpoint.as_deref())
-        else {
+        let Some((client, endpoint)) = &self.collector else {
             return;
+        };
+        let spans = batch.len() as u64;
+        let mut lost = LostSpans {
+            count: spans,
+            dropped: &self.dropped_spans,
         };
         let payload = encode_export_request(
             &self.service_name,
             self.deployment_environment.as_deref(),
             batch,
         );
-        let mut req = client
-            .post(endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .json(&payload);
-        for (k, v) in &self.headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        match req.send().await {
+        let trouble = match client.post(endpoint.clone()).json(&payload).send().await {
             Ok(resp) if resp.status().is_success() => {
+                lost.count = rejected_spans(resp).await.min(spans);
                 self.exported_spans
-                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    .fetch_add(spans - lost.count, Ordering::Relaxed);
+                (lost.count > 0)
+                    .then(|| format!("the collector rejected {} of {spans} spans", lost.count))
             }
             Ok(resp) => {
                 self.export_failures.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(
-                    target: "helios::observability",
-                    status = %resp.status(),
-                    spans = batch.len(),
-                    "OTLP HTTP/JSON export returned non-success status"
-                );
+                let status = resp.status();
+                Some(if status.is_redirection() {
+                    format!("HTTP {status}, and redirects are not followed")
+                } else {
+                    format!("HTTP {status}")
+                })
             }
             Err(err) => {
                 self.export_failures.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(
-                    target: "helios::observability",
-                    error = %err,
-                    spans = batch.len(),
-                    "OTLP HTTP/JSON export failed"
-                );
+                Some(with_causes(err))
             }
+        };
+        self.note_outcome(trouble);
+    }
+
+    /// Log when exports start to go wrong and when they work again; a collector
+    /// that stays away must not fill the log.
+    fn note_outcome(&self, trouble: Option<String>) {
+        let was_failing = self.failing.swap(trouble.is_some(), Ordering::Relaxed);
+        match trouble {
+            Some(reason) if was_failing => tracing::debug!(
+                target: "helios::observability",
+                %reason,
+                "OTLP trace export failed again"
+            ),
+            Some(reason) => tracing::warn!(
+                target: "helios::observability",
+                %reason,
+                "OTLP trace export failed, its spans are lost; \
+                 until it works again, further failures are logged at debug level"
+            ),
+            None if was_failing => tracing::info!(
+                target: "helios::observability",
+                "OTLP trace export works again"
+            ),
+            None => {}
         }
     }
+}
+
+/// The spans of a batch that the collector has not taken: all of them until it
+/// answers. Counted as dropped at the end, also when the export is cut off.
+struct LostSpans<'a> {
+    count: u64,
+    dropped: &'a AtomicU64,
+}
+
+impl Drop for LostSpans<'_> {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(self.count, Ordering::Relaxed);
+    }
+}
+
+/// How many spans the collector refused in a reply with a success status
+/// (`partialSuccess`).
+async fn rejected_spans(mut resp: reqwest::Response) -> u64 {
+    /// An OTLP reply is a counter and a message; anything longer is not one.
+    const MAX_REPLY_BYTES: usize = 64 * 1024;
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_REPLY_BYTES {
+            return 0;
+        }
+    }
+    let reply: Value = serde_json::from_slice(&body).unwrap_or_default();
+    // Protobuf's JSON form writes 64-bit numbers as strings.
+    let rejected = &reply["partialSuccess"]["rejectedSpans"];
+    rejected
+        .as_u64()
+        .or_else(|| rejected.as_str()?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// `err` and its causes, which name the actual problem, without the URL: it can
+/// contain credentials.
+fn with_causes(err: reqwest::Error) -> String {
+    let err = err.without_url();
+    let mut text = err.to_string();
+    let mut cause = std::error::Error::source(&err);
+    while let Some(e) = cause {
+        text.push_str(&format!(": {e}"));
+        cause = e.source();
+    }
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observability::CapturedLog;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -405,58 +507,52 @@ mod tests {
         assert_eq!(s["status"]["code"], 1);
     }
 
-    #[tokio::test]
-    async fn exporter_posts_otlp_json_and_tracks_drops() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 16 * 1024];
-            let mut collected = Vec::new();
-            loop {
-                let n = sock.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                collected.extend_from_slice(&buf[..n]);
-                if let Some(pos) = collected.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&collected[..pos]);
-                    let len = head
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    if collected.len() >= pos + 4 + len {
-                        sock.write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                        )
-                        .await
-                        .unwrap();
-                        let body = collected[pos + 4..pos + 4 + len].to_vec();
-                        return (head.into_owned(), String::from_utf8(body).unwrap());
-                    }
+    /// Accept one connection, read its request and answer it with `reply`.
+    /// Returns the head and the body of the request.
+    async fn answer(listener: &TcpListener, reply: &str) -> (String, String) {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut collected = Vec::new();
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0, "incomplete HTTP request");
+            collected.extend_from_slice(&buf[..n]);
+            if let Some(pos) = collected.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&collected[..pos]);
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if collected.len() >= pos + 4 + len {
+                    sock.write_all(reply.as_bytes()).await.unwrap();
+                    let body = collected[pos + 4..pos + 4 + len].to_vec();
+                    return (head.into_owned(), String::from_utf8(body).unwrap());
                 }
             }
-            panic!("incomplete HTTP request");
-        });
+        }
+    }
 
-        let mut cfg = ObservabilityConfig {
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+    /// Settings for a collector at `addr`, one span per batch.
+    fn config(addr: std::net::SocketAddr) -> ObservabilityConfig {
+        ObservabilityConfig {
             enabled: true,
             otlp_endpoint: Some(format!("http://{addr}/v1/traces")),
-            service_name: "proxy-test".to_string(),
-            max_queue_size: 1,
             max_batch_size: 1,
-            export_interval_ms: 50,
-            export_timeout_ms: 2000,
+            // Not reached on a slow host.
+            export_timeout_ms: 60_000,
             ..Default::default()
-        };
-        cfg.headers.insert("x-test-hdr".into(), "ok".into());
-        let exporter = OtlpExporter::new(&cfg).unwrap();
-        let make_span = |name: &str| SpanRecord {
+        }
+    }
+
+    fn make_span(name: &str) -> SpanRecord {
+        SpanRecord {
             trace_id: [0xaa; 16],
             span_id: [0xbb; 8],
             parent_span_id: None,
@@ -467,10 +563,19 @@ mod tests {
             attributes: Vec::new(),
             status_code: StatusCode::Ok,
             status_message: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn exporter_posts_otlp_json_and_tracks_drops() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config(listener.local_addr().unwrap());
+        cfg.max_queue_size = 1;
+        cfg.headers.insert("x-test-hdr".into(), "ok".into());
+        let exporter = OtlpExporter::new(&cfg).unwrap();
         exporter.enqueue(make_span("first"));
         exporter.enqueue(make_span("dropped"));
-        exporter.flush_all().await;
+        let ((), (head, body)) = tokio::join!(exporter.flush_all(), answer(&listener, OK));
 
         let stats = exporter.stats();
         assert_eq!(stats.exported_spans, 1);
@@ -478,13 +583,136 @@ mod tests {
         assert_eq!(stats.export_failures, 0);
         assert_eq!(stats.queued_spans, 0);
 
-        let (head, body) = server.await.unwrap();
         assert!(head.contains("POST /v1/traces HTTP/1.1"));
-        assert!(head.to_ascii_lowercase().contains("x-test-hdr: ok"));
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("x-test-hdr: ok"));
+        assert!(head.contains("content-type: application/json"));
         let json: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             json["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"],
             "first"
         );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let reply = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{}/login\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n",
+            elsewhere.local_addr().unwrap()
+        );
+        let exporter = OtlpExporter::new(&config(listener.local_addr().unwrap())).unwrap();
+        exporter.enqueue(make_span("lost"));
+        tokio::join!(exporter.flush_all(), answer(&listener, &reply));
+
+        assert!(elsewhere.accept().is_err(), "a connection was made");
+        let stats = exporter.stats();
+        assert_eq!(stats.exported_spans, 0);
+        assert_eq!(stats.dropped_spans, 1);
+        assert_eq!(stats.export_failures, 1);
+    }
+
+    #[tokio::test]
+    async fn failures_and_recovery_are_logged_once_and_lost_spans_counted() {
+        const FAILED: &str = "HTTP/1.1 503 Service Unavailable\r\n\
+                              Content-Length: 0\r\nConnection: close\r\n\r\n";
+        const REJECTED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\
+                                {\"partialSuccess\":{\"rejectedSpans\":\"1\"}}";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config(listener.local_addr().unwrap());
+        cfg.headers.insert("x-api-key".into(), "hunter2".into());
+        let exporter = OtlpExporter::new(&cfg).unwrap();
+
+        let (log, _guard) = CapturedLog::start();
+        for reply in [FAILED, FAILED, OK, REJECTED] {
+            exporter.enqueue(make_span("one"));
+            tokio::join!(exporter.flush_all(), answer(&listener, reply));
+        }
+        let lines = log.lines();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        for (line, (level, text)) in lines.iter().zip([
+            ("WARN", "HTTP 503"),
+            ("DEBUG", "HTTP 503"),
+            ("INFO", "works again"),
+            ("WARN", "rejected 1 of 1 spans"),
+        ]) {
+            assert!(line.contains(level) && line.contains(text), "{line}");
+            assert!(!line.contains("hunter2"), "{line}");
+        }
+        let stats = exporter.stats();
+        assert_eq!(stats.exported_spans, 1);
+        assert_eq!(stats.dropped_spans, 3);
+        assert_eq!(stats.export_failures, 2);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_collector_is_logged_with_its_cause_but_no_url() {
+        // Bound, so nobody else gets the port, but not listening.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut cfg = config(addr);
+        cfg.otlp_endpoint = Some(format!("http://user:hunter2@{addr}/v1/traces"));
+        let exporter = OtlpExporter::new(&cfg).unwrap();
+        let (log, _guard) = CapturedLog::start();
+        exporter.enqueue(make_span("lost"));
+        exporter.flush_all().await;
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("refused"), "{}", lines[0]);
+        assert!(!lines[0].contains("hunter2"), "{}", lines[0]);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_the_batch_in_progress() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = config(listener.local_addr().unwrap());
+        let exporter = Arc::new(OtlpExporter::new(&cfg).unwrap());
+        exporter.spawn_background();
+        exporter.enqueue(make_span("in progress"));
+        while exporter.stats().queued_spans > 0 {
+            tokio::task::yield_now().await;
+        }
+        let (stats, _) = tokio::join!(
+            async {
+                exporter.shutdown().await;
+                exporter.stats()
+            },
+            async {
+                // The collector answers only once the shutdown has begun.
+                while !exporter.shutdown.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+                answer(&listener, OK).await
+            }
+        );
+        assert_eq!(stats.exported_spans, 1);
+        assert_eq!(stats.dropped_spans, 0);
+        // A span that ends after the shutdown is counted, not queued.
+        exporter.enqueue(make_span("late"));
+        assert_eq!(exporter.stats().dropped_spans, 1);
+        assert_eq!(exporter.stats().queued_spans, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_gives_a_dead_collector_one_timeout() {
+        // The kernel accepts the connections; nobody answers them.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = config(listener.local_addr().unwrap());
+        let exporter = Arc::new(OtlpExporter::new(&cfg).unwrap());
+        exporter.spawn_background();
+        for _ in 0..4 {
+            exporter.enqueue(make_span("lost"));
+        }
+        let begun = tokio::time::Instant::now();
+        exporter.shutdown().await;
+        assert!(begun.elapsed() < 2 * exporter.export_timeout);
+        let stats = exporter.stats();
+        assert_eq!(stats.exported_spans, 0);
+        assert_eq!(stats.dropped_spans, 4);
+        assert_eq!(stats.queued_spans, 0);
     }
 }

@@ -1075,7 +1075,7 @@ tls_sni = "ep-cool-leaf.us-east-2.aws.neon.tech"
         let k2 = ProxyServer::pool_key_for("n:5432", &sess_mixed).await;
         assert_eq!(
             k1, k2,
-            "POOL_IDENTITY_PARAMS lookup must be case-insensitive"
+            "the names of startup parameters are case-insensitive"
         );
     }
 

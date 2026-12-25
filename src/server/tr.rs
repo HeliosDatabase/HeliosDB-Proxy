@@ -18,6 +18,11 @@ use crate::metrics_hist::ReplayRefusal;
 // a COMMIT whose outcome is unknown is never retried.
 // ---------------------------------------------------------------------------
 
+/// Part of the error of a statement of the session (a `SET`, one of its
+/// transaction) that the proxy ran on another connection and that the backend
+/// refused there. The backend itself is well.
+pub(super) const REPLAY_REFUSED_MARKER: &str = "backend rejected replayed statement";
+
 /// Where a backend fault struck relative to the in-flight request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FaultPhase {
@@ -452,7 +457,11 @@ impl ProxyServer {
         batch: &[u8],
         write_timeout: Duration,
     ) -> std::result::Result<(), (ProxyError, FaultPhase)> {
-        let message = match tokio::time::timeout(write_timeout, stream.write_all(batch)).await {
+        let write = async {
+            stream.write_all(batch).await?;
+            stream.flush().await
+        };
+        let message = match tokio::time::timeout(write_timeout, write).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(e)) => format!("Backend write error: {}", e),
             Err(_) => "Backend write timeout".to_string(),
@@ -460,17 +469,17 @@ impl ProxyServer {
         Err((ProxyError::Network(message), FaultPhase::OutcomeUnknown))
     }
 
-    /// Record the `ReadyForQuery` that closed a response: the hot-path
-    /// `in_transaction` flag plus the raw status byte and whether the response
-    /// carried an `ErrorResponse` (both read by the in-session TR bookkeeping).
-    /// Publish the TR-06 observation of the response that just completed (or
-    /// clear it when none was taken) for the recorder to attach to its entry.
-    pub(super) fn note_observation(session: &ClientSession, obs: Option<&Observation>) {
+    /// Publish the TR-06 observation of the response that just completed with
+    /// the transaction `status` (or clear it when none was taken) for the
+    /// recorder to attach to its entry. With a transaction open whose `BEGIN`
+    /// was not observed there is nothing a replay could be compared with.
+    pub(super) fn note_observation(session: &ClientSession, status: u8, obs: Option<&Observation>) {
         let (digest, unverifiable) = match obs {
-            Some(o) => match o.finish() {
+            Some(o) if o.in_transaction => match o.finish() {
                 Some(d) => (d, false),
                 None => (0, true),
             },
+            Some(_) => (0, status != b'I'),
             None => (0, false),
         };
         session
@@ -515,6 +524,9 @@ impl ProxyServer {
         false
     }
 
+    /// Record the `ReadyForQuery` that closed a response: the hot-path
+    /// `in_transaction` flag plus the raw status byte and whether the response
+    /// carried an `ErrorResponse` (both read by the in-session TR bookkeeping).
     pub(super) fn note_ready_for_query(session: &ClientSession, status: u8, had_error: bool) {
         let st = TransactionStatus::from_byte(status);
         session.in_transaction.store(
@@ -782,6 +794,85 @@ impl ProxyServer {
             2 => kw(1, "WORK") || kw(1, "TRANSACTION"),
             _ => false,
         }
+    }
+
+    /// The answers (without a ReadyForQuery) to an extended `batch` that does
+    /// no more than prepare, bind and run the end of the transaction the proxy
+    /// aborted, and whether it ran it. As in PostgreSQL's failed transaction,
+    /// a `COMMIT` is answered `ROLLBACK`: the backend that replaced the lost
+    /// one has no transaction and would answer `COMMIT`. `None` for any other
+    /// batch. `held`: the unnamed `Parse` kept ahead of the batch; `text`: the
+    /// SQL of the session's statement of that name.
+    pub(super) fn aborted_end_reply<'a>(
+        batch: &[u8],
+        held: Option<&[u8]>,
+        text: impl Fn(&str) -> Option<&'a str>,
+    ) -> Option<(Vec<u8>, bool)> {
+        use super::frames::{next_frontend_frame as frame, split_cstring as cstring};
+        const PARSE_COMPLETE: [u8; 5] = [b'1', 0, 0, 0, 4];
+        const NO_DATA: [u8; 5] = [b'n', 0, 0, 0, 4];
+        let ends = |name: &[u8]| {
+            let name = std::str::from_utf8(name).ok()?;
+            text(name).filter(|sql| Self::tr_ends_transaction(sql))
+        };
+        let mut reply = Vec::new();
+        let (mut names_end, mut ended) = (false, false);
+        let mut portals: Vec<&[u8]> = Vec::new();
+        if let Some(parse) = held {
+            Self::parse_msg_sql(parse).filter(|sql| Self::tr_ends_transaction(sql))?;
+            reply.extend_from_slice(&PARSE_COMPLETE);
+            names_end = true;
+        }
+        let mut rest = batch;
+        while !rest.is_empty() {
+            let (tag, body) = frame(&mut rest)?;
+            // What follows the end in its cycle would run: not answered here.
+            if ended && !matches!(tag, b'C' | b'H' | b'S') {
+                return None;
+            }
+            match tag {
+                b'P' => {
+                    let (_, sql) = cstring(body)?;
+                    let sql = std::str::from_utf8(cstring(sql)?.0).ok()?;
+                    if !Self::tr_ends_transaction(sql) {
+                        return None;
+                    }
+                    reply.extend_from_slice(&PARSE_COMPLETE);
+                    names_end = true;
+                }
+                b'B' => {
+                    let (portal, body) = cstring(body)?;
+                    ends(cstring(body)?.0)?;
+                    portals.push(portal);
+                    reply.extend_from_slice(&[b'2', 0, 0, 0, 4]);
+                    names_end = true;
+                }
+                b'D' => {
+                    let (kind, name) = body.split_first()?;
+                    let name = cstring(name)?.0;
+                    if *kind == b'S' {
+                        ends(name)?;
+                        // It takes no parameters.
+                        reply.extend_from_slice(&[b't', 0, 0, 0, 6, 0, 0]);
+                    } else if !portals.contains(&name) {
+                        return None;
+                    }
+                    reply.extend_from_slice(&NO_DATA);
+                    names_end = true;
+                }
+                b'E' => {
+                    if !portals.contains(&cstring(body)?.0) {
+                        return None;
+                    }
+                    reply.extend_from_slice(&Self::create_command_complete("ROLLBACK"));
+                    ended = true;
+                }
+                b'C' => reply.extend_from_slice(&[b'3', 0, 0, 0, 4]),
+                b'H' | b'S' => {}
+                _ => return None,
+            }
+        }
+        names_end.then_some((reply, ended))
     }
 
     /// Is this simple-protocol statement a session-level GUC change worth
@@ -1322,8 +1413,8 @@ impl ProxyServer {
                     let b = bytes[pos];
                     if b.is_ascii_whitespace()
                         || matches!(b, b'=' | b';' | b'\'' | b'.' | b'"')
-                        || tail[pos..].starts_with("/*")
-                        || tail[pos..].starts_with("--")
+                        || bytes[pos..].starts_with(b"/*")
+                        || bytes[pos..].starts_with(b"--")
                     {
                         break;
                     }
@@ -1839,7 +1930,7 @@ impl ProxyServer {
             let rest = core[pos + "helios.min_lsn".len()..].trim_start();
             let val_part = if let Some(after_eq) = rest.strip_prefix('=') {
                 after_eq.trim()
-            } else if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("to") {
+            } else if crate::protocol::starts_with_ci(rest, "to") {
                 rest[2..].trim()
             } else {
                 return;
@@ -2486,6 +2577,9 @@ impl ProxyServer {
         Some((true, true, name_tok.ident.clone(), name_tok.end))
     }
 
+    /// Whether the rest of a `CREATE TEMP TABLE name` fills the table, says
+    /// what a commit does to it, or has no column list: such a table is not
+    /// restored. A `--` comment ends at the first `\n` or `\r`.
     fn has_top_level_populate_or_commit(tail: &str) -> bool {
         let mut depth = 0usize;
         let bytes = tail.as_bytes();
@@ -2522,7 +2616,7 @@ impl ProxyServer {
                     }
                 }
                 b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                    while i < bytes.len() && bytes[i] != b'\n' {
+                    while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
                         i += 1;
                     }
                 }
@@ -3015,26 +3109,25 @@ impl ProxyServer {
             }
             // TR-06: a statement executed inside the transaction must carry a
             // verifiable observation, or the transaction cannot be replayed.
+            // For the request that opened it this is what followed its BEGIN.
             let mut logged = entry();
-            if prev_status == b'T' {
-                if session
-                    .last_response_unverifiable
-                    .swap(false, std::sync::atomic::Ordering::Relaxed)
-                {
-                    ts.non_replayable = true;
-                    ts.statements = Vec::new();
-                    ts.replay_bytes = 0;
-                    tracing::debug!(
-                        target: "helios::tr",
-                        "response exceeded [limits] tr_max_observation_bytes; transaction marked non-replayable"
-                    );
-                    break 'record;
-                }
-                let d = session
-                    .last_response_digest
-                    .swap(0, std::sync::atomic::Ordering::Relaxed);
-                logged.result_checksum = (d != 0).then_some(d);
+            if session
+                .last_response_unverifiable
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                ts.non_replayable = true;
+                ts.statements = Vec::new();
+                ts.replay_bytes = 0;
+                tracing::debug!(
+                    target: "helios::tr",
+                    "response not observed whole (over [limits] tr_max_observation_bytes, or its BEGIN was not seen); transaction marked non-replayable"
+                );
+                break 'record;
             }
+            let d = session
+                .last_response_digest
+                .swap(0, std::sync::atomic::Ordering::Relaxed);
+            logged.result_checksum = (d != 0).then_some(d);
             if !sql.is_empty() && Self::tr_session_snapshot_sensitive(session, sql, &tr.gucs) {
                 ts.non_replayable = true;
                 ts.statements = Vec::new();
@@ -3074,6 +3167,11 @@ impl ProxyServer {
             session.tr_replay_tainted.store(true, Ordering::Relaxed);
         }
         let sql = Self::simple_request_sql(msg);
+        if sql.is_none() {
+            // Text that is not UTF-8 cannot be recorded, so a transaction it
+            // is part of cannot be run again.
+            session.tr_replay_tainted.store(true, Ordering::Relaxed);
+        }
         // Not UTF-8 (a client_encoding such as LATIN1): `tr_after_response`
         // cannot read its settings; they are read below from the raw bytes.
         // A FunctionCall's payload is not SQL at all.
@@ -3619,7 +3717,7 @@ impl ProxyServer {
         write_timeout: Duration,
         read_timeout: Duration,
         max_frame_bytes: usize,
-        expected: Option<(u64, usize)>,
+        expected: Option<(u64, Observation)>,
     ) -> Result<u8> {
         let msg = crate::protocol::QueryMessage {
             query: sql.to_string(),
@@ -3630,16 +3728,16 @@ impl ProxyServer {
             .await
             .map_err(|_| ProxyError::Network("replay write timeout".to_string()))?
             .map_err(|e| ProxyError::Network(format!("replay write error: {}", e)))?;
-        let mut obs = expected.map(|(_, cap)| Observation::new(cap));
+        let (want, mut obs) = expected.unzip();
         let (status, had_error) =
             Self::drain_until_ready(backend, read_timeout, max_frame_bytes, obs.as_mut()).await?;
         if had_error {
             return Err(ProxyError::Protocol(format!(
-                "backend rejected replayed statement: {}",
+                "{REPLAY_REFUSED_MARKER}: {}",
                 Self::tr_short_sql(sql)
             )));
         }
-        if let (Some((want, _)), Some(obs)) = (expected, obs.as_ref()) {
+        if let (Some(want), Some(obs)) = (want, obs.as_ref()) {
             if obs.finish() != Some(want) {
                 return Err(ProxyError::Protocol(format!(
                     "replayed statement returned a different result than the client observed: {}",
@@ -3719,6 +3817,38 @@ impl ProxyServer {
         Ok(())
     }
 
+    /// Wait until the pool holds a connection to `node` for the session's
+    /// identity, or the routing changes. A session whose password the proxy
+    /// does not hold (pass-through authentication) can be served only by a
+    /// connection that a client logged in on, once its session releases it.
+    /// `false` at `deadline`, and where no connections are pooled.
+    async fn await_parked_conn(
+        node: &str,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        changes: &mut tokio::sync::watch::Receiver<u64>,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        #[cfg(feature = "pool-modes")]
+        if let Some(pool) = state.backend_pool.as_ref() {
+            let key = Self::pool_key_for(node, session).await;
+            while pool.idle_count_for(&key) == 0 {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let look_again = (now + state.switchover.standby_redial).min(deadline);
+                tokio::select! {
+                    changed = changes.changed() => return changed.is_ok(),
+                    _ = tokio::time::sleep_until(look_again) => {}
+                }
+            }
+            return true;
+        }
+        let _ = (node, session, state, changes, deadline);
+        false
+    }
+
     /// Re-home the session: wait for a healthy primary (bounded by
     /// `write_timeout_secs`), dial it (startup params re-sent by
     /// `ensure_conn`), restore the tracked session GUCs, and make it the
@@ -3749,6 +3879,7 @@ impl ProxyServer {
         let seed = session.id.as_u128() as u64;
         let mut attempt: u32 = 0;
         let mut changes = state.routing.subscribe();
+        let mut parked_until = None;
         loop {
             let node = Self::select_primary_until(session, state, config, deadline).await?;
             // Routing can retain another node's socket with an unpublished
@@ -3864,7 +3995,20 @@ impl ProxyServer {
                         }
                     }
                 }
-                Err(e @ ProxyError::Auth(_)) => return Err(e),
+                Err(e @ ProxyError::Auth(_)) => {
+                    // Long enough for a burst. After a restart of the primary
+                    // no connection of this login is left, and only a client
+                    // that logs in again brings one: this one has to.
+                    let until = *parked_until.get_or_insert_with(|| {
+                        deadline.min(tokio::time::Instant::now() + config.health.check_interval())
+                    });
+                    if e.to_string().contains(super::auth::NO_CREDENTIAL_MARKER)
+                        && Self::await_parked_conn(&node, session, state, &mut changes, until).await
+                    {
+                        continue;
+                    }
+                    return Err(e);
+                }
                 Err(e) => e,
             };
             Self::record_backend_failure(state, &node, &err.to_string());
@@ -3933,28 +4077,30 @@ impl ProxyServer {
         let ob = state.limits.tr_max_observation_bytes;
         let total = entries.len();
         for (i, st) in entries.iter().enumerate() {
+            // The first entry is the request that opened the transaction.
+            let expected = st.result_checksum.map(|want| {
+                let observation = if i == 0 {
+                    Observation::from_begin(ob)
+                } else {
+                    Observation::new(ob)
+                };
+                (want, observation)
+            });
             let status = match &st.extended {
                 None => {
                     // A simple Query, even one the backend rejects.
                     bc.unnamed_destroyed();
-                    Self::tr_run_discard(
-                        &mut bc.stream,
-                        &st.sql,
-                        wt,
-                        rt,
-                        mf,
-                        st.result_checksum.map(|d| (d, ob)),
-                    )
-                    .await
-                    .map_err(|e| match e {
-                        ProxyError::Protocol(_) => ReplayFailure::Statement(format!(
-                            "statement {}/{} rejected: {}",
-                            i + 1,
-                            total,
-                            Self::tr_short_sql(&st.sql)
-                        )),
-                        other => ReplayFailure::Backend(other),
-                    })?
+                    Self::tr_run_discard(&mut bc.stream, &st.sql, wt, rt, mf, expected)
+                        .await
+                        .map_err(|e| match e {
+                            ProxyError::Protocol(_) => ReplayFailure::Statement(format!(
+                                "statement {}/{} rejected: {}",
+                                i + 1,
+                                total,
+                                Self::tr_short_sql(&st.sql)
+                            )),
+                            other => ReplayFailure::Backend(other),
+                        })?
                 }
                 Some(ext) => {
                     // F2: names the session closed through another
@@ -4038,12 +4184,12 @@ impl ProxyServer {
                                 e
                             )))
                         })?;
-                    let mut obs = st.result_checksum.map(|_| Observation::new(ob));
+                    let (want, mut obs) = expected.unzip();
                     let (status, had_error) =
                         Self::drain_until_ready(&mut bc.stream, rt, mf, obs.as_mut())
                             .await
                             .map_err(ReplayFailure::Backend)?;
-                    if let (Some(want), Some(o)) = (st.result_checksum, obs.as_ref()) {
+                    if let (Some(want), Some(o)) = (want, obs.as_ref()) {
                         if o.finish() != Some(want) {
                             return Err(ReplayFailure::Statement(format!(
                                 "extended batch {}/{} returned a different result than the client observed",
@@ -4068,11 +4214,18 @@ impl ProxyServer {
                     status
                 }
             };
-            if status == b'E' {
+            // Every recorded entry left its transaction open. One that does not
+            // here would let the rest commit statement by statement.
+            if status != b'T' {
                 return Err(ReplayFailure::Statement(format!(
-                    "statement {}/{} left the transaction in the failed state",
+                    "statement {}/{} left the transaction {}",
                     i + 1,
-                    total
+                    total,
+                    if status == b'E' {
+                        "in the failed state"
+                    } else {
+                        "closed"
+                    }
                 )));
             }
         }
@@ -4117,7 +4270,7 @@ impl ProxyServer {
         wire.extend_from_slice(&[b'S', 0, 0, 0, 4]);
         tokio::time::timeout(write_timeout, backend.write_all(&wire))
             .await
-            .map_err(|_| ProxyError::Network("re-prepare write timeout".to_string()))?
+            .map_err(|_| ProxyError::Network("Backend write timeout: re-prepare".to_string()))?
             .map_err(|e| ProxyError::Network(format!("re-prepare write error: {}", e)))?;
         let (_, had_error) =
             Self::drain_until_ready(backend, read_timeout, max_frame_bytes, None).await?;
@@ -4273,7 +4426,9 @@ impl ProxyServer {
             Self::tr_decide(mode, fault.phase, in_tx, tx_has_writes, tx_replayable, kind)
         };
         // A backend read timeout does not establish that execution stopped.
+        // A login that did not succeed does: nothing was sent.
         if !Self::is_backend_fault(&fault.error)
+            && !super::auth::login_was_answered(&fault.error)
             && matches!(action, TrAction::Reexecute | TrAction::ReplayThenReexecute)
         {
             action = TrAction::ErrorAndContinue(match fault.phase {
@@ -4323,11 +4478,13 @@ impl ProxyServer {
         let replays_transaction = action == TrAction::ReplayThenReexecute;
         match action {
             TrAction::CloseIncompleteResponse => {
+                state.latency.failover_duration.record(fault_seen.elapsed());
                 state.latency.record_refusal(not_replayable);
                 Self::tr_clear_tx(session).await;
                 Ok(None)
             }
             TrAction::CloseWithError(code) => {
+                state.latency.failover_duration.record(fault_seen.elapsed());
                 state.latency.record_refusal(not_replayable);
                 let message = if copying {
                     format!(
@@ -4363,6 +4520,7 @@ impl ProxyServer {
                 {
                     Ok(n) => n,
                     Err(e) => {
+                        state.latency.failover_duration.record(fault_seen.elapsed());
                         return Self::tr_fail_no_replacement(
                             client, &fault, &e, in_tx, wait_ready, session,
                         )
@@ -4567,6 +4725,7 @@ impl ProxyServer {
                 // preserving `cycle_counted` before re-executing on `node`.
                 session.cycle_completions.store(0, Ordering::Relaxed);
                 session.cycle_errored.store(false, Ordering::Relaxed);
+                Observation::take_early(session);
                 let mut second: Option<BackendFault> = None;
                 let fwd = ForwardCtx {
                     client,
@@ -4740,6 +4899,16 @@ mod tr_stage1b_tests {
         out
     }
 
+    /// The words after a comment that a carriage return ends still count.
+    #[test]
+    fn a_temp_table_filled_after_a_comment_is_seen_as_filled() {
+        let filled = ProxyServer::has_top_level_populate_or_commit;
+        for end in ["\n", "\r", "\r\n"] {
+            assert!(filled(&format!(" (a) -- x{end} AS SELECT 1")), "{end:?}");
+            assert!(!filled(&format!(" (a int) -- AS SELECT 1{end}")), "{end:?}");
+        }
+    }
+
     #[test]
     fn repeated_sets_deduplicate_in_chronological_order_and_normalize_quoted_names() {
         let mut cfg = ProxyConfig::default();
@@ -4809,8 +4978,55 @@ mod tr_stage1b_tests {
         );
     }
 
+    #[test]
+    fn multibyte_set_statements_are_read_like_ascii_ones() {
+        let name_len = |sql: &str| ProxyServer::tr_guc_name(sql).map(|n| n.len());
+        for base in [
+            "SET app.tenant = 'acme'",
+            "SET SESSION app.tenant TO 'acme'",
+            "RESET app.tenant",
+        ] {
+            for (text, twin) in crate::protocol::multibyte_twins(base) {
+                assert_eq!(name_len(&text), name_len(&twin), "{text}");
+            }
+        }
+        assert_eq!(
+            ProxyServer::tr_guc_name("SET app.société = 'x'").as_deref(),
+            Some("app.société")
+        );
+
+        let session = ClientSession::new_for_test();
+        let min_lsn_after = |sql: &str| {
+            session.required_min_lsn.store(0, Ordering::Release);
+            ProxyServer::observe_helios_min_lsn_sql(sql, &session);
+            session.required_min_lsn.load(Ordering::Acquire)
+        };
+        for (text, twin) in crate::protocol::multibyte_twins("SET helios.min_lsn TO '0/16'") {
+            let (got, want) = (min_lsn_after(&text), min_lsn_after(&twin));
+            // A letter right behind the keyword makes another word of it,
+            // which PostgreSQL refuses.
+            if text.starts_with("SET ") {
+                assert_eq!(got, want, "{text}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn prior_cycle_unnamed_parse_reexecutes_cleanly_on_replacement_backend() {
+        for error in [
+            "backend connection closed while the session was idle".to_string(),
+            // Nothing was sent over a connection that did not come to be.
+            format!(
+                "user 'app', but {}",
+                super::super::auth::NO_CREDENTIAL_MARKER
+            ),
+            format!("{} (28P01)", super::super::auth::LOGIN_REFUSED_MARKER),
+        ] {
+            reexecutes_a_batch_not_delivered_for(error).await;
+        }
+    }
+
+    async fn reexecutes_a_batch_not_delivered_for(error: String) {
         let repl = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let repl_addr = repl.local_addr().unwrap().to_string();
 
@@ -4824,19 +5040,17 @@ mod tr_stage1b_tests {
                 .await
                 .unwrap();
 
-            // Expect out-of-band `Parse("", "SELECT 7")` + `Sync` -> `ParseComplete` + `RFQ('I')`
+            // Expect `Parse("", "SELECT 7")` + `Flush` ahead of the batch
             let mut head = [0u8; 5];
             s.read_exact(&mut head).await.unwrap();
             assert_eq!(head[0], b'P');
             let plen = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
             let mut pbody = vec![0u8; plen - 4];
             s.read_exact(&mut pbody).await.unwrap();
-            let mut sync_head = [0u8; 5];
-            s.read_exact(&mut sync_head).await.unwrap();
-            assert_eq!(sync_head, [b'S', 0, 0, 0, 4]);
-            s.write_all(&[wire(b'1', &[]), wire(b'Z', b"I")].concat())
-                .await
-                .unwrap();
+            let mut flush = [0u8; 5];
+            s.read_exact(&mut flush).await.unwrap();
+            assert_eq!(flush, [b'H', 0, 0, 0, 4]);
+            s.write_all(&wire(b'1', &[])).await.unwrap();
 
             // Expect re-executed `Bind("", "") + Execute("", 0) + Sync`
             let mut batch_buf = [0u8; 13 + 10 + 5];
@@ -4888,7 +5102,7 @@ mod tr_stage1b_tests {
                 phase: FaultPhase::NotDelivered,
                 progress: ResponseProgress::default(),
                 kind: None,
-                error: "backend connection closed while the session was idle".to_string(),
+                error,
             },
             InFlight::Extended {
                 ext: ExtBatch {
@@ -4911,6 +5125,8 @@ mod tr_stage1b_tests {
 
         assert_eq!(res.0.as_deref(), Some(repl_addr.as_str()));
         assert!(tr.fault_resent);
+        let timed = server.state.latency.failover_duration.snapshot();
+        assert_eq!(timed.count(), 1);
         drop(client);
         let mut received = Vec::new();
         client_peer.read_to_end(&mut received).await.unwrap();
@@ -4919,6 +5135,212 @@ mod tr_stage1b_tests {
             [wire(b'2', &[]), wire(b'C', b"SELECT 1\0"), wire(b'Z', b"I"),].concat()
         );
         backend_task.await.unwrap();
+    }
+
+    /// Where a recovery with 30 seconds left takes the session, and after how
+    /// long.
+    #[cfg(feature = "pool-modes")]
+    async fn timed_replacement(
+        server: &ProxyServer,
+        cfg: &ProxyConfig,
+        session: &Arc<ClientSession>,
+        conns: &mut ConnMap,
+    ) -> (Result<String>, Duration) {
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(30);
+        let tr = TrSession::new(TrMode::Session);
+        let node = ProxyServer::tr_acquire_replacement(
+            conns,
+            &tr,
+            session,
+            &server.state,
+            cfg,
+            deadline,
+            false,
+        )
+        .await;
+        (node, started.elapsed())
+    }
+
+    /// With pass-through authentication only a connection that a client logged
+    /// in on can serve a session. One that another session releases soon is
+    /// waited for; when none is left, a client has to log in again, so the
+    /// session ends instead of holding its client up to the deadline.
+    #[cfg(feature = "pool-modes")]
+    #[tokio::test]
+    async fn a_login_without_a_password_waits_for_a_released_connection_only_briefly() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = backend.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = backend.accept().await {
+                tokio::spawn(async move {
+                    let len = s.read_u32().await.unwrap() as usize;
+                    s.read_exact(&mut vec![0u8; len - 4]).await.unwrap();
+                    // Asks for a password, then waits for it.
+                    s.write_all(&wire(b'R', &[0, 0, 0, 3])).await.unwrap();
+                    let _ = s.read_u8().await;
+                });
+            }
+        });
+        let mut cfg = ProxyConfig::default();
+        cfg.add_node(&addr, "primary").unwrap();
+        cfg.pool_mode.mode = crate::config::PoolingMode::Transaction;
+        cfg.health.check_interval_secs = 1;
+        let server = ProxyServer::new(cfg.clone()).unwrap();
+        let session = ClientSession::new_for_test();
+        let mut conns = ConnMap::default();
+        let (node, waited) = timed_replacement(&server, &cfg, &session, &mut conns).await;
+        assert!(matches!(node, Err(ProxyError::Auth(_))), "{node:?}");
+        let (least, most) = (Duration::from_secs(1), Duration::from_secs(10));
+        assert!(waited >= least && waited < most, "{waited:?}");
+
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (accepted, connected) = tokio::join!(
+            other.accept(),
+            TcpStream::connect(other.local_addr().unwrap())
+        );
+        let _peer = accepted.unwrap();
+        let released = crate::pool::PooledBackendConn {
+            stream: crate::backend::Stream::Plain(connected.unwrap()),
+            slot: None,
+            tenant_slot: None,
+            backend_key: None,
+            peer: None,
+            settings: crate::pool::ParkedSettings::default(),
+            opened_at: std::time::Instant::now(),
+        };
+        let key = ProxyServer::pool_key_for(&addr, &session).await;
+        let pool = server.state.backend_pool.as_ref().unwrap();
+        let ((node, _), parked) = tokio::join!(
+            timed_replacement(&server, &cfg, &session, &mut conns),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                pool.checkin_backend_capped(&key, released, 4)
+            }
+        );
+        assert!(parked);
+        assert_eq!(node.unwrap(), addr);
+        assert!(conns.contains_key(&addr));
+    }
+
+    /// A primary restarted after a crash refuses every login until its own
+    /// recovery is done. The session waits for it up to the deadline.
+    #[cfg(feature = "pool-modes")]
+    #[tokio::test]
+    async fn a_primary_that_is_starting_up_is_waited_for() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = backend.local_addr().unwrap().to_string();
+        let refused = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = Arc::clone(&refused);
+        tokio::spawn(async move {
+            let mut served = Vec::new();
+            while let Ok((mut s, _)) = backend.accept().await {
+                let len = s.read_u32().await.unwrap() as usize;
+                s.read_exact(&mut vec![0u8; len - 4]).await.unwrap();
+                let answer = if len == 8 {
+                    b"N".to_vec() // The SSLRequest of a health check.
+                } else if count.load(Ordering::Relaxed) < 2 {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    wire(
+                        b'E',
+                        b"SFATAL\0C57P03\0Mthe database system is starting up\0\0",
+                    )
+                } else {
+                    [wire(b'R', &[0; 4]), wire(b'Z', b"I")].concat()
+                };
+                s.write_all(&answer).await.unwrap();
+                served.push(s);
+            }
+        });
+        let mut cfg = ProxyConfig::default();
+        cfg.add_node(&addr, "primary").unwrap();
+        cfg.health.success_threshold = 1;
+        let server = ProxyServer::new(cfg.clone()).unwrap();
+        let (state, node) = (Arc::clone(&server.state), addr.clone());
+        let health_checks = tokio::spawn(async move {
+            loop {
+                ProxyServer::probe_node_now(&state, &node).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let session = ClientSession::new_for_test();
+        let mut conns = ConnMap::default();
+        let (node, waited) = timed_replacement(&server, &cfg, &session, &mut conns).await;
+        health_checks.abort();
+        assert_eq!(node.unwrap(), addr, "after {waited:?}");
+        assert_eq!(refused.load(Ordering::Relaxed), 2);
+        assert!(conns.contains_key(&addr));
+    }
+
+    /// `failover_duration` counts every recovery once, also those that end
+    /// the session: it was closed at once, or no replacement was found.
+    #[tokio::test]
+    async fn a_recovery_that_ends_the_session_is_timed_once() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let mut cfg = ProxyConfig::default();
+        cfg.add_node("127.0.0.1:1", "primary").unwrap();
+        let server = ProxyServer::new(cfg.clone()).unwrap();
+        // No node to move to, and no time to wait for one.
+        cfg.nodes.clear();
+        cfg.write_timeout_secs = 0;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let q = Message::new(
+            MessageType::Query,
+            bytes::BytesMut::from(&b"INSERT INTO t VALUES (7)\0"[..]),
+        );
+        let (whole, raw) = (
+            ResponseProgress::default(),
+            ResponseProgress {
+                raw: true,
+                ..ResponseProgress::default()
+            },
+        );
+        for (recoveries, (phase, progress, copying, told)) in (1..).zip([
+            (FaultPhase::OutcomeUnknown, raw, false, ""),
+            (FaultPhase::OutcomeUnknown, whole, true, "during COPY"),
+            (FaultPhase::OutcomeUnknown, whole, false, "08007"),
+            (FaultPhase::NotDelivered, whole, false, "08006"),
+        ]) {
+            let (accepted, connected) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+            let mut client = ClientStream::Plain(accepted.unwrap().0);
+            let session = ClientSession::new_for_test();
+            session.copy_in_progress.store(copying, Ordering::Relaxed);
+            let end = ProxyServer::tr_handle_fault(
+                TrRecovery {
+                    client: &mut client,
+                    conns: &mut ConnMap::default(),
+                    current_node: &mut Some("dead:5432".to_string()),
+                    tr: &mut TrSession::new(TrMode::Session),
+                    cycle_node: None,
+                    registry: &HashMap::new(),
+                    session: &session,
+                    state: &server.state,
+                    config: &cfg,
+                },
+                BackendFault {
+                    node: "dead:5432".to_string(),
+                    phase,
+                    progress,
+                    kind: None,
+                    error: "backend connection closed while the session was idle".to_string(),
+                },
+                InFlight::Simple(&q),
+            )
+            .await
+            .unwrap();
+            assert!(end.is_none(), "{told}");
+            drop(client);
+            let mut received = Vec::new();
+            connected.unwrap().read_to_end(&mut received).await.unwrap();
+            assert_eq!(received.is_empty(), told.is_empty());
+            let received = String::from_utf8_lossy(&received);
+            assert!(received.contains(told), "{received}");
+            let timed = server.state.latency.failover_duration.snapshot();
+            assert_eq!(timed.count(), recoveries, "{told}");
+        }
     }
 
     async fn read_simple_query(s: &mut TcpStream) -> String {

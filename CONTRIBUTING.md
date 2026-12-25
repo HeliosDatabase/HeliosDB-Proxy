@@ -29,8 +29,8 @@ cargo build --features all-features
 # All features including PostgreSQL topology
 cargo build --features all-features,postgres-topology
 
-# Release build
-cargo build --release --features all-features
+# Release build with the features of the prebuilt binaries and images
+cargo build --release --features "all-features,postgres-topology,oads,observability"
 ```
 
 ## Testing
@@ -60,6 +60,7 @@ all of them before submitting a PR:
 | HA + Transaction Replay | `cargo test --features ha-tr` |
 | All features | `cargo test --features all-features` |
 | All + PostgreSQL topology | `cargo test --features all-features,postgres-topology` |
+| Prebuilt binaries and images | `cargo test --features all-features,postgres-topology,oads,observability` |
 
 ## Code Style
 
@@ -173,7 +174,7 @@ new feature module:
 Before tagging any release, or before merging a change that touches
 the `src/server/` relay paths (`relay.rs`, `client.rs`, `journal_hooks.rs`,
 `backend_conn.rs`), `src/journal_capture.rs`,
-`src/transaction_journal.rs`, or `src/pool/`, run the P-01 user-path gate:
+`src/transaction_journal.rs`, or `src/pool/`, run the user-path gate:
 
 ```bash
 scripts/perf-gate-userpath.sh <base-binary> <candidate-binary> <label>
@@ -215,7 +216,7 @@ src/
     connection_pool.rs   # Core connection pool
     load_balancer.rs     # Load balancing strategies
     health_checker.rs    # Node health monitoring
-    failover_controller.rs  # Automatic failover
+    failover_controller.rs  # Failover controller (library only; the daemon does not use it)
     pool/                # Pool modes (session/tx/statement)
     routing/             # Query routing hints
     cache/               # Multi-tier query cache

@@ -7,7 +7,7 @@
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
@@ -38,6 +38,53 @@ impl Stream {
         match self {
             Stream::Plain(s) => s.set_nodelay(nodelay),
             Stream::Tls(s) => s.get_ref().0.set_nodelay(nodelay),
+        }
+    }
+
+    /// Move the socket to the current Tokio runtime's event loop (outside a
+    /// runtime it stays where it is). A socket is otherwise driven by the
+    /// runtime it was opened on for as long as it lives, and every reply on it
+    /// wakes that runtime first. With `probe` it is an error that the peer
+    /// closed the socket or sent something: the kernel is asked, because the
+    /// event loop the socket leaves may not have been told yet.
+    #[cfg(feature = "pool-modes")]
+    pub(crate) fn into_current_runtime(self, probe: bool) -> io::Result<Self> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Ok(self);
+        }
+        let register = |tcp: std::net::TcpStream| {
+            if probe {
+                match tcp.peek(&mut [0]) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                    Ok(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
+                }
+            }
+            TcpStream::from_std(tcp)
+        };
+        match self {
+            Stream::Plain(tcp) => register(tcp.into_std()?).map(Stream::Plain),
+            Stream::Tls(mut tls) => {
+                // The socket cannot be taken out of its TLS session: a second
+                // descriptor of it takes the place of the first.
+                let tcp = tls.get_mut().0;
+                *tcp = register(socket2::SockRef::from(&*tcp).try_clone()?.into())?;
+                Ok(Stream::Tls(tls))
+            }
+        }
+    }
+
+    /// Write all of `buf` and hand it to the network: see
+    /// [`crate::client_tls::ClientStream::write_all`]. Without the flush the
+    /// end of a large request would wait in the proxy while the relay waits
+    /// for the reply.
+    pub(crate) async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            Stream::Plain(s) => s.write_all(buf).await,
+            Stream::Tls(s) => {
+                s.write_all(buf).await?;
+                s.flush().await
+            }
         }
     }
 
@@ -141,7 +188,14 @@ impl AsyncRead for Stream {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Stream::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Stream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            Stream::Tls(s) => {
+                // As in `ClientStream`: the backend may be waiting for what
+                // rustls still holds.
+                if s.get_ref().1.wants_write() {
+                    let _ = Pin::new(&mut *s).poll_flush(cx);
+                }
+                Pin::new(s).poll_read(cx, buf)
+            }
         }
     }
 }

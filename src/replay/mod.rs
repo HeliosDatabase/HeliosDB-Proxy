@@ -169,7 +169,8 @@ pub struct JournalCoverage {
     pub max_committed_bytes: usize,
     /// Highest commit sequence assigned so far (`0` = none).
     pub commit_seq_high: u64,
-    /// Committed transactions the durable sink could not accept since start.
+    /// Committed transactions the durable sink could not accept or write
+    /// since start.
     pub dropped_transactions: u64,
     /// Committed transactions are appended to a durable segment store.
     pub survives_restart: bool,
@@ -427,7 +428,8 @@ impl ReplayEngine {
 impl ReplayEngine {
     /// Replay committed history (TR-07): the transactions whose commit was
     /// observed in the window, in commit order, each as one transaction on
-    /// one target connection, stopping at the first failure.
+    /// one target connection, stopping at the first failure. A window whose
+    /// history is not all in memory is refused.
     pub async fn replay_committed(
         &self,
         req: &CommittedHistoryRequest,
@@ -447,13 +449,9 @@ impl ReplayEngine {
             ));
         }
         let start = std::time::Instant::now();
-        let selected: Vec<Arc<TransactionJournalEntry>> = self
+        let selected = self
             .journal
-            .committed_in_window(req.from, req.to)
-            .await
-            .into_iter()
-            .filter(|t| t.commit_seq.unwrap_or(0) > req.after_commit_seq)
-            .collect();
+            .committed_for_replay(req.from, req.to, req.after_commit_seq)?;
         let mut summary = CommittedReplaySummary {
             mode: "committed_history",
             transactions_replayed: 0,
@@ -757,6 +755,49 @@ mod tests {
         };
         let error = engine.replay_committed(&request).await.unwrap_err();
         assert!(error.to_string().contains("history is incomplete"));
+    }
+
+    /// History that is no longer in memory is refused, not skipped.
+    #[tokio::test]
+    async fn committed_replay_refuses_a_window_that_needs_evicted_history() {
+        let journal = Arc::new(TransactionJournal::new().with_max_committed(1));
+        for _ in 0..2 {
+            let tx = Uuid::new_v4();
+            journal
+                .begin_transaction(tx, Uuid::new_v4(), NodeId::new(), 0)
+                .await
+                .unwrap();
+            let sql = "insert into t values (1)".to_string();
+            journal
+                .log_statement(tx, sql, vec![], None, None, 0)
+                .await
+                .unwrap();
+            journal.commit_transaction(tx).await.unwrap();
+        }
+        // The deadline stops a replay that is not refused before it connects.
+        let engine =
+            ReplayEngine::new(journal, test_template()).with_deadline(Some(Duration::ZERO));
+        let now = Utc::now();
+        let mut request = CommittedHistoryRequest {
+            from: now - chrono::Duration::minutes(1),
+            to: now + chrono::Duration::minutes(1),
+            after_commit_seq: 0,
+            target_host: "unused.invalid".into(),
+            target_port: 5432,
+            target_user: None,
+            target_password: None,
+            target_database: None,
+        };
+        let error = engine.replay_committed(&request).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("set after_commit_seq to 1 or higher"),
+            "{error}"
+        );
+        request.after_commit_seq = 1;
+        let summary = engine.replay_committed(&request).await.unwrap();
+        assert_eq!(summary.transactions_selected, 1);
     }
 
     #[tokio::test]

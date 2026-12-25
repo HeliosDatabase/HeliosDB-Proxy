@@ -2428,9 +2428,9 @@ async fn execute_remove_table(top: &ShardArgs, args: &RemoveTableArgs) -> (i32, 
 
 fn strip_explain_shard_prefix(sql: &str) -> &str {
     let trimmed = sql.trim();
-    if trimmed.len() >= 13 && trimmed[..7].eq_ignore_ascii_case("EXPLAIN") {
+    if trimmed.len() >= 13 && crate::protocol::starts_with_ci(trimmed, "EXPLAIN") {
         let after = trimmed[7..].trim_start();
-        if after.len() >= 6 && after[..5].eq_ignore_ascii_case("SHARD") {
+        if after.len() >= 6 && crate::protocol::starts_with_ci(after, "SHARD") {
             let rest = &after[5..];
             if rest.is_empty() || rest.starts_with(char::is_whitespace) {
                 return rest.trim_start();
@@ -3329,6 +3329,21 @@ mod tests {
             timeout_secs: 5,
             json,
             action,
+        }
+    }
+
+    #[test]
+    fn a_multibyte_explain_text_is_read_like_an_ascii_one() {
+        assert_eq!(
+            strip_explain_shard_prefix("explain shard SELECT 'é'"),
+            "SELECT 'é'"
+        );
+        for (text, twin) in crate::protocol::multibyte_twins("EXPLAIN SHARD SELECT 1") {
+            assert_eq!(
+                strip_explain_shard_prefix(&text).len(),
+                strip_explain_shard_prefix(&twin).len(),
+                "{text}"
+            );
         }
     }
 

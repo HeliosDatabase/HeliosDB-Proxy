@@ -454,7 +454,7 @@ pub fn parse_timestamp_micros(s: &str) -> Result<i64, HashError> {
         let tz = &rest[idx + 1..];
         let (th, tm) = match tz.split_once(':') {
             Some((h, m)) => (h, m),
-            None if tz.len() == 4 => (&tz[..2], &tz[2..4]),
+            None if tz.len() == 4 && tz.is_ascii() => (&tz[..2], &tz[2..4]),
             None => (tz, "0"),
         };
         let hh: i64 = th.parse().map_err(|_| HashError::InvalidLiteral {
@@ -872,6 +872,20 @@ mod tests {
             let _ = write!(s, "{b:02x}");
         }
         s
+    }
+
+    #[test]
+    fn a_multibyte_timestamp_literal_is_refused() {
+        let base = "2026-01-02 03:04:05+0130";
+        assert!(parse_timestamp_micros(base).is_ok());
+        // `hhmm` is four bytes; here some of them belong to one character.
+        for zone in ["0é1", "01é", "éé", "0表", "表0", "🦀"] {
+            let text = format!("2026-01-02 03:04:05+{zone}");
+            assert!(parse_timestamp_micros(&text).is_err(), "{text}");
+        }
+        for (text, _) in crate::protocol::multibyte_twins(base) {
+            assert!(parse_timestamp_micros(&text).is_err(), "{text}");
+        }
     }
 
     #[test]

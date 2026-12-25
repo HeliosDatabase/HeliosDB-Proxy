@@ -16,7 +16,7 @@
 
 ## Validated `proxy.toml`
 
-*(Requires `--features "lag-routing,query-cache,http-gateway"`, included in `all-features`.)*
+*(Requires the `lag-routing` cargo feature, which is part of `all-features`.)*
 
 ```toml
 listen_address = "0.0.0.0:6432"
@@ -61,6 +61,8 @@ host = "127.0.0.1"
 port = 5433
 role = "standby"
 ```
+
+A read runs on a standby only if the proxy can show that it has no side effects. Every word in front of a `(` counts as a function call: built-in functions such as `count`, and forms such as `IN (...)`, `CAST(...)` or `WHERE (...)`. A read with such a call stays on the primary until the top-level key `tr_read_functions` lists the word. See [Read offload](../configuration.md#read-offload).
 
 ---
 

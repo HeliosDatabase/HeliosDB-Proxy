@@ -46,7 +46,9 @@ impl ProxyServer {
         if starts_with_ci(trimmed, "BEGIN")
             || starts_with_ci(trimmed, "START")
             || starts_with_ci(trimmed, "COMMIT")
+            || starts_with_ci(trimmed, "END")
             || starts_with_ci(trimmed, "ROLLBACK")
+            || starts_with_ci(trimmed, "ABORT")
             || starts_with_ci(trimmed, "SAVEPOINT")
             || starts_with_ci(trimmed, "RELEASE")
         {
@@ -465,10 +467,17 @@ impl ProxyServer {
         //    a column name like `into_total` does not trip it) and ONLY for
         //    SELECT/WITH leads — `INSERT INTO`, `UPDATE`, `DELETE` use `INTO`
         //    (or not) as ordinary syntax and leave no session state.
+        //  * `EXPLAIN ANALYZE` runs its statement, which can be a `CREATE TEMP
+        //    TABLE ... AS`. Plain `EXPLAIN` runs nothing.
         //  * `set_config()` sets a GUC; `pg_advisory*` takes a session lock;
         //    `nextval`/`setval` touch the per-session sequence cache.
         if (starts_with_ci(core, "SELECT") || starts_with_ci(core, "WITH"))
             && Self::contains_word_ci(core, "into")
+        {
+            return true;
+        }
+        if starts_with_ci(core, "EXPLAIN")
+            && (Self::contains_word_ci(core, "analyze") || Self::contains_word_ci(core, "analyse"))
         {
             return true;
         }

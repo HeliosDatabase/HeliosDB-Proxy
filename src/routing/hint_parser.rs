@@ -115,9 +115,6 @@ impl HintParser {
                 .ok()
                 .map(|s| RoutingHint::CacheTtl(Duration::from_secs(s))),
             "min_lsn" => crate::lsn::parse_lsn(value).map(RoutingHint::MinLsn),
-            #[cfg(feature = "observability")]
-            "traceparent" => crate::observability::traceparent::TraceContext::parse(value)
-                .map(|ctx| RoutingHint::Traceparent(ctx.to_header_value())),
             _ => None,
         }
     }
@@ -274,9 +271,6 @@ pub struct ParsedHints {
     pub cache_ttl: Option<Duration>,
     /// Minimum causal WAL LSN / commit watermark (`/*helios:min_lsn=0/16B3748*/`)
     pub min_lsn: Option<u64>,
-    /// W3C Trace Context (`/*helios:traceparent=00-...-...-01*/`)
-    #[cfg(feature = "observability")]
-    pub traceparent: Option<String>,
 }
 
 impl ParsedHints {
@@ -298,8 +292,6 @@ impl ParsedHints {
             RoutingHint::MinLsn(lsn) => {
                 self.min_lsn = Some(self.min_lsn.map_or(*lsn, |cur| cur.max(*lsn)));
             }
-            #[cfg(feature = "observability")]
-            RoutingHint::Traceparent(tp) => self.traceparent = Some(tp.clone()),
             _ => {}
         }
         self.hints.push(hint);
@@ -406,10 +398,6 @@ pub enum RoutingHint {
 
     /// Minimum causal WAL LSN / commit watermark (`0/16B3748` or decimal `u64`)
     MinLsn(u64),
-
-    /// Validated W3C `traceparent` header value (`00-<trace_id>-<parent_id>-<flags>`)
-    #[cfg(feature = "observability")]
-    Traceparent(String),
 }
 
 /// Route target types
@@ -636,15 +624,6 @@ impl HintParser {
             }
         }
         found
-    }
-
-    /// Extract the last valid W3C `traceparent` value from SQL comments outside
-    /// string literals and quoted identifiers. Handles both
-    /// `/*helios:traceparent=...*/` and standard `/*traceparent=...*/` (plus
-    /// single-quoted SQLCommenter syntax).
-    #[cfg(feature = "observability")]
-    pub fn extract_traceparent(query: &str) -> Option<&str> {
-        crate::observability::traceparent::extract_raw_from_sql(query)
     }
 }
 
@@ -1135,25 +1114,5 @@ mod tests {
         let multi =
             "/*helios:resume_token=ht1.first.sig*/ SELECT /*helios:resume_token=ht1.second.sig*/ 1";
         assert_eq!(parser.extract_resume_token(multi), Some("ht1.second.sig"));
-    }
-
-    #[cfg(feature = "observability")]
-    #[test]
-    fn traceparent_hint_and_standard_comment_extract() {
-        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-        let parser = HintParser::new();
-        let query = format!("/*helios:route=standby,traceparent={tp}*/ SELECT * FROM items");
-        let hints = parser.parse(&query);
-        assert_eq!(hints.traceparent.as_deref(), Some(tp));
-        assert_eq!(hints.route, Some(RouteTarget::Standby));
-        assert_eq!(HintParser::extract_traceparent(&query), Some(tp));
-        assert_eq!(parser.strip(&query), "SELECT * FROM items");
-
-        let standard = format!("/*traceparent='{tp}'*/ SELECT 1");
-        assert_eq!(HintParser::extract_traceparent(&standard), Some(tp));
-        assert_eq!(
-            HintParser::extract_traceparent(&format!("SELECT '/*traceparent={tp}*/'")),
-            None
-        );
     }
 }

@@ -135,6 +135,25 @@ impl ProxyServer {
         sql: &str,
         starts_cycle: bool,
     ) {
+        Self::journal_register_string(session, starts_cycle, |cap| cap.register_simple(sql));
+    }
+
+    /// [`Self::journal_register_simple_cycle`] for a query whose text is
+    /// empty or not UTF-8, from the message's `payload`.
+    pub(super) fn journal_register_unreadable(
+        session: &ClientSession,
+        payload: &[u8],
+        starts_cycle: bool,
+    ) {
+        let sql = Self::leading_cstring(payload);
+        Self::journal_register_string(session, starts_cycle, |cap| cap.register_simple_bytes(sql));
+    }
+
+    fn journal_register_string(
+        session: &ClientSession,
+        starts_cycle: bool,
+        register: impl FnOnce(&mut crate::journal_capture::SessionCapture) -> bool,
+    ) {
         if starts_cycle {
             Self::journal_clear_response(session);
         }
@@ -142,7 +161,7 @@ impl ProxyServer {
         if starts_cycle {
             cap.begin_cycle();
         }
-        let armed = cap.register_simple(sql);
+        let armed = register(&mut cap);
         if armed {
             session.journal_armed.store(true, Ordering::Relaxed);
         }
@@ -215,9 +234,7 @@ impl ProxyServer {
         let Some(q_end) = rest.iter().position(|&b| b == 0) else {
             return;
         };
-        let Ok(query) = std::str::from_utf8(&rest[..q_end]) else {
-            return;
-        };
+        let query = &rest[..q_end];
         let mut types = Vec::new();
         let t = &rest[q_end + 1..];
         if t.len() >= 2 {
@@ -236,7 +253,7 @@ impl ProxyServer {
                 off += 4;
             }
         }
-        cap.note_parse(name, query, types);
+        cap.note_parse_bytes(name, query, types);
     }
 
     /// Note one backend frame for the capture: `CommandComplete` tags,

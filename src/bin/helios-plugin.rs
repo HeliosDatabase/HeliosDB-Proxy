@@ -450,7 +450,13 @@ fn inspect(file: &Path, json: bool) -> Result<(), String> {
 /// The hook functions a module exports (by name; the proxy checks their
 /// signatures when it loads the module).
 fn exported_hooks(wasm: &[u8]) -> Result<Vec<String>, String> {
-    const HOOKS: [&str; 4] = ["pre_query", "route", "post_query", "authenticate"];
+    const HOOKS: [&str; 5] = [
+        "pre_query",
+        "rewrite",
+        "route",
+        "post_query",
+        "authenticate",
+    ];
     Ok(plugin_artefact::wasm_exported_functions(wasm)
         .map_err(|e| e.to_string())?
         .into_iter()

@@ -29,15 +29,16 @@ Key daemon capabilities:
 - **HA & Cutover**: Transaction Replay (`tr_enabled`), Switchover Hold Gate (`[switchover]` + `/api/switchover`), opt-in autocommit `INSERT` coalescing (`[batch]`), PostgreSQL / Patroni topology tracking (`[topology]`), and single-proxy `[auto_promote]`.
 - **Caching & Freshness**: L1/L2/L3 Query Cache with catalog dependency resolution (`pg_rewrite` / `pg_depend` / `pg_policy` / `pg_inherits`), single-flight miss coalescing, extended-protocol L1, logical invalidation, and Causal LSN Read-Your-Writes (`[lag_routing] causal_lsn = true`).
 - **Zero-Trust Auth & Policies**: `[auth]` (`passthrough`, `scram`, `jwt`, `oauth`, `api_key`, `ldap`, `cert`, `[[auth.role_map]]`, `tenant_binding`), `[rate_limit]` (`key_by = "tenant"`, `[rate_limit.costs]`, `on_limit = "queue"|"throttle"`), adaptive `[circuit_breaker]` (`trip_on_sqlstates`), `[multi_tenancy]`, `[analytics]` (`/slow`, `/patterns`, `/intents`), and `[anomaly]`.
-- **Routing, Plugins & Gateways**: `[schema_routing]` catalog discovery + `[[nodes]] tags` + `/*helios:route=vector*/`, `[sharding]` key/scatter/2PC/handover routing (`EXPLAIN SHARD`, `/api/sharding/*`), `[fleet]` multi-proxy quorum & CLI (`heliosdb-proxy cluster`), `/api/upgrade`, signed WASM `[plugins]` with hot-reload, HTTP SQL (`[http_gateway]`), GraphQL (`[graphql_gateway]` with catalog introspection, `$variables`, mutations, and shared cache), MCP (`[mcp]` with `explain_route`, agent memory, and branch sandbox tools), in-proxy `EXPLAIN (HELIOS)` (`/api/route/explain`), and offline `heliosdb-proxy check -c proxy.toml`.
-- `distribcache` (`[cache] peer_mesh_*`) and `heliosdb-topology` (`[topology] provider = "heliosdb"`) are wired directly into the daemon.
+- **Routing, Plugins & Gateways**: `[schema_routing]` catalog discovery + `[[nodes]] tags` + `/*helios:route=vector*/`, `[sharding]` key/scatter/2PC/handover routing (`EXPLAIN SHARD`, `/api/sharding/*`), `[fleet]` multi-proxy coordination & CLI (`heliosdb-proxy cluster`), `/api/upgrade`, signed WASM `[plugins]` with hot-reload, HTTP SQL (`[http_gateway]`), GraphQL (`[graphql_gateway]` with catalog introspection, `$variables`, mutations, and shared cache), MCP (`[mcp]` with `explain_route`, agent memory, and branch sandbox tools), in-proxy `EXPLAIN (HELIOS)` (`/api/route/explain`), and offline `heliosdb-proxy check -c proxy.toml`.
+- **Several proxies, HeliosDB nodes**: `[cache] peer_mesh_*` shares cache entries between proxies (`distribcache` feature), `[topology] provider = "heliosdb"` tracks the primary of HeliosDB nodes (`heliosdb-topology` feature).
+- **Runtime & Traces (since 3.5.0)**: `[runtime] mode = "thread_per_core"` (opt-in; one worker thread per CPU, `GET /runtime`) and `[observability]` (OpenTelemetry traces of HTTP SQL, GraphQL and MCP requests; PostgreSQL-wire traffic is not traced).
 
 ## Pick a skill
 
 | If the task is about… | Read |
 |---|---|
 | Installing the binary, building from source, picking feature flags | `heliosproxy-install` |
-| Daemonizing, CLI flags, env vars, systemd | `heliosproxy-start` |
+| Daemonizing, CLI flags, env vars, systemd, `[runtime]` worker threads | `heliosproxy-start` |
 | `proxy.toml` syntax, `heliosdb-proxy check`, auth/cache/policy/gateway blocks, SIGHUP reload | `heliosproxy-config` |
 | SIGTERM / SIGUSR2 drain semantics, observing shutdown | `heliosproxy-shutdown` |
 | `psql` round-trip, `/*helios:...*/` hints, `EXPLAIN (HELIOS)`, `/api/route/explain` | `heliosproxy-connect` |
@@ -45,7 +46,7 @@ Key daemon capabilities:
 | 1-hop `16,384`-slot sharding (`hdb_slot_v1` / `pg_hash`), `SHARD REFERENCE`, 2PC / `auto_1pc_nano`, `shard` CLI | `heliosproxy-sharding` |
 | Governed `[mcp]` agent gateway, `[[agent_contracts]]`, `memory_*`, PG/Nano `branch_*` sandboxes | `heliosproxy-mcp` |
 | `/topology`, `/nodes`, `/api/schema_routing`, enable/disable nodes | `heliosproxy-topology` |
-| `/health*`, `/metrics/prometheus`, `/api/stats`, `/capabilities`, `/api/rate_limit`, `/api/circuit`, `/api/analytics/*` | `heliosproxy-health` |
+| `/health*`, `/metrics/prometheus`, `/api/stats`, `/capabilities`, `/runtime`, `/api/rate_limit`, `/api/circuit`, `/api/analytics/*`, `[observability]` traces | `heliosproxy-health` |
 | Chaos: `force_unhealthy`, `restore`, `reset`, watch failover | `heliosproxy-chaos` |
 | Switchover hold gate (`/api/switchover`), failover semantics, `[auto_promote]` | `heliosproxy-switchover` |
 | Replay journal window onto staging (`POST /api/replay`) | `heliosproxy-time-travel` |
@@ -65,7 +66,7 @@ Key daemon capabilities:
 
 ```bash
 heliosdb-proxy --version
-# heliosdb-proxy 3.3.2
+# heliosdb-proxy 3.5.0
 
 heliosdb-proxy check -c proxy.toml --strict
 # heliosdb-proxy check: OK (proxy.toml, strict)
@@ -108,6 +109,6 @@ See `heliosproxy-demo-up` for the full demo index.
 
 - `heliosproxy-install` — start here on a fresh machine
 - `heliosproxy-start` — start here on a running build
-- [`README.md`](../../README.md) — repo-level overview
-- [`CHANGELOG.md`](../../CHANGELOG.md) — release notes
-- [`docs/`](../../docs/) — configuration and admin API guides
+- [`README.md`](../../../README.md) — repo-level overview
+- [`CHANGELOG.md`](../../../CHANGELOG.md) — release notes
+- [`docs/`](../../../docs/) — configuration and admin API guides

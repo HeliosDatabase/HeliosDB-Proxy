@@ -4,15 +4,14 @@ use super::*;
 pub(super) const VECTOR_NODE_ATTRIBUTE: &str = "helios.vector_node";
 
 impl ProxyServer {
-    /// Run the pre-query plugin hook on a client message.
+    /// Run the pre-query and rewrite plugin hooks on a client message.
     ///
-    /// When the `wasm-plugins` feature is off, or the plugin manager has no
-    /// loaded plugins, this is a zero-cost passthrough that returns the
-    /// message untouched with `PreQueryAction::Forward`.
+    /// When the `wasm-plugins` feature is off, or no loaded plugin has one of
+    /// these hooks, the message is returned untouched with
+    /// `PreQueryAction::Forward`.
     ///
-    /// Only simple-query (`MessageType::Query`) messages are inspected today.
-    /// Extended-protocol messages (`Parse`/`Bind`/`Execute`) are passed
-    /// through unchanged — a future task wires them in.
+    /// Only simple-query (`MessageType::Query`) messages are inspected:
+    /// `ext_hooks` runs the hooks of the extended protocol.
     pub(super) fn apply_pre_query_hook(
         msg: Message,
         state: &Arc<ServerState>,
@@ -60,6 +59,11 @@ impl ProxyServer {
             }
 
             if pm.has_hook(HookType::Rewrite) {
+                // It is told the tables of the statement it gets, not of the
+                // one before the rewrite.
+                if did_rewrite {
+                    ctx = Self::build_query_context(&ctx.query, session, Some(state));
+                }
                 match pm.execute_rewrite(&ctx) {
                     PreQueryResult::Continue => {}
                     PreQueryResult::Block(reason) => {
@@ -151,7 +155,7 @@ impl ProxyServer {
             }
         });
         for ev in events {
-            tracing::warn!(anomaly = ?ev, "anomaly detected");
+            tracing::warn!(anomaly = ?ev.without_sql(), "anomaly detected");
         }
     }
 
@@ -637,7 +641,10 @@ impl ProxyServer {
             RouteOverride::None => plugin_override,
             hint_override => hint_override,
         };
-        let forward = if parser.strip_hints {
+        // The shard planner reads its `shard=` from the comment afterwards.
+        let forward = if parser.strip_hints
+            && !(state.sharding.is_some() && crate::sharding::extractor::has_shard_hint(sql))
+        {
             Some(
                 crate::protocol::QueryMessage {
                     query: stripped.into_owned(),

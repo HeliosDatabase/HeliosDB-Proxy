@@ -5,9 +5,10 @@
 
 use super::{NodeId, ProxyError, Result};
 use crate::backend::BackendClient;
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Quote a PostgreSQL identifier (table/column name). Same semantics as
@@ -328,11 +329,11 @@ pub struct SessionMigrateResult {
     pub error: Option<String>,
 }
 
-/// Signed warm session handoff payload exchanged between `[fleet]` peers
-/// alongside a [`crate::lsn::ResumeToken`].
+/// Signed session record exchanged between `[fleet]` peers alongside a
+/// [`crate::lsn::ResumeToken`]. Nothing is restored from it.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionHandoffBundle {
-    /// Serialized session parameters, prepared statements, and optional temp-table metadata.
+    /// The session. The daemon fills in its id, user, database and node only.
     pub state: SessionState,
     /// Encoded `helios.resume_token` (`ht1.<payload>[.<hmac>]`) binding the handoff
     /// to a minimum causal LSN and issue timestamp.
@@ -381,10 +382,36 @@ impl SessionHandoffBundle {
     }
 }
 
+/// Sessions other proxies handed over, each with the time it is kept until.
+#[derive(Default)]
+struct ReceivedSessions {
+    sessions: HashMap<Uuid, (Instant, SessionState)>,
+    /// When expired sessions were last looked for.
+    purged: Option<Instant>,
+}
+
+impl ReceivedSessions {
+    /// Drop the sessions whose time is over. Looks through them at most once
+    /// a second, however many sessions arrive.
+    fn purge(&mut self) {
+        let now = Instant::now();
+        if self
+            .purged
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
+        {
+            self.sessions.retain(|_, (until, _)| *until > now);
+            self.purged = Some(now);
+        }
+    }
+}
+
 /// Session Migrate Manager
 pub struct SessionMigrate {
     /// Saved session states
     sessions: Arc<RwLock<HashMap<Uuid, SessionState>>>,
+    /// Sessions received from peers, apart from this proxy's own: they are
+    /// not handed on, and they expire.
+    received: RwLock<ReceivedSessions>,
     /// Whether session migration is enabled
     enabled: bool,
     /// Migrate temp tables (expensive)
@@ -398,6 +425,7 @@ impl SessionMigrate {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            received: RwLock::default(),
             enabled: true,
             migrate_temp_tables: false, // Disabled by default (expensive)
             max_sessions: 10000,
@@ -426,16 +454,8 @@ impl SessionMigrate {
         self.enabled
     }
 
-    /// Export a cloned snapshot of `session_id` for cross-proxy handoff.
-    pub async fn export_session(&self, session_id: &Uuid) -> Option<SessionState> {
-        if !self.enabled {
-            return None;
-        }
-        self.get_session(session_id).await
-    }
-
-    /// Export all tracked sessions as signed [`SessionHandoffBundle`]s for
-    /// cross-proxy handoff over `[fleet]`.
+    /// Export this proxy's own tracked sessions as signed
+    /// [`SessionHandoffBundle`]s for cross-proxy handoff over `[fleet]`.
     pub async fn export_all_bundles(
         &self,
         min_lsn: u64,
@@ -446,27 +466,62 @@ impl SessionMigrate {
         }
         self.sessions
             .read()
-            .await
             .values()
             .cloned()
             .map(|state| SessionHandoffBundle::seal(state, min_lsn, secret))
             .collect()
     }
 
-    /// Import a verified session snapshot from a peer proxy, respecting `max_sessions`.
-    pub async fn import_session(&self, state: SessionState) -> Result<()> {
+    /// Keep a verified session snapshot from a peer proxy for `keep`. At most
+    /// `max_sessions` are kept, not counting this proxy's own sessions. The
+    /// same session again replaces the snapshot, not the time it is kept.
+    pub async fn import_session(&self, state: SessionState, keep: Duration) -> Result<()> {
         if !self.enabled {
             return Err(ProxyError::SessionMigration(
                 "session migration is disabled".to_string(),
             ));
         }
         self.check_temp_tables(&state)?;
-        self.register_session(state).await
+        let mut received = self.received.write();
+        received.purge();
+        if let Some((_, known)) = received.sessions.get_mut(&state.session_id) {
+            *known = state;
+            return Ok(());
+        }
+        if received.sessions.len() >= self.max_sessions {
+            return Err(ProxyError::SessionMigration(format!(
+                "Maximum sessions ({}) exceeded",
+                self.max_sessions
+            )));
+        }
+        // A lifetime past what the clock can hold is a century.
+        let now = Instant::now();
+        let until = now
+            .checked_add(keep)
+            .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 86_400));
+        received.sessions.insert(state.session_id, (until, state));
+        Ok(())
     }
 
-    /// Current number of tracked warm sessions (non-blocking best effort).
+    /// The session `session_id` a peer handed over, while it is kept.
+    pub async fn received_session(&self, session_id: &Uuid) -> Option<SessionState> {
+        let received = self.received.read();
+        let (until, state) = received.sessions.get(session_id)?;
+        (*until > Instant::now()).then(|| state.clone())
+    }
+
+    /// Drop the sessions from peers whose time is over (called periodically).
+    pub fn purge_received(&self) {
+        self.received.write().purge();
+    }
+
+    /// Current number of session records: those of this proxy, and those
+    /// received from peers that are still kept.
     pub fn tracked_sessions_approx(&self) -> usize {
-        self.sessions.try_read().map(|g| g.len()).unwrap_or(0)
+        let now = Instant::now();
+        let received = self.received.read();
+        let kept = received.sessions.values().filter(|(until, _)| *until > now);
+        self.sessions.read().len() + kept.count()
     }
 
     /// Register a new session
@@ -479,7 +534,7 @@ impl SessionMigrate {
 
         // Check limit
         {
-            let sessions = self.sessions.read().await;
+            let sessions = self.sessions.read();
             if sessions.len() >= self.max_sessions && !sessions.contains_key(&session_id) {
                 return Err(ProxyError::SessionMigration(format!(
                     "Maximum sessions ({}) exceeded",
@@ -488,7 +543,7 @@ impl SessionMigrate {
             }
         }
 
-        self.sessions.write().await.insert(session_id, state);
+        self.sessions.write().insert(session_id, state);
         tracing::debug!("Registered session {:?}", session_id);
 
         Ok(())
@@ -500,7 +555,7 @@ impl SessionMigrate {
             return Ok(());
         }
 
-        let mut sessions = self.sessions.write().await;
+        let mut sessions = self.sessions.write();
         let session = sessions.get_mut(&session_id).ok_or_else(|| {
             ProxyError::SessionMigration(format!("Session {:?} not found", session_id))
         })?;
@@ -519,7 +574,7 @@ impl SessionMigrate {
             return Ok(());
         }
 
-        let mut sessions = self.sessions.write().await;
+        let mut sessions = self.sessions.write();
         let session = sessions.get_mut(&session_id).ok_or_else(|| {
             ProxyError::SessionMigration(format!("Session {:?} not found", session_id))
         })?;
@@ -534,7 +589,7 @@ impl SessionMigrate {
             return Ok(());
         }
 
-        let mut sessions = self.sessions.write().await;
+        let mut sessions = self.sessions.write();
         if let Some(session) = sessions.get_mut(&session_id) {
             session.remove_prepared_statement(name);
         }
@@ -547,7 +602,7 @@ impl SessionMigrate {
             return Ok(());
         }
 
-        let mut sessions = self.sessions.write().await;
+        let mut sessions = self.sessions.write();
         let session = sessions.get_mut(&session_id).ok_or_else(|| {
             ProxyError::SessionMigration(format!("Session {:?} not found", session_id))
         })?;
@@ -558,12 +613,17 @@ impl SessionMigrate {
 
     /// Get session state
     pub async fn get_session(&self, session_id: &Uuid) -> Option<SessionState> {
-        self.sessions.read().await.get(session_id).cloned()
+        self.sessions.read().get(session_id).cloned()
     }
 
     /// Close session
     pub async fn close_session(&self, session_id: &Uuid) {
-        self.sessions.write().await.remove(session_id);
+        self.forget_session(session_id);
+    }
+
+    /// [`Self::close_session`] from code that cannot wait, such as a `Drop`.
+    pub(crate) fn forget_session(&self, session_id: &Uuid) {
+        self.sessions.write().remove(session_id);
         tracing::debug!("Closed session {:?}", session_id);
     }
 
@@ -650,7 +710,7 @@ impl SessionMigrate {
         }
 
         {
-            let mut sessions = self.sessions.write().await;
+            let mut sessions = self.sessions.write();
             if let Some(s) = sessions.get_mut(&session_id) {
                 s.original_node = target_node;
                 s.last_activity = chrono::Utc::now();
@@ -715,7 +775,7 @@ impl SessionMigrate {
 
     /// Get statistics
     pub async fn stats(&self) -> SessionMigrateStats {
-        let sessions = self.sessions.read().await;
+        let sessions = self.sessions.read();
 
         let total_prepared: usize = sessions.values().map(|s| s.prepared_statements.len()).sum();
 
@@ -1174,7 +1234,55 @@ mod tests {
 
         // Import into target manager.
         let target = SessionMigrate::new();
-        target.import_session(opened).await.unwrap();
-        assert!(target.export_session(&session_id).await.is_some());
+        let keep = Duration::from_secs(300);
+        target.import_session(opened, keep).await.unwrap();
+        assert!(target.received_session(&session_id).await.is_some());
+    }
+
+    /// Sessions a peer handed over are not this proxy's to hand on: two
+    /// proxies restarted in turn would pass them to each other for ever. They
+    /// take no room from its own, and go once their time is up.
+    #[tokio::test]
+    async fn received_sessions_expire_and_are_not_handed_on() {
+        let migrate = SessionMigrate::new().with_max_sessions(2);
+        let session = || {
+            SessionState::new(
+                Uuid::new_v4(),
+                "alice".into(),
+                "appdb".into(),
+                NodeId::new(),
+            )
+        };
+        let keep = Duration::from_secs(300);
+        let first = session();
+        migrate.import_session(first.clone(), keep).await.unwrap();
+        migrate.import_session(session(), keep).await.unwrap();
+        assert!(migrate.import_session(session(), keep).await.is_err());
+        // The same session again needs no more room.
+        migrate.import_session(first.clone(), keep).await.unwrap();
+
+        let own = session();
+        migrate.register_session(own.clone()).await.unwrap();
+        let handed_on = migrate.export_all_bundles(0, None).await;
+        assert_eq!(handed_on.len(), 1);
+        assert_eq!(handed_on[0].state.session_id, own.session_id);
+        assert_eq!(migrate.tracked_sessions_approx(), 3);
+
+        // Nothing is kept for longer than asked, or counted then, and a copy
+        // of a session does not extend its time.
+        let short = Duration::from_millis(400);
+        let migrate = SessionMigrate::new().with_max_sessions(1);
+        migrate.import_session(first.clone(), short).await.unwrap();
+        migrate.import_session(first.clone(), keep).await.unwrap();
+        assert!(migrate.received_session(&first.session_id).await.is_some());
+        tokio::time::sleep(short).await;
+        assert!(migrate.received_session(&first.session_id).await.is_none());
+        assert_eq!(migrate.tracked_sessions_approx(), 0);
+        // Looked for once a second, so that a full store costs nothing more.
+        assert!(migrate.import_session(session(), keep).await.is_err());
+        migrate.received.write().purged = None;
+        migrate.purge_received();
+        assert!(migrate.received.read().sessions.is_empty());
+        migrate.import_session(session(), keep).await.unwrap();
     }
 }

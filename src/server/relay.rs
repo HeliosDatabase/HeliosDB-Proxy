@@ -6,13 +6,37 @@ const UNKNOWN_TARGET_SQLSTATE: &str = "42704";
 
 /// What [`ProxyServer::prepare_out_of_band`] got from the backend.
 pub(super) enum OutOfBand {
-    /// The backend holds the statement; `relay`: asynchronous messages that
-    /// arrived meanwhile, for the client.
-    Prepared { relay: Vec<u8> },
+    /// The backend holds the statement.
+    Prepared,
     /// The backend refused it: `reply` (asynchronous messages, then its
     /// `ErrorResponse` and `ReadyForQuery`) answers the client's batch, and
     /// `status` is that `ReadyForQuery`'s.
     Refused { reply: Vec<u8>, status: u8 },
+}
+
+/// What a batch needs done on its backend connection before it is sent
+/// ([`ProxyServer::send_ahead`]).
+enum Ahead<'a> {
+    /// Close a named statement the session closed through another connection.
+    Close(&'a String),
+    /// Prepare a named statement of the session the connection lacks.
+    Prepare(&'a String),
+    /// Close the unnamed statement (`S`) or portal (`P`) the session no
+    /// longer has.
+    CloseUnnamed(u8),
+    /// Prepare the session's unnamed statement, whose signature this is.
+    PrepareUnnamed(&'a bytes::Bytes),
+}
+
+impl Ahead<'_> {
+    /// The message type of the backend's answer: CloseComplete or
+    /// ParseComplete.
+    fn answer(&self) -> u8 {
+        match self {
+            Self::Close(_) | Self::CloseUnnamed(_) => b'3',
+            Self::Prepare(_) | Self::PrepareUnnamed(_) => b'1',
+        }
+    }
 }
 
 /// RAII guard for per-request `/*helios:min_lsn=...*/` causal watermark (`PX-S02`).
@@ -123,6 +147,44 @@ impl ProxyServer {
         Ok(response.len() as u64)
     }
 
+    /// Refuse a read that may run only on the nodes of its tag (`[routing_hints]
+    /// vector_fallback = "refuse"`) and that they cannot serve. Nothing of it
+    /// reached a backend. A batch that ends in a Flush (`!wait_ready`) gets no
+    /// ReadyForQuery.
+    async fn refuse_placed_read(
+        client: &mut ClientStream,
+        session: &ClientSession,
+        reason: &str,
+        wait_ready: bool,
+    ) -> Result<(Option<String>, u64)> {
+        let mut resp = Self::create_error_response(super::routing::NO_TAGGED_NODE_SQLSTATE, reason);
+        if wait_ready {
+            resp.extend_from_slice(&Self::create_ready_for_query(
+                session.last_rfq_status.load(Ordering::Relaxed),
+            ));
+        }
+        client
+            .write_all(&resp)
+            .await
+            .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+        Ok((None, resp.len() as u64))
+    }
+
+    /// Whether a read placed by `placement` may run nowhere but on the nodes
+    /// it names. (In a transaction it runs where the transaction does.)
+    fn only_on_placed(placement: &super::routing::ReadPlacement, session: &ClientSession) -> bool {
+        placement.fallback == super::routing::PlacementFallback::Refuse
+            && !session.in_transaction.load(Ordering::Relaxed)
+    }
+
+    /// Why such a read is refused when `node`, chosen for it, cannot be used.
+    fn placed_node_unusable(node: &str, why: &str) -> String {
+        format!(
+            "node {node}, chosen by this read's tag, cannot serve it ({why}; [routing_hints] \
+             vector_fallback = \"refuse\"); the statement was not run"
+        )
+    }
+
     /// Forward a simple-query (`Query`) message and stream its response back
     /// to the client frame-by-frame, ending at ReadyForQuery. Picks (and, if
     /// needed, opens) the target node's connection from the per-session
@@ -219,8 +281,7 @@ impl ProxyServer {
         }
         let stmt = trimmed.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
 
-        if stmt.len() > 4
-            && stmt[..4].eq_ignore_ascii_case("SHOW")
+        if crate::protocol::starts_with_ci(stmt, "SHOW")
             && stmt[4..].starts_with(|c: char| c.is_ascii_whitespace())
             && stmt[4..].trim().eq_ignore_ascii_case("helios.resume_token")
         {
@@ -265,14 +326,12 @@ impl ProxyServer {
             return Some(Ok(reply));
         }
 
-        if stmt.len() > 3
-            && stmt[..3].eq_ignore_ascii_case("SET")
+        if crate::protocol::starts_with_ci(stmt, "SET")
             && stmt[3..].starts_with(|c: char| c.is_ascii_whitespace())
         {
             let mut rest = stmt[3..].trim_start();
             for scope in ["SESSION", "LOCAL"] {
-                if rest.len() > scope.len()
-                    && rest[..scope.len()].eq_ignore_ascii_case(scope)
+                if crate::protocol::starts_with_ci(rest, scope)
                     && rest[scope.len()..].starts_with(|c: char| c.is_ascii_whitespace())
                 {
                     rest = rest[scope.len()..].trim_start();
@@ -280,14 +339,13 @@ impl ProxyServer {
                 }
             }
             let target = "helios.resume_token";
-            if rest.len() > target.len() && rest[..target.len()].eq_ignore_ascii_case(target) {
+            if crate::protocol::starts_with_ci(rest, target) {
                 let after_name = &rest[target.len()..];
                 let rhs = if let Some(s) = after_name.trim_start().strip_prefix('=') {
                     Some(s.trim())
                 } else if after_name.starts_with(|c: char| c.is_ascii_whitespace()) {
                     let s = after_name.trim_start();
-                    if s.len() > 2
-                        && s[..2].eq_ignore_ascii_case("TO")
+                    if crate::protocol::starts_with_ci(s, "TO")
                         && s[2..].starts_with(|c: char| c.is_ascii_whitespace())
                     {
                         Some(s[2..].trim())
@@ -459,20 +517,23 @@ impl ProxyServer {
             return Ok((None, resp.len() as u64));
         }
 
-        if state.sharding.is_some() && continues_cycle.is_none() {
-            if let Some(res) = Self::handle_sharded_simple(
-                client,
-                conns,
-                current_node,
-                &facts,
-                session,
-                state,
-                config,
-            )
-            .await?
-            {
-                return Ok(res);
+        let sharded = state
+            .sharding
+            .as_ref()
+            .filter(|_| continues_cycle.is_none());
+        if let Some(sharding) = sharded {
+            let answered = Self::answer_shard_setting(client, facts.sql, sharding, session, config);
+            if let Some(sent) = answered.await? {
+                return Ok((None, sent));
             }
+        }
+        let cycle = continues_cycle.filter(|cycle| conns.contains_key(cycle.node));
+        if let Some(cycle) = cycle.filter(|_| state.sharding.is_some()) {
+            let statement = [(facts.sql.to_string(), Vec::new())];
+            Self::check_open_cycle(
+                client, cycle.node, &statement, conns, session, state, config,
+            )
+            .await?;
         }
 
         let default_is_write = facts.is_write();
@@ -668,14 +729,8 @@ impl ProxyServer {
         // describe the text they were derived from — so rebuild them (which
         // clears every memo cell) when any of them fired. An untouched query
         // (the common path) keeps the value built from the original message,
-        // and rebuilding classifies nothing by itself. The block is gated on
-        // the features that read facts below, so a build with none of them
-        // carries no dead assignment.
-        #[cfg(any(
-            feature = "pool-modes",
-            feature = "query-cache",
-            feature = "edge-proxy"
-        ))]
+        // and rebuilding classifies nothing by itself. Every build needs this:
+        // the journal and the analytics record the text the backend runs.
         {
             let sql_changed = stripped_msg.is_some();
             #[cfg(feature = "query-rewriting")]
@@ -684,6 +739,24 @@ impl ProxyServer {
             let sql_changed = sql_changed || tenant_msg.is_some();
             if sql_changed {
                 facts = StmtFacts::of_query(forward_msg);
+            }
+        }
+
+        // Which shards run the final text: as on the extended protocol, the
+        // rewrite rules and the tenant filter apply to it too.
+        if sharded.is_some() {
+            if let Some(res) = Self::handle_sharded_simple(
+                client,
+                conns,
+                current_node,
+                &facts,
+                session,
+                state,
+                config,
+            )
+            .await?
+            {
+                return Ok(res);
             }
         }
 
@@ -807,7 +880,9 @@ impl ProxyServer {
         // when the analytics engine is actually active.
         #[cfg(feature = "query-analytics")]
         let (analytics_sql, started) = if state.analytics.is_some() {
-            (Some(facts.sql.to_string()), Some(std::time::Instant::now()))
+            // None for text that is not UTF-8.
+            let sql = crate::protocol::query_text(&forward_msg.payload).map(str::to_string);
+            (sql, Some(std::time::Instant::now()))
         } else {
             (None, None)
         };
@@ -844,6 +919,9 @@ impl ProxyServer {
         // A query continuing an open cycle goes to the connection holding it
         // (only that backend's reply settles the cycle), wherever routing
         // would send a new one.
+        let mut placed = false;
+        // It runs on the nodes of its tag or not at all.
+        let mut strict = false;
         let (mut target, mut offloaded) = match continues_cycle {
             Some(cycle) => {
                 if let Some(e) = cycle.lost(conns, fault) {
@@ -869,16 +947,14 @@ impl ProxyServer {
                 )
                 .await?
                 {
-                    Placed::Target(target, offloaded) => (target, offloaded),
+                    Placed::Target(target, offloaded) => {
+                        placed = true;
+                        strict = Self::only_on_placed(&placement, session)
+                            && !Self::is_write_target(state, config, &target);
+                        (target, offloaded)
+                    }
                     Placed::Refused(reason) => {
-                        let sent = Self::write_statement_refusal(
-                            client,
-                            session,
-                            super::routing::NO_TAGGED_NODE_SQLSTATE,
-                            &reason,
-                        )
-                        .await?;
-                        return Ok((None, sent));
+                        return Self::refuse_placed_read(client, session, &reason, true).await;
                     }
                 },
                 None => {
@@ -962,9 +1038,16 @@ impl ProxyServer {
         ))]
         let mut leased_here = !conns.contains_key(&target);
         // A connect/auth failure trips the breaker (and is propagated as today);
-        // for an offloaded read the home serves it instead.
-        if let Err(e) = Self::ensure_conn(conns, &target, session, config, state).await {
-            if !offloaded {
+        // for an offloaded read the home serves it instead, which is not kept
+        // waiting for a standby that is full.
+        let wait = !offloaded || strict;
+        if let Err(e) = Self::open_conn(conns, &target, session, config, state, wait).await {
+            if strict {
+                Self::record_backend_failure(state, &target, &e.to_string());
+                let reason = Self::placed_node_unusable(&target, &e.to_string());
+                return Self::refuse_placed_read(client, session, &reason, true).await;
+            }
+            if !Self::read_goes_home(offloaded, placed, &target, &e, state, config) {
                 Self::record_backend_failure(state, &target, &e.to_string());
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 return Err(e);
@@ -1009,6 +1092,11 @@ impl ProxyServer {
         if mirrored
             && !Self::mirror_read_gucs(client, conns, &target, reads, session, state, config).await
         {
+            if strict {
+                let why = "the session's settings could not be applied there";
+                let reason = Self::placed_node_unusable(&target, why);
+                return Self::refuse_placed_read(client, session, &reason, true).await;
+            }
             served_by_standby = false;
             mirrored = false;
             target = Self::choose_target_node(
@@ -1413,7 +1501,11 @@ impl ProxyServer {
                 .load(std::sync::atomic::Ordering::Relaxed)
         {
             let backend = conns.get_mut(&target).expect("just ensured");
-            if let Err(e) = Self::reprepare_sql(backend, &[facts.sql], session, state).await {
+            let prepared = async {
+                Self::finish_pending_backend_frames(client, backend, session, state).await?;
+                Self::reprepare_sql(backend, &[facts.sql], session, state).await
+            };
+            if let Err(e) = prepared.await {
                 Self::send_failed(conns, &target, &e, session, state);
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 conns.remove(&target);
@@ -1500,11 +1592,13 @@ impl ProxyServer {
                 // relay collects its outcome (writes, COPY and transaction control
                 // only — reads register nothing and arm nothing).
                 if config.tr_enabled || Self::cache_needs_capture(state) {
-                    Self::journal_register_simple_cycle(
-                        session,
-                        facts.sql,
-                        continues_cycle.is_none(),
-                    );
+                    let starts_cycle = continues_cycle.is_none();
+                    if facts.sql.is_empty() {
+                        let payload = &forward_msg.payload;
+                        Self::journal_register_unreadable(session, payload, starts_cycle);
+                    } else {
+                        Self::journal_register_simple_cycle(session, facts.sql, starts_cycle);
+                    }
                 }
                 // C-02 for what the capture cannot see: a `;` in a backend-ambiguous
                 // rest (`sql_text::ambiguous_rest`).
@@ -2126,6 +2220,13 @@ impl ProxyServer {
                 if let Some(e) = cycle.lost(conns, fault) {
                     return Err(e);
                 }
+                if state.sharding.is_some() {
+                    let bound = Self::bound_statements(&ext, registry);
+                    Self::check_open_cycle(
+                        client, cycle.node, &bound, conns, session, state, config,
+                    )
+                    .await?;
+                }
                 Some(cycle.node)
             }
             None => None,
@@ -2259,6 +2360,9 @@ impl ProxyServer {
             }
         }
         let mut sharded_fallback_primary: Option<String> = None;
+        let mut placed = false;
+        // It runs on the nodes of its tag or not at all.
+        let mut strict = false;
         let (mut target, mut offloaded) = if let Some((addr, sh_offloaded, fb)) = sharded_forced {
             sharded_fallback_primary = fb;
             (addr, sh_offloaded)
@@ -2280,11 +2384,14 @@ impl ProxyServer {
                                 && reads.batch_whole
                                 && starts_cycle =>
                         {
+                            // The unnamed statement of an earlier cycle is not
+                            // passed: only the connection it is on holds it, so
+                            // a batch binding it is not placed.
                             Self::batch_schema_placement(
                                 schema,
                                 placement,
                                 batch,
-                                unnamed.or(reparked).or(prior_unnamed),
+                                unnamed.or(reparked),
                                 registry,
                                 config,
                             )
@@ -2363,21 +2470,17 @@ impl ProxyServer {
                         )
                         .await?
                         {
-                            Placed::Target(target, offloaded) => (target, offloaded),
+                            Placed::Target(target, offloaded) => {
+                                placed = true;
+                                strict = Self::only_on_placed(&placement, session)
+                                    && !Self::is_write_target(state, config, &target);
+                                (target, offloaded)
+                            }
                             Placed::Refused(reason) => {
-                                let mut resp = Self::create_error_response(
-                                    super::routing::NO_TAGGED_NODE_SQLSTATE,
-                                    &reason,
-                                );
-                                if wait_ready {
-                                    resp.extend_from_slice(&Self::create_ready_for_query(
-                                        session.last_rfq_status.load(Ordering::Relaxed),
-                                    ));
-                                }
-                                client.write_all(&resp).await.map_err(|e| {
-                                    ProxyError::Network(format!("Client write error: {}", e))
-                                })?;
-                                return Ok((None, resp.len() as u64));
+                                return Self::refuse_placed_read(
+                                    client, session, &reason, wait_ready,
+                                )
+                                .await;
                             }
                         }
                     } else {
@@ -2448,8 +2551,14 @@ impl ProxyServer {
             },
         };
 
-        if let Err(e) = Self::ensure_conn(conns, &target, session, config, state).await {
-            if !offloaded {
+        let wait = !offloaded || strict;
+        if let Err(e) = Self::open_conn(conns, &target, session, config, state, wait).await {
+            if strict {
+                Self::record_backend_failure(state, &target, &e.to_string());
+                let reason = Self::placed_node_unusable(&target, &e.to_string());
+                return Self::refuse_placed_read(client, session, &reason, wait_ready).await;
+            }
+            if !Self::read_goes_home(offloaded, placed, &target, &e, state, config) {
                 Self::record_backend_failure(state, &target, &e.to_string());
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 return Err(e);
@@ -2492,6 +2601,11 @@ impl ProxyServer {
         if (offloaded || stale_mirror)
             && !Self::mirror_read_gucs(client, conns, &target, reads, session, state, config).await
         {
+            if strict {
+                let why = "the session's settings could not be applied there";
+                let reason = Self::placed_node_unusable(&target, why);
+                return Self::refuse_placed_read(client, session, &reason, wait_ready).await;
+            }
             target = if let Some(primary) = sharded_fallback_primary.take() {
                 primary
             } else {
@@ -2531,196 +2645,133 @@ impl ProxyServer {
         .then(|| state.node_slots.track_inflight(&target));
         let backend = conns.get_mut(&target).expect("just ensured");
 
-        // F2: a name the session closed through another connection may still
-        // be defined on this one. Close it before the batch uses or redefines
-        // it, so a Bind cannot run the old definition and a Parse does not
-        // fail with 42P05. Each `Close` + `Flush` is answered by a
-        // `CloseComplete` consumed here, like a re-prepare's `ParseComplete`.
-        if !backend.stale.is_empty() {
-            for name in reprepare
-                .iter()
-                .filter(|name| !defines.contains(name))
-                .chain(defines)
-            {
-                if !backend.stale.remove(name) {
+        // With sharding, a Flush batch that only prepares must not hold what
+        // the client sends next on this shard: that may belong to another
+        // one. A Sync in place of its Flush ends the cycle here.
+        let settles =
+            !wait_ready && starts_cycle && state.sharding.is_some() && Self::only_prepares(batch);
+        let synced;
+        let batch = if settles {
+            synced = Self::flush_as_sync(batch);
+            &synced
+        } else {
+            batch
+        };
+
+        // After an error in its open cycle a backend skips everything up to
+        // the Sync: it would never answer what the proxy sends it first. A
+        // refusal of that leaves it in the same state, its ErrorResponse then
+        // answering the batch.
+        let mut skipping = !starts_cycle && session.cycle_errored.load(Ordering::Relaxed);
+
+        // What the batch needs on this connection first, in one exchange.
+        let mut steps: Vec<Ahead<'_>> = Vec::new();
+        let mut wire: Vec<u8> = Vec::new();
+        if !skipping {
+            // F2: a name the session closed through another connection may
+            // still be defined on this one. Closed before the batch uses or
+            // redefines it, a Bind cannot run the old definition and a Parse
+            // does not fail with 42P05.
+            if !backend.stale.is_empty() {
+                let used = reprepare.iter().filter(|name| !defines.contains(name));
+                for name in used.chain(defines) {
+                    if backend.stale.contains(name) {
+                        Self::push_close_statement(&mut wire, name);
+                        steps.push(Ahead::Close(name));
+                    }
+                }
+            }
+            // Any referenced named statement this socket is missing is
+            // prepared again from its original `Parse`.
+            for name in reprepare.iter().filter(|name| !defines.contains(name)) {
+                if backend.prepared.contains(name) {
                     continue;
                 }
-                let closed = async {
-                    Self::finish_pending_backend_frames(client, backend, session, state).await?;
-                    Self::close_statement(
-                        &mut backend.stream,
-                        name,
-                        state.limits.reprepare_timeout,
-                        state.limits.max_backend_frame_bytes,
-                    )
-                    .await
-                }
-                .await;
-                if let Err(e) = closed {
-                    if matches!(e, ProxyError::Network(_)) {
-                        Self::send_failed(conns, &target, &e, session, state);
-                        BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                    }
-                    Self::drop_undelivered(
-                        conns,
-                        &target,
-                        continues_cycle.is_some(),
-                        session,
-                        state,
-                    )
-                    .await;
-                    return Err(e);
-                }
+                let Some(parse_bytes) = registry.get(name) else {
+                    continue; // unknown statement — let the batch surface the error
+                };
+                wire.extend_from_slice(parse_bytes);
+                steps.push(Ahead::Prepare(name));
             }
         }
-
-        // Transparently re-prepare any referenced named statement this socket
-        // is missing. Each is sent as its original `Parse` + `Flush`; the
-        // resulting `ParseComplete` is consumed here so the client never sees
-        // the extra round trip. A re-prepare failure recycles the connection.
-        for name in reprepare.iter().filter(|name| !defines.contains(name)) {
-            if backend.prepared.contains(name) {
-                continue;
-            }
-            let Some(parse_bytes) = registry.get(name) else {
-                continue; // unknown statement — let the batch surface the error
-            };
-            let prepared = async {
-                // Internal ParseComplete reads must start at a frame boundary,
-                // not at a suffix left by a previous Flush/watch read.
-                Self::finish_pending_backend_frames(client, backend, session, state).await?;
-                Self::reprepare_statement(
-                    &mut backend.stream,
-                    parse_bytes,
-                    state.limits.reprepare_timeout,
-                    state.limits.max_backend_frame_bytes,
-                )
-                .await
-            }
-            .await;
-            match prepared {
-                Ok(()) => {
-                    backend.prepared.insert(name.clone());
-                }
-                Err(e) => {
-                    // A socket-level failure here is a backend fault (the batch
-                    // was never sent); a backend *rejecting* the re-prepare is
-                    // a protocol-level problem and is propagated as before.
-                    if matches!(e, ProxyError::Network(_)) {
-                        Self::send_failed(conns, &target, &e, session, state);
-                        BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                    }
-                    Self::drop_undelivered(
-                        conns,
-                        &target,
-                        continues_cycle.is_some(),
-                        session,
-                        state,
-                    )
-                    .await;
-                    return Err(e);
-                }
-            }
-        }
-
         // An unnamed statement or portal the session no longer has (see
         // `UnnamedStale`) is closed before a batch that could use it, so the
         // backend answers such a use as PostgreSQL would (26000, 34000), as it
-        // answers an F2 stale name. Only at a cycle start: a backend skipping
-        // to the Sync after an error in an open cycle would never answer an
-        // out-of-band Close, so a cycle a Flush opens is cleared first.
-        if continues_cycle.is_none() && backend.unnamed_stale.any() {
-            match Self::unnamed_stale_after(
-                batch,
-                unnamed.is_some(),
-                wait_ready,
-                backend.unnamed_stale,
-            ) {
-                Ok(left) => backend.unnamed_stale = left,
+        // answers an F2 stale name.
+        let mut unnamed_left = backend.unnamed_stale;
+        if starts_cycle && unnamed_left.any() {
+            let ends = wait_ready || settles;
+            match Self::unnamed_stale_after(batch, unnamed.is_some(), ends, unnamed_left) {
+                Ok(left) => unnamed_left = left,
                 Err(stale) => {
-                    let closed = async {
-                        Self::finish_pending_backend_frames(client, backend, session, state)
-                            .await?;
-                        Self::close_unnamed(
-                            &mut backend.stream,
-                            stale,
-                            state.limits.reprepare_timeout,
-                            state.limits.max_backend_frame_bytes,
-                        )
-                        .await
-                    }
-                    .await;
-                    if let Err(e) = closed {
-                        if matches!(e, ProxyError::Network(_)) {
-                            Self::send_failed(conns, &target, &e, session, state);
-                            BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                    unnamed_left = UnnamedStale::default();
+                    for (kind, any) in [(b'S', stale.statement), (b'P', stale.portal)] {
+                        if any {
+                            Self::push_close(&mut wire, kind, "");
+                            steps.push(Ahead::CloseUnnamed(kind));
                         }
-                        Self::drop_undelivered(
-                            conns,
-                            &target,
-                            continues_cycle.is_some(),
-                            session,
-                            state,
-                        )
-                        .await;
-                        return Err(e);
-                    }
-                    backend.unnamed_stale = UnnamedStale::default();
-                    if stale.statement {
-                        backend.unnamed_sig = None;
                     }
                 }
             }
         }
-
         // The unnamed statement a plugin answered exists for the client only:
         // a batch binding it without a Parse of its own gives this backend
-        // that statement first, out of band (its own Parse and Sync, at a
-        // cycle start). A backend that refuses the statement answers the
-        // batch with its error, as PostgreSQL answers a Bind of a statement
-        // it does not hold; nothing of the batch is sent.
+        // that statement first, also when it held the same one until the
+        // `Close` above.
         if let Some((parse_msg, sig)) = reparked {
-            if starts_cycle && backend.unnamed_sig.as_deref() != Some(&sig[..]) {
-                let established = async {
-                    Self::finish_pending_backend_frames(client, backend, session, state).await?;
-                    Self::prepare_out_of_band(
-                        &mut backend.stream,
-                        parse_msg,
-                        state.limits.reprepare_timeout,
-                        state.limits.max_backend_frame_bytes,
-                    )
-                    .await
+            let closed = steps
+                .iter()
+                .any(|step| matches!(step, Ahead::CloseUnnamed(b'S')));
+            if starts_cycle && (closed || backend.unnamed_sig.as_deref() != Some(&sig[..])) {
+                wire.extend_from_slice(parse_msg);
+                steps.push(Ahead::PrepareUnnamed(sig));
+            }
+        }
+        if !steps.is_empty() {
+            // In an open cycle their answers come after those of the
+            // statements it still runs.
+            let limit = if starts_cycle {
+                state.limits.reprepare_timeout
+            } else {
+                let waits = state.limits.reprepare_timeout;
+                waits.max(state.limits.backend_read_timeout)
+            };
+            let sent = Self::send_ahead(client, backend, wire, &steps, limit, session, state);
+            let done = match sent.await {
+                Ok(done) => done,
+                Err(e) => {
+                    // A socket-level failure is a backend fault (the batch
+                    // was never sent); anything else is propagated.
+                    if matches!(e, ProxyError::Network(_)) {
+                        Self::send_failed(conns, &target, &e, session, state);
+                        BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                    }
+                    // What was sent may still run there: a Parse waits for
+                    // its table's lock like any statement.
+                    Self::abandon_conn(conns, &target, session, state).await;
+                    return Err(e);
                 }
-                .await;
-                match established {
-                    Ok(OutOfBand::Prepared { relay }) => {
-                        if !relay.is_empty() {
-                            client.write_all(&relay).await.map_err(|e| {
-                                ProxyError::Network(format!("Client write error: {}", e))
-                            })?;
-                        }
+            };
+            skipping = done < steps.len();
+            for step in steps.into_iter().take(done) {
+                match step {
+                    Ahead::Close(name) => {
+                        backend.stale.remove(name);
+                    }
+                    Ahead::Prepare(name) => {
+                        backend.prepared.insert(name.clone());
+                    }
+                    Ahead::CloseUnnamed(b'S') => backend.unnamed_sig = None,
+                    Ahead::CloseUnnamed(_) => {}
+                    Ahead::PrepareUnnamed(sig) => {
                         backend.unnamed_sig = Some(sig.clone());
                         backend.unnamed_untracked = false;
                     }
-                    Ok(OutOfBand::Refused { reply, status }) => {
-                        backend.unnamed_sig = None;
-                        client.write_all(&reply).await.map_err(|e| {
-                            ProxyError::Network(format!("Client write error: {}", e))
-                        })?;
-                        Self::tally_frames(session, &reply);
-                        Self::note_ready_for_query(session, status, true);
-                        return Ok((Some(target), reply.len() as u64));
-                    }
-                    Err(e) => {
-                        if matches!(e, ProxyError::Network(_)) {
-                            Self::send_failed(conns, &target, &e, session, state);
-                            BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                        }
-                        Self::drop_undelivered(conns, &target, false, session, state).await;
-                        return Err(e);
-                    }
                 }
             }
+        }
+        if !skipping {
+            backend.unnamed_stale = unnamed_left;
         }
 
         // The result caches on the extended protocol (`ext_cache`): a batch of
@@ -2787,6 +2838,7 @@ impl ProxyServer {
         // unnamed statement of an earlier cycle (the proxy's own Query would
         // destroy it).
         if starts_cycle
+            && !skipping
             && session.sql_prepared_live.load(Ordering::Relaxed)
             && (unnamed.is_some() || !super::sql_prepared::uses_prior_unnamed(batch))
         {
@@ -2796,7 +2848,11 @@ impl ProxyServer {
                 registry,
             );
             let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-            if let Err(e) = Self::reprepare_sql(backend, &texts, session, state).await {
+            let prepared = async {
+                Self::finish_pending_backend_frames(client, backend, session, state).await?;
+                Self::reprepare_sql(backend, &texts, session, state).await
+            };
+            if let Err(e) = prepared.await {
                 Self::send_failed(conns, &target, &e, session, state);
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 Self::drop_undelivered(conns, &target, false, session, state).await;
@@ -2810,10 +2866,12 @@ impl ProxyServer {
         // first (re-establishing the connection's unnamed statement) and record
         // its signature. A fresh/redialed connection has no signature, so the
         // Parse is always (re)forwarded there — correctness is preserved.
+        // In an open cycle it is forwarded too: the synthesized answer would
+        // overtake what the backend has yet to answer, or follow its error.
         let mut inject_parse_complete = false;
         let mut new_unnamed_sig: Option<bytes::Bytes> = None;
         if let Some((parse_msg, sig)) = unnamed {
-            if backend.unnamed_sig.as_deref() == Some(&sig[..]) {
+            if starts_cycle && !skipping && backend.unnamed_sig.as_deref() == Some(&sig[..]) {
                 inject_parse_complete = true;
             } else {
                 if let Err(e) = tokio::time::timeout(
@@ -2895,7 +2953,7 @@ impl ProxyServer {
                 batch,
                 unnamed.or(reparked).map(|(msg, _)| &msg[..]),
                 starts_cycle,
-                !wait_ready,
+                !wait_ready && !settles,
             );
         }
         // An unnamed Parse the promotion did not hold (it is off, or the
@@ -3001,11 +3059,16 @@ impl ProxyServer {
                 },
             )
             .await
+        } else if settles {
+            Self::stream_until_settled(client, backend, session, state).await
         } else {
             Self::stream_flush(client, backend, session, state).await
         };
         match r {
             Ok(sent) => {
+                if settles {
+                    session.flush_settled.store(true, Ordering::Relaxed);
+                }
                 #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
                 let note = if notes && wait_ready {
                     Self::response_note_take(session)
@@ -3045,10 +3108,17 @@ impl ProxyServer {
                 for name in defines {
                     backend.prepared.insert(name.clone());
                 }
-                // ...and the (re)forwarded unnamed statement.
+                // ...and the (re)forwarded unnamed statement. After an error
+                // it may hold another one, or none: the backend refused the
+                // Parse, or skipped it.
                 if let Some(sig) = new_unnamed_sig {
                     backend.unnamed_sig = Some(sig);
                     backend.unnamed_untracked = false;
+                }
+                if session.cycle_errored.load(Ordering::Relaxed)
+                    && backend.unnamed_sig.take().is_some()
+                {
+                    backend.unnamed_untracked = true;
                 }
                 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
                 if let (Some(plan), Some(fill), Some((mut body, cacheable, rows))) =
@@ -3119,52 +3189,160 @@ impl ProxyServer {
         }
     }
 
-    /// Re-issue one named `Parse` on a backend socket out-of-band: send the
-    /// original `Parse` bytes followed by a `Flush`, then read and discard the
-    /// single `ParseComplete` the backend emits. The statement persists on the
-    /// connection (the implicit transaction is closed later by the real
-    /// batch's `Sync`). An `ErrorResponse` means the re-prepare failed.
+    /// Do `steps` on a connection before the batch that needs them: send
+    /// `wire`, one message for each, with a `Flush`, and take their answers
+    /// out of the backend's stream. Whatever else arrives meanwhile is the
+    /// client's (a notice, what an open cycle has yet to answer) and keeps
+    /// its order. Returns how many steps were done: fewer than all when the
+    /// backend sent an ErrorResponse. That then waits in `response_buf` as
+    /// the start of the batch's response, and the backend skips the batch up
+    /// to its Sync, as it skips the rest of any pipeline after an error.
+    /// `limit` bounds each read and the write.
+    async fn send_ahead(
+        client: &mut ClientStream,
+        backend: &mut BackendConn,
+        mut wire: Vec<u8>,
+        steps: &[Ahead<'_>],
+        limit: Duration,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+    ) -> Result<usize> {
+        // The answers start at a frame boundary, not in a suffix left by a
+        // previous Flush or watch read.
+        Self::finish_pending_backend_frames(client, backend, session, state).await?;
+        if session.cycle_errored.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        wire.extend_from_slice(&[b'H', 0, 0, 0, 4]);
+        tokio::time::timeout(limit, backend.stream.write_all(&wire))
+            .await
+            .map_err(|_| ProxyError::Network("Backend write timeout ahead of a batch".into()))?
+            .map_err(|e| {
+                ProxyError::Network(format!("Backend write error ahead of a batch: {e}"))
+            })?;
+        let buf = &mut backend.response_buf;
+        let mut done = 0;
+        // Whole frames before this offset are the client's.
+        let mut at = 0;
+        loop {
+            while let Some(len) =
+                backend_frame_len(&buf[at..], state.limits.max_backend_frame_bytes)?
+            {
+                let end = at + 1 + len;
+                if buf.len() < end {
+                    break;
+                }
+                if buf[at] == b'E' {
+                    if Self::error_ends_session(&buf[at + 5..end]) {
+                        return Err(ProxyError::Network(
+                            "Backend ended the connection ahead of a batch".into(),
+                        ));
+                    }
+                    return Ok(done);
+                }
+                if buf[at] != steps[done].answer() {
+                    at = end;
+                    continue;
+                }
+                if end == buf.len() {
+                    buf.truncate(at);
+                } else {
+                    let rest = buf.split_off(end);
+                    buf.truncate(at);
+                    buf.unsplit(rest);
+                }
+                done += 1;
+                if done == steps.len() {
+                    return Ok(done);
+                }
+            }
+            if at > 0 {
+                let sent =
+                    Self::forward_buffered_backend_frames(client, buf, session, state).await?;
+                state
+                    .metrics
+                    .bytes_sent
+                    .fetch_add(sent as u64, Ordering::Relaxed);
+                at = 0;
+            }
+            buf.reserve(16 * 1024);
+            let n = tokio::time::timeout(limit, backend.stream.read_buf(buf))
+                .await
+                .map_err(|_| ProxyError::Network("Backend read timeout ahead of a batch".into()))?
+                .map_err(|e| {
+                    ProxyError::Network(format!("Backend read error ahead of a batch: {e}"))
+                })?;
+            if n == 0 {
+                return Err(ProxyError::Network(
+                    "Backend closed the connection ahead of a batch".into(),
+                ));
+            }
+        }
+    }
+
+    /// Prepare a named statement on a backend connection from its original
+    /// `Parse` message. The statement persists there (the implicit
+    /// transaction is closed later by the real batch's `Sync`).
     pub(super) async fn reprepare_statement<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         backend: &mut S,
         parse_bytes: &[u8],
-        reprepare_timeout: Duration,
+        timeout: Duration,
         max_frame_bytes: usize,
     ) -> Result<()> {
-        tokio::time::timeout(reprepare_timeout, backend.write_all(parse_bytes))
-            .await
-            .map_err(|_| ProxyError::Network("re-prepare write timeout".to_string()))?
-            .map_err(|e| ProxyError::Network(format!("re-prepare write error: {}", e)))?;
-        // Flush: 'H' + length 4.
-        tokio::time::timeout(reprepare_timeout, backend.write_all(&[b'H', 0, 0, 0, 4]))
-            .await
-            .map_err(|_| ProxyError::Network("re-prepare flush timeout".to_string()))?
-            .map_err(|e| ProxyError::Network(format!("re-prepare flush error: {}", e)))?;
-        let mtype = tokio::time::timeout(
-            reprepare_timeout,
-            Self::read_one_frame_type(backend, max_frame_bytes),
+        Self::ask_backend(
+            backend,
+            parse_bytes.to_vec(),
+            b'1',
+            timeout,
+            max_frame_bytes,
         )
         .await
-        .map_err(|_| ProxyError::Network("re-prepare read timeout".to_string()))??;
-        match mtype {
-            b'1' => Ok(()), // ParseComplete
-            b'E' => Err(ProxyError::Protocol(
-                "re-prepare rejected by backend".to_string(),
-            )),
-            other => Err(ProxyError::Protocol(format!(
-                "unexpected re-prepare reply: {}",
-                other as char
-            ))),
+    }
+
+    /// Send `wire`, one message, with a `Flush` to a backend that owes no
+    /// answer, and discard its answer, of type `done`, and what arrives
+    /// before it. `Err(Protocol)`: the backend refused it.
+    async fn ask_backend<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+        backend: &mut S,
+        mut wire: Vec<u8>,
+        done: u8,
+        timeout: Duration,
+        max_frame_bytes: usize,
+    ) -> Result<()> {
+        wire.extend_from_slice(&[b'H', 0, 0, 0, 4]);
+        tokio::time::timeout(timeout, backend.write_all(&wire))
+            .await
+            .map_err(|_| ProxyError::Network("Backend write timeout: re-prepare".to_string()))?
+            .map_err(|e| ProxyError::Network(format!("re-prepare write error: {}", e)))?;
+        loop {
+            let read = Self::read_one_frame_type(backend, max_frame_bytes);
+            match tokio::time::timeout(timeout, read).await.map_err(|_| {
+                ProxyError::Network("Backend read timeout: re-prepare".to_string())
+            })?? {
+                mtype if mtype == done => return Ok(()),
+                b'N' | b'S' | b'A' => {} // notice, parameter change, notification
+                b'E' => {
+                    return Err(ProxyError::Protocol(
+                        "re-prepare rejected by backend".to_string(),
+                    ))
+                }
+                other => {
+                    return Err(ProxyError::Protocol(format!(
+                        "unexpected re-prepare reply: {}",
+                        other as char
+                    )))
+                }
+            }
         }
     }
 
     /// Give a backend socket a statement out of band, as its own cycle: the
-    /// `Parse` message `parse_bytes`, then `Sync`, reading to the
-    /// `ReadyForQuery`. Asynchronous messages that arrive meanwhile (notices,
-    /// parameter changes, notifications) are returned for the client; a
-    /// backend that refuses the statement returns its `ErrorResponse` and
-    /// `ReadyForQuery`, the reply to give the client instead of the batch
-    /// that needed the statement. Bounded by the re-prepare timeout per
-    /// read and by `max_frame_bytes` per frame.
+    /// `Parse` message `parse_bytes` (after a `Close` of its name, if that
+    /// is stale there), then `Sync`, reading to the `ReadyForQuery`. A
+    /// backend that refuses the statement returns what it sent (asynchronous
+    /// messages, `ErrorResponse`, `ReadyForQuery`): the reply to give the
+    /// client instead of the batch that needed the statement. Bounded by the
+    /// re-prepare timeout per read and by `max_frame_bytes` per frame.
     pub(super) async fn prepare_out_of_band<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         backend: &mut S,
         parse_bytes: &[u8],
@@ -3176,16 +3354,16 @@ impl ProxyServer {
         wire.extend_from_slice(&[b'S', 0, 0, 0, 4]);
         tokio::time::timeout(timeout, backend.write_all(&wire))
             .await
-            .map_err(|_| ProxyError::Network("out-of-band prepare write timeout".to_string()))?
+            .map_err(|_| ProxyError::Network("Backend write timeout: prepare".to_string()))?
             .map_err(|e| ProxyError::Network(format!("out-of-band prepare write error: {}", e)))?;
-        let mut relay = Vec::new();
-        let mut error: Option<Vec<u8>> = None;
+        let mut reply = Vec::new();
         let mut parsed = false;
+        let mut refused = false;
         loop {
             let mut header = [0u8; 5];
             tokio::time::timeout(timeout, backend.read_exact(&mut header))
                 .await
-                .map_err(|_| ProxyError::Network("out-of-band prepare read timeout".to_string()))?
+                .map_err(|_| ProxyError::Network("Backend read timeout: prepare".to_string()))?
                 .map_err(|e| {
                     ProxyError::Network(format!("out-of-band prepare read error: {}", e))
                 })?;
@@ -3196,30 +3374,27 @@ impl ProxyServer {
             frame.resize(len + 1, 0);
             tokio::time::timeout(timeout, backend.read_exact(&mut frame[5..]))
                 .await
-                .map_err(|_| ProxyError::Network("out-of-band prepare read timeout".to_string()))?
+                .map_err(|_| ProxyError::Network("Backend read timeout: prepare".to_string()))?
                 .map_err(|e| {
                     ProxyError::Network(format!("out-of-band prepare read error: {}", e))
                 })?;
             match header[0] {
                 b'1' => parsed = true,
-                b'E' => error = Some(frame),
-                b'N' | b'S' | b'A' => relay.extend_from_slice(&frame),
-                b'Z' => {
+                b'3' => {}
+                b'E' | b'N' | b'S' | b'A' => {
+                    refused |= header[0] == b'E';
+                    reply.extend_from_slice(&frame);
+                }
+                b'Z' if refused => {
                     let status = frame.get(5).copied().unwrap_or(b'I');
-                    return match error {
-                        Some(mut reply) => {
-                            reply.extend_from_slice(&frame);
-                            relay.extend_from_slice(&reply);
-                            Ok(OutOfBand::Refused {
-                                reply: relay,
-                                status,
-                            })
-                        }
-                        None if parsed => Ok(OutOfBand::Prepared { relay }),
-                        None => Err(ProxyError::Protocol(
-                            "out-of-band prepare ended without a ParseComplete".to_string(),
-                        )),
-                    };
+                    reply.extend_from_slice(&frame);
+                    return Ok(OutOfBand::Refused { reply, status });
+                }
+                b'Z' if parsed => return Ok(OutOfBand::Prepared),
+                b'Z' => {
+                    return Err(ProxyError::Protocol(
+                        "out-of-band prepare ended without a ParseComplete".to_string(),
+                    ))
                 }
                 other => {
                     return Err(ProxyError::Protocol(format!(
@@ -3246,9 +3421,9 @@ impl ProxyServer {
         wire.push(0);
     }
 
-    /// Close the named statement `name` out of band (F2): `Close` + `Flush`,
-    /// consuming the `CloseComplete`. PostgreSQL does not treat closing a name
-    /// it does not hold as an error. Bounded by the re-prepare timeout.
+    /// Close the named statement `name` out of band (F2). PostgreSQL does not
+    /// treat closing a name it does not hold as an error. Bounded by the
+    /// re-prepare timeout.
     pub(super) async fn close_statement<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         backend: &mut S,
         name: &str,
@@ -3257,25 +3432,7 @@ impl ProxyServer {
     ) -> Result<()> {
         let mut wire = Vec::with_capacity(name.len() + 11);
         Self::push_close_statement(&mut wire, name);
-        wire.extend_from_slice(&[b'H', 0, 0, 0, 4]);
-        tokio::time::timeout(timeout, backend.write_all(&wire))
-            .await
-            .map_err(|_| ProxyError::Network("statement close write timeout".to_string()))?
-            .map_err(|e| ProxyError::Network(format!("statement close write error: {}", e)))?;
-        let mtype =
-            tokio::time::timeout(timeout, Self::read_one_frame_type(backend, max_frame_bytes))
-                .await
-                .map_err(|_| ProxyError::Network("statement close read timeout".to_string()))??;
-        match mtype {
-            b'3' => Ok(()), // CloseComplete
-            b'E' => Err(ProxyError::Protocol(
-                "statement close rejected by backend".to_string(),
-            )),
-            other => Err(ProxyError::Protocol(format!(
-                "unexpected statement close reply: {}",
-                other as char
-            ))),
-        }
+        Self::ask_backend(backend, wire, b'3', timeout, max_frame_bytes).await
     }
 
     /// What stays of `stale` (see [`UnnamedStale`]) once `batch` reaches its
@@ -3360,54 +3517,6 @@ impl ProxyServer {
             at += 1 + len;
         }
         false
-    }
-
-    /// Close the unnamed statement and/or portal (`which`) out of band:
-    /// `Close` + `Flush`, consuming each `CloseComplete`. PostgreSQL does not
-    /// treat closing one it does not hold as an error. Bounded by `timeout`,
-    /// like [`Self::close_statement`].
-    pub(super) async fn close_unnamed<S: AsyncReadExt + AsyncWriteExt + Unpin>(
-        backend: &mut S,
-        which: UnnamedStale,
-        timeout: Duration,
-        max_frame_bytes: usize,
-    ) -> Result<()> {
-        let mut wire = Vec::with_capacity(19);
-        let mut replies = 0;
-        if which.statement {
-            Self::push_close(&mut wire, b'S', "");
-            replies += 1;
-        }
-        if which.portal {
-            Self::push_close(&mut wire, b'P', "");
-            replies += 1;
-        }
-        wire.extend_from_slice(&[b'H', 0, 0, 0, 4]);
-        tokio::time::timeout(timeout, backend.write_all(&wire))
-            .await
-            .map_err(|_| ProxyError::Network("unnamed close write timeout".to_string()))?
-            .map_err(|e| ProxyError::Network(format!("unnamed close write error: {}", e)))?;
-        for _ in 0..replies {
-            let mtype =
-                tokio::time::timeout(timeout, Self::read_one_frame_type(backend, max_frame_bytes))
-                    .await
-                    .map_err(|_| ProxyError::Network("unnamed close read timeout".to_string()))??;
-            match mtype {
-                b'3' => {} // CloseComplete
-                b'E' => {
-                    return Err(ProxyError::Protocol(
-                        "unnamed close rejected by backend".to_string(),
-                    ))
-                }
-                other => {
-                    return Err(ProxyError::Protocol(format!(
-                        "unexpected unnamed close reply: {}",
-                        other as char
-                    )))
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Read exactly one backend message frame (5-byte header + body) and return
@@ -3530,11 +3639,10 @@ impl ProxyServer {
             .limits
             .backend_response_timeout
             .map(|d| tokio::time::Instant::now() + d);
-        // TR-06: observe only inside an explicit transaction under a recording
-        // mode; everything else pays no hashing.
-        let mut observation = (session.in_transaction.load(Ordering::Relaxed)
-            && matches!(session.tr_mode, TrMode::Select | TrMode::Transaction))
-        .then(|| Observation::new(state.limits.tr_max_observation_bytes));
+        // TR-06: observe only what belongs to an explicit transaction, under a
+        // recording mode; everything else pays no hashing.
+        let mut observation =
+            Observation::of_response(session, state.limits.tr_max_observation_bytes);
         let mut sent: u64 = 0;
         let mut pending_prefix: &[u8] = prefix;
         let mut had_error = false;
@@ -3799,7 +3907,7 @@ impl ProxyServer {
                 if let Some(status) = ready_status {
                     Self::note_ready_for_query(session, status, had_error);
                     Self::note_copy_left(session);
-                    Self::note_observation(session, observation.as_ref());
+                    Self::note_observation(session, status, observation.as_ref());
                     #[cfg(feature = "oads")]
                     if let (Some(reg), Some(cursor)) =
                         (oads_reg.as_deref(), oads_cursor.as_deref())
@@ -3960,9 +4068,7 @@ impl ProxyServer {
         let response_deadline = relay
             .response_timeout
             .map(|d| tokio::time::Instant::now() + d);
-        let mut observation = (session.in_transaction.load(Ordering::Relaxed)
-            && matches!(session.tr_mode, TrMode::Select | TrMode::Transaction))
-        .then(|| Observation::new(relay.observation_bytes));
+        let mut observation = Observation::of_response(session, relay.observation_bytes);
         // TR-09 holding, as in `stream_until_ready_buffered`.
         let holding = relay.hold_bytes > 0;
         let mut hold = relay.hold_bytes;
@@ -4094,7 +4200,7 @@ impl ProxyServer {
                 if let Some(status) = ready_status {
                     Self::note_ready_for_query(session, status, had_error);
                     Self::note_copy_left(session);
-                    Self::note_observation(session, observation.as_ref());
+                    Self::note_observation(session, status, observation.as_ref());
                     #[cfg(feature = "oads")]
                     if let (Some(reg), Some(cursor)) = (oads, oads_cursor.as_deref()) {
                         Box::pin(Self::finish_oads_relay_response(
@@ -4423,12 +4529,18 @@ impl ProxyServer {
                 }
             };
         if whole > 0 {
+            // Before the tally below notes an error among these frames.
+            let raw_failed = session.cycle_errored.load(Ordering::Relaxed);
             Self::tally_frames(session, &buf[..whole]);
+            Observation::note_early(
+                session,
+                state.limits.tr_max_observation_bytes,
+                &buf[..whole],
+            );
             #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
             let note_errors = Self::notes_responses(state);
             #[cfg(feature = "query-analytics")]
             let count_rows = state.analytics.is_some();
-            let raw_failed = session.cycle_errored.load(Ordering::Relaxed);
             let capture_armed = session.journal_armed.load(Ordering::Relaxed)
                 || session.journal_response_pending.load(Ordering::Acquire);
             let mut ready = None;
@@ -4547,8 +4659,11 @@ impl ProxyServer {
                 Self::journal_mark_raw_prepared(session, applied);
             }
             if let Some(status) = ready {
-                Self::note_ready_for_query(session, status, raw_failed);
+                let failed = session.cycle_errored.load(Ordering::Relaxed);
+                Self::note_ready_for_query(session, status, failed);
                 Self::note_copy_left(session);
+                let observation = Observation::take_early(session);
+                Self::note_observation(session, status, observation.as_ref());
             }
             if let Some(error) = header_error.take() {
                 return Err(error);
@@ -4682,7 +4797,7 @@ impl ProxyServer {
             Ok(())
         })
         .await
-        .map_err(|_| ProxyError::Network("pending backend frame timeout".to_string()))?
+        .map_err(|_| ProxyError::Network("Backend read timeout: pending frame".to_string()))?
     }
 
     /// Relay whatever the backend has *already* produced in response to a
@@ -4740,6 +4855,103 @@ impl ProxyServer {
                 raw: sent > 0,
             },
         })
+    }
+
+    /// Relay the answer to a Flush batch that a Sync of the proxy's own ended
+    /// ([`Self::flush_as_sync`]): everything but its ReadyForQuery, which the
+    /// client did not ask for. The status that one reports is noted.
+    async fn stream_until_settled(
+        client: &mut ClientStream,
+        backend: &mut BackendConn,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+    ) -> std::result::Result<u64, ResponseFailure> {
+        let max = state.limits.max_backend_frame_bytes;
+        let deadline = state
+            .limits
+            .backend_response_timeout
+            .map(|d| tokio::time::Instant::now() + d);
+        let mut sent: u64 = 0;
+        let response = async {
+            loop {
+                let buf = &mut backend.response_buf;
+                let mut whole = 0usize;
+                let mut ready = None;
+                while let Some(len) = backend_frame_len(&buf[whole..], max)? {
+                    if buf.len() - whole < len + 1 {
+                        break;
+                    }
+                    if buf[whole] == b'Z' && len == 5 {
+                        ready = Some(buf[whole + 5]);
+                        break;
+                    }
+                    whole += len + 1;
+                }
+                let mut frames = buf.split_to(whole);
+                sent += Self::forward_buffered_backend_frames(client, &mut frames, session, state)
+                    .await? as u64;
+                if let Some(status) = ready {
+                    let _ = buf.split_to(6);
+                    let outcome = crate::journal_capture::ResponseOutcome {
+                        status,
+                        completions: Vec::new(),
+                        error: None,
+                    };
+                    let cycle = Self::journal_observe_sync(session, state, outcome);
+                    let failed = session.cycle_errored.load(Ordering::Relaxed);
+                    Self::note_ready_for_query(session, status, failed);
+                    let observation = Observation::take_early(session);
+                    Self::note_observation(session, status, observation.as_ref());
+                    if let Some(cycle) = cycle {
+                        Self::journal_observe_finish(session, state, cycle).await;
+                    }
+                    return Ok(sent);
+                }
+                buf.reserve(16 * 1024);
+                let wait = read_budget(state.limits.backend_read_timeout, deadline)?;
+                let read =
+                    tokio::time::timeout(wait, backend.stream.read_buf(&mut backend.response_buf))
+                        .await
+                        .map_err(|_| ProxyError::Network("Backend read timeout".to_string()))?
+                        .map_err(|e| ProxyError::Network(format!("Backend read error: {}", e)))?;
+                if read == 0 {
+                    return Err(ProxyError::Connection(
+                        "Backend closed mid-response".to_string(),
+                    ));
+                }
+            }
+        }
+        .await;
+        response.map_err(|error| ResponseFailure {
+            error,
+            progress: ResponseProgress {
+                bytes: sent,
+                terminal: false,
+                raw: sent > 0,
+            },
+        })
+    }
+
+    /// `batch`, which ends with a Flush, ended by a Sync instead.
+    pub(super) fn flush_as_sync(batch: &[u8]) -> bytes::Bytes {
+        let mut synced = batch.to_vec();
+        if let Some(at) = synced.len().checked_sub(5) {
+            synced[at] = b'S';
+        }
+        synced.into()
+    }
+
+    /// Whether every message of a Flush batch prepares, describes or closes:
+    /// it leaves nothing that a Sync would end.
+    fn only_prepares(batch: &[u8]) -> bool {
+        let mut at = 0;
+        while let Some(head) = batch.get(at..at + 5) {
+            if !matches!(head[0], b'P' | b'D' | b'C' | b'H') {
+                return false;
+            }
+            at += 1 + (u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize).max(4);
+        }
+        true
     }
 
     /// Undo `map` writes recorded as (key, previous value) in arrival order:
@@ -4972,5 +5184,30 @@ mod relay_coalesce_tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn resume_token_sql_reads_multibyte_statements_like_ascii_ones() {
+        let mut cfg = ProxyConfig {
+            listen_address: "127.0.0.1:0".to_string(),
+            ..Default::default()
+        };
+        cfg.add_node("127.0.0.1:5432", "primary").unwrap();
+        let server = ProxyServer::new(cfg).unwrap();
+        let session = ClientSession::new_for_test();
+        let ask = ProxyServer::maybe_handle_resume_token_sql;
+        for base in [
+            "SHOW helios.resume_token",
+            "SET helios.resume_token = DEFAULT",
+            "SET SESSION helios.resume_token TO DEFAULT",
+            "SET app.tenant = 'Acme'",
+            "SELECT 1",
+        ] {
+            for (text, twin) in crate::protocol::multibyte_twins(base) {
+                let got = ask(&text, &session, &server.state).await;
+                let want = ask(&twin, &session, &server.state).await;
+                assert_eq!(got.map(|a| a.is_ok()), want.map(|a| a.is_ok()), "{text}");
+            }
+        }
     }
 }

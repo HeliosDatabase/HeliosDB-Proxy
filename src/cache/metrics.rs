@@ -181,6 +181,12 @@ impl CacheStats {
 impl CacheMetrics {
     /// Create a new metrics collector
     pub fn new() -> Self {
+        Self::with_latency_buckets(&default_latency_buckets_ms())
+    }
+
+    /// A collector whose histograms have the buckets `bounds_ms`
+    /// (`[limits] latency_buckets_ms`).
+    pub(crate) fn with_latency_buckets(bounds_ms: &[f64]) -> Self {
         Self {
             l1: CacheStats::new(),
             l2: CacheStats::new(),
@@ -199,7 +205,7 @@ impl CacheMetrics {
             single_flight_collapsed: AtomicU64::new(0),
             single_flight_timeouts: AtomicU64::new(0),
             single_flight_unfilled: AtomicU64::new(0),
-            single_flight_wait: LatencyHistogram::new(&default_latency_buckets_ms()),
+            single_flight_wait: LatencyHistogram::new(bounds_ms),
             admission_rejected: AtomicU64::new(0),
             warm_completed: AtomicU64::new(0),
             warm_failed: AtomicU64::new(0),

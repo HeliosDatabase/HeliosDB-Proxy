@@ -4,8 +4,8 @@ Complete reference for HeliosProxy (`heliosdb-proxy`) configuration. HeliosProxy
 TOML for its configuration file. The authoritative parser is `ProxyConfig` (and its
 section structs) in `src/config.rs`; every key documented here is a real field of that
 type. Keys, sections, and defaults are kept in sync with the code — if a section is not
-listed here, it is not part of `ProxyConfig` and is silently ignored on load (see
-[Unknown Keys](#unknown-keys-are-warned-not-rejected)).
+listed here, it is not part of `ProxyConfig`: it has no effect, and startup logs a warning
+for it (see [Unknown Keys](#unknown-keys-are-warned-not-rejected-by-default)).
 
 ---
 
@@ -29,7 +29,7 @@ heliosdb-proxy --config config.toml --log-level debug
 # Emit JSON-structured logs
 heliosdb-proxy --config config.toml --json-logs
 
-# Validate a configuration file offline (exit 0 = valid, 1 = warnings under --strict, 2 = invalid)
+# Validate a configuration file offline (exit 0 = valid, 1 = not valid)
 heliosdb-proxy check --config config.toml --strict --json
 ```
 
@@ -47,22 +47,36 @@ heliosdb-proxy check --config config.toml --strict --json
 | `--primary` | *(none)* | Primary node `host:port`. |
 | `--standby` | *(none)* | Standby node `host:port` (repeatable). |
 | `--tr` | `true` | Enable Transaction Replay. Takes an optional value: `--tr false` or `--tr=false` turns it off; a bare `--tr` means `true`. |
-| `--log-level` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error`. |
+| `--log-level` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error`. The environment variable `RUST_LOG`, when set, takes precedence. |
 | `--json-logs` | `false` | Emit logs in JSON format. |
+| `--runtime-mode` | *(from `[runtime]`)* | `work_stealing` or `thread_per_core`: overrides [`[runtime]`](#runtime-runtime) `mode`. |
+| `--runtime-workers` | *(from `[runtime]`)* | Number of worker threads of the `thread_per_core` mode (`0` = automatic): overrides `[runtime] workers`. |
+| `--runtime-driver` | *(from `[runtime]`)* | `auto` or `epoll`: overrides `[runtime] driver`. |
+| `--runtime-pin-cores` | *(from `[runtime]`)* | `true` or `false` (the value is required): overrides `[runtime] pin_cores`. |
 
 Subcommands:
 
-- **`heliosdb-proxy check --config <path> [--strict] [--json]`** — validates `<path>` offline without binding listeners or connecting to backends: runs `${VAR}` environment substitution, deserializes `ProxyConfig`, reports unknown keys with rename/typo hints, runs `ProxyConfig::validate`, checks that referenced certificate/auth/JWKS/API-key/secret files exist on disk, and evaluates the compiled/enabled/wired capability manifest. Exits `0` when valid, `1` when warnings are present under `--strict` (or `strict_config = true`), and `2` on any parse, file, or validation error.
+- **`heliosdb-proxy check --config <path> [--strict] [--json]`** — validates `<path>` offline without binding listeners or connecting to backends: runs `${VAR}` environment substitution, deserializes `ProxyConfig`, reports unknown keys with rename/typo hints, runs `ProxyConfig::validate`, checks the `[[hba]]` addresses, the referenced certificate/auth/JWKS/API-key/secret files and the `[plugins]` artefacts, and reports enabled features this binary was built without. Exits `0` when the file is valid (warnings do not change that), `1` when it is not (a file that cannot be read or parsed included), and `2` when no path was given. `--strict` (like `strict_config = true`) turns these warnings into errors: unknown keys, enabled features that are not compiled in, and `[sharding]` two-phase commit in mode `on` without a `two_phase_journal_dir`.
 - **`heliosdb-proxy install skills`** (`--target claude|codex|both`, `--symlink`, `--force`, `--dry-run`) — installs the bundled agent skills.
+- **`heliosdb-proxy top`**, **`heliosdb-proxy cluster`**, **`heliosdb-proxy shard`** — clients of the admin API of running proxies: a live terminal view, fleet operations (see [fleet-and-ha.md](fleet-and-ha.md)) and shard topologies (see [sharding.md](sharding.md)). `--help` lists their options.
 
-When `--config` is provided, the file drives the whole configuration. Command-line node
-arguments (`--primary`, `--standby`) build an in-memory config only when no config file
-is supplied. The two admin security flags also apply only in CLI mode; combining them with
-`--config` is rejected rather than silently ignoring authentication settings.
+When `--config` is provided, the file sets the configuration. `--listen`, `--admin`, `--tr`
+and the node arguments (`--primary`, `--standby`) build an in-memory config only when no
+config file is supplied; with `--config` they are ignored. The two admin security flags also
+apply only in CLI mode; combining them with `--config` is rejected rather than silently
+ignoring authentication settings. The `--runtime-*` flags work in both cases: each one that
+is given overrides its key of the `[runtime]` section. `--log-level` and `--json-logs` also
+apply in both cases.
 
 ### Signals
 
-- **SIGHUP** — live configuration reload.
+- **SIGHUP** — live configuration reload: the proxy reads the file given with `--config`
+  again. A file that cannot be parsed or does not validate changes nothing, and the error
+  is logged. New connections use the reloaded settings; sessions already open keep the
+  ones they began with, except for what all sessions share (rate limits, circuit breakers,
+  analytics), which follows at once. Some settings are read at startup only: see
+  [What a SIGHUP does not apply](#what-a-sighup-does-not-apply). A proxy started without
+  `--config` logs a warning and changes nothing.
 - **SIGTERM**, **SIGINT** (Ctrl-C) — shutdown drain, bounded by
   `shutdown_drain_timeout_secs` (env override `HELIOS_DRAIN_TIMEOUT_SECS`). The PG-wire
   listener closes and `/health/ready` (`/readyz`) answers 503 `Proxy is draining`; the
@@ -82,9 +96,46 @@ is supplied. The two admin security flags also apply only in CLI mode; combining
   Kubernetes after `terminationGracePeriodSeconds` (30 by default): set those at least as
   long as `shutdown_drain_timeout_secs`, or lower the timeout, so the drain is not cut
   short.
-- **SIGUSR2** — the same drain for a zero-downtime binary handoff: start the new binary
-  on the same addresses first, then send SIGUSR2 to the old one. The sessions it ends
-  reconnect to the new process; nothing in flight is cut unless the timeout is reached.
+- **SIGUSR2** — the same drain, for an upgrade or restart without refused connections:
+  start the new process on the same addresses first, then send SIGUSR2 to the old one.
+  Both can listen on one address (`SO_REUSEPORT`), and once the old process has closed its
+  listeners every new connection goes to the new one. Client connections are not handed
+  over: the old process ends each session with FATAL `57P01` once nothing of it is in
+  flight, and the client reconnects to the new process. Nothing in flight is cut unless
+  the timeout is reached. With a recovery journal on disk, give the new process a
+  `[journal] dir` of its own: two processes must not write to the same directory (see the
+  limits of the [recovery journal](#recovery-journal-journal)). With `[cache]
+  peer_mesh_enabled = true` this upgrade does not work: `peer_mesh_listen` cannot be
+  shared, so the new process stops at startup while the old one runs. Stop the old process
+  with SIGTERM first. The address stays open throughout, but Linux resets a connection that
+  the old process had not yet accepted when it closed its listener. Clients should retry a
+  failed connection attempt; `sysctl net.ipv4.tcp_migrate_req=1` (Linux 5.14 or later) hands
+  such connections to the new process instead.
+
+### What a SIGHUP does not apply
+
+These settings are read at startup. A SIGHUP that changes one keeps the running value and,
+for most of them, logs a warning that names it. Restart the proxy, or start a new process
+and send SIGUSR2 to the old one, to apply them.
+
+| Section | Kept until a restart |
+|---------|----------------------|
+| Top level | `listen_address`, `admin_address`, `tr_read_functions` |
+| `[runtime]`, `[observability]`, `[oads]`, `[journal]`, `[topology]`, `[auto_promote]`, `[switchover]`, `[batch]`, `[mirror]`, `[branch]`, `[edge]`, `[http_gateway]`, `[graphql_gateway]`, `[mcp]`, `[[agent_contracts]]`, `[routing_hints]`, `[query_rewrite]`, `[schema_routing]`, `[sharding]`, `[anomaly]`, `[limits]` | the whole section (a running shard map can be changed with `POST /api/sharding/map`) |
+| `[plugins]` | all settings; the plugin directory itself is rescanned |
+| `[cache]` | everything except `max_cacheable_response_bytes` |
+| `[pool]` | `max_connections` |
+| `[pool_mode]` | `mode`, `max_pool_size` |
+| `[rate_limit]` | `enabled`, `key_by`, `unknown_tenant_key` |
+| `[circuit_breaker]` | `enabled` |
+| `[analytics]` | `enabled`, `queue_capacity`, `fingerprint_cache_size`, `fingerprint_cache_max_sql_bytes` |
+| `[auth]` | `mode`, `tenant_binding`, `tenant_claim`, `max_credential_bytes`, `provider_timeout_ms`, `provider_max_response_bytes`, `cache_ttl_secs`, `cache_max_entries`, `[auth.oauth]`, `[auth.ldap]`, `[auth.cert]`, and `[auth.jwt]` except its `jwks_file` and `hs256_secret_file` |
+| `[multi_tenancy]` | everything except the size of caps and byte budgets that tenants already have (see [Multi-Tenancy](#multi-tenancy-multi_tenancy)) |
+| `[fleet]` | `node_id`, `fanout_timeout_ms`, `session_migrate_enabled`, `session_migrate_max_sessions`, `session_migrate_temp_tables` |
+| `[admin]` | `stats_max_items` |
+
+Among the settings a SIGHUP does apply are `[[nodes]]`, `[[hba]]`, `[load_balancer]`,
+`admin_token`, `tr_mode` (for new sessions) and the certificate files of `[tls]`.
 
 ---
 
@@ -127,12 +178,18 @@ Rules and limits:
 
 ### Real environment variables
 
-There is **no** generic `HELIOS_PROXY_*` "override any value" system. Only one runtime
-environment variable is consulted directly by the proxy:
+There is **no** generic `HELIOS_PROXY_*` "override any value" system. The proxy consults
+only these environment variables directly:
 
 | Variable | Effect |
 |----------|--------|
 | `HELIOS_DRAIN_TIMEOUT_SECS` | Overrides `shutdown_drain_timeout_secs` at runtime (bound of the SIGUSR2, SIGTERM and SIGINT drains). |
+| `RUST_LOG` | Log filter, for example `debug`, or `helios=debug` for the proxy's own messages only. A filter on `heliosdb_proxy` alone hides the messages about failover, pools and tenants: their targets begin with `helios::`. Takes precedence over `--log-level`. |
+| `HELIOS_SNAPSHOT_USE_COPY` | `0` makes the `[mirror]` snapshot (`POST /api/migration/snapshot`) load the target with `INSERT` statements instead of `COPY`. |
+| `OADS_SIGNING_SECRET` | With [`[oads]`](#open-agent-data-standards-oads) `enabled = true`: the secret its engines sign with. Unset: a random secret for each start. |
+
+The client commands read `HELIOS_ADMIN_TOKEN` and `HELIOS_CLUSTER_ENDPOINTS`
+(`heliosdb-proxy top`, `cluster`, `shard`) and `HELIOS_ADMIN_URL` (`top`).
 
 Everything else is configured through the file (optionally via `${VAR}` substitution
 above) or the command-line arguments.
@@ -180,7 +237,7 @@ Renamed or non-existent keys operators reach for:
 | `[rate_limit] global_connections`, `[[rate_limit.tenant]]` | Rate limits apply per bucket (`key_by = "user" \| "client_ip" \| "database" \| "tenant" \| "global"`) with optional `[[rate_limit.overrides]]` (`key = "tenant:acme"`). Per-tenant concurrency is `[multi_tenancy] max_active_queries_per_tenant`. |
 | `[circuit_breaker] reset_timeout`, `half_open_requests` | `open_secs`, `success_threshold`, `half_open_max_probes`. |
 | `[auth] enabled`, `[auth.api_key]` | `[auth] mode = "passthrough" \| "scram" \| "jwt" \| "oauth" \| "api_key" \| "ldap" \| "cert"` plus `auth_file` and `[auth.api_keys]` (plural); admission rules are `[[hba]]`. |
-| `[transparent_write_routing]`, `[upgrade]`, `[[upgrade.stages]]` | Never sections: writes always go to the primary (`tr_mode`, `write_timeout_secs`, `[load_balancer] read_write_split`); the upgrade orchestrator is a library module. |
+| `[transparent_write_routing]`, `[upgrade]`, `[[upgrade.stages]]` | Never sections: writes always go to the primary (`tr_mode`, `write_timeout_secs`, `[load_balancer] read_write_split`); a major-version upgrade has no section, it is started through the admin API (`POST /api/upgrade/start`). |
 | `[[plugins]]` (array of `name`, `source`, `hooks`, `verify_with`) | `[plugins]` is one table (`enabled`, `plugin_dir`, `trust_root`, limits); an array where a table is expected is a parse error, not an ignored key. |
 
 This makes silent doc-drift and typos visible without breaking pre-existing configs.
@@ -224,14 +281,14 @@ shutdown_drain_timeout_secs = 60
 |-----|------|---------|-------------|
 | `listen_address` | string | `"0.0.0.0:5432"` | Address/port for PostgreSQL client connections. |
 | `admin_address` | string | `"127.0.0.1:9090"` | Address/port for the admin HTTP API. Loopback by default. |
-| `admin_token` | string | *(none)* | Bearer token required on every admin endpoint except liveness probes. See [Admin API Security](#admin-api-security). |
+| `admin_token` | string | *(none)* | Bearer token required on every admin endpoint except the health probes. See [Admin API Security](#admin-api-security). |
 | `admin_allow_insecure` | bool | `false` | Explicit opt-in to expose the admin API on a non-loopback address **without** a token. |
 | `strict_config` | bool | `false` | Opt-in strict configuration (D-05): startup fails when an enabled subsystem was not compiled into the binary (e.g. `[cache] enabled = true` without the `query-cache` feature) or when an unknown config key is present, at any nesting depth (an unknown top-level section, or a typo'd key inside a known section such as `[cache] l1_max_byts`). Default `false` keeps the historical warn-and-continue behaviour. `GET /capabilities` reports the per-subsystem compiled/enabled/wired state. |
 | `tr_enabled` | bool | `true` | Master switch for Transaction Replay, which ships in the default build. When `false`: the write journal stops recording, `tr_mode` is forced to `none`, and `POST /api/replay` returns `503`. |
 | `tr_mode` | string | `"session"` | Transaction Replay mode: `none`, `session`, `select`, `transaction`. |
 | `tr_read_functions` | array of string | `[]` | TR-03 read re-execution policy extension. Calls are never implicitly trusted by builtin spelling. List names (case-insensitive) only when every reachable definition/overload is side-effect-free. This explicit trust permits retry and standby offload; normal execution otherwise uses the primary. Call-shaped SQL constructs can also conservatively bypass retry unless listed. Reads calling anything else, quoted-identifier calls, `SELECT … INTO`, and sequence functions are classified as opaque and never re-executed. |
 | `write_timeout_secs` | u64 | `30` | Seconds to buffer writes during failover before returning an error — and, since 1.7.0, the **single deadline for a whole session recovery**: waiting for a primary, connect/auth, session-state restore and replay all draw on it, instead of each having its own timeout. |
-| `optimize_unnamed_parse` | bool | `true` | Skip re-forwarding an identical unnamed extended-protocol `Parse` a backend already holds, synthesizing `ParseComplete` locally. A kill-switch for drivers that depend on the redundant round trip. |
+| `optimize_unnamed_parse` | bool | `true` | Skip re-forwarding an identical unnamed extended-protocol `Parse` a backend already holds, synthesizing `ParseComplete` locally. A statement with a literal such as `'now'` or `'today'`, whose value PostgreSQL fixes when it parses the statement, is always sent. A kill-switch for drivers that depend on the redundant round trip. |
 | `function_call` | string | `"large-objects"` | Which legacy `FunctionCall` (fastpath) messages are forwarded: `large-objects` (the built-in large-object functions only), `any` (every function OID) or `refuse`. See [Legacy function-call protocol](#legacy-function-call-protocol). |
 | `shutdown_drain_timeout_secs` | u64 | `60` | How long a drain keeps serving in-flight connections before dropping them: the SIGUSR2 binary handoff, and the SIGTERM / SIGINT shutdown (see [Signals](#signals)). Runtime override: `HELIOS_DRAIN_TIMEOUT_SECS`. |
 
@@ -273,7 +330,7 @@ run) and **outcome-unknown** (written, then the connection failed before
 | `none` | One `ErrorResponse` (SQLSTATE `57P01`, naming the failed node) + `ReadyForQuery`, then the client connection is closed. |
 | `session` (default) | The client connection stays open. The proxy waits for a healthy primary (`write_timeout_secs`), reconnects (startup parameters re-sent), replays the session's tracked `SET`/`RESET` statements, and re-prepares named prepared statements lazily. A not-delivered statement issued **outside** an explicit transaction is re-executed transparently. Anything else gets ONE error — `57P01` (not delivered inside a transaction) or `08007 transaction_resolution_unknown` — the client-visible transaction is aborted (`ROLLBACK` and retry; other statements get `25P02` until then) and the session continues on the new primary. |
 | `select` | `session`, plus: an outcome-unknown **read** (`SELECT`/`SHOW`/`VALUES`/read-only `WITH`/`COPY … TO`) is re-executed transparently outside a transaction, **but only when every function it calls is known side-effect-free** — a name you explicitly listed in `tr_read_functions`. A read calling a user-defined function, `nextval`, `pg_notify`, `set_config`, an advisory lock, a quoted-identifier call, or using `SELECT … INTO` is opaque: it returns `08007` and is never run twice. A **read-only** explicit transaction is replayed from its `BEGIN` first and the interrupted statement re-run inside it. |
-| `transaction` | `select`, plus: an **uncommitted** explicit transaction is replayed from its `BEGIN` on the new primary (recorded simple-protocol text / raw extended-protocol batches) and the in-flight statement is re-executed inside it. Replay is **verified**: each statement's original response frames were digested as the client saw them (within `[limits] tr_max_observation_bytes`) and the replacement backend's responses are digested the same way — any divergence rolls the replay back and returns `40001`, so a replay that would silently continue on different rows fails loudly instead. A failed replayed statement produces the same `40001`. A `COMMIT`/`END`/`PREPARE TRANSACTION`/`COMMIT PREPARED` whose outcome is unknown is **never** retried (`08007`). Still opt-in: verification catches divergent *results*, it does not make `now()` or a `RETURNING` serial reproduce its first value. |
+| `transaction` | `select`, plus: an **uncommitted** explicit transaction is replayed from its `BEGIN` on the new primary (recorded simple-protocol text / raw extended-protocol batches) and the in-flight statement is re-executed inside it. Replay is **verified**: each statement's original response frames were digested as the client saw them (within `[limits] tr_max_observation_bytes`) and the replacement backend's responses are digested the same way — any divergence rolls the replay back and returns `40001`, so a replay that would silently continue on different rows fails loudly instead. A replayed statement that fails, or that leaves the transaction closed, produces the same `40001`. A `COMMIT`/`END`/`PREPARE TRANSACTION`/`COMMIT PREPARED` whose outcome is unknown is **never** retried (`08007`). Still opt-in: verification catches divergent *results*, it does not make `now()` or a `RETURNING` serial reproduce its first value. |
 
 Hard rules in every mode: a write whose outcome is unknown is never re-executed
 except as part of `transaction` mode's replay of an uncommitted transaction (the
@@ -283,8 +340,8 @@ statements; a `COPY` in progress at the fault → `08006` and the connection is
 closed. A transaction is marked non-replayable (so `transaction` degrades to
 `session` for it) when it exceeds `[limits] tr_max_replay_statements` /
 `tr_max_replay_bytes` or its tenant's `[multi_tenancy]` replay-byte budget,
-enters the failed state, contains a `COPY`, or one of
-its statements was transformed by query-rewrite / multi-tenancy, runs at
+enters the failed state, contains a `COPY ... FROM STDIN` or a statement whose text
+is not UTF-8, had a statement transformed by query-rewrite / multi-tenancy, runs at
 `SERIALIZABLE` or `REPEATABLE READ` (explicitly, via `SET TRANSACTION`, or
 inherited from a tracked `default_transaction_isolation` — no replay can
 reproduce that snapshot), or produced a response too large to have been digested
@@ -325,13 +382,17 @@ blocks are not seen. SQL-level `PREPARE`d statements, temporary tables, `WITH HO
 cursors, `LISTEN` registrations and session-level advisory locks are not restored: a
 session holding any of them is ended with `08006` at a failover instead of continuing
 without them (see [transaction-replay.md](transaction-replay.md#session-state-set-is-restored-the-rest-is-not)).
+Two opt-in keys change this for empty temporary tables and for `WITH HOLD` cursors: see
+[`[tr]`](#temporary-tables-and-cursors-after-a-failover-tr).
 
 **Backend credentials.** Re-homing a session means opening a *fresh* backend
 connection. In pass-through auth mode the proxy never sees the client's
 password (SCRAM is designed for that), so a fresh connection can only be
 completed against a backend that does not challenge (trust); a challenging
-backend fails the recovery immediately with `08006` ("the proxy could not
-authenticate to the replacement primary"). To fail over onto password-protected
+backend fails the recovery with `08006` ("the proxy could not
+authenticate to the replacement primary"), in transaction and statement pooling after it has
+waited, for one `[health] check_interval_secs` at most, for a connection another session
+releases. To fail over onto password-protected
 (SCRAM-SHA-256 / MD5 / cleartext) backends, make the proxy the auth boundary:
 `[auth] mode = "scram"` with a **plaintext** `auth_file` entry for the user —
 the proxy then authenticates the client itself and uses the same secret as a
@@ -343,6 +404,33 @@ Counters on `/metrics` and `/metrics/prometheus`: `tr_failovers_total`,
 `tr_replay_failures_total`, `tr_unknown_outcome_errors_total`,
 `tr_replay_cap_exceeded_total`, `tr_session_set_cap_exceeded_total`,
 `tr_session_set_untracked_total`.
+
+### Temporary tables and cursors after a failover (`[tr]`)
+
+A session that holds a temporary table or a `WITH HOLD` cursor is ended with `08006` at a
+failover. With the two switches below, both off by default, the proxy recreates them on the
+new primary in the cases it can follow; every other case still ends with `08006`. They do
+nothing under `tr_mode = "none"`.
+
+```toml
+[tr]
+restore_temp_tables = false
+restore_cursors = false
+max_cursors_per_session = 16
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `restore_temp_tables` | bool | `false` | Run the session's `CREATE TEMP TABLE` statements again on the new primary. Only for tables declared with a column list that never received rows. Not covered: `CREATE TEMP TABLE ... AS`, `ON COMMIT ...`, other temporary objects, and a table the session wrote to. Only the `CREATE` statement runs again: an index or an `ALTER TABLE` made later is lost. |
+| `restore_cursors` | bool | `false` | Declare the session's `WITH HOLD` cursors again on the new primary and skip the rows already fetched. Only for one read-only query without volatile functions and without `$n` parameters, read forward with a plain row count (`FETCH`, `FETCH n`, `FETCH NEXT`, `FETCH FORWARD n`, the same forms of `MOVE`, and `MOVE ABSOLUTE n`). |
+| `max_cursors_per_session` | usize | `16` | Most cursors followed per session with `restore_cursors = true`. A session that declares more is ended with `08006` at a failover. Must be ≥ 1 when `restore_cursors = true`. |
+
+**A restored cursor is not compared with the original one.** The original is a snapshot; the
+restored one runs its query again on the data as it is then, and the proxy skips as many rows
+as the client had fetched. The query therefore needs a stable result order (an `ORDER BY` on
+unique columns). If rows before that position were inserted or deleted in the meantime, the
+client misses rows or gets rows twice, without an error. A job that deletes the rows it has
+just fetched must not use it.
 
 ---
 
@@ -359,7 +447,9 @@ against operator-chosen targets), so its exposure is guarded at startup:
   setting `admin_allow_insecure = true` (only when you front the admin port with your
   own authenticating proxy / network policy).
 - When `admin_token` is set, every admin endpoint requires
-  `Authorization: Bearer <token>` except the liveness probes.
+  `Authorization: Bearer <token>`, except the health probes (`GET /health`,
+  `/health/live`, `/health/ready` and their aliases `/healthz`, `/livez`, `/readyz`) and
+  the static dashboard page (`/`, `/ui`), which asks for the token itself.
 
 Startup validation also rejects `health.check_interval_secs = 0` (a zero interval would
 panic the health-check timer and silently stop probing).
@@ -380,6 +470,56 @@ stats_max_items = 1000
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `stats_max_items` | usize | `1000` | Most entries `GET /api/stats` reports in one list (`nodes.items`, `tenants.items`). A longer list is sorted, cut to this many entries, and reports `"truncated": true` with its full length in `count`. Must be ≥ 1 (`validate()` rejects `0`). Read once at startup. See [GET /api/stats](admin-api.md#get-apistats--schema_version-1). |
+
+---
+
+## Runtime (`[runtime]`)
+
+Which threads serve the PostgreSQL-wire client connections. The default is Tokio's
+multi-threaded scheduler, where any thread can run any session (`work_stealing`). Since
+3.5.0 there is an opt-in alternative, `thread_per_core`: a fixed number of worker threads,
+each with its own event loop and, on Linux, pinned to one CPU. The section is read at
+startup only: **every key needs a restart** (or a SIGUSR2 handoff).
+
+```toml
+[runtime]
+mode = "work_stealing"           # work_stealing | thread_per_core
+workers = 0                      # 0 = as many as the process may run at once
+pin_cores = true
+driver = "auto"                  # auto | epoll
+metrics_flush_interval_ms = 100
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `mode` | string | `"work_stealing"` | `work_stealing` or `thread_per_core`. The other keys matter only with `thread_per_core`. |
+| `workers` | usize | `0` | Number of worker threads, at most `1024`. `0` = as many as the process may run at once: the CPUs of its affinity mask, or fewer under a container CPU limit. |
+| `pin_cores` | bool | `true` | Pin each worker to one CPU of the process's affinity mask, one per physical core first. Linux only. With `workers = 0`, workers are not pinned when a container CPU limit allows fewer of them than the mask has CPUs; set `workers` to pin them. A worker that cannot be pinned still runs; startup logs a warning. With more workers than CPUs, workers share CPUs. |
+| `driver` | string | `"auto"` | I/O driver of the workers: `auto` (the platform's own) or `epoll`. Both use `epoll` on Linux today. |
+| `metrics_flush_interval_ms` | u64 | `100` | How often a worker adds its own counts of queries and bytes to the counters on `/metrics` (≥ 1). It also does so after 64 queries or 64 KiB, so these counters can lag by this long. |
+
+With `mode = "thread_per_core"`:
+
+- A new connection goes to the worker with the fewest connections and stays there until it
+  ends. A worker does not take over sessions of a busier one, so a few busy sessions on one
+  worker compete for its CPU while others are idle.
+- `[pool]`, `[pool_mode]`, `[limits]` and tenant limits hold for all workers together. Idle
+  backend connections are shared: a worker that has none takes one another worker parked.
+- Only client connections run on the workers. The accept loop, the admin API, the gateways,
+  the health checks and other background work stay on the default threads.
+- With `[sharding] two_phase_journal_dir`, a commit over several PostgreSQL shards writes to that
+  directory with `fsync` on its worker, and the other sessions of the worker wait for it. Use a
+  fast disk.
+- Startup fails if a worker cannot start its event loop.
+
+`GET /runtime` (also `GET /api/runtime`) on the admin API shows the mode, the number of
+workers, the CPUs they are pinned to and the connections of each worker: see
+[GET /runtime](admin-api.md#get-runtime). The flags `--runtime-mode`, `--runtime-workers`,
+`--runtime-driver` and `--runtime-pin-cores` override the section, with and without
+`--config`.
+
+Which mode is faster depends on the workload and on the host. Measure both with your own
+traffic before you change the default.
 
 ---
 
@@ -412,13 +552,31 @@ multiplex_session_settings = false
 | `reset_query` | string | `"DISCARD ALL"` | SQL run when a connection returns to the pool. When the default `DISCARD ALL` fails with SQLSTATE `0A000`, `42601`, or `XX000` at idle (`'I'`), such as on upstream poolers (`PgBouncer`, `Supavisor`) or partial-SQL engines (`HeliosDB-Lite`, `CrateDB`, `QuestDB`), the reset path falls back once to `"RESET ALL; DEALLOCATE ALL"`. |
 | `prepared_statement_mode` | string | `"named"` in session pooling, `"track"` in transaction/statement pooling | How prepared statements live across the connections a session borrows (see below). Session pooling accepts only `named`; `named` with transaction or statement pooling is a startup error. |
 | `skip_clean_reset` | bool | `false` | Transaction/Statement pooling only: park a connection that provably touched **no** session state (no `SET`/GUC, temp table, prepared statement, `LISTEN`, advisory lock, …) *without* running `reset_query`, saving a round-trip per clean transaction. Classification is conservative — a misclassification only ever costs an unnecessary reset, never leaks state. Intended for autocommit / simple-protocol workloads. |
-| `multiplex_session_settings` | bool | `false` | Transaction/Statement pooling only: track session-level `SET` / `RESET` GUCs (including custom two-part RLS GUCs such as `SET app.tenant_id = '42'`), tag each pooled connection with a 256-bit SHA-256 digest of its effective settings, prefer an idle connection already carrying that exact digest (0 extra round trips on a digest hit), and replay `RESET ALL` + tracked `SET`s when leasing a connection with a different digest. Sessions holding temp tables, cursors, `LISTEN` or advisory locks still run `reset_query` when released. |
+| `multiplex_session_settings` | bool | `false` | Transaction/Statement pooling only: track session-level `SET` / `RESET` GUCs (including custom two-part RLS GUCs such as `SET app.tenant_id = '42'`), tag each pooled connection with a 256-bit SHA-256 digest of its effective settings, prefer an idle connection already carrying that exact digest, and replay `RESET ALL` + tracked `SET`s (one round trip each) when leasing a connection with a different digest. A matching connection needs no extra round trip, but only a connection that served simple-protocol statements keeps its settings in the pool: after a prepared statement (extended protocol) it is reset with `reset_query`, and the settings are sent again at the next lease. Sessions holding temp tables, cursors, `LISTEN` or advisory locks still run `reset_query` when released. |
 
 The keys that only act in transaction/statement pooling (`[pool] min_connections`,
 `idle_timeout_secs`, `max_lifetime_secs`, `test_on_acquire`, `[pool_mode] min_idle`,
 `max_lifetime_secs`, `acquire_timeout_secs`, a `prepared_statement_mode` other than
 `named`, a tenant's `pool_max_idle`) are warned about at startup when set with `mode =
 "session"`, and refused under `strict_config`.
+
+**Which clients share connections.** In transaction and statement pooling a client only gets a
+connection that was opened with the same user, database and startup parameters as its own, because
+`DISCARD ALL` restores the settings a connection was started with. `application_name` is not
+compared: a reused connection shows the name that the client which opened it had sent. Clients that
+should share connections must send the same startup parameters.
+
+**Pass-through authentication limits the pooled modes.** With `[auth] mode = "passthrough"`
+(the default) the proxy does not hold the users' passwords. In transaction and statement
+pooling a session borrows a connection whenever it needs one, and when no idle connection of
+its user, database and startup settings is left the proxy has to open a new one. A backend
+that asks for a password then refuses it. With Transaction Replay on, which is the default,
+the request then waits for a connection that another such session releases, for one `[health]
+check_interval_secs` at most (5 seconds by default) and never longer than
+`write_timeout_secs`; if none comes free, the session is ended with `08006`. With `tr_mode =
+"none"` or `tr_enabled = false` the session is ended with `57P01` at once. Use `[auth] mode =
+"scram"` with an `auth_file` that holds the passwords in plain text, or a backend that trusts
+the proxy's address.
 
 ### Pooling Modes
 
@@ -460,7 +618,7 @@ forward_hdb_params = false
 | `max_connections` | usize | `0` | Most backend connections (in use and parked) the proxy keeps to each node; a `[[nodes]] max_connections` overrides it for its node. A full node first gives up one idle pooled connection, then waits up to `[limits] backend_slot_wait_ms`, then refuses with SQLSTATE 53300 (at startup a FATAL; on a later connection, the request, and the session goes on). In the pooled modes a connection released while a session waits for its node is closed instead of parked, so the waiter gets the slot at once (`handed_over_total`). Health and topology probes are not counted. `0` = unlimited. Must be ≤ `Semaphore::MAX_PERMITS`. Read at startup (a SIGHUP keeps the running value); `/pools` reports each node's connections. |
 | `idle_timeout_secs` | u64 | `0` | Pooled modes: idle timeout of a parked connection; the smaller non-zero of this and `[pool_mode] idle_timeout_secs` applies. `0` = off. |
 | `max_lifetime_secs` | u64 | `0` | Pooled modes: lifetime of a pooled connection (see `[pool_mode] max_lifetime_secs`); the smaller non-zero of the two applies. `0` = off. |
-| `acquire_timeout_secs` | u64 | `30` | TCP connect timeout of a backend connection, and how long a connection the backend refuses at its `max_connections` (53300) keeps being retried: each retry first closes one idle pooled connection to that node, and only after this timeout does the client receive the 53300. Must be ≥ 1. |
+| `acquire_timeout_secs` | u64 | `30` | TCP connect timeout of a backend connection, and how long a connection the backend refuses at its `max_connections` (53300) keeps being retried: each retry first closes one idle pooled connection to that node, and only after this timeout does the client receive the 53300. A read offloaded to a standby does not wait: it runs on the primary at once. Must be ≥ 1. |
 | `test_on_acquire` | bool | `true` | Pooled modes: probe a parked connection for liveness (one non-blocking read) when it is handed out, and drop one the backend closed while it was parked. `false` skips the probe: a connection whose first write then fails (the backend reset it while it was parked) is replaced by a fresh dial once and the request sent again, with no node fault recorded (`stale_lease_redials_total`); a request that reached a connection the backend had closed fails like any lost connection. |
 | `backend_protocol_version` | string | `"3.0"` | PG wire protocol version negotiated with backends when the client also speaks that version or newer: `"3.0"` or `"3.2"` (PostgreSQL 18 variable-length `CancelKeyData`, 4–256 bytes). When `"3.2"` is configured and a backend rejects `3.2` startup with SQLSTATE `0A000`, the proxy automatically downgrades once to `"3.0"`. |
 | `forward_hdb_params` | bool | `false` | Whether to relay internal HeliosDB `hdb_*` `ParameterStatus` frames (`hdb_shard_id`, `hdb_shard_epoch`, `hdb_node_id`, …) to clients during startup and active relay. When `false`, the proxy still captures `hdb_*` and `server_version` metadata into `GET /topology` `shardNodes` while suppressing non-standard `hdb_*` frames from PostgreSQL clients. |
@@ -500,9 +658,9 @@ With `read_write_split = true` and `standby_reads` other than `primary`, a state
 a standby only when the proxy can show it is a side-effect-free read:
 
 - one `SELECT`, `VALUES`, `TABLE` or `WITH` statement that transaction replay classifies as a
-  read: call-shaped tokens require explicit operator trust in
-  `tr_read_functions`, it has no `INTO`, and a `WITH` contains no `INSERT`, `UPDATE`,
-  `DELETE` or `MERGE`;
+  read: every word in front of a `(`, built-in functions such as `count` and forms such as
+  `IN (...)` included, must be listed in `tr_read_functions`, it has no `INTO`, and a `WITH`
+  contains no `INSERT`, `UPDATE`, `DELETE` or `MERGE`;
 - without a row-locking clause (`FOR UPDATE`, `FOR SHARE`, …), and without a function that
   answers about the primary or fails during recovery (`pg_is_in_recovery()`, the WAL-position,
   replay-status, transaction-id and snapshot functions);
@@ -612,7 +770,7 @@ check_query = "SELECT 1"
 | `failure_threshold` | u32 | `3` | Consecutive failures before marking a node unhealthy. |
 | `success_threshold` | u32 | `2` | Consecutive successes before a node marked unhealthy is considered healthy again. |
 | `check_query` | string | `"SELECT 1"` | Health-check query. Set `"auto"` to run `SELECT heliosdb_require_ready()` on HeliosDB backends and `SELECT 1` on PostgreSQL. Used only when `[health] user` is set; default credential-less probes use `SSLRequest`. |
-| `user` / `password` / `database` | string / string / string | *(none)* | Optional credentials for the daemon's health and lag probes (H-03/H-04). When set, the daemon connects and runs `check_query` (and, for standbys, WAL-position lag probes) instead of the credential-less protocol probe. |
+| `user` / `password` / `database` | string / string / string | *(none)* | Optional credentials for the daemon's health and lag probes. When set, the daemon connects and runs `check_query` (and, for standbys, WAL-position lag probes) instead of the credential-less protocol probe. This login needs a free connection: on a server at its `max_connections` the check fails and the node is marked as failed, so give the user a reserved one (`reserved_connections` with the role `pg_use_reserved_connections` since PostgreSQL 16, `superuser_reserved_connections` for a superuser). |
 
 ---
 
@@ -624,7 +782,7 @@ health check passes is the primary).
 
 ```toml
 [topology]
-provider = "static"          # static | postgres | patroni
+provider = "static"          # static | postgres | patroni | heliosdb
 poll_interval_secs = 2
 lease_timeout_secs = 10
 user = "postgres"
@@ -640,7 +798,7 @@ database = "postgres"
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `provider` | string | `"static"` | `static`: configured roles + the daemon health checker decide the primary. `postgres`: poll `pg_is_in_recovery()` on every configured node and treat the non-recovering node as the primary. `patroni`: poll the Patroni REST API (`GET /cluster`) and treat the cluster's running leader as the primary. `postgres` and `patroni` require the `postgres-topology` cargo feature — a config that requests them on a build without that feature is rejected at startup. |
+| `provider` | string | `"static"` | `static`: configured roles + the daemon health checker decide the primary. `postgres`: poll `pg_is_in_recovery()` on every configured node and treat the non-recovering node as the primary. `patroni`: poll the Patroni REST API (`GET /cluster`) and treat the cluster's running leader as the primary. `postgres` and `patroni` require the `postgres-topology` cargo feature — a config that requests them on a build without that feature is rejected at startup. `heliosdb`: poll the HTTP endpoint `/ready` (`/health` where it does not exist) of each HeliosDB node and treat the writable node that reports the role `primary`, `leader` or `standalone` as the primary; requires the `heliosdb-topology` cargo feature (part of `all-features`). |
 | `poll_interval_secs` | u64 | `2` | Seconds between provider polls. **Must be ≥ 1** (0 is rejected at startup). |
 | `lease_timeout_secs` | u64 | `10` | How long a provider observation stays authoritative without a refresh (H-02). When the provider cannot be reached, the write path stops after at most this long instead of proceeding on stale knowledge. **Must be ≥ 1**. |
 | `user` | string | `"postgres"` | User for the provider's own probe connections. |
@@ -652,6 +810,7 @@ database = "postgres"
 | `patroni_confirm_leader_lock` | bool | `true` | *(patroni)* Count the leader `GET /cluster` names only while its own REST API answers `GET /primary` with 200, i.e. it holds Patroni's DCS leader lock (H-02). |
 | `patroni_ttl_secs` | u64 | `30` | *(patroni)* The cluster's Patroni `ttl`. `lease_timeout_secs` must be below `patroni_ttl_secs - patroni_loop_wait_secs`, or startup fails. |
 | `patroni_loop_wait_secs` | u64 | `10` | *(patroni)* The cluster's Patroni `loop_wait`. |
+| `heliosdb_endpoints` | list of URLs | `[]` | *(heliosdb)* HTTP base URLs of the HeliosDB nodes; each must start with `http://` or `https://`. Empty = `http://<host>:<http_port>` of every `[[nodes]]` entry. |
 
 When a provider is configured it is **authoritative for the write path**: writes go only
 to the provider's leader (which must be an enabled `[[nodes]]` entry), the answer waits
@@ -661,7 +820,8 @@ epoch (incremented on every observed leader change), `valid`, and the remaining 
 This is how a real promotion moves the write destination without hand-editing
 `proxy.toml` roles.
 
-The proxy does not initiate database promotion. A healthy `standby` is not a
+Unless [`[auto_promote]`](#automatic-promotion-auto_promote) is enabled, the proxy does not
+initiate database promotion. A healthy `standby` is not a
 writable primary: if the primary fails and no replacement is authorized,
 `currentPrimary` becomes null and writes fail after `write_timeout_secs`.
 Configure promotion and fencing in the database HA manager, then use a compatible
@@ -686,9 +846,15 @@ proxy rediscovers the promoted node) and at least one enabled `role = "standby"`
 node. **Single-proxy only**: two proxies with this enabled over one cluster can
 promote different standbys. With Patroni or another HA manager, leave it off.
 
+A `[fleet]` with `quorum_promote = true` makes a proxy ask its peers for a majority before it
+promotes. That does not make several promoting proxies safe: a proxy does not yet remember
+which candidate it voted for, so two proxies can both win a majority in one outage. Let an
+external HA manager do promotion and fencing when more than one proxy runs.
+
 Promotion happens only when the topology has had no primary for `down_after_secs`,
-a fresh probe of every node finds no writable primary, the standby with the highest
-replay LSN has a known lag within `max_lag_bytes`, and `fence_command` (if set)
+a fresh probe of every node finds no writable primary and no primary that runs but cannot be asked
+(it is full, for example, or refuses the login; a node with `enabled = false` is asked too), the best-ranked standby (see
+`prefer_sync_standby`) has a known lag within `max_lag_bytes`, and `fence_command` (if set)
 exits 0. The old primary is never demoted: use `fence_command` to stop or isolate it.
 
 | Key | Default | Meaning |
@@ -706,6 +872,7 @@ exits 0. The old primary is never demoted: use `fence_command` to stop or isolat
 | `promote_url` | none | URL for `http`; POSTs `{"target","old_primary"}`. |
 | `fence_command` | `[]` | argv run before promotion; non-zero exit aborts. |
 | `fence_timeout_secs` | `30` | Bound on `fence_command`. |
+| `prefer_sync_standby` | `true` | Rank standbys marked `synchronous = true` in `[[nodes]]` before the others, then by `priority`, then by replay LSN. |
 
 Probes and `pg_promote` use `[topology] user/password/database`. Status:
 `GET /api/promotion`. Nano has no fenced promote of its own; use `method = "command"`
@@ -734,7 +901,7 @@ standby_redial_ms         = 100
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `max_hold_ms` | u64 | `5000` | Maximum duration any switchover hold stays active (`1..=31536000000` ms). Waiters still held when the window expires are released to fail closed with `08006` (`hold_timeouts_total`). |
+| `max_hold_ms` | u64 | `5000` | Longest time a hold stays active (`1..=31536000000` ms). Then it ends by itself (`forced_releases_total`), and the waiting requests run against the write leader of that moment. A request that has waited `write_timeout_secs` is answered with SQLSTATE `57P03` and not run (`hold_timeouts_total`). |
 | `max_held_requests` | usize | `10000` | Maximum requests held concurrently across all sessions (`>= 1`). Requests beyond the cap are refused immediately with SQLSTATE `53400` (`hold_refused_total`). |
 | `hold_reads` | bool | `false` | Also hold autocommit read statements while a switchover hold is active; when `false`, standby-eligible reads keep flowing and only primary-bound requests wait. |
 | `auto_hold_on_leader_loss` | bool | `false` | Automatically begin a bounded switchover hold when the topology poller or health checker observes loss of the write leader, releasing as soon as a new leader is observed. |
@@ -809,7 +976,8 @@ tags = ["analytics", "vector"]
 | `http_port` | u16 | `8080` | No | HTTP API port on the backend node (SQL API forwarding). |
 | `role` | string | — | Yes | `primary`, `multi_writer` (or `multi-writer`), `coordinator`, `router`, `standby`, or `replica`. |
 | `weight` | u32 | `100` | No | Load-balancing weight. |
-| `synchronous` | bool | `false` | No | The standby replicates synchronously (it is listed in the primary's `synchronous_standby_names`). Only such standbys serve reads with `[load_balancer] standby_reads = "sync"`. |
+| `synchronous` | bool | `false` | No | The standby replicates synchronously (it is listed in the primary's `synchronous_standby_names`). Only such standbys serve reads with `[load_balancer] standby_reads = "sync"`, and `[auto_promote] prefer_sync_standby` ranks them first. |
+| `priority` | i32 | `0` | No | *([auto_promote])* Among standbys that may be promoted, the one with the higher priority is preferred. |
 | `max_connections` | usize | `0` | No | Most backend connections this proxy keeps to the node at once, in use and parked idle alike (H-05); must be ≤ `tokio::sync::Semaphore::MAX_PERMITS`; `0` = unlimited (falls back to `[pool] max_connections`). A full node first gives up one idle pooled connection, then waits up to `[limits] backend_slot_wait_ms`, then refuses the request with SQLSTATE 53300 (the node is not marked unhealthy). Health and topology probes are not counted: keep the backend's own `max_connections` above the sum of every proxy's caps plus probes and admins. |
 | `enabled` | bool | `true` | No | Whether the node is routable. Toggleable at runtime via the admin API. |
 | `name` | string | *(none)* | No | Human-readable name for logs/metrics/admin/hints. |
@@ -825,7 +993,7 @@ tags = ["analytics", "vector"]
 | `multi_writer` / `multi-writer` | Concurrent read/write member (sets `multi_writer = true` and enables `[topology] multi_writer` routing via `[load_balancer] write_strategy`). |
 | `coordinator` | Distributed coordinator primary alias (e.g. Citus coordinator nodes); implies `multi_writer = true`. |
 | `router` | Distributed query router alias (e.g. AWS Aurora Limitless DB shard routers); implies `multi_writer = true`. |
-| `standby` | Receives side-effect-free reads when `read_write_split` is on (see [Read offload](#read-offload) and `standby_reads`). Becomes a write destination only after external promotion and discovery by an authoritative provider, or an operator updates its configured role to `primary`. The proxy does not promote it. |
+| `standby` | Receives side-effect-free reads when `read_write_split` is on (see [Read offload](#read-offload) and `standby_reads`). Becomes a write destination only after external promotion and discovery by an authoritative provider, or an operator updates its configured role to `primary`. The proxy promotes it only with `[auto_promote]` enabled. |
 | `replica` | Read-only replica. Not promotable; receives reads only. |
 
 ---
@@ -1190,9 +1358,18 @@ ttl_secs = 10
 | `l1_max_entries` | usize | `500` | Entries each client connection's L1 holds at most; the least recently used is evicted first (`heliosdb_proxy_cache_evictions_total{tier="l1"}`). A connection's L1 allocates its index for this many entries (about 20-40 bytes each) at its first cached read. Range 1..=100000. |
 | `l1_max_bytes` | usize | `33554432` | Bytes each client connection's L1 retains at most: payloads, query texts and per-entry overhead (32 MiB). Least recently used first; a result larger than this is not kept in L1 and evicts the connection's other entries on its way through. Multiply by the client connections for the worst case. Range 1..=1073741824 (1 GiB). |
 | `l2_max_bytes` | usize | `268435456` | Bytes the shared L2 retains at most (256 MiB), counted at the **stored** size: with `l2_compression` a compressed payload counts its compressed bytes, so the same budget holds more entries. When a store needs room, one eviction pass sheds the expired and write-retired entries (`l2_shed_*`), else the least recently used. Range 1..=1099511627776 (1 TiB). |
-| `l2_compression` | string | `"none"` | How L2 stores a payload of at least `l2_compression_min_bytes`: `"none"` (as received), `"lz4"` (fast, a moderate ratio) or `"zstd"` (`l2_zstd_level`; a better ratio, slower to compress). It trades CPU for L2 memory: it saves L2 bytes (`heliosdb_proxy_cache_compression_saved_bytes`) and costs a compression on every L2 store and a **decompression on every L2 hit**, before the result is served or promoted to the connection's L1 (L1 keeps the raw bytes, so repeat hits on one connection decode nothing). It only pays when the hot set does not fit `l2_max_bytes` uncompressed: watch `heliosdb_proxy_cache_evictions_total{tier="l2"}`. A payload it does not shrink is stored raw. zstd compresses on the blocking thread pool, not on the connection's async worker; LZ4 runs inline. An entry that does not decompress (unknown marker, damaged frame, wrong length) is dropped and the read misses; like a raw entry, a payload carries no checksum. Any other value is a startup error. |
+| `l2_compression` | string | `"none"` | How L2 stores a payload of at least `l2_compression_min_bytes`: `"none"` (as received), `"lz4"` (fast, a moderate ratio), `"zstd"` (`l2_zstd_level`; a better ratio, slower to compress) or `"adaptive"` (LZ4 below `l2_adaptive_zstd_min_bytes`, zstd from there on). It trades CPU for L2 memory: it saves L2 bytes (`heliosdb_proxy_cache_compression_saved_bytes`) and costs a compression on every L2 store and a **decompression on every L2 hit**, before the result is served or promoted to the connection's L1 (L1 keeps the raw bytes, so repeat hits on one connection decode nothing). It only pays when the hot set does not fit `l2_max_bytes` uncompressed: watch `heliosdb_proxy_cache_evictions_total{tier="l2"}`. A payload it does not shrink is stored raw. zstd compresses on the blocking thread pool, not on the connection's async worker; LZ4 runs inline. An entry that does not decompress (unknown marker, damaged frame, wrong length) is dropped and the read misses; like a raw entry, a payload carries no checksum. Any other value is a startup error. |
 | `l2_compression_min_bytes` | usize | `4096` | Smallest payload `l2_compression` compresses; smaller results are stored raw (compressing them saves little and costs the same per hit). Range 1..=1073741824. |
-| `l2_zstd_level` | i32 | `3` | zstd level of `l2_compression = "zstd"`: higher levels compress better and store more slowly (decompression speed barely changes). Range 1..=19; validated whichever codec is chosen. |
+| `l2_adaptive_zstd_min_bytes` | usize | `32768` | With `l2_compression = "adaptive"`: payloads of at least this many bytes use zstd, smaller ones LZ4. Range 1..=1073741824, and not below `l2_compression_min_bytes` with `"adaptive"`. |
+| `l2_zstd_level` | i32 | `3` | zstd level of `l2_compression = "zstd"` and `"adaptive"`: higher levels compress better and store more slowly (decompression speed barely changes). Range 1..=19; validated whichever codec is chosen. |
+| `admission_policy` | string | `"always"` | What a full L2 does with a new result. `"always"`: store it. `"tinylfu"`: store it only if, by an estimate, it is asked for at least as often as the least recently used entry it would replace, so results that are read once do not push out hot ones. |
+| `admission_sketch_counters` | usize | `65536` | Size of the frequency estimate of `admission_policy = "tinylfu"`, in 4-bit counters. ≥ 1024. |
+| `warm_queries` | list of strings | `[]` | Statements the proxy runs once at startup on the primary, as `[topology] user`, to fill the cache. Their results serve sessions of the same user, database and session settings only. A failure is logged and does not stop the startup. |
+| `warm_database` | string | *(none)* | Database for `warm_queries`. Without it, `[topology] database`. |
+| `peer_mesh_enabled` | bool | `false` | Share L2 entries with other proxies over TCP and pass on invalidations (needs the `distribcache` cargo feature). **The connection between the proxies has neither authentication nor encryption**: whoever reaches the port can read and write cached results. Use it only on a private network. |
+| `peer_mesh_listen` | string | *(none)* | *(peer mesh)* `ip:port` this proxy answers its peers on. Two processes cannot share it, which rules out a SIGUSR2 upgrade (see [Signals](#signals)). |
+| `peer_mesh_peers` | list of strings | `[]` | *(peer mesh)* `ip:port` of the other proxies. |
+| `peer_mesh_replication_factor` | u32 | `1` | *(peer mesh)* How many proxies keep a copy of an entry. ≥ 1. |
 | `exclude_tables` | list of strings | `[]` | Tables whose reads neither result cache (this one and `[edge]`) looks up, captures or stores. Bare identifiers (`[a-z_][a-z0-9_]*`, case-insensitive, at most 63 bytes, no schema or quotes). On HeliosDB-Nano, list its live system views that clients read (`helios_ha_status`, `helios_topology`, …, above). See [Exclusions and per-table TTL](#exclusions-and-per-table-ttl). |
 | `extra_volatile_functions` | list of strings | `[]` | Extra volatile function names or prefixes (for user-defined functions that return a different value per call or per session). A read of either result cache (this one and `[edge]`) that names one is never looked up or stored, in addition to the built-in list (`now`, `random`, `clock_timestamp`, `localtime`, `txid_current`, `pg_backend_pid`, `inet_client_`, `current_setting`, `current_user`, `session_user`, the `'now'`/`'today'`/`'tomorrow'`/`'yesterday'` literals, and so on). ASCII, non-empty, no whitespace or control characters; matched case-insensitively as substrings of the statement, so a prefix covers every name it starts. Matching is lexical: a column or literal that contains the fragment only means that read is not cached. Startup only (a SIGHUP keeps the running list). |
 | `[[cache.tables]]` `name`, `ttl_secs`, `exclude` | table array | none | Per-table settings: `name` (required, same rule, unique) and exactly one of `ttl_secs` (≥ 1) or `exclude = true` (same as listing the table in `exclude_tables`). `exclude_columns` is refused at load, here or flat under `[cache]`. |
@@ -1328,7 +1505,7 @@ feeds the transaction journal), on the simple and the extended protocol alike:
   it cannot read moves everything). A `SELECT`, a function
   called from one included, moves nothing, as on the PG-wire listener. The gateways run
   their own backend connections, so before this they moved nothing and a cached PG-wire
-  read stayed stale after a gateway write until its TTL (Sprinter 6a0c6c34d27a).
+  read stayed stale after a gateway write until its TTL.
   Counted per statement in `heliosdb_proxy_cache_gateway_write_invalidations_total`
   (label `gateway` = `http`, `mcp`, `graphql`).
 - **A gateway statement that times out.** It moves the generations at the timeout,
@@ -1876,7 +2053,7 @@ bounded_max_lag_ms = 1000
 |-----|------|---------|-------------|
 | `enabled` | bool | `false` | Parse and honor `/*helios:...*/` hints; an applied hint overrides default verb routing (but never a plugin `Block`). |
 | `strip_hints` | bool | `true` | Remove the hint comment from SQL before forwarding to the backend. |
-| `vector_fallback` | string | `"read"` | Fallback when `/*helios:route=vector*/` finds no healthy node tagged `"vector"` (`[[nodes]] tags`): `"read"` (normal read-pool routing), `"primary"` (route to the primary), or `"refuse"` (return SQLSTATE `53000`). |
+| `vector_fallback` | string | `"read"` | Fallback when `/*helios:route=vector*/` finds no healthy node tagged `"vector"` (`[[nodes]] tags`): `"read"` (normal read-pool routing), `"primary"` (route to the primary), or `"refuse"` (return SQLSTATE `57P03`). The same applies when the node does not accept the session's connection. |
 | `bounded_max_lag_ms` | u64 | `1000` | Maximum standby lag budget (milliseconds) honored by `/*helios:consistency=bounded*/` (`>= 1`). |
 
 Supported routing hint keys inside `/*helios:...*/`:
@@ -1890,6 +2067,14 @@ Supported routing hint keys inside `/*helios:...*/`:
 Hints are recognised only in comments outside string literals, dollar-quoted
 literals and quoted identifiers; text such as `/*helios:route=standby*/` inside a
 literal is data, neither routed on nor changed.
+
+**Prepared statements.** A hint that chooses where a statement runs (`route`, `node`,
+`consistency`, `max_lag`, `min_lsn`, `branch`) counts, in a prepared statement, only for the
+request that parses the statement. When the statement is executed again, with `Bind` and
+`Execute` but without a `Parse`, the hint is not looked at and the request is routed as if it
+had none. One exception: with read offload (`[load_balancer] read_write_split = true`) the
+hint of the first statement of such a request still counts. An application that chooses the
+node of every execution has to send the statement unprepared.
 
 ### In-proxy route inspection (`EXPLAIN (HELIOS)`)
 
@@ -2116,18 +2301,18 @@ tr_buffer_small_reads_bytes = 0
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `max_cancel_keys` | usize | `100000` | Capacity of the query-cancellation key map (`BackendKeyData` → backend address); at capacity the oldest entries are FIFO-evicted. |
+| `max_cancel_keys` | usize | `100000` | Capacity of the query-cancellation key map (a client's `BackendKeyData` → its session). At capacity the oldest key makes room, that of an ended session first if one is among the oldest few. |
 | `startup_timeout_secs` | u64 | `30` | Deadline for the pre-auth startup exchange (TLS negotiation + startup/authentication); bounds slow-loris handshakes. |
-| `backend_write_timeout_secs` | u64 | `30` | Timeout for a single backend write on the forward path. |
-| `backend_read_timeout_secs` | u64 | `30` | Timeout for a single backend read on the relay path (paired with `backend_write_timeout_secs`; a slow-but-healthy read is not itself a fault). |
+| `backend_write_timeout_secs` | u64 | `30` | Timeout for a single backend write on the forward path. When it expires, the client's statement fails; the node is not marked as failed. |
+| `backend_read_timeout_secs` | u64 | `30` | How long the backend may send nothing while a statement runs. After that the proxy cancels the statement and the client gets `08007` (outcome unknown); with `tr_mode = "none"` the session ends with `57P01`. Raise it for statements that work longer without sending anything, such as a large aggregate or `CREATE INDEX`. The node is not marked as failed. |
 | `client_write_timeout_secs` | u64 | `60` | Timeout for a single client write, so a wedged client cannot pin a proxy task (and its backend connection) forever. |
-| `reprepare_timeout_secs` | u64 | `15` | Timeout for the out-of-band re-prepare exchange performed on a backend connection switch. |
+| `reprepare_timeout_secs` | u64 | `15` | Timeout for the out-of-band re-prepare exchange performed on a backend connection switch. When it expires, for example behind a lock on the table, the client's statement fails with `57P01` and the session goes on (with `tr_mode = "none"` it ends); the node is not marked as failed. After a `Flush` in the same cycle, the larger of this and `backend_read_timeout_secs` applies. |
 | `max_prepared_statements` | usize | `8192` | Per-session cap on distinct named prepared statements. |
 | `max_prepared_bytes` | usize | `67108864` | Per-session cap on aggregate bytes retained in the statement registry (64 MiB). |
 | `max_pending_bytes` | usize | `67108864` | Per-session cap on the un-flushed extended-protocol `pending` buffer (64 MiB). |
 | `max_backend_frame_bytes` | usize | `104857600` | Cap on the declared length of one backend response frame on every streaming relay; a header above it or below the 4-byte minimum closes the backend as malformed (100 MiB, the frontend message cap). Bounds a frame, not a result set. |
 | `backend_response_timeout_secs` | u64 | `0` | Whole-response deadline for one backend response on the streaming relays, first read to `ReadyForQuery`. `backend_read_timeout_secs` re-arms per read and cannot catch a slow drip inside one response; this can. `0` disables (prior behaviour). |
-| `backend_cancel_timeout_ms` | u64 | `5000` | Bound on sending one CancelRequest to a backend: the TCP connect, the request, and the backend closing that connection once it has signalled the statement (as libpq's `PQcancel` waits for it). Covers a client's CancelRequest forwarded to the backend running its statement, and the one the proxy sends itself before it drops a backend connection on which a request it delivered may still be running: a `backend_read_timeout_secs` or `backend_response_timeout_secs` expiry, a client gone mid-response, another fault that leaves the socket open, or a session that ends (client gone, `Terminate`, an idle timeout) with an extended cycle a `Flush` dispatched, or an extended COPY's end, still open there. PostgreSQL notices a closed client socket only when it next writes to it (`client_connection_check_interval` is off by default), so without the cancel such a statement runs on with its locks for its whole duration, and outside `[multi_tenancy] max_active_queries_per_tenant`, whose permit the session returns only after the cancel was sent. The cancel stops the statement only on a backend that implements CancelRequest (PostgreSQL; PgBouncer forwards it); one that does not (HeliosDB-Nano ignores it) runs the statement to completion. Only a session whose tenant has an active-query cap waits for that cancel (up to this bound, after the fault was recorded against the node); every other session (no `[multi_tenancy]`, an unknown tenant, or one without an active-query cap) sends it in the background, so its failover, re-execution or next message never waits for a backend host that does not answer. A backend that already closed or reset the connection gets none; one that does not close the cancel connection in time is assumed to have taken the request. Must be 1..=31536000000 (1 year). Applied at startup. |
+| `backend_cancel_timeout_ms` | u64 | `5000` | Bound on sending one CancelRequest to a backend: the TCP connect, the request, and the backend closing that connection once it has signalled the statement (as libpq's `PQcancel` waits for it). Covers a client's CancelRequest, which goes to every backend connection its session holds at that moment, and the one the proxy sends itself before it drops a backend connection on which a request it delivered may still be running: a `backend_read_timeout_secs` or `backend_response_timeout_secs` expiry, a client gone mid-response, another fault that leaves the socket open, or a session that ends (client gone, `Terminate`, an idle timeout) with an extended cycle a `Flush` dispatched, or an extended COPY's end, still open there. PostgreSQL notices a closed client socket only when it next writes to it (`client_connection_check_interval` is off by default), so without the cancel such a statement runs on with its locks for its whole duration, and outside `[multi_tenancy] max_active_queries_per_tenant`, whose permit the session returns only after the cancel was sent. The cancel stops the statement only on a backend that implements CancelRequest (PostgreSQL; PgBouncer forwards it); one that does not (HeliosDB-Nano ignores it) runs the statement to completion. Only a session whose tenant has an active-query cap waits for that cancel (up to this bound); every other session (no `[multi_tenancy]`, an unknown tenant, or one without an active-query cap) sends it in the background, so its failover, re-execution or next message never waits for a backend host that does not answer. A backend that already closed or reset the connection gets none; one that does not close the cancel connection in time is assumed to have taken the request. A pooled connection is not handed to another session while a client's cancel is on its way to it, and it is closed if the backend did not confirm that cancel in time. Must be 1..=31536000000 (1 year). Applied at startup. |
 | `tr_max_observation_bytes` | usize | `1048576` | In-session TR: response bytes hashed per recorded statement into an observation digest, re-verified when the transaction is replayed; divergence rolls the replay back with `40001`. A response over the cap has no verifiable digest, so its transaction becomes non-replayable. |
 | `max_total_idle_backend_conns` | usize | `8192` | Global ceiling on idle backend-pool connections across all `(node,user,db)` identities. Only consumed with the `pool-modes` feature; parsed-and-ignored otherwise. |
 | `pool_reap_interval_secs` | u64 | `30` | How often the idle-connection reaper runs. |
@@ -2143,8 +2328,9 @@ tr_buffer_small_reads_bytes = 0
 | `backend_slot_wait_ms` | u64 | `5000` | How long a new backend connection waits for a slot on a node at its `[[nodes]] max_connections`, or for a `max_concurrent_reconnects_per_node` permit, before the request is refused with 53300 (H-05). Must be ≥ 1. Applied at startup. |
 | `startup_node_wait_ms` | u64 | `5000` | How long a new client startup waits for an eligible healthy node when none is healthy at that moment (for example both nodes were marked unhealthy during a promotion, and the health checker has not yet re-marked the new leader). The startup re-checks with the jittered reconnect backoff (100 ms doubling to a 2 s cap) until a node is eligible or the bound expires; a node that becomes eligible in time serves the connection normally. When the bound expires the client is refused with SQLSTATE 08006 `Startup failed: No healthy nodes available`, as before. Only startups wait; in-session writes keep using `[pool]`/`write_timeout_secs`. `0` refuses at once (the pre-wait behaviour). The wait counts against `[limits] startup_timeout_secs` (the whole startup exchange), so keep that above this value. Must be ≤ 600000 (10 minutes). Counted by `heliosdb_proxy_startup_waits_total` and `heliosdb_proxy_startup_wait_timeouts_total`. Applied at startup. |
 | `max_concurrent_reconnects_per_node` | usize | `16` | Most backend connections the proxy opens at once to one node on a session's behalf after its startup connection — a transaction-replay re-home, a reconnect after a lost backend, a standby connection for offloaded reads — from TCP connect through authentication (H-05). Must be ≤ `tokio::sync::Semaphore::MAX_PERMITS`. Meters the reconnect wave a failover sends to the new primary; client startup connections are bounded by `max_client_connections` and `[[nodes]] max_connections` instead. Over the limit a dial waits up to `backend_slot_wait_ms`, then the request is refused with 53300 (the node is not marked unhealthy); a transaction-replay re-home keeps retrying until its recovery deadline. A wave of N such connections takes about N × (connect + authentication time) / the limit: 1000 re-homes at 20 ms each take about 1.25 s at the default. `0` = unlimited. Applied at startup. |
-| `latency_buckets_ms` | list of numbers | `[1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000]` | Bucket upper bounds, in milliseconds, of every latency histogram on `/metrics` and `/metrics/prometheus` (failover reconnect, transaction replay, admission wait, journal apply, operator replay). 1 to 32 values, strictly increasing, each at least `0.001`; an implicit `+Inf` bucket follows. Applied at startup. |
-| `tr_buffer_small_reads_bytes` | usize | `0` | In-session TR (`tr_mode = select\|transaction`, TR-09): hold the response of a read the proxy may re-execute until its `ReadyForQuery`, up to this many bytes, so a backend fault before then has shown the client nothing and the read is retried transparently instead of the session being closed. A response that outgrows the bound is published at that point and streams on as usual. Costs the client its time to first row (the whole held response arrives at once) and up to this many bytes per session. `0` = off (stream every response). Applied at startup. |
+| `max_concurrent_replays_per_node` | usize | `8` | Most transactions the proxy replays at once on one node after a failover (`tr_mode = select\|transaction`). Further ones wait; waiting tenants are served in turn, so that one tenant with many open transactions does not hold up the others. The wait is measured in `heliosdb_proxy_replay_queue_wait_seconds`. `0` = unlimited. Applied at startup. |
+| `latency_buckets_ms` | list of numbers | `[1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000]` | Bucket upper bounds, in milliseconds, of every latency histogram on `/metrics` and `/metrics/prometheus` (for example failover reconnect and duration, replay queue wait, transaction replay, admission wait, cache single-flight wait, journal apply, operator replay). 1 to 32 values, strictly increasing, each at least `0.001`; an implicit `+Inf` bucket follows. Applied at startup. |
+| `tr_buffer_small_reads_bytes` | usize | `0` | In-session TR (`tr_mode = select\|transaction`): hold the response of a read the proxy may re-execute until its `ReadyForQuery`, up to this many bytes, so a backend fault before then has shown the client nothing and the read is retried transparently instead of ending in `08007`. A response that outgrows the bound is published at that point and streams on as usual. Costs the client its time to first row (the whole held response arrives at once) and up to this many bytes per session. `0` = off (stream every response). Applied at startup. |
 | `tr_max_session_set_statements` | usize | `256` | In-session TR (`tr_mode != none`): cap on DISTINCT session variables whose latest `SET` is replayed onto the replacement backend (a later `SET` of the same variable replaces the earlier one; `RESET name` removes it; `DISCARD ALL` clears all; `RESET ALL` clears all but `SET ROLE` / `SET SESSION AUTHORIZATION`, which it keeps as PostgreSQL does and which are tracked even past the cap). Over the cap tracking stops (`tr_session_set_cap_exceeded_total`) and a subsequent failover is refused with `08006` rather than re-homing the session with incomplete state. |
 | `tr_max_tracked_savepoints` | usize | `1024` | In-session TR and read offload: cap on the savepoints of one transaction whose position among its deferred `SET`s is tracked, so `ROLLBACK TO SAVEPOINT` undoes the right ones (simple or extended protocol). Past the cap the records start over; a later `ROLLBACK TO` one that was dropped while `SET`s were deferred makes the session's settings unknown once the transaction commits (reads stay home, a failover is refused with `08006`). 1024 covers a JDBC `autosave` transaction of that many statements, at most about 72 KiB per session. Must be ≥ 1. Applied at startup. |
 | `tr_max_cycle_statements` | usize | `16` | Session-settings tracking (TR and read offload): statements of one extended-protocol cycle (Parse/Bind/Execute up to a Sync) or multi-statement simple query that are read one by one, in order, to follow its `SET`s and transaction control; consecutive statements that touch neither count once. A longer one that carries a `SET` or a transaction end makes the session's settings unknown (reads stay home, a failover is refused with `08006`). 16 covers the longest shapes drivers send (JDBC `BEGIN` + `autosave` `SAVEPOINT` + statement; pool resets take at most 8). 1 to 256: reading a failed cycle replays it once per place the error could have come from, so its cost grows with the square of this limit. Applied at startup. |
@@ -2200,9 +2386,23 @@ writer_queue = 4096
 | `retain_bytes` | u64 | `1073741824` | Total on-disk bytes to keep; the oldest whole segments beyond it are deleted (1 GiB). |
 | `fsync` | string | `"interval"` | When appended records reach stable storage: `"commit"` = `fdatasync` after every record, `"interval"` = group `fdatasync` every `fsync_interval_ms`, `"none"` = leave it to the OS page cache. The data path never waits on disk under any policy (see `writer_queue`). |
 | `fsync_interval_ms` | u64 | `100` | Group-`fsync` period for `fsync = "interval"`. |
-| `writer_queue` | usize | `4096` | Bounded queue between the data path and the segment writer thread. A full queue never stalls a client: the record is dropped and counted (`heliosdb_proxy_journal_dropped_total` is reported as `coverage.dropped_transactions` on replay responses). |
+| `writer_queue` | usize | `4096` | Bounded queue between the data path and the segment writer thread. A full queue never stalls a client: the record is dropped and counted (`coverage.dropped_transactions` in the answer of `POST /api/replay`; see the limits below). |
 
 What the journal records is described in [transaction-replay.md](transaction-replay.md#what-happens-on-the-live-write-path-the-journal-hook).
+
+Limits of the journal on disk:
+
+- **Records can be missing.** A record is lost when the writer's queue is full or when it
+  cannot be written. Both are logged and counted in `coverage.dropped_transactions` in the
+  answers of `POST /api/replay`, which starts at 0 again after a restart. The next start finds
+  the missing commit numbers, logs a warning, and `committed_history` refuses a window that
+  needs them. Records lost at the very end, for example in a crash, leave no trace: their
+  numbers are used again. Raise `writer_queue` if you see drops.
+- **One process per directory.** Two processes that share a directory, for example during a
+  SIGUSR2 handoff, use the same commit numbers, and the new one can cut off a record that the
+  old one is writing. The next start reports the repeated numbers, and `committed_history`
+  refuses the history of that time. Give the new process a `dir` of its own (it then starts
+  with an empty history), or stop the old one with SIGTERM before you start the new one.
 
 ---
 
@@ -2266,6 +2466,73 @@ always_sample_errors = true
 
 ---
 
+## Tracing (`[observability]`)
+
+Records one OpenTelemetry span for each request to the HTTP SQL gateway (`POST /sql`), the
+GraphQL gateway and the MCP gateway, and exports the spans to a collector as OTLP over HTTP
+with JSON. Since 3.5.0, off by default. It needs the `observability` cargo feature, which is
+not part of `all-features`; the prebuilt binaries and images have it. The section is read at
+startup only: **every key needs a restart**.
+
+PostgreSQL-wire traffic is **not** traced, and the proxy sends no trace context to a backend.
+
+```toml
+[observability]
+enabled = true
+otlp_endpoint = "http://otel-collector.internal:4318/v1/traces"
+service_name = "heliosdb-proxy"
+deployment_environment = "production"
+sample_ratio = 0.1
+max_queue_size = 4096
+max_batch_size = 256
+export_interval_ms = 2000
+export_timeout_ms = 5000
+propagate_traceparent = true
+
+# [observability.headers]
+# x-api-key = "${OTLP_API_KEY}"
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `false` | Record and export spans. Needs `otlp_endpoint`: without it nothing is exported, and startup logs a warning. |
+| `otlp_endpoint` | string | *(none)* | Full URL the spans are sent to, path included; most collectors take traces at `/v1/traces` on port 4318. `http://` or `https://`; anything else fails validation. OTLP over gRPC is not supported. |
+| `service_name` | string | `"heliosdb-proxy"` | Resource attribute `service.name`. Must not be empty when `enabled = true`. |
+| `deployment_environment` | string | *(none)* | Resource attribute `deployment.environment`. |
+| `sample_ratio` | f64 | `1.0` | Share of the requests **without** an inbound trace context whose span is exported, `0.0..=1.0`. With an inbound context the caller's sampled flag decides. |
+| `max_queue_size` | usize | `4096` | Spans that may wait for export. ≥ 1. When the queue is full, new spans are dropped and counted; requests never wait. |
+| `max_batch_size` | usize | `256` | Most spans in one export request. 1 to `max_queue_size`. |
+| `export_interval_ms` | u64 | `2000` | Longest time between two exports. ≥ 1. A full batch is sent at once. |
+| `export_timeout_ms` | u64 | `5000` | Timeout of one export request. ≥ 1. It also bounds the last export when the proxy stops. |
+| `[observability.headers]` | table | empty | HTTP headers sent with every export request, for example an API key. An invalid name or value fails validation. `GET /config` does not show them. |
+| `propagate_traceparent` | bool | `true` | Read the caller's W3C trace context and answer with the span's own. `false`: ignore an inbound context and send none back. Spans are recorded either way. |
+
+How it behaves:
+
+- **Spans.** They are named `http_gateway.sql`, `graphql_gateway.query` and `mcp.request`, and
+  carry the start, the duration, the HTTP status and the database user or MCP principal of
+  the request. `--log-level` has no influence on them.
+- **Trace context.** The proxy reads the `traceparent` HTTP header. For `/sql` it also reads a
+  comment in the statement, `/*traceparent='00-...'*/` or `/*helios:traceparent=00-...*/`; the
+  header wins. With a context, the span is a child of the caller's span. Without one, it
+  starts a new trace. The response carries one `traceparent` header that names the span.
+- **Errors.** The span gets the error status when the statement fails, when the answer is a
+  GraphQL or JSON-RPC error (also with HTTP status 200), at an HTTP status of 500 or above, and
+  when no response was sent. A request that is refused with a 4xx status before anything runs
+  does not count as an error. SQL text, parameter values and credentials are not put into a
+  span.
+- **Export.** The proxy does not follow redirects and does not send a batch a second time: the
+  spans of a failed export are lost. The first failure is logged as a warning, the next ones
+  at debug level until an export works again. Dropped spans and failed exports are counted,
+  see the `heliosdb_proxy_otlp_*` series in the
+  [admin API reference](admin-api.md#get-metricsprometheus). When the proxy stops, it sends
+  what is still queued, for `export_timeout_ms` at most.
+
+The latency histograms on `/metrics` and `/metrics/prometheus` do not depend on this section
+or on the cargo feature.
+
+---
+
 ## Anomaly Detection (`[anomaly]`)
 
 Tunables for the in-process anomaly detector (SQL-injection patterns, failed-auth
@@ -2279,6 +2546,7 @@ restart — a SIGHUP config reload does not rebuild it.
 
 ```toml
 [anomaly]
+enabled = true
 rate_window_secs = 60
 spike_z_threshold = 3.0
 auth_window_secs = 60
@@ -2299,8 +2567,14 @@ counted per `(user, client address)` inside `auth_window_secs`; a successful
 authentication of that pair clears its count. A burst reaching `auth_warning_count` or
 `auth_critical_count` is recorded as an `AuthBurst` event (`GET /anomalies`) and logged.
 
+`GET /anomalies` shows an excerpt of the statement an event is about. The log line does not,
+because the values in a statement can be credentials or personal data; a novel query is logged
+with its fingerprint, which has `?` in place of each value (and is left out too when it holds a
+backslash, a dollar sign, a comment or a double quote).
+
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
+| `enabled` | bool | `true` | Run the detector. On by default in builds with the `anomaly-detection` feature. |
 | `rate_window_secs` | u64 | `60` | Rolling window for the per-tenant rate EWMA, seconds. Must be `>= 1`. |
 | `spike_z_threshold` | f64 | `3.0` | Minimum z-score before a rate spike fires. Must be finite and `> 0`. |
 | `auth_window_secs` | u64 | `60` | Window for failed-auth (credential-stuffing) bursts, seconds. Must be `>= 1`. |
@@ -2345,7 +2619,7 @@ Each `[[query_rewrite.rules]]` entry (first matching transformation is applied):
 | `match_table` | string | Apply to queries referencing this table. |
 | `match_regex` | string | Apply to queries matching this regex. |
 | `replace_table_with` | string | Rewrite `match_table` → this table name. |
-| `append_where` | string | Append `AND <expr>` to the WHERE clause. |
+| `append_where` | string | Add `<expr>` to the statement's own WHERE clause: `WHERE a OR b` becomes `WHERE (a OR b) AND (<expr>)`. Without a WHERE clause it adds one. Of a `UNION` only the last `SELECT` gets the condition; a sub-select and a query in `WITH` do not. For an `INSERT` it restricts the rows that its `SELECT` reads and those that `ON CONFLICT DO UPDATE` changes. Do not rely on it for access control: use row-level security or `[multi_tenancy]`. |
 | `add_limit` | u32 | Add `LIMIT n` to an unbounded query. |
 
 The rules apply to simple queries and to the SQL of every extended-protocol `Parse`
@@ -2427,7 +2701,7 @@ acme = 50
 | `idle_permit_timeout_ms` | u64 | `0` | A session that sits idle (waiting for its client) while holding one of its tenant's active-query permits — inside a transaction, or holding session-level advisory locks — is terminated after this long: FATAL 25P03 `terminating connection due to idle-in-transaction timeout` inside a transaction, 57P05 otherwise. The permit returns. A session whose `Query` a plugin blocked while its backend held an extended cycle, or a COPY in copy-in, open (see `max_active_queries_per_tenant`) is idle too: it has been answered `ReadyForQuery`. A bare `Flush` with no extended cycle open, or sent after such a blocked `Query`, has nothing to flush for its client (PostgreSQL answers nothing to an idle one): the proxy consumes it (in every session, capped or not), so it never makes an idle session look busy, and nothing refuses it. Never applies to a session without a permit, nor to one in the middle of an extended cycle (after a `Flush`, before the `Sync` the client still owes, also when that `Flush` was answered with an error before reaching a backend, such as a rate-limit or open-circuit refusal or the error a failover answers it with when it does not re-run it; `[limits] client_idle_timeout_secs` bounds that); when `[limits] client_idle_timeout_secs` is also armed, the earlier deadline wins. A stalled `COPY FROM STDIN` is not idle (both idle timeouts are disarmed during COPY). `[limits] copy_idle_timeout_secs` can bound its input pauses and the final extended Sync; with that limit off, it holds its permit (and, under transaction or statement pooling, its backend connection) until its client sends the rest of the COPY or closes its socket. A client host that vanishes without a FIN or RST is detected by `[limits] client_tcp_keepalive_secs` (on by default, about ten times its value after the client's last traffic), which ends the session and returns the permit; with keepalive off it is never detected. With `[limits] copy_idle_timeout_secs` off, during copy-in the proxy reads only the client, so a backend that ends the COPY (or is terminated with `pg_terminate_backend`) goes unnoticed while the client stays connected; size the cap with headroom for it. When that limit is enabled, the proxy also watches the backend: its ReadyForQuery ends a simple COPY and disarms the input deadline, an extended COPY error leaves the client owing a bounded final Sync, and loss of the COPY connection ends the client session. `0` = never. Must be ≤ 31536000000 (1 year). |
 | `max_replay_bytes_per_tenant` | usize | `0` | Most transaction-replay bytes (`[limits] tr_max_replay_bytes`'s measure: statement text and raw extended-protocol frames) all sessions of one known tenant may hold at once. Applies to sessions whose `tr_mode` is `select` or `transaction` (`tr_mode` follows a SIGHUP for new sessions; a warning is logged at startup when no recording mode is configured, and on a SIGHUP that changes it). A `select`-mode transaction with writes is never replayed, so it is not charged, and a `Flush` chunk that may write is not checked against the budget either (its write is recorded only at the cycle's `Sync`). The statement whose recording would take the tenant over marks its transaction non-replayable, the same degradation as `tr_max_replay_bytes` (P-03 refusal reason `cap_exceeded`; `heliosdb_proxy_tr_replay_cap_exceeded_total` keeps counting only the `[limits]` caps, and a transaction one of them degrades is not counted as a tenant refusal as well). Inside a transaction, chunks of an open Flush-terminated cycle are checked against the budget and charged when the `Sync` records the cycle; an autocommit chunk holds no budget bytes (a cycle that opens a transaction is charged, or refused, at its `Sync`). The bytes return at transaction end and at session end. `0` = no budget. |
 | `tenant_max_replay_bytes` | table | `{}` | Per-tenant overrides of `max_replay_bytes_per_tenant` (`0` = no budget for that tenant). Every key must be a known tenant (`tenants` or `tenant_settings`). |
-| `max_journal_bytes_per_tenant` | usize | `0` | Maximum recovery-grade journal bytes retained for one tenant across active and committed transactions. Payload size is measured deterministically with conservative fixed metadata overhead; this bounds accounting, not process RSS. A transaction that cannot reserve its next entry remains executed by the backend but is marked incomplete for recovery; if even that marker cannot fit, committed-history replay fails closed (including across restarts when `[journal] dir` is set, via a durable `capture.gap` sentinel file). Compatible with `[journal] dir`. `0` = unlimited. |
+| `max_journal_bytes_per_tenant` | usize | `0` | Most recovery-journal bytes kept in memory for one tenant, open and committed transactions together. The size is an estimate with a fixed overhead per entry, not the memory of the process. When the budget is full, the tenant's own oldest committed transactions leave memory; with `[journal] dir` they stay on disk. A transaction that does not fit even then still runs on the backend, but is kept as *incomplete*, and committed-history replay stops at it. If not even that fits, the commit counts as missing and a warning is logged once. Committed-history replay covers all tenants together, so it refuses a window that needs history which any tenant's budget has pushed out. At startup, history read from `[journal] dir` counts too, newest first. `0` = unlimited. |
 | `tenant_max_journal_bytes` | table | `{}` | Per-tenant overrides of `max_journal_bytes_per_tenant` (`0` = unlimited). Every key must be a known tenant (`tenants` or `tenant_settings`). |
 | `unknown_tenant` | string | `"refuse"` | What a session whose tenant cannot be identified may do on `tenant_tables` under row isolation (`identify_by` names no configured tenant). `"refuse"`: a statement whose code references a tenant table (a simple `Query`, or the `Parse` of an extended-protocol statement) is refused with SQLSTATE 42501 and never forwarded; the session stays usable and other statements are unaffected. A table name inside a string literal, a comment or a dollar-quoted body does not count; a double-quoted identifier, a schema-qualified name (`public.orders`) or a CTE reference does. An unterminated literal or comment is treated as code. Identifiers are read as PostgreSQL truncates them (the first 63 bytes), as the row filter reads them. The check is conservative: a column with the same name as a tenant table is refused too. The check reads SQL text only: a legacy `FunctionCall` carries none, and a tenant table reached through a view, a function or a table name not listed in `tenant_tables` is not seen; use PostgreSQL row-level security for a hard isolation boundary. `"passthrough"`: the statement is forwarded unfiltered, as before this key existed. Any other value is a startup error. **Upgrade note:** the default changes behaviour for deployments with `enabled = true` and non-empty `tenant_tables` that have sessions with no identified tenant; set `unknown_tenant = "passthrough"` to keep the old behaviour. |
 
@@ -2705,7 +2979,7 @@ address = "all"        # trailing rule = default-deny
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `mode` | string | `"passthrough"` | `"passthrough"` relays client auth straight to the backend; `"scram"` terminates SCRAM-SHA-256 against `auth_file` (core); `"jwt"` verifies JWS tokens via `[auth.jwt]` (`auth-proxy`); `"oauth"` runs RFC 7662 token introspection via `[auth.oauth]` (`auth-proxy`); `"api_key"` verifies SHA-256 keys from `[auth.api_keys] file` (`auth-proxy`); `"ldap"` runs LDAP search-then-bind via `[auth.ldap]` (`ldap-auth`); `"cert"` authenticates the mTLS client X.509 certificate via `[auth.cert]` (`auth-proxy` + `[tls] require_client_cert = true`). |
+| `mode` | string | `"passthrough"` | `"passthrough"` relays client auth straight to the backend (in transaction and statement pooling this has a limit, see [Pool Mode](#pool-mode-pool_mode)); `"scram"` terminates SCRAM-SHA-256 against `auth_file` (core); `"jwt"` verifies JWS tokens via `[auth.jwt]` (`auth-proxy`); `"oauth"` runs RFC 7662 token introspection via `[auth.oauth]` (`auth-proxy`); `"api_key"` verifies SHA-256 keys from `[auth.api_keys] file` (`auth-proxy`); `"ldap"` runs LDAP search-then-bind via `[auth.ldap]` (`ldap-auth`); `"cert"` authenticates the mTLS client X.509 certificate via `[auth.cert]` (`auth-proxy` + `[tls] require_client_cert = true`). |
 | `auth_file` | string | *(none)* | Path to a pgbouncer-style user list (`user:secret`, secret = plaintext or `SCRAM-SHA-256$...`). Required for `"scram"`, and used in identity modes (`jwt`/`oauth`/`api_key`/`ldap`/`cert`) to supply backend credentials when opening pooled or failover connections as the mapped PostgreSQL role. |
 | `require_tls` | bool | `true` | Require client TLS (`[tls] enabled = true`, or HTTPS on gateways) before accepting bearer/password credentials in identity modes (`jwt`, `oauth`, `api_key`, `ldap`). |
 | `allow_loopback_plaintext` | bool | `false` | Permit loopback (`127.0.0.1` / `::1`) connections without TLS when `require_tls = true` (local development / sidecars). |
@@ -2803,8 +3077,8 @@ SIGHUP, on `POST /plugins/reload` and, with `hot_reload`, every
 - A plugin file is a `.wasm` module or a `.tar.gz` artefact (`helios-plugin pack`); hidden
   files and symlinks are skipped. A module's manifest comes from its `.yaml` or `.json`
   sidecar, else from its `helios_manifest` custom section; a module with none loads
-  under its file name with the hooks it exports (`pre_query`, `route`, `post_query`,
-  `authenticate`), for development.
+  under its file name with the hooks it exports (`pre_query`, `rewrite`, `route`,
+  `post_query`, `authenticate`), for development.
 - Each file version (with its sidecars) is read and verified once. A version that fails
   is retried when the file, a sidecar or the trust root changes. Versions are told apart
   by size, modification time, inode and a content digest.
@@ -2815,13 +3089,16 @@ SIGHUP, on `POST /plugins/reload` and, with `hot_reload`, every
   is *stale*). A removed file, or one that now declares another name, unloads its
   plugin. After a trust-root change, a plugin that no longer verifies is unloaded.
 - A plugin is refused when it would never run: no hooks, a hook name the proxy does not
-  know, a hook the proxy never calls (it calls `pre_query`, `route`, `post_query` and
-  `authenticate`), or a module that does not export a declared hook, `alloc`, `dealloc`
+  know, a hook the proxy never calls (it calls `pre_query`, `rewrite`, `route`,
+  `post_query` and `authenticate`), or a module that does not export a declared hook,
+  `alloc`, `dealloc`
   or `memory` with the plugin ABI's signatures. Beyond `max_plugins`, a new plugin
   waits until one is unloaded.
 - The plugins of a hook run in the order of their file names (`10-guard.tar.gz` before
   `20-router.tar.gz`); the first pre-query Block or Rewrite and the first route answer
-  other than the default win. Calls in flight finish on the version they started with.
+  other than the default win. The `rewrite` plugins all run (see
+  [The rewrite hook](#the-rewrite-hook)). Calls in flight finish on the version they
+  started with.
 
 `GET /plugins` lists the loaded plugins (with their file and module SHA-256),
 `GET /plugins/files` every file and its state (`loaded`, `stale` with the new version's
@@ -2838,7 +3115,7 @@ reply reports the transaction's status (`T`) and does not abort the transaction:
 
 ### What a hook call carries
 
-Every pre-query, route and post-query call gets the statement (`query`), its
+Every pre-query, rewrite, route and post-query call gets the statement (`query`), its
 fingerprint (`normalized`: literals replaced by `?`), the relations it names (`tables`,
 sorted, schema-qualified as written), `is_read_only`, and the session's `hook_context`:
 
@@ -2860,27 +3137,58 @@ ABI's `{"kind": "block", "reason": ...}` (`rewrite`: `value` or `sql`; `cached`:
 `data` or `bytes`). An answer that is neither, or a rewrite or cached answer without
 its payload, counts as a failed hook call.
 
+**A hook call that fails does not stop the statement.** A call that runs out of fuel, exceeds
+`timeout_ms` or traps is logged as a warning, counted in the plugin's error count on
+`GET /plugins`, and skipped: the statement, or the login for an `authenticate` hook, goes on
+as if that plugin had said nothing. For a plugin that guards or masks data, alert on these
+errors. `fuel_limit` holds for each call and does not grow with the statement, and a long
+statement needs more fuel than a short one: raise it, or set `fuel_metering = false`, in
+which case `timeout_ms` still bounds each call.
+
+Plugins run for PostgreSQL-wire sessions only. A request to the HTTP SQL, GraphQL or MCP
+gateway is not blocked, rewritten, masked or audited by any plugin, unless the gateway's
+`backend_host` and `backend_port` are this proxy's own `listen_address`: its statements then
+enter the proxy like those of any client. With `[plugins] enabled = true`, startup logs a
+warning that names the enabled gateways the plugins do not see.
+
+### The rewrite hook
+
+A plugin that only changes SQL can declare the `rewrite` hook. It gets the same input as
+`pre_query` and gives the same answers. The differences:
+
+- It runs after the `pre_query` hook, on the statement that hook left, and before the `route`
+  hook, the `[query_rewrite]` rules and the `[multi_tenancy]` row filter. It does not run when
+  a `pre_query` plugin blocked the statement or answered it.
+- All `rewrite` plugins run, in the order of their file names, and each one gets the SQL the
+  one before it returned. A Block or a cached answer ends the chain.
+- A call that fails is logged and skipped: the statement goes on without that rewrite.
+- With a prepared statement the hook runs at the `Parse`, where its rewrite takes effect, and
+  again at every later execution, as the `pre_query` hook does. It has to give the same
+  rewrite each time: an execution for which the two hooks leave another text than at the
+  `Parse` is refused with `0A000` (see below).
+
 ### Statement hooks on the extended protocol
 
 Most drivers send statements as `Parse`/`Bind`/`Execute`, not as a simple `Query`. The
 hooks that read a statement's SQL apply to both:
 
-- Every `Parse` passes, in the simple path's order, the pre-query plugin hook, the route
-  plugin hook, the `[query_rewrite]` rules and the `[multi_tenancy]` row filter (with
+- Every `Parse` passes, in the simple path's order, the pre-query, rewrite and route plugin
+  hooks, the `[query_rewrite]` rules and the `[multi_tenancy]` row filter (with
   `unknown_tenant`), before the proxy records anything of it. A rewrite (by a plugin, a
   rule or the row filter) replaces the SQL of the `Parse`, with its name and declared
   parameter types unchanged: that statement is what the proxy registers, routes by,
   caches, journals for Transaction Replay and re-prepares on another backend connection.
 - A `Bind` that executes a statement Parsed in an earlier cycle (a prepared statement, or
-  the unnamed statement of a separate prepare cycle) runs the two plugin hooks again, on
-  the text each read at the `Parse` (the pre-query hook the client's text, the route
-  hook the pre-query hook's rewrite of it), not the text the rewrite rules or the row
+  the unnamed statement of a separate prepare cycle) runs the pre-query, rewrite and
+  route hooks again: the first two on the client's text, the route hook on the text the
+  plugins left at the `Parse`, not the text the rewrite rules or the row
   filter registered; also for a plugin loaded after the `Parse`. A Block refuses that
-  execution. A pre-query rewrite other than the one the statement was prepared with
-  refuses it with `0A000` ("prepared statement must be prepared again"): the backend
-  holds the earlier rewrite, and running it would ignore the plugin; the client prepares
-  it again and gets the new rewrite. A plugin that no longer rewrites the statement lets
-  it run as prepared. A plugin that counts or limits executions sees each one; with a
+  execution. When the pre-query and rewrite hooks now change the statement to another text
+  than the one it was prepared with, the execution is refused with `0A000` ("prepared
+  statement must be prepared again"): the backend holds the earlier rewrite, and running
+  it would ignore the plugins; the client prepares it again and gets the new rewrite. When
+  the plugins no longer change the statement, it runs as prepared. A plugin that counts or
+  limits executions sees each one; with a
   prepared statement it also sees the `Parse` that prepares it.
 - A cycle runs on one backend connection, so the route plugin's `primary` / `standby` /
   `node` answers for all of its statements (each `Parse`, and each `Bind` of a statement
@@ -2909,7 +3217,7 @@ refusal as a FATAL instead, and the backend rolls the cycle back.
 
 A statement whose text is not valid UTF-8 (a `client_encoding` such as `LATIN1` sending
 non-ASCII characters) cannot be read by any of these hooks. While one of them is active
-(a pre-query or route plugin, `[query_rewrite]`, `[multi_tenancy]`), such a statement is
+(a pre-query, rewrite or route plugin, `[query_rewrite]`, `[multi_tenancy]`, `[oads]`), such a statement is
 refused with `22021` ("statement text is not valid UTF-8 ... use client_encoding UTF8"),
 on the simple and the extended protocol alike, instead of passing the hooks unread.
 Without them it is forwarded as before. Text in any encoding that is plain ASCII is
@@ -2997,14 +3305,14 @@ max_rows = 1000
 | `backend_user` | string | `"postgres"` | Backend user. |
 | `backend_password` | string | *(none)* | Backend password. |
 | `backend_database` | string | *(none)* | Backend database. |
-| `read_only` | bool | `true` | Refuse write/DDL — agents get a read-only surface. |
+| `read_only` | bool | `true` | Each call runs as one statement in a read-only transaction that the proxy opens and rolls back. Writes, DDL, `SET` and transaction control are refused. The backend must support `BEGIN READ ONLY` and the extended protocol. The branch tools have a switch of their own (`branch_tools_enabled`). A function can still act outside its transaction, for example over `dblink`: give `backend_user` matching rights. |
 | `contract` | string | *(none)* | Name of an `[[agent_contracts]]` entry to enforce on every tool call. |
 | `auth_token` | string | *(none)* | Bearer token required on every MCP request (unless `use_proxy_auth = true`). Absent = open on loopback only (non-loopback binds require `auth_token`, `[[mcp.principals]]`, `use_proxy_auth = true`, or `allow_insecure = true`). Its holders are the one principal `default` (see `principals`). |
 | `use_proxy_auth` | bool | `false` | Authenticate `Authorization: Bearer <token>` / `X-API-Key` through the proxy's `[auth]` identity verifier (`jwt`, `oauth`, `api_key`, `ldap`), pool backend connections per mapped role (`auth_file`), and apply `[auth] tenant_binding`. |
 | `allow_insecure` | bool | `false` | Explicit opt-in to bind a non-loopback `listen_address` without `auth_token`, `principals`, or `use_proxy_auth`. |
 | `use_proxy_tls` | bool | `false` | Terminate HTTPS on this listener using `[tls]` `cert_path` / `key_path`. |
 | `enforce_hba` | bool | `true` | Evaluate `[[hba]]` rules against the caller IP, resolved backend role, and target database before executing tools. |
-| `branch_tools_enabled` | bool | `false` | Expose governed branch sandbox tools (`branch_create`, `branch_list`, `branch_switch`, `branch_drop`) when `[branch]` is configured and the active `[[agent_contracts]]` entry sets `allow_branch_tools = true`. `branch_switch` pins only that principal's session sandbox without affecting other principals. |
+| `branch_tools_enabled` | bool | `false` | Expose governed branch sandbox tools (`branch_create`, `branch_list`, `branch_switch`, `branch_drop`) when `[branch]` is configured and the active `[[agent_contracts]]` entry sets `allow_branch_tools = true`. `branch_switch` pins only that principal's session sandbox without affecting other principals. On PostgreSQL the tools accept only databases that the proxy created, which it marks with `COMMENT ON DATABASE ... IS 'heliosdb-proxy branch'`, and names in `[branch] route_allow`. HeliosDB-Nano has no such mark: `branch_drop` accepts branches created since the proxy started and names in `route_allow`. One principal can drop the branch of another. |
 | `principals` | array of tables | `[]` | Per-agent principals, `[[mcp.principals]]` with `id` and `token` (below). |
 | `query_timeout_ms` | u64 | `30000` | Per-`tools/call` backend execution timeout, milliseconds. Was a hardcoded 30 s. Must be > 0. |
 | `max_concurrent_requests` | usize | `64` | Maximum `tools/call` requests admitted concurrently; beyond this the gateway answers a JSON-RPC error (code `-32000`) instead of queuing indefinitely. `initialize`/`ping`/`tools/list` and notifications are never gated. Must be > 0. |
@@ -3294,8 +3602,8 @@ Each `[[agent_contracts]]` entry (scoped grants, referenced by `id` from `[mcp] 
 | `id` | string | — | Identifier matched against the agent. |
 | `read_only` | bool | `true` | Reject write/DDL statements. |
 | `allowed_verbs` | array | *(none)* | If set, only these SQL verbs are allowed (upper-case). |
-| `allowed_tables` | array | *(none)* | If set, only these tables may be referenced. |
-| `denied_tables` | array | `[]` | Tables that may never be referenced (takes precedence over allow). |
+| `allowed_tables` | array | *(none)* | If set, only these tables may be referenced. An entry is a table name, which matches in every schema, or `schema.table`, which matches only a reference with that schema. A statement whose tables cannot be determined is refused (`table_unresolved`). Names defined by `WITH` and functions in `FROM` count as tables. The check reads the statement text: tables behind a view or a user-defined function are not seen. |
+| `denied_tables` | array | `[]` | Tables that may not be referenced (takes precedence over allow). `schema.table` also refuses a reference without a schema. The limits of `allowed_tables` apply; revoke the rights of `backend_user` for tables that must stay closed. |
 | `require_predicate_on` | array of tables | `[]` | Required column predicates (`[[agent_contracts.require_predicate_on]]` with `table` and `column`) that must appear in `WHERE` when a named table is queried. |
 | `require_limit` | bool | `false` | Require a LIMIT on SELECTs. |
 | `max_rows` | u64 | *(none)* | Suggested/enforced row cap. |
@@ -3313,7 +3621,10 @@ Each `[[agent_contracts]]` entry (scoped grants, referenced by `id` from `[mcp] 
 > when `tenant_header` is set or `[auth] tenant_binding = "from_claim"` is used with
 > `use_proxy_auth = true`.
 
-Neon-serverless-driver-compatible `POST /sql` endpoint. Disabled by default.
+`POST /sql` endpoint in the request and result format of the Neon serverless driver, for one
+statement per request. A batch (`queries`) is refused with HTTP 400, and an error answer is
+`{"error": "<message>"}`, without separate fields for the SQLSTATE and its details. Disabled by
+default.
 
 ```toml
 [http_gateway]
@@ -3453,6 +3764,22 @@ backend_user = "postgres"
 | `backend_password` | string | *(none)* | Mirror-target password. |
 | `backend_database` | string | *(none)* | Mirror-target database. |
 | `source_host` / `source_port` / `source_user` / `source_password` / `source_database` | — | localhost / `5432` / `postgres` / none / none | Source (primary) connection used by `POST /api/migration/snapshot` to bootstrap the secondary. |
+
+**Limits.** The mirror does not take every write. Those that it left out are counted in `unmirrored`,
+and `migration_ready` stays false while that is above 0. The count is not complete either: compare the
+data on both sides before a cutover.
+
+- Statements of the extended protocol, such as the prepared statements that most drivers send, are
+  not mirrored. Their writes are counted.
+- With `writes_only = true` the first word decides whether a statement is a write. `MERGE`, `CALL`,
+  `DO`, `COPY ... FROM`, `WITH ... INSERT` and any write behind a comment are left out and counted.
+- Writes through the HTTP `/sql`, GraphQL and MCP gateways, and those of a function that a `SELECT`
+  calls, are neither mirrored nor counted.
+- One connection to the target runs the statements of all sessions. A `BEGIN`, `ROLLBACK` or `SET` of
+  one session therefore acts on the statements of the others.
+- After a cutover every request goes to the target, also the next statement of a transaction that is
+  open on the old primary. Stop the writers before the cutover.
+- The mirror's connections do not use TLS.
 
 ---
 
@@ -3602,7 +3929,7 @@ route_allow = []                 # branch names sessions may move to; empty = an
 | `base_branch` | string | `"main"` | Default parent branch when creating branches on HeliosDB-Nano (used when `base` is omitted or equals `base_database`; also protected from deletion). |
 | `route_enabled` | bool | `false` | Let a `/*helios:branch=<name>*/` routing hint or a route plugin's `branch` answer move a session to a branch (below). Off: such a statement is refused with `42000`, never run on the session's own database. Independent of `enabled`. |
 | `route_mode` | string | `"database"` | How a branch name becomes the database the session connects to: `"database"` (PostgreSQL: the database of that name) or `"nano"` (HeliosDB-Nano: `<base>@<name>`, `<base>` being the database the session started on, without its own `@` part). Also hints MCP/`/api/branch` provisioning to use Nano branch DDL when backends are not yet inspected. |
-| `route_allow` | list of strings | `[]` | Branch names a session may be moved to (`42501` otherwise); empty: any valid name (letters, digits and `_`, not starting with a digit, at most 63; `42602` otherwise). |
+| `route_allow` | list of strings | `[]` | Branch names a session may be moved to (`42501` otherwise); empty: any valid name (letters, digits and `_`, not starting with a digit, at most 63; `42602` otherwise). It also names databases that the MCP branch tools may use and drop although the proxy did not create them; when it is set, they accept only these names. |
 
 ### Branch routing
 
@@ -3635,8 +3962,77 @@ use `[auth] mode = "scram"` with an `auth_file`, or backends that trust the prox
 
 ## Intelligent Sharding (`[sharding]`) and Fleet Coordination (`[fleet]`)
 
-- `[sharding]` enables zero-overhead key/hash routing (`hdb_slot_v1`, `pg_hash`, `list`, `range`, `schema`, `tenant`), Extended `Parse`/`Bind` extraction, automatic `key_columns` `family = "auto"` type inference, `[[sharding.tables]] columns` / `CREATE TABLE` / lazy `LIMIT 0` column resolution for columnless `INSERT` & `COPY FROM STDIN`, `SET`/`SHOW`/`RESET helios.tenant` session read/write pinning, colocation & fail-closed `keyless_write = "refuse"`, `EXPLAIN SHARD`, parallel scatter-gather merging (`max_merge_memory_bytes`, `partial_results = "fail"|"warn"`), multi-row `INSERT` & `COPY FROM STDIN` splitting, durable `fsync` Two-Phase Commit (`two_phase_commit`, `two_phase_commit_mode = "auto"|"off"|"on"`, `two_phase_journal_dir`), per-shard `replicas` read offload (`[load_balancer] read_write_split = true`), and `S4` slot-range live handovers. See [docs/sharding.md](sharding.md).
-- `[fleet]` configures HMAC-SHA256 authenticated multi-proxy peers (`node_id`, `peers`, `secret`/`secret_file`, `quorum_promote`, `fanout_timeout_ms`), opt-in cross-proxy warm session handoff over signed `ResumeToken` bundles (`session_migrate_enabled = false`, `session_migrate_max_sessions = 10000`, `session_migrate_temp_tables = false`, `session_migrate_token_ttl_secs = 300`, `POST /api/fleet/session_handoff`), cluster cache invalidation, `heliosdb-proxy cluster` CLI, signed `helios.resume_token` causal tokens, and `/api/upgrade*` orchestration. See [docs/fleet-and-ha.md](fleet-and-ha.md).
+- `[sharding]` enables key/hash routing (`hdb_slot_v1`, `pg_hash`, `list`, `range`, `schema`, `tenant`), Extended `Parse`/`Bind` extraction, automatic `key_columns` `family = "auto"` type inference, `[[sharding.tables]] columns` / `CREATE TABLE` / lazy `LIMIT 0` column resolution for columnless `INSERT` & `COPY FROM STDIN`, `SET`/`SHOW`/`RESET helios.tenant` session read/write pinning, colocation & fail-closed `keyless_write = "refuse"`, `EXPLAIN SHARD`, parallel scatter-gather merging (`max_merge_memory_bytes`, `partial_results = "fail"|"warn"`), multi-row `INSERT` & `COPY FROM STDIN` splitting, durable `fsync` Two-Phase Commit (`two_phase_commit`, `two_phase_commit_mode = "auto"|"off"|"on"`, `two_phase_journal_dir`), per-shard `replicas` read offload (`[load_balancer] read_write_split = true`), and slot-range live handovers. See [docs/sharding.md](sharding.md).
+- `[fleet]` connects several proxies in front of the same databases: they authenticate each other with a shared secret (HMAC-SHA256), pass on cache invalidations, and vote before one of them promotes a standby. Its secret also signs `helios.resume_token` causal tokens; `[lag_routing] causal_token_secret` is used for them only when no fleet secret is set. See [docs/fleet-and-ha.md](fleet-and-ha.md) for this, the `heliosdb-proxy cluster` command and `/api/upgrade*`.
+
+### Fleet keys
+
+```toml
+[fleet]
+enabled = true
+node_id = "proxy-1"
+peers = ["http://10.0.0.12:9090", "http://10.0.0.13:9090"]
+secret_file = "/etc/heliosproxy/fleet.secret"
+quorum_promote = true
+fanout_timeout_ms = 1500
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `false` | Master switch. Needs a secret. |
+| `node_id` | string | `proxy-<admin_address>` | Name of this proxy in the fleet. Read at startup. |
+| `peers` | list of URLs | `[]` | Admin API base URLs of the **other** proxies, `http://` or `https://`. |
+| `secret` / `secret_file` | string / path | *(none)* | Secret all proxies of the fleet share, in the file or in a file of its own. One of them is required with `enabled = true`; `secret` wins when both are set. |
+| `quorum_promote` | bool | `true` | With `[auto_promote]` and at least one peer: ask the peers and promote only with the votes of a majority. This does not make several promoting proxies safe, see [Automatic promotion](#automatic-promotion-auto_promote). |
+| `fanout_timeout_ms` | u64 | `1500` | Longest wait for the answer of a peer. ≥ 1; a value below 100 counts as 100. Read at startup. |
+| `session_migrate_enabled` | bool | `false` | **Experimental.** Tell the peers which sessions this proxy had when it is drained with SIGUSR2 (below). Read at startup. |
+| `session_migrate_max_sessions` | usize | `10000` | Most own sessions recorded, and separately most sessions of peers kept. ≥ 1 with `session_migrate_enabled = true`. Read at startup. |
+| `session_migrate_temp_tables` | bool | `false` | Reserved. It has no effect today, because the proxy records no temporary tables for this. Read at startup. |
+| `session_migrate_token_ttl_secs` | u64 | `300` | How long a peer keeps an entry it received, and the greatest age of an entry it accepts. ≥ 1 with `session_migrate_enabled = true`. Follows a SIGHUP. |
+
+**What `session_migrate_enabled` does.** When the proxy is drained with SIGUSR2, it sends the
+identity of each open session (session id, user, database and node) to its `peers`, which
+keep it until `session_migrate_token_ttl_secs` has passed. This is bookkeeping for later
+releases. Nothing is restored to a client that reconnects: no settings, no prepared
+statements and no transaction. A drain by SIGTERM or SIGINT sends nothing.
+`GET /api/fleet/status` shows the number of entries as `session_migrate_sessions`.
+
+The entries are sent once, while the drain runs. A peer that refuses one, or does not answer
+within `fanout_timeout_ms`, gets no more of them. When its last client has left, the old
+process waits at most that long for the rest. A SIGHUP that sets `enabled = false` ends the
+exchange; one that sets it to `true` does not start it, that needs a restart.
+
+---
+
+## Open Agent Data Standards (`[oads]`)
+
+Switches on the proxy's hooks for the Open Agent Data Standards and attaches its built-in
+reference engines to PostgreSQL-wire sessions, the HTTP SQL gateway and the MCP gateway. Off by
+default. It needs the `oads` cargo feature, which is not part of `all-features`; the prebuilt
+binaries and images have it since 3.5.0. The section is read at startup only: **every key
+needs a restart**.
+
+```toml
+[oads]
+enabled = true
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `false` | Attach the hooks and the built-in engines. `GET /v1/oads/standards` on the HTTP SQL gateway then lists the standards and those the proxy has engines for. |
+| `spec_version` | string | `"0.1"` | Written to the startup log. It changes nothing else. |
+| `emit_headers` | bool | `true` | **Accepted, not applied.** |
+| `strict_headers` | bool | `false` | **Accepted, not applied.** |
+| `enabled_standards` | list of strings | `[]` | **Accepted, not applied**: all built-in engines are attached. |
+
+The engine behind `/v1/proposals` on the HTTP SQL gateway keeps records only. It opens no
+branch, it answers the `prove` step of a proposal that has guards with HTTP 501, because it
+cannot evaluate them, and promoting a proposal changes no data.
+
+With `enabled = true`, startup logs a warning when one of the three keys that are not applied
+differs from its default. The engines sign with the secret in the environment variable
+`OADS_SIGNING_SECRET`. Set it to the same value on all proxies and for every start; without
+it, each start uses a new random secret.
 
 ---
 
@@ -3662,8 +4058,19 @@ The list is not exhaustive: each section's table names the bounds its keys are c
 against.
 
 Invalid configurations produce a descriptive error and a non-zero exit code. Unknown
-top-level keys are **warned**, not rejected (see
-[Unknown Keys](#unknown-keys-are-warned-not-rejected)).
+keys are **warned**, not rejected (see
+[Unknown Keys](#unknown-keys-are-warned-not-rejected-by-default)).
+
+`heliosdb-proxy check` also reports an enabled section whose cargo feature is not compiled
+into the binary, and `strict_config = true` makes that a startup error. Without
+`strict_config` most of these sections then simply have no effect.
+
+### Building the configuration in Rust code
+
+Programs that use the crate as a library can build `ProxyConfig` and its section structs
+directly. End such a struct literal with `..Default::default()`: a release can add fields.
+3.5.0 added `observability` and `runtime` to `ProxyConfig`, and the four `session_migrate_*`
+fields to `FleetConfig`.
 
 ---
 
@@ -3787,14 +4194,18 @@ session authorization always fit, because `RESET ALL` keeps them (as in PostgreS
 `DISCARD ALL` resets them. Extended-protocol `SET`s are tracked as described under
 [Transaction Replay Modes](#transaction-replay-modes-tr_mode). SQL `PREPARE`d statements,
 temporary tables, `WITH HOLD` cursors, `LISTEN` and session-level advisory locks are not
-restored: a session holding them is ended with `08006` at a failover.
+restored: a session holding them is ended with `08006` at a failover. `[tr]` can restore some
+temporary tables and cursors, see
+[Temporary tables and cursors after a failover](#temporary-tables-and-cursors-after-a-failover-tr).
 
 ### Replay verification and the recovery deadline (TR-06)
 
 While a transaction is recorded for `tr_mode = transaction` replay, the proxy hashes
-each statement's response frames (`RowDescription`, `DataRow`, `CommandComplete`,
-`EmptyQueryResponse`) up to `tr_max_observation_bytes`. When the transaction is
-replayed on the replacement backend, each response is hashed the same way; if any
+each statement's response frames (`RowDescription`, `DataRow`, the rows of a `COPY ... TO
+STDOUT`, `CommandComplete`, `EmptyQueryResponse`) up to `tr_max_observation_bytes`. That
+includes the results of statements sent in one request with the `BEGIN`, as many drivers do,
+and the output of a `Flush`. When the transaction is replayed on the replacement backend,
+each response is hashed the same way; if any
 digest differs — the data the client already saw is not what the new backend would
 have returned — the replay is rolled back and the client receives `40001` for the
 interrupted statement. Transactions opened at `SERIALIZABLE` or `REPEATABLE READ`

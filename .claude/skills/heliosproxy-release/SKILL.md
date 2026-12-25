@@ -9,9 +9,9 @@ related: [heliosproxy-overview, heliosproxy-install]
 
 Tag-driven publish. Pushing an annotated `vX.Y.Z` tag whose version
 matches `Cargo.toml` triggers:
-- [`.github/workflows/crates-io.yml`](../../.github/workflows/crates-io.yml) (`cargo publish --locked`),
-- [`.github/workflows/release.yml`](../../.github/workflows/release.yml) (Linux/macOS `x86_64` + `aarch64` archives built with `all-features,postgres-topology`, `.sha256` checksums, and GitHub Release notes from `docs/releases/X.Y.Z.md`), and
-- [`.github/workflows/docker.yml`](../../.github/workflows/docker.yml) (`ghcr.io/heliosdatabase/hdb-heliosdb-proxy:X.Y.Z`).
+- [`.github/workflows/crates-io.yml`](../../../.github/workflows/crates-io.yml) (`cargo publish --locked`),
+- [`.github/workflows/release.yml`](../../../.github/workflows/release.yml) (Linux/macOS `x86_64` + `aarch64` archives built with `all-features,postgres-topology,oads,observability`, `.sha256` checksums, and GitHub Release notes from `docs/releases/X.Y.Z.md`), and
+- [`.github/workflows/docker.yml`](../../../.github/workflows/docker.yml) (`ghcr.io/heliosdatabase/hdb-heliosdb-proxy:X.Y.Z`).
 
 🟡 Mutating, irreversible — once a version is published to crates.io, it
 cannot be overwritten (only yanked).
@@ -34,11 +34,12 @@ cannot be overwritten (only yanked).
 ```bash
 cd HeliosDB-Proxy
 
-# 1. Bump version in Cargo.toml (e.g. "3.1.0" -> "3.2.0") and refresh Cargo.lock
+# 1. Bump version in Cargo.toml (e.g. "3.4.0" -> "3.5.0") and refresh Cargo.lock
 cargo update -p heliosdb-proxy
 
-# 2. Finalize CHANGELOG.md ("## [3.2.0] - YYYY-MM-DD"), docs/releases/3.2.0.md,
-#    README.md container tags, and docs/admin-api.md version examples.
+# 2. Finalize CHANGELOG.md ("## [3.5.0] - YYYY-MM-DD"), docs/releases/3.5.0.md,
+#    README.md container tags, docs/admin-api.md version examples, and the
+#    versions in .claude/skills/ (compiled into the binary).
 
 # 3. Run all mandatory quality gates (fmt, clippy, test matrix, MSRV 1.86,
 #    shipped config checks, Criterion bench-gate, and live user-path gate),
@@ -47,12 +48,12 @@ cargo publish --dry-run --locked
 
 # 4. Commit and push to main first
 git add Cargo.toml Cargo.lock CHANGELOG.md README.md docs/
-git commit -m "release: 3.2.0"
+git commit -m "release: 3.5.0"
 git push
 
 # 5. Once CI on main is green, create and push the annotated tag
-git tag -a v3.2.0 -m "v3.2.0"
-git push origin v3.2.0
+git tag -a v3.5.0 -m "v3.5.0"
+git push origin v3.5.0
 ```
 
 ### Recipe 2: Watch workflow runs and verify crates.io
@@ -68,7 +69,7 @@ curl -s https://crates.io/api/v1/crates/heliosdb-proxy | jq '{
 ### Recipe 3: Verify tag ↔ `Cargo.toml` match before pushing
 
 ```bash
-TAG=v3.2.0
+TAG=v3.5.0
 CARGO=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
 [ "${TAG#v}" = "$CARGO" ] && echo "OK: tag matches Cargo.toml" \
                           || echo "MISMATCH: $TAG vs $CARGO"
@@ -77,12 +78,12 @@ CARGO=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
 ### Recipe 4: Yank a defective version (never delete)
 
 ```bash
-cargo yank --vers 3.2.0 heliosdb-proxy
+cargo yank --vers 3.5.0 heliosdb-proxy
 ```
 
 ## Pitfalls
 
-- **Tag and `Cargo.toml` version must match** (`v3.2.0` ↔ `version = "3.2.0"`).
+- **Tag and `Cargo.toml` version must match** (`v3.5.0` ↔ `version = "3.5.0"`).
 - **Push the commit to `main` and wait for CI before pushing the tag.**
 - **3.x minor releases are additive** — keep existing `proxy.toml` defaults
   and public Rust API signatures backwards-compatible (deprecate rather
@@ -93,4 +94,4 @@ cargo yank --vers 3.2.0 heliosdb-proxy
 - `.github/workflows/crates-io.yml`, `.github/workflows/release.yml`, `.github/workflows/docker.yml`
 - `heliosproxy-install` — installing published releases
 - `CHANGELOG.md` and `docs/releases/`
-- Code: [`Cargo.toml`](../../Cargo.toml)
+- Code: [`Cargo.toml`](../../../Cargo.toml)

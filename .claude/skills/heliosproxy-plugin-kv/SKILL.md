@@ -57,19 +57,22 @@ curl -s -X PUT \
   --data-raw 'true'
 ```
 
-The plugin reads `region_map` on every Route hook invocation. New
-map values take effect on the next query, no restart needed.
+The plugin reads `region_map` on every `route` hook call. New map
+values take effect on the next statement, no restart needed.
 
 ### Recipe 2: Set a per-tenant budget for `helios-plugin-cost-governor`
 
 ```bash
 curl -s -X PUT \
-  http://localhost:9090/admin/kv/helios-plugin-cost-governor/budget/tenant-a \
-  --data-raw '{"queries_per_minute":1000,"cost_units_per_hour":50000}'
+  http://localhost:9090/admin/kv/helios-plugin-cost-governor/tenant:tenant-a:budget \
+  --data-raw '{"minute":1.0,"hour":10.0,"day":100.0}'
 ```
 
-The cost-governor reads `budget/<tenant>` on every PreQuery hook;
-mutating one tenant's budget doesn't disturb others.
+The cost-governor reads `tenant:<id>:budget` on every `pre_query` hook
+call; changing one tenant's budget doesn't disturb others. All three
+fields are required, `0` means no limit. The plugin adds up the cost in
+`tenant:<id>:usage` and never resets it: delete that key when a new
+period starts.
 
 ### Recipe 3: Read a value back
 
@@ -89,7 +92,7 @@ generally fall back to a hardcoded default in that case.
 
 ```bash
 curl -s -X DELETE \
-  http://localhost:9090/admin/kv/helios-plugin-cost-governor/budget/tenant-a
+  http://localhost:9090/admin/kv/helios-plugin-cost-governor/tenant:tenant-a:budget
 # {"ok":true}   (idempotent — 200 even if the key was already gone)
 ```
 
@@ -101,7 +104,7 @@ cat config-rules.json
 # {
 #   "/admin/kv/helios-plugin-column-mask/rules":     "...",
 #   "/admin/kv/helios-plugin-residency-router/region_map": "...",
-#   "/admin/kv/helios-plugin-cost-governor/budget/tenant-a": "..."
+#   "/admin/kv/helios-plugin-cost-governor/tenant:tenant-a:budget": "..."
 # }
 
 jq -r 'to_entries[] | "\(.key) \(.value | @base64)"' config-rules.json \
@@ -119,28 +122,31 @@ After PUT, immediately make a request that exercises the plugin and
 inspect the result. For residency-router:
 
 ```bash
-psql -h 127.0.0.1 -p 5432 -U postgres -d demo \
-  -c "SET helios.region='eu-west'; SELECT 1"
-# routed to pg-eu-west:5432 (visible in proxy logs)
+PGOPTIONS='-c helios.region=eu-west' \
+  psql -h 127.0.0.1 -p 5432 -U postgres -d demo -c "SELECT 1"
+# routed to pg-eu-west:5432
 
-psql -h 127.0.0.1 -p 5432 -U postgres -d demo \
-  -c "SET helios.region='antarctica'; SELECT 1"
-# rejected if `enforce=true` was set
+PGOPTIONS='-c helios.region=antarctica' \
+  psql -h 127.0.0.1 -p 5432 -U postgres -d demo -c "SELECT 1"
+# refused with SQLSTATE 42000 if `enforce` is `true`
 ```
 
-For cost-governor: run a workload at >budget rate and watch
-`/anomalies` (or the plugin's per-request errors).
+A plugin sees the `helios.*` settings the client gave when it
+connected. A `SET helios.region = …` sent later does not reach it.
+
+For cost-governor: run statements until the budget is used up. The next
+one is refused with SQLSTATE 42000 and the plugin's reason.
 
 ## Pitfalls
 
 - **Values are bytes, not typed.** The plugin parses them. Send
   the right shape — JSON for plugins that expect JSON, raw strings
-  otherwise. Wrong shape = the plugin's KV-decode fails on the
-  next invocation; the plugin logs an error and typically falls
-  back to default behaviour.
-- **No schema validation at the proxy layer.** A malformed JSON in
-  KV won't error on PUT — it errors on first read by the plugin.
-  Validate with `jq` before sending.
+  otherwise. With the wrong shape the plugin cannot decode the value.
+  The first-party plugins then behave as if the key were absent, without
+  an error: a budget sets no limit, a mask rule masks nothing.
+- **No schema validation at the proxy layer.** Malformed JSON is
+  accepted by the PUT. Validate with `jq` before sending, and test the
+  rule afterwards.
 - **Values don't persist across restart.** The KV is in-process
   memory. Re-PUT after restart, or invoke the proxy via a config
   agent that does this on boot.
@@ -166,9 +172,10 @@ For cost-governor: run a workload at >budget rate and watch
   All four are set in `[plugins]` (`0` = unlimited).
 - **`/admin/kv` follows the admin bearer gate.** When `admin_token`
   is set, every `/admin/kv` call needs `Authorization: Bearer
-  <token>` (the recipes above omit it for brevity); a proxy with no
-  token configured leaves the admin port open, so firewall it and set
-  a token regardless.
+  <token>` (the recipes above omit it for brevity). Without a token
+  every process that reaches the admin address can change plugin
+  settings; the proxy starts without one only on a loopback address or
+  with `admin_allow_insecure = true`.
 - **Concurrent PUTs to the same key** are last-writer-wins, no
   CAS. If two operators race, one update vanishes silently.
 
@@ -177,7 +184,7 @@ For cost-governor: run a workload at >budget rate and watch
 - `heliosproxy-plugin-load` — load the plugin first
 - `heliosproxy-plugin-catalog` — what KV keys each first-party
   plugin reads
-- Demo: [`demos/v0.4.0/03-plugin-kv/`](../../demos/v0.4.0/03-plugin-kv/)
-- Demo: [`demos/v0.4.0/18-residency-router/`](../../demos/v0.4.0/18-residency-router/) — KV for region map
-- Code: [`src/plugins/host_imports.rs`](../../src/plugins/host_imports.rs) — `kv_get` / `kv_set` host imports
-- Code: [`src/admin.rs`](../../src/admin.rs) — `/admin/kv/...` impl
+- Demo: [`demos/v0.4.0/03-plugin-kv/`](../../../demos/v0.4.0/03-plugin-kv/)
+- Demo: [`demos/v0.4.0/18-residency-router/`](../../../demos/v0.4.0/18-residency-router/) — KV for region map
+- Code: [`src/plugins/host_imports.rs`](../../../src/plugins/host_imports.rs) — `kv_get` / `kv_set` host imports
+- Code: [`src/admin.rs`](../../../src/admin.rs) — `/admin/kv/...` impl

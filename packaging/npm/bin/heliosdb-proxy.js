@@ -14,6 +14,7 @@ const DEFAULT_REPO = "HeliosDatabase/HeliosDB-Proxy";
 const MAX_REDIRECTS = 10;
 const REQUEST_TIMEOUT_MS = 120000;
 const VERSION_RE = /^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+const REPO_RE = /^[\w-]+\/(?!\.\.?$)[\w.-]+$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
 function fail(msg) {
@@ -41,6 +42,27 @@ function resolveArtifact(platform, arch) {
   }
 
   return `heliosdb-proxy-${osName}-${archName}`;
+}
+
+// The Linux binaries are linked against glibc: they do not start on musl or an older glibc.
+function checkLibc() {
+  const need = "the Linux binaries need glibc 2.28 or newer";
+  const found = process.report.getReport().header.glibcVersionRuntime;
+  if (!found) {
+    fail(`${need}; musl is not supported`);
+  }
+  const [major, minor] = found.split(".").map(Number);
+  if (major < 2 || (major === 2 && minor < 28)) {
+    fail(`${need}; this system has glibc ${found}`);
+  }
+}
+
+function resolveRepo() {
+  const repo = process.env.HELIOS_PROXY_REPO || DEFAULT_REPO;
+  if (!REPO_RE.test(repo)) {
+    fail(`invalid HELIOS_PROXY_REPO: ${repo} (expected <owner>/<name>)`);
+  }
+  return repo;
 }
 
 function resolveVersionTag() {
@@ -165,7 +187,7 @@ function parseExpectedSha256(content, checksumName) {
 
 async function ensureBinary(repo, tag, artifact, cacheRoot) {
   const resolvedTag = tag === "latest" ? await resolveLatestTag(repo) : tag;
-  const binDir = path.join(cacheRoot, resolvedTag, artifact);
+  const binDir = path.join(cacheRoot, repo, resolvedTag, artifact);
   const binPath = path.join(binDir, "heliosdb-proxy");
 
   if (fs.existsSync(binPath)) {
@@ -235,15 +257,38 @@ async function ensureBinary(repo, tag, artifact, cacheRoot) {
   }
 }
 
+// Whether this process is in the foreground process group of its terminal. A Ctrl-C there
+// goes to the whole group, so to the child as well.
+function inTerminalForeground() {
+  let group;
+  let foreground;
+  if (process.platform === "linux") {
+    // The command name before these fields may contain spaces and parentheses.
+    const stat = fs.readFileSync("/proc/self/stat", "utf8");
+    [, , group, , , foreground] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  } else {
+    const args = ["-o", "pgid=", "-o", "tpgid=", "-p", String(process.pid)];
+    const ps = spawnSync("ps", args, { encoding: "utf8" });
+    [group, foreground] = (ps.stdout || "").trim().split(/\s+/);
+  }
+  return group === foreground;
+}
+
 function runBinary(binPath, args) {
   const child = spawn(binPath, args, { stdio: "inherit" });
 
   const forwardSignal = (sig) => {
-    if (!child.killed) {
-      child.kill(sig);
+    // child.killed only says that some signal was sent, not that the child ended.
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
     }
+    // The proxy drains on the first SIGINT and exits at once on the second.
+    if (sig === "SIGINT" && inTerminalForeground()) {
+      return;
+    }
+    child.kill(sig);
   };
-  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGUSR2"];
   for (const sig of signals) {
     process.on(sig, () => forwardSignal(sig));
   }
@@ -262,9 +307,12 @@ function runBinary(binPath, args) {
 }
 
 async function main() {
-  const repo = process.env.HELIOS_PROXY_REPO || DEFAULT_REPO;
+  const repo = resolveRepo();
   const tag = resolveVersionTag();
   const artifact = resolveArtifact(process.platform, process.arch);
+  if (process.platform === "linux") {
+    checkLibc();
+  }
   const cacheRoot = resolveCacheRoot();
 
   const binPath = await ensureBinary(repo, tag, artifact, cacheRoot);

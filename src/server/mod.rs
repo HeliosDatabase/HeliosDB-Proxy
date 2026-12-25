@@ -90,6 +90,8 @@ mod client;
 pub mod explain_helios;
 
 mod auth;
+
+mod cancel;
 #[cfg(feature = "auth-proxy")]
 mod identity_auth;
 
@@ -177,6 +179,9 @@ pub(crate) use cache_deps::{dependency_stats_json, write_dependency_prometheus};
 mod gateway;
 mod sharding_relay;
 
+/// Settings that win over the config file, such as command-line flags.
+type ConfigOverrides = Arc<dyn Fn(&mut ProxyConfig) + Send + Sync>;
+
 /// Proxy server
 pub struct ProxyServer {
     config: ProxyConfig,
@@ -187,9 +192,11 @@ pub struct ProxyServer {
     /// for a zero-downtime reload (Batch H). `None` when the config was built
     /// from CLI flags/defaults rather than a file.
     config_path: Option<String>,
+    /// Applied to a reloaded file before it is validated, as at startup.
+    config_overrides: ConfigOverrides,
     /// TR-07: committed transactions recovered from `[journal] dir` at
     /// construction, loaded into the journal's committed store when `run`
-    /// starts (the load takes the journal's async lock).
+    /// starts ([`Self::restore_recovery_journal`]).
     journal_recovered: std::sync::Mutex<Vec<crate::transaction_journal::TransactionJournalEntry>>,
 }
 
@@ -466,18 +473,6 @@ pub(crate) fn parse_pg_lsn(text: &str) -> Option<u64> {
     crate::lsn::parse_pg_lsn(text)
 }
 
-/// Where a client's CancelRequest for a BackendKeyData goes
-/// (`ServerState::cancel_map`): the address the backend connection that
-/// issued the key is open to (`peer`), as the key names a process of that
-/// server alone, while the node's `host:port` is resolved afresh on every
-/// dial and can lead elsewhere (several addresses, a name moved since).
-/// `node` is dialled only when the connection did not report its peer.
-#[derive(Debug, Clone)]
-struct CancelTarget {
-    node: String,
-    peer: Option<SocketAddr>,
-}
-
 /// Distributed shard-node metadata observed from `server_version` and `hdb_*`
 /// `ParameterStatus` frames on a backend node.
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -533,12 +528,11 @@ struct ServerState {
     live_config: ArcSwap<ProxyConfig>,
     /// Metrics
     metrics: ServerMetrics,
-    /// Query-cancellation routing. Maps the BackendKeyData (pid, secret)
-    /// the backend handed to the client onto the backend that issued it, so
-    /// a later out-of-band CancelRequest (which arrives on a fresh
-    /// connection) can be forwarded to the right backend instead of being
-    /// dropped. Bounded; best-effort.
-    cancel_map: Arc<DashMap<crate::protocol::CancelKeyData, CancelTarget>>,
+    /// Query-cancellation routing. Maps the BackendKeyData (pid, secret) a
+    /// client was given at its startup onto its session, so a CancelRequest,
+    /// which arrives on a connection of its own, reaches the backend
+    /// connections that session holds then (`cancel`). Bounded; best-effort.
+    cancel_map: Arc<DashMap<crate::protocol::CancelKeyData, cancel::KeyHolders>>,
     /// Insertion order of `cancel_map` keys, so an overflow evicts the OLDEST
     /// entries (FIFO) instead of clearing the whole map — a busy proxy no
     /// longer loses every in-flight cancel registration at once.
@@ -619,7 +613,7 @@ struct ServerState {
     /// Zero-downtime PostgreSQL major-version upgrade orchestrator (`PX-W11`),
     /// shared with `/api/upgrade*`.
     upgrade_orchestrator: Arc<crate::upgrade_orchestrator::UpgradeOrchestrator>,
-    /// Optional OADS Phases A/B/C hook registry (`ProxyServer::with_oads_registry`).
+    /// Optional OADS hook registry (`ProxyServer::with_oads_registry`).
     #[cfg(feature = "oads")]
     oads: arc_swap::ArcSwapOption<crate::oads::OadsRegistry>,
     /// Fast-path atomic guard avoiding `ArcSwapOption::load_full()` and OADS
@@ -743,15 +737,9 @@ struct ServerState {
     cache_deps: Option<Arc<cache_deps::DependencyMap>>,
     /// Multi-proxy fleet coordinator (`[fleet]`, `PX-H01`).
     fleet: Arc<crate::fleet::FleetCoordinator>,
-    /// Opt-in read-only cursor restoration manager (`[tr] restore_cursors = true`).
-    /// `None` when disabled (zero overhead on the hot path).
-    cursor_restorer: Option<Arc<crate::cursor_restore::CursorRestorer>>,
-    /// Opt-in cross-proxy warm session migrator (`[fleet] session_migrate_enabled = true`).
-    /// `None` when disabled (zero overhead on the hot path).
+    /// The sessions a binary handoff offers to the fleet's peers
+    /// (`[fleet] session_migrate_enabled = true`); `None` when off.
     session_migrate: Option<Arc<crate::session_migrate::SessionMigrate>>,
-    /// Failover controller unified with `[auto_promote]` / `[fleet]` quorum fencing.
-    /// `None` when disabled (zero overhead).
-    failover_controller: Option<Arc<crate::failover_controller::FailoverController>>,
     /// Intelligent sharding runtime (`[sharding]`, `PX-W09`). `None` when disabled
     /// so unsharded configs pay zero overhead.
     pub(crate) sharding: Option<Arc<crate::sharding::ShardRuntime>>,
@@ -1178,13 +1166,6 @@ impl ProxyServer {
             })?;
             journal = journal.with_sink(sink);
             journal.set_next_commit_seq(recovered.commit_seq_high + 1);
-            if recovered.capture_gap {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    "recovery journal capture.gap marker present; committed-history replay will fail closed"
-                );
-                journal.mark_capture_gap();
-            }
             journal_recovered = recovered.transactions;
         }
 
@@ -1490,9 +1471,10 @@ impl ProxyServer {
                 );
             }
             Some(Arc::new(
-                crate::cache::QueryCache::with_generations(
+                crate::cache::QueryCache::with_latency_buckets(
                     c.to_cache_config(),
                     generations.clone(),
+                    &config.limits.latency_buckets_ms,
                 )
                 .with_max_dependency_tables(c.max_dependency_tables)?,
             ))
@@ -1893,12 +1875,6 @@ impl ProxyServer {
             fleet: Arc::new(crate::fleet::FleetCoordinator::new(Arc::new(
                 config.clone(),
             ))),
-            cursor_restorer: config.tr.restore_cursors.then(|| {
-                Arc::new(
-                    crate::cursor_restore::CursorRestorer::new()
-                        .with_max_cursors(config.tr.max_cursors_per_session),
-                )
-            }),
             session_migrate: (config.fleet.enabled && config.fleet.session_migrate_enabled).then(
                 || {
                     Arc::new(
@@ -1908,15 +1884,6 @@ impl ProxyServer {
                     )
                 },
             ),
-            failover_controller: (config.auto_promote.enabled
-                || (config.fleet.enabled && config.fleet.quorum_promote))
-                .then(|| {
-                    Arc::new(
-                        crate::failover_controller::FailoverController::from_auto_promote(
-                            &config.auto_promote,
-                        ),
-                    )
-                }),
             sharding: if config.sharding.enabled {
                 Some(Arc::new(
                     crate::sharding::ShardRuntime::new(config.sharding.clone())
@@ -1946,6 +1913,7 @@ impl ProxyServer {
             admin_state,
             shutdown_tx,
             config_path: None,
+            config_overrides: Arc::new(|_| {}),
         };
         #[cfg(feature = "oads")]
         let server = if auto_enable_oads {
@@ -1969,6 +1937,17 @@ impl ProxyServer {
     /// a `SIGHUP` is logged and ignored — there is nothing to re-read.
     pub fn with_config_path(mut self, path: Option<String>) -> Self {
         self.config_path = path;
+        self
+    }
+
+    /// Apply `overrides` to the config file at every reload, as the caller did
+    /// at startup ([`ProxyConfig::from_file_with`]): command-line flags keep
+    /// winning over the file, and are not reported as changes to it.
+    pub fn with_config_overrides(
+        mut self,
+        overrides: impl Fn(&mut ProxyConfig) + Send + Sync + 'static,
+    ) -> Self {
+        self.config_overrides = Arc::new(overrides);
         self
     }
 
@@ -2021,9 +2000,9 @@ impl ProxyServer {
         HangupNever
     }
 
-    /// Unified safe-point drain + optional warm session handoff + explicit
-    /// recovery-journal flush shared by `SIGUSR2` (`Stop::Handoff`) and
-    /// `SIGTERM`/`SIGINT` (`Stop::Shutdown`) (`PX-S08`/`PX-S09`).
+    /// Write out what the recovery journal has queued before the process
+    /// exits, after a drain (`SIGUSR2`, `SIGTERM` and `SIGINT` alike:
+    /// `PX-S08`/`PX-S09`).
     async fn flush_recovery_journal_on_exit(state: &ServerState, stop: Stop) {
         if stop == Stop::Abrupt || !state.transaction_journal.has_sink() {
             return;
@@ -2040,8 +2019,24 @@ impl ProxyServer {
         }
     }
 
-    async fn begin_graceful_drain(
-        state: &Arc<ServerState>,
+    /// The sessions a binary handoff offers to the `[fleet]` peers: taken
+    /// before the drain ends them, and pushed while it runs. Empty for any
+    /// other stop, and unless `[fleet] session_migrate_enabled` is set.
+    async fn sessions_to_hand_off(
+        state: &ServerState,
+        stop: Stop,
+    ) -> Vec<crate::session_migrate::SessionHandoffBundle> {
+        if stop != Stop::Handoff || state.session_migrate.is_none() {
+            return Vec::new();
+        }
+        let min_lsn = state.latest_primary_lsn.load(Ordering::Acquire);
+        state.fleet.session_handoffs(min_lsn).await
+    }
+
+    /// Start the drain a shutdown and a binary handoff share, and return how
+    /// long it may take.
+    fn begin_graceful_drain(
+        state: &ServerState,
         gateway_drain: &crate::gateway_drain::GatewayDrain,
         stop: Stop,
     ) -> Duration {
@@ -2059,16 +2054,6 @@ impl ProxyServer {
             gateway_requests = gateway_drain.in_flight(),
             "draining in-flight connections"
         );
-        if stop == Stop::Handoff && state.session_migrate.is_some() {
-            let min_lsn = state.latest_primary_lsn.load(Ordering::Acquire);
-            let pushed = state.fleet.fanout_session_handoffs(min_lsn).await;
-            if pushed > 0 {
-                tracing::info!(
-                    pushed,
-                    "handoff: pushed warm session bundles to fleet peers"
-                );
-            }
-        }
         Self::begin_drain(state);
         gateway_drain.close();
         timeout
@@ -2101,15 +2086,19 @@ impl ProxyServer {
     /// up to `timeout`. Used by the graceful drain after the listeners are
     /// closed — the session map is the live active-connection gauge (one
     /// entry per accepted connection), `gateways` counts accepted gateway
-    /// requests whose handler has not returned.
+    /// requests whose handler has not returned, `workers` the connections
+    /// given to the workers of `thread_per_core`.
     async fn drain_connections(
         state: &Arc<ServerState>,
         gateways: &crate::gateway_drain::GatewayDrain,
+        workers: Option<&crate::runtime::WorkerLoadTracker>,
         timeout: Duration,
     ) {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let active = state.sessions.len();
+            // A connection on its way to a worker is not a session yet.
+            let dispatched = workers.map_or(0, |w| w.snapshot().0.iter().sum());
+            let active = state.sessions.len().max(dispatched);
             let gateway_requests = gateways.in_flight();
             if active == 0 && gateway_requests == 0 {
                 tracing::info!(
@@ -2150,15 +2139,20 @@ impl ProxyServer {
     /// not applied. The node set is reconciled into the health map so routing
     /// sees additions/removals at once.
     async fn reload_config(&self) {
-        let _ =
-            Self::reload_config_from(&self.state, &self.admin_state, self.config_path.as_deref())
-                .await;
+        let _ = Self::reload_config_from(
+            &self.state,
+            &self.admin_state,
+            self.config_path.as_deref(),
+            &self.config_overrides,
+        )
+        .await;
     }
 
     async fn reload_config_from(
         state: &Arc<ServerState>,
         admin_state: &Arc<AdminState>,
         config_path: Option<&str>,
+        overrides: &ConfigOverrides,
     ) -> std::result::Result<(bool, String), String> {
         let Some(path) = config_path else {
             tracing::warn!(
@@ -2167,7 +2161,7 @@ impl ProxyServer {
             return Ok((false, state.live_config.load().canonical_sha256()));
         };
         tracing::info!(path, "reloading configuration");
-        let new_config = match ProxyConfig::from_file(path) {
+        let new_config = match ProxyConfig::from_file_with(path, |config| overrides(config)) {
             Ok(c) => c,
             Err(e) => {
                 let msg = format!("reload failed to parse {path}: {e}");
@@ -2368,6 +2362,7 @@ impl ProxyServer {
         // gateways, `[topology]`, `[auto_promote]`, `[mirror]`, `[branch]`,
         // `[routing_hints]`, `[rate_limit]`, `[circuit_breaker]`,
         // `[analytics]`, `[anomaly]`, `[query_rewrite]`, `[schema_routing]`,
+        // `[runtime]`, `[observability]`, `[oads]`, `[fleet]` session handoff,
         // `[admin]`, and startup-only reconnect/replay limits): warn explicitly
         // and carry the running values forward so `/config` and `/capabilities`
         // stay truthful until a restart / SIGUSR2 handoff.
@@ -2423,6 +2418,42 @@ impl ProxyServer {
             if differs(&new_config.schema_routing, &old.schema_routing) {
                 startup_only_changed.push("[schema_routing]");
                 new_config.schema_routing = old.schema_routing.clone();
+            }
+            if new_config.runtime != old.runtime {
+                startup_only_changed.push("[runtime]");
+                new_config.runtime = old.runtime.clone();
+            }
+            // Not `differs`: its headers are left out of the serialized form.
+            if new_config.observability != old.observability {
+                startup_only_changed.push("[observability]");
+                new_config.observability = old.observability.clone();
+            }
+            if new_config.oads != old.oads {
+                startup_only_changed.push("[oads]");
+                new_config.oads = old.oads.clone();
+            }
+            {
+                // The rest of `[fleet]` (peers, secret) is applied live.
+                let (new, old) = (&mut new_config.fleet, &old.fleet);
+                let handoff =
+                    |f: &crate::config::FleetConfig| f.enabled && f.session_migrate_enabled;
+                if handoff(new) && !handoff(old) && state.session_migrate.is_none() {
+                    startup_only_changed.push("session handoff ([fleet] enabled)");
+                }
+                if (
+                    new.session_migrate_enabled,
+                    new.session_migrate_max_sessions,
+                    new.session_migrate_temp_tables,
+                ) != (
+                    old.session_migrate_enabled,
+                    old.session_migrate_max_sessions,
+                    old.session_migrate_temp_tables,
+                ) {
+                    startup_only_changed.push("[fleet] session_migrate_*");
+                    new.session_migrate_enabled = old.session_migrate_enabled;
+                    new.session_migrate_max_sessions = old.session_migrate_max_sessions;
+                    new.session_migrate_temp_tables = old.session_migrate_temp_tables;
+                }
             }
             if new_config.admin.stats_max_items != old.admin.stats_max_items {
                 startup_only_changed.push("[admin] stats_max_items");
@@ -2793,6 +2824,7 @@ impl ProxyServer {
     /// Refresh outbound backend `ClientConfig` on SIGHUP, keeping the running
     /// configuration if a rotated CA bundle fails to parse.
     fn reload_backend_tls(state: &ServerState, config: &ProxyConfig) {
+        Self::note_shard_tls_names(state, config);
         match Self::build_backend_tls_config(config) {
             Ok(cfg) => state.backend_tls_config.store(cfg),
             Err(e) => tracing::error!(
@@ -2925,24 +2957,32 @@ impl ProxyServer {
         Self::publish_routing(state);
     }
 
-    /// Run the proxy server
-    pub async fn run(&self) -> Result<()> {
-        // TR-07: make recovered committed history visible to replay before
-        // the first client is served.
+    /// TR-07: make recovered committed history visible to replay, charged to
+    /// its tenants' budgets like history recorded live.
+    fn restore_recovery_journal(&self) {
         let recovered = std::mem::take(
             &mut *self
                 .journal_recovered
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
-        if !recovered.is_empty() {
-            let n = recovered.len();
-            self.state
-                .transaction_journal
-                .load_committed(recovered)
-                .await;
-            tracing::info!(transactions = n, "recovery journal reloaded");
+        if recovered.is_empty() {
+            return;
         }
+        let tenants = &self.state.tenant_slots;
+        let retained = self
+            .state
+            .transaction_journal
+            .restore_committed(recovered, |tenant| {
+                tenants.budget(tenant).and_then(|b| b.journal_budget())
+            });
+        tracing::info!(transactions = retained, "recovery journal reloaded");
+    }
+
+    /// Run the proxy server
+    pub async fn run(&self) -> Result<()> {
+        // Before the first client is served.
+        self.restore_recovery_journal();
 
         // Bind with SO_REUSEPORT so a freshly-started binary can bind the SAME
         // listen address concurrently — the kernel load-balances new
@@ -2986,24 +3026,26 @@ impl ProxyServer {
                     .local_addr()
                     .map(|a| a.to_string())
                     .map_err(|e| ProxyError::Network(format!("listener local_addr(): {e}")))?;
-                let workers = crate::runtime::resolve_worker_count(rt_cfg.workers);
-                let cpus = if rt_cfg.pin_cores {
-                    crate::runtime::select_worker_cpus(workers)
-                } else {
-                    Vec::new()
-                };
+                let (workers, cpus) =
+                    crate::runtime::plan_workers(rt_cfg.workers, rt_cfg.pin_cores);
                 let tpc = worker_local::TpcRuntime::spawn(
                     std_listener,
                     workers,
                     &cpus,
-                    rt_cfg.clone(),
+                    rt_cfg,
                     self.state.clone(),
                     self.shutdown_tx.clone(),
                 )?;
+                // What Tokio drives sockets with on this platform.
+                let active_driver = if cfg!(target_os = "linux") {
+                    "epoll"
+                } else {
+                    "kqueue"
+                };
                 tracing::info!(
                     address = %resolved,
                     workers,
-                    driver = "epoll",
+                    driver = active_driver,
                     dispatch = "least_loaded",
                     pin_cores = rt_cfg.pin_cores,
                     "Proxy listening with SO_REUSEPORT (mode=thread_per_core)"
@@ -3012,12 +3054,12 @@ impl ProxyServer {
                     status: crate::runtime::RuntimeStatus {
                         mode: rt_cfg.mode.as_str(),
                         configured_driver: rt_cfg.driver.as_str(),
-                        active_driver: "epoll",
+                        active_driver,
                         dispatch_policy: "least_loaded",
                         listen_address: resolved.clone(),
                         workers,
                         pin_cores: rt_cfg.pin_cores,
-                        pinned_cores: cpus,
+                        pinned_cores: tpc.pinned_cores.clone(),
                         worker_active_connections: Vec::new(),
                         worker_dispatched_connections: Vec::new(),
                     },
@@ -3162,47 +3204,7 @@ impl ProxyServer {
         // Start admin server
         let admin_task = self.spawn_admin_server(gateway_drain.clone());
 
-        if let Some(ref sh) = self.state.sharding {
-            if sh.config.two_phase_commit {
-                let sh = sh.clone();
-                let user = self
-                    .config
-                    .health
-                    .user
-                    .clone()
-                    .unwrap_or_else(|| "postgres".to_string());
-                let pass = self.config.health.password.clone();
-                let db = self
-                    .config
-                    .health
-                    .database
-                    .clone()
-                    .unwrap_or_else(|| "postgres".to_string());
-                tokio::spawn(async move {
-                    let snap = sh.map.snapshot();
-                    let indices: Vec<usize> = (0..snap.shards.len()).collect();
-                    let cfg_map = sh.shard_backend_configs(
-                        &indices,
-                        &user,
-                        pass.as_deref(),
-                        Some(db.as_str()),
-                        TlsMode::Disable,
-                        default_client_config(),
-                    );
-                    let list: Vec<(String, BackendConfig)> = indices
-                        .into_iter()
-                        .filter_map(|idx| cfg_map.get(&idx).cloned())
-                        .collect();
-                    match sh.two_phase.recover_in_doubt(&list).await {
-                        Ok(0) => {}
-                        Ok(n) => {
-                            tracing::info!(recovered = n, "sharding 2PC startup recovery finished")
-                        }
-                        Err(e) => tracing::debug!("sharding 2PC startup recovery deferred: {e}"),
-                    }
-                });
-            }
-        }
+        self.spawn_two_phase_recovery();
 
         // H-06: per-gateway idle pools for the non-PG-wire gateways, so the
         // HTTP, MCP and GraphQL gateways reuse authenticated backend
@@ -3423,6 +3425,7 @@ impl ProxyServer {
         let mut sigint = Self::interrupt_stream();
         let mut stop = Stop::Abrupt;
 
+        let accept_errors = crate::accept::AcceptErrors::new("PG wire");
         loop {
             tokio::select! {
                 _ = sighup.recv() => {
@@ -3494,9 +3497,7 @@ impl ProxyServer {
                                     }
                                 });
                             }
-                            Err(e) => {
-                                tracing::error!("Accept error: {}", e);
-                            }
+                            Err(e) => accept_errors.settle(&e).await,
                         }
                     }
                 }
@@ -3522,9 +3523,31 @@ impl ProxyServer {
         // under one deadline; a second SIGTERM or SIGINT ends the wait at once.
         // After a handoff the ended clients reconnect to the sibling process.
         if stop != Stop::Abrupt {
-            let timeout = Self::begin_graceful_drain(&self.state, &gateway_drain, stop).await;
+            let handoffs = Self::sessions_to_hand_off(&self.state, stop).await;
+            let timeout = Self::begin_graceful_drain(&self.state, &gateway_drain, stop);
+            let workers = tpc_runtime.as_ref().map(|tpc| &*tpc.load_tracker);
+            let drained = async {
+                let (over, drain_over) = tokio::sync::oneshot::channel::<()>();
+                let ((), pushed) = tokio::join!(
+                    async {
+                        Self::drain_connections(&self.state, &gateway_drain, workers, timeout)
+                            .await;
+                        drop(over);
+                    },
+                    self.state.fleet.push_session_handoffs(&handoffs, async {
+                        let _ = drain_over.await;
+                    }),
+                );
+                if !handoffs.is_empty() {
+                    tracing::info!(
+                        sessions = handoffs.len(),
+                        pushed,
+                        "handoff: session bundles pushed to fleet peers"
+                    );
+                }
+            };
             tokio::select! {
-                _ = Self::drain_connections(&self.state, &gateway_drain, timeout) => {}
+                _ = drained => {}
                 _ = sigterm.recv() => tracing::warn!(
                     active = self.state.sessions.len(),
                     gateway_requests = gateway_drain.in_flight(),
@@ -3614,6 +3637,7 @@ impl ProxyServer {
         let state = self.state.clone();
         let admin_state = self.admin_state.clone();
         let config_path = self.config_path.clone();
+        let config_overrides = self.config_overrides.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         tokio::spawn(async move {
@@ -3684,8 +3708,9 @@ impl ProxyServer {
                         let s = s.clone();
                         let a = a.clone();
                         let p = p.clone();
+                        let o = config_overrides.clone();
                         Box::pin(async move {
-                            ProxyServer::reload_config_from(&s, &a, p.as_deref()).await
+                            ProxyServer::reload_config_from(&s, &a, p.as_deref(), &o).await
                         })
                     }
                 }))
@@ -4017,7 +4042,6 @@ impl ProxyServer {
     /// (`ProxyServer::pool_maintenance`). Without the data-path pool
     /// (session pooling) it only waits for the shutdown.
     fn spawn_pool_manager(&self) -> tokio::task::JoinHandle<()> {
-        #[cfg(feature = "pool-modes")]
         let state = self.state.clone();
         // Resolved from [limits] at startup; captured before the move so the
         // reaper cadence is configurable without a recompile.
@@ -4032,6 +4056,9 @@ impl ProxyServer {
                     _ = interval.tick() => {
                         #[cfg(feature = "pool-modes")]
                         Self::pool_maintenance(&state).await;
+                        if let Some(migrate) = state.session_migrate.as_ref() {
+                            migrate.purge_received();
+                        }
                     }
                     _ = shutdown_rx.recv() => break,
                 }
@@ -4133,7 +4160,7 @@ impl ProxyServer {
         }))
     }
 
-    /// Attach an [`crate::oads::OadsRegistry`] supplying Phases A/B/C OADS hooks
+    /// Attach an [`crate::oads::OadsRegistry`] supplying OADS hooks
     /// across PG wire, HTTP `/sql`, MCP, mirror, shadow execution, and upgrades.
     #[cfg(feature = "oads")]
     pub fn with_oads_registry(self, registry: Arc<crate::oads::OadsRegistry>) -> Self {
@@ -4326,6 +4353,34 @@ mod tests;
 mod sighup_sync_tests {
     use super::*;
 
+    /// A command-line flag that wins over the file at startup wins at a
+    /// reload too, and is not reported as a change to the file.
+    #[tokio::test]
+    async fn a_reload_keeps_what_the_command_line_set() {
+        let dir = crate::test_tmp::tempdir();
+        let path = dir.path().join("proxy.toml");
+        let nodes = b"nodes = [{ host = \"127.0.0.1\", role = \"primary\" }]";
+        crate::test_tmp::write_private(&path, nodes).unwrap();
+        let path = path.to_str().unwrap();
+        let flags = |config: &mut ProxyConfig| config.runtime.workers = 3;
+        let server = ProxyServer::new(ProxyConfig::from_file_with(path, flags).unwrap())
+            .unwrap()
+            .with_config_path(Some(path.into()))
+            .with_config_overrides(flags);
+
+        let log = dir.path().join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&log).unwrap())
+            .finish();
+        let logging = tracing::subscriber::set_default(subscriber);
+        server.reload_config().await;
+        drop(logging);
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(log.contains("configuration reloaded"), "{log}");
+        assert!(!log.contains("[runtime]"), "{log}");
+        assert_eq!(server.state.live_config.load().runtime.workers, 3);
+    }
+
     #[tokio::test]
     async fn reload_config_syncs_admin_state_registers_new_node_caps_and_keeps_startup_only_keys() {
         let dir = crate::test_tmp::tempdir();
@@ -4376,6 +4431,20 @@ max_connections = 10
 [journal]
 dir = "/var/lib/heliosproxy/journal-new"
 
+[runtime]
+mode = "thread_per_core"
+
+[observability]
+enabled = true
+headers = { x-api-key = "k" }
+
+[oads]
+spec_version = "9.9"
+
+[fleet]
+session_migrate_enabled = true
+peers = ["http://127.0.0.1:19091"]
+
 [[nodes]]
 host = "127.0.0.1"
 port = 5432
@@ -4422,6 +4491,12 @@ max_connections = 4
             proxy_cfg.journal.dir, "",
             "startup-only [journal] dir preserved"
         );
+        // Read once at startup: the live config goes on saying what runs.
+        assert_eq!(proxy_cfg.runtime, Default::default());
+        assert_eq!(proxy_cfg.observability, Default::default());
+        assert_eq!(proxy_cfg.oads, Default::default());
+        assert!(!proxy_cfg.fleet.session_migrate_enabled);
+        assert_eq!(server.state.fleet.peers(), ["http://127.0.0.1:19091"]);
         assert!(server
             .admin_state
             .node_health
@@ -4455,7 +4530,7 @@ max_connections = 4
                 .transaction_journal
                 .record_committed_sync(tx, "COMMIT");
 
-            let _timeout = ProxyServer::begin_graceful_drain(&server.state, &drain, stop).await;
+            let _timeout = ProxyServer::begin_graceful_drain(&server.state, &drain, stop);
             assert!(server.state.draining.load(Ordering::SeqCst));
             assert!(server.state.metrics.policy.draining.load(Ordering::Relaxed));
 

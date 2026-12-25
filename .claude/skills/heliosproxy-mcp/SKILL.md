@@ -12,8 +12,8 @@ Expose a policy-enforced 13-tool Model Context Protocol server (`query`, `list_t
 ## When to use
 
 - Granting AI coding agents or workflow bots read-only or contract-bounded SQL access without raw database credentials
-- Giving each agent an isolated Postgres `TEMPLATE` database or `~0.45 ms` HeliosDB-Nano branch sandbox
-- Enabling per-principal `memory_*` persistence or sub-microsecond `McpToolCache` tool caching
+- Giving each agent an isolated Postgres `TEMPLATE` database or HeliosDB-Nano branch sandbox
+- Enabling per-principal `memory_*` persistence or caching of tool results (`McpToolCache`)
 
 🔵 Read-only for `tools/list`, `explain_route`, and read-only `[[agent_contracts]]` calls
 🟠 Mutating for `memory_put`, `branch_create`, and `branch_drop`
@@ -95,10 +95,10 @@ curl -s http://127.0.0.1:9092/ \
 
 - **Non-loopback `[mcp]` listen addresses refuse open access:** Configure `auth_token`, `[[mcp.principals]]`, or `use_proxy_auth = true` (or explicit `allow_insecure = true` in lab environments).
 - **Separate `memory_backend_user` required under `strict_config`:** Set `memory_backend_user` to a distinct role from `backend_user` when `memory_enabled = true`.
-- **HeliosDB-Nano parent branch:** Set `[branch] base_branch = "main"` (default) and `route_mode = "nano"` (or let `v3.3.2` auto-detect Nano) so `branch_create` emits unquoted `CREATE DATABASE BRANCH <name> FROM main`.
+- **HeliosDB-Nano parent branch:** Set `[branch] base_branch = "main"` (default) and `route_mode = "nano"` (Nano is also detected automatically) so `branch_create` emits unquoted `CREATE DATABASE BRANCH <name> FROM main`.
 
 ## See also
 
 - `heliosproxy-overview` — pick another domain skill
 - `heliosproxy-connect` — `EXPLAIN (HELIOS)` and `/api/route/explain`
-- Starter: [`examples/builders/ai-agent-mcp-sandbox/`](../../examples/builders/ai-agent-mcp-sandbox/README.md)
+- Starter: [`examples/builders/ai-agent-mcp-sandbox/`](../../../examples/builders/ai-agent-mcp-sandbox/README.md)

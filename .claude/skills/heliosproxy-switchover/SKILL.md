@@ -14,18 +14,23 @@ four daemon subsystems:
    pauses incoming writes (and optionally autocommit reads when
    `hold_reads = true`) up to `max_hold_ms` (default `5000` ms) and
    `max_held_requests` (default `10000`), releasing held sessions with
-   `0..=release_jitter_ms` anti-stampede jitter once the new leader is
-   ready. Also triggered automatically by `POST /api/migration/cutover`
+   `0..=release_jitter_ms` anti-stampede jitter. A hold ends by `release`,
+   when the tracked write leader moves to another node, when what began it
+   is over, or by itself after `max_hold_ms`: the waiting writes then run on
+   the write leader of that moment, even if that is still the old primary.
+   Also triggered automatically by `POST /api/migration/cutover`
    (`hold_ms`), `[auto_promote]`, or `auto_hold_on_leader_loss = true`.
 2. **Authoritative Primary Tracking (`[topology]`)**: `provider = "static"`
    (default) uses configured node roles; `"postgres"` polls
    `SELECT pg_is_in_recovery()` and `"patroni"` polls Patroni's REST API
-   (`GET /cluster` + leader lock check), requiring `--features postgres-topology`.
+   (`GET /cluster` + leader lock check), requiring `--features postgres-topology`;
+   `"heliosdb"` polls `/ready` of the HeliosDB nodes (`heliosdb-topology`).
 3. **Opt-in Single-Proxy Promotion (`[auto_promote]`, `GET /api/promotion`)**:
    off by default (`[ha]` is rejected at startup). When enabled on a
    single proxy with `[topology] provider = "postgres"`, fences the old
-   primary (`fence_command`, when set) and promotes the lowest-lag
-   standby within `max_lag_bytes` via `pg_promote`, `command`, or `http`.
+   primary (`fence_command`, when set) and promotes the best-ranked standby
+   (synchronous ones first, then by `priority`, then by replay LSN) if its
+   lag is within `max_lag_bytes`, via `pg_promote`, `command`, or `http`.
 4. **Transaction Replay (`tr_enabled = true`, `tr_mode`)**: transparently
    reconnects interrupted sessions within `write_timeout_secs`, restores
    session settings and prepared statements, and replays eligible
@@ -40,7 +45,7 @@ four daemon subsystems:
 | Surface | Effect |
 |---|---|
 | `GET /api/switchover` | Inspect hold-gate state, held waiter count, and counters |
-| `POST /api/switchover {"action": "hold"}` | Pause incoming writes (optional `"scope"` for table/database/tenant scoping) up to `max_hold_ms` |
+| `POST /api/switchover {"action": "hold"}` | Pause incoming writes up to `max_hold_ms`. With `[sharding]`, `"scope": {"type": "shard_range", "shard_id": "s2", "start_slot": 0, "end_slot": 4095}` limits it to a slot range; there is no other scope |
 | `POST /api/switchover {"action": "release"}` | Release held requests immediately to the current write leader |
 | `GET /api/promotion` | Inspect `[auto_promote]` state, attempts, and last promotion outcome |
 | `GET /topology` | Observe `currentPrimary` and `lastFailoverAt` |
@@ -76,7 +81,11 @@ max_lag_bytes   = 16777216
 method          = "pg_promote"
 ```
 
-### Recipe 2: Planned zero-error switchover with `/api/switchover`
+### Recipe 2: Planned switchover with `/api/switchover`
+
+Before you start, set `[switchover] max_hold_ms` (read at startup only) and
+`write_timeout_secs` above the time the switchover takes. A request that has
+waited `write_timeout_secs` is answered with SQLSTATE `57P03`.
 
 ```bash
 # 1. Hold incoming writes at the proxy gate
@@ -124,11 +133,13 @@ curl -s http://127.0.0.1:9090/topology | jq '{currentPrimary, nodes: [.nodes[] |
   `[topology]`, `[switchover]`, and (single-proxy only) `[auto_promote]`.
 - **Never enable `[auto_promote]` on multiple proxy instances fronting
   the same cluster** — use Patroni (`[topology] provider = "patroni"`)
-  for multi-proxy deployments.
-- **Bounded hold gate**: `max_hold_ms` guarantees a forgotten manual hold
-  automatically releases rather than stalling writes indefinitely; excess
-  concurrent waiters beyond `max_held_requests` fail fast with SQLSTATE
-  `53400`.
+  for multi-proxy deployments. `[fleet] quorum_promote` does not change
+  this: two proxies can both win a majority in one outage.
+- **Bounded hold gate**: a hold longer than `max_hold_ms` ends by itself,
+  so a forgotten manual hold does not stall writes indefinitely, and a
+  switchover that takes longer lets writes reach the old primary again;
+  excess concurrent waiters beyond `max_held_requests` fail fast with
+  SQLSTATE `53400`.
 - **Synchronous standby reads**: configure `[[nodes]] synchronous = true`
   and `[load_balancer] standby_reads = "sync"` when offloaded reads must
   target synchronous replicas only.
@@ -139,4 +150,4 @@ curl -s http://127.0.0.1:9090/topology | jq '{currentPrimary, nodes: [.nodes[] |
 - `heliosproxy-topology` — `/topology` and `/nodes` inspection
 - `heliosproxy-time-travel` — `POST /api/replay` journal replay
 - `heliosproxy-config` — `proxy.toml` reference
-- Code: [`src/switchover_buffer.rs`](../../src/switchover_buffer.rs), [`src/server/switchover.rs`](../../src/server/switchover.rs), [`src/auto_promote.rs`](../../src/auto_promote.rs), [`src/primary_tracker.rs`](../../src/primary_tracker.rs)
+- Code: [`src/switchover_buffer.rs`](../../../src/switchover_buffer.rs), [`src/server/switchover.rs`](../../../src/server/switchover.rs), [`src/auto_promote.rs`](../../../src/auto_promote.rs), [`src/primary_tracker.rs`](../../../src/primary_tracker.rs)

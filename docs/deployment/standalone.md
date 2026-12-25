@@ -16,20 +16,23 @@ This guide covers installing and running HeliosProxy as a standalone binary on a
 
 Each [GitHub release](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases) carries
 `heliosdb-proxy-{linux,macos}-{x86_64,aarch64}.tar.gz` with a `.sha256` file, built with
-`all-features,postgres-topology`:
+`all-features,postgres-topology,oads,observability`:
 
 ```bash
-curl -LO https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v3.4.0/heliosdb-proxy-linux-x86_64.tar.gz
-curl -LO https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v3.4.0/heliosdb-proxy-linux-x86_64.tar.gz.sha256
+curl -LO https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v3.5.0/heliosdb-proxy-linux-x86_64.tar.gz
+curl -LO https://github.com/HeliosDatabase/HeliosDB-Proxy/releases/download/v3.5.0/heliosdb-proxy-linux-x86_64.tar.gz.sha256
 sha256sum -c heliosdb-proxy-linux-x86_64.tar.gz.sha256
 tar xzf heliosdb-proxy-linux-x86_64.tar.gz
 sudo install -m 0755 heliosdb-proxy-linux-x86_64 /usr/local/bin/heliosdb-proxy
 ```
 
-Or from crates.io (this also installs the `helios-plugin` CLI):
+The Linux binaries need glibc 2.28 or newer; they do not run on musl (Alpine).
+[`scripts/install.sh`](../../scripts/install.sh) does the same steps, the SHA-256 check
+included: `scripts/install.sh --version v3.5.0`. Or install from crates.io (this also
+installs the `helios-plugin` CLI):
 
 ```bash
-cargo install heliosdb-proxy --version 3.4.0 --locked --features "all-features,postgres-topology"
+cargo install heliosdb-proxy --version 3.5.0 --locked --features "all-features,postgres-topology,oads,observability"
 ```
 
 ## Building from Source
@@ -44,13 +47,11 @@ cargo build --release
 
 The binary is written to `target/release/heliosdb-proxy`.
 
-### Production Build (All Features + PostgreSQL Topology)
+### Production Build (All Features + PostgreSQL Topology, OADS & Observability)
 
 ```bash
-cargo build --release --features "all-features,postgres-topology"
+cargo build --release --features "all-features,postgres-topology,oads,observability"
 ```
-
-(`observability` is a reserved no-op; adding it changes nothing.)
 
 ### Lightweight HA Build
 
@@ -144,6 +145,15 @@ enabled = true
 name = "standby-1"
 ```
 
+This example uses transaction pooling with pass-through authentication (the default). The
+proxy then does not hold the users' passwords, so it cannot open another backend connection
+for a user when none of theirs is idle, unless the backend trusts the proxy's address. The
+request waits for one that another session of that user releases, for one `[health]
+check_interval_secs` at most (5 seconds by default), and then the session ends with an error.
+For password logins use `[auth] mode = "scram"` with an `auth_file` (see
+[Authentication](../configuration.md#authentication-auth-and-hba-rules-hba)) or `[pool_mode]
+mode = "session"`.
+
 Set appropriate file permissions:
 
 ```bash
@@ -167,6 +177,7 @@ heliosdb-proxy --config /etc/heliosproxy/config.toml
 heliosdb-proxy \
   --listen 0.0.0.0:6432 \
   --admin 0.0.0.0:9090 \
+  --admin-token "$ADMIN_TOKEN" \
   --primary db-primary:5432 \
   --standby db-standby-1:5432 \
   --standby db-standby-2:5432 \
@@ -188,7 +199,7 @@ heliosdb-proxy --config /etc/heliosproxy/config.toml --json-logs
 ### With Environment Variable Log Control
 
 ```bash
-RUST_LOG=heliosdb_proxy=debug heliosdb-proxy --config /etc/heliosproxy/config.toml
+RUST_LOG=helios=debug heliosdb-proxy --config /etc/heliosproxy/config.toml
 ```
 
 ---
@@ -248,7 +259,7 @@ StandardError=journal
 SyslogIdentifier=heliosproxy
 
 # Environment
-Environment="RUST_LOG=heliosdb_proxy=info"
+Environment="RUST_LOG=info"
 
 [Install]
 WantedBy=multi-user.target
@@ -306,11 +317,11 @@ After starting the proxy, verify it is healthy:
 # Check liveness
 curl http://localhost:9090/health
 
-# Check readiness (backend connectivity)
+# Check readiness (200 once the primary is known and healthy)
 curl http://localhost:9090/health/ready
 
-# View backend node status
-curl http://localhost:9090/nodes | jq .
+# View backend node status (everything but the health paths needs the admin token)
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/nodes | jq .
 
 # Test a PostgreSQL connection through the proxy
 psql -h localhost -p 6432 -U myuser -d mydb -c "SELECT 1"
@@ -326,7 +337,7 @@ To upgrade HeliosProxy to a new version:
 # 1. Build the new version
 cd HeliosDB-Proxy
 git pull
-cargo build --release --features "all-features,postgres-topology"
+cargo build --release --features "all-features,postgres-topology,oads,observability"
 
 # 2. Stop the service
 sudo systemctl stop heliosproxy
@@ -338,18 +349,21 @@ sudo install -m 0755 target/release/heliosdb-proxy /usr/local/bin/heliosdb-proxy
 sudo systemctl start heliosproxy
 
 # 5. Verify
-curl http://localhost:9090/version
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/version
 curl http://localhost:9090/health/ready
 ```
 
 `systemctl stop` sends SIGTERM: the proxy stops accepting, `/health/ready` answers 503,
 and each session is ended with FATAL `57P01` once nothing of it is in flight (idle
 sessions at once), so clients reconnect without losing a statement; the drain lasts at
-most `shutdown_drain_timeout_secs`. Clients cannot connect between stop and start. For a
-zero-downtime upgrade, start the new binary on the same addresses first and send
-`SIGUSR2` to the old process, which drains the same way while the new one accepts (see
-[Signals](../configuration.md#signals)); or run several instances behind a TCP load
-balancer and restart them one at a time.
+most `shutdown_drain_timeout_secs`. Clients cannot connect between stop and start.
+
+To upgrade without refused connections, start the new binary on the same addresses first and
+send `SIGUSR2` to the old process. The new process takes every new connection, and the old one
+drains as above: nothing in flight is cut, but each session is ended and its client has to
+connect again (see [Signals](../configuration.md#signals)). A connection attempt at the moment the
+old process closes its listener can be reset and has to be retried. Or run several instances behind a
+TCP load balancer and restart them one at a time.
 
 ---
 

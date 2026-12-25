@@ -180,6 +180,7 @@ async fn until_ready(s: &mut tokio::net::TcpStream) -> Vec<(u8, String)> {
                 .map(|c| String::from_utf8_lossy(c).into_owned())
                 .unwrap_or_default(),
             b'Z' => (body[0] as char).to_string(),
+            b'C' => String::from_utf8_lossy(&body[..body.len() - 1]).into_owned(),
             _ => String::new(),
         };
         let done = header[0] == b'Z';
@@ -190,13 +191,11 @@ async fn until_ready(s: &mut tokio::net::TcpStream) -> Vec<(u8, String)> {
     }
 }
 
-/// A transaction end that the aborted-transaction emulation (after a failover
-/// that could not continue the transaction) lets through, but an open circuit
-/// refuses, is answered with the failed-transaction status 'E': the client is
-/// still in its failed transaction, so the emulation must go on and refuse a
-/// later statement with 25P02 rather than autocommit it on the new backend.
+/// After a failover that could not continue the transaction, statements are
+/// refused with 25P02 and the transaction's end is answered by the proxy,
+/// also while the node's circuit is open: there is nothing to end on a backend.
 #[tokio::test]
-async fn a_refused_transaction_end_keeps_the_aborted_transaction_emulation() {
+async fn the_end_of_a_lost_transaction_needs_no_backend() {
     use tokio::io::AsyncWriteExt;
 
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -232,42 +231,65 @@ async fn a_refused_transaction_end_keeps_the_aborted_transaction_emulation() {
     assert_eq!(frames[0].0, b'E', "{frames:?}");
     assert_eq!(status(&frames), "E");
 
-    // An extended ROLLBACK the open circuit refuses: 08006, still 'E'.
+    c.write_all(&query("SELECT 'after'")).await.unwrap();
+    assert_eq!(
+        until_ready(&mut c).await,
+        vec![(b'E', "25P02".to_string()), (b'Z', "E".to_string())]
+    );
+
+    // An error that answers a Flush ends its cycle: what follows, a COMMIT
+    // too, is skipped up to the Sync, and the client gets one error.
+    let unnamed = |sql: &str| {
+        [
+            wire(b'P', format!("\0{sql}\0\0\0").as_bytes()),
+            wire(b'B', &[0, 0, 0, 0, 0, 0, 0, 0]),
+            wire(b'E', &[0, 0, 0, 0, 0]),
+        ]
+        .concat()
+    };
+    let cycle = [
+        unnamed("SELECT 'flushed'"),
+        wire(b'H', &[]),
+        unnamed("SELECT 'skipped'"),
+        wire(b'H', &[]),
+        unnamed("COMMIT"),
+        wire(b'S', &[]),
+    ]
+    .concat();
+    c.write_all(&cycle).await.unwrap();
+    assert_eq!(
+        until_ready(&mut c).await,
+        vec![(b'E', "25P02".to_string()), (b'Z', "E".to_string())]
+    );
+
     let breaker = state
         .circuit_breaker
         .as_ref()
         .unwrap()
         .get_breaker(&backend);
     breaker.force_open(None);
-    let rollback = [
-        wire(b'P', b"\0ROLLBACK\0\0\0"),
+    // As from PostgreSQL, a COMMIT of a failed transaction is a ROLLBACK.
+    let commit = [
+        wire(b'P', b"\0COMMIT\0\0\0"),
         wire(b'B', &[0, 0, 0, 0, 0, 0, 0, 0]),
         wire(b'E', &[0, 0, 0, 0, 0]),
         wire(b'S', &[]),
     ]
     .concat();
-    c.write_all(&rollback).await.unwrap();
+    c.write_all(&commit).await.unwrap();
+    let ended = until_ready(&mut c).await;
+    let tags: Vec<u8> = ended.iter().map(|(tag, _)| *tag).collect();
+    assert_eq!(ended[2].1, "ROLLBACK");
     assert_eq!(
-        until_ready(&mut c).await,
-        vec![(b'E', "08006".to_string()), (b'Z', "E".to_string())]
+        (tags.as_slice(), status(&ended).as_str()),
+        (&b"12CZ"[..], "I")
     );
     breaker.force_close(None);
-
-    // The client was told it is still in its failed transaction: a statement
-    // is refused as PostgreSQL would, never run in autocommit.
-    c.write_all(&query("SELECT 'after'")).await.unwrap();
-    assert_eq!(
-        until_ready(&mut c).await,
-        vec![(b'E', "25P02".to_string()), (b'Z', "E".to_string())]
-    );
-    // Its transaction end still goes through.
-    c.write_all(&query("ROLLBACK")).await.unwrap();
-    assert_eq!(status(&until_ready(&mut c).await), "I");
     c.write_all(&query("SELECT 'next'")).await.unwrap();
     assert_eq!(status(&until_ready(&mut c).await), "I");
     let seen: Vec<String> = log.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
     assert!(!seen.iter().any(|s| s == "SELECT 'after'"), "{seen:?}");
-    assert!(!seen.iter().any(|s| s == "ROLLBACK"), "{seen:?}");
+    assert!(!seen.iter().any(|s| s == "COMMIT"), "{seen:?}");
     assert!(seen.iter().any(|s| s == "SELECT 'next'"), "{seen:?}");
     drop(c);
     tokio::time::timeout(Duration::from_secs(5), task)

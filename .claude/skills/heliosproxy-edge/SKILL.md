@@ -120,5 +120,5 @@ curl -s -X POST https://home-proxy.internal:9090/api/edge/invalidate \
 ## See also
 
 - `heliosproxy-config` — `[edge]` and `[cache]` configuration
-- Demo: [`demos/v0.4.0/02-edge-proxy/`](../../demos/v0.4.0/02-edge-proxy/)
-- Code: [`src/edge/mod.rs`](../../src/edge/mod.rs), [`src/edge/cache.rs`](../../src/edge/cache.rs), [`src/edge/registry.rs`](../../src/edge/registry.rs), [`src/admin.rs`](../../src/admin.rs)
+- Demo: [`demos/v0.4.0/02-edge-proxy/`](../../../demos/v0.4.0/02-edge-proxy/)
+- Code: [`src/edge/mod.rs`](../../../src/edge/mod.rs), [`src/edge/cache.rs`](../../../src/edge/cache.rs), [`src/edge/registry.rs`](../../../src/edge/registry.rs), [`src/admin.rs`](../../../src/admin.rs)

@@ -35,7 +35,7 @@ enabled.
 | `POST /api/schema_routing/analyze` | Classify `{"sql": "..."}` and preview its workload / target |
 | `POST /api/schema_routing/refresh` | Trigger an immediate background catalog discovery pass |
 | `GET /api/sharding/{status,skew,advisor}` | Inspect shard map, 16,384-slot skew histogram, and shard-key recommendations |
-| `POST /api/sharding/{map,what_if}` | Push shard map updates / drive S4 slot-range handovers, or simulate candidate layouts |
+| `POST /api/sharding/{map,what_if}` | Push shard map updates / drive slot-range handovers, or simulate candidate layouts |
 | `GET /api/fleet/status`, `GET /api/promotion/{candidates,history}` | Inspect fleet peers, quorum terms, promotion candidates, and failover history |
 
 ## Recipes
@@ -97,7 +97,7 @@ Passwords, tokens, TLS private keys, and HMAC secrets are redacted. Check
 
 ## Pitfalls
 
-- **`currentPrimary: null` under `[topology] provider = "postgres"` or `"patroni"`**
+- **`currentPrimary: null` under `[topology] provider = "postgres"`, `"patroni"` or `"heliosdb"`**
   means no node currently holds a valid primary observation within
   `lease_timeout_secs` — the proxy fails closed rather than guessing a
   stale primary. See `heliosproxy-switchover`.
@@ -111,4 +111,4 @@ Passwords, tokens, TLS private keys, and HMAC secrets are redacted. Check
 - `heliosproxy-health` — `/health*`, `/metrics/prometheus`, `/api/stats`
 - `heliosproxy-chaos` — controlled fault injection
 - `heliosproxy-switchover` — switchover hold gate and failover behavior
-- Code: [`src/admin.rs`](../../src/admin.rs), [`src/schema_routing/`](../../src/schema_routing/), [`src/primary_tracker.rs`](../../src/primary_tracker.rs)
+- Code: [`src/admin.rs`](../../../src/admin.rs), [`src/schema_routing/`](../../../src/schema_routing/), [`src/primary_tracker.rs`](../../../src/primary_tracker.rs)

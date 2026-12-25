@@ -2,8 +2,9 @@
 //!
 //! - Constant-time HMAC-SHA256 peer authentication (`X-Helios-Fleet-Timestamp`,
 //!   `X-Helios-Fleet-Signature`) with a bounded ±60s replay window.
-//! - Majority-quorum promotion claim voting (`/api/fleet/promote_claim`) so at
-//!   most one proxy in a fleet promotes during an outage or partition.
+//! - Majority-quorum promotion claim voting (`/api/fleet/promote_claim`): a
+//!   proxy cut off from the majority does not promote. A vote is no fence: it
+//!   does not outlast the claim, so it does not replace `fence_command`.
 //! - Asynchronous invalidation fan-out (`/api/fleet/invalidate`) for query cache
 //!   tables/flushes, EdgeCache, and plugin reloads.
 //! - Fleet status inspection (`/api/fleet/status`) carrying canonical config SHA-256.
@@ -14,7 +15,7 @@ use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -147,14 +148,21 @@ impl FleetCoordinator {
         *self.health_probe.write() = Some(health_probe);
     }
 
-    /// Attach the opt-in warm session migrator (`[fleet] session_migrate_enabled = true`).
+    /// Attach the record of sessions to hand over (`[fleet] session_migrate_enabled = true`).
     pub fn attach_session_migrate(&self, migrate: Arc<crate::session_migrate::SessionMigrate>) {
         *self.session_migrate.write() = Some(migrate);
     }
 
-    /// Attached warm session migrator, if enabled.
+    /// The attached record of sessions, if enabled.
     pub fn session_migrate(&self) -> Option<Arc<crate::session_migrate::SessionMigrate>> {
         self.session_migrate.read().clone()
+    }
+
+    /// The session migrator while `[fleet] enabled` is on: a reload that
+    /// switches it off ends the exchange of sessions as well.
+    fn active_session_migrate(&self) -> Option<Arc<crate::session_migrate::SessionMigrate>> {
+        let enabled = self.config.read().fleet.enabled;
+        self.session_migrate().filter(|_| enabled)
     }
 
     /// Verify and accept an incoming peer session handoff bundle (`POST /api/fleet/session_handoff`).
@@ -162,7 +170,7 @@ impl FleetCoordinator {
         &self,
         bundle: &crate::session_migrate::SessionHandoffBundle,
     ) -> crate::Result<(uuid::Uuid, u64)> {
-        let Some(migrate) = self.session_migrate() else {
+        let Some(migrate) = self.active_session_migrate() else {
             return Err(crate::ProxyError::SessionMigration(
                 "fleet session migration is not enabled on this proxy".to_string(),
             ));
@@ -173,16 +181,19 @@ impl FleetCoordinator {
         };
         let (state, min_lsn) = bundle.open(secret.as_deref(), max_age_secs)?;
         let session_id = state.session_id;
-        migrate.import_session(state).await?;
+        migrate
+            .import_session(state, Duration::from_secs(max_age_secs))
+            .await?;
         Ok((session_id, min_lsn))
     }
 
-    /// Push a signed warm session handoff bundle to `peer_url` (`POST /api/fleet/session_handoff`).
-    pub async fn push_session_handoff(
+    /// Push a signed session record to `peer_url` (`POST /api/fleet/session_handoff`).
+    /// `Err` says why the peer did not take it.
+    async fn push_session_handoff(
         &self,
         peer_url: &str,
         bundle: &crate::session_migrate::SessionHandoffBundle,
-    ) -> bool {
+    ) -> Result<(), String> {
         let body = serde_json::to_vec(bundle).unwrap_or_default();
         let secret = self.secret();
         let url = format!(
@@ -200,33 +211,68 @@ impl FleetCoordinator {
                 .header(FLEET_TIMESTAMP_HEADER, ts)
                 .header(FLEET_SIGNATURE_HEADER, sig);
         }
-        matches!(
-            tokio::time::timeout(self.fanout_timeout, builder.send()).await,
-            Ok(Ok(r)) if r.status().is_success()
-        )
+        match tokio::time::timeout(self.fanout_timeout, builder.send()).await {
+            Ok(Ok(r)) if r.status().is_success() => Ok(()),
+            Ok(Ok(r)) => Err(format!("refused with HTTP {}", r.status().as_u16())),
+            Ok(Err(e)) => Err(format!("not reached: {e}")),
+            Err(_) => Err("no answer in time".to_string()),
+        }
     }
 
-    /// Best-effort fan-out of all locally tracked warm sessions to configured
-    /// `fleet.peers` during a `SIGUSR2` handoff drain.
-    pub async fn fanout_session_handoffs(&self, min_lsn: u64) -> usize {
-        let Some(migrate) = self.session_migrate() else {
-            return 0;
-        };
-        let peers = self.peers();
-        if peers.is_empty() {
+    /// The records of this proxy's sessions as signed bundles, for
+    /// [`Self::push_session_handoffs`]. Empty when session handoff is off or
+    /// there is no peer to push to.
+    pub async fn session_handoffs(
+        &self,
+        min_lsn: u64,
+    ) -> Vec<crate::session_migrate::SessionHandoffBundle> {
+        match self.active_session_migrate() {
+            Some(migrate) if !self.peers.read().is_empty() => {
+                let secret = self.secret();
+                migrate.export_all_bundles(min_lsn, secret.as_deref()).await
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Best-effort push of `bundles` to every configured `fleet.peers` entry,
+    /// all peers at once. A peer that does not answer, or refuses one, is
+    /// given up at that bundle. Once `exiting` has resolved, one more `[fleet]
+    /// fanout_timeout_ms` is left. Returns how many were accepted.
+    pub async fn push_session_handoffs(
+        &self,
+        bundles: &[crate::session_migrate::SessionHandoffBundle],
+        exiting: impl std::future::Future<Output = ()>,
+    ) -> usize {
+        if bundles.is_empty() {
             return 0;
         }
-        let secret = self.secret();
-        let bundles = migrate.export_all_bundles(min_lsn, secret.as_deref()).await;
-        let mut pushed = 0usize;
-        for bundle in &bundles {
-            for peer in &peers {
-                if self.push_session_handoff(peer, bundle).await {
-                    pushed += 1;
+        let pushed = AtomicUsize::new(0);
+        let peers = self.peers();
+        let pushes = peers.iter().map(|peer| {
+            let pushed = &pushed;
+            async move {
+                for bundle in bundles {
+                    if let Err(reason) = self.push_session_handoff(peer, bundle).await {
+                        tracing::warn!(peer = %peer, reason, "session handoff: peer given up");
+                        break;
+                    }
+                    pushed.fetch_add(1, Ordering::Relaxed);
                 }
             }
+        });
+        let all = crate::sharding::write_coord::join_all_futures(pushes.collect());
+        let out_of_time = async {
+            exiting.await;
+            tokio::time::sleep(self.fanout_timeout).await;
+        };
+        tokio::select! {
+            _ = all => {}
+            () = out_of_time => {
+                tracing::warn!("session handoff: not every session was pushed in time");
+            }
         }
-        pushed
+        pushed.into_inner()
     }
 
     /// Refresh live config / peers / secret after an admin reload.
@@ -601,7 +647,8 @@ mod tests {
         cfg.fleet.secret = Some("handoff-secret".into());
         cfg.fleet.session_migrate_enabled = true;
         cfg.fleet.session_migrate_token_ttl_secs = 300;
-        let coord = FleetCoordinator::new(Arc::new(cfg));
+        cfg.fleet.peers = vec!["http://127.0.0.1:9".into()];
+        let coord = FleetCoordinator::new(Arc::new(cfg.clone()));
         let migrator = Arc::new(crate::session_migrate::SessionMigrate::new());
         coord.attach_session_migrate(migrator.clone());
 
@@ -617,7 +664,7 @@ mod tests {
         let (accepted_id, min_lsn) = coord.accept_session_handoff(&bundle).await.unwrap();
         assert_eq!(accepted_id, sid);
         assert_eq!(min_lsn, 0x99);
-        assert!(migrator.get_session(&sid).await.is_some());
+        assert!(migrator.received_session(&sid).await.is_some());
         assert_eq!(coord.status(false).session_migrate_sessions, 1);
 
         // Wrong signature must fail closed.
@@ -632,5 +679,104 @@ mod tests {
             Some("wrong"),
         );
         assert!(coord.accept_session_handoff(&bad).await.is_err());
+
+        // A reload that switches the fleet off ends the exchange.
+        coord.accept_session_handoff(&bundle).await.unwrap();
+        cfg.fleet.enabled = false;
+        coord.update_config(Arc::new(cfg));
+        assert!(coord.accept_session_handoff(&bundle).await.is_err());
+        assert!(coord.session_handoffs(1).await.is_empty());
+    }
+
+    /// Pushing sessions runs beside a drain that is bounded in time: peers
+    /// are served at the same time, one that does not answer or refuses costs
+    /// a single request however many sessions there are, and the push ends
+    /// soon after the drain.
+    #[tokio::test]
+    async fn pushing_sessions_gives_up_on_a_silent_peer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
+        let (silent, answering, refusing) = (
+            bind().await.unwrap(),
+            bind().await.unwrap(),
+            bind().await.unwrap(),
+        );
+        let mut cfg = ProxyConfig::default();
+        cfg.fleet.enabled = true;
+        cfg.fleet.session_migrate_enabled = true;
+        cfg.fleet.fanout_timeout_ms = 2000;
+        cfg.fleet.peers = [&silent, &answering, &refusing]
+            .map(|l| format!("http://{}", l.local_addr().unwrap()))
+            .to_vec();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            // Accepts connections and never answers.
+            let mut held = Vec::new();
+            while let Ok((peer, _)) = silent.accept().await {
+                count.fetch_add(1, Ordering::Relaxed);
+                held.push(peer);
+            }
+        });
+        let refused = Arc::new(AtomicUsize::new(0));
+        for (listener, status, count) in [
+            (answering, "200 OK", Arc::default()),
+            (refusing, "400 Bad Request", refused.clone()),
+        ] {
+            tokio::spawn(async move {
+                while let Ok((mut peer, _)) = listener.accept().await {
+                    let count = Arc::clone(&count);
+                    tokio::spawn(async move {
+                        let mut request = [0u8; 4096];
+                        while matches!(peer.read(&mut request).await, Ok(n) if n > 0) {
+                            count.fetch_add(1, Ordering::Relaxed);
+                            let reply = format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = peer.write_all(reply.as_bytes()).await;
+                            let _ = peer.shutdown().await;
+                        }
+                    });
+                }
+            });
+        }
+
+        let coord = FleetCoordinator::new(Arc::new(cfg));
+        assert!(
+            coord.session_handoffs(1).await.is_empty(),
+            "nothing attached"
+        );
+        let migrator = Arc::new(crate::session_migrate::SessionMigrate::new());
+        coord.attach_session_migrate(migrator.clone());
+        for _ in 0..20 {
+            migrator
+                .register_session(crate::session_migrate::SessionState::new(
+                    uuid::Uuid::new_v4(),
+                    "alice".into(),
+                    "appdb".into(),
+                    crate::NodeId::new(),
+                ))
+                .await
+                .unwrap();
+        }
+        let bundles = coord.session_handoffs(1).await;
+        assert_eq!(bundles.len(), 20);
+        let pushed = coord
+            .push_session_handoffs(&bundles, std::future::pending())
+            .await;
+        assert_eq!(pushed, 20, "all of them to the peer that answers");
+        assert_eq!(refused.load(Ordering::Relaxed), 1, "one refusal is enough");
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            1,
+            "the silent peer is asked once, not once per session"
+        );
+
+        // The drain is over: it stops with what it has.
+        let many = vec![bundles[0].clone(); 100_000];
+        let started = std::time::Instant::now();
+        let pushed = coord.push_session_handoffs(&many, async {}).await;
+        assert!(pushed < many.len());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

@@ -14,7 +14,7 @@ Scale write and read throughput horizontally across unmodified PostgreSQL `14–
 - Designing or validating a `[sharding]` topology (`hdb_slot_v1`, `pg_hash`, `list`, `range`, `schema`, `tenant`)
 - Bootstrapping configs or auto-discovering keys with `heliosdb-proxy shard`
 - Coordinating multi-shard writes (`two_phase_commit_mode = "auto"`), `SHARD REFERENCE` fan-out, and per-shard standby read offload (`[load_balancer] read_write_split = true`)
-- Executing `S4` slot handover holds around database-driven slot moves
+- Executing slot handover holds around database-driven slot moves
 
 🔵 Read-only for `explain`, `discover`, `what-if`, `GET /api/sharding/*`, and `EXPLAIN SHARD`
 🟠 Mutating for `shard apply`, `POST /api/sharding/map`, and handover calls
@@ -113,11 +113,13 @@ EXPLAIN SHARD SELECT * FROM orders WHERE tenant_id = 'acme';
 ## Pitfalls
 
 - **`0A000` on `two_phase_commit_mode = "on"` with HeliosDB-Nano:** Keep `two_phase_commit_mode = "auto"` so Nano negotiates atomic-per-shard `auto_1pc_nano`; strict PostgreSQL 2PC (`"on"`) also requires `two_phase_journal_dir` under `check --strict`.
+- **PostgreSQL shards with two-phase commit:** Set `two_phase_journal_dir`, one directory per proxy (without it nobody finishes a transaction that a crash interrupts), and `max_prepared_transactions` above 0 on every shard.
+- **Wrong shard or wrong result without an error:** Conditions with `OR`, several statements in one query and some aggregates over all shards. See [Limits](../../../docs/sharding.md#limits).
 - **Columnless `INSERT INTO t VALUES (...)` / `COPY`:** Specify `columns = [...]` on `[[sharding.tables]]` when schemas lack `CREATE TABLE` DDL capture or shard-0 `LIMIT 0` probing cannot discover column order.
-- **Explicit key family (`family`):** Defaults to `"auto"` (`v3.3.2+`), handling integer literals cleanly alongside text keys on `hdb_slot_v1`/`pg_hash`.
+- **Explicit key family (`family`):** Defaults to `"auto"` (since 3.3.2), handling integer literals cleanly alongside text keys on `hdb_slot_v1`/`pg_hash`.
 
 ## See also
 
 - `heliosproxy-overview` — pick another domain skill
 - `heliosproxy-rls-pooling` — `SET ROLE` and tenant GUC multiplexing
-- Reference: [`docs/sharding.md`](../../docs/sharding.md)
+- Reference: [`docs/sharding.md`](../../../docs/sharding.md)

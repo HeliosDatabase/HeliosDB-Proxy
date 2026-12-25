@@ -1,4 +1,4 @@
-//! Thread-per-core `epoll` worker runtime, least-loaded socket dispatch, and
+//! Thread-per-core worker runtime, least-loaded socket dispatch, and
 //! thread-local batched data-plane metric accumulators.
 
 use std::cell::Cell;
@@ -145,7 +145,7 @@ fn flush_batch(m: &LocalMetricsBatch, metrics: &ServerMetrics, q: u64) {
     }
 }
 
-/// Coordinator lifecycle broadcast to shared-nothing `thread_per_core` workers.
+/// Coordinator lifecycle broadcast to the `thread_per_core` workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WorkerPhase {
     Running,
@@ -175,25 +175,35 @@ pub(super) struct TpcDispatcher {
 }
 
 impl TpcDispatcher {
-    fn dispatch(&self, stream: std::net::TcpStream, addr: SocketAddr) -> bool {
+    /// Send an accepted socket to the least loaded worker. A worker whose
+    /// event loop has ended takes none: it is retired, and the next one is
+    /// tried, so that the socket is not dropped with it.
+    fn dispatch(&self, stream: std::net::TcpStream, addr: SocketAddr) {
         let _ = stream.set_nonblocking(true);
         let _ = stream.set_nodelay(true);
-        let worker_id = self.load_tracker.reserve_least_loaded();
-        if self.senders[worker_id]
-            .send(AcceptedConn { stream, addr })
-            .is_err()
-        {
-            self.load_tracker.release(worker_id);
-            tracing::warn!(worker_id, client = %addr, "TPC worker channel closed before dispatch");
-            return false;
+        let mut conn = AcceptedConn { stream, addr };
+        while let Some(worker_id) = self.load_tracker.reserve_least_loaded() {
+            match self.senders[worker_id].send(conn) {
+                Ok(()) => return,
+                Err(mpsc::error::SendError(back)) => {
+                    self.load_tracker.release(worker_id);
+                    self.load_tracker.retire(worker_id);
+                    tracing::error!(
+                        worker_id,
+                        "a worker has stopped; new connections go to the other workers"
+                    );
+                    conn = back;
+                }
+            }
         }
-        true
+        tracing::error!(client = %addr, "no worker is running; closing the connection");
     }
 }
 
 pub(super) struct TpcAcceptor {
     listener: Option<tokio::net::TcpListener>,
     dispatcher: Arc<TpcDispatcher>,
+    accept_errors: crate::accept::AcceptErrors,
 }
 
 impl TpcAcceptor {
@@ -203,6 +213,7 @@ impl TpcAcceptor {
         Ok(Self {
             listener: Some(listener),
             dispatcher,
+            accept_errors: crate::accept::AcceptErrors::new("PG wire"),
         })
     }
 
@@ -224,9 +235,7 @@ impl TpcAcceptor {
                     tracing::error!(error = %e, "TcpStream::into_std failed");
                 }
             },
-            Err(e) => {
-                tracing::error!(error = %e, "Accept error");
-            }
+            Err(e) => self.accept_errors.settle(&e).await,
         }
     }
 
@@ -239,24 +248,32 @@ impl TpcAcceptor {
 pub(super) struct TpcRuntime {
     pub(super) acceptor: TpcAcceptor,
     pub(super) load_tracker: Arc<WorkerLoadTracker>,
+    /// The CPU of each worker that is pinned to one, in worker order.
+    pub(super) pinned_cores: Vec<usize>,
     phase_tx: watch::Sender<WorkerPhase>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl TpcRuntime {
-    /// Spawn `workers` pinned single-threaded `LocalSet` workers backed by a
-    /// single `SO_REUSEPORT` listener and least-loaded dispatch.
+    /// Start `workers` single-threaded workers behind one `SO_REUSEPORT`
+    /// listener, each pinned to its CPU of `cpus` (none: not pinned). Returns
+    /// once every worker's event loop is there; an error when one is not.
     pub(super) fn spawn(
         std_listener: std::net::TcpListener,
         workers: usize,
         cpus: &[usize],
-        rt_cfg: RuntimeConfig,
+        rt_cfg: &RuntimeConfig,
         state: Arc<ServerState>,
         shutdown_tx: broadcast::Sender<()>,
     ) -> Result<Self> {
         let num_workers = workers.max(1);
+        #[cfg(feature = "pool-modes")]
+        if let Some(pool) = state.backend_pool.as_ref() {
+            pool.shard_by_worker(num_workers);
+        }
         let load_tracker = WorkerLoadTracker::new(num_workers);
         let (phase_tx, phase_rx) = watch::channel(WorkerPhase::Running);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let mut senders = Vec::with_capacity(num_workers);
         let mut handles = Vec::with_capacity(num_workers);
 
@@ -264,36 +281,64 @@ impl TpcRuntime {
             let (tx, rx) = mpsc::unbounded_channel();
             senders.push(tx);
 
-            let cpu_opt = cpus.get(worker_id).copied();
-            let rt_cfg = rt_cfg.clone();
-            let state = Arc::clone(&state);
-            let shutdown_tx = shutdown_tx.clone();
-            let phase_rx = phase_rx.clone();
-            let load_tracker = Arc::clone(&load_tracker);
+            let cpu = cpus.get(worker_id).copied();
+            let ready_tx = ready_tx.clone();
+            let worker = Worker {
+                id: worker_id,
+                rx,
+                load_tracker: Arc::clone(&load_tracker),
+                flush_interval: Duration::from_millis(rt_cfg.metrics_flush_interval_ms),
+                state: Arc::clone(&state),
+                shutdown_tx: shutdown_tx.clone(),
+                phase_rx: phase_rx.clone(),
+            };
 
             let handle = std::thread::Builder::new()
                 .name(format!("helios-w{worker_id}"))
                 .spawn(move || {
-                    if let Some(cpu) = cpu_opt {
-                        if let Err(e) = crate::runtime::pin_current_thread(cpu) {
-                            tracing::warn!(worker_id, cpu, error = %e, "sched_setaffinity failed");
-                        }
-                    }
+                    let (rt, pinned) = match start_worker(cpu) {
+                        Ok((rt, pinned)) => (Some(rt), Ok(pinned)),
+                        Err(e) => (None, Err(e)),
+                    };
+                    let _ = ready_tx.send((worker_id, pinned));
+                    drop(ready_tx);
+                    let Some(rt) = rt else { return };
                     let _ctx_guard = crate::runtime::enter_worker_context(worker_id, num_workers);
-                    run_epoll_worker(
-                        worker_id,
-                        rx,
-                        load_tracker,
-                        rt_cfg,
-                        state,
-                        shutdown_tx,
-                        phase_rx,
-                    );
+                    worker.run(rt);
                 })
                 .map_err(|e| {
                     ProxyError::Internal(format!("failed spawning worker thread {worker_id}: {e}"))
                 })?;
             handles.push(handle);
+        }
+        drop(ready_tx);
+
+        // An early return drops `senders`, which ends the workers that did
+        // start.
+        let mut pinned: Vec<(usize, usize)> = Vec::new();
+        for _ in 0..num_workers {
+            match ready_rx.recv() {
+                Ok((worker_id, Ok(cpu))) => pinned.extend(cpu.map(|cpu| (worker_id, cpu))),
+                Ok((worker_id, Err(e))) => {
+                    return Err(ProxyError::Internal(format!(
+                        "worker {worker_id} could not start its event loop: {e}"
+                    )))
+                }
+                Err(_) => {
+                    return Err(ProxyError::Internal(
+                        "a worker ended before its event loop started".to_string(),
+                    ))
+                }
+            }
+        }
+        pinned.sort_unstable();
+        let pinned_cores: Vec<usize> = pinned.into_iter().map(|(_, cpu)| cpu).collect();
+        if !cpus.is_empty() && pinned_cores.len() < num_workers {
+            tracing::warn!(
+                pinned = pinned_cores.len(),
+                workers = num_workers,
+                "[runtime] pin_cores: not every worker could be pinned to a CPU (unsupported platform, or sched_setaffinity refused)"
+            );
         }
 
         let dispatcher = Arc::new(TpcDispatcher {
@@ -305,6 +350,7 @@ impl TpcRuntime {
         Ok(Self {
             acceptor,
             load_tracker,
+            pinned_cores,
             phase_tx,
             handles,
         })
@@ -383,31 +429,60 @@ fn drain_queued(
     }
 }
 
-fn run_epoll_worker(
-    worker_id: usize,
-    mut rx: mpsc::UnboundedReceiver<AcceptedConn>,
+/// Pin the current thread to `cpu` and build its event loop. Returns the loop
+/// and the CPU the thread is pinned to (`None`: none asked for, or refused,
+/// which only costs locality).
+fn start_worker(cpu: Option<usize>) -> std::io::Result<(tokio::runtime::Runtime, Option<usize>)> {
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    builder.enable_all();
+    let affinity = cpu.and_then(|_| crate::runtime::CpuAffinity::current());
+    let pinned = cpu.filter(|&cpu| match crate::runtime::pin_current_thread(cpu) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::debug!(cpu, error = %e, "worker not pinned");
+            false
+        }
+    });
+    if let Some(affinity) = affinity {
+        // The loop's blocking threads (file reads, compression) would inherit
+        // the worker's one CPU and compete with it there.
+        builder.on_thread_start(move || affinity.restore());
+    }
+    Ok((builder.build()?, pinned))
+}
+
+/// What one worker thread serves its connections with.
+struct Worker {
+    id: usize,
+    rx: mpsc::UnboundedReceiver<AcceptedConn>,
     load_tracker: Arc<WorkerLoadTracker>,
-    rt_cfg: RuntimeConfig,
+    flush_interval: Duration,
     state: Arc<ServerState>,
     shutdown_tx: broadcast::Sender<()>,
-    mut phase_rx: watch::Receiver<WorkerPhase>,
-) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            tracing::error!(worker_id, error = %e, "failed to build current_thread epoll runtime");
-            return;
-        }
-    };
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async move {
-        let mut flush_iv =
-            tokio::time::interval(Duration::from_millis(rt_cfg.metrics_flush_interval_ms));
+    phase_rx: watch::Receiver<WorkerPhase>,
+}
+
+impl Worker {
+    /// Serve the connections dispatched to this worker until the server exits.
+    fn run(self, rt: tokio::runtime::Runtime) {
+        tokio::task::LocalSet::new().block_on(&rt, self.serve());
+        // A name lookup still running on a blocking thread cannot be stopped,
+        // and nothing waits for its answer any more: neither does the exit.
+        rt.shutdown_background();
+    }
+
+    async fn serve(self) {
+        let Worker {
+            id: worker_id,
+            mut rx,
+            load_tracker,
+            flush_interval,
+            state,
+            shutdown_tx,
+            mut phase_rx,
+        } = self;
+        let mut flush_iv = tokio::time::interval(flush_interval);
         flush_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut ticks = 0u64;
 
         loop {
             tokio::select! {
@@ -450,39 +525,72 @@ fn run_epoll_worker(
                         None => break,
                     }
                 }
-                _ = flush_iv.tick() => {
-                    ticks = ticks.wrapping_add(1);
-                    reap_and_flush_worker(&state, ticks);
-                }
+                _ = flush_iv.tick() => flush_to(&state.metrics),
             }
         }
 
-        drain_worker_exit(&state);
-    });
-}
-
-fn reap_and_flush_worker(state: &ServerState, tick_count: u64) {
-    flush_to(&state.metrics);
-    #[cfg(feature = "pool-modes")]
-    if tick_count % 50 == 0 {
+        flush_to(&state.metrics);
+        #[cfg(feature = "pool-modes")]
         if let Some(pool) = state.backend_pool.as_ref() {
-            let cfg = state.live_config.load();
-            let idle_ttl = (cfg.pool_mode.idle_timeout_secs > 0)
-                .then(|| Duration::from_secs(cfg.pool_mode.idle_timeout_secs));
-            let max_lifetime = (cfg.pool_mode.max_lifetime_secs > 0)
-                .then(|| Duration::from_secs(cfg.pool_mode.max_lifetime_secs));
-            let keep_newest = cfg.pool_mode.min_idle;
-            pool.reap_local_for_worker(idle_ttl, max_lifetime, keep_newest as usize);
+            pool.drain_worker(worker_id);
         }
     }
-    #[cfg(not(feature = "pool-modes"))]
-    let _ = tick_count;
 }
 
-fn drain_worker_exit(state: &ServerState) {
-    flush_to(&state.metrics);
-    #[cfg(feature = "pool-modes")]
-    if let Some(pool) = state.backend_pool.as_ref() {
-        pool.drain_local_for_worker();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dispatcher(workers: usize) -> (TpcDispatcher, Vec<mpsc::UnboundedReceiver<AcceptedConn>>) {
+        let (senders, receivers) = (0..workers).map(|_| mpsc::unbounded_channel()).unzip();
+        let load_tracker = WorkerLoadTracker::new(workers);
+        let dispatcher = TpcDispatcher {
+            load_tracker,
+            senders,
+        };
+        (dispatcher, receivers)
+    }
+
+    /// A client is not lost because the worker chosen for it is gone, and the
+    /// gone worker, which has the fewest connections, is not chosen again.
+    #[test]
+    fn a_stopped_worker_costs_no_client() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (dispatcher, mut receivers) = dispatcher(2);
+        drop(receivers.remove(0));
+        for _ in 0..5 {
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            dispatcher.dispatch(client, addr);
+        }
+        let mut served = 0;
+        while receivers[0].try_recv().is_ok() {
+            served += 1;
+        }
+        assert_eq!(served, 5);
+        assert_eq!(dispatcher.load_tracker.snapshot().0, vec![0, 5]);
+    }
+
+    /// Work a pinned worker hands to its blocking threads may run on every CPU
+    /// the process has.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn blocking_threads_of_a_pinned_worker_are_not_pinned() {
+        std::thread::spawn(|| {
+            let all = crate::runtime::allowed_cpus_physical_first();
+            let (rt, pinned) = start_worker(Some(all[0])).unwrap();
+            assert_eq!(pinned, Some(all[0]));
+            rt.block_on(async {
+                let blocking =
+                    tokio::task::spawn_blocking(crate::runtime::allowed_cpus_physical_first)
+                        .await
+                        .unwrap();
+                assert_eq!(blocking, all);
+                // The event loop itself stays where it was put.
+                assert_eq!(crate::runtime::allowed_cpus_physical_first(), [all[0]]);
+            });
+        })
+        .join()
+        .unwrap();
     }
 }

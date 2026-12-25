@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
@@ -32,6 +32,24 @@ impl ClientStream {
     /// True when the client stream completed a TLS handshake.
     pub fn is_tls(&self) -> bool {
         matches!(self, ClientStream::Tls(_))
+    }
+
+    /// Write all of `buf` and hand it to the network.
+    ///
+    /// A TLS stream reports a write as done once rustls holds it, also when
+    /// the socket took only part of it, and sends the rest when the stream is
+    /// used again. Without the flush the end of a large response would wait
+    /// in the proxy while the client waits for it. This method is chosen over
+    /// [`AsyncWriteExt::write_all`] wherever the type is known; code that is
+    /// generic over the stream has to flush.
+    pub(crate) async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            ClientStream::Plain(s) => s.write_all(buf).await,
+            ClientStream::Tls(s) => {
+                s.write_all(buf).await?;
+                s.flush().await
+            }
+        }
     }
 
     /// The peer certificate subject (DER-encoded leaf), if the client
@@ -64,7 +82,16 @@ impl AsyncRead for ClientStream {
     ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             ClientStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            ClientStream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            ClientStream::Tls(s) => {
+                let s = s.as_mut();
+                // The peer may be waiting for what is still in rustls before
+                // it sends anything. An error shows again at the next write;
+                // what the peer sent before it is still read.
+                if s.get_ref().1.wants_write() {
+                    let _ = Pin::new(&mut *s).poll_flush(cx);
+                }
+                Pin::new(s).poll_read(cx, buf)
+            }
         }
     }
 }
@@ -224,6 +251,150 @@ mod tests {
     fn a_key_that_does_not_match_the_certificate_is_rejected() {
         let e = err(&tls("server-rsa.pem", "server-ec.pkcs8.pem"));
         assert!(e.starts_with("server config"), "{e}");
+    }
+
+    /// A client that trusts the authority of the fixtures' certificates.
+    fn connector() -> tokio_rustls::TlsConnector {
+        use rustls::pki_types::pem::PemObject;
+        let mut roots = rustls::RootCertStore::empty();
+        let ca = std::fs::read(fixture("ca.pem")).unwrap();
+        for cert in rustls::pki_types::CertificateDer::pem_slice_iter(&ca) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let config =
+            rustls::ClientConfig::builder_with_provider(crate::backend::tls::ring_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+    }
+
+    /// A TLS connection to a backend moves to another event loop as a plain
+    /// one does: its session goes on there, without the loop it left. One the
+    /// backend closed does not move.
+    #[cfg(feature = "pool-modes")]
+    #[test]
+    fn a_tls_connection_moves_to_another_event_loop() {
+        use tokio::io::AsyncReadExt;
+        fn event_loop() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+        let (address_tx, address) = std::sync::mpsc::channel();
+        // Answers 1 with 2 and 2 with 3, and closes the connection.
+        let backend = std::thread::spawn(move || {
+            event_loop().block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                address_tx.send(listener.local_addr().unwrap()).unwrap();
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = build_tls_acceptor(&tls("server-ec.pem", "server-ec.pkcs8.pem"));
+                let mut tls = acceptor.unwrap().accept(tcp).await.unwrap();
+                for expected in [1, 2] {
+                    assert_eq!(tls.read_u8().await.unwrap(), expected);
+                    tls.write_u8(expected + 1).await.unwrap();
+                    tls.flush().await.unwrap();
+                }
+            });
+        });
+        let home = event_loop();
+        let stream = home.block_on(async {
+            let tcp = TcpStream::connect(address.recv().unwrap()).await.unwrap();
+            let name = "localhost".try_into().unwrap();
+            let tls = connector().connect(name, tcp).await.unwrap();
+            let mut stream = crate::backend::stream::Stream::Tls(tls);
+            stream.write_all(&[1]).await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), 2);
+            stream
+        });
+
+        let borrower = event_loop();
+        let _entered = borrower.enter();
+        let mut stream = stream.into_current_runtime(true).expect("quiet and open");
+        drop(home);
+        borrower.block_on(async {
+            stream.write_all(&[2]).await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), 3);
+        });
+        backend.join().unwrap();
+        assert!(stream.into_current_runtime(true).is_err(), "closed");
+    }
+
+    /// The end of a large response, and of a large request, reaches the peer
+    /// although its writer turns to reading and never flushes.
+    #[tokio::test]
+    async fn the_end_of_a_large_tls_write_does_not_stay_in_the_proxy() {
+        use tokio::io::AsyncReadExt;
+        const LEN: usize = 256 * 1024;
+
+        // Buffers far smaller than a message, so that the sockets are full
+        // when its last part is written.
+        fn socket() -> tokio::net::TcpSocket {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_send_buffer_size(4096).unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+            socket
+        }
+        let acceptor = build_tls_acceptor(&tls("server-ec.pem", "server-ec.pkcs8.pem")).unwrap();
+        let connector = connector();
+        let message = vec![b'x'; LEN];
+
+        // `generic`: the writer only knows `AsyncWrite`.
+        for generic in [false, true] {
+            let listener = socket();
+            listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = listener.listen(1).unwrap();
+            let address = listener.local_addr().unwrap();
+
+            let server = async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let mut stream = ClientStream::Tls(Box::new(tls));
+                let mut received = vec![0; LEN];
+                stream.read_exact(&mut received).await.unwrap();
+                if generic {
+                    AsyncWriteExt::write_all(&mut stream, &message)
+                        .await
+                        .unwrap();
+                } else {
+                    stream.write_all(&message).await.unwrap();
+                    let ClientStream::Tls(tls) = &stream else {
+                        unreachable!()
+                    };
+                    assert!(!tls.get_ref().1.wants_write(), "the end was held back");
+                }
+                // As the session loop does: wait for the next request.
+                stream.read_exact(&mut received[..1]).await.unwrap();
+            };
+            let client = async {
+                let tcp = socket().connect(address).await.unwrap();
+                let name = "localhost".try_into().unwrap();
+                let tls = connector.connect(name, tcp).await.unwrap();
+                let mut stream = crate::backend::stream::Stream::Tls(tls);
+                if generic {
+                    AsyncWriteExt::write_all(&mut stream, &message)
+                        .await
+                        .unwrap();
+                } else {
+                    stream.write_all(&message).await.unwrap();
+                }
+                let mut received = vec![0; LEN];
+                stream.read_exact(&mut received).await.unwrap();
+                stream.write_all(b"n").await.unwrap();
+                // Keep the connection open until the server has read it.
+                let _ = stream.read(&mut received).await;
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::select! {
+                    () = server => {}
+                    () = async { client.await; std::future::pending().await } => {}
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the end of a message never arrived (generic: {generic})"));
+        }
     }
 
     #[test]

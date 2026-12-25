@@ -1,6 +1,6 @@
 ---
 name: heliosproxy-shutdown
-description: Stop the proxy gracefully. SIGTERM triggers a drain — wait for active sessions to close, then exit. Use when the user says "stop the proxy", "shutdown", "drain", "restart for config change", or asks why a `kill` left clients hanging.
+description: Stop the proxy gracefully. SIGTERM triggers a drain — finish what is in flight, end each session with FATAL 57P01, then exit. SIGUSR2 is the same drain for an upgrade while a new process already listens. Use when the user says "stop the proxy", "shutdown", "drain", "restart for config change", or asks why a `kill` left clients hanging.
 allowed-tools: Bash(kill *), Bash(systemctl *), Bash(curl *), Bash(docker *)
 related: [heliosproxy-overview, heliosproxy-start, heliosproxy-config, heliosproxy-health]
 ---
@@ -8,8 +8,9 @@ related: [heliosproxy-overview, heliosproxy-start, heliosproxy-config, heliospro
 # Shutdown HeliosProxy
 
 The proxy treats SIGTERM (and SIGINT, used by Ctrl-C) as a graceful
-drain signal. New connections are refused, existing sessions are
-allowed to finish. Read this before you `kill -9` something.
+drain signal. New connections are refused, what is in flight is
+finished, and then each session is ended: clients must reconnect.
+Read this before you `kill -9` something.
 
 ## When to use
 
@@ -22,8 +23,8 @@ allowed to finish. Read this before you `kill -9` something.
 
 ## Drain semantics
 
-1. SIGTERM (or SIGINT) received. SIGUSR2 (binary handoff) runs the
-   same drain.
+1. SIGTERM (or SIGINT) received. SIGUSR2 runs the same drain; use it
+   when a new process already listens on the same addresses (Recipe 7).
 2. Listeners stop accepting: the PG port and the HTTP SQL, MCP and
    GraphQL gateway ports. `/readyz` answers 503 `Proxy is draining`.
 3. Active sessions complete their current transaction, extended
@@ -34,9 +35,10 @@ allowed to finish. Read this before you `kill -9` something.
    flushed and the process exits 0. A second SIGTERM / SIGINT exits
    at once.
 
-The admin port is the last thing closed — `/health` keeps responding
-during drain so a load balancer can de-register the node before
-clients see refused connections.
+The admin port is the last thing closed: `/health` answers 200 and
+`/health/ready` answers 503 during the drain. The PG port closes at
+the start of the drain, so clients see refused connections until a load
+balancer has taken the node out.
 
 ## Surfaces
 
@@ -70,9 +72,10 @@ the process has fully exited.
 ### Recipe 2: Wait-bounded stop
 
 ```bash
-timeout 30s pkill -TERM heliosdb-proxy
-# if still running after 30s, escalate
-pgrep -x heliosdb-proxy && pkill -KILL heliosdb-proxy
+pid=$(pgrep -x heliosdb-proxy)
+kill -TERM "$pid"
+# wait up to 70 s for the drain, then escalate (GNU tail)
+timeout 70s tail --pid="$pid" -f /dev/null || kill -KILL "$pid"
 ```
 
 systemd does the same with `TimeoutStopSec` — keep it above
@@ -86,8 +89,8 @@ journalctl -u heliosproxy -n 50 -f
 ```
 
 systemd issues SIGTERM, waits for drain (or `TimeoutStopSec`),
-then re-launches with the new config. New sessions hit the new
-config; in-flight sessions see the old config until they exit.
+then re-launches with the new config. Clients cannot connect between
+the start of the drain and the new start; Recipe 7 avoids that gap.
 
 ### Recipe 4: Force-stop a stuck dev instance
 
@@ -120,6 +123,27 @@ curl -sf http://localhost:9090/health || echo "admin port closed"
 ss -tnlp | grep -E ':5432|:9090'    # Linux: confirm no listeners
 ```
 
+### Recipe 7: Replace the running process without refused connections
+
+```bash
+old=$(pgrep -x heliosdb-proxy)
+heliosdb-proxy check -c proxy.toml --strict
+heliosdb-proxy --config proxy.toml &    # the new binary, same addresses
+sleep 5                                 # let it start; check its log
+kill -USR2 "$old"
+```
+
+Both processes can listen on the same addresses (`SO_REUSEPORT`). Once
+the old one has closed its listeners, every new connection goes to the
+new one. Nothing in flight is cut unless `shutdown_drain_timeout_secs`
+runs out. Client connections are not handed over: the old process ends
+each session with FATAL `57P01` once nothing of it is in flight, and the
+client connects again. Applications need reconnect logic. With
+`[journal] dir`, give the new process a directory of its own, or use
+Recipe 3: two processes must not write to the same one. With `[cache]
+peer_mesh_enabled = true` the new process cannot start while the old one
+runs: use Recipe 3.
+
 ## Pitfalls
 
 - **`kill -9` skips drain.** In-flight queries die with `connection
@@ -131,9 +155,9 @@ ss -tnlp | grep -E ':5432|:9090'    # Linux: confirm no listeners
   `shutdown_drain_timeout_secs` (default 60, env override
   `HELIOS_DRAIN_TIMEOUT_SECS`) caps the drain. Anything still
   active after that gets closed forcibly.
-- **`SIGHUP` reloads the config file; it does not restart.** Keys
-  that are read at startup only are reported in the log and need a
-  `restart`.
+- **`SIGHUP` reloads the config file; it does not restart.** Settings
+  that are read at startup only need a `restart`; most of them are
+  reported in the log when they changed.
 - **Docker default grace is 10 s, Kubernetes 30 s; the drain
   allows 60 s.** Pass `--stop-timeout 70` (Compose:
   `stop_grace_period: 70s`; Kubernetes:
@@ -141,16 +165,15 @@ ss -tnlp | grep -E ':5432|:9090'    # Linux: confirm no listeners
   `shutdown_drain_timeout_secs`. Otherwise sessions still in a
   transaction are killed mid-drain and the recovery journal may not
   be flushed.
-- **The admin port is open during drain.** That's intentional —
-  load balancers need `/health` to flip to "ready: false" before
-  the listener actually closes. Don't interpret a successful
-  `/health` mid-drain as "still serving traffic"; check `/health/ready`
-  which returns 503 once draining.
+- **The admin port is open during drain.** That's intentional: load
+  balancers see `/health/ready` return 503. Don't interpret a
+  successful `/health` mid-drain as "still serving traffic"; it
+  answers 200 as long as the process runs.
 
 ## See also
 
 - `heliosproxy-start` — what comes after a stop
 - `heliosproxy-config` — SIGHUP reloads what it can; startup-only keys need a restart
 - `heliosproxy-health` — `/health/ready` flips during drain
-- Code: [`src/server/`](../../src/server/) and [`src/gateway_drain.rs`](../../src/gateway_drain.rs) — drain implementation
-- Code: [`src/main.rs`](../../src/main.rs) — signal handlers
+- Code: [`src/server/`](../../../src/server/) and [`src/gateway_drain.rs`](../../../src/gateway_drain.rs) — drain implementation
+- Code: [`src/main.rs`](../../../src/main.rs) — signal handlers

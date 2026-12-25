@@ -1392,6 +1392,22 @@ async fn oads_builtin_conformance_bundle_serves_all_v1_routes() {
     .await;
     assert_eq!(st, 200, "revert: {body}");
 
+    // The built-in engine evaluates no guard: it says so, issues no receipt,
+    // and the proposal cannot be promoted. An unknown proposal is SX001.
+    let guarded = r#"{"name":"tck_prop_2","guards":["SELECT false"]}"#;
+    let (st, _, body) = send_http(http_addr, "POST", "/v1/proposals", &[], guarded).await;
+    assert_eq!(st, 201, "create a guarded proposal: {body}");
+    for (path, expect_status, expect_sqlstate) in [
+        ("/v1/proposals/tck_prop_2/prove", 501u16, "0A000"),
+        ("/v1/proposals/tck_prop_2/promote", 409, "ST003"),
+        ("/v1/proposals/tck_none/prove", 404, "SX001"),
+    ] {
+        let (st, _, body) = send_http(http_addr, "POST", path, &[], "{}").await;
+        assert_eq!(st, expect_status, "{path}: {body}");
+        assert!(body.contains(expect_sqlstate), "{path}: {body}");
+        assert!(!body.contains("sha256:"), "{path}: {body}");
+    }
+
     let (st, _, body) = send_http(
         http_addr,
         "POST",

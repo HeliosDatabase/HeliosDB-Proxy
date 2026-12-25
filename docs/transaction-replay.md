@@ -102,12 +102,13 @@ write_timeout_secs = 30
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `tr_enabled` | bool | `true` | Master switch for Transaction Replay: journaling, in-session replay (forces `tr_mode = none` when off) and `POST /api/replay`. Required in a config file (no serde default; the in-code `Default` is `true`). |
-| `tr_mode` | enum | `session` | Selects the replay policy (see below). Stored on each session and surfaced at `/config`. Also required in a config file (no serde default — the `#[default]` on `TrMode` only feeds `ProxyConfig::default()`, so omitting `tr_mode` from `proxy.toml` fails deserialization with "missing field `tr_mode`"). |
+| `tr_enabled` | bool | `true` | Master switch for Transaction Replay: journaling, in-session replay (forces `tr_mode = none` when off) and `POST /api/replay`. |
+| `tr_mode` | enum | `session` | Selects the replay policy (see below). Stored on each session and surfaced at `/config`. |
 | `write_timeout_secs` | u64 | `30` | `default_write_timeout_secs()` = 30. Exposed as `ProxyConfig::write_timeout()` → `Duration`. Since 1.7.0 it is **one deadline for the whole recovery** — waiting for a primary, connect/auth, session restore and replay all share it, rather than each having its own timeout. |
-| `tr_read_functions` | list | `[]` | Extra function names to treat as side-effect-free when deciding whether an interrupted read may be re-executed. Plain identifiers only. |
+| `tr_read_functions` | list | `[]` | Functions to treat as side-effect-free when deciding whether an interrupted read may be re-executed. No function is trusted without being listed, built-in ones such as `count` included. Every word in front of a `(` counts as a call, forms such as `IN (...)` and `CAST(...)` included. Plain identifiers only. See [the re-executable read subset](configuration.md#transaction-replay-the-re-executable-read-subset-tr-03). |
+| `[tr] restore_temp_tables`, `restore_cursors` | bool | `false` | Recreate some temporary tables and `WITH HOLD` cursors on the new primary instead of ending the session. See [Session state](#session-state-set-is-restored-the-rest-is-not). |
 | `[limits] tr_max_observation_bytes` | usize | `1048576` | Per-statement budget for the response digest used to verify a replay. A response beyond it makes the transaction non-replayable. |
-| `[limits] tr_buffer_small_reads_bytes` | usize | `0` (off) | Hold a re-executable read's response until its `ReadyForQuery`, up to this many bytes, so a fault before then retries the read instead of closing the session (TR-09, below). |
+| `[limits] tr_buffer_small_reads_bytes` | usize | `0` (off) | Hold a re-executable read's response until its `ReadyForQuery`, up to this many bytes, so a fault before then retries the read instead of answering with an error (see below). |
 | `[limits] tr_max_session_set_statements` | usize | see `configuration.md` | Cap on **distinct** tracked `SET` variables. Exceeding it refuses failover with `08006` rather than re-homing with incomplete state. |
 | `[limits] max_backend_frame_bytes` | usize | `104857600` | Ceiling on any single backend protocol frame on every streaming relay. |
 | `[limits] backend_response_timeout_secs` | u64 | `0` (off) | Whole-response deadline; bounds a backend that drips bytes inside one response, which the per-read timeout cannot. |
@@ -150,17 +151,20 @@ bounded digest of the response frames the client was shown (`[limits]
 tr_max_observation_bytes`, default 1 MiB). Autocommit traffic records nothing.
 
 **What happens on a backend fault.** The proxy classifies how far the statement got. If
-the outcome is *not delivered*, recovery is safe. If the outcome is *unknown* — the
-statement may have committed — it is never re-executed; the client receives `08007` with
-instructions to verify. Once any part of a response has reached the client, the session is
-closed rather than have a second result appended to the first. A request that continues an
+the outcome is *not delivered*, recovery is safe. If the outcome is *unknown* and the
+statement may have committed (an autocommit write, or a `COMMIT`), it is never re-executed;
+the client receives `08007` with instructions to verify. Once any part of a response has
+reached the client, the statement is not run again, because a second result must not follow
+the first: the client gets `08007` after the rows it has. The session is closed instead where no error may follow, that is when
+the client has already seen the statement's completion, or part of the cycle through a
+`Flush`. A request that continues an
 extended-protocol cycle the lost backend held open (anything after a `Flush` forwarded part
 of it, or after an extended `COPY` ended, up to its `Sync`) has an unknown outcome as well:
 part of its cycle ran there, so it is never re-run alone on the replacement connection.
 
-**Holding small reads (opt-in, TR-09).** Responses stream: the first rows reach the
+**Holding small reads (opt-in).** Responses stream: the first rows reach the
 client while the backend is still producing the rest, so a backend that dies mid-result
-leaves the client with part of it and the session is closed. With `[limits]
+leaves the client with part of it and an error. With `[limits]
 tr_buffer_small_reads_bytes` set, a read the proxy may re-execute (the same test as above:
 known side-effect-free, under `select` or `transaction`) is held in the proxy until its
 `ReadyForQuery`, up to that many bytes, and then written at once. A fault while it is held
@@ -190,19 +194,31 @@ the held response, because no row reaches the client until the whole response ar
 primary, connects and authenticates, restores the session's tracked `SET` state, and
 replays the recorded transaction. Each replayed statement's response is hashed and
 compared with what the client originally saw; any divergence rolls the replay back and
-returns `40001` rather than continuing on top of rows the client never observed.
+returns `40001` rather than continuing on top of rows the client never observed. The
+comparison covers statements sent in one request with the `BEGIN`, as many drivers do, the
+output of a `Flush` and the rows of a `COPY ... TO STDOUT`.
 
 **What it refuses.** Recovery is declined, conservatively, when:
 
 - the transaction ran at `SERIALIZABLE` or `REPEATABLE READ` — no replay can reproduce
   that snapshot;
 - a response was larger than `tr_max_observation_bytes`, so it cannot be verified;
-- a read calls anything that is not a known side-effect-free built-in and is not listed in
-  `tr_read_functions` (a user-defined function, `nextval`, `pg_notify`, `set_config`, an
+- the transaction holds a statement whose text is not UTF-8 (a `client_encoding` such as
+  LATIN1), or a `COPY ... FROM STDIN`;
+- a read outside a transaction, or under `select` any statement of the transaction, calls a
+  function that is not listed in `tr_read_functions`. Every word in front of a `(` counts as
+  a call: `SELECT count(*) FROM t` needs `count` in the list, and `WHERE id IN (1, 2)` needs
+  `in`. Never list a function with a side effect (`nextval`, `pg_notify`, `set_config`, an
   advisory lock);
 - the number of distinct tracked `SET` variables exceeded
   `[limits] tr_max_session_set_statements`, so the session cannot be restored completely
   (`08006`);
+- the client logged in with pass-through authentication (`[auth] mode = "passthrough"`, the
+  default) and the new primary asks for a password (`08006`): the proxy does not hold it. In
+  transaction and statement pooling the proxy first waits for a connection that another
+  session of that user and database releases, for one `[health] check_interval_secs` at most
+  (5 seconds by default). Use `[auth] mode = "scram"` with an `auth_file`, or a backend that
+  trusts the proxy's address;
 - a commit boundary cannot be established lexically;
 - an `Execute` refers to a named statement or portal the proxy cannot vouch for (see
   below).
@@ -271,17 +287,18 @@ backs every run in its `coverage` block.
 
 **2. Failover write-buffering** (`src/server/routing.rs`, `select_primary_with_timeout`).
 When a write needs the primary and the configured-primary node is not healthy, the proxy
-does **not** immediately error. It polls node health every 100 ms for up to
-`write_timeout_secs`, and as soon as a node with `role = "primary"` is enabled and healthy,
-the write proceeds against it. If the window elapses with no healthy primary, the proxy
-increments the `failovers` metric and returns `NoHealthyNodes`.
+does **not** immediately error. It waits for up to `write_timeout_secs`, and as soon as a
+node with `role = "primary"` is enabled and healthy, the write proceeds against it. It looks
+again when the routing state changes, and otherwise after a random pause that grows up to
+`[switchover] reconnect_backoff_cap_ms` (default 2 seconds). If the window elapses with no
+healthy primary, the proxy increments the `failovers` metric and returns `NoHealthyNodes`.
 
-In the standalone daemon the "current primary" is the configured `[[nodes]]` entry whose
-`role = "primary"` and whose health check is passing (see
+With static topology (the default) the "current primary" is the configured `[[nodes]]` entry
+whose `role = "primary"` and whose health check is passing. With another `[topology]`
+provider it is the leader that the provider names, and only that one (see
 [topology-providers.md](topology-providers.md) for how the primary is determined and how
-`/topology` reports it). The `FailoverController` and `PrimaryTracker` types are library
-components (exercised by tests, available for embedded/programmatic use) and are not wired
-into the daemon's forwarding loop.
+`/topology` reports it). The `FailoverController` type is a library module for programs that
+embed the crate; the daemon does not use it.
 
 ---
 
@@ -327,8 +344,9 @@ evicted), `max_statement_bytes` caps one statement's captured text.
 transaction is handed to a `JournalSink` backed by a writer thread that appends
 CRC-checked records to `journal-<first-commit-seq>.log` segments (rotated at
 `segment_bytes`, oldest segments retired beyond `retain_bytes`), fsync'ed per the
-`fsync` policy. The data path never waits on disk: the hand-off is a bounded queue, and
-a full queue drops the record and counts it (`coverage.dropped_transactions`). At startup
+`fsync` policy. The data path never waits on disk: the hand-off is a bounded queue. A
+record that finds the queue full, or that cannot be written, is lost; both are logged and
+counted (`coverage.dropped_transactions`). At startup
 the segments are read back, a torn or corrupt tail is truncated at the last intact record,
 the newest `max_committed_transactions` are reloaded and numbering continues after the
 highest recovered `commit_seq`. The record is written **after** the backend reported the
@@ -336,6 +354,12 @@ commit — the proxy is not a participant in the backend's commit — so a crash
 loses that record: the store is a faithful log of what this proxy observed, not a WAL the
 backend waits on (the D-02 boundary). The segments contain statement text and bound parameter
 values in clear; protect the directory like the database's own data files.
+
+Two limits follow from this design. A lost record is missing on disk: the next start finds the
+missing commit numbers and `committed_history` refuses a window that needs them, but records lost
+at the very end, for example in a crash, leave no trace. And two processes must not share one
+directory, as they would during a SIGUSR2 handoff: they use the same commit numbers. See
+[the journal limits](configuration.md#recovery-journal-journal) for what to do about both.
 
 ### 2. Replay Engine
 
@@ -387,7 +411,8 @@ and exposes `get_state`, `get_progress`, `cancel_replay`, `history`, and `stats`
 
 ### 3. Failover Coordination
 
-`src/failover_controller.rs`. `FailoverController` is the orchestration layer.
+`src/failover_controller.rs`. `FailoverController` is a library module for programs that embed
+the crate. The daemon does not use it, and no `proxy.toml` key configures it.
 `FailoverConfig` defaults: `detection_time = 10 s`, `failover_timeout = 60 s`,
 `auto_failover = true`, `prefer_sync_standby = true`, `max_lag_bytes = 16 MiB`,
 `retry_failed = true`, `max_retries = 3`.
@@ -413,19 +438,13 @@ result is a `CoordinatedReplayResult` with `total_transactions`, `successful_rep
 `failed_replays`, per-transaction `ReplayResult`s, and `all_successful()` / `success_rate()`
 helpers.
 
-> **What this actually does today.** `coordinate_failover_replay` builds its
-> `FailoverReplay` via `FailoverReplay::new(ReplayConfig { .. })` and never calls
-> `with_backend_template` or `register_endpoint` on it — there is no API to attach a
-> backend to the instance it constructs. Since TR-07 every statement therefore returns a
-> **failure** ("no backend configured … refusing to report a replay that never executed")
-> instead of the old synthetic success, so `successful_replays` is `0` and the coordinated
-> result is honestly failed. Likewise `wait_for_lsn_catchup` does **not** query
-> `pg_last_wal_replay_lsn()`; it polls the tracked candidate's in-memory `lag_bytes` (code
-> comment: "In a real implementation, we'd query the node's current LSN") and returns
-> immediately when `target_lsn == 0` — always the case for hot-path journals, since
-> the capture records `start_lsn = 0`. Coordinated replay is wired end-to-end, but its
-> executing half is inert until a backend is attached to the `FailoverReplay` it creates;
-> until then it fails rather than claims success.
+> **It needs a backend template.** Attach one with
+> `FailoverController::with_backend_template`; the replay then reaches the new primary with
+> it. Without one, every statement returns a **failure** ("no backend configured … refusing
+> to report a replay that never executed"), and `successful_replays` is `0`.
+> `wait_for_lsn_catchup` asks the new primary for its WAL position until it has reached
+> `target_lsn`, for at most `failover_timeout`. It returns at once when `target_lsn` is 0,
+> which is always the case for transactions that the proxy captured (`start_lsn = 0`).
 
 ### 4. Switchover Buffer
 
@@ -434,8 +453,11 @@ queries during the brief promotion window and replays them to the new primary on
 ready. `BufferConfig` defaults: `buffer_timeout = 5 s`, `max_buffered_queries = 10_000`,
 `max_buffer_memory = 100 MiB`, `allow_queries_during_drain = true`. It moves through
 `Passthrough` → `Buffering` → `Draining`; queries that outlast `buffer_timeout` complete
-with `BufferResult::Timeout` rather than blocking forever. Like the failover controller,
-this is a library component with its own unit tests.
+with `BufferResult::Timeout` rather than blocking forever.
+
+The daemon uses it as the [switchover hold gate](configuration.md#switchover-hold-gate-switchover)
+(`[switchover]`, `POST /api/switchover`). There a client's request waits at the gate and runs
+once the hold ends, on the primary of that moment.
 
 ---
 
@@ -448,7 +470,8 @@ shape):
 - **`time_window`** (best effort): pulls the statements of every committed transaction in a
   `[from, to]` timestamp window (`entries_in_window`), flattens them across transactions in
   timestamp order and re-executes each independently on one target connection; failures
-  are counted, not fatal (`partial: true`). "Re-run yesterday 10:00–11:00 against staging."
+  are counted, not fatal (`partial: true`). It replays what is in memory and does not say when
+  part of the window is no longer there. "Re-run yesterday 10:00–11:00 against staging."
 - **`committed_history`** (recovery grade, TR-07): selects the transactions whose *commit*
   was observed in the window (`committed_in_window`, optionally after a resume point
   `after_commit_seq`), and applies them in commit order, one at a time, each inside its own
@@ -457,7 +480,9 @@ shape):
   through the extended protocol. The first failure attempts rollback and stops
   the run (`partial: true`, `stopped_at`). `last_commit_seq` identifies the last
   acknowledged commit; a lost COMMIT response still requires outcome reconciliation.
-  A transaction marked incomplete is refused
+  A window that needs transactions which are no longer in memory (evicted by a cap or a tenant's
+  budget, deleted from disk, or missing) is refused as a whole, and the error names the commit
+  sequence to continue after. A transaction marked incomplete is refused
   before it starts. The overall `[limits] replay_deadline_secs` is honoured between and
   inside transactions (a deadline mid-transaction rolls it back).
 
@@ -476,9 +501,11 @@ endpoint is controlled by `tr_enabled`: with `tr_enabled = false` the handler re
 The journal records what the backend confirmed: completed data-changing statements with
 their outcomes, real transaction boundaries, savepoint structure, bound parameter values
 and a proxy-observed commit order. It does **not** record reads (so a read with side
-effects — `nextval`, `set_config`, a volatile function — is not reproduced), the data of
+effects — `nextval`, `set_config`, a volatile function — is not reproduced) or `SET`
+statements such as `SET search_path`. It also does not record the data of
 a `COPY … FROM STDIN`, the effect of an `EXECUTE` of a session-scoped prepared
-statement, a statement whose first word holds a non-ASCII character other than a space
+statement, a statement whose text is not UTF-8, a statement whose first word holds a
+non-ASCII character other than a space
 (HeliosDB-Lite matches keywords upper-cased the Unicode way and runs `ınsert ınto kv …`,
 with a dotless `ı`, as an INSERT), or (in builds with a result cache, `query-cache` or
 `edge-proxy`) a statement whose leading comment PostgreSQL and HeliosDB-Nano/Lite end in
@@ -520,7 +547,8 @@ per-statement response digest and verifies it during replay (see
 interleaved transactions into timestamp order and continues past failures; it is a
 best-effort tool for hydrating a staging copy. `committed_history` is the ledger-safe
 mode: commit order, one transaction at a time, stop on first failure. Both say which one
-they are (`mode`) and what backed them (`coverage`).
+they are (`mode`) and what backed them (`coverage`). Both send the transactions of every
+database the proxy served to the one target database.
 
 ### Session state: `SET` is restored, the rest is not
 The in-session path tracks `SET`/`RESET` transactionally — a `SET` inside a transaction is
@@ -556,6 +584,20 @@ locks). Under `tr_mode = none`, where nothing is restored, a session whose backe
 while it was idle is redialed only when it held nothing there; one with settings or any of
 the state above gets `57P01` and is closed, as that mode promises.
 
+**Two switches, both off by default, keep some of these sessions.** They act in every
+`tr_mode` except `none`:
+
+- `[tr] restore_temp_tables = true` creates the session's temporary tables again on the new
+  primary, if they were declared with a column list and never received rows.
+- `[tr] restore_cursors = true` declares the session's `WITH HOLD` cursors again: transaction
+  replay runs the cursor's query a second time and skips the rows the client had already
+  fetched. This is right only if the query returns the same rows in the same order again. The
+  proxy does not check that: if rows before that position were inserted or deleted in the
+  meantime, the client misses rows or gets rows twice, without an error.
+
+Everything they do not cover still ends the session with `08006`. The conditions are in the
+[configuration reference](configuration.md#temporary-tables-and-cursors-after-a-failover-tr).
+
 ### Snapshot-pinned transactions are not replayed
 A transaction at `SERIALIZABLE` or `REPEATABLE READ` — set on `BEGIN`, through
 `SET TRANSACTION`, or inherited from `default_transaction_isolation` — is marked
@@ -577,15 +619,14 @@ literals. The text-interpolating `time_window` path cannot render a binary-forma
 and sends `NULL` for it; use `committed_history` for parameterised extended-protocol
 writes.
 
-### Coordination is a library capability, not an auto-wired daemon loop
-`FailoverController` and `SwitchoverBuffer` are library components intended for
-embedded/programmatic use. The standalone daemon does not drive the promotion
-controller. It buffers writes while waiting for an eligible primary, and it does
-drive `PrimaryTracker` when an authoritative `postgres` or `patroni` topology
-provider is configured (`postgres-topology` feature). An external HA manager or
-operator must promote the database and fence the old primary; the provider then
-moves the write destination. With static topology, configured roles must instead
-be updated after promotion. See [topology providers](topology-providers.md).
+### The proxy does not promote a standby by default
+The daemon holds writes while it waits for an eligible primary, and it follows the leader that
+a `[topology]` provider such as `postgres` or `patroni` names (`postgres-topology` feature). An
+external HA manager or an operator must promote the database and fence the old primary; the
+provider then moves the write destination. With static topology, configured roles must instead
+be updated after promotion. See [topology providers](topology-providers.md). With a single
+proxy, the opt-in [`[auto_promote]`](configuration.md#automatic-promotion-auto_promote) can
+promote a standby.
 
 ---
 
@@ -598,7 +639,7 @@ be updated after promotion. See [topology providers](topology-providers.md).
 | SELECT re-execution | Yes (`skip_read_only = false`) | Yes (read-only) | Yes | No |
 | WAL-LSN wait before replay | Yes (`pg_last_wal_replay_lsn()`) | N/A | Yes | No |
 | Result verification on replay | Ordered response digest, verified; divergence returns `40001` | Basic | Full | N/A |
-| Session-state migration | `SET` state restored transactionally, protocol prepared statements re-prepared; a session holding temp tables, held cursors, SQL `PREPARE`, `LISTEN` or advisory locks is ended with `08006` rather than continued without them | Yes | Yes | No |
+| Session-state migration | `SET` state restored transactionally, protocol prepared statements re-prepared; a session holding temp tables, held cursors, SQL `PREPARE`, `LISTEN` or advisory locks is ended with `08006` rather than continued without them (`[tr]` can recreate some temp tables and held cursors; off by default) | Yes | Yes | No |
 | Planned-switchover buffering | Yes (`SwitchoverBuffer`) | No | Yes | No |
 | Persisted journal | Optional (`[journal] dir`, segmented, CRC-checked) | N/A | N/A | N/A |
 | Open source | Yes | No | No | Yes |

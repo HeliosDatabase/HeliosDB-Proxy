@@ -57,6 +57,90 @@ pub(super) struct SessionHeld<'a> {
     pub(super) hold: Option<QueryHold<'a>>,
 }
 
+/// What the session's open extended cycle does to its session-level advisory
+/// locks with a statement that releases them all (`pg_advisory_unlock_all()`,
+/// `DISCARD ALL`). Such a statement runs at an Execute of the portal bound to
+/// it, not at its Bind, and the session's tally of completions tells whether
+/// it succeeded. PostgreSQL releases the locks then and there, whatever
+/// becomes of the rest of the cycle.
+#[derive(Default)]
+struct CycleUnlocks {
+    /// The portals bound to such a statement and not executed yet.
+    portals: Vec<String>,
+    /// The cycle's Executes, and how many of them its backend was sent.
+    executes: u32,
+    sent: u32,
+    /// The first Execute that runs such a statement, from 1 (0: none does).
+    first: u32,
+}
+
+impl CycleUnlocks {
+    /// A Bind, of a statement that `releases` the locks or of another one.
+    /// Portals beyond `cap` are not followed: their unlock does not count.
+    fn on_bind(&mut self, payload: &[u8], releases: bool, cap: usize) {
+        let Ok(portal) = std::str::from_utf8(ProxyServer::leading_cstring(payload)) else {
+            return;
+        };
+        if releases {
+            ProxyServer::remember_batch_name(&mut self.portals, portal, cap);
+        } else {
+            ProxyServer::forget_batch_close(&mut self.portals, portal);
+        }
+    }
+
+    /// An Execute. A portal executed a second time runs nothing anew.
+    fn on_execute(&mut self, payload: &[u8]) {
+        self.executes += 1;
+        let portal = ProxyServer::leading_cstring(payload);
+        if let Some(i) = self.portals.iter().position(|p| p.as_bytes() == portal) {
+            self.portals.swap_remove(i);
+            if self.first == 0 {
+                self.first = self.executes;
+            }
+        }
+    }
+
+    /// The batch that ends here was sent to the backend, or dropped before
+    /// it. One that also takes such a lock is taken to leave it held.
+    fn on_boundary(&mut self, sent: bool, takes_locks: bool) {
+        if sent {
+            self.sent = self.executes;
+        } else {
+            self.executes = self.sent;
+            self.portals.clear();
+        }
+        if takes_locks || self.first > self.sent {
+            self.first = 0;
+        }
+    }
+
+    /// Whether such a statement succeeded, once the cycle's Sync is answered.
+    fn succeeded(&self, session: &ClientSession) -> bool {
+        self.first != 0
+            && match ProxyServer::tally(session) {
+                (Some(completed), _) => completed >= self.first,
+                // Not every answer was counted: only a cycle that ended
+                // without an error proves it.
+                (None, _) => {
+                    !session.cycle_errored.load(Ordering::Relaxed)
+                        && !session.copy_in_progress.load(Ordering::Relaxed)
+                }
+            }
+    }
+
+    /// A simple Query ended the cycle: whether such a statement had succeeded
+    /// in it. PostgreSQL skips a Query behind an error, so an answered one
+    /// proves that everything sent before it succeeded. What the client has
+    /// not flushed yet runs after the Query, as a cycle of its own.
+    fn ended_by_query(&mut self) -> bool {
+        let succeeded = self.first != 0 && self.first <= self.sent;
+        self.first = self.first.saturating_sub(self.sent);
+        self.executes -= self.sent;
+        self.sent = 0;
+        succeeded
+    }
+}
+
 /// The refusal of a transaction block under statement pooling.
 const STATEMENT_POOLING_TRANSACTION: &str =
     "transaction blocks are not allowed in statement pooling mode ([pool_mode] mode = \
@@ -1001,7 +1085,9 @@ impl ProxyServer {
     /// it. `_xact_` locks end with their transaction and do not count. Called
     /// only for a simple query a backend answered, with the mark of the
     /// connection that answered it (`BackendConn::session_locks`):
-    /// `last_response_error` describes that answer.
+    /// `last_response_error` describes that answer. A query waiting for its
+    /// client's COPY data clears nothing: what follows the COPY has yet to
+    /// run.
     pub(super) fn note_session_locks(holds: &mut bool, sql: &str, session: &ClientSession) {
         if Self::takes_session_lock(sql.as_bytes()) {
             *holds = true;
@@ -1009,6 +1095,7 @@ impl ProxyServer {
             && !session
                 .last_response_error
                 .load(std::sync::atomic::Ordering::Relaxed)
+            && !session.copy_in_progress.load(Ordering::Relaxed)
             && Self::releases_session_locks(sql)
         {
             *holds = false;
@@ -1084,19 +1171,36 @@ impl ProxyServer {
     /// Whether `sql` calls `pg_advisory_unlock_all()`, which ends every
     /// session-level advisory lock of its connection: the function's name as
     /// an unquoted word followed by `(`, outside string literals, quoted
-    /// identifiers, dollar quotes and comments. Where that cannot be told
-    /// (a backslash, which an escape string may use to hide a quote; a text
-    /// the scan refuses) the locks are taken to be still held
-    /// (conservative), as they are for a name inside a literal or a `DO`
+    /// identifiers, dollar quotes and comments, in a `SELECT` or `VALUES`
+    /// statement. Another statement can succeed without running the call it
+    /// names (`EXPLAIN`, `PREPARE`, `DECLARE`, an unused `WITH` query). Where
+    /// the call cannot be told (a backslash, which an escape string may use to
+    /// hide a quote; a text the scan refuses) the locks are taken to be still
+    /// held (conservative), as they are for a name inside a literal or a `DO`
     /// block.
     pub(super) fn calls_unlock_all(sql: &str) -> bool {
         if !crate::protocol::contains_ci(sql, "advisory_unlock_all") || sql.contains('\\') {
             return false;
         }
+        crate::replay_sql::split_statements(sql)
+            .is_ok_and(|all| all.into_iter().any(Self::statement_calls_unlock_all))
+    }
+
+    /// [`Self::calls_unlock_all`] for one statement.
+    fn statement_calls_unlock_all(sql: &str) -> bool {
+        let mut runs_calls: Option<bool> = None;
         let mut calls = false;
         let _ = crate::replay_sql::words(sql, |w| {
-            calls = w.call && !w.quoted && w.text.eq_ignore_ascii_case("pg_advisory_unlock_all");
-            !calls
+            // Decided by the statement's first word.
+            let runs = *runs_calls.get_or_insert_with(|| {
+                let is = |keyword: &str| !w.quoted && w.text.eq_ignore_ascii_case(keyword);
+                is("SELECT") || is("VALUES")
+            });
+            calls = runs
+                && w.call
+                && !w.quoted
+                && w.text.eq_ignore_ascii_case("pg_advisory_unlock_all");
+            runs && !calls
         });
         calls
     }
@@ -1164,6 +1268,49 @@ impl ProxyServer {
                 continue;
             }
             Self::release_to_pool_if_idle(conns, Some(node.as_str()), session, state, config).await;
+        }
+    }
+
+    /// Release what a statement used, once it ended with no cycle open: the
+    /// connection of its node and, after one that ran on several shards,
+    /// theirs too. A session holds no backend connection while it is idle.
+    #[cfg(feature = "pool-modes")]
+    async fn release_used_conns(
+        conns: &mut ConnMap,
+        node: Option<&str>,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+    ) {
+        // The transaction these shards took part in ended without the proxy
+        // ending it on each: closed, a connection takes its part with it.
+        let open = std::mem::take(&mut *session.sharded_tx_participants.lock());
+        if open.len() > 1 && !session.in_transaction.load(Ordering::Relaxed) {
+            for (part, _) in &open {
+                conns.remove(part);
+            }
+        } else {
+            *session.sharded_tx_participants.lock() = open;
+        }
+        let only_that = conns.len() < 2 && node.is_none_or(|node| conns.contains_key(node));
+        if state.sharding.is_none() || state.backend_pool.is_none() || only_that {
+            Self::release_to_pool_if_idle(conns, node, session, state, config).await;
+            return;
+        }
+        // Side by side: each reset is a round trip to another server.
+        let nodes: Vec<String> = conns.keys().cloned().collect();
+        let releases = nodes.into_iter().filter_map(|node| {
+            let mut one = ConnMap::default();
+            one.insert(node.clone(), conns.remove(&node)?);
+            Some(async move {
+                Self::release_to_pool_if_idle(&mut one, Some(&node), session, state, config).await;
+                // Kept: the session is in a transaction or a COPY.
+                one.remove(&node).map(|kept| (node, kept))
+            })
+        });
+        let kept = crate::sharding::write_coord::join_all_futures(releases.collect()).await;
+        for (node, conn) in kept.into_iter().flatten() {
+            conns.insert(node, conn);
         }
     }
 
@@ -1511,6 +1658,15 @@ impl ProxyServer {
         }
     }
 
+    /// The batch that ran on `node` replaced or closed the session's unnamed
+    /// statement: every other shard drops the older one it may still hold, so
+    /// no later batch runs that one.
+    fn orphan_unnamed_elsewhere(conns: &mut ConnMap, node: Option<&str>) {
+        for (addr, bc) in conns.iter_mut() {
+            bc.unnamed_stale.statement |= Some(addr.as_str()) != node;
+        }
+    }
+
     /// Enable TCP keepalive on an accepted client socket (`[limits]
     /// client_tcp_keepalive_secs`, ac858d61400b): once a client that vanished
     /// without a FIN or RST leaves the probes unanswered, the session's
@@ -1566,6 +1722,7 @@ impl ProxyServer {
             cycle_counted: std::sync::atomic::AtomicBool::new(true),
             last_response_digest: std::sync::atomic::AtomicU64::new(0),
             last_response_unverifiable: std::sync::atomic::AtomicBool::new(false),
+            early_observation: std::sync::Mutex::new(None),
             tr_replay_tainted: std::sync::atomic::AtomicBool::new(false),
             backend_credential: RwLock::new(None),
             #[cfg(feature = "query-cache")]
@@ -1631,6 +1788,7 @@ impl ProxyServer {
             last_write: parking_lot::Mutex::new(None),
             tenant_charge: std::sync::OnceLock::new(),
             cancel_key: std::sync::OnceLock::new(),
+            cancels: Default::default(),
             drain_waker: parking_lot::Mutex::new(None),
             batch_eligible: std::sync::atomic::AtomicBool::new(false),
             required_min_lsn: std::sync::atomic::AtomicU64::new(0),
@@ -1646,6 +1804,8 @@ impl ProxyServer {
             pending_sharded_copy: parking_lot::Mutex::new(None),
             sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
             sharded_tx_ref_guc: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            sharded_tx_begin: Default::default(),
+            flush_settled: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
             response_error_code: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "query-analytics")]
@@ -1855,14 +2015,6 @@ impl ProxyServer {
         // TR-07: a transaction still open when the session ends is rolled
         // back by the backend; drop its active journal.
         Self::journal_close(&session, &state).await;
-        if let Some(restorer) = state.cursor_restorer.as_ref() {
-            restorer.clear_session(&session.id).await;
-        }
-        if let Some(sm) = state.session_migrate.as_ref() {
-            if !state.draining.load(Ordering::Relaxed) {
-                sm.close_session(&session.id).await;
-            }
-        }
 
         // Session deregistration, the connections-closed metric, and the L1
         // cache reclaim are all handled by `_session_guard`'s Drop (which runs
@@ -2030,7 +2182,7 @@ impl ProxyServer {
 
     /// Whether an `ErrorResponse` body's severity (`V`, else `S`) is FATAL or
     /// PANIC.
-    fn error_ends_session(mut fields: &[u8]) -> bool {
+    pub(super) fn error_ends_session(mut fields: &[u8]) -> bool {
         let mut severity: Option<&[u8]> = None;
         while let Some((&code, tail)) = fields.split_first() {
             if code == 0 {
@@ -2520,7 +2672,7 @@ impl ProxyServer {
                         }
                     }
                 }
-                conns.insert(node_addr.clone(), bc);
+                Self::hold_conn(conns, &node_addr, bc, session);
                 Some(node_addr)
             }
             Ok((None, _)) => {
@@ -2645,8 +2797,8 @@ impl ProxyServer {
         // to the Sync after an error, the rest of the cycle is discarded up
         // to it (`cycle_refused`), so nothing the client pipelined behind the
         // error runs, or commits at that Sync; the Sync arm answers the Sync.
-        // The aborted-transaction emulation answers each batch itself (a
-        // Query ends this there).
+        // So is the rest of a cycle that the aborted-transaction emulation
+        // answered with an error.
         let mut refused_flush = false;
         #[cfg(feature = "pool-modes")]
         let session_pooling = state.backend_pool.is_none();
@@ -2665,11 +2817,9 @@ impl ProxyServer {
         // lock (a `Parse` of one, a `Bind` of a named one): the connection it
         // reaches is marked at its Flush or Sync.
         let mut batch_locks = false;
-        // ...and one that releases them all (`pg_advisory_unlock_all()`,
-        // `DISCARD ALL`): recorded on `Bind` and cleared only once an
-        // `Execute` reaches a backend and succeeds (surviving across `Flush`).
-        let mut batch_unlocks = false;
-        let mut cycle_releases_locks = false;
+        // ...and the statements of the open cycle that release them all: the
+        // mark goes only once one of them succeeded.
+        let mut unlocks = CycleUnlocks::default();
         // What the batch's statements do to the state only the session's
         // backend has (`session_bound`), in order.
         let mut batch_bound = super::session_bound::Effect::default();
@@ -3758,11 +3908,28 @@ impl ProxyServer {
 
                         // Traffic mirror: offer the (final, post-rewrite)
                         // statement to the secondary backend. Non-blocking —
-                        // never delays the client path.
-                        if let Some(ref mirror) = state.mirror {
-                            if let Some(sql) = query_sql {
-                                mirror.offer(sql, Self::is_write_query(sql));
-                            }
+                        // never delays the client path. After a migration
+                        // cutover the statement itself goes there.
+                        let mirror = state.mirror.as_ref();
+                        if let Some(mirror) = mirror.filter(|_| state.cutover.load().is_none()) {
+                            let missed = match query_sql {
+                                Some(sql) => {
+                                    let is_write = Self::is_write_query(sql);
+                                    mirror.offer(sql, is_write);
+                                    !is_write
+                                        && mirror.writes_only()
+                                        && match Self::tr_classify(sql, &state.tr_read_policy) {
+                                            StmtKind::Write => true,
+                                            // `BEGIN; INSERT ...; COMMIT`
+                                            StmtKind::Commit => {
+                                                !crate::replay_sql::single_statement(sql)
+                                            }
+                                            _ => false,
+                                        }
+                                }
+                                None => true,
+                            };
+                            mirror.note_unmirrored(usize::from(missed));
                         }
 
                         // Aborted-transaction emulation after an in-session
@@ -4080,8 +4247,13 @@ impl ProxyServer {
                         // lost died with it.
                         // An arbitrary function called by OID
                         // (`function_call = "any"`) may have taken one.
+                        // What ran of a cycle the query ended came first.
                         if track_session_locks && reached {
+                            let unlocked = unlocks.ended_by_query() && !copy_in;
                             if let Some(bc) = current_node.as_ref().and_then(|n| conns.get_mut(n)) {
+                                if unlocked {
+                                    bc.session_locks = false;
+                                }
                                 if let Some(sql) = query_sql {
                                     Self::note_session_locks(&mut bc.session_locks, sql, session);
                                 } else if fcall == Some(FunctionCallClass::Unknown) {
@@ -4125,9 +4297,9 @@ impl ProxyServer {
                                 session
                                     .last_rfq_status
                                     .load(std::sync::atomic::Ordering::Relaxed),
-                                session
-                                    .last_response_error
-                                    .load(std::sync::atomic::Ordering::Relaxed),
+                                // What follows a COPY has yet to run.
+                                session.last_response_error.load(Ordering::Relaxed)
+                                    || session.copy_in_progress.load(Ordering::Relaxed),
                             );
                             if let Some(sql) = query_sql {
                                 Self::tr_note_session_objects(
@@ -4142,11 +4314,6 @@ impl ProxyServer {
                                         .last_response_error
                                         .load(std::sync::atomic::Ordering::Relaxed),
                                 );
-                                if let Some(restorer) = state.cursor_restorer.as_ref() {
-                                    let cursors: Vec<_> =
-                                        tr.held_cursors.iter().map(|(c, _)| c.clone()).collect();
-                                    restorer.sync_session_cursors(session.id, &cursors).await;
-                                }
                             }
                         }
                         // Transaction/Statement pooling: park the connection
@@ -4154,7 +4321,7 @@ impl ProxyServer {
                         // (never with a cycle still open on it).
                         #[cfg(feature = "pool-modes")]
                         if !tr.ext_dispatched && tr.ext_copy_end.is_none() {
-                            Self::release_to_pool_if_idle(
+                            Self::release_used_conns(
                                 conns,
                                 current_node.as_deref(),
                                 session,
@@ -4400,9 +4567,8 @@ impl ProxyServer {
                                 // A session-level advisory lock keeps the
                                 // tenant permit (session pooling) once the
                                 // batch reaches a backend (`batch_locks`).
-                                // Releases are tracked on `Bind` (not prepare-
-                                // only `Parse`) so preparing an unlock without
-                                // executing it never clears an active lock.
+                                // A release counts once it ran, not when it
+                                // is prepared or bound (`CycleUnlocks`).
                                 if track_session_locks
                                     && !batch_locks
                                     && parsed_facts.takes_advisory_lock()
@@ -4505,10 +4671,13 @@ impl ProxyServer {
                                 // types). Anything that breaks the clean shape
                                 // (a second Parse, a non-empty `pending`) un-parks
                                 // it back into `pending` to preserve wire order.
+                                // PostgreSQL gives `'now'` and `'today'` their
+                                // value at the Parse: such a one always goes out.
                                 if promote_unnamed
                                     && unnamed
                                     && pending.is_empty()
                                     && held_unnamed.is_none()
+                                    && !crate::sql_text::has_clock_literal(&msg.payload)
                                 {
                                     let sig = bytes::Bytes::copy_from_slice(&msg.payload[1..]);
                                     let encoded = msg.encode().freeze();
@@ -4558,17 +4727,14 @@ impl ProxyServer {
                                 }
                                 // Session-level advisory lock acquire / release
                                 // across both named and unnamed statements (`PX-F06`).
-                                if track_session_locks
-                                    && !batch_locks
-                                    && bound_facts.is_some_and(|f| f.takes_advisory_lock())
-                                {
-                                    batch_locks = true;
-                                }
-                                if track_session_locks
-                                    && !batch_unlocks
-                                    && bound_facts.is_some_and(|f| f.releases_session_locks())
-                                {
-                                    batch_unlocks = true;
+                                if track_session_locks {
+                                    batch_locks |=
+                                        bound_facts.is_some_and(|f| f.takes_advisory_lock());
+                                    unlocks.on_bind(
+                                        &msg.payload,
+                                        bound_facts.is_some_and(|f| f.releases_session_locks()),
+                                        state.limits.max_prepared_statements,
+                                    );
                                 }
                                 // A statement of an earlier cycle runs again:
                                 // what it does counts again.
@@ -4607,10 +4773,21 @@ impl ProxyServer {
                                         name,
                                         state.limits.max_prepared_statements,
                                     );
+                                } else if state.sharding.is_some()
+                                    && msg.payload.starts_with(b"S\0")
+                                {
+                                    // Like a Bind of it: the shard that is
+                                    // asked needs the statement.
+                                    batch_binds_unnamed = true;
                                 }
                             }
-                            MessageType::Execute if tr.track_gucs => {
-                                ext_set.on_execute(Self::leading_cstring(&msg.payload));
+                            MessageType::Execute => {
+                                if tr.track_gucs {
+                                    ext_set.on_execute(Self::leading_cstring(&msg.payload));
+                                }
+                                if track_session_locks {
+                                    unlocks.on_execute(&msg.payload);
+                                }
                             }
                             MessageType::Close => {
                                 if tr.track_gucs {
@@ -4696,10 +4873,6 @@ impl ProxyServer {
                             .load(std::sync::atomic::Ordering::Relaxed);
                         let runs = std::mem::take(&mut batch_executes);
                         let takes_locks = std::mem::take(&mut batch_locks);
-                        let releases_locks = std::mem::take(&mut batch_unlocks);
-                        if releases_locks {
-                            cycle_releases_locks = true;
-                        }
                         let bound_effect = std::mem::take(&mut batch_bound);
                         let prepares = std::mem::take(&mut batch_prepares);
                         let status_before = session
@@ -4718,26 +4891,85 @@ impl ProxyServer {
                         // them. Keep the original set for recording/recovery,
                         // without cloning every name at each boundary.
                         // Aborted-transaction emulation (see the simple-query
-                        // path): only a transaction end goes through to the new
-                        // backend; anything else is refused with 25P02. A bare
+                        // path): the proxy answers a transaction end with
+                        // `ROLLBACK`; anything else is refused with 25P02. A bare
                         // Sync just yields the failed-transaction ReadyForQuery.
                         let mut skip_forward = false;
-                        // The transaction end the emulation lets through.
-                        let mut aborted_end = false;
+                        let mut emulated_error = false;
                         // (A statement hook's refusal is answered below: the
                         // emulation answers the Sync that follows it.)
                         if tr.tx_aborted && hook_refusal.is_none() {
-                            let ends = pending_route_sql
-                                .as_deref()
-                                .map(Self::tr_ends_transaction)
-                                .unwrap_or(false);
-                            if ends {
-                                tr.tx_aborted = false;
-                                aborted_end = true;
+                            skip_forward = true;
+                            let end = Self::aborted_end_reply(
+                                &batch,
+                                held_unnamed.as_ref().map(|(parse, _)| &parse[..]),
+                                |name| {
+                                    if name.is_empty() {
+                                        return unnamed_facts.as_ref().and_then(|f| f.sql());
+                                    }
+                                    stmt_facts.get(name).and_then(|f| f.sql())
+                                },
+                            );
+                            if let Some((mut resp, ended)) = end {
+                                if ended {
+                                    tr.tx_aborted = false;
+                                    tr.prev_status = b'I';
+                                    Self::note_ready_for_query(session, b'I', false);
+                                    Self::journal_discard(session, b'I');
+                                }
+                                // Whatever the lost backend had open died with it.
+                                tr.ext_dispatched = false;
+                                tr.ext_copy_end = None;
+                                refused_open = false;
+                                if wait_ready {
+                                    let status = if ended { b'I' } else { b'E' };
+                                    Self::note_ready_for_query(session, status, false);
+                                    resp.extend_from_slice(&Self::create_ready_for_query(status));
+                                }
+                                stream.write_all(&resp).await.map_err(|e| {
+                                    ProxyError::Network(format!("Client write error: {}", e))
+                                })?;
+                                super::worker_local::record_bytes_sent(
+                                    &state.metrics,
+                                    resp.len() as u64,
+                                );
+                                // The session has the statements it prepared
+                                // and closed here; no backend saw either, so
+                                // each drops its own copy before the next use.
+                                for name in &batch_left_closed {
+                                    if let Some(removed) = stmt_registry.remove(name) {
+                                        stmt_registry_bytes =
+                                            stmt_registry_bytes.saturating_sub(removed.len());
+                                    }
+                                    ext_hooks.forget(name);
+                                    stmt_facts.remove(name);
+                                }
+                                Self::note_statement_closes(conns, None, &batch_closes, &[]);
+                                Self::note_statement_closes(conns, None, &batch_defines, &[]);
+                                held_unnamed = None;
+                                let parsed = pending_unnamed_parse.take();
+                                Self::orphan_unnamed(
+                                    conns,
+                                    UnnamedStale {
+                                        statement: parsed.is_some() || batch_closed_unnamed,
+                                        portal: true,
+                                    },
+                                );
+                                if parsed.is_some() {
+                                    session_unnamed_parse.clone_from(&parsed);
+                                    plugin_unnamed = parsed;
+                                    unnamed_bound = Bound::Other;
+                                    unnamed_node = None;
+                                } else if batch_closed_unnamed {
+                                    session_unnamed_parse = None;
+                                    unnamed_facts = None;
+                                    ext_hooks.clear_unnamed();
+                                }
+                                batch_closed_unnamed = false;
                             } else {
-                                skip_forward = true;
                                 let bare_sync = batch.len() == 5 && batch[0] == b'S';
                                 let mut resp = Vec::new();
+                                emulated_error = !bare_sync;
                                 if !bare_sync {
                                     resp.extend_from_slice(&Self::create_error_response(
                                         "25P02",
@@ -5121,9 +5353,12 @@ impl ProxyServer {
                                                 && held_unnamed.is_none())
                                             .then(|| {
                                                 plugin_unnamed.as_ref().or_else(|| {
-                                                    session_unnamed_parse
-                                                        .as_ref()
-                                                        .filter(|_| move_off_unnamed_home)
+                                                    // A shard that does not hold it
+                                                    // is given the statement first.
+                                                    session_unnamed_parse.as_ref().filter(|_| {
+                                                        move_off_unnamed_home
+                                                            || state.sharding.is_some()
+                                                    })
                                                 })
                                             })
                                             .flatten(),
@@ -5165,33 +5400,10 @@ impl ProxyServer {
                                             InFlight::Extended {
                                                 ext: ExtBatch {
                                                     batch: &batch,
-                                                    route_sql: pending_route_sql.as_deref().or_else(
-                                                        || {
-                                                            batch_refs
-                                                                .first()
-                                                                .and_then(|n| {
-                                                                    stmt_facts
-                                                                        .get(n)
-                                                                        .and_then(|f| f.sql())
-                                                                        .or_else(|| {
-                                                                            stmt_registry
-                                                                                .get(n)
-                                                                                .and_then(|b| {
-                                                                                    Self::parse_msg_sql(b)
-                                                                                })
-                                                                        })
-                                                                })
-                                                                .or_else(|| {
-                                                                    batch_binds_unnamed
-                                                                        .then(|| {
-                                                                            unnamed_facts
-                                                                                .as_ref()
-                                                                                .and_then(|f| f.sql())
-                                                                        })
-                                                                        .flatten()
-                                                                })
-                                                        },
-                                                    ),
+                                                    // Not the text of a statement prepared
+                                                    // earlier: a node hint in it would send
+                                                    // the batch back to the failed node.
+                                                    route_sql: pending_route_sql.as_deref(),
                                                     wait_ready,
                                                     defines: &batch_defines,
                                                     unnamed: held_unnamed.as_ref(),
@@ -5275,19 +5487,6 @@ impl ProxyServer {
                                     ext_hooks.clear_unnamed();
                                 }
                             }
-                            // A transaction end the emulation let through was
-                            // refused with the failed-transaction status: the
-                            // client is still in its failed transaction, so
-                            // the emulation goes on (later statements get
-                            // 25P02, never autocommit on the new backend).
-                            if aborted_end
-                                && session
-                                    .last_rfq_status
-                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                    == b'E'
-                            {
-                                tr.tx_aborted = true;
-                            }
                         }
                         if offload_on {
                             Self::note_home(
@@ -5313,6 +5512,27 @@ impl ProxyServer {
                         let delivered = forwarded && (!faulted || tr.fault_resent);
                         if let Some(n) = used_node {
                             current_node = Some(n);
+                        }
+                        // With sharding, a Flush batch that only prepares is
+                        // ended on its shard at once: from here on it counts
+                        // as one that a Sync ended, and the next statement is
+                        // routed by itself. The client got no ReadyForQuery.
+                        let settled = state.sharding.is_some()
+                            && session.flush_settled.swap(false, Ordering::Relaxed)
+                            && !wait_ready
+                            && delivered;
+                        let (batch, wait_ready) = if settled {
+                            (Self::flush_as_sync(&batch), true)
+                        } else {
+                            (batch, wait_ready)
+                        };
+                        let settled_failed =
+                            settled && session.cycle_errored.load(Ordering::Relaxed);
+                        if state.sharding.is_some()
+                            && delivered
+                            && (pending_unnamed_parse.is_some() || batch_closed_unnamed)
+                        {
+                            Self::orphan_unnamed_elsewhere(conns, current_node.as_deref());
                         }
                         if delivered {
                             if let Some(p) = pending_unnamed_parse.take() {
@@ -5345,6 +5565,27 @@ impl ProxyServer {
                                 state,
                                 config,
                             );
+                        }
+                        // The mirror takes simple queries only.
+                        let mirror = state.mirror.as_ref().filter(|_| {
+                            delivered
+                                && runs
+                                && state.cutover.load().is_none()
+                                && !session.cycle_errored.load(Ordering::Relaxed)
+                        });
+                        if let Some(mirror) = mirror {
+                            let ran = super::sql_prepared::executed_texts(
+                                &batch,
+                                held_unnamed
+                                    .as_ref()
+                                    .or(session_unnamed_parse.as_ref())
+                                    .map(|(parse, _)| &parse[..]),
+                                &stmt_registry,
+                            );
+                            let writes = ran.iter().filter(|sql| {
+                                Self::tr_classify(sql, &state.tr_read_policy) == StmtKind::Write
+                            });
+                            mirror.note_unmirrored(writes.count());
                         }
                         // What the batch did to state only the session's
                         // backend has: a Flush leaves its cycle open (inside
@@ -5382,11 +5623,29 @@ impl ProxyServer {
                                 b'T'
                             };
                             let ext_failed = session.cycle_errored.load(Ordering::Relaxed);
+                            // A statement clears marks where it is executed,
+                            // not where it is parsed or bound.
+                            let bound_effect = if bound_effect.clears == 0 {
+                                bound_effect
+                            } else {
+                                let earlier = session_unnamed_parse
+                                    .as_ref()
+                                    .filter(|_| !batch_parsed_unnamed);
+                                let ran = super::sql_prepared::executed_texts(
+                                    &batch,
+                                    held_unnamed
+                                        .as_ref()
+                                        .or(earlier)
+                                        .map(|(parse, _)| &parse[..]),
+                                    &stmt_registry,
+                                );
+                                bound_effect.executed(&ran)
+                            };
                             tr.bound.apply(
                                 bound_effect,
                                 status_before,
                                 ext_status_after,
-                                ext_failed,
+                                ext_failed || session.copy_in_progress.load(Ordering::Relaxed),
                             );
                             if tr.restore_temp_tables || tr.restore_cursors {
                                 let executed = super::sql_prepared::executed_texts(
@@ -5404,34 +5663,27 @@ impl ProxyServer {
                                         ext_failed,
                                     );
                                 }
-                                if let Some(restorer) = state.cursor_restorer.as_ref() {
-                                    let cursors: Vec<_> =
-                                        tr.held_cursors.iter().map(|(c, _)| c.clone()).collect();
-                                    restorer.sync_session_cursors(session.id, &cursors).await;
-                                }
                             }
                         }
                         // A session-level advisory lock the batch takes is
                         // held by the connection it reached (one refused or
                         // answered before any backend took none, and one cut
                         // short by a fault died with that connection).
+                        if track_session_locks {
+                            unlocks.on_boundary(delivered, takes_locks);
+                        }
                         if takes_locks && delivered {
                             if let Some(bc) = current_node.as_ref().and_then(|n| conns.get_mut(n)) {
                                 bc.session_locks = true;
                             }
-                        } else if cycle_releases_locks
-                            && runs
-                            && delivered
-                            && !session.cycle_errored.load(Ordering::Relaxed)
-                        {
-                            // `pg_advisory_unlock_all()` / `DISCARD ALL` executed
-                            // without an error (an unlock holds even if the
-                            // transaction fails later): the connection that
-                            // answered holds no session-level lock.
+                        } else if wait_ready && delivered && unlocks.succeeded(session) {
+                            // `pg_advisory_unlock_all()` or `DISCARD ALL` ran:
+                            // the connection that answered holds no
+                            // session-level lock. Read at the Sync only, as
+                            // answers to a Flush may still be on their way.
                             if let Some(bc) = current_node.as_ref().and_then(|n| conns.get_mut(n)) {
                                 bc.session_locks = false;
                             }
-                            cycle_releases_locks = false;
                         }
                         // Extended-protocol SETs (JDBC, Npgsql and tokio-postgres
                         // send `SET` this way) and transaction ends, tracked
@@ -5495,11 +5747,20 @@ impl ProxyServer {
                         }
                         if !skip_forward {
                             if forwarded || faulted {
+                                // Only a recorded transaction's history needs
+                                // the text of a statement prepared earlier.
+                                let records = tr.record_tx
+                                    && (!wait_ready
+                                        || tr.prev_status != b'I'
+                                        || session.in_transaction.load(Ordering::Relaxed));
                                 Self::tr_after_extended(
                                     tr,
                                     ExtBatch {
                                         batch: &batch,
                                         route_sql: pending_route_sql.as_deref().or_else(|| {
+                                            if !records {
+                                                return None;
+                                            }
                                             batch_refs
                                                 .first()
                                                 .and_then(|n| {
@@ -5529,9 +5790,11 @@ impl ProxyServer {
                                             && held_unnamed.is_none())
                                         .then(|| {
                                             plugin_unnamed.as_ref().or_else(|| {
-                                                session_unnamed_parse
-                                                    .as_ref()
-                                                    .filter(|_| faulted || move_off_unnamed_home)
+                                                session_unnamed_parse.as_ref().filter(|_| {
+                                                    faulted
+                                                        || move_off_unnamed_home
+                                                        || state.sharding.is_some()
+                                                })
                                             })
                                         })
                                         .flatten(),
@@ -5558,7 +5821,10 @@ impl ProxyServer {
                                     && current_node
                                         .as_ref()
                                         .and_then(|n| conns.get(n))
-                                        .is_some_and(|bc| bc.unnamed_sig.as_ref() == Some(sig))
+                                        .is_some_and(|bc| {
+                                            bc.unnamed_sig.as_ref() == Some(sig)
+                                                && !bc.unnamed_stale.statement
+                                        })
                                 {
                                     plugin_unnamed = None;
                                 }
@@ -5621,15 +5887,17 @@ impl ProxyServer {
                         // client owing the cycle's Sync; a Sync, or a batch a
                         // backend took (`tr.ext_dispatched` then), settles
                         // that.
-                        refused_flush = !wait_ready && !delivered;
+                        // So does one that failed on its shard and was ended
+                        // there.
+                        refused_flush = settled_failed || (!wait_ready && !delivered);
                         // The client was told its cycle failed there: the
                         // rest of it, up to that Sync, is discarded, as
                         // PostgreSQL skips to the Sync after an error. A later
                         // chunk never runs (nor commits at the Sync) behind
-                        // the error, and the cycle gets that one error. The
-                        // aborted-transaction emulation answers each batch
-                        // itself.
-                        if refused_flush && !skip_forward {
+                        // the error, and the cycle gets that one error. What
+                        // the aborted-transaction emulation answered without
+                        // an error (the end of the transaction) goes on.
+                        if refused_flush && (!skip_forward || emulated_error) {
                             cycle_refused = true;
                         }
                         Self::sync_session_gucs(tr, session, &mut synced_guc_state);
@@ -5639,7 +5907,7 @@ impl ProxyServer {
                         // the backend still holds a cycle open.
                         #[cfg(feature = "pool-modes")]
                         if wait_ready && !tr.ext_dispatched && tr.ext_copy_end.is_none() {
-                            Self::release_to_pool_if_idle(
+                            Self::release_used_conns(
                                 conns,
                                 current_node.as_deref(),
                                 session,
@@ -5748,7 +6016,11 @@ impl ProxyServer {
                             pending_route_sql = None;
                             pending_unnamed_parse = None;
                             batch_closed_unnamed = false;
-                            cycle_releases_locks = false;
+                            // (A Sync refused before the backend leaves its
+                            // cycle open there.)
+                            if track_session_locks && !tr.ext_dispatched {
+                                unlocks = CycleUnlocks::default();
+                            }
                             cycle_route = CycleRoute::default();
                             ext_hooks.end_cycle();
                             batch_defines.clear();
@@ -5760,7 +6032,10 @@ impl ProxyServer {
                             batch_flushed = false;
                             batch_parsed_unnamed = false;
                             batch_binds_unnamed = false;
-                            super::worker_local::record_query_completed(&state.metrics);
+                            // (The client's own Sync counts the request.)
+                            if !settled {
+                                super::worker_local::record_query_completed(&state.metrics);
+                            }
                         } else if !skip_forward {
                             batch_flushed = true;
                         }
@@ -6109,6 +6384,30 @@ mod client_unit_tests {
 
     fn sync_frame() -> Vec<u8> {
         wire(b'S', &[])
+    }
+
+    /// A simple Query proves only what was sent before it, and a batch dropped
+    /// before the backend leaves nothing behind.
+    #[test]
+    fn a_query_settles_only_the_sent_part_of_a_cycle() {
+        let mut unlocks = CycleUnlocks::default();
+        unlocks.on_bind(b"\0\0", false, 8);
+        unlocks.on_execute(b"\0");
+        unlocks.on_boundary(true, false);
+        // Received, not flushed yet: it runs after the Query.
+        unlocks.on_bind(b"p\0\0", true, 8);
+        unlocks.on_execute(b"p\0");
+        assert!(!unlocks.ended_by_query());
+        assert_eq!((unlocks.executes, unlocks.sent, unlocks.first), (1, 0, 1));
+        unlocks.on_boundary(true, false);
+        assert!(unlocks.ended_by_query());
+        assert!(!unlocks.ended_by_query(), "counted once");
+
+        unlocks.on_bind(b"p\0\0", true, 8);
+        unlocks.on_boundary(false, false);
+        unlocks.on_execute(b"p\0");
+        unlocks.on_boundary(true, false);
+        assert!(!unlocks.ended_by_query(), "its Bind was dropped");
     }
 
     #[test]

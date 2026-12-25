@@ -106,6 +106,32 @@ fn facts_agree_with_legacy_classifiers() {
     }
 }
 
+/// Text that is not UTF-8 is never taken for a statement that changes
+/// nothing; a write is still recognised by its first word.
+#[test]
+fn unreadable_text_gets_the_safe_answers() {
+    for (text, write) in [
+        (&b"SET app.tenant = 'Soci\xe9t\xe9'\0"[..], true),
+        (&b"/* caf\xe9 */ INSERT INTO t VALUES (1)\0"[..], true),
+        (&b"SELECT 'caf\xe9'\0"[..], false),
+    ] {
+        let msg = crate::protocol::Message::new(
+            crate::protocol::MessageType::Query,
+            bytes::BytesMut::from(text),
+        );
+        let mut f = StmtFacts::of_query(&msg);
+        assert_eq!(f.is_write(), write, "{text:?}");
+        assert!(!f.is_standby_read(&super::super::TrReadPolicy::default()));
+        #[cfg(any(feature = "pool-modes", feature = "edge-proxy"))]
+        assert!(f.leaves_session_state());
+        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+        {
+            assert!(f.has_interior_semicolon());
+            assert!(!f.is_cacheable_read(crate::sql_text::VolatileScan::builtin()));
+        }
+    }
+}
+
 /// LAZINESS CONTRACT (the reason the memo is `Option`-celled rather
 /// than computed up front): building the facts — the one thing the
 /// forward path does for EVERY simple query — classifies nothing at
@@ -246,10 +272,9 @@ fn interior_semicolon_only_counts_non_trailing() {
     }
 }
 
-/// `of_query` borrows the SQL carried by a `Query` message, and a
-/// payload that is not a valid query cstring falls back to the empty
-/// statement — for which every classifier answers `false`, the same
-/// fallback each individual call site used before the facts existed.
+/// `of_query` borrows the SQL carried by a `Query` message. A payload that
+/// is not a valid query cstring gives the empty statement with the answers
+/// that are safe for text nobody could read.
 #[test]
 fn of_query_reads_the_message_payload() {
     let msg = crate::protocol::QueryMessage {
@@ -266,9 +291,9 @@ fn of_query_reads_the_message_payload() {
     assert_eq!(f.sql, "");
     assert!(!f.is_write());
     #[cfg(any(feature = "pool-modes", feature = "edge-proxy"))]
-    assert!(!f.leaves_session_state());
+    assert!(f.leaves_session_state());
     #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
     assert!(!f.is_cacheable_read(crate::sql_text::VolatileScan::builtin()));
     #[cfg(feature = "edge-proxy")]
-    assert!(!f.has_interior_semicolon());
+    assert!(f.has_interior_semicolon());
 }

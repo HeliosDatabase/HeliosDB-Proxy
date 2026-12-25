@@ -361,7 +361,8 @@ mod schema_route_px_f11_tests {
             });
         let svc = ProxyServer::build_schema_routing(&cfg);
 
-        // Parse-less unnamed Bind resolves through `prior_unnamed`.
+        // An unnamed Bind without its Parse resolves through the statement
+        // passed for it; without one the batch is not placed.
         let prior = (
             bytes::Bytes::from(parse_frame("", "SELECT count(*) FROM events")),
             bytes::Bytes::new(),
@@ -376,6 +377,15 @@ mod schema_route_px_f11_tests {
             &cfg,
         );
         assert_eq!(placed.and_then(|p| p.tag), Some(RouteTag::Analytics));
+        assert!(ProxyServer::batch_schema_placement(
+            &svc,
+            None,
+            &bind_only,
+            None,
+            &HashMap::new(),
+            &cfg,
+        )
+        .is_none());
 
         // Mixing an OLAP statement with an untagged OLTP statement does not
         // misroute the cycle onto analytics.
