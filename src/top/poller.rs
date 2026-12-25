@@ -669,12 +669,10 @@ async fn poll_one_proxy(
                             .as_u64()
                             .or_else(|| s["requests"].as_u64())
                             .unwrap_or(0);
-                        let pct = s["share_pct"].as_f64().unwrap_or_else(|| {
-                            if shard_sum > 0 {
-                                (q as f64 / shard_sum as f64) * 100.0
-                            } else {
-                                0.0
-                            }
+                        let pct = s["share_pct"].as_f64().unwrap_or(if shard_sum > 0 {
+                            (q as f64 / shard_sum as f64) * 100.0
+                        } else {
+                            0.0
                         });
                         per_shard_stats.insert(id, (q, pct));
                     }

@@ -272,14 +272,12 @@ fn proxy_node_shares(
                         .map(|(c, _)| *c as f64)
                         .filter(|&c| c > 0.0)
                 })
-                .unwrap_or_else(|| {
-                    if is_pri {
-                        p.primary_qps
-                    } else if n.healthy && n.enabled {
-                        p.offload_read_qps / rep_cnt
-                    } else {
-                        0.0
-                    }
+                .unwrap_or(if is_pri {
+                    p.primary_qps
+                } else if n.healthy && n.enabled {
+                    p.offload_read_qps / rep_cnt
+                } else {
+                    0.0
                 })
         })
         .collect();

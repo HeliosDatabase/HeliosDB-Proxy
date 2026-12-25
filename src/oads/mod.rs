@@ -557,15 +557,17 @@ impl OadsRegistry {
     }
 
     /// Run HTTP `before_request` hooks and collect outbound headers.
-    pub async fn run_http_before_request(
-        &self,
-        ctx: &OadsRequestContext,
-    ) -> Result<Vec<(String, String)>, OadsRefusal> {
-        let mut headers = Vec::new();
-        for h in &self.http_hooks {
-            headers.extend(h.before_request(ctx).await?);
-        }
-        Ok(headers)
+    pub fn run_http_before_request<'a>(
+        &'a self,
+        ctx: &'a OadsRequestContext,
+    ) -> OadsFuture<'a, Result<Vec<(String, String)>, OadsRefusal>> {
+        Box::pin(async move {
+            let mut headers = Vec::new();
+            for h in &self.http_hooks {
+                headers.extend(h.before_request(ctx).await?);
+            }
+            Ok(headers)
+        })
     }
 
     /// Run HTTP `after_response` hooks and collect outbound headers.
@@ -598,16 +600,18 @@ impl OadsRegistry {
     }
 
     /// Run MCP `before_tool_call` gates across all registered hooks.
-    pub async fn run_mcp_before_tool_call(
-        &self,
-        ctx: &OadsRequestContext,
-        tool_name: &str,
-        args: &Value,
-    ) -> Result<(), OadsRefusal> {
-        for h in &self.mcp_hooks {
-            h.before_tool_call(ctx, tool_name, args).await?;
-        }
-        Ok(())
+    pub fn run_mcp_before_tool_call<'a>(
+        &'a self,
+        ctx: &'a OadsRequestContext,
+        tool_name: &'a str,
+        args: &'a Value,
+    ) -> OadsFuture<'a, Result<(), OadsRefusal>> {
+        Box::pin(async move {
+            for h in &self.mcp_hooks {
+                h.before_tool_call(ctx, tool_name, args).await?;
+            }
+            Ok(())
+        })
     }
 
     /// Dispatch a custom MCP tool call to the first [`OadsMcpHook`] that handles it.
