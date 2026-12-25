@@ -52,38 +52,14 @@ impl PluginMetrics {
             self.global.total_errors.fetch_add(1, Ordering::Relaxed);
         }
 
-        // Update plugin-specific stats
-        {
-            let mut entry = self
-                .plugin_stats
+        // Update plugin-specific stats without allocating the key on steady-state hits.
+        if let Some(mut entry) = self.plugin_stats.get_mut(plugin_name) {
+            entry.record(hook, latency, success);
+        } else {
+            self.plugin_stats
                 .entry(plugin_name.to_string())
-                .or_insert_with(PluginStatsInner::new);
-
-            entry.total_calls += 1;
-            if success {
-                entry.successful_calls += 1;
-            } else {
-                entry.failed_calls += 1;
-            }
-            entry.total_latency += latency;
-
-            if latency > entry.max_latency {
-                entry.max_latency = latency;
-            }
-            if entry.min_latency == Duration::ZERO || latency < entry.min_latency {
-                entry.min_latency = latency;
-            }
-
-            // Update per-hook stats
-            let hook_entry = entry
-                .hook_stats
-                .entry(hook)
-                .or_insert_with(HookStatsInner::new);
-            hook_entry.calls += 1;
-            hook_entry.latency += latency;
-            if !success {
-                hook_entry.errors += 1;
-            }
+                .or_insert_with(PluginStatsInner::new)
+                .record(hook, latency, success);
         }
 
         // Update hook latency histogram
@@ -247,6 +223,33 @@ impl PluginStatsInner {
         }
     }
 
+    fn record(&mut self, hook: HookType, latency: Duration, success: bool) {
+        self.total_calls += 1;
+        if success {
+            self.successful_calls += 1;
+        } else {
+            self.failed_calls += 1;
+        }
+        self.total_latency += latency;
+
+        if latency > self.max_latency {
+            self.max_latency = latency;
+        }
+        if self.min_latency == Duration::ZERO || latency < self.min_latency {
+            self.min_latency = latency;
+        }
+
+        let hook_entry = self
+            .hook_stats
+            .entry(hook)
+            .or_insert_with(HookStatsInner::new);
+        hook_entry.calls += 1;
+        hook_entry.latency += latency;
+        if !success {
+            hook_entry.errors += 1;
+        }
+    }
+
     fn to_public(&self) -> PluginStats {
         PluginStats {
             total_calls: self.total_calls,
@@ -343,61 +346,97 @@ pub struct HookLatency {
     pub max: Duration,
 }
 
-/// Latency histogram
+/// Sub-bucket precision bits for [`LatencyHistogram`] (16 linear sub-buckets
+/// per power-of-two nanosecond band, ~6.25% max relative error).
+const HIST_SUB_BITS: u32 = 4;
+const HIST_SUB_COUNT: usize = 1 << HIST_SUB_BITS;
+const HIST_SUB_MASK: u64 = (HIST_SUB_COUNT as u64) - 1;
+/// Exact coverage across the full `u64` nanosecond range:
+/// band 0 covers `0..16`, bands `1..=60` cover `16..=u64::MAX`.
+const HIST_NUM_BUCKETS: usize = (64 - HIST_SUB_BITS as usize + 1) * HIST_SUB_COUNT;
+
+/// Fixed-size O(1) log-linear latency histogram (zero per-call allocation or sorting).
 struct LatencyHistogram {
-    /// Recorded latencies (sorted)
-    latencies: Vec<Duration>,
-
-    /// Maximum latency
+    buckets: Box<[u64; HIST_NUM_BUCKETS]>,
+    count: u64,
     max: Duration,
-
-    /// Sum for average
-    sum: Duration,
+    sum_ns: u128,
 }
 
 impl LatencyHistogram {
     fn new() -> Self {
         Self {
-            latencies: Vec::new(),
+            buckets: Box::new([0u64; HIST_NUM_BUCKETS]),
+            count: 0,
             max: Duration::ZERO,
-            sum: Duration::ZERO,
+            sum_ns: 0,
         }
     }
 
+    #[inline]
+    fn bucket_index(ns: u64) -> usize {
+        if ns < HIST_SUB_COUNT as u64 {
+            return ns as usize;
+        }
+        let exp = 63 - ns.leading_zeros();
+        let group = (exp - HIST_SUB_BITS) + 1;
+        let sub = (ns >> (exp - HIST_SUB_BITS)) & HIST_SUB_MASK;
+        let idx = ((group as usize) << HIST_SUB_BITS) + sub as usize;
+        idx.min(HIST_NUM_BUCKETS - 1)
+    }
+
+    #[inline]
+    fn bucket_upper_bound_ns(idx: usize) -> u64 {
+        if idx < HIST_SUB_COUNT {
+            return idx as u64;
+        }
+        let group = idx >> HIST_SUB_BITS;
+        let sub = (idx & (HIST_SUB_COUNT - 1)) as u64;
+        let shift = (group - 1) as u32;
+        let base = (HIST_SUB_COUNT as u64 + sub) << shift;
+        base.saturating_add((1u64 << shift) - 1)
+    }
+
+    #[inline]
     fn record(&mut self, latency: Duration) {
-        self.latencies.push(latency);
-        self.sum += latency;
+        let ns = latency.as_nanos().min(u64::MAX as u128) as u64;
+        let idx = Self::bucket_index(ns);
+        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+        self.count = self.count.saturating_add(1);
+        self.sum_ns = self.sum_ns.saturating_add(latency.as_nanos());
         if latency > self.max {
             self.max = latency;
-        }
-
-        // Keep sorted for percentile calculations
-        // In production, would use a more efficient data structure
-        self.latencies.sort();
-
-        // Limit size to prevent memory growth
-        if self.latencies.len() > 10000 {
-            self.latencies.drain(0..5000);
         }
     }
 
     fn percentile(&self, p: f64) -> Duration {
-        if self.latencies.is_empty() {
+        if self.count == 0 {
             return Duration::ZERO;
         }
-        let idx = ((self.latencies.len() as f64) * p / 100.0) as usize;
-        let idx = idx.min(self.latencies.len() - 1);
-        self.latencies[idx]
+        let target = ((self.count as f64) * p / 100.0).ceil().max(1.0) as u64;
+        let max_ns = self.max.as_nanos().min(u64::MAX as u128) as u64;
+        let mut cumulative = 0u64;
+        for (idx, &bucket_count) in self.buckets.iter().enumerate() {
+            if bucket_count == 0 {
+                continue;
+            }
+            cumulative = cumulative.saturating_add(bucket_count);
+            if cumulative >= target {
+                return Duration::from_nanos(Self::bucket_upper_bound_ns(idx).min(max_ns));
+            }
+        }
+        self.max
     }
 
     fn to_latency(&self) -> HookLatency {
+        let avg = if self.count == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_nanos((self.sum_ns / u128::from(self.count)).min(u64::MAX as u128) as u64)
+        };
         HookLatency {
-            count: self.latencies.len() as u64,
-            avg: if self.latencies.is_empty() {
-                Duration::ZERO
-            } else {
-                self.sum / self.latencies.len() as u32
-            },
+            count: self.count,
+            avg,
             p50: self.percentile(50.0),
             p90: self.percentile(90.0),
             p99: self.percentile(99.0),
@@ -619,5 +658,60 @@ mod tests {
         assert!(stats.uptime.is_some());
 
         metrics.record_plugin_unload("test-plugin");
+    }
+
+    #[test]
+    fn latency_histogram_bucket_boundaries() {
+        for ns in [0u64, 1, 15, 16, 31, 32, 1024, 1_000_000, u64::MAX] {
+            let idx = LatencyHistogram::bucket_index(ns);
+            assert!(idx < HIST_NUM_BUCKETS, "ns={ns} idx={idx}");
+            let upper = LatencyHistogram::bucket_upper_bound_ns(idx);
+            assert!(upper >= ns, "ns={ns} upper={upper}");
+        }
+    }
+
+    #[test]
+    fn latency_histogram_constant_cost_at_14k_vs_1k() {
+        let early = PluginMetrics::new();
+        // Warm up entry creation.
+        early.record_hook_call("p", HookType::PreQuery, Duration::from_micros(5), true);
+        let t0 = Instant::now();
+        for i in 0..1_000u64 {
+            early.record_hook_call(
+                "p",
+                HookType::PreQuery,
+                Duration::from_micros((i % 200) + 1),
+                true,
+            );
+        }
+        let early_per_call = t0.elapsed().as_nanos() as f64 / 1_000.0;
+
+        let late = PluginMetrics::new();
+        for i in 0..13_000u64 {
+            late.record_hook_call(
+                "p",
+                HookType::PreQuery,
+                Duration::from_micros((i % 200) + 1),
+                true,
+            );
+        }
+        let t1 = Instant::now();
+        for i in 0..1_000u64 {
+            late.record_hook_call(
+                "p",
+                HookType::PreQuery,
+                Duration::from_micros((i % 200) + 1),
+                true,
+            );
+        }
+        let late_per_call = t1.elapsed().as_nanos() as f64 / 1_000.0;
+
+        let h = late.get_hook_latency(HookType::PreQuery);
+        assert_eq!(h.count, 14_000);
+        assert!(h.p50 <= h.p90 && h.p90 <= h.p99 && h.p99 <= h.max);
+        assert!(
+            late_per_call <= early_per_call * 4.0 + 2_000.0,
+            "expected O(1) per-call cost: early={early_per_call:.1}ns late={late_per_call:.1}ns"
+        );
     }
 }

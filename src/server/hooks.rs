@@ -36,7 +36,15 @@ impl ProxyServer {
 
             let query_msg = match QueryMessage::parse(msg.payload.clone()) {
                 Ok(q) => q,
-                Err(_) => return (msg, PreQueryAction::Forward, false),
+                Err(e) => {
+                    return (
+                        msg,
+                        PreQueryAction::Block(format!(
+                            "statement could not be parsed for plugin inspection: {e}"
+                        )),
+                        false,
+                    );
+                }
             };
 
             let mut ctx = Self::build_query_context(&query_msg.query, session, Some(state));
@@ -525,7 +533,11 @@ impl ProxyServer {
             }
             let query_msg = match QueryMessage::parse(msg.payload.clone()) {
                 Ok(q) => q,
-                Err(_) => return RouteOverride::None,
+                Err(e) => {
+                    return RouteOverride::Block(format!(
+                        "statement could not be parsed for route plugin inspection: {e}"
+                    ));
+                }
             };
             let ctx = Self::build_query_context(&query_msg.query, session, Some(state));
             Self::route_result_override(pm.execute_route(&ctx))

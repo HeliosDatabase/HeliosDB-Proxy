@@ -515,9 +515,9 @@ impl ExtHooks {
         let _ = record_aborted_undo;
         match msg.msg_type {
             MessageType::Parse => {
-                // A malformed Parse is the backend's to answer.
+                // A malformed Parse cannot be inspected by active hooks.
                 let Some((name, text)) = ProxyServer::parse_name_and_text(&msg.payload) else {
-                    return StmtGate::Pass;
+                    return ProxyServer::unreadable_statement(state);
                 };
                 let Ok(sql) = std::str::from_utf8(text) else {
                     let gate = ProxyServer::unreadable_statement(state);
@@ -1603,5 +1603,261 @@ mod ext_hooks_unit_tests {
             .combine_route(RouteOverride::Node("analytics-2".into()))
             .is_ok());
         assert_eq!(hooks.route, RouteOverride::Node("analytics-2".into()));
+    }
+
+    #[cfg(feature = "wasm-plugins")]
+    fn test_session() -> Arc<ClientSession> {
+        let id = Uuid::new_v4();
+        let client_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        Arc::new(ClientSession {
+            id,
+            client_addr,
+            client_ip_str: client_addr.ip().to_string(),
+            session_id_str: id.to_string(),
+            current_node: RwLock::new(None),
+            in_transaction: std::sync::atomic::AtomicBool::new(false),
+            copy_in_progress: std::sync::atomic::AtomicBool::new(false),
+            last_rfq_status: std::sync::atomic::AtomicU8::new(b'I'),
+            last_response_error: std::sync::atomic::AtomicBool::new(false),
+            cycle_completions: std::sync::atomic::AtomicU32::new(0),
+            cycle_errored: std::sync::atomic::AtomicBool::new(false),
+            cycle_counted: std::sync::atomic::AtomicBool::new(true),
+            last_response_digest: std::sync::atomic::AtomicU64::new(0),
+            last_response_unverifiable: std::sync::atomic::AtomicBool::new(false),
+            early_observation: std::sync::Mutex::new(None),
+            tr_replay_tainted: std::sync::atomic::AtomicBool::new(false),
+            backend_credential: RwLock::new(None),
+            #[cfg(feature = "query-cache")]
+            tx_cache_stage: std::sync::Mutex::new(TxCacheStage::default()),
+            #[cfg(feature = "query-cache")]
+            cache_unseen_write: std::sync::atomic::AtomicBool::new(false),
+            journal_response_prefix: std::sync::Mutex::new(None),
+            journal_response_pending: std::sync::atomic::AtomicBool::new(false),
+            journal: std::sync::Mutex::new(crate::journal_capture::SessionCapture::default()),
+            journal_armed: std::sync::atomic::AtomicBool::new(false),
+            journal_open: std::sync::atomic::AtomicBool::new(false),
+            tx_state: RwLock::new(TransactionState::default()),
+            variables: RwLock::new(HashMap::new()),
+            created_at: chrono::Utc::now(),
+            tr_mode: crate::config::TrMode::default(),
+            #[cfg(feature = "lag-routing")]
+            last_write_at: RwLock::new(None),
+            #[cfg(feature = "pool-modes")]
+            pool_client_id: crate::pool::lease::ClientId::default(),
+            #[cfg(feature = "wasm-plugins")]
+            plugin_identity: RwLock::new(None),
+            #[cfg(feature = "wasm-plugins")]
+            plugin_context: std::sync::OnceLock::new(),
+            #[cfg(feature = "query-cache")]
+            cache_ineligible: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+            parameter_changes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+            cache_startup_namespace: std::sync::OnceLock::new(),
+            branch_blockers: std::sync::atomic::AtomicU8::new(0),
+            branch_home: std::sync::OnceLock::new(),
+            #[cfg(feature = "query-cache")]
+            cache_effective_namespace: std::sync::Mutex::new(None),
+            #[cfg(feature = "edge-proxy")]
+            edge_ineligible: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "edge-proxy")]
+            pending_edge_copy_tables: std::sync::Mutex::new(None),
+            #[cfg(feature = "rate-limiting")]
+            rate_limit_key: std::sync::OnceLock::new(),
+            #[cfg(feature = "rate-limiting")]
+            rate_permit: parking_lot::Mutex::new(None),
+            #[cfg(feature = "rate-limiting")]
+            rate_permit_held: std::sync::atomic::AtomicBool::new(false),
+            journal_identity: parking_lot::Mutex::new(Default::default()),
+            journal_identity_generation: std::sync::atomic::AtomicU64::new(1),
+            journal_identity_resolved: std::sync::atomic::AtomicU64::new(0),
+            startup_slot: parking_lot::Mutex::new(None),
+            tenant: std::sync::OnceLock::new(),
+            startup_tenant_slot: parking_lot::Mutex::new(None),
+            tenant_client_slot: parking_lot::Mutex::new(None),
+            #[cfg(feature = "auth-proxy")]
+            auth_identity: std::sync::OnceLock::new(),
+            #[cfg(feature = "pool-modes")]
+            stale_lease: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "pool-modes")]
+            fresh_dial: std::sync::atomic::AtomicBool::new(false),
+            sql_prepared: parking_lot::Mutex::new(Default::default()),
+            sql_prepared_live: std::sync::atomic::AtomicBool::new(false),
+            reads_pinned: std::sync::atomic::AtomicBool::new(false),
+            read_node: parking_lot::Mutex::new(None),
+            last_write: parking_lot::Mutex::new(None),
+            tenant_charge: std::sync::OnceLock::new(),
+            cancel_key: std::sync::OnceLock::new(),
+            cancels: Default::default(),
+            drain_waker: parking_lot::Mutex::new(None),
+            batch_eligible: std::sync::atomic::AtomicBool::new(false),
+            required_min_lsn: std::sync::atomic::AtomicU64::new(0),
+            explicit_min_lsn: std::sync::atomic::AtomicBool::new(false),
+            query_min_lsn: std::sync::atomic::AtomicU64::new(0),
+            guc_snapshot: parking_lot::Mutex::new(Default::default()),
+            cockroach_backend: std::sync::atomic::AtomicBool::new(false),
+            startup_serializable: std::sync::atomic::AtomicBool::new(false),
+            startup_snapshot_sensitive: std::sync::atomic::AtomicBool::new(false),
+            database_switched: std::sync::atomic::AtomicBool::new(false),
+            shard_override: parking_lot::Mutex::new(None),
+            tenant_override: parking_lot::Mutex::new(None),
+            pending_sharded_copy: parking_lot::Mutex::new(None),
+            sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
+            sharded_tx_ref_guc: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            sharded_tx_begin: Default::default(),
+            flush_settled: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+            response_error_code: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "query-analytics")]
+            response_rows: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "oads")]
+            oads_session: Arc::new(crate::oads::OadsSessionState::new(
+                id.to_string(),
+                client_addr.ip().to_string(),
+            )),
+        })
+    }
+
+    #[cfg(feature = "wasm-plugins")]
+    #[tokio::test]
+    async fn guard_and_masking_plugins_fail_closed_on_comment_padded_simple_and_extended() {
+        let dir = crate::test_tmp::tempdir();
+        let write_limited = |stem: &str, name: &str, hook: &str| {
+            let wat = format!(
+                r#"(module
+                     (memory (export "memory") 1)
+                     (func (export "alloc") (param $n i32) (result i32)
+                       (if (result i32) (i32.gt_u (local.get $n) (i32.const 512))
+                         (then (i32.const 0))
+                         (else (i32.const 4096))))
+                     (func (export "dealloc") (param i32 i32))
+                     (func (export "{hook}") (param i32 i32) (result i64)
+                       (i64.const 0)))"#
+            );
+            std::fs::write(
+                dir.path().join(format!("{stem}.wasm")),
+                wat::parse_str(&wat).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join(format!("{stem}.json")),
+                serde_json::json!({ "name": name, "version": "1.0.0", "hooks": [hook] })
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        write_limited("10-guard", "guard", "pre_query");
+        write_limited("20-route", "route-guard", "route");
+
+        let mut cfg = ProxyConfig::default();
+        cfg.plugins.enabled = true;
+        cfg.plugins.plugin_dir = dir.path().to_string_lossy().into_owned();
+        cfg.plugins.fuel_metering = false;
+        cfg.plugins.memory_limit_mb = 2;
+        let server = make_server(cfg);
+        let session = test_session();
+
+        for pad in [1024usize, 64 * 1024, 1024 * 1024] {
+            let sql = format!("/*{}*/ SELECT secret FROM users", "a".repeat(pad));
+            let simple_msg = QueryMessage { query: sql.clone() }.encode();
+            match ProxyServer::apply_pre_query_hook(simple_msg, &server.state, &session).1 {
+                PreQueryAction::Block(reason) => {
+                    assert!(reason.contains("guard"), "pad={pad} reason={reason}");
+                }
+                _ => panic!("expected simple PreQueryAction::Block for pad={pad}"),
+            }
+
+            let mut payload = BytesMut::new();
+            payload.put_u8(0);
+            payload.extend_from_slice(sql.as_bytes());
+            payload.put_u8(0);
+            payload.extend_from_slice(&[0, 0]);
+            let parse_msg = Message::new(MessageType::Parse, payload);
+            let mut hooks = ExtHooks::new();
+            match hooks
+                .on_message(
+                    &parse_msg,
+                    &[],
+                    &HashMap::new(),
+                    false,
+                    &session,
+                    &server.state,
+                )
+                .await
+            {
+                StmtGate::Refuse { sqlstate, reason } => {
+                    assert_eq!(sqlstate.as_ref(), "42000", "pad={pad}");
+                    assert!(reason.contains("guard"), "pad={pad} reason={reason}");
+                }
+                _ => panic!("expected extended StmtGate::Refuse for pad={pad}"),
+            }
+        }
+
+        // Malformed/invalid-UTF-8 simple Query must fail closed for both pre_query and route hooks.
+        let mut bad_payload = BytesMut::new();
+        bad_payload.extend_from_slice(b"SELECT '\xff'\0");
+        let bad_query = Message::new(MessageType::Query, bad_payload);
+        assert!(matches!(
+            ProxyServer::apply_pre_query_hook(bad_query.clone(), &server.state, &session).1,
+            PreQueryAction::Block(_)
+        ));
+        assert!(matches!(
+            ProxyServer::apply_route_hook(&bad_query, &server.state, &session),
+            RouteOverride::Block(_)
+        ));
+
+        // Malformed Parse (unterminated C string) must fail closed with 22021 while hooks are active.
+        let bad_parse = Message::new(MessageType::Parse, BytesMut::from(&b"s1\0SELECT 1"[..]));
+        let mut hooks = ExtHooks::new();
+        match hooks
+            .on_message(
+                &bad_parse,
+                &[],
+                &HashMap::new(),
+                false,
+                &session,
+                &server.state,
+            )
+            .await
+        {
+            StmtGate::Refuse { sqlstate, .. } => assert_eq!(sqlstate.as_ref(), "22021"),
+            _ => panic!("expected 22021 refusal for malformed Parse"),
+        }
+
+        // Unload pre_query guard and verify a rewrite/masking plugin also fails closed.
+        let pm = server.state.plugin_manager.as_ref().unwrap();
+        pm.unload_plugin("guard").unwrap();
+        write_limited("15-mask", "mask", "rewrite");
+        pm.load_plugin(&dir.path().join("15-mask.wasm")).unwrap();
+        let sql = format!("/*{}*/ SELECT ssn FROM users", "b".repeat(64 * 1024));
+        let simple_msg = QueryMessage { query: sql.clone() }.encode();
+        match ProxyServer::apply_pre_query_hook(simple_msg, &server.state, &session).1 {
+            PreQueryAction::Block(reason) => assert!(reason.contains("mask"), "{reason}"),
+            _ => panic!("expected simple PreQueryAction::Block for failing masking plugin"),
+        }
+        let mut payload = BytesMut::new();
+        payload.put_u8(0);
+        payload.extend_from_slice(sql.as_bytes());
+        payload.put_u8(0);
+        payload.extend_from_slice(&[0, 0]);
+        let parse_msg = Message::new(MessageType::Parse, payload);
+        let mut hooks = ExtHooks::new();
+        match hooks
+            .on_message(
+                &parse_msg,
+                &[],
+                &HashMap::new(),
+                false,
+                &session,
+                &server.state,
+            )
+            .await
+        {
+            StmtGate::Refuse { sqlstate, reason } => {
+                assert_eq!(sqlstate.as_ref(), "42000");
+                assert!(reason.contains("mask"), "{reason}");
+            }
+            _ => panic!("expected extended StmtGate::Refuse for failing masking plugin"),
+        }
     }
 }
