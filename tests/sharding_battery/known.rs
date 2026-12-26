@@ -213,14 +213,14 @@ impl Known {
 
 pub static KNOWN: &[Known] = &[
     // ---- Where a statement runs ----
-    known("or-condition", Fails(Kind::Rows), |d| {
+    known("or-condition", Fixed, |d| {
         vec![check_that(format!(
             "SELECT id FROM items WHERE id = {} OR amt > 0 ORDER BY id",
             d.a
         ))]
     })
     .documented(),
-    known("not-condition", Fails(Kind::Tag), |d| {
+    known("not-condition", Expect::Refused, |d| {
         vec![check_that(format!(
             "DELETE FROM items WHERE NOT (id = {})",
             d.a
@@ -228,7 +228,7 @@ pub static KNOWN: &[Known] = &[
     })
     .documented(),
     // `k.id = g` is taken for a condition on `items.id`.
-    known("key-of-another-table", Fails(Kind::Rows), |d| {
+    known("key-of-another-table", Fixed, |d| {
         vec![check_that(format!(
             "SELECT i.id FROM items i JOIN kinds k ON k.id = i.grp WHERE k.id = {} ORDER BY i.id",
             d.g
@@ -241,7 +241,7 @@ pub static KNOWN: &[Known] = &[
             d.a
         ))]
     }),
-    known("key-expression", Fails(Kind::Rows), |d| {
+    known("key-expression", Fixed, |d| {
         vec![check_that(format!(
             "SELECT id FROM items WHERE id = {} + {}",
             d.a,
@@ -249,50 +249,45 @@ pub static KNOWN: &[Known] = &[
         ))]
     })
     .documented(),
-    known("insert-key-expression", Fails(Kind::Rows), |d| {
-        vec![
-            setup(format!(
-                "INSERT INTO items (id, amt) VALUES ({} + {}, 1)",
-                d.x,
-                d.y - d.x
-            )),
-            check_that(read(d.y)),
-        ]
+    known("insert-key-expression", Expect::Refused, |d| {
+        vec![check_that(format!(
+            "INSERT INTO items (id, amt) VALUES ({} + {}, 1)",
+            d.x,
+            d.y - d.x
+        ))]
     })
     .documented(),
-    known("insert-key-function", Fails(Kind::Rows), |d| {
+    known("insert-key-function", Expect::Refused, |d| {
         // The row goes to the shard of the key NULL: take a key of another.
         let null = d.keys.shard_of_text(None);
         let key = d.keys.int_after((null + 1) % d.keys.shards(), d.y);
-        vec![
-            setup(format!(
-                "INSERT INTO items (id, amt) VALUES (abs({key}), 1)"
-            )),
-            check_that(read(key)),
-        ]
+        vec![check_that(format!(
+            "INSERT INTO items (id, amt) VALUES (abs({key}), 1)"
+        ))]
     })
     .documented(),
-    known("comma-join", Fails(Kind::Rows), |_| {
+    known("comma-join", Expect::Refused, |_| {
         vec![check_that(
             "SELECT i.id, p.k FROM items i, people p WHERE p.n = i.grp ORDER BY i.id",
         )]
     })
     .documented(),
-    known("update-from", Fails(Kind::Tag), |d| {
+    known("update-from", Expect::Refused, |d| {
         vec![check_that(format!(
             "UPDATE items SET amt = p.n FROM people p WHERE items.id = {} AND p.n = {}",
             d.a, d.g
         ))]
     })
     .documented(),
-    known("several-statements", Fails(Kind::Rows), |d| {
-        vec![
-            setup(format!("{}; {}", insert(&[d.x]), insert(&[d.y]))),
-            check_that(read(d.y)),
-        ]
+    known("several-statements", Expect::Refused, |d| {
+        vec![check_that(format!(
+            "{}; {}",
+            insert(&[d.x]),
+            insert(&[d.y])
+        ))]
     })
     .documented(),
-    known("begin-in-string", Fails(Kind::Rows), |d| {
+    known("begin-in-string", Fixed, |d| {
         vec![
             setup(read(d.a)),
             setup(format!("BEGIN; {}; COMMIT", insert(&[d.y]))),
@@ -300,18 +295,18 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("pipelined-binds", Fails(Kind::Rows), |d| {
+    known("pipelined-binds", Expect::Refused, |d| {
         let part = |id: i32| {
             let sql = "INSERT INTO items (id, amt) VALUES ($1, 1)".to_string();
             (sql, vec![Param::text(0, &id.to_string())])
         };
-        vec![
-            Act::new(Role::Setup, Stmt::batch(vec![part(d.x), part(d.y)])),
-            check_that(read(d.y)),
-        ]
+        vec![Act::new(
+            Role::Check,
+            Stmt::batch(vec![part(d.x), part(d.y)]),
+        )]
     })
     .documented(),
-    known("begin-in-batch", Fails(Kind::Rows), |d| {
+    known("begin-in-batch", Fixed, |d| {
         let parts = vec![
             ("BEGIN".to_string(), Vec::new()),
             (insert(&[d.y]), Vec::new()),
@@ -392,31 +387,30 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("key-update", Fails(Kind::Rows), |d| {
-        vec![
-            setup(format!("UPDATE items SET id = {} WHERE id = {}", d.y, d.a)),
-            check_that(read(d.y)),
-        ]
-    }),
-    known("insert-select", Fails(Kind::Rows), |d| {
-        vec![
-            setup(format!(
-                "INSERT INTO items (id, amt) SELECT {}, amt FROM items WHERE id = {}",
-                d.y, d.a
-            )),
-            check_that(read(d.y)),
-        ]
-    }),
-    known("insert-in-cte", Fails(Kind::Rows), |d| {
+    known("key-update", Expect::Refused, |d| {
+        vec![check_that(format!(
+            "UPDATE items SET id = {} WHERE id = {}",
+            d.y, d.a
+        ))]
+    })
+    .documented(),
+    known("insert-select", Expect::Refused, |d| {
+        vec![check_that(format!(
+            "INSERT INTO items (id, amt) SELECT {}, amt FROM items WHERE id = {}",
+            d.y, d.a
+        ))]
+    })
+    .documented(),
+    known("insert-in-cte", Expect::Refused, |d| {
         vec![
             setup(read(d.a)),
-            setup(format!(
+            check_that(format!(
                 "WITH n AS ({} RETURNING id) SELECT id FROM n",
                 insert(&[d.y])
             )),
-            check_that(read(d.y)),
         ]
-    }),
+    })
+    .documented(),
     known("cursor", Fails(Kind::Rows), |_| {
         vec![
             setup("BEGIN"),
@@ -424,11 +418,11 @@ pub static KNOWN: &[Known] = &[
             check_that("FETCH ALL FROM c"),
         ]
     }),
-    known("parenthesised-select", Fails(Kind::Rows), |_| {
+    known("parenthesised-select", Fixed, |_| {
         vec![check_that("(SELECT id FROM items)")]
     }),
     // ---- Writes for several shards ----
-    known("split-insert-rollback", Fails(Kind::Rows), |d| {
+    known("split-insert-rollback", Fixed, |d| {
         vec![
             setup("BEGIN"),
             setup(insert(&[d.x, d.y])),
@@ -455,7 +449,7 @@ pub static KNOWN: &[Known] = &[
         ))
         .failing()]
     }),
-    known("copy-rollback", Fails(Kind::Rows), |d| {
+    known("copy-rollback", Fixed, |d| {
         let rows = format!("{}\t1\n{}\t1\n", d.x, d.y);
         vec![
             setup("BEGIN"),

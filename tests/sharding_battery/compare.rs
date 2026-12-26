@@ -206,6 +206,37 @@ static REFUSALS: &[Refusal] = &[
         texts: &["exceeded max_merge_memory_bytes"],
         announced: "fails closed with `53200`",
     },
+    Refusal {
+        kind: "key-expression",
+        code: "0A000",
+        texts: &["shard key expression cannot be proved at routing time"],
+        announced: "shard key expression cannot be proved at routing time",
+    },
+    Refusal {
+        kind: "multi-statement",
+        code: "0A000",
+        texts: &[
+            "multi-statement query targets multiple shards",
+            "batch statements target multiple shards",
+        ],
+        announced: "multi-statement query targets multiple shards",
+    },
+    Refusal {
+        kind: "key-update",
+        code: "0A000",
+        texts: &["UPDATE modifying shard key column on sharded table"],
+        announced:
+            "`UPDATE` changing the shard key column across shards are also refused with `0A000`",
+    },
+    Refusal {
+        kind: "unprovable-insert",
+        code: "0A000",
+        texts: &[
+            "INSERT without provable VALUES tuples refused",
+            "data-modifying WITH containing INSERT into sharded table",
+        ],
+        announced: "data-modifying WITH containing INSERT into sharded table",
+    },
 ];
 
 /// The documented refusal that `reply` is, if it is one.
