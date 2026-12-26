@@ -1423,7 +1423,7 @@ impl HttpGateway {
         } = request;
         let bypass_cache_for_consistency = read_consistency == Some(ReadConsistency::Strong);
         #[cfg(not(feature = "query-cache"))]
-        let _ = bypass_cache_for_consistency;
+        let _ = (bypass_cache_for_consistency, tenant);
         #[cfg(feature = "query-cache")]
         let (gw_cache, mut cache_ticket, cache_outcome) = {
             let backend_role = backend_auth

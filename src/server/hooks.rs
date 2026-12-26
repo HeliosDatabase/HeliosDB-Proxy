@@ -368,6 +368,7 @@ impl ProxyServer {
 
     /// Run the Route plugin hook on a message. Only simple-query messages
     /// are inspected; other message types always return `None`.
+    #[cfg(any(feature = "wasm-plugins", test))]
     pub(super) fn apply_route_hook(
         msg: &Message,
         state: &Arc<ServerState>,

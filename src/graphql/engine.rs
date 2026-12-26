@@ -1670,13 +1670,19 @@ impl GraphQLEngine {
                 .await
                 .map_err(|refusal| {
                     let code = match refusal.kind {
+                        #[cfg(feature = "rate-limiting")]
                         crate::server::admission::AdmissionRefusalKind::RateLimited => {
                             crate::graphql::ErrorCode::RateLimited
                         }
-                        crate::server::admission::AdmissionRefusalKind::PluginBlocked
-                        | crate::server::admission::AdmissionRefusalKind::TenantRefused => {
+                        #[cfg(feature = "wasm-plugins")]
+                        crate::server::admission::AdmissionRefusalKind::PluginBlocked => {
                             crate::graphql::ErrorCode::Forbidden
                         }
+                        #[cfg(feature = "multi-tenancy")]
+                        crate::server::admission::AdmissionRefusalKind::TenantRefused => {
+                            crate::graphql::ErrorCode::Forbidden
+                        }
+                        #[cfg(feature = "rate-limiting")]
                         crate::server::admission::AdmissionRefusalKind::Cancelled => {
                             crate::graphql::ErrorCode::Timeout
                         }

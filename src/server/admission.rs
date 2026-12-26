@@ -36,10 +36,18 @@ pub(crate) enum AdmissionEntryPoint {
     PgExtendedParse,
     HttpSql,
     McpQuery,
+    #[cfg(feature = "graphql-gateway")]
     Graphql,
     Sharded,
 }
 
+#[cfg(any(
+    feature = "anomaly-detection",
+    feature = "wasm-plugins",
+    feature = "query-rewriting",
+    feature = "multi-tenancy",
+    feature = "rate-limiting"
+))]
 impl AdmissionEntryPoint {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -47,6 +55,7 @@ impl AdmissionEntryPoint {
             Self::PgExtendedParse => "pg_extended_parse",
             Self::HttpSql => "http_sql",
             Self::McpQuery => "mcp_query",
+            #[cfg(feature = "graphql-gateway")]
             Self::Graphql => "graphql",
             Self::Sharded => "sharded",
         }
@@ -71,12 +80,16 @@ pub(crate) enum RateLimitMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmissionRefusalKind {
     /// Blocked by a WASM `pre_query`, `rewrite`, or `route` plugin (`42000`).
+    #[cfg(feature = "wasm-plugins")]
     PluginBlocked,
     /// Refused by `[multi_tenancy]` row filter or locked `search_path` (`42501`).
+    #[cfg(feature = "multi-tenancy")]
     TenantRefused,
     /// Denied by `[rate_limit]` token/cost bucket or `max_concurrent` (`53400`).
+    #[cfg(feature = "rate-limiting")]
     RateLimited,
     /// Cancelled by a client `CancelRequest` while waiting on a rate limit (`57014`).
+    #[cfg(feature = "rate-limiting")]
     Cancelled,
 }
 
@@ -107,8 +120,13 @@ impl AdmissionRefusal {
 
     pub(crate) fn http_status(&self) -> u16 {
         match self.kind {
-            AdmissionRefusalKind::PluginBlocked | AdmissionRefusalKind::TenantRefused => 403,
+            #[cfg(feature = "wasm-plugins")]
+            AdmissionRefusalKind::PluginBlocked => 403,
+            #[cfg(feature = "multi-tenancy")]
+            AdmissionRefusalKind::TenantRefused => 403,
+            #[cfg(feature = "rate-limiting")]
             AdmissionRefusalKind::RateLimited => 429,
+            #[cfg(feature = "rate-limiting")]
             AdmissionRefusalKind::Cancelled => 499,
         }
     }
@@ -252,28 +270,94 @@ pub(crate) async fn admit_pg_statement<'a>(
     if !any_policy_active(state) {
         return Ok(PgAdmission::pass(sql));
     }
-    let out = run_admission_pipeline(
-        entry,
-        sql,
-        AdmissionEnv::Pg {
+    #[cfg(any(
+        feature = "anomaly-detection",
+        feature = "wasm-plugins",
+        feature = "query-rewriting",
+        feature = "multi-tenancy",
+        feature = "rate-limiting"
+    ))]
+    {
+        #[cfg(not(feature = "rate-limiting"))]
+        let _ = config;
+        let out = run_admission_pipeline(
+            entry,
+            sql,
+            AdmissionEnv::Pg {
+                #[cfg(any(
+                    feature = "anomaly-detection",
+                    feature = "wasm-plugins",
+                    feature = "multi-tenancy",
+                    feature = "rate-limiting"
+                ))]
+                session,
+                state,
+                #[cfg(feature = "rate-limiting")]
+                config,
+            },
+            rate_limit,
+        )
+        .await?;
+        Ok(PgAdmission {
+            sql: out.sql,
+            route: out.route,
+            #[cfg(feature = "wasm-plugins")]
+            cached: out.cached,
+            #[cfg(feature = "wasm-plugins")]
+            plugin_rewrite: out.plugin_rewrite,
+            rewritten_by_plugin: out.rewritten_by_plugin,
+            rewritten_by_rule: out.rewritten_by_rule,
+            tenant_filtered: out.tenant_filtered,
+        })
+    }
+    #[cfg(not(any(
+        feature = "anomaly-detection",
+        feature = "wasm-plugins",
+        feature = "query-rewriting",
+        feature = "multi-tenancy",
+        feature = "rate-limiting"
+    )))]
+    {
+        let _ = (entry, session, config, rate_limit);
+        Ok(PgAdmission::pass(sql))
+    }
+}
+
+/// Stage 5 (`[rate_limit]`) standalone entry point for PG-wire callers that
+/// already ran Stages 1–4 with [`RateLimitMode::Defer`] (such as `client.rs`
+/// ahead of the tenant active-query gate and idle lost-backend failover check,
+/// mirroring extended-protocol `Parse` -> `Sync`).
+pub(crate) async fn admit_pg_rate_limit(
+    final_sql: &str,
+    session: &Arc<ClientSession>,
+    state: &Arc<ServerState>,
+    config: &ProxyConfig,
+    rate_limit: RateLimitMode,
+) -> std::result::Result<(), AdmissionRefusal> {
+    #[cfg(feature = "rate-limiting")]
+    {
+        if state.rate_limiter.is_none() {
+            return Ok(());
+        }
+        let env = AdmissionEnv::Pg {
             session,
             state,
             config,
-        },
-        rate_limit,
-    )
-    .await?;
-    Ok(PgAdmission {
-        sql: out.sql,
-        route: out.route,
-        #[cfg(feature = "wasm-plugins")]
-        cached: out.cached,
-        #[cfg(feature = "wasm-plugins")]
-        plugin_rewrite: out.plugin_rewrite,
-        rewritten_by_plugin: out.rewritten_by_plugin,
-        rewritten_by_rule: out.rewritten_by_rule,
-        tenant_filtered: out.tenant_filtered,
-    })
+        };
+        match rate_limit {
+            RateLimitMode::Defer => Ok(()),
+            RateLimitMode::Pace => {
+                env.pace_rate_limit(final_sql).await;
+                Ok(())
+            }
+            RateLimitMode::Check => env.check_rate_limit(final_sql).await.map(|_| ()),
+        }
+    }
+    #[cfg(not(feature = "rate-limiting"))]
+    {
+        let _ = (final_sql, session, state, config, rate_limit);
+        Ok(())
+    }
 }
 
 /// Clean `pub(crate)` entry point usable directly from
@@ -310,31 +394,94 @@ pub(crate) async fn admit_gateway_statement<'a>(
     if !any_gateway_policy_active(policy) {
         return Ok(GatewayAdmission::pass(sql));
     }
-    let out = run_admission_pipeline(
-        entry,
-        sql,
-        AdmissionEnv::Gateway { policy, who },
-        rate_limit,
-    )
-    .await?;
-    Ok(GatewayAdmission {
-        sql: out.sql,
-        rate_guard: out.rate_guard,
-    })
+    #[cfg(any(
+        feature = "anomaly-detection",
+        feature = "wasm-plugins",
+        feature = "query-rewriting",
+        feature = "multi-tenancy",
+        feature = "rate-limiting"
+    ))]
+    {
+        #[cfg(not(any(
+            feature = "anomaly-detection",
+            feature = "wasm-plugins",
+            feature = "multi-tenancy",
+            feature = "rate-limiting"
+        )))]
+        let _ = who;
+        let out = run_admission_pipeline(
+            entry,
+            sql,
+            AdmissionEnv::Gateway {
+                policy,
+                #[cfg(any(
+                    feature = "anomaly-detection",
+                    feature = "wasm-plugins",
+                    feature = "multi-tenancy",
+                    feature = "rate-limiting"
+                ))]
+                who,
+            },
+            rate_limit,
+        )
+        .await?;
+        Ok(GatewayAdmission {
+            sql: out.sql,
+            rate_guard: out.rate_guard,
+        })
+    }
+    #[cfg(not(any(
+        feature = "anomaly-detection",
+        feature = "wasm-plugins",
+        feature = "query-rewriting",
+        feature = "multi-tenancy",
+        feature = "rate-limiting"
+    )))]
+    {
+        let _ = (entry, who, rate_limit);
+        Ok(GatewayAdmission::pass(sql))
+    }
 }
 
+#[cfg(any(
+    feature = "anomaly-detection",
+    feature = "wasm-plugins",
+    feature = "query-rewriting",
+    feature = "multi-tenancy",
+    feature = "rate-limiting"
+))]
 enum AdmissionEnv<'e> {
     Pg {
+        #[cfg(any(
+            feature = "anomaly-detection",
+            feature = "wasm-plugins",
+            feature = "multi-tenancy",
+            feature = "rate-limiting"
+        ))]
         session: &'e Arc<ClientSession>,
         state: &'e Arc<ServerState>,
+        #[cfg(feature = "rate-limiting")]
         config: &'e ProxyConfig,
     },
     Gateway {
         policy: &'e GatewayPolicy,
+        #[cfg(any(
+            feature = "anomaly-detection",
+            feature = "wasm-plugins",
+            feature = "multi-tenancy",
+            feature = "rate-limiting"
+        ))]
         who: RequestIdentity<'e>,
     },
 }
 
+#[cfg(any(
+    feature = "anomaly-detection",
+    feature = "wasm-plugins",
+    feature = "query-rewriting",
+    feature = "multi-tenancy",
+    feature = "rate-limiting"
+))]
 struct PipelineOutput<'a> {
     sql: Cow<'a, str>,
     route: RouteOverride,
@@ -348,6 +495,13 @@ struct PipelineOutput<'a> {
     tenant_filtered: bool,
 }
 
+#[cfg(any(
+    feature = "anomaly-detection",
+    feature = "wasm-plugins",
+    feature = "query-rewriting",
+    feature = "multi-tenancy",
+    feature = "rate-limiting"
+))]
 impl<'e> AdmissionEnv<'e> {
     #[cfg(feature = "anomaly-detection")]
     fn observe_anomaly(&self, raw_sql: &str) {
@@ -492,13 +646,20 @@ impl<'e> AdmissionEnv<'e> {
 /// The single canonical statement admission pipeline shared by every entry
 /// point (PG simple, PG extended Parse, HTTP `/sql`, MCP `query`, GraphQL,
 /// and sharded statements).
+#[cfg(any(
+    feature = "anomaly-detection",
+    feature = "wasm-plugins",
+    feature = "query-rewriting",
+    feature = "multi-tenancy",
+    feature = "rate-limiting"
+))]
 async fn run_admission_pipeline<'a>(
     entry: AdmissionEntryPoint,
     sql: &'a str,
     env: AdmissionEnv<'_>,
     rate_limit: RateLimitMode,
 ) -> std::result::Result<PipelineOutput<'a>, AdmissionRefusal> {
-    let _ = entry;
+    tracing::trace!(entry = entry.as_str(), "admitting statement");
     // Stage 1: Anomaly observation on raw client SQL (before any mutation or
     // refusal so detections always record what the client sent).
     #[cfg(feature = "anomaly-detection")]

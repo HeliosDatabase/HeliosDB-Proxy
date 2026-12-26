@@ -3672,11 +3672,11 @@ impl ProxyServer {
                         let oads_answered = false;
 
                         // Keep one borrowed view of the SQL for the local
-                        // refusal, mirror, recovery, and tracking paths below.
-                        // Statement admission (anomaly, plugins, rewrite rules,
-                        // tenant filter, and rate/cost limits) runs once in
-                        // canonical order inside `forward_simple_query_inner`.
-                        let query_sql = if fcall.is_some() {
+                        // refusal, admission, mirror, recovery, and tracking
+                        // paths below.
+                        let mut msg = msg;
+                        let mut query_end = query_end;
+                        let initial_query_sql = if fcall.is_some() {
                             None
                         } else {
                             std::str::from_utf8(&msg.payload[..query_end]).ok()
@@ -3687,12 +3687,12 @@ impl ProxyServer {
                         // "disable", and under "track" when the session's
                         // registry has no room for it (never a query that
                         // continues a cycle: only its backend settles it).
-                        let prepare_refusal = query_sql
+                        let prepare_refusal = initial_query_sql
                             .filter(|_| !continues_cycle)
                             .and_then(|sql| Self::sql_prepare_refusal(sql, session, state, config));
                         // Local pre-dispatch refusals (OADS synthetic reply,
                         // statement pooling, disabled PREPARE, unreadable UTF-8).
-                        let answered = if oads_answered {
+                        let mut answered = if oads_answered {
                             true
                         } else if opens_block {
                             let sent = Self::write_statement_refusal(
@@ -3726,10 +3726,163 @@ impl ProxyServer {
                                 )
                                 .await?;
                                 super::worker_local::record_bytes_sent(&state.metrics, sent);
+                                true
                             }
-                            true
+                            #[cfg(not(any(
+                                feature = "wasm-plugins",
+                                feature = "multi-tenancy",
+                                feature = "query-rewriting",
+                                feature = "oads"
+                            )))]
+                            {
+                                unreachable!("unreadable is always false without statement hooks")
+                            }
                         } else {
                             false
+                        };
+                        // Unified statement admission (Row 23) runs here ahead
+                        // of the tenant active-query gate, mirror, and idle
+                        // lost-backend check so refused or plugin-cached
+                        // queries never take a tenant permit, reach the mirror,
+                        // or close on an idle backend disconnect. Zero-cost
+                        // bypass when `any_policy_active(state)` is false.
+                        let mut pre_admitted: Option<super::relay::PreAdmittedSimple> = None;
+                        if !answered
+                            && fcall.is_none()
+                            && super::admission::any_policy_active(state)
+                        {
+                            if let Ok(raw_sql) = std::str::from_utf8(&msg.payload[..query_end]) {
+                                if !super::relay::may_be_proxy_control_sql(
+                                    raw_sql,
+                                    continues_cycle,
+                                    state,
+                                ) {
+                                    // Run Stages 1–4 (anomaly -> plugins -> rewrite -> tenant)
+                                    // ahead of `hold`, mirror, and `tr.lost_backend`, deferring
+                                    // Stage 5 (`[rate_limit]`) to `forward_simple_query_inner`
+                                    // (mirroring extended-protocol `Parse` -> `Sync`) so tenant
+                                    // active-query caps (`53300`) keep precedence over rate
+                                    // limits (`53400`) and failover replay never double-charges.
+                                    let rl_mode = super::admission::RateLimitMode::Defer;
+                                    let admitted = if state.sharding.is_some() && !continues_cycle {
+                                        super::admission::admit_sharded_statement(
+                                            raw_sql, session, state, config, rl_mode,
+                                        )
+                                        .await
+                                    } else {
+                                        super::admission::admit_pg_statement(
+                                            super::admission::AdmissionEntryPoint::PgSimple,
+                                            raw_sql,
+                                            session,
+                                            state,
+                                            config,
+                                            rl_mode,
+                                        )
+                                        .await
+                                    };
+                                    match admitted {
+                                        Ok(admitted) => {
+                                            #[cfg(feature = "wasm-plugins")]
+                                            if !continues_cycle {
+                                                if let Some(bytes) = admitted.cached.as_deref() {
+                                                    let status = session
+                                                        .last_rfq_status
+                                                        .load(std::sync::atomic::Ordering::Relaxed);
+                                                    match Self::synthesise_cached_response(
+                                                        bytes, status,
+                                                    ) {
+                                                        Ok(reply) => {
+                                                            stream
+                                                                .write_all(&reply)
+                                                                .await
+                                                                .map_err(|e| {
+                                                                    ProxyError::Network(format!(
+                                                                        "Write error: {}",
+                                                                        e
+                                                                    ))
+                                                                })?;
+                                                            super::worker_local::record_bytes_sent(
+                                                                &state.metrics,
+                                                                reply.len() as u64,
+                                                            );
+                                                            answered = true;
+                                                        }
+                                                        Err(e) => {
+                                                            tracing::warn!(
+                                                                error = %e,
+                                                                "failed to synthesise cached response; falling back to backend"
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !answered {
+                                                let sql_changed = admitted.sql_changed();
+                                                let route = admitted.route;
+                                                if admitted.rewritten_by_rule {
+                                                    session.cycle_counted.store(
+                                                        false,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                }
+                                                let replaced = if sql_changed {
+                                                    session.tr_replay_tainted.store(
+                                                        true,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                    let orig = raw_sql.to_string();
+                                                    let encoded = crate::protocol::QueryMessage {
+                                                        query: admitted.sql.into_owned(),
+                                                    }
+                                                    .encode();
+                                                    Some((encoded, orig))
+                                                } else {
+                                                    None
+                                                };
+                                                #[cfg(feature = "query-cache")]
+                                                let original_sql =
+                                                    if let Some((encoded, orig)) = replaced {
+                                                        msg = encoded;
+                                                        query_end = msg.payload.len() - 1;
+                                                        Some(orig)
+                                                    } else {
+                                                        None
+                                                    };
+                                                #[cfg(not(feature = "query-cache"))]
+                                                if let Some((encoded, _orig)) = replaced {
+                                                    msg = encoded;
+                                                    query_end = msg.payload.len() - 1;
+                                                }
+                                                pre_admitted =
+                                                    Some(super::relay::PreAdmittedSimple {
+                                                        route,
+                                                        #[cfg(feature = "query-cache")]
+                                                        original_sql,
+                                                    });
+                                            }
+                                        }
+                                        Err(refusal) => {
+                                            let sent = Self::write_statement_refusal(
+                                                stream,
+                                                session,
+                                                refusal.sqlstate(),
+                                                &refusal.message,
+                                            )
+                                            .await?;
+                                            super::worker_local::record_bytes_sent(
+                                                &state.metrics,
+                                                sent,
+                                            );
+                                            answered = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let query_sql = if fcall.is_some() {
+                            None
+                        } else {
+                            std::str::from_utf8(&msg.payload[..query_end]).ok()
                         };
                         if answered {
                             super::worker_local::record_query_completed(&state.metrics);
@@ -4059,8 +4212,13 @@ impl ProxyServer {
                                 if fcall.is_some() {
                                     Self::forward_function_call(fwd, &msg).await
                                 } else {
-                                    Self::forward_simple_query_prevalidated(fwd, &msg, query_end)
-                                        .await
+                                    Self::forward_simple_query_prevalidated(
+                                        fwd,
+                                        &msg,
+                                        query_end,
+                                        pre_admitted.as_ref(),
+                                    )
+                                    .await
                                 }
                             }
                         };

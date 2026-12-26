@@ -81,6 +81,37 @@ impl OadsRelayCursor {
     }
 }
 
+/// Outcome of running the unified admission pipeline (`src/server/admission.rs`)
+/// ahead of `forward_simple_query_prevalidated` in `client.rs`, carried through
+/// so `relay.rs` skips re-running admission while keeping the client's original
+/// SQL for cache-hint inspection (`/*helios:cache=skip*/`).
+pub(super) struct PreAdmittedSimple {
+    pub(super) route: RouteOverride,
+    #[cfg(feature = "query-cache")]
+    pub(super) original_sql: Option<String>,
+}
+
+/// Whether `sql` may be a proxy-local control command (`EXPLAIN HELIOS`,
+/// `SET/SHOW helios.resume_token`, `SET/SHOW helios.shard`/`helios.tenant`)
+/// handled inside `forward_simple_query_inner` ahead of statement admission.
+pub(super) fn may_be_proxy_control_sql(
+    sql: &str,
+    continues_cycle: bool,
+    state: &ServerState,
+) -> bool {
+    if continues_cycle {
+        return false;
+    }
+    if explain_helios::may_be_explain_helios(sql)
+        || crate::protocol::contains_ci(sql, "helios.resume_token")
+    {
+        return true;
+    }
+    state.sharding.is_some()
+        && (crate::protocol::contains_ci(sql, "shard")
+            || crate::protocol::contains_ci(sql, "helios.tenant"))
+}
+
 impl ProxyServer {
     #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
     async fn write_scope_rejection(
@@ -200,7 +231,7 @@ impl ProxyServer {
         fwd: ForwardCtx<'_>,
         msg: &Message,
     ) -> Result<(Option<String>, u64)> {
-        Self::forward_simple_query_settled(fwd, msg, None).await
+        Self::forward_simple_query_settled(fwd, msg, None, None).await
     }
 
     /// Forward a Query frame already structurally validated by the client
@@ -210,10 +241,11 @@ impl ProxyServer {
         fwd: ForwardCtx<'_>,
         msg: &Message,
         query_end: usize,
+        pre_admitted: Option<&PreAdmittedSimple>,
     ) -> Result<(Option<String>, u64)> {
         debug_assert_eq!(query_end + 1, msg.payload.len());
         debug_assert_eq!(msg.payload.get(query_end), Some(&0));
-        Self::forward_simple_query_settled(fwd, msg, Some(query_end)).await
+        Self::forward_simple_query_settled(fwd, msg, Some(query_end), pre_admitted).await
     }
 
     /// [`Self::forward_simple_query_inner`], sent once more on a fresh
@@ -225,6 +257,7 @@ impl ProxyServer {
         fwd: ForwardCtx<'_>,
         msg: &Message,
         validated_query_end: Option<usize>,
+        pre_admitted: Option<&PreAdmittedSimple>,
     ) -> Result<(Option<String>, u64)> {
         let ForwardCtx {
             client,
@@ -253,6 +286,7 @@ impl ProxyServer {
                 },
                 msg,
                 validated_query_end,
+                pre_admitted,
             )
             .await;
             match sent {
@@ -410,6 +444,7 @@ impl ProxyServer {
         fwd: ForwardCtx<'_>,
         msg: &Message,
         validated_query_end: Option<usize>,
+        pre_admitted: Option<&PreAdmittedSimple>,
     ) -> Result<(Option<String>, u64)> {
         let ForwardCtx {
             client,
@@ -486,10 +521,32 @@ impl ProxyServer {
         // Single canonical admission pipeline (Row 23): anomaly observation ->
         // WASM plugins (pre_query, rewrite, route) -> `[query_rewrite]` rules ->
         // `[multi_tenancy]` row filter -> `[rate_limit]` on final SQL.
-        // Zero-cost fast path when no policy is active on `state`.
+        // Zero-cost fast path when no policy is active on `state`. If `client.rs`
+        // already ran Stages 1–4 ahead of the tenant gate / lost-backend check,
+        // finish Stage 5 (`[rate_limit]`) here on the final SQL without
+        // re-running Stages 1–4.
         let mut plugin_override = RouteOverride::None;
         let mut admitted_msg: Option<Message> = None;
-        if admission::any_policy_active(state) {
+        if let Some(pre) = pre_admitted {
+            plugin_override = pre.route.clone();
+            let rl_mode = match continues_cycle {
+                None => admission::RateLimitMode::Check,
+                Some(cycle) if cycle.runs => admission::RateLimitMode::Pace,
+                Some(_) => admission::RateLimitMode::Defer,
+            };
+            if let Err(refusal) =
+                admission::admit_pg_rate_limit(facts.sql, session, state, config, rl_mode).await
+            {
+                let sent = Self::write_statement_refusal(
+                    client,
+                    session,
+                    refusal.sqlstate(),
+                    &refusal.message,
+                )
+                .await?;
+                return Ok((None, sent));
+            }
+        } else if admission::any_policy_active(state) {
             let rl_mode = match continues_cycle {
                 None => admission::RateLimitMode::Check,
                 Some(cycle) if cycle.runs => admission::RateLimitMode::Pace,
@@ -1317,9 +1374,13 @@ impl ProxyServer {
                         // transform may have removed the client's cache hints
                         // from the forwarded text: read them from the client's
                         // own text as well.
-                        let client_sql = (!std::ptr::eq(forward_msg, msg))
-                            .then(|| crate::protocol::query_text(&msg.payload))
-                            .flatten();
+                        let client_sql = pre_admitted
+                            .and_then(|p| p.original_sql.as_deref())
+                            .or_else(|| {
+                                (!std::ptr::eq(forward_msg, msg))
+                                    .then(|| crate::protocol::query_text(&msg.payload))
+                                    .flatten()
+                            });
                         Self::cache_use_namespace(session, qc, namespace);
                         let (mut lookup, mut prep) =
                             qc.get_scoped(sql, client_sql, &ctx, &namespace).await;
