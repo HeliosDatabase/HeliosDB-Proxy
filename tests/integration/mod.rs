@@ -27,6 +27,42 @@ mod shard_cli;
 mod sharding_e2e;
 mod top_cli;
 
+/// Allocate a unique local TCP port outside the default Linux ephemeral range
+/// (`32768..60999`) so concurrent `SO_REUSEPORT` `ProxyServer` listeners across
+/// parallel integration tests cannot collide with each other or with `bind(0)`
+/// mock backends.
+pub(crate) fn unique_free_port() -> u16 {
+    use std::collections::HashSet;
+    use std::net::TcpListener as StdTcpListener;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+    static CLAIMED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let claimed = CLAIMED.get_or_init(|| Mutex::new(HashSet::new()));
+
+    for _ in 0..8000 {
+        let candidate = 24100 + (NEXT_OFFSET.fetch_add(1, Ordering::Relaxed) % 8000);
+        let mut guard = claimed.lock().expect("port registry lock");
+        if !guard.contains(&candidate) && StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+            guard.insert(candidate);
+            return candidate;
+        }
+    }
+    let mut held = Vec::new();
+    for _ in 0..256 {
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        let mut guard = claimed.lock().expect("port registry lock");
+        if guard.insert(port) {
+            drop(held);
+            return port;
+        }
+        held.push(listener);
+    }
+    panic!("failed to allocate a unique local TCP port");
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers kept from the original file
 // ─────────────────────────────────────────────────────────────────────────────

@@ -11,24 +11,13 @@ use heliosdb_proxy::shard_cli::{
     KeylessWriteCli, ShardAction, ShardArgs, ShardFunctionCli, WhatIfArgs,
 };
 use serde_json::Value;
-use std::net::TcpListener as StdTcpListener;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 fn free_port() -> u16 {
-    static NEXT_PORT: AtomicU16 = AtomicU16::new(28100);
-    for _ in 0..2000 {
-        let p = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        let candidate = if p >= 30500 { 28100 + (p % 2400) } else { p };
-        if StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-            return candidate;
-        }
-    }
-    let l = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    l.local_addr().unwrap().port()
+    super::unique_free_port()
 }
 
 fn cli_args(endpoints: Option<String>, action: ShardAction) -> ShardArgs {

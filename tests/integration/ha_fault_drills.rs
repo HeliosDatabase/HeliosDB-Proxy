@@ -66,8 +66,7 @@ impl Drop for TaskGuard {
 }
 
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    listener.local_addr().expect("local addr").port()
+    super::unique_free_port()
 }
 
 fn pg_frame(tag: u8, body: &[u8]) -> Vec<u8> {

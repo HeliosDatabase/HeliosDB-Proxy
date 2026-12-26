@@ -8,22 +8,11 @@ use heliosdb_proxy::top::canvas::ViewTab;
 use heliosdb_proxy::top::poller::Poller;
 use heliosdb_proxy::top::{self, TopArgs};
 use serde_json::json;
-use std::net::TcpListener as StdTcpListener;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 fn free_port() -> u16 {
-    static NEXT_PORT: AtomicU16 = AtomicU16::new(30600);
-    for _ in 0..2000 {
-        let p = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        let candidate = if p >= 32500 { 30600 + (p % 1900) } else { p };
-        if StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-            return candidate;
-        }
-    }
-    let l = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    l.local_addr().unwrap().port()
+    super::unique_free_port()
 }
 
 async fn wait_admin_health(admin_port: u16) {

@@ -9,7 +9,7 @@ use heliosdb_proxy::fleet::{FleetCoordinator, PromoteClaimRequest};
 use heliosdb_proxy::lsn::ResumeToken;
 use heliosdb_proxy::server::ProxyServer;
 use std::collections::HashMap;
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -19,8 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
 
 fn free_port() -> u16 {
-    let l = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    l.local_addr().unwrap().port()
+    super::unique_free_port()
 }
 
 fn encode_msg(tag: u8, body: &[u8]) -> Vec<u8> {
