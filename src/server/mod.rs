@@ -2013,15 +2013,19 @@ impl ProxyServer {
         HangupNever
     }
 
-    /// Write out what the recovery journal has queued before the process
-    /// exits, after a drain (`SIGUSR2`, `SIGTERM` and `SIGINT` alike:
-    /// `PX-S08`/`PX-S09`).
+    /// Write out what the recovery journal has queued and release its
+    /// directory owner lock before the server exits (`SIGUSR2`, `SIGTERM`,
+    /// `SIGINT`, and programmatic [`ProxyServer::shutdown`]: `PX-S08`/`PX-S09`).
     async fn flush_recovery_journal_on_exit(state: &ServerState, stop: Stop) {
-        if stop == Stop::Abrupt || !state.transaction_journal.has_sink() {
+        if !state.transaction_journal.has_sink() {
             return;
         }
         let journal = state.transaction_journal.clone();
-        let budget = Self::drain_timeout(state.live_config.load().shutdown_drain_timeout_secs);
+        let budget = if stop == Stop::Abrupt {
+            Duration::from_secs(2)
+        } else {
+            Self::drain_timeout(state.live_config.load().shutdown_drain_timeout_secs)
+        };
         let flushed = tokio::time::timeout(
             budget,
             tokio::task::spawn_blocking(move || journal.release_sink()),
@@ -3632,10 +3636,10 @@ impl ProxyServer {
         if let Some(t) = schema_discovery_task {
             t.abort();
         }
-        // Write out the recovery journal's queued records before the process
-        // exits (its writer thread would otherwise die with them under the
-        // `interval` and `none` fsync policies), bounded like the analytics
-        // flush above. Not on an abrupt stop, which returns at once.
+        // Write out the recovery journal's queued records and release the
+        // directory owner lock before exiting (under `interval` and `none`
+        // fsync policies the writer thread would otherwise drop buffered tail
+        // records and keep `owner.lock` held until every background task drops).
         Self::flush_recovery_journal_on_exit(&self.state, stop).await;
 
         Ok(())

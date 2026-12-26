@@ -5,8 +5,9 @@
 
 use heliosdb_proxy::config::{LoadBalancerConfig, NodeConfig, NodeRole, ProxyConfig, Strategy};
 use heliosdb_proxy::server::ProxyServer;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 /// Which backend database engine is being proxied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,17 +42,41 @@ pub struct StandbyInfo {
 
 /// A running proxy instance scoped to one test.
 ///
-/// Drop it to abort the background task.
+/// Call [`Self::stop`] for deterministic shutdown (releasing durable journal
+/// locks before a subsequent proxy reopens the same directory), or drop it to
+/// signal shutdown and abort the background task.
 pub struct ProxyFixture {
     pub proxy_port: u16,
     pub admin_port: u16,
     pub backend: BackendInfo,
-    abort: AbortHandle,
+    server: Arc<ProxyServer>,
+    jh: Option<JoinHandle<()>>,
+}
+
+impl ProxyFixture {
+    /// Signal graceful shutdown and wait for the server task to finish so
+    /// durable journal locks are released before a restart test opens the same
+    /// directory.
+    pub async fn stop(mut self) {
+        self.server.shutdown();
+        if let Some(jh) = self.jh.take() {
+            let abort = jh.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(5), jh)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
+        }
+    }
 }
 
 impl Drop for ProxyFixture {
     fn drop(&mut self) {
-        self.abort.abort();
+        self.server.shutdown();
+        if let Some(jh) = self.jh.take() {
+            jh.abort();
+        }
     }
 }
 
@@ -71,11 +96,10 @@ impl Drop for HaFixture {
     }
 }
 
-/// Pick a free local TCP port by binding port 0, recording the assigned port,
-/// then closing the listener so the caller can bind it next.
+/// Pick a unique local TCP port outside the Linux ephemeral range so parallel
+/// `SO_REUSEPORT` integration fixtures cannot collide.
 fn pick_free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    listener.local_addr().expect("local_addr").port()
+    super::unique_free_port()
 }
 
 /// Read standby coordinates from HELIOS_TEST_STANDBY_* env vars.
@@ -221,23 +245,24 @@ pub async fn start_proxy_with(customize: impl FnOnce(&mut ProxyConfig)) -> Optio
     customize(&mut config);
 
     let server = match ProxyServer::new(config) {
-        Ok(s) => s,
+        Ok(s) => Arc::new(s),
         Err(e) => {
             return fixture_failure(&format!("[fixture] ProxyServer::new failed: {e}"));
         }
     };
 
+    let bg = Arc::clone(&server);
     let jh = tokio::task::spawn(async move {
-        if let Err(e) = server.run().await {
+        if let Err(e) = bg.run().await {
             eprintln!("[fixture] proxy run error: {e}");
         }
     });
-    let abort = jh.abort_handle();
 
     // Wait up to 5 s for the proxy port to accept connections.
     let proxy_addr = format!("127.0.0.1:{}", proxy_port);
     if !wait_for_tcp(&proxy_addr, Duration::from_secs(5)).await {
-        abort.abort();
+        server.shutdown();
+        jh.abort();
         let _ = jh.await;
         return fixture_failure(&format!(
             "[fixture] proxy did not start in time on {proxy_addr}"
@@ -248,7 +273,8 @@ pub async fn start_proxy_with(customize: impl FnOnce(&mut ProxyConfig)) -> Optio
         proxy_port,
         admin_port,
         backend,
-        abort,
+        server,
+        jh: Some(jh),
     })
 }
 

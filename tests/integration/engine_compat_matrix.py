@@ -228,7 +228,7 @@ def count_hj02_records(jdir: pathlib.Path) -> int:
     for p in jdir.glob("journal-*.log"):
         raw = p.read_bytes()
         at = 0
-        while at + 12 <= len(raw) and raw[at : at + 4] == b"HJ02":
+        while at + 12 <= len(raw) and raw[at : at + 4] in (b"HJ02", b"HJ03"):
             length = struct.unpack("!I", raw[at + 4 : at + 8])[0]
             if at + 12 + length > len(raw):
                 break
