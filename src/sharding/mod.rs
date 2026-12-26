@@ -10,15 +10,21 @@ pub mod extractor;
 pub mod hash;
 pub mod map;
 pub mod merge;
+pub mod replication;
 pub mod write_coord;
 
 pub use advisor::ShardAdvisor;
 pub use extractor::{BindValue, RoutePlan, RouteReason, RoutingPlanCache};
 pub use hash::{hdb_slot_v1, pg_hash_slot, KeyDatum, ShardHashMode};
 pub use map::{
-    parse_hd001_redirect, parse_shard_error_fields, ShardBackendError, ShardMap, ShardMapSnapshot,
+    parse_hd001_redirect, parse_shard_error_fields, pick_home_shard, ShardBackendError, ShardMap,
+    ShardMapSnapshot,
 };
 pub use merge::{execute_scatter_gather, merge_shard_results, MergedQueryResult, ScatterPlan};
+pub use replication::{
+    ShardGroupReplicationStatus, ShardMemberProbe, ShardMemberRole, ShardMemberState,
+    ShardPollOutcome, ShardReplicationConfig, ShardReplicationGroup, ShardReplicationManager,
+};
 pub use write_coord::{
     build_per_shard_inserts, execute_copy_split, split_copy_rows_by_shard,
     split_copy_rows_by_shard_with_mode, CopySplitTarget, RangeMoveFollower, ShardCopyRows,
@@ -53,6 +59,7 @@ pub struct ShardRuntime {
     pub plans: RoutingPlanCache,
     pub two_phase: Arc<TwoPhaseCoordinator>,
     pub advisor: Arc<ShardAdvisor>,
+    pub replication: Arc<ShardReplicationManager>,
     pub metrics: ShardMetrics,
     handover_gen: Mutex<Option<(String, u16, u16, u64)>>,
     invalidate_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -64,17 +71,42 @@ impl ShardRuntime {
         let two_phase = TwoPhaseCoordinator::new(config.two_phase_journal_dir.as_deref())
             .map_err(|e| format!("failed to initialize 2PC journal: {e}"))?;
         let map = Arc::new(ShardMap::from_config(&config));
+        let replication = Arc::new(ShardReplicationManager::from_snapshot(&map.snapshot()));
         Ok(Self {
             config,
             map,
             plans: RoutingPlanCache::new(),
             two_phase: Arc::new(two_phase),
             advisor: Arc::new(ShardAdvisor::new()),
+            replication,
             metrics: ShardMetrics::default(),
             handover_gen: Mutex::new(None),
             invalidate_cb: Mutex::new(None),
             logged_nano_1pc_negotiation: AtomicBool::new(false),
         })
+    }
+
+    /// Builder selecting the fixed home shard for unlisted tables, sequences, and
+    /// advisory locks (`None` selects the shard with the lowest ID).
+    pub fn with_home_shard(self, home_shard: Option<&str>) -> Result<Self, String> {
+        self.map.set_home_shard(home_shard)?;
+        Ok(self)
+    }
+
+    /// Update the fixed home shard preference on the live shard map.
+    pub fn set_home_shard(&self, home_shard: Option<&str>) -> Result<(), String> {
+        self.map.set_home_shard(home_shard)
+    }
+
+    /// Effective home shard ID (`None` only when no shards are configured).
+    pub fn home_shard_id(&self) -> Option<String> {
+        self.map.snapshot().home().map(|s| s.id.clone())
+    }
+
+    /// Builder configuring per-shard replication group polling and conflict policy.
+    pub fn with_replication_config(self, cfg: ShardReplicationConfig) -> Self {
+        self.replication.set_config(cfg);
+        self
     }
 
     /// Builder selecting the shard key canonicalization mode (`LegacyV1` default in 3.6.0;
@@ -369,6 +401,7 @@ impl ShardRuntime {
                 .hd003_broadcast_retries_total
                 .load(Ordering::Relaxed)
         );
+        self.replication.format_prometheus(out);
     }
 }
 

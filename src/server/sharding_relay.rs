@@ -344,6 +344,11 @@ impl<'a> ShardedTx<'a> {
 }
 
 impl ProxyServer {
+    /// Active sharding runtime handle when `[sharding] enabled = true`, or `None`.
+    pub fn sharding_runtime(&self) -> Option<Arc<ShardRuntime>> {
+        self.state.sharding.clone()
+    }
+
     #[inline]
     pub(super) fn has_pending_sharded_copy(session: &ClientSession) -> bool {
         session.pending_sharded_copy.lock().is_some()
@@ -846,6 +851,12 @@ impl ProxyServer {
                             (primary_addr.clone(), false)
                         }
                     } else {
+                        if let Some(reason) = sharding.replication.fenced_reason(&shard_id) {
+                            let sent =
+                                Self::write_statement_refusal(client, session, "57P03", &reason)
+                                    .await?;
+                            return Ok(Some((None, sent)));
+                        }
                         (primary_addr.clone(), false)
                     };
                     #[cfg(feature = "lag-routing")]
@@ -1980,6 +1991,20 @@ impl ProxyServer {
                         (target_addr.clone(), false)
                     }
                 } else {
+                    if is_write {
+                        if let Some(reason) = sharding.replication.fenced_reason(&shard_id) {
+                            let mut wire = Self::create_error_response("57P03", &reason);
+                            if ext.wait_ready {
+                                wire.extend_from_slice(&Self::create_ready_for_query(
+                                    session.last_rfq_status.load(Ordering::Relaxed),
+                                ));
+                            }
+                            client.write_all(&wire).await.map_err(|e| {
+                                ProxyError::Network(format!("Client write error: {e}"))
+                            })?;
+                            return Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)));
+                        }
+                    }
                     (target_addr.clone(), false)
                 };
                 if in_tx && (has_execute || has_bind) {
@@ -2200,6 +2225,20 @@ impl ProxyServer {
                         (target_addr.clone(), false)
                     }
                 } else {
+                    if is_write {
+                        if let Some(reason) = sharding.replication.fenced_reason(&shard_id) {
+                            let mut wire = Self::create_error_response("57P03", &reason);
+                            if ext.wait_ready {
+                                wire.extend_from_slice(&Self::create_ready_for_query(
+                                    session.last_rfq_status.load(Ordering::Relaxed),
+                                ));
+                            }
+                            client.write_all(&wire).await.map_err(|e| {
+                                ProxyError::Network(format!("Client write error: {e}"))
+                            })?;
+                            return Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)));
+                        }
+                    }
                     (target_addr.clone(), false)
                 };
 
@@ -2846,6 +2885,7 @@ impl ProxyServer {
             return;
         };
         Self::note_shard_tls_names(&state, &self.config);
+        self.spawn_shard_replication_monitor();
         if sharding.config.resolved_two_phase_mode() == TwoPhaseCommitMode::Off
             && sharding.config.two_phase_journal_dir.is_none()
         {
@@ -2891,6 +2931,170 @@ impl ProxyServer {
                     }
                 }
                 let pause = Duration::from_secs(config.health.check_interval_secs.max(1));
+                tokio::select! {
+                    () = tokio::time::sleep(pause) => {}
+                    _ = shutdown.recv() => return,
+                }
+            }
+        });
+    }
+
+    /// Background per-shard replication monitor: polls each shard's primary and
+    /// standbys in isolation (`ShardReplicationManager`) so primary promotions
+    /// and split-brain conflicts follow monotonic timeline fencing per shard
+    /// without cross-shard bleed.
+    pub(super) fn spawn_shard_replication_monitor(&self) {
+        let state = self.state.clone();
+        let Some(sharding) = state.sharding.clone() else {
+            return;
+        };
+        if !sharding.replication.any_has_replicas() {
+            return;
+        }
+        let mut shutdown = self.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let config = state.live_config.load_full();
+                let rep_cfg = sharding.replication.config();
+                sharding
+                    .replication
+                    .sync_from_snapshot(&sharding.map.snapshot());
+                let user = config
+                    .health
+                    .user
+                    .as_deref()
+                    .unwrap_or(&config.topology.user)
+                    .to_string();
+                let pass = config
+                    .health
+                    .password
+                    .clone()
+                    .or_else(|| config.topology.password.clone());
+                let db = config
+                    .health
+                    .database
+                    .as_deref()
+                    .unwrap_or(&config.topology.database)
+                    .to_string();
+                let tls_mode = config.backend_tls_mode();
+                let tls_config = state.backend_tls_config.load_full();
+                let timeout = Duration::from_millis(rep_cfg.probe_timeout_ms.max(100));
+
+                let outcomes = sharding
+                    .replication
+                    .poll_all_shards(
+                        false,
+                        |addr| {
+                            let (host, port_s) = addr.rsplit_once(':')?;
+                            let port: u16 = port_s.parse().ok()?;
+                            let cfg = crate::backend::BackendConfig {
+                                host: host.to_string(),
+                                port,
+                                user: user.clone(),
+                                password: pass.clone(),
+                                database: Some(db.clone()),
+                                application_name: Some("heliosdb-proxy-shard-repl".into()),
+                                tls_mode,
+                                connect_timeout: timeout,
+                                query_timeout: timeout,
+                                tls_config: tls_config.clone(),
+                            };
+                            let sni = config.node_tls_sni(addr).map(str::to_string);
+                            Some((cfg, sni))
+                        },
+                        &sharding.map,
+                    )
+                    .await;
+
+                let mut changed = false;
+                for (shard_id, outcome) in outcomes {
+                    match outcome {
+                        crate::sharding::ShardPollOutcome::Promoted {
+                            old_primary,
+                            new_primary,
+                            timeline,
+                            epoch,
+                            map_version,
+                        } => {
+                            changed = true;
+                            tracing::info!(
+                                shard = %shard_id,
+                                old_primary = ?old_primary,
+                                new_primary = %new_primary,
+                                timeline = ?timeline,
+                                epoch,
+                                map_version,
+                                "shard replication group followed primary promotion"
+                            );
+                        }
+                        crate::sharding::ShardPollOutcome::FencedConflict { timeline_floor } => {
+                            changed = true;
+                            tracing::warn!(
+                                shard = %shard_id,
+                                timeline_floor = ?timeline_floor,
+                                "shard replication group fenced writes on authority conflict"
+                            );
+                        }
+                        crate::sharding::ShardPollOutcome::RejectedStale {
+                            candidate,
+                            timeline,
+                            fenced_floor,
+                        } => {
+                            tracing::warn!(
+                                shard = %shard_id,
+                                candidate = %candidate,
+                                timeline = ?timeline,
+                                fenced_floor = ?fenced_floor,
+                                "shard replication group rejected stale primary report"
+                            );
+                        }
+                        crate::sharding::ShardPollOutcome::Unchanged { .. }
+                        | crate::sharding::ShardPollOutcome::NoWritablePrimary => {}
+                    }
+                }
+                if changed {
+                    sharding.invalidate_caches();
+                }
+
+                // Sync probed shard-member health into `state.health` so new
+                // client logins stop dialing a dead primary immediately after
+                // a shard group detects failure/promotion.
+                let mut observed_health: Vec<(String, bool)> = Vec::new();
+                for sid in sharding.replication.shard_ids() {
+                    if let Some(grp) = sharding.replication.group(&sid) {
+                        let st = grp.snapshot_status();
+                        for m in st.members {
+                            observed_health.push((m.addr, m.healthy));
+                        }
+                    }
+                }
+                if !observed_health.is_empty() {
+                    let cur_health = state.health.load();
+                    let needs_sync = observed_health.iter().any(|(addr, healthy)| {
+                        cur_health
+                            .get(addr.as_str())
+                            .is_some_and(|h| h.healthy != *healthy)
+                    });
+                    if needs_sync {
+                        let now = chrono::Utc::now();
+                        let mut next = (**cur_health).clone();
+                        for (addr, healthy) in observed_health {
+                            if let Some(entry) = next.get_mut(&addr) {
+                                entry.healthy = healthy;
+                                entry.last_check = now;
+                                if healthy {
+                                    entry.failure_count = 0;
+                                    entry.last_error = None;
+                                } else {
+                                    entry.failure_count = entry.failure_count.saturating_add(1);
+                                }
+                            }
+                        }
+                        state.health.store(Arc::new(next));
+                    }
+                }
+
+                let pause = Duration::from_millis(rep_cfg.poll_interval_ms.max(25));
                 tokio::select! {
                     () = tokio::time::sleep(pause) => {}
                     _ = shutdown.recv() => return,
@@ -3553,13 +3757,14 @@ impl ProxyServer {
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
         config: &ProxyConfig,
-        _sharding: &Arc<ShardRuntime>,
+        sharding: &Arc<ShardRuntime>,
     ) -> (String, bool) {
         if is_write || in_tx || !config.load_balancer.read_write_split || shard.replicas.is_empty()
         {
             return (shard.primary.clone(), false);
         }
 
+        let verified_standbys = sharding.replication.eligible_standbys(&shard.id);
         let health_snap = state.health.load();
         #[cfg(feature = "lag-routing")]
         let (min_lsn, explicit_lsn) = Self::effective_session_min_lsn(session, config);
@@ -3588,6 +3793,16 @@ impl ProxyServer {
         let sync_only = config.load_balancer.standby_reads == crate::config::StandbyReads::Sync;
         let mut eligible: Vec<(&str, u32, f64)> = Vec::with_capacity(shard.replicas.len());
         for rep in &shard.replicas {
+            // Never route a standby read to this shard's active primary or to a
+            // node that does not belong to this shard's replication group.
+            if rep == &shard.primary || !sharding.replication.is_member_of_shard(&shard.id, rep) {
+                continue;
+            }
+            if let Some(ref allowed) = verified_standbys {
+                if !allowed.iter().any(|a| a == rep) {
+                    continue;
+                }
+            }
             if state.node_overrides.is_overridden(rep) {
                 continue;
             }

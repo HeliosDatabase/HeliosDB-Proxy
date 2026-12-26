@@ -157,6 +157,36 @@ pub struct ShardMapSnapshot {
     pub tables: HashMap<String, TablePlacement>,
     pub handover_ranges: Vec<(String, u16, u16)>,
     pub hash_mode: ShardHashMode,
+    /// Index of the fixed home shard: every table that `[[sharding.tables]]`
+    /// does not list, every sequence and every advisory lock lives there.
+    /// The configured home shard when one is set and known, otherwise the
+    /// shard with the lowest id (natural order, so `s2` comes before `s10`).
+    /// `None` only without shards.
+    pub home_shard: Option<usize>,
+}
+
+/// Order of shard ids for the default home shard: a common text prefix,
+/// then the number at the end compared as a number (`s2` < `s10`), then the
+/// whole id.
+fn natural_id_key(id: &str) -> (&str, u128, &str) {
+    let digits = id.bytes().rev().take_while(u8::is_ascii_digit).count();
+    let (prefix, number) = id.split_at(id.len() - digits);
+    (prefix, number.parse().unwrap_or(u128::MAX), id)
+}
+
+/// The fixed home shard among `shards`: `preferred` when it names one of
+/// them, otherwise the one with the lowest id.
+pub fn pick_home_shard(shards: &[ShardGroupState], preferred: Option<&str>) -> Option<usize> {
+    if let Some(want) = preferred.map(str::trim).filter(|w| !w.is_empty()) {
+        if let Some(idx) = shards.iter().position(|s| s.id == want) {
+            return Some(idx);
+        }
+    }
+    shards
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| natural_id_key(&a.id).cmp(&natural_id_key(&b.id)))
+        .map(|(idx, _)| idx)
 }
 
 impl ShardMapSnapshot {
@@ -222,9 +252,11 @@ impl ShardMapSnapshot {
             }
         }
 
+        let home_shard = pick_home_shard(&shards, None);
         // If shards exist with empty slot_ranges and list/range/schema/tenant wasn't exclusively
         // partitioning them, also leave unassigned slots detectable cleanly; callers check `owner`.
         Self {
+            home_shard,
             version,
             cluster_id,
             shards,
@@ -249,6 +281,18 @@ impl ShardMapSnapshot {
             tables.insert(p.name.clone(), p);
         }
         Self::compile(1, None, shards, tables, Vec::new())
+    }
+
+    /// The same snapshot with the home shard chosen by `preferred` (a shard
+    /// id; `None` or an unknown id: the shard with the lowest id).
+    pub fn with_home_preference(mut self, preferred: Option<&str>) -> Self {
+        self.home_shard = pick_home_shard(&self.shards, preferred);
+        self
+    }
+
+    /// The home shard's state, if there is a shard.
+    pub fn home(&self) -> Option<&ShardGroupState> {
+        self.home_shard.and_then(|idx| self.shards.get(idx))
     }
 
     /// Resolve a hash slot `0..16384` into shard index.
@@ -427,6 +471,8 @@ pub struct ShardMap {
     default_fn: ShardFunction,
     default_kw: KeylessWritePolicy,
     node_identities: dashmap::DashMap<String, Arc<NodeIdentityAtomic>>,
+    /// Configured home shard id (`None`: the shard with the lowest id).
+    home_pref: parking_lot::RwLock<Option<String>>,
 }
 
 impl ShardMap {
@@ -438,7 +484,111 @@ impl ShardMap {
             default_fn: cfg.default_function,
             default_kw: cfg.keyless_write,
             node_identities: dashmap::DashMap::new(),
+            home_pref: parking_lot::RwLock::new(None),
         }
+    }
+
+    /// Store `next` as the current snapshot, with the configured home shard.
+    /// Callers hold `serialize_update`.
+    fn publish(&self, next: ShardMapSnapshot) {
+        let preferred = self.home_pref.read().clone();
+        self.current
+            .store(Arc::new(next.with_home_preference(preferred.as_deref())));
+    }
+
+    /// Choose the fixed home shard for unlisted tables, sequences and
+    /// advisory locks by its id (`None`: the shard with the lowest id).
+    /// Returns an error, and changes nothing, for an id that names no shard.
+    pub fn set_home_shard(&self, shard_id: Option<&str>) -> Result<(), String> {
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load_full();
+        let wanted = shard_id.map(str::trim).filter(|id| !id.is_empty());
+        if let Some(id) = wanted {
+            if !snap.by_id.contains_key(id) {
+                return Err(format!("home shard {id:?} is not a configured shard"));
+            }
+        }
+        *self.home_pref.write() = wanted.map(str::to_string);
+        self.publish((*snap).clone());
+        Ok(())
+    }
+
+    /// The configured home shard id, if one was set.
+    pub fn home_shard_preference(&self) -> Option<String> {
+        self.home_pref.read().clone()
+    }
+
+    /// Make `new_primary`, one of the standbys of shard `shard_id`, its
+    /// primary after a promotion: the old primary becomes a member of the
+    /// shard's standbys (the replication monitor keeps it away from reads and
+    /// writes until it follows the new timeline), the shard's authority epoch
+    /// rises to at least `min_epoch` and above its current value, and the map
+    /// version rises. Returns the new map version. Members of another shard
+    /// are refused: a shard never takes over another shard's node.
+    pub fn promote_shard_primary(
+        &self,
+        shard_id: &str,
+        new_primary: &str,
+        min_epoch: u64,
+    ) -> Result<u64, String> {
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load();
+        let Some(&idx) = snap.by_id.get(shard_id) else {
+            return Err(format!("unknown shard {shard_id:?}"));
+        };
+        let cur = &snap.shards[idx];
+        if cur.primary == new_primary {
+            return Ok(snap.version);
+        }
+        let Some(pos) = cur.replicas.iter().position(|r| r == new_primary) else {
+            return Err(format!(
+                "{new_primary} is not a standby of shard {shard_id:?}; a shard is never served by \
+                 another shard's node"
+            ));
+        };
+        let mut shards = snap.shards.clone();
+        let shard = &mut shards[idx];
+        let old_primary = std::mem::replace(&mut shard.primary, new_primary.to_string());
+        shard.replicas[pos] = old_primary;
+        shard.authority_epoch = min_epoch.max(shard.authority_epoch.saturating_add(1));
+        shard.writable = true;
+        let version = snap.version + 1;
+        let next = ShardMapSnapshot::compile_with_hash_mode(
+            version,
+            snap.cluster_id.clone(),
+            shards,
+            snap.tables.clone(),
+            snap.handover_ranges.clone(),
+            snap.hash_mode,
+        );
+        self.publish(next);
+        Ok(version)
+    }
+
+    /// Mark shard `shard_id` as not accepting writes (`false`) or accepting
+    /// them again (`true`), for example while two of its nodes claim to be
+    /// the primary and no timeline decides between them. Returns the map
+    /// version.
+    pub fn set_shard_writable_by_id(&self, shard_id: &str, writable: bool) -> Option<u64> {
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load();
+        let idx = *snap.by_id.get(shard_id)?;
+        if snap.shards[idx].writable == writable {
+            return Some(snap.version);
+        }
+        let mut shards = snap.shards.clone();
+        shards[idx].writable = writable;
+        let version = snap.version + 1;
+        let next = ShardMapSnapshot::compile_with_hash_mode(
+            version,
+            snap.cluster_id.clone(),
+            shards,
+            snap.tables.clone(),
+            snap.handover_ranges.clone(),
+            snap.hash_mode,
+        );
+        self.publish(next);
+        Some(version)
     }
 
     #[inline]
@@ -471,7 +621,7 @@ impl ShardMap {
             snap.handover_ranges.clone(),
             mode,
         );
-        self.current.store(Arc::new(next));
+        self.publish(next);
     }
 
     /// Whether `node_addr` is currently writable according to observed `hdb_writable`
@@ -612,7 +762,7 @@ impl ShardMap {
             snap.handover_ranges.clone(),
             snap.hash_mode,
         );
-        self.current.store(Arc::new(next));
+        self.publish(next);
         min_version
     }
 
@@ -635,7 +785,7 @@ impl ShardMap {
             snap.handover_ranges.clone(),
             snap.hash_mode,
         );
-        self.current.store(Arc::new(next));
+        self.publish(next);
     }
 
     fn set_shard_writable(&self, node_addr: &str, writable: bool) {
@@ -660,7 +810,7 @@ impl ShardMap {
             snap.handover_ranges.clone(),
             snap.hash_mode,
         );
-        self.current.store(Arc::new(next));
+        self.publish(next);
     }
 
     fn update_shard_backend_meta(
@@ -709,7 +859,7 @@ impl ShardMap {
             snap.handover_ranges.clone(),
             snap.hash_mode,
         );
-        self.current.store(Arc::new(next));
+        self.publish(next);
     }
 
     /// Why shards and tables pushed at runtime cannot be served, by the rules
@@ -770,7 +920,7 @@ impl ShardMap {
             handover_ranges,
             snap.hash_mode,
         );
-        self.current.store(Arc::new(next));
+        self.publish(next);
         version
     }
 
@@ -805,7 +955,7 @@ impl ShardMap {
             snap.handover_ranges.clone(),
             snap.hash_mode,
         );
-        self.current.store(Arc::new(next));
+        self.publish(next);
     }
 
     /// Clear cached column positions for `raw_table` after `ALTER TABLE` / `DROP TABLE`.
@@ -831,7 +981,7 @@ impl ShardMap {
             snap.handover_ranges.clone(),
             snap.hash_mode,
         );
-        self.current.store(Arc::new(next));
+        self.publish(next);
     }
 
     /// Atomically move a slot range `start..=end` from `from_shard` to `to_shard` (`S4` final step).
@@ -900,7 +1050,7 @@ impl ShardMap {
             handover,
             snap.hash_mode,
         );
-        self.current.store(Arc::new(next));
+        self.publish(next);
         Ok(version)
     }
 
@@ -966,6 +1116,7 @@ impl ShardMap {
             "shards": shards,
             "handover_ranges": snap.handover_ranges,
             "table_count": snap.tables.len(),
+            "home_shard": snap.home().map(|s| s.id.as_str()),
         })
     }
 }

@@ -99,6 +99,9 @@ pub enum ShardAction {
     Advisor(AdvisorArgs),
     /// Push `[sharding]` shards and tables from `proxy.toml` to live proxies (`POST /api/sharding/map`).
     Apply(ApplyArgs),
+    /// Inspect all shards to find rows of unlisted tables (or used sequences) spread onto non-home shards.
+    #[command(visible_alias = "check-home")]
+    AuditUnlisted(AuditUnlistedArgs),
     /// Signal S4 handover write-hold (`begin` / `complete`) around database-driven slot moves.
     Handover(HandoverArgs),
 }
@@ -456,6 +459,80 @@ pub struct ApplyArgs {
     /// Path to validated `proxy.toml` whose `[sharding]` map will be pushed live.
     #[arg(short = 'c', long)]
     pub config: PathBuf,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct AuditUnlistedArgs {
+    /// Path to `proxy.toml` describing `[sharding]` shards and listed tables.
+    #[arg(short = 'c', long)]
+    pub config: PathBuf,
+
+    /// Explicit home shard ID (defaults to the lowest-ID shard when omitted).
+    #[arg(long)]
+    pub home_shard: Option<String>,
+
+    /// PostgreSQL user used to connect to shard primaries (defaults to `[health]`/`[topology]` user or `postgres`).
+    #[arg(long)]
+    pub user: Option<String>,
+
+    /// PostgreSQL password (falls back to `PGPASSWORD` or `[health]`/`[topology]` password).
+    #[arg(long)]
+    pub password: Option<String>,
+
+    /// PostgreSQL database name (defaults to `[health]`/`[topology]` database or `postgres`).
+    #[arg(long)]
+    pub database: Option<String>,
+
+    /// Comma-separated schemas to audit for unlisted tables and sequences.
+    #[arg(long, default_value = "public")]
+    pub schemas: String,
+
+    /// Outbound TLS policy when connecting to shard primaries (`disable`, `prefer`, `require`).
+    #[arg(long, default_value = "prefer")]
+    pub tls_mode: String,
+
+    /// Use `pg_class.reltuples` estimates instead of exact `SELECT count(*)` scans.
+    #[arg(long)]
+    pub fast_estimates: bool,
+}
+
+/// Non-home shard holding rows for an unlisted table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonHomeShardRows {
+    pub shard_id: String,
+    pub primary: String,
+    pub rows: i64,
+}
+
+/// Unlisted table found with rows spread onto one or more non-home shards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpreadUnlistedTable {
+    pub schema: String,
+    pub table: String,
+    pub home_rows: i64,
+    pub non_home_shards: Vec<NonHomeShardRows>,
+    pub total_non_home_rows: i64,
+}
+
+/// Sequence already advanced on a non-home shard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpreadUnlistedSequence {
+    pub schema: String,
+    pub sequence: String,
+    pub shard_id: String,
+    pub primary: String,
+    pub last_value: i64,
+}
+
+/// Report produced by `heliosdb-proxy shard audit-unlisted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditUnlistedReport {
+    pub status: String,
+    pub home_shard: String,
+    pub shards_inspected: Vec<String>,
+    pub spread_tables: Vec<SpreadUnlistedTable>,
+    pub clean_unlisted_tables: Vec<String>,
+    pub spread_sequences: Vec<SpreadUnlistedSequence>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -3136,6 +3213,333 @@ async fn execute_apply(top: &ShardArgs, args: &ApplyArgs) -> (i32, String) {
     }
 }
 
+fn quote_sql_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn parse_audit_tls_mode(raw: &str) -> Result<TlsMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "disable" | "off" => Ok(TlsMode::Disable),
+        "prefer" => Ok(TlsMode::Prefer),
+        "require" => Ok(TlsMode::Require),
+        other => Err(format!(
+            "unsupported --tls-mode {other:?}; expected disable, prefer, or require"
+        )),
+    }
+}
+
+/// Inspect every configured shard primary to detect rows of unlisted tables (and
+/// sequences already advanced) residing on non-home shards.
+pub async fn audit_unlisted_shards(
+    cfg: &ProxyConfig,
+    args: &AuditUnlistedArgs,
+    timeout: Duration,
+) -> Result<AuditUnlistedReport, String> {
+    if !cfg.sharding.enabled || cfg.sharding.shards.is_empty() {
+        return Err("configuration has no enabled [sharding] shards".to_string());
+    }
+    if let Some(ref wanted) = args.home_shard {
+        let trimmed = wanted.trim();
+        if !trimmed.is_empty() && !cfg.sharding.shards.iter().any(|s| s.id == trimmed) {
+            return Err(format!(
+                "--home-shard {trimmed:?} does not match any shard in [[sharding.shards]]"
+            ));
+        }
+    }
+    let tls_mode = parse_audit_tls_mode(&args.tls_mode)?;
+    let snap = ShardMapSnapshot::from_config(&cfg.sharding)
+        .with_home_preference(args.home_shard.as_deref());
+    let home_idx = snap
+        .home_shard
+        .ok_or_else(|| "cannot resolve fixed home shard from empty shard list".to_string())?;
+    let home_shard_id = snap.shards[home_idx].id.clone();
+
+    let user = args
+        .user
+        .clone()
+        .or_else(|| cfg.health.user.clone())
+        .unwrap_or_else(|| cfg.topology.user.clone());
+    let password = args
+        .password
+        .clone()
+        .or_else(|| std::env::var("PGPASSWORD").ok())
+        .or_else(|| cfg.health.password.clone())
+        .or_else(|| cfg.topology.password.clone());
+    let database = args
+        .database
+        .clone()
+        .or_else(|| cfg.health.database.clone())
+        .unwrap_or_else(|| cfg.topology.database.clone());
+
+    let schemas: Vec<String> = args
+        .schemas
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if schemas.is_empty() {
+        return Err("--schemas must list at least one schema".to_string());
+    }
+    let schema_in = schemas
+        .iter()
+        .map(|s| quote_sql_string_literal(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let tables_sql = format!(
+        "SELECT n.nspname::text, c.relname::text, GREATEST(c.reltuples::bigint, 0) \
+         FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind IN ('r', 'p') AND n.nspname IN ({schema_in}) \
+         ORDER BY n.nspname, c.relname"
+    );
+    let seqs_sql = format!(
+        "SELECT n.nspname::text, c.relname::text \
+         FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind = 'S' AND n.nspname IN ({schema_in}) \
+         ORDER BY n.nspname, c.relname"
+    );
+
+    let tls_config = default_client_config();
+    // Map `(schema, table) -> (home_rows, non_home_entries)`.
+    let mut table_counts: BTreeMap<(String, String), (i64, Vec<NonHomeShardRows>)> =
+        BTreeMap::new();
+    let mut spread_sequences = Vec::new();
+    let mut shards_inspected = Vec::with_capacity(snap.shards.len());
+
+    for (idx, shard) in snap.shards.iter().enumerate() {
+        let is_home = idx == home_idx;
+        let (host, port_str) = shard.primary.rsplit_once(':').ok_or_else(|| {
+            format!(
+                "invalid primary address {:?} on shard {:?}",
+                shard.primary, shard.id
+            )
+        })?;
+        let port: u16 = port_str.parse().map_err(|_| {
+            format!(
+                "invalid port in {:?} on shard {:?}",
+                shard.primary, shard.id
+            )
+        })?;
+        let bcfg = BackendConfig {
+            host: host.to_string(),
+            port,
+            user: user.clone(),
+            password: password.clone(),
+            database: Some(database.clone()),
+            application_name: Some("heliosdb-proxy-shard-audit".into()),
+            tls_mode,
+            connect_timeout: timeout,
+            query_timeout: timeout,
+            tls_config: tls_config.clone(),
+        };
+        let mut client = BackendClient::connect(&bcfg).await.map_err(|e| {
+            format!(
+                "failed to connect to shard {:?} ({}): {e}",
+                shard.id, shard.primary
+            )
+        })?;
+        shards_inspected.push(shard.id.clone());
+
+        let tbl_res = client.simple_query(&tables_sql).await.map_err(|e| {
+            format!(
+                "failed to list tables on shard {:?} ({}): {e}",
+                shard.id, shard.primary
+            )
+        })?;
+        for row in tbl_res.rows {
+            let Some(schema) = row.first().and_then(|v| v.as_str()).map(str::to_string) else {
+                continue;
+            };
+            let Some(table) = row.get(1).and_then(|v| v.as_str()).map(str::to_string) else {
+                continue;
+            };
+            let est_rows = row
+                .get(2)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let qualified = format!("{schema}.{table}");
+            if snap.table(&qualified).is_some() || snap.table(&table).is_some() {
+                continue;
+            }
+            let count = if args.fast_estimates {
+                est_rows
+            } else {
+                let count_sql = format!(
+                    "SELECT count(*)::bigint FROM {}.{}",
+                    quote_sql_ident(&schema),
+                    quote_sql_ident(&table)
+                );
+                let val = client.query_scalar(&count_sql).await.map_err(|e| {
+                    format!(
+                        "failed to count rows of {}.{} on shard {:?}: {e}",
+                        schema, table, shard.id
+                    )
+                })?;
+                val.as_i64("count")
+                    .map_err(|e| format!("invalid count result on shard {:?}: {e}", shard.id))?
+                    .unwrap_or(0)
+            };
+            let entry = table_counts
+                .entry((schema, table))
+                .or_insert_with(|| (0, Vec::new()));
+            if is_home {
+                entry.0 = count;
+            } else if count > 0 {
+                entry.1.push(NonHomeShardRows {
+                    shard_id: shard.id.clone(),
+                    primary: shard.primary.clone(),
+                    rows: count,
+                });
+            }
+        }
+
+        if !is_home {
+            if let Ok(seq_res) = client.simple_query(&seqs_sql).await {
+                for row in seq_res.rows {
+                    let Some(schema) = row.first().and_then(|v| v.as_str()).map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    let Some(seq) = row.get(1).and_then(|v| v.as_str()).map(str::to_string) else {
+                        continue;
+                    };
+                    let seq_q = format!(
+                        "SELECT last_value::bigint, is_called FROM {}.{}",
+                        quote_sql_ident(&schema),
+                        quote_sql_ident(&seq)
+                    );
+                    if let Ok(val_res) = client.simple_query(&seq_q).await {
+                        if let Some(srow) = val_res.rows.first() {
+                            let is_called = srow
+                                .get(1)
+                                .and_then(|v| v.as_bool("is_called").ok().flatten())
+                                .unwrap_or(false);
+                            let last_val = srow
+                                .first()
+                                .and_then(|v| v.as_i64("last_value").ok().flatten())
+                                .unwrap_or(0);
+                            if is_called {
+                                spread_sequences.push(SpreadUnlistedSequence {
+                                    schema,
+                                    sequence: seq,
+                                    shard_id: shard.id.clone(),
+                                    primary: shard.primary.clone(),
+                                    last_value: last_val,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        client.close().await;
+    }
+
+    let mut spread_tables = Vec::new();
+    let mut clean_unlisted_tables = Vec::new();
+    for ((schema, table), (home_rows, non_home_shards)) in table_counts {
+        if non_home_shards.is_empty() {
+            clean_unlisted_tables.push(format!("{schema}.{table}"));
+        } else {
+            let total_non_home_rows: i64 = non_home_shards.iter().map(|s| s.rows).sum();
+            spread_tables.push(SpreadUnlistedTable {
+                schema,
+                table,
+                home_rows,
+                non_home_shards,
+                total_non_home_rows,
+            });
+        }
+    }
+
+    let status = if spread_tables.is_empty() && spread_sequences.is_empty() {
+        "clean".to_string()
+    } else {
+        "spread_detected".to_string()
+    };
+    Ok(AuditUnlistedReport {
+        status,
+        home_shard: home_shard_id,
+        shards_inspected,
+        spread_tables,
+        clean_unlisted_tables,
+        spread_sequences,
+    })
+}
+
+async fn execute_audit_unlisted(top: &ShardArgs, args: &AuditUnlistedArgs) -> (i32, String) {
+    let cfg_path = args.config.to_string_lossy();
+    let cfg = match ProxyConfig::from_file(&cfg_path) {
+        Ok(c) => c,
+        Err(e) => return render_err(top.json, format!("failed to load config: {e}")),
+    };
+    let timeout = Duration::from_secs(top.timeout_secs.max(1));
+    let report = match audit_unlisted_shards(&cfg, args, timeout).await {
+        Ok(r) => r,
+        Err(e) => return render_err(top.json, e),
+    };
+    let exit_code = if report.status == "clean" { 0 } else { 2 };
+    if top.json {
+        return (
+            exit_code,
+            serde_json::to_string_pretty(&report).unwrap_or_default(),
+        );
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Home shard: {} (inspected shards: {})\n",
+        report.home_shard,
+        report.shards_inspected.join(", ")
+    ));
+    if report.spread_tables.is_empty() && report.spread_sequences.is_empty() {
+        out.push_str(&format!(
+            "CLEAN: no rows of unlisted tables or advanced sequences found on non-home shards ({} clean unlisted table(s)).",
+            report.clean_unlisted_tables.len()
+        ));
+        return (0, out);
+    }
+    if !report.spread_tables.is_empty() {
+        out.push_str(&format!(
+            "SPREAD DETECTED: {} unlisted table(s) have rows on non-home shards:\n",
+            report.spread_tables.len()
+        ));
+        for t in &report.spread_tables {
+            let locs: Vec<String> = t
+                .non_home_shards
+                .iter()
+                .map(|s| format!("{}({})={} rows", s.shard_id, s.primary, s.rows))
+                .collect();
+            out.push_str(&format!(
+                "  - {}.{} (home={}): {}\n",
+                t.schema,
+                t.table,
+                t.home_rows,
+                locs.join(", ")
+            ));
+        }
+    }
+    if !report.spread_sequences.is_empty() {
+        out.push_str(&format!(
+            "SEQUENCES ADVANCED ON NON-HOME SHARDS ({}):\n",
+            report.spread_sequences.len()
+        ));
+        for s in &report.spread_sequences {
+            out.push_str(&format!(
+                "  - {}.{} on {}({}): last_value={}\n",
+                s.schema, s.sequence, s.shard_id, s.primary, s.last_value
+            ));
+        }
+    }
+    out.push_str(
+        "Action: add these tables to [[sharding.tables]] or consolidate non-home rows onto the home shard.",
+    );
+    (exit_code, out)
+}
+
 async fn execute_handover(top: &ShardArgs, args: &HandoverArgs) -> (i32, String) {
     match &args.op {
         HandoverOp::Begin { shard, slots } => {
@@ -3297,6 +3701,7 @@ pub async fn execute(args: &ShardArgs) -> (i32, String) {
         },
         ShardAction::Advisor(adv) => execute_advisor(args, adv).await,
         ShardAction::Apply(app) => execute_apply(args, app).await,
+        ShardAction::AuditUnlisted(aud) => execute_audit_unlisted(args, aud).await,
         ShardAction::Handover(ho) => execute_handover(args, ho).await,
     }
 }
@@ -3683,5 +4088,280 @@ mod tests {
         let wiz_cfg = ProxyConfig::from_file(&wiz_path.to_string_lossy()).unwrap();
         assert_eq!(wiz_cfg.sharding.default_function, ShardFunction::PgHash);
         assert!(wiz_cfg.sharding.two_phase_commit);
+    }
+
+    async fn spawn_audit_mock_pg(
+        tables: Vec<(String, String, i64)>,
+        sequences: Vec<(String, String, i64, bool)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let tables = tables.clone();
+                let sequences = sequences.clone();
+                tokio::spawn(async move {
+                    // Startup handshake (handle SSLRequest if sent).
+                    loop {
+                        let mut len_buf = [0u8; 4];
+                        if sock.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        if sock.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        if len == 8 && body == 80877103u32.to_be_bytes() {
+                            let _ = sock.write_all(b"N").await;
+                            continue;
+                        }
+                        break;
+                    }
+                    let _ = sock.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await;
+                    loop {
+                        let mut hdr = [0u8; 5];
+                        if sock.read_exact(&mut hdr).await.is_err() {
+                            break;
+                        }
+                        let mlen = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+                        let mut mbuf = vec![0u8; mlen.saturating_sub(4)];
+                        if !mbuf.is_empty() && sock.read_exact(&mut mbuf).await.is_err() {
+                            break;
+                        }
+                        if hdr[0] == b'X' {
+                            break;
+                        }
+                        if hdr[0] != b'Q' {
+                            continue;
+                        }
+                        let sql = String::from_utf8_lossy(
+                            mbuf.split(|&b| b == 0).next().unwrap_or(&mbuf),
+                        )
+                        .to_string();
+                        let reply = if sql.contains("c.relkind IN ('r', 'p')") {
+                            let rows: Vec<Vec<String>> = tables
+                                .iter()
+                                .map(|(sc, tb, cnt)| vec![sc.clone(), tb.clone(), cnt.to_string()])
+                                .collect();
+                            encode_mock_rows(&["nspname", "relname", "reltuples"], &rows)
+                        } else if sql.contains("c.relkind = 'S'") {
+                            let rows: Vec<Vec<String>> = sequences
+                                .iter()
+                                .map(|(sc, seq, _, _)| vec![sc.clone(), seq.clone()])
+                                .collect();
+                            encode_mock_rows(&["nspname", "relname"], &rows)
+                        } else if sql.starts_with("SELECT count(*)::bigint FROM ") {
+                            let cnt = tables
+                                .iter()
+                                .find(|(sc, tb, _)| sql.contains(&format!("\"{sc}\".\"{tb}\"")))
+                                .map(|(_, _, c)| *c)
+                                .unwrap_or(0);
+                            encode_mock_rows(&["count"], &[vec![cnt.to_string()]])
+                        } else if sql.starts_with("SELECT last_value::bigint, is_called FROM ") {
+                            let hit = sequences.iter().find(|(sc, seq, _, _)| {
+                                sql.contains(&format!("\"{sc}\".\"{seq}\""))
+                            });
+                            let rows = match hit {
+                                Some((_, _, lv, called)) => vec![vec![
+                                    lv.to_string(),
+                                    if *called { "t" } else { "f" }.to_string(),
+                                ]],
+                                None => Vec::new(),
+                            };
+                            encode_mock_rows(&["last_value", "is_called"], &rows)
+                        } else {
+                            encode_mock_rows(&["ok"], &[vec!["1".into()]])
+                        };
+                        if sock.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    fn encode_mock_rows(cols: &[&str], rows: &[Vec<String>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        // RowDescription ('T')
+        let mut rd = Vec::new();
+        rd.extend_from_slice(&(cols.len() as i16).to_be_bytes());
+        for c in cols {
+            rd.extend_from_slice(c.as_bytes());
+            rd.push(0);
+            rd.extend_from_slice(&0i32.to_be_bytes());
+            rd.extend_from_slice(&0i16.to_be_bytes());
+            rd.extend_from_slice(&25u32.to_be_bytes());
+            rd.extend_from_slice(&(-1i16).to_be_bytes());
+            rd.extend_from_slice(&(-1i32).to_be_bytes());
+            rd.extend_from_slice(&0i16.to_be_bytes());
+        }
+        out.push(b'T');
+        out.extend_from_slice(&((rd.len() + 4) as i32).to_be_bytes());
+        out.extend_from_slice(&rd);
+        for r in rows {
+            let mut dr = Vec::new();
+            dr.extend_from_slice(&(r.len() as i16).to_be_bytes());
+            for cell in r {
+                dr.extend_from_slice(&(cell.len() as i32).to_be_bytes());
+                dr.extend_from_slice(cell.as_bytes());
+            }
+            out.push(b'D');
+            out.extend_from_slice(&((dr.len() + 4) as i32).to_be_bytes());
+            out.extend_from_slice(&dr);
+        }
+        let tag = format!("SELECT {}\0", rows.len());
+        out.push(b'C');
+        out.extend_from_slice(&((tag.len() + 4) as i32).to_be_bytes());
+        out.extend_from_slice(tag.as_bytes());
+        out.extend_from_slice(b"Z\0\0\0\x05I");
+        out
+    }
+
+    #[tokio::test]
+    async fn audit_unlisted_detects_rows_and_sequences_spread_across_non_home_shards() {
+        let (addr0, h0) = spawn_audit_mock_pg(
+            vec![
+                ("public".into(), "items".into(), 50),
+                ("public".into(), "settings".into(), 10),
+                ("public".into(), "clean_unlisted".into(), 5),
+            ],
+            vec![("public".into(), "ids".into(), 12, true)],
+        )
+        .await;
+        let (addr1, h1) = spawn_audit_mock_pg(
+            vec![
+                ("public".into(), "items".into(), 50),
+                ("public".into(), "settings".into(), 3),
+                ("public".into(), "clean_unlisted".into(), 0),
+            ],
+            vec![("public".into(), "ids".into(), 4, true)],
+        )
+        .await;
+
+        let dir = crate::test_tmp::tempdir();
+        let cfg_path = dir.path().join("proxy.toml");
+        let toml_txt = format!(
+            r#"
+[[nodes]]
+host = "{addr0}"
+role = "primary"
+
+[[nodes]]
+host = "{addr1}"
+role = "primary"
+
+[sharding]
+enabled = true
+
+[[sharding.shards]]
+id = "s0"
+primary = "{addr0}"
+slot_ranges = [[0, 8191]]
+
+[[sharding.shards]]
+id = "s1"
+primary = "{addr1}"
+slot_ranges = [[8192, 16383]]
+
+[[sharding.tables]]
+name = "items"
+class = "sharded"
+key_columns = [{{ name = "id", family = "integer" }}]
+"#
+        );
+        fs::write(&cfg_path, toml_txt).unwrap();
+
+        let (code, out) = execute(&top_args(
+            ShardAction::AuditUnlisted(AuditUnlistedArgs {
+                config: cfg_path.clone(),
+                home_shard: None,
+                user: Some("postgres".into()),
+                password: None,
+                database: Some("postgres".into()),
+                schemas: "public".into(),
+                tls_mode: "disable".into(),
+                fast_estimates: false,
+            }),
+            true,
+        ))
+        .await;
+        assert_eq!(code, 2, "expected exit code 2 when spread detected: {out}");
+        let report: AuditUnlistedReport = serde_json::from_str(&out).unwrap();
+        assert_eq!(report.status, "spread_detected");
+        assert_eq!(report.home_shard, "s0");
+        assert_eq!(report.spread_tables.len(), 1);
+        assert_eq!(report.spread_tables[0].table, "settings");
+        assert_eq!(report.spread_tables[0].home_rows, 10);
+        assert_eq!(report.spread_tables[0].total_non_home_rows, 3);
+        assert_eq!(report.spread_tables[0].non_home_shards[0].shard_id, "s1");
+        assert_eq!(report.clean_unlisted_tables, vec!["public.clean_unlisted"]);
+        assert_eq!(report.spread_sequences.len(), 1);
+        assert_eq!(report.spread_sequences[0].sequence, "ids");
+        assert_eq!(report.spread_sequences[0].shard_id, "s1");
+
+        // Clean cluster returns exit code 0.
+        let (addr2, h2) = spawn_audit_mock_pg(
+            vec![
+                ("public".into(), "items".into(), 50),
+                ("public".into(), "settings".into(), 0),
+            ],
+            vec![("public".into(), "ids".into(), 1, false)],
+        )
+        .await;
+        let cfg_clean = dir.path().join("clean.toml");
+        fs::write(
+            &cfg_clean,
+            format!(
+                r#"
+[[nodes]]
+host = "{addr0}"
+role = "primary"
+[[nodes]]
+host = "{addr2}"
+role = "primary"
+[sharding]
+enabled = true
+[[sharding.shards]]
+id = "s0"
+primary = "{addr0}"
+slot_ranges = [[0, 8191]]
+[[sharding.shards]]
+id = "s1"
+primary = "{addr2}"
+slot_ranges = [[8192, 16383]]
+[[sharding.tables]]
+name = "items"
+class = "sharded"
+key_columns = [{{ name = "id", family = "integer" }}]
+"#
+            ),
+        )
+        .unwrap();
+        let (code_ok, out_ok) = execute(&top_args(
+            ShardAction::AuditUnlisted(AuditUnlistedArgs {
+                config: cfg_clean,
+                home_shard: None,
+                user: Some("postgres".into()),
+                password: None,
+                database: Some("postgres".into()),
+                schemas: "public".into(),
+                tls_mode: "disable".into(),
+                fast_estimates: false,
+            }),
+            true,
+        ))
+        .await;
+        assert_eq!(code_ok, 0, "expected clean exit code 0: {out_ok}");
+
+        h0.abort();
+        h1.abort();
+        h2.abort();
     }
 }
