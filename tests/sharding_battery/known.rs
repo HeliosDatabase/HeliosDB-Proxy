@@ -336,7 +336,7 @@ pub static KNOWN: &[Known] = &[
             check_that(read(d.a)),
         ]
     }),
-    known("unlisted-table", Fails(Kind::Rows), |d| {
+    known("unlisted-table", Fixed, |d| {
         vec![
             setup(read(d.a)),
             setup("INSERT INTO settings (k, v) VALUES ('x', '1')"),
@@ -345,7 +345,7 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("advisory-lock", Fails(Kind::Rows), |d| {
+    known("advisory-lock", Fixed, |d| {
         let lock = "SELECT pg_try_advisory_xact_lock(7)";
         vec![
             setup("BEGIN"),
@@ -357,7 +357,7 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("sequence", Fails(Kind::Rows), |d| {
+    known("sequence", Fixed, |d| {
         vec![
             setup(read(d.a)),
             setup("SELECT nextval('ids')"),
