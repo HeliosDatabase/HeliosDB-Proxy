@@ -3356,18 +3356,6 @@ impl ProxyServer {
                 // can re-prepare it.
                 let mut hook_refusal: Option<(Vec<u8>, bool)> = None;
                 let hooks_due = !std::mem::take(&mut hooks_passed_once);
-                // The anomaly detector reads every statement the client sends
-                // on the extended protocol, as the client wrote it (before a
-                // hook rewrites or refuses it), like a simple Query's.
-                #[cfg(feature = "anomaly-detection")]
-                if hooks_due && msg.msg_type == MessageType::Parse {
-                    if let Some(sql) = Self::parse_name_and_text(&msg.payload)
-                        .and_then(|(_, text)| std::str::from_utf8(text).ok())
-                        .filter(|sql| !sql.is_empty())
-                    {
-                        Self::record_anomaly_sql(sql, state, session);
-                    }
-                }
                 // Statement pooling: a `Parse` of `BEGIN` / `START TRANSACTION`
                 // refuses its cycle (0A000), as a hook refusal does.
                 let msg = if statement_pooling
@@ -3456,12 +3444,6 @@ impl ProxyServer {
                     {
                         StmtGate::Pass => msg,
                         StmtGate::Rewrite(sql) => Self::parse_with_sql(&msg, &sql),
-                        #[cfg(any(
-                            feature = "wasm-plugins",
-                            feature = "multi-tenancy",
-                            feature = "query-rewriting",
-                            feature = "oads"
-                        ))]
                         StmtGate::Refuse { sqlstate, reason } => {
                             if tr.ext_dispatched
                                 || tr.ext_copy_end.is_some()
@@ -3666,12 +3648,6 @@ impl ProxyServer {
                             && std::str::from_utf8(&msg.payload[..query_end])
                                 .is_ok_and(Self::opens_transaction_block);
 
-                        // Anomaly detector — record every Query message before
-                        // the plugin hook so a detection lands in the audit
-                        // trail even if a plugin later blocks.
-                        #[cfg(feature = "anomaly-detection")]
-                        Self::record_anomaly_observation(&msg, state, session);
-
                         // OADS simple-query hook seam (`oads.*` GUCs, SpecTX, TrustTags,
                         // DataLease, ContractSQL, SemCacheWire, BudgetSQL, CausalTrace, SemanticSQL).
                         #[cfg(feature = "oads")]
@@ -3692,33 +3668,16 @@ impl ProxyServer {
                         #[cfg(not(feature = "oads"))]
                         let oads_answered = false;
 
-                        // Plugin pre-query hook — may rewrite the SQL, block,
-                        // or return a cached response.
-                        let (msg, action, rewritten) = if oads_answered {
-                            (msg, PreQueryAction::Forward, false)
-                        } else {
-                            Self::apply_pre_query_hook(msg, state, session)
-                        };
-                        let query_end = if rewritten {
-                            msg.payload.len() - 1
-                        } else {
-                            query_end
-                        };
-                        // Keep one borrowed view of the post-rewrite SQL for
-                        // the admission, mirror, recovery, and tracking paths
-                        // below. For an unchanged message reuse the terminator
-                        // found during structural validation; rewritten SQL
-                        // has a new payload and needs its own terminator scan.
+                        // Keep one borrowed view of the SQL for the local
+                        // refusal, mirror, recovery, and tracking paths below.
+                        // Statement admission (anomaly, plugins, rewrite rules,
+                        // tenant filter, and rate/cost limits) runs once in
+                        // canonical order inside `forward_simple_query_inner`.
                         let query_sql = if fcall.is_some() {
                             None
-                        } else if rewritten {
-                            crate::protocol::query_text(&msg.payload)
                         } else {
                             std::str::from_utf8(&msg.payload[..query_end]).ok()
                         };
-                        // Without wasm-plugins the hook can only forward.
-                        #[cfg(not(feature = "wasm-plugins"))]
-                        let PreQueryAction::Forward = action;
 
                         // `[pool_mode] prepared_statement_mode` (transaction /
                         // statement pooling): a SQL PREPARE is refused under
@@ -3728,9 +3687,8 @@ impl ProxyServer {
                         let prepare_refusal = query_sql
                             .filter(|_| !continues_cycle)
                             .and_then(|sql| Self::sql_prepare_refusal(sql, session, state, config));
-                        // An unreadable statement's refusal, a plugin's Block,
-                        // or its cached result, answers the query before any
-                        // backend.
+                        // Local pre-dispatch refusals (OADS synthetic reply,
+                        // statement pooling, disabled PREPARE, unreadable UTF-8).
                         let answered = if oads_answered {
                             true
                         } else if opens_block {
@@ -3768,8 +3726,7 @@ impl ProxyServer {
                             }
                             true
                         } else {
-                            Self::plugin_answered(&action, continues_cycle, stream, session, state)
-                                .await?
+                            false
                         };
                         if answered {
                             super::worker_local::record_query_completed(&state.metrics);

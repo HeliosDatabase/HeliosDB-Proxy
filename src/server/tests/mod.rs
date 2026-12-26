@@ -539,7 +539,7 @@ async fn test_node_health_initialization() {
 }
 
 /// Build a minimal `ClientSession` for plugin-hook unit tests.
-fn make_test_session() -> Arc<ClientSession> {
+pub(super) fn make_test_session() -> Arc<ClientSession> {
     make_test_session_mode(crate::config::TrMode::default())
 }
 

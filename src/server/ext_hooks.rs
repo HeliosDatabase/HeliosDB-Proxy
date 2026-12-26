@@ -80,12 +80,6 @@ pub(super) enum StmtGate {
     /// Refuse the cycle with this ErrorResponse: nothing of it that the
     /// proxy still holds reaches a backend. A plugin, the tenant row filter,
     /// OADS hook, or any active hook for a statement it cannot read refuses.
-    #[cfg(any(
-        feature = "wasm-plugins",
-        feature = "multi-tenancy",
-        feature = "query-rewriting",
-        feature = "oads"
-    ))]
     Refuse {
         sqlstate: std::borrow::Cow<'static, str>,
         reason: String,
@@ -160,28 +154,6 @@ struct ParseVerdict {
     /// A plugin's cached result for the statement, if any.
     #[cfg(feature = "wasm-plugins")]
     cached: Option<Vec<u8>>,
-}
-
-/// What the plugin hooks decided for a `Parse`'s statement.
-#[cfg(feature = "wasm-plugins")]
-struct PluginVerdict {
-    /// The text the pre-query and rewrite plugins left, when they changed it.
-    rewritten: Option<String>,
-    /// The route plugin's override.
-    route: RouteOverride,
-    /// A plugin's cached result.
-    cached: Option<Vec<u8>>,
-}
-
-#[cfg(feature = "wasm-plugins")]
-impl Default for PluginVerdict {
-    fn default() -> Self {
-        Self {
-            rewritten: None,
-            route: RouteOverride::None,
-            cached: None,
-        }
-    }
 }
 
 /// A plugin's answer to an extended cycle as the client loop keeps it: the
@@ -530,12 +502,6 @@ impl ExtHooks {
                     return gate;
                 };
                 let mut verdict = ProxyServer::gate_parse(sql, session, state).await;
-                #[cfg(any(
-                    feature = "wasm-plugins",
-                    feature = "multi-tenancy",
-                    feature = "query-rewriting",
-                    feature = "oads"
-                ))]
                 if matches!(verdict.gate, StmtGate::Refuse { .. }) {
                     return verdict.gate;
                 }
@@ -939,6 +905,8 @@ impl ProxyServer {
     /// never.
     pub(super) fn extended_hooks_on(state: &ServerState) -> bool {
         let on = false;
+        #[cfg(feature = "anomaly-detection")]
+        let on = on || state.anomaly_detector.is_enabled();
         #[cfg(feature = "wasm-plugins")]
         let on = on || state.plugin_manager.is_some();
         #[cfg(feature = "query-rewriting")]
@@ -1051,163 +1019,52 @@ impl ProxyServer {
         Message::new(MessageType::Parse, payload)
     }
 
-    /// The hooks of a statement entering through a `Parse`, in the simple
-    /// path's order: pre-query, rewrite and route plugins, rewrite rules,
-    /// tenant row filter. Also returns the route plugin's override and the
-    /// plugins' rewrite.
+    /// Run the single canonical admission pipeline (`src/server/admission.rs`)
+    /// on a `Parse` statement (anomaly observation -> pre-query, rewrite, and
+    /// route plugins -> `[query_rewrite]` rules -> `[multi_tenancy]` row
+    /// filter; rate limits are charged on the cycle batch at `Sync`/`Flush`).
     async fn gate_parse(
         sql: &str,
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
     ) -> ParseVerdict {
-        let text = std::borrow::Cow::Borrowed(sql);
-
-        #[cfg(feature = "wasm-plugins")]
-        let (text, route, plugin_rewrite, cached) = match Self::gate_plugins(&text, session, state)
+        let cfg = state.live_config.load();
+        match super::admission::admit_pg_statement(
+            super::admission::AdmissionEntryPoint::PgExtendedParse,
+            sql,
+            session,
+            state,
+            &cfg,
+            super::admission::RateLimitMode::Defer,
+        )
+        .await
         {
-            Ok(PluginVerdict {
-                rewritten: Some(rewritten),
-                route,
-                cached,
-            }) => (
-                std::borrow::Cow::Owned(rewritten.clone()),
-                route,
-                Some(rewritten),
-                cached,
-            ),
-            Ok(PluginVerdict {
-                rewritten: None,
-                route,
-                cached,
-            }) => (text, route, None, cached),
-            Err(refusal) => {
-                return ParseVerdict {
-                    gate: refusal,
-                    route: RouteOverride::None,
-                    plugin_rewrite: None,
-                    cached: None,
+            Ok(admitted) => {
+                let gate = match admitted.sql {
+                    std::borrow::Cow::Borrowed(_) => StmtGate::Pass,
+                    std::borrow::Cow::Owned(rewritten) => StmtGate::Rewrite(rewritten),
+                };
+                ParseVerdict {
+                    gate,
+                    route: admitted.route,
+                    #[cfg(feature = "wasm-plugins")]
+                    plugin_rewrite: admitted.plugin_rewrite,
+                    #[cfg(feature = "wasm-plugins")]
+                    cached: admitted.cached,
                 }
             }
-        };
-        #[cfg(not(feature = "wasm-plugins"))]
-        let route = RouteOverride::None;
-
-        #[cfg(feature = "query-rewriting")]
-        let text = {
-            let rewritten = state.rewriter.as_ref().and_then(|rw| match rw.rewrite(&text) {
-                Ok(res) if res.was_rewritten() => {
-                    tracing::debug!(target: "helios::rewrite", rules = ?res.rules_applied, "extended statement rewritten");
-                    Some(res.query().to_string())
-                }
-                _ => None,
-            });
-            rewritten.map_or(text, std::borrow::Cow::Owned)
-        };
-
-        #[cfg(feature = "multi-tenancy")]
-        let text = match state.tenant_manager.as_ref() {
-            Some(tm) => {
-                let verdict = Self::tenant_statement(tm, &text, session).await;
-                match verdict {
-                    TenantStatement::Refused(reason) => {
-                        tracing::info!(target: "helios::tenant", reason = %reason, "tenant statement refused");
-                        return ParseVerdict {
-                            gate: StmtGate::Refuse {
-                                sqlstate: std::borrow::Cow::Borrowed(
-                                    crate::multi_tenancy::transformer::REFUSAL_SQLSTATE,
-                                ),
-                                reason: reason.into_owned(),
-                            },
-                            route: RouteOverride::None,
-                            #[cfg(feature = "wasm-plugins")]
-                            plugin_rewrite: None,
-                            #[cfg(feature = "wasm-plugins")]
-                            cached: None,
-                        };
-                    }
-                    TenantStatement::Filtered(filtered) => std::borrow::Cow::Owned(filtered),
-                    TenantStatement::Unchanged => text,
-                }
-            }
-            None => text,
-        };
-
-        let _ = (session, state);
-        let gate = match text {
-            std::borrow::Cow::Borrowed(_) => StmtGate::Pass,
-            std::borrow::Cow::Owned(rewritten) => StmtGate::Rewrite(rewritten),
-        };
-        // A cached result answers the statement the client sent; one the
-        // rewrite rules or the row filter changed is not that statement.
-        #[cfg(feature = "wasm-plugins")]
-        let cached = cached.filter(|_| matches!(gate, StmtGate::Pass));
-        ParseVerdict {
-            gate,
-            route,
-            #[cfg(feature = "wasm-plugins")]
-            plugin_rewrite,
-            #[cfg(feature = "wasm-plugins")]
-            cached,
+            Err(refusal) => ParseVerdict {
+                gate: StmtGate::Refuse {
+                    sqlstate: refusal.sqlstate,
+                    reason: refusal.message,
+                },
+                route: RouteOverride::None,
+                #[cfg(feature = "wasm-plugins")]
+                plugin_rewrite: None,
+                #[cfg(feature = "wasm-plugins")]
+                cached: None,
+            },
         }
-    }
-
-    /// The plugin hooks on a `Parse`'s SQL: the pre-query hook, then the
-    /// rewrite hook on the statement the first one left (their rewrite or
-    /// cached result is returned, a Block refuses), then the route hook on
-    /// the statement both left.
-    #[cfg(feature = "wasm-plugins")]
-    fn gate_plugins(
-        sql: &str,
-        session: &Arc<ClientSession>,
-        state: &Arc<ServerState>,
-    ) -> std::result::Result<PluginVerdict, StmtGate> {
-        let Some(pm) = state.plugin_manager.as_ref() else {
-            return Ok(PluginVerdict::default());
-        };
-        let mut rewritten = None;
-        let mut cached = None;
-        if pm.has_hook(HookType::PreQuery) {
-            match pm.execute_pre_query(&Self::build_query_context(sql, session, Some(state))) {
-                PreQueryResult::Block(reason) => {
-                    return Err(Self::plugin_refusal("plugin", &reason))
-                }
-                PreQueryResult::Rewrite(new_sql) => rewritten = Some(new_sql),
-                // See the module comment for a cached result.
-                PreQueryResult::Cached(bytes) => cached = Some(bytes),
-                PreQueryResult::Continue => {}
-            }
-        }
-        if cached.is_none() && pm.has_hook(HookType::Rewrite) {
-            let active_sql = rewritten.as_deref().unwrap_or(sql);
-            match pm.execute_rewrite(&Self::build_query_context(active_sql, session, Some(state))) {
-                PreQueryResult::Block(reason) => {
-                    return Err(Self::plugin_refusal("rewrite plugin", &reason))
-                }
-                PreQueryResult::Rewrite(new_sql) => rewritten = Some(new_sql),
-                PreQueryResult::Cached(bytes) => cached = Some(bytes),
-                PreQueryResult::Continue => {}
-            }
-        }
-        let route = if pm.has_hook(HookType::Route) {
-            let ctx = Self::build_query_context(
-                rewritten.as_deref().unwrap_or(sql),
-                session,
-                Some(state),
-            );
-            match Self::route_result_override(pm.execute_route(&ctx)) {
-                RouteOverride::Block(reason) => {
-                    return Err(Self::plugin_refusal("route plugin", &reason))
-                }
-                route => route,
-            }
-        } else {
-            RouteOverride::None
-        };
-        Ok(PluginVerdict {
-            rewritten,
-            route,
-            cached,
-        })
     }
 
     /// The plugin hooks on a prepared statement a `Bind` executes again: a

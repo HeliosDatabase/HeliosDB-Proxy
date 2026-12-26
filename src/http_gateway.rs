@@ -851,9 +851,41 @@ impl HttpGateway {
                 user: &effective_user,
                 database: cfg.backend_database.as_deref(),
                 tenant: tenant.as_ref(),
-                sql: Some(&items[0].sql),
+                sql: None,
             };
-            let _rate_guard = match policy.admit_request_guarded(who).await {
+            let mut admitted_items = Vec::with_capacity(items.len());
+            for item in items {
+                let admitted = match crate::server::admission::admit_gateway_statement(
+                    crate::server::admission::AdmissionEntryPoint::HttpSql,
+                    &item.sql,
+                    &policy,
+                    who,
+                    crate::server::admission::RateLimitMode::Defer,
+                )
+                .await
+                {
+                    Ok(a) => a,
+                    Err(refusal) => {
+                        let status = refusal.http_status();
+                        let sqlstate = refusal.sqlstate().to_string();
+                        let err = SqlError::new(
+                            status,
+                            refusal.message,
+                            "statement refused",
+                            Some(sqlstate),
+                        );
+                        return Self::respond(&mut writer, err.status, &err.to_neon_json()).await;
+                    }
+                };
+                admitted_items.push(BatchQueryItem {
+                    sql: admitted.sql.into_owned(),
+                    params: item.params,
+                });
+            }
+            let _rate_guard = match policy
+                .admit_request_guarded(who.with_sql(Some(&admitted_items[0].sql)))
+                .await
+            {
                 Ok(guard) => guard,
                 Err(denied) => {
                     return Self::respond(
@@ -895,9 +927,8 @@ impl HttpGateway {
                 &pool,
                 &policy,
                 &begin_sql,
-                &items,
+                &admitted_items,
                 backend_auth.as_ref(),
-                tenant.as_ref(),
                 array_mode,
             )
             .await
@@ -968,53 +999,7 @@ impl HttpGateway {
             )
             .await;
         }
-        // H-06: the PG-wire rate limit and circuit breaker apply here too.
-        let who = RequestIdentity {
-            peer: Some(peer.ip()),
-            user: &effective_user,
-            database: cfg.backend_database.as_deref(),
-            tenant: tenant.as_ref(),
-            sql: Some(sql),
-        };
         let node = format!("{}:{}", cfg.backend_host, cfg.backend_port);
-        let _rate_guard = match policy.admit_request_guarded(who).await {
-            Ok(guard) => guard,
-            Err(denied) => {
-                return Self::respond(
-                    &mut writer,
-                    denied.http_status(),
-                    &json!({"error": denied.to_string()}),
-                )
-                .await;
-            }
-        };
-        // Held for the request: a half-open circuit's probe slot.
-        let _node_admission = match policy.check_node(&node) {
-            Ok(admission) => admission,
-            Err(denied) => {
-                return Self::respond(
-                    &mut writer,
-                    denied.http_status(),
-                    &json!({"error": denied.to_string()}),
-                )
-                .await;
-            }
-        };
-
-        // `[multi_tenancy]` active-query cap: the tenant's permit is held for
-        // the request and returned on every path when it drops.
-        let _query_permit = match policy.admit_tenant_query(tenant.as_ref()).await {
-            Ok(p) => p,
-            Err(denied) => {
-                return Self::respond(
-                    &mut writer,
-                    denied.http_status(),
-                    &json!({"error": denied.to_string()}),
-                )
-                .await
-            }
-        };
-        policy.observe_sql(sql, tenant.as_ref());
 
         #[cfg(feature = "oads")]
         let mut oads_extra_headers = String::new();
@@ -1147,6 +1132,64 @@ impl HttpGateway {
         #[cfg(feature = "oads")]
         let oads_started = std::time::Instant::now();
 
+        // Single canonical admission pipeline (Row 23): anomaly observation ->
+        // WASM plugins -> `[query_rewrite]` -> `[multi_tenancy]` row filter ->
+        // `[rate_limit]` on final SQL.
+        let who = RequestIdentity {
+            peer: Some(peer.ip()),
+            user: &effective_user,
+            database: cfg.backend_database.as_deref(),
+            tenant: tenant.as_ref(),
+            sql: Some(effective_sql),
+        };
+        let admitted = match crate::server::admission::admit_gateway_statement(
+            crate::server::admission::AdmissionEntryPoint::HttpSql,
+            effective_sql,
+            &policy,
+            who,
+            crate::server::admission::RateLimitMode::Check,
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(refusal) => {
+                let status = refusal.http_status();
+                let sqlstate = refusal.sqlstate().to_string();
+                let err =
+                    SqlError::new(status, refusal.message, "statement refused", Some(sqlstate));
+                return Self::respond(&mut writer, err.status, &err.to_neon_json()).await;
+            }
+        };
+        let _rate_guard = admitted.rate_guard;
+        let effective_sql = admitted.sql;
+
+        // Held for the request: a half-open circuit's probe slot.
+        let _node_admission = match policy.check_node(&node) {
+            Ok(admission) => admission,
+            Err(denied) => {
+                return Self::respond(
+                    &mut writer,
+                    denied.http_status(),
+                    &json!({"error": denied.to_string()}),
+                )
+                .await;
+            }
+        };
+
+        // `[multi_tenancy]` active-query cap: the tenant's permit is held for
+        // the request and returned on every path when it drops.
+        let _query_permit = match policy.admit_tenant_query(tenant.as_ref()).await {
+            Ok(p) => p,
+            Err(denied) => {
+                return Self::respond(
+                    &mut writer,
+                    denied.http_status(),
+                    &json!({"error": denied.to_string()}),
+                )
+                .await;
+            }
+        };
+
         let (result, outcome) = Self::run_sql(
             &cfg,
             &pool,
@@ -1156,7 +1199,7 @@ impl HttpGateway {
                 user: &effective_user,
                 backend_auth: backend_auth.as_ref(),
                 tenant: tenant.as_ref(),
-                sql: effective_sql,
+                sql: effective_sql.as_ref(),
                 params: &params,
                 array_mode,
                 min_lsn,
@@ -1238,7 +1281,6 @@ impl HttpGateway {
         begin_sql: &str,
         items: &[BatchQueryItem],
         backend_auth: Option<&(String, String)>,
-        tenant: Option<&GatewayTenant>,
         array_mode: bool,
     ) -> std::result::Result<Vec<Value>, Box<SqlError>> {
         let node = format!("{}:{}", cfg.backend_host, cfg.backend_port);
@@ -1281,21 +1323,7 @@ impl HttpGateway {
         let mut results = Vec::with_capacity(items.len());
         let mut clean = true;
         for item in items {
-            let rewritten = policy.rewrite(&item.sql);
-            let filtered = match policy.tenant_sql(&rewritten, tenant) {
-                Ok(f) => f,
-                Err(denied) => {
-                    let _ = client.simple_query_bounded("ROLLBACK", 0, 0).await;
-                    pool.discard(client);
-                    return Err(Box::new(SqlError::new(
-                        400,
-                        denied.to_string(),
-                        "statement refused",
-                        None,
-                    )));
-                }
-            };
-            let sql = filtered.as_ref();
+            let sql = item.sql.as_str();
             let res = if item.params.is_empty() {
                 client
                     .simple_query_bounded(sql, cfg.max_result_rows, cfg.max_result_bytes)
@@ -1397,30 +1425,6 @@ impl HttpGateway {
             min_lsn.is_some() || read_consistency == Some(ReadConsistency::Strong);
         #[cfg(not(feature = "query-cache"))]
         let _ = bypass_cache_for_consistency;
-        let rewritten = policy.rewrite(sql);
-        let filtered = match policy.tenant_sql(&rewritten, tenant) {
-            Ok(f) => f,
-            Err(denied) => {
-                #[cfg(feature = "query-cache")]
-                let outcome = {
-                    let backend_role = backend_auth
-                        .map(|(role, _)| role.as_str())
-                        .unwrap_or(cfg.backend_user.as_str());
-                    _sql_cache.for_role(cfg, backend_role).map(|_| {
-                        crate::gateway_cache::record(
-                            crate::gateway_policy::GatewayKind::Http,
-                            crate::gateway_cache::CacheOutcome::Bypass,
-                        );
-                        crate::gateway_cache::CacheOutcome::Bypass
-                    })
-                };
-                #[cfg(not(feature = "query-cache"))]
-                let outcome = None;
-                let refused = SqlError::new(400, denied.to_string(), "statement refused", None);
-                return (Err(refused), outcome);
-            }
-        };
-        let sql = filtered.as_ref();
         #[cfg(feature = "query-cache")]
         let (gw_cache, mut cache_ticket, cache_outcome) = {
             let backend_role = backend_auth

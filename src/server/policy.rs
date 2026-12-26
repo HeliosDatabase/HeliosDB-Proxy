@@ -3,7 +3,7 @@ use super::*;
 /// The refusal message for a statement naming a tenant table from a session
 /// with no identified tenant (`[multi_tenancy] unknown_tenant = "refuse"`).
 #[cfg(feature = "multi-tenancy")]
-const UNIDENTIFIED_TENANT_REFUSAL: &str =
+pub(super) const UNIDENTIFIED_TENANT_REFUSAL: &str =
     "statement refused: this session has no identified tenant and the statement references a tenant table";
 
 /// The refusal message for a statement that would change the `search_path`
@@ -195,26 +195,27 @@ impl ProxyServer {
         found
     }
 
-    /// Check rate limits before a request is forwarded. Returns `Some(bytes)`
-    /// — a PG `ErrorResponse` (SQLSTATE 53400, or 57014 when cancelled) WITHOUT
-    /// a trailing `ReadyForQuery` (the caller appends one as the protocol
-    /// requires) — when it is refused; `None` when it may proceed.
+    /// Check rate limits before a request is forwarded, returning a typed
+    /// [`super::admission::AdmissionRefusal`] when refused (`53400` or
+    /// `57014` when cancelled).
     ///
     /// Transaction-ending statements (`exempt`: standalone `COMMIT` / `ROLLBACK`
     /// / `END` / `ABORT`) are never blocked or refused by `max_concurrent` or
     /// `on_limit` so a session holding backend locks can always release them.
     #[cfg(feature = "rate-limiting")]
-    pub(super) async fn rate_limit_check(
+    pub(super) async fn rate_limit_admit(
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
         config: &ProxyConfig,
         exempt: impl FnOnce() -> bool,
         cost: impl FnOnce(&crate::rate_limit::CostScope<'_>) -> u32,
-    ) -> Option<Vec<u8>> {
+    ) -> std::result::Result<(), super::admission::AdmissionRefusal> {
         use crate::rate_limit::{Admission, Admitted, RateLimitRefusal};
-        let limiter = state.rate_limiter.as_ref()?;
+        let Some(limiter) = state.rate_limiter.as_ref() else {
+            return Ok(());
+        };
         if exempt() {
-            return None;
+            return Ok(());
         }
         let key = Self::rate_limit_key(session, state, config).await;
         let key = key.as_ref();
@@ -233,13 +234,15 @@ impl ProxyServer {
                         .rate_limit_concurrency_refused
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::info!(key = %key, limit = refusal.limit, "rate limit concurrency exceeded");
-                    return Some(Self::create_error_response(
-                        "53400",
-                        &format!(
+                    return Err(super::admission::AdmissionRefusal {
+                        kind: super::admission::AdmissionRefusalKind::RateLimited,
+                        sqlstate: std::borrow::Cow::Borrowed("53400"),
+                        message: format!(
                             "rate limit exceeded: too many concurrent queries for {} (max_concurrent {}); retry when a query completes",
                             key, refusal.limit
                         ),
-                    ));
+                        retry_after_ms: None,
+                    });
                 }
             }
         }
@@ -253,15 +256,15 @@ impl ProxyServer {
             }
         };
         match admission {
-            Ok(Admitted::Now) => None,
+            Ok(Admitted::Now) => Ok(()),
             Ok(Admitted::Waited { waited, kind }) => {
                 state.latency.rate_limit_wait.record(waited);
                 tracing::debug!(key = %key, waited_ms = waited.as_millis() as u64, how = kind.label(), "rate limit: admitted after waiting for a token");
-                None
+                Ok(())
             }
             Ok(Admitted::Warned(msg)) => {
                 tracing::warn!(key = %key, reason = %msg, "rate limit warning");
-                None
+                Ok(())
             }
             Err(refusal) => {
                 if took_slot {
@@ -272,19 +275,47 @@ impl ProxyServer {
                 }
                 if let RateLimitRefusal::Cancelled { .. } = &refusal {
                     tracing::info!(key = %key, reason = %refusal, "rate limit wait cancelled");
-                    return Some(Self::create_error_response(
-                        "57014",
-                        "canceling statement due to user request",
-                    ));
+                    return Err(super::admission::AdmissionRefusal {
+                        kind: super::admission::AdmissionRefusalKind::Cancelled,
+                        sqlstate: std::borrow::Cow::Borrowed("57014"),
+                        message: "canceling statement due to user request".to_string(),
+                        retry_after_ms: None,
+                    });
                 }
                 tracing::info!(key = %key, reason = %refusal, "rate limit exceeded");
+                let retry_ms = refusal.retry_after().as_millis() as u64;
                 let msg = format!(
                     "rate limit exceeded: {} (retry after {}ms)",
-                    refusal,
-                    refusal.retry_after().as_millis()
+                    refusal, retry_ms
                 );
-                Some(Self::create_error_response("53400", &msg))
+                Err(super::admission::AdmissionRefusal {
+                    kind: super::admission::AdmissionRefusalKind::RateLimited,
+                    sqlstate: std::borrow::Cow::Borrowed("53400"),
+                    message: msg,
+                    retry_after_ms: Some(retry_ms),
+                })
             }
+        }
+    }
+
+    /// Check rate limits before a request is forwarded. Returns `Some(bytes)`
+    /// — a PG `ErrorResponse` (SQLSTATE 53400, or 57014 when cancelled) WITHOUT
+    /// a trailing `ReadyForQuery` (the caller appends one as the protocol
+    /// requires) — when it is refused; `None` when it may proceed.
+    #[cfg(feature = "rate-limiting")]
+    pub(super) async fn rate_limit_check(
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+        exempt: impl FnOnce() -> bool,
+        cost: impl FnOnce(&crate::rate_limit::CostScope<'_>) -> u32,
+    ) -> Option<Vec<u8>> {
+        match Self::rate_limit_admit(session, state, config, exempt, cost).await {
+            Ok(()) => None,
+            Err(refusal) => Some(Self::create_error_response(
+                refusal.sqlstate(),
+                &refusal.message,
+            )),
         }
     }
 
@@ -1169,7 +1200,7 @@ impl ProxyServer {
     /// filter cannot cover; a tenant table named by a session with no
     /// identified tenant under `unknown_tenant = "refuse"`).
     #[cfg(feature = "multi-tenancy")]
-    pub(super) async fn tenant_statement(
+    pub(super) fn tenant_statement_sync(
         tm: &crate::multi_tenancy::TenantManager,
         sql: &str,
         session: &Arc<ClientSession>,

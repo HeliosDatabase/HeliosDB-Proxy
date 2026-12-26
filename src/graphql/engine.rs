@@ -1648,23 +1648,47 @@ impl GraphQLEngine {
             .metadata
             .get(crate::gateway_policy::TENANT_METADATA_KEY)
             .map(|t| crate::gateway_policy::GatewayTenant(t.clone()));
-        if let Some(p) = &self.policy {
-            p.observe_sql(spec.sql, tenant.as_ref());
-        }
-        let sql: std::borrow::Cow<'_, str> = match &self.policy {
+        let (sql, _rate_guard): (
+            std::borrow::Cow<'_, str>,
+            crate::gateway_policy::GatewayGuard,
+        ) = match &self.policy {
             Some(p) => {
-                let rewritten = p.rewrite(spec.sql);
-                match tenant.as_ref() {
-                    None => std::borrow::Cow::Owned(rewritten.into_owned()),
-                    Some(t) => {
-                        let filtered = p
-                            .tenant_sql(&rewritten, Some(t))
-                            .map_err(|denied| GraphQLError::internal(denied.to_string()))?;
-                        std::borrow::Cow::Owned(filtered.into_owned())
-                    }
-                }
+                let who = crate::gateway_policy::RequestIdentity {
+                    peer: env.peer,
+                    user: analytics_user,
+                    database: bcfg.database.as_deref(),
+                    tenant: tenant.as_ref(),
+                    sql: Some(spec.sql),
+                };
+                let admitted = crate::server::admission::admit_gateway_statement(
+                    crate::server::admission::AdmissionEntryPoint::Graphql,
+                    spec.sql,
+                    p,
+                    who,
+                    crate::server::admission::RateLimitMode::Check,
+                )
+                .await
+                .map_err(|refusal| {
+                    let code = match refusal.kind {
+                        crate::server::admission::AdmissionRefusalKind::RateLimited => {
+                            crate::graphql::ErrorCode::RateLimited
+                        }
+                        crate::server::admission::AdmissionRefusalKind::PluginBlocked
+                        | crate::server::admission::AdmissionRefusalKind::TenantRefused => {
+                            crate::graphql::ErrorCode::Forbidden
+                        }
+                        crate::server::admission::AdmissionRefusalKind::Cancelled => {
+                            crate::graphql::ErrorCode::Timeout
+                        }
+                    };
+                    GraphQLError::new(refusal.message, code)
+                })?;
+                (admitted.sql, admitted.rate_guard)
             }
-            None => std::borrow::Cow::Borrowed(spec.sql),
+            None => (
+                std::borrow::Cow::Borrowed(spec.sql),
+                crate::gateway_policy::GatewayGuard::default(),
+            ),
         };
 
         // Deterministic column typing from SchemaSnapshot's full table column map!
