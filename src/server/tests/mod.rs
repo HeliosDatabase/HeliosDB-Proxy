@@ -876,6 +876,11 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
     let pm = Arc::new(PluginManager::new(PluginRuntimeConfig::default()).unwrap());
     #[cfg(feature = "edge-proxy")]
     let edge_defaults = crate::edge::EdgeConfig::default();
+    let switchover = super::switchover::Switchover::from_config(
+        &crate::config::SwitchoverToml::default(),
+        &crate::metrics_hist::default_latency_buckets_ms(),
+    );
+    let upgrade_barrier = switchover.barrier.clone();
     let augmented_state = Arc::new(ServerState {
         limits: ResolvedLimits::default(),
         client_slots: None,
@@ -900,10 +905,7 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         primary_tracker: Arc::new(PrimaryTracker::new_standalone()),
         authoritative_topology: false,
         routing: Arc::new(crate::routing_snapshot::RoutingView::new(false)),
-        switchover: super::switchover::Switchover::from_config(
-            &crate::config::SwitchoverToml::default(),
-            &crate::metrics_hist::default_latency_buckets_ms(),
-        ),
+        switchover,
         batcher: None,
         latest_primary_lsn: Arc::new(AtomicU64::new(0)),
         gateway_pools: Arc::new(crate::gateway_pool::GatewayPools::new(1)),
@@ -915,12 +917,12 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
             &crate::metrics_hist::default_latency_buckets_ms(),
         )),
         promoter: Arc::new(parking_lot::Mutex::new(Default::default())),
-        upgrade_orchestrator: Arc::new(crate::upgrade_orchestrator::UpgradeOrchestrator::new(
-            Arc::new(crate::switchover_buffer::SwitchoverBuffer::new(
-                Default::default(),
-            )),
-            super::build_replay_backend_template(&ProxyConfig::default()),
-        )),
+        upgrade_orchestrator: Arc::new(
+            crate::upgrade_orchestrator::UpgradeOrchestrator::with_barrier(
+                upgrade_barrier,
+                super::build_replay_backend_template(&ProxyConfig::default()),
+            ),
+        ),
         #[cfg(feature = "oads")]
         oads: arc_swap::ArcSwapOption::empty(),
         #[cfg(feature = "oads")]
