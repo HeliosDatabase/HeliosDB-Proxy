@@ -543,7 +543,22 @@ pub struct HandoverArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum HandoverOp {
-    /// Pause writes on a migrating slot range while the database exports/copies data (`S4`).
+    /// Transition a slot range `Idle -> Preparing` before starting the write hold (`S4`).
+    Prepare {
+        /// Source shard ID currently owning the slot range.
+        #[arg(long)]
+        from: String,
+        /// Optional planned destination shard ID.
+        #[arg(long)]
+        to: Option<String>,
+        /// Inclusive slot range `START..END` (or `START..=END`).
+        #[arg(long)]
+        slots: String,
+        /// Optional diagnostic reason recorded in durable handover state.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Pause writes on a migrating slot range (`Preparing -> Holding`, or `Idle -> Preparing -> Holding`).
     Begin {
         /// Source shard ID currently owning the slot range.
         #[arg(long)]
@@ -552,6 +567,56 @@ pub enum HandoverOp {
         #[arg(long)]
         slots: String,
     },
+    /// Transition a held slot range `Holding -> Cutover` while the backend switches ownership.
+    Cutover {
+        /// Destination shard ID taking ownership.
+        #[arg(long)]
+        to: String,
+        /// Inclusive slot range `START..END` (or `START..=END`).
+        #[arg(long)]
+        slots: String,
+        /// Optional expected monotonic handover generation for optimistic locking.
+        #[arg(long)]
+        generation: Option<u64>,
+    },
+    /// Confirm `Cutover -> Finalized` with explicit map-version/epoch confirmation and release held writes to the new owner.
+    Confirm {
+        /// Source shard ID (optional; used with `-c/--config` when syncing local `proxy.toml`).
+        #[arg(long)]
+        from: Option<String>,
+        /// Destination shard ID taking ownership.
+        #[arg(long)]
+        to: String,
+        /// Inclusive slot range `START..END` (or `START..=END`).
+        #[arg(long)]
+        slots: String,
+        /// Optional expected monotonic handover generation for optimistic locking.
+        #[arg(long)]
+        generation: Option<u64>,
+        /// Optional confirmed `shard_map_version` reported by the database cluster.
+        #[arg(long)]
+        map_version: Option<u64>,
+        /// Optional confirmed shard `authority_epoch` reported by the database cluster.
+        #[arg(long)]
+        authority_epoch: Option<u64>,
+        /// Optional `proxy.toml` to keep local `slot_ranges` and `authority_epoch` in sync.
+        #[arg(short = 'c', long)]
+        config: Option<PathBuf>,
+    },
+    /// Explicitly abort an in-flight handover (`Preparing|Holding|Cutover -> Aborted`) and release held writes to the old owner.
+    Abort {
+        /// Inclusive slot range `START..END` (or `START..=END`).
+        #[arg(long)]
+        slots: String,
+        /// Optional expected monotonic handover generation for optimistic locking.
+        #[arg(long)]
+        generation: Option<u64>,
+        /// Optional diagnostic abort reason recorded in durable handover state.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Inspect live handover state across admin endpoints (`GET /api/sharding/status`).
+    Status,
     /// Cut traffic over to the destination shard after the database completes migration (`S4`).
     Complete {
         /// Source shard ID that previously owned the slot range.
@@ -3540,8 +3605,52 @@ async fn execute_audit_unlisted(top: &ShardArgs, args: &AuditUnlistedArgs) -> (i
     (exit_code, out)
 }
 
+fn sync_local_move_config(
+    cfg_path: &Path,
+    from: &str,
+    to: &str,
+    start_slot: u16,
+    end_slot: u16,
+) -> Result<(), String> {
+    let (mut doc, mut sh) = load_validated_sharding(cfg_path)?;
+    let map = ShardMap::from_config(&sh);
+    map.move_slot_range(from, to, start_slot, end_slot)?;
+    let snap = map.snapshot();
+    for s in &mut sh.shards {
+        if let Some(&idx) = snap.by_id.get(&s.id) {
+            s.slot_ranges = snap.shards[idx].slot_ranges.clone();
+            s.authority_epoch = snap.shards[idx].authority_epoch;
+        }
+    }
+    write_sharding_into_doc(&mut doc, &sh)
+        .and_then(|()| write_config_atomic(&doc, cfg_path, Some(cfg_path)))
+}
+
 async fn execute_handover(top: &ShardArgs, args: &HandoverArgs) -> (i32, String) {
     match &args.op {
+        HandoverOp::Prepare {
+            from,
+            to,
+            slots,
+            reason,
+        } => {
+            let (start_slot, end_slot) = match parse_slot_range(slots) {
+                Ok(r) => r,
+                Err(e) => return render_err(top.json, e),
+            };
+            let payload = json!({
+                "action": "prepare_handover",
+                "from_shard": from,
+                "to_shard": to,
+                "start_slot": start_slot,
+                "end_slot": end_slot,
+                "reason": reason,
+            });
+            match fanout_admin(top, "POST", "/api/sharding/map", Some(payload)).await {
+                Ok(res) => render_admin_results(top.json, "handover.prepare", res),
+                Err(e) => render_err(top.json, e),
+            }
+        }
         HandoverOp::Begin { shard, slots } => {
             let (start_slot, end_slot) = match parse_slot_range(slots) {
                 Ok(r) => r,
@@ -3558,6 +3667,108 @@ async fn execute_handover(top: &ShardArgs, args: &HandoverArgs) -> (i32, String)
                 Err(e) => render_err(top.json, e),
             }
         }
+        HandoverOp::Cutover {
+            to,
+            slots,
+            generation,
+        } => {
+            let (start_slot, end_slot) = match parse_slot_range(slots) {
+                Ok(r) => r,
+                Err(e) => return render_err(top.json, e),
+            };
+            let payload = json!({
+                "action": "cutover_handover",
+                "to_shard": to,
+                "start_slot": start_slot,
+                "end_slot": end_slot,
+                "generation": generation,
+            });
+            match fanout_admin(top, "POST", "/api/sharding/map", Some(payload)).await {
+                Ok(res) => render_admin_results(top.json, "handover.cutover", res),
+                Err(e) => render_err(top.json, e),
+            }
+        }
+        HandoverOp::Confirm {
+            from,
+            to,
+            slots,
+            generation,
+            map_version,
+            authority_epoch,
+            config,
+        } => {
+            let (start_slot, end_slot) = match parse_slot_range(slots) {
+                Ok(r) => r,
+                Err(e) => return render_err(top.json, e),
+            };
+            let payload = json!({
+                "action": "confirm_handover",
+                "to_shard": to,
+                "start_slot": start_slot,
+                "end_slot": end_slot,
+                "generation": generation,
+                "version": map_version,
+                "authority_epoch": authority_epoch,
+            });
+            let results = match fanout_admin(top, "POST", "/api/sharding/map", Some(payload)).await
+            {
+                Ok(r) => r,
+                Err(e) => return render_err(top.json, e),
+            };
+            let all_ok = !results.is_empty() && results.iter().all(|r| r.ok);
+            if !all_ok {
+                return render_admin_results(top.json, "handover.confirm", results);
+            }
+
+            if let Some(cfg_path) = config {
+                let resolved_from = from.clone().or_else(|| {
+                    results.iter().find_map(|r| {
+                        r.body
+                            .as_ref()
+                            .and_then(|b| b.get("from_shard"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                });
+                let Some(src) = resolved_from else {
+                    return render_err(
+                        top.json,
+                        "pass --from <shard_id> when syncing -c/--config on handover confirm"
+                            .into(),
+                    );
+                };
+                if let Err(e) = sync_local_move_config(cfg_path, &src, to, start_slot, end_slot) {
+                    return render_err(top.json, e);
+                }
+            }
+
+            render_admin_results(top.json, "handover.confirm", results)
+        }
+        HandoverOp::Abort {
+            slots,
+            generation,
+            reason,
+        } => {
+            let (start_slot, end_slot) = match parse_slot_range(slots) {
+                Ok(r) => r,
+                Err(e) => return render_err(top.json, e),
+            };
+            let payload = json!({
+                "action": "abort_handover",
+                "start_slot": start_slot,
+                "end_slot": end_slot,
+                "generation": generation,
+                "reason": reason,
+            });
+            match fanout_admin(top, "POST", "/api/sharding/map", Some(payload)).await {
+                Ok(res) => render_admin_results(top.json, "handover.abort", res),
+                Err(e) => render_err(top.json, e),
+            }
+        }
+        HandoverOp::Status => match fanout_admin(top, "GET", "/api/sharding/status", None).await {
+            Ok(res) => render_admin_results(top.json, "handover.status", res),
+            Err(e) => render_err(top.json, e),
+        },
         HandoverOp::Complete {
             from,
             to,
@@ -3586,24 +3797,7 @@ async fn execute_handover(top: &ShardArgs, args: &HandoverArgs) -> (i32, String)
             }
 
             if let Some(cfg_path) = config {
-                let (mut doc, mut sh) = match load_validated_sharding(cfg_path) {
-                    Ok(v) => v,
-                    Err(e) => return render_err(top.json, e),
-                };
-                let map = ShardMap::from_config(&sh);
-                if let Err(e) = map.move_slot_range(from, to, start_slot, end_slot) {
-                    return render_err(top.json, e);
-                }
-                let snap = map.snapshot();
-                for s in &mut sh.shards {
-                    if let Some(&idx) = snap.by_id.get(&s.id) {
-                        s.slot_ranges = snap.shards[idx].slot_ranges.clone();
-                        s.authority_epoch = snap.shards[idx].authority_epoch;
-                    }
-                }
-                if let Err(e) = write_sharding_into_doc(&mut doc, &sh)
-                    .and_then(|()| write_config_atomic(&doc, cfg_path, Some(cfg_path)))
-                {
+                if let Err(e) = sync_local_move_config(cfg_path, from, to, start_slot, end_slot) {
                     return render_err(top.json, e);
                 }
             }

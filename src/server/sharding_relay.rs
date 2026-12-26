@@ -20,7 +20,7 @@ use crate::sharding::extractor::{
     parse_pg_parse_payload, parse_set_helios_shard, parse_set_helios_tenant,
     substitute_pg_binds_typed, writes_in_with,
 };
-use crate::sharding::map::{parse_hd001_redirect, ShardGroupState};
+use crate::sharding::map::{parse_hd001_epoch, parse_hd001_redirect, ShardGroupState};
 use crate::sharding::merge::{
     encode_row_description_frame, validate_result_formats, MergedQueryResult,
 };
@@ -35,8 +35,8 @@ use crate::sharding::write_coord::{
 };
 use crate::sharding::{
     build_per_shard_inserts, parse_shard_error_fields, split_copy_rows_by_shard_with_mode,
-    BindValue, CopySplitTarget, RoutePlan, RouteReason, ScatterPlan, ShardBackendError,
-    ShardRuntime, TwoPhaseFaultPoint,
+    BindValue, CopySplitTarget, HandoverWaitOutcome, Hd001Reason, RoutePlan, RouteReason,
+    ScatterPlan, ShardBackendError, ShardRuntime, TwoPhaseFaultPoint,
 };
 
 /// Result of inspecting an Extended-protocol cycle under `[sharding]`.
@@ -784,43 +784,68 @@ impl ProxyServer {
                 Ok(Some((None, sent)))
             }
             RoutePlan::SingleShard { .. } => {
-                // Retry loop handles S4 slot-range handover holds + HD001/HD002 auto-retry once.
-                for attempt in 0..2u8 {
-                    let (shard_idx, shard_id, primary_addr, slot, is_write, set_broadcaster_guc) =
-                        match &plan {
-                            RoutePlan::SingleShard {
-                                shard_idx,
-                                shard_id,
-                                target_addr,
-                                slot,
-                                is_write,
-                                set_broadcaster_guc,
-                                ..
-                            } => (
-                                *shard_idx,
-                                shard_id.clone(),
-                                target_addr.clone(),
-                                *slot,
-                                *is_write,
-                                *set_broadcaster_guc,
-                            ),
-                            RoutePlan::Refuse {
-                                sqlstate, message, ..
-                            } => {
-                                let sent = Self::write_statement_refusal(
-                                    client, session, sqlstate, message,
-                                )
-                                .await?;
-                                return Ok(Some((None, sent)));
-                            }
-                            _ => break,
-                        };
+                // Hold + retry loop coordinates the durable handover state machine
+                // (no silent fallback to the old owner on gate timer expiry) and
+                // HD001 / HD002 / HD003 recovery outside explicit transactions.
+                const MAX_HOLD_REPLAN_ROUNDS: u8 = 8;
+                const MAX_TRANSIENT_HD001_RETRIES: u8 = 3;
+                let hold_deadline = tokio::time::Instant::now() + config.write_timeout();
+                let mut hold_replan_rounds: u8 = 0;
+                let mut transient_hd001_retries: u8 = 0;
+                let mut non_transient_retried = false;
+                let mut forced_redirect_addr: Option<String> = None;
 
-                    // S4: hold ONLY if target (shard_id, slot) is inside an active ShardRange hold.
-                    match Self::switchover_gate_for_slot(
-                        is_write || state.switchover.hold_reads,
-                        Some(&shard_id),
+                loop {
+                    let (
+                        shard_idx,
+                        shard_id,
+                        mut primary_addr,
                         slot,
+                        is_write,
+                        set_broadcaster_guc,
+                    ) = match &plan {
+                        RoutePlan::SingleShard {
+                            shard_idx,
+                            shard_id,
+                            target_addr,
+                            slot,
+                            is_write,
+                            set_broadcaster_guc,
+                            ..
+                        } => (
+                            *shard_idx,
+                            shard_id.clone(),
+                            target_addr.clone(),
+                            *slot,
+                            *is_write,
+                            *set_broadcaster_guc,
+                        ),
+                        RoutePlan::Refuse {
+                            sqlstate, message, ..
+                        } => {
+                            let sent =
+                                Self::write_statement_refusal(client, session, sqlstate, message)
+                                    .await?;
+                            return Ok(Some((None, sent)));
+                        }
+                        _ => break,
+                    };
+                    if let Some(addr) = forced_redirect_addr.take() {
+                        primary_addr = addr;
+                    }
+
+                    // S4: hold ONLY if target (shard_id, slot) is inside an active
+                    // SwitchoverGate ShardRange hold OR an in-flight HandoverManager phase
+                    // (`Preparing` / `Holding` / `Cutover`). Writes NEVER fall back to the
+                    // old owner when `[switchover] max_hold_ms` expires.
+                    match Self::hold_for_slot_handover(
+                        SlotHoldCtx {
+                            may_hold: is_write || state.switchover.hold_reads,
+                            shard_id: &shard_id,
+                            slot,
+                            deadline: hold_deadline,
+                        },
+                        sharding,
                         session,
                         state,
                         config,
@@ -833,6 +858,17 @@ impl ProxyServer {
                             return Ok(Some((None, sent)));
                         }
                         Ok(true) => {
+                            if hold_replan_rounds >= MAX_HOLD_REPLAN_ROUNDS {
+                                let sent = Self::write_statement_refusal(
+                                    client,
+                                    session,
+                                    super::switchover::HOLD_TIMEOUT_SQLSTATE,
+                                    "shard slot range handover re-planning exceeded limit; retry",
+                                )
+                                .await?;
+                                return Ok(Some((None, sent)));
+                            }
+                            hold_replan_rounds += 1;
                             snap = sharding.map.snapshot();
                             plan = sharding.plans.plan(
                                 raw_sql,
@@ -846,9 +882,16 @@ impl ProxyServer {
                         Ok(false) => {}
                     }
 
-                    // Also briefly pause if database-driven handover_ranges covers this slot.
+                    // Legacy fallback: brief pause ONLY when raw `handover_ranges` was pushed
+                    // via direct map update without an explicit state-machine entry.
                     if let Some(s) = slot {
-                        if snap.slot_in_handover(s).is_some() && attempt == 0 {
+                        if !in_tx
+                            && (is_write || state.switchover.hold_reads)
+                            && sharding.handover.active_for_slot(s).is_none()
+                            && snap.slot_in_handover(s).is_some()
+                            && hold_replan_rounds == 0
+                        {
+                            hold_replan_rounds += 1;
                             tokio::time::sleep(Duration::from_millis(25)).await;
                             snap = sharding.map.snapshot();
                             plan = sharding.plans.plan(
@@ -908,19 +951,27 @@ impl ProxyServer {
                         }
                     }
 
-                    let exec_res = Self::exec_single_shard_simple(
-                        client,
-                        conns,
-                        &exec_addr,
+                    #[cfg(feature = "observability")]
+                    let mut shard_span = crate::observability::pg_client_span(
+                        "pg.query",
                         raw_sql,
-                        ref_guc,
+                        &exec_addr,
+                        Some(shard_id.as_str()),
+                    );
+
+                    let call = SingleShardCall {
+                        target_addr: &exec_addr,
+                        raw_sql,
+                        set_broadcaster_guc: ref_guc,
                         in_tx,
-                        attempt == 0,
-                        &shard_id,
-                        sharding,
-                        session,
-                        state,
-                        config,
+                        routed_slot: slot,
+                        shard_id: &shard_id,
+                        can_retry_non_transient: !non_transient_retried,
+                        can_retry_transient: transient_hd001_retries < MAX_TRANSIENT_HD001_RETRIES,
+                        can_retry_broadcaster: true,
+                    };
+                    let exec_res = Self::exec_single_shard_simple(
+                        client, conns, call, sharding, session, state, config,
                     )
                     .await;
                     let exec_outcome = match exec_res {
@@ -934,26 +985,65 @@ impl ProxyServer {
                             );
                             offloaded = false;
                             exec_addr = primary_addr.clone();
-                            Self::exec_single_shard_simple(
+                            #[cfg(feature = "observability")]
+                            if let Some(ref mut span) = shard_span {
+                                span.set_node(&exec_addr);
+                            }
+                            let fallback_call = SingleShardCall {
+                                target_addr: &exec_addr,
+                                raw_sql,
+                                set_broadcaster_guc: ref_guc,
+                                in_tx,
+                                routed_slot: slot,
+                                shard_id: &shard_id,
+                                can_retry_non_transient: !non_transient_retried,
+                                can_retry_transient: transient_hd001_retries
+                                    < MAX_TRANSIENT_HD001_RETRIES,
+                                can_retry_broadcaster: true,
+                            };
+                            match Self::exec_single_shard_simple(
                                 client,
                                 conns,
-                                &exec_addr,
-                                raw_sql,
-                                ref_guc,
-                                in_tx,
-                                attempt == 0,
-                                &shard_id,
+                                fallback_call,
                                 sharding,
                                 session,
                                 state,
                                 config,
                             )
-                            .await?
+                            .await
+                            {
+                                Ok(out) => out,
+                                Err(err) => {
+                                    #[cfg(feature = "observability")]
+                                    if let Some(ref mut span) = shard_span {
+                                        span.fail("shard error");
+                                    }
+                                    return Err(err);
+                                }
+                            }
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            #[cfg(feature = "observability")]
+                            if let Some(ref mut span) = shard_span {
+                                span.fail("shard error");
+                            }
+                            return Err(e);
+                        }
                     };
                     match exec_outcome {
-                        SingleShardExec::Done { bytes_sent } => {
+                        SingleShardExec::Done {
+                            bytes_sent,
+                            had_error,
+                        } => {
+                            #[cfg(feature = "observability")]
+                            if let Some(ref mut span) = shard_span {
+                                if had_error {
+                                    span.fail("shard error");
+                                } else {
+                                    span.ok();
+                                }
+                            }
+                            let _ = had_error;
                             if offloaded {
                                 state
                                     .metrics
@@ -977,7 +1067,28 @@ impl ProxyServer {
                             .await;
                             return Ok(Some((Some(exec_addr), bytes_sent)));
                         }
-                        SingleShardExec::RetryWithRedirect(explicit_target) => {
+                        SingleShardExec::RetryWithRedirect {
+                            explicit_target,
+                            transient_handover,
+                            wait_backoff,
+                        } => {
+                            #[cfg(feature = "observability")]
+                            if let Some(ref mut span) = shard_span {
+                                span.fail("shard routing retry");
+                            }
+                            if transient_handover {
+                                transient_hd001_retries += 1;
+                                if wait_backoff {
+                                    let backoff = Duration::from_millis(
+                                        25u64.saturating_mul(1u64 << (transient_hd001_retries - 1)),
+                                    );
+                                    let wake_at =
+                                        (tokio::time::Instant::now() + backoff).min(hold_deadline);
+                                    tokio::time::sleep_until(wake_at).await;
+                                }
+                            } else {
+                                non_transient_retried = true;
+                            }
                             snap = sharding.map.snapshot();
                             plan = sharding.plans.plan(
                                 raw_sql,
@@ -986,20 +1097,76 @@ impl ProxyServer {
                                 override_val.as_deref(),
                                 tenant.as_deref(),
                             );
-                            if let Some(addr) = explicit_target {
-                                if let RoutePlan::SingleShard {
-                                    target_addr: ref mut cur,
-                                    ..
-                                } = plan
-                                {
-                                    *cur = addr;
-                                }
-                            }
+                            forced_redirect_addr = explicit_target;
                             continue;
+                        }
+                        SingleShardExec::RetryAsBroadcaster => {
+                            #[cfg(feature = "observability")]
+                            if let Some(ref mut span) = shard_span {
+                                span.fail("shard broadcast retry");
+                            }
+                            sharding.invalidate_caches();
+                            let all_indices: Vec<usize> = (0..snap.shards.len()).collect();
+                            let effective_2pc = match sharding
+                                .resolve_two_phase_for_shards(&all_indices)
+                            {
+                                Ok(v) => v,
+                                Err((code, msg)) => {
+                                    let sent =
+                                        Self::write_statement_refusal(client, session, code, &msg)
+                                            .await?;
+                                    return Ok(Some((None, sent)));
+                                }
+                            };
+                            if !effective_2pc {
+                                return Box::pin(Self::exec_pooled_broadcast_simple(
+                                    client,
+                                    conns,
+                                    current_node,
+                                    &all_indices,
+                                    raw_sql,
+                                    true,
+                                    true,
+                                    false,
+                                    sharding,
+                                    session,
+                                    state,
+                                    config,
+                                ))
+                                .await;
+                            }
+                            let (user, pass, db, _) =
+                                Self::sharded_session_creds(session, config).await;
+                            return Self::exec_fanout_writes(
+                                client,
+                                &all_indices,
+                                raw_sql,
+                                true,
+                                true,
+                                effective_2pc,
+                                &user,
+                                pass.as_deref(),
+                                db.as_deref(),
+                                sharding,
+                                session,
+                                state,
+                                config,
+                            )
+                            .await;
+                        }
+                        SingleShardExec::Refuse { code, message } => {
+                            #[cfg(feature = "observability")]
+                            if let Some(ref mut span) = shard_span {
+                                span.fail("shard refusal");
+                            }
+                            let sent =
+                                Self::write_statement_refusal(client, session, code, &message)
+                                    .await?;
+                            return Ok(Some((None, sent)));
                         }
                     }
                 }
-                // Re-routed to non-SingleShard after handover completion: recurse cleanly.
+                // Re-routed to non-SingleShard after handover completion: refuse cleanly.
                 let sent = Self::write_statement_refusal(
                     client,
                     session,
@@ -2609,7 +2776,7 @@ impl ProxyServer {
                 return Self::answer_batch(client, session, &wire, ext.wait_ready, None).await;
             }
             BatchProof::SingleShard {
-                shard_idx,
+                mut shard_idx,
                 mut shard_id,
                 mut target_addr,
                 slot,
@@ -2621,10 +2788,15 @@ impl ProxyServer {
                         Self::note_sharded_tx_statement(session, &bsql, false);
                     }
                 }
-                match Self::switchover_gate_for_slot(
-                    is_write || state.switchover.hold_reads,
-                    Some(&shard_id),
-                    slot,
+                let hold_deadline = tokio::time::Instant::now() + config.write_timeout();
+                match Self::hold_for_slot_handover(
+                    SlotHoldCtx {
+                        may_hold: is_write || state.switchover.hold_reads,
+                        shard_id: &shard_id,
+                        slot,
+                        deadline: hold_deadline,
+                    },
+                    sharding,
                     session,
                     state,
                     config,
@@ -2645,6 +2817,11 @@ impl ProxyServer {
                     }
                     Ok(true) => {
                         snap = sharding.map.snapshot();
+                        if let Some(s) = slot {
+                            if let Some(new_idx) = snap.shard_for_slot(s) {
+                                shard_idx = new_idx;
+                            }
+                        }
                         if let Some(s) = snap.shards.get(shard_idx) {
                             shard_id = s.id.clone();
                             target_addr = s.primary.clone();
@@ -2817,10 +2994,15 @@ impl ProxyServer {
                 set_broadcaster_guc,
                 ..
             } => {
-                match Self::switchover_gate_for_slot(
-                    is_write || state.switchover.hold_reads,
-                    Some(&shard_id),
-                    slot,
+                let hold_deadline = tokio::time::Instant::now() + config.write_timeout();
+                match Self::hold_for_slot_handover(
+                    SlotHoldCtx {
+                        may_hold: is_write || state.switchover.hold_reads,
+                        shard_id: &shard_id,
+                        slot,
+                        deadline: hold_deadline,
+                    },
+                    sharding,
                     session,
                     state,
                     config,
@@ -2848,16 +3030,32 @@ impl ProxyServer {
                             override_val.as_deref(),
                             tenant.as_deref(),
                         );
-                        if let RoutePlan::SingleShard {
-                            shard_idx: new_idx,
-                            shard_id: new_id,
-                            target_addr: new_a,
-                            ..
-                        } = plan
-                        {
-                            shard_idx = new_idx;
-                            shard_id = new_id;
-                            target_addr = new_a;
+                        match plan {
+                            RoutePlan::SingleShard {
+                                shard_idx: new_idx,
+                                shard_id: new_id,
+                                target_addr: new_a,
+                                ..
+                            } => {
+                                shard_idx = new_idx;
+                                shard_id = new_id;
+                                target_addr = new_a;
+                            }
+                            RoutePlan::Refuse {
+                                sqlstate, message, ..
+                            } => {
+                                let mut wire = Self::create_error_response(sqlstate, &message);
+                                if ext.wait_ready {
+                                    wire.extend_from_slice(&Self::create_ready_for_query(
+                                        session.last_rfq_status.load(Ordering::Relaxed),
+                                    ));
+                                }
+                                client.write_all(&wire).await.map_err(|e| {
+                                    ProxyError::Network(format!("Client write error: {e}"))
+                                })?;
+                                return Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)));
+                            }
+                            _ => {}
                         }
                     }
                     Ok(false) => {}
@@ -4071,21 +4269,108 @@ impl ProxyServer {
         replies
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Enforce both `SwitchoverGate` (`HoldScope::ShardRange`) and the durable
+    /// `HandoverManager` state machine (`Preparing` / `Holding` / `Cutover`).
+    ///
+    /// When `[switchover] max_hold_ms` expires while the state machine still marks
+    /// the slot range in flight, this keeps holding on `HandoverManager::wait_if_in_flight`
+    /// up to `ctx.deadline` (`write_timeout_secs`) and then refuses with retryable
+    /// SQLSTATE `57P03` instead of falling back to the old owner.
+    async fn hold_for_slot_handover(
+        ctx: SlotHoldCtx<'_>,
+        sharding: &Arc<ShardRuntime>,
+        session: &ClientSession,
+        state: &ServerState,
+        config: &ProxyConfig,
+    ) -> std::result::Result<bool, Vec<u8>> {
+        if !ctx.may_hold || session.in_transaction.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if tokio::time::Instant::now() >= ctx.deadline {
+            sharding
+                .metrics
+                .handover_timeouts_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(Self::create_error_response(
+                super::switchover::HOLD_TIMEOUT_SQLSTATE,
+                "shard slot range handover hold exceeded write_timeout_secs; the statement was not run",
+            ));
+        }
+
+        let gate_res = tokio::time::timeout_at(
+            ctx.deadline,
+            Self::switchover_gate_for_slot(
+                true,
+                Some(ctx.shard_id),
+                ctx.slot,
+                session,
+                state,
+                config,
+            ),
+        )
+        .await;
+        let gate_held = match gate_res {
+            Ok(Ok(held)) => held,
+            Ok(Err(resp)) => return Err(resp),
+            Err(_elapsed) => {
+                sharding
+                    .metrics
+                    .handover_timeouts_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(Self::create_error_response(
+                    super::switchover::HOLD_TIMEOUT_SQLSTATE,
+                    "shard slot range handover hold exceeded write_timeout_secs; the statement was not run",
+                ));
+            }
+        };
+
+        let Some(slot) = ctx.slot else {
+            return Ok(gate_held);
+        };
+        match sharding
+            .handover
+            .wait_if_in_flight(slot, ctx.deadline)
+            .await
+        {
+            HandoverWaitOutcome::Clear => Ok(gate_held),
+            HandoverWaitOutcome::Finalized { .. } | HandoverWaitOutcome::Aborted { .. } => Ok(true),
+            HandoverWaitOutcome::TimedOut { phase, range, .. } => {
+                sharding
+                    .metrics
+                    .handover_timeouts_total
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(Self::create_error_response(
+                    super::switchover::HOLD_TIMEOUT_SQLSTATE,
+                    &format!(
+                        "shard slot range {range} handover (phase={}) did not finalize or abort \
+                         within write_timeout_secs; the statement was not run",
+                        phase.as_str()
+                    ),
+                ))
+            }
+        }
+    }
+
     async fn exec_single_shard_simple(
         client: &mut ClientStream,
         conns: &mut ConnMap,
-        target_addr: &str,
-        raw_sql: &str,
-        set_broadcaster_guc: bool,
-        in_tx: bool,
-        can_retry_shard_err: bool,
-        shard_id: &str,
+        call: SingleShardCall<'_>,
         sharding: &Arc<ShardRuntime>,
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
         config: &ProxyConfig,
     ) -> Result<SingleShardExec> {
+        let SingleShardCall {
+            target_addr,
+            raw_sql,
+            set_broadcaster_guc,
+            in_tx,
+            routed_slot,
+            shard_id,
+            can_retry_non_transient,
+            can_retry_transient,
+            can_retry_broadcaster,
+        } = call;
         Self::ensure_conn(conns, target_addr, session, config, state).await?;
         let backend = conns.get_mut(target_addr).ok_or_else(|| {
             ProxyError::Connection(format!("missing connection for shard {target_addr}"))
@@ -4173,9 +4458,8 @@ impl ProxyServer {
             }
         }
 
-        // Observe ParameterStatus and check for HD001/HD002 shard routing errors.
-        let mut redirect_owner: Option<String> = None;
-        let mut should_retry = false;
+        // Observe ParameterStatus and handle HD001 / HD002 / HD003 shard errors.
+        let mut action: Option<SingleShardExec> = None;
         let mut has_hdb_param = false;
         let forward_hdb = config.pool.forward_hdb_params;
 
@@ -4199,41 +4483,151 @@ impl ProxyServer {
                 b'E' => {
                     Self::note_shard_routing_error(&state.metrics.policy, frame);
                     if let Some(err) = parse_shard_error_fields(&frame[5..]) {
-                        let (_ver, is_handover) = sharding.map.record_backend_error(&err);
+                        let _ = sharding
+                            .map
+                            .record_backend_error_for_node(target_addr, &err);
                         match &err {
-                            ShardBackendError::SlotRefused { slot, detail, .. } => {
+                            ShardBackendError::SlotRefused {
+                                slot,
+                                shard_map_version,
+                                reason,
+                                detail,
+                                ..
+                            } => {
                                 sharding
                                     .metrics
                                     .hd001_retries_total
                                     .fetch_add(1, Ordering::Relaxed);
+                                let effective_slot = slot.or(routed_slot);
+                                sharding.observe_hd001_signal(
+                                    &state.switchover.gate,
+                                    shard_id,
+                                    effective_slot,
+                                    *reason,
+                                    *shard_map_version,
+                                    parse_hd001_epoch(detail),
+                                );
                                 let (new_shard, owner) = parse_hd001_redirect(detail);
-                                if let (Some(ns), Some(s)) = (new_shard.as_deref(), *slot) {
-                                    let _ = sharding.map.move_slot_range(shard_id, ns, s, s);
-                                }
-                                redirect_owner = owner;
-                                sharding.invalidate_caches();
-                                if !in_tx && can_retry_shard_err && !resp.yield_for_copy {
-                                    if is_handover {
-                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                let handover_active = effective_slot.is_some_and(|s| {
+                                    sharding.handover.active_for_slot(s).is_some()
+                                });
+                                let mut moved_owner = false;
+                                if let (Some(ns), Some(s)) = (new_shard.as_deref(), effective_slot)
+                                {
+                                    if !handover_active
+                                        && ns != shard_id
+                                        && sharding.map.move_slot_range(shard_id, ns, s, s).is_ok()
+                                    {
+                                        moved_owner = true;
                                     }
-                                    should_retry = true;
+                                }
+                                sharding.invalidate_caches();
+                                if !in_tx && !resp.yield_for_copy {
+                                    if reason.is_transient_handover() {
+                                        if handover_active {
+                                            // State machine holds this slot: loop back into
+                                            // `hold_for_slot_handover` without arbitrary sleep.
+                                            action = Some(SingleShardExec::RetryWithRedirect {
+                                                explicit_target: None,
+                                                transient_handover: true,
+                                                wait_backoff: false,
+                                            });
+                                        } else if moved_owner || owner.is_some() {
+                                            if can_retry_transient || can_retry_non_transient {
+                                                action = Some(SingleShardExec::RetryWithRedirect {
+                                                    explicit_target: owner,
+                                                    transient_handover: true,
+                                                    wait_backoff: false,
+                                                });
+                                            }
+                                        } else if can_retry_transient {
+                                            action = Some(SingleShardExec::RetryWithRedirect {
+                                                explicit_target: None,
+                                                transient_handover: true,
+                                                wait_backoff: true,
+                                            });
+                                        }
+                                    } else if *reason == Hd001Reason::Retained {
+                                        // Retained old owner: only retry if handover holds the
+                                        // slot or ownership actually shifted to a different target.
+                                        if handover_active {
+                                            action = Some(SingleShardExec::RetryWithRedirect {
+                                                explicit_target: None,
+                                                transient_handover: true,
+                                                wait_backoff: false,
+                                            });
+                                        } else if can_retry_non_transient
+                                            && (moved_owner
+                                                || owner
+                                                    .as_deref()
+                                                    .is_some_and(|a| a != target_addr))
+                                        {
+                                            action = Some(SingleShardExec::RetryWithRedirect {
+                                                explicit_target: owner,
+                                                transient_handover: false,
+                                                wait_backoff: false,
+                                            });
+                                        }
+                                    } else if can_retry_non_transient {
+                                        // NotOwned / MapUnset / MapUnconfirmed: refresh map & retry once.
+                                        action = Some(SingleShardExec::RetryWithRedirect {
+                                            explicit_target: owner,
+                                            transient_handover: false,
+                                            wait_backoff: false,
+                                        });
+                                    }
                                 }
                             }
-                            ShardBackendError::PinMismatch { .. } => {
+                            ShardBackendError::PinMismatch {
+                                shard_map_version,
+                                authority_epoch,
+                                ..
+                            } => {
                                 sharding
                                     .metrics
                                     .hd002_retries_total
                                     .fetch_add(1, Ordering::Relaxed);
+                                sharding.observe_hd002_signal(
+                                    shard_id,
+                                    *shard_map_version,
+                                    *authority_epoch,
+                                );
                                 sharding.invalidate_caches();
-                                if !in_tx && can_retry_shard_err && !resp.yield_for_copy {
-                                    should_retry = true;
+                                if !in_tx && can_retry_non_transient && !resp.yield_for_copy {
+                                    action = Some(SingleShardExec::RetryWithRedirect {
+                                        explicit_target: None,
+                                        transient_handover: false,
+                                        wait_backoff: false,
+                                    });
                                 }
                             }
-                            ShardBackendError::ReferenceBroadcastRequired { .. } => {
+                            ShardBackendError::ReferenceBroadcastRequired { detail, .. } => {
                                 sharding
                                     .metrics
                                     .hd003_broadcast_retries_total
                                     .fetch_add(1, Ordering::Relaxed);
+                                if !in_tx
+                                    && !resp.yield_for_copy
+                                    && !set_broadcaster_guc
+                                    && can_retry_broadcaster
+                                {
+                                    if sharding.config.reference_broadcast_guc {
+                                        action = Some(SingleShardExec::RetryAsBroadcaster);
+                                    } else {
+                                        let suffix = if detail.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" ({detail})")
+                                        };
+                                        action = Some(SingleShardExec::Refuse {
+                                            code: "HD003",
+                                            message: format!(
+                                                "reference table write requires broadcaster mode \
+                                                 ([sharding] reference_broadcast_guc = true is disabled){suffix}"
+                                            ),
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -4243,8 +4637,8 @@ impl ProxyServer {
             pos += total;
         }
 
-        if should_retry {
-            return Ok(SingleShardExec::RetryWithRedirect(redirect_owner));
+        if let Some(next_action) = action {
+            return Ok(next_action);
         }
 
         if resp.yield_for_copy {
@@ -4263,6 +4657,7 @@ impl ProxyServer {
             .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
         Ok(SingleShardExec::Done {
             bytes_sent: to_client.len() as u64,
+            had_error: resp.had_error,
         })
     }
 
@@ -5902,20 +6297,58 @@ impl ProxyServer {
                 b'E' => {
                     Self::note_shard_routing_error(&state.metrics.policy, frame);
                     if let Some(err) = parse_shard_error_fields(&frame[5..]) {
-                        let _ = sharding.map.record_backend_error(&err);
+                        let _ = sharding
+                            .map
+                            .record_backend_error_for_node(target_addr, &err);
+                        let snap = sharding.map.snapshot();
+                        let shard_id = snap
+                            .addr_to_shard
+                            .get(target_addr)
+                            .and_then(|&idx| snap.shards.get(idx).map(|s| s.id.clone()));
                         match &err {
-                            ShardBackendError::SlotRefused { .. } => {
+                            ShardBackendError::SlotRefused {
+                                slot,
+                                shard_map_version,
+                                reason,
+                                detail,
+                                ..
+                            } => {
                                 sharding
                                     .metrics
                                     .hd001_retries_total
                                     .fetch_add(1, Ordering::Relaxed);
+                                if let Some(sid) = shard_id.as_deref() {
+                                    sharding.observe_hd001_signal(
+                                        &state.switchover.gate,
+                                        sid,
+                                        *slot,
+                                        *reason,
+                                        *shard_map_version,
+                                        parse_hd001_epoch(detail),
+                                    );
+                                } else if let Some(v) = shard_map_version {
+                                    sharding.handover.fence_map_version(*v);
+                                }
                                 sharding.invalidate_caches();
                             }
-                            ShardBackendError::PinMismatch { .. } => {
+                            ShardBackendError::PinMismatch {
+                                shard_map_version,
+                                authority_epoch,
+                                ..
+                            } => {
                                 sharding
                                     .metrics
                                     .hd002_retries_total
                                     .fetch_add(1, Ordering::Relaxed);
+                                if let Some(sid) = shard_id.as_deref() {
+                                    sharding.observe_hd002_signal(
+                                        sid,
+                                        *shard_map_version,
+                                        *authority_epoch,
+                                    );
+                                } else if let Some(v) = shard_map_version {
+                                    sharding.handover.fence_map_version(*v);
+                                }
                                 sharding.invalidate_caches();
                             }
                             ShardBackendError::ReferenceBroadcastRequired { .. } => {
@@ -6741,9 +7174,40 @@ enum BatchProof {
     },
 }
 
+struct SlotHoldCtx<'a> {
+    may_hold: bool,
+    shard_id: &'a str,
+    slot: Option<u16>,
+    deadline: tokio::time::Instant,
+}
+
+struct SingleShardCall<'a> {
+    target_addr: &'a str,
+    raw_sql: &'a str,
+    set_broadcaster_guc: bool,
+    in_tx: bool,
+    routed_slot: Option<u16>,
+    shard_id: &'a str,
+    can_retry_non_transient: bool,
+    can_retry_transient: bool,
+    can_retry_broadcaster: bool,
+}
+
 enum SingleShardExec {
-    Done { bytes_sent: u64 },
-    RetryWithRedirect(Option<String>),
+    Done {
+        bytes_sent: u64,
+        had_error: bool,
+    },
+    RetryWithRedirect {
+        explicit_target: Option<String>,
+        transient_handover: bool,
+        wait_backoff: bool,
+    },
+    RetryAsBroadcaster,
+    Refuse {
+        code: &'static str,
+        message: String,
+    },
 }
 
 /// What a session's open transaction has done on one shard.
@@ -7843,6 +8307,130 @@ mod tests {
         }
 
         drop(conns);
+        h0.abort();
+        h1.abort();
+    }
+
+    #[tokio::test]
+    async fn hold_for_slot_handover_honors_abort_hold_reads_and_hd001_preparing_advance() {
+        let (addr0, _c0, _log0, h0) = spawn_mock_pg_shard(false).await;
+        let (addr1, _c1, _log1, h1) = spawn_mock_pg_shard(false).await;
+
+        let mut cfg = ProxyConfig {
+            listen_address: "127.0.0.1:0".to_string(),
+            write_timeout_secs: 2,
+            sharding: ShardingConfig {
+                enabled: true,
+                shards: vec![
+                    ShardGroupConfig {
+                        id: "s0".into(),
+                        primary: addr0.clone(),
+                        slot_ranges: vec![(0, 8191)],
+                        ..Default::default()
+                    },
+                    ShardGroupConfig {
+                        id: "s1".into(),
+                        primary: addr1.clone(),
+                        slot_ranges: vec![(8192, 16383)],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.switchover.max_hold_ms = 40;
+        cfg.switchover.release_jitter_ms = 0;
+        cfg.switchover.hold_reads = false;
+        cfg.add_node(&addr0, "primary").unwrap();
+        cfg.add_node(&addr1, "primary").unwrap();
+
+        let server = ProxyServer::new(cfg.clone()).unwrap();
+        let state = server.state.clone();
+        let sharding = state.sharding.as_ref().unwrap().clone();
+        let session = ClientSession::new_for_test();
+
+        // 1. Prepare -> HD001(handover) automatically advances Preparing -> Holding!
+        let prep = sharding
+            .prepare_handover("s0", Some("s1"), 100, 199, Some("test"))
+            .unwrap();
+        assert_eq!(prep.phase, crate::sharding::HandoverPhase::Preparing);
+        sharding.observe_hd001_signal(
+            &state.switchover.gate,
+            "s0",
+            Some(150),
+            Hd001Reason::Handover,
+            Some(2),
+            Some(1),
+        );
+        let held = sharding
+            .handover
+            .active_for_slot(150)
+            .expect("slot 150 active");
+        assert_eq!(held.phase, crate::sharding::HandoverPhase::Holding);
+        assert!(held.generation > prep.generation);
+
+        // 2. Reads (`is_write = false`) pass immediately when hold_reads = false!
+        let dl_read = tokio::time::Instant::now() + Duration::from_millis(500);
+        let read_held = ProxyServer::hold_for_slot_handover(
+            SlotHoldCtx {
+                may_hold: state.switchover.hold_reads,
+                shard_id: "s0",
+                slot: Some(150),
+                deadline: dl_read,
+            },
+            &sharding,
+            &session,
+            &state,
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert!(!read_held);
+
+        // 3. Writes remain held past max_hold_ms (40ms) and release ONLY on explicit Abort!
+        let sh_bg = sharding.clone();
+        let sess_bg = session.clone();
+        let st_bg = state.clone();
+        let cfg_bg = cfg.clone();
+        let waiter = tokio::spawn(async move {
+            let dl = tokio::time::Instant::now() + cfg_bg.write_timeout();
+            ProxyServer::hold_for_slot_handover(
+                SlotHoldCtx {
+                    may_hold: true,
+                    shard_id: "s0",
+                    slot: Some(150),
+                    deadline: dl,
+                },
+                &sh_bg,
+                &sess_bg,
+                &st_bg,
+                &cfg_bg,
+            )
+            .await
+        });
+
+        // Wait well past max_hold_ms=40ms -> must still be holding!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !waiter.is_finished(),
+            "write must remain held after gate timer expires until finalized or aborted"
+        );
+
+        let ab = sharding
+            .abort_handover(
+                &state.switchover.gate,
+                100,
+                199,
+                Some(held.generation),
+                Some("rollback"),
+            )
+            .unwrap();
+        assert_eq!(ab.phase, crate::sharding::HandoverPhase::Aborted);
+        assert_eq!(waiter.await.unwrap(), Ok(true));
+        // Ownership stays on s0 after Abort.
+        assert_eq!(sharding.map.snapshot().shard_for_slot(150), Some(0));
+
         h0.abort();
         h1.abort();
     }

@@ -21,6 +21,9 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
 use super::extractor::resolve_shard_for_key;
+use super::handover::{
+    FinalizeRequest, HandoverError, HandoverManager, HandoverPhase, RangeHandover, SlotRange,
+};
 use super::hash::{parse_datum_for_family_with_mode, KeyDatum, ShardHashMode};
 use super::map::{ShardMap, ShardMapSnapshot};
 
@@ -1965,11 +1968,24 @@ fn extract_error_msg_and_where(body: &[u8]) -> (String, Option<String>) {
     )
 }
 
-/// S4 Live Range-Move follower: uses `HoldScope::ShardRange` on `SwitchoverGate` so moving a
-/// slot range pauses only writes touching those slots while other slots continue unblocked.
+/// Parameters for finalizing a range handover (`Cutover -> Finalized`).
+#[derive(Debug, Clone, Copy)]
+pub struct FinalizeMove<'a> {
+    pub to_shard: &'a str,
+    pub range: SlotRange,
+    pub expected_generation: Option<u64>,
+    pub confirmed_map_version: Option<u64>,
+    pub confirmed_authority_epoch: Option<u64>,
+}
+
+/// S4 Live Range-Move follower: coordinates the durable [`HandoverManager`] state
+/// machine, `HoldScope::ShardRange` on [`SwitchoverGate`], and atomic [`ShardMap`]
+/// ownership transitions so moving a slot range pauses only writes touching those
+/// slots and never falls back to the old owner on gate timer expiry.
 pub struct RangeMoveFollower;
 
 impl RangeMoveFollower {
+    /// Legacy two-step hold start (prefer [`Self::prepare`] + [`Self::enter_holding`]).
     pub fn begin_handover(
         gate: &SwitchoverGate,
         map: &ShardMap,
@@ -1980,7 +1996,7 @@ impl RangeMoveFollower {
         let snap = map.snapshot();
         let mut handover = snap.handover_ranges.clone();
         handover.push((shard_id.to_string(), start_slot, end_slot));
-        let _ = map.apply_update(Some(snap.version), None, handover, None);
+        map.set_handover_ranges(handover);
         gate.begin_hold_scoped(
             HoldReason::Manual,
             HoldScope::ShardRange {
@@ -1991,6 +2007,7 @@ impl RangeMoveFollower {
         )
     }
 
+    /// Legacy two-step move completion (prefer [`Self::enter_cutover`] + [`Self::finalize`]).
     pub fn complete_move(
         gate: &SwitchoverGate,
         map: &ShardMap,
@@ -2007,6 +2024,245 @@ impl RangeMoveFollower {
             gate.release_for(ReleaseCause::Cutover);
         }
         Ok(new_ver)
+    }
+
+    /// Transition `Idle -> Preparing` for `range` and synchronize `ShardMap::handover_ranges`.
+    pub fn prepare(
+        handover: &HandoverManager,
+        map: &ShardMap,
+        from_shard: &str,
+        to_shard: Option<&str>,
+        range: SlotRange,
+        reason: Option<&str>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let snap = map.snapshot();
+        let Some(&from_idx) = snap.by_id.get(from_shard) else {
+            return Err(HandoverError::InvalidShard {
+                message: format!("unknown source shard {from_shard:?}"),
+            });
+        };
+        if let Some(dest) = to_shard {
+            if !snap.by_id.contains_key(dest) {
+                return Err(HandoverError::InvalidShard {
+                    message: format!("unknown target shard {dest:?}"),
+                });
+            }
+        }
+        let from_epoch = snap.shards[from_idx].authority_epoch;
+        let rec = handover.prepare(
+            range,
+            from_shard,
+            to_shard,
+            snap.version,
+            from_epoch,
+            reason,
+        )?;
+        map.set_handover_ranges(handover.active_handover_tuples());
+        Ok(rec)
+    }
+
+    /// Transition `Preparing -> Holding`, arming the slot-scoped `SwitchoverGate`
+    /// once the durable state transition succeeds.
+    pub fn enter_holding(
+        gate: &SwitchoverGate,
+        handover: &HandoverManager,
+        map: &ShardMap,
+        range: SlotRange,
+        expected_generation: Option<u64>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let rec = handover.enter_holding_with(range, expected_generation, |r| {
+            gate.begin_hold_scoped(
+                HoldReason::Manual,
+                HoldScope::ShardRange {
+                    shard_id: r.from_shard.clone(),
+                    start_slot: range.start,
+                    end_slot: range.end,
+                },
+            )
+        })?;
+        map.set_handover_ranges(handover.active_handover_tuples());
+        Ok(rec)
+    }
+
+    /// Transition `Holding -> Cutover`, pinning the destination shard and current
+    /// monotonic map version / authority epoch.
+    pub fn enter_cutover(
+        handover: &HandoverManager,
+        map: &ShardMap,
+        to_shard: &str,
+        range: SlotRange,
+        expected_generation: Option<u64>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let snap = map.snapshot();
+        let Some(&to_idx) = snap.by_id.get(to_shard) else {
+            return Err(HandoverError::InvalidShard {
+                message: format!("unknown target shard {to_shard:?}"),
+            });
+        };
+        let cur_epoch = handover
+            .get(range)
+            .and_then(|r| snap.by_id.get(&r.from_shard).copied())
+            .map(|from_idx| {
+                snap.shards[from_idx]
+                    .authority_epoch
+                    .max(snap.shards[to_idx].authority_epoch)
+            })
+            .unwrap_or(snap.shards[to_idx].authority_epoch);
+        let rec = handover.enter_cutover(
+            range,
+            to_shard,
+            expected_generation,
+            snap.version,
+            cur_epoch,
+        )?;
+        map.set_handover_ranges(handover.active_handover_tuples());
+        Ok(rec)
+    }
+
+    /// Transition `Cutover -> Finalized`, persisting the confirmed map ownership
+    /// atomically before switching `ShardMap`, waking held writers, and releasing
+    /// the gate (re-arming it if other ranges remain active).
+    pub fn finalize(
+        gate: &SwitchoverGate,
+        handover: &HandoverManager,
+        map: &ShardMap,
+        req: FinalizeMove<'_>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let existing = handover
+            .get(req.range)
+            .ok_or(HandoverError::IllegalTransition {
+                range: req.range,
+                from: HandoverPhase::Idle,
+                to: HandoverPhase::Finalized,
+            })?;
+        HandoverManager::validate_transition(req.range, existing.phase, HandoverPhase::Finalized)?;
+
+        let snap = map.snapshot();
+        if !snap.by_id.contains_key(req.to_shard) {
+            return Err(HandoverError::InvalidShard {
+                message: format!("unknown target shard {:?}", req.to_shard),
+            });
+        }
+        let min_map_ver = snap
+            .version
+            .max(existing.start_map_version.saturating_add(1))
+            .max(handover.confirmed_map_version());
+        if let Some(v) = req.confirmed_map_version {
+            if v < min_map_ver {
+                return Err(HandoverError::StaleMapVersion {
+                    provided: v,
+                    minimum: min_map_ver,
+                });
+            }
+        }
+        let target_ver = req
+            .confirmed_map_version
+            .unwrap_or(min_map_ver.max(snap.version + 1));
+
+        let from_epoch = snap
+            .by_id
+            .get(&existing.from_shard)
+            .map(|&idx| snap.shards[idx].authority_epoch)
+            .unwrap_or(0);
+        let to_epoch = snap.shards[snap.by_id[req.to_shard]].authority_epoch;
+        let cur_max_epoch = from_epoch.max(to_epoch).max(existing.authority_epoch);
+        if let Some(ep) = req.confirmed_authority_epoch {
+            if ep < cur_max_epoch {
+                return Err(HandoverError::StaleAuthorityEpoch {
+                    provided: ep,
+                    minimum: cur_max_epoch,
+                });
+            }
+        }
+        let target_epoch = req
+            .confirmed_authority_epoch
+            .unwrap_or_else(|| cur_max_epoch.saturating_add(1));
+
+        let planned = map
+            .plan_slot_range_move(
+                &existing.from_shard,
+                req.to_shard,
+                req.range.start,
+                req.range.end,
+                Some(target_ver),
+                Some(target_epoch),
+            )
+            .map_err(|msg| HandoverError::InvalidShard { message: msg })?;
+
+        let remaining_tuples: Vec<(String, u16, u16)> = handover
+            .active_ranges()
+            .into_iter()
+            .filter(|r| r.range != req.range)
+            .map(|r| (r.from_shard, r.range.start, r.range.end))
+            .collect();
+
+        let rec = handover.finalize_with(
+            FinalizeRequest {
+                range: req.range,
+                to_shard: req.to_shard,
+                expected_generation: req.expected_generation,
+                confirmed_map_version: planned.next_version,
+                confirmed_authority_epoch: planned.next_epoch,
+                confirmed_shard_slots: Some(planned.shard_slots.clone()),
+                confirmed_shard_epochs: Some(planned.shard_epochs.clone()),
+            },
+            || {
+                map.apply_confirmed_slot_move(&planned, remaining_tuples);
+            },
+        )?;
+
+        Self::release_or_rearm_gate(gate, handover, rec.gate_generation, ReleaseCause::Cutover);
+        Ok(rec)
+    }
+
+    /// Transition `Preparing | Holding | Cutover -> Aborted`, preserving the old
+    /// shard owner and releasing held writes back to `from_shard`.
+    pub fn abort(
+        gate: &SwitchoverGate,
+        handover: &HandoverManager,
+        map: &ShardMap,
+        range: SlotRange,
+        expected_generation: Option<u64>,
+        reason: Option<&str>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let rec = handover.abort(range, expected_generation, reason)?;
+        map.set_handover_ranges(handover.active_handover_tuples());
+        Self::release_or_rearm_gate(gate, handover, rec.gate_generation, ReleaseCause::Manual);
+        Ok(rec)
+    }
+
+    /// Re-arm `SwitchoverGate` for any active `Holding` or `Cutover` ranges (e.g.
+    /// after a proxy restart reloads persisted state from disk).
+    pub fn rearm_gate(gate: &SwitchoverGate, handover: &HandoverManager) {
+        for rec in handover.active_ranges() {
+            if matches!(rec.phase, HandoverPhase::Holding | HandoverPhase::Cutover) {
+                let gate_gen = gate.begin_hold_scoped(
+                    HoldReason::Manual,
+                    HoldScope::ShardRange {
+                        shard_id: rec.from_shard,
+                        start_slot: rec.range.start,
+                        end_slot: rec.range.end,
+                    },
+                );
+                if gate_gen.is_some() {
+                    handover.set_gate_generation(rec.range, gate_gen);
+                }
+            }
+        }
+    }
+
+    fn release_or_rearm_gate(
+        gate: &SwitchoverGate,
+        handover: &HandoverManager,
+        gate_gen: Option<u64>,
+        cause: ReleaseCause,
+    ) {
+        if let Some(g) = gate_gen {
+            gate.release_generation(g, cause);
+        } else {
+            gate.release_for(cause);
+        }
+        Self::rearm_gate(gate, handover);
     }
 }
 
