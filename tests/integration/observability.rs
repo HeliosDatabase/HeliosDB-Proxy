@@ -23,8 +23,7 @@ impl Daemon {
     /// Logs errors only, and exports to `collector` only when it stops: its
     /// export interval and its timeout are an hour.
     fn start(collector: &TcpListener) -> Self {
-        let free = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        let [postgres_port, http_port] = free.map(|l| l.local_addr().unwrap().port());
+        let [postgres_port, http_port] = [super::unique_free_port(), super::unique_free_port()];
         let collector = collector.local_addr().unwrap();
         let dir = common_tmp::tempdir();
         let config = dir.path().join("proxy.toml");

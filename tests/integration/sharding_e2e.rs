@@ -25,8 +25,8 @@ use heliosdb_proxy::sharding::hash::{hdb_slot_v1, KeyDatum};
 use heliosdb_proxy::sharding::write_coord::{TwoPhaseCoordinator, TwoPhaseFaultPoint};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -34,18 +34,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
 
 fn free_port() -> u16 {
-    // Allocate outside the default Linux ephemeral range (32768..60999) so
-    // SO_REUSEPORT listeners cannot collide with concurrent bind(0) tests.
-    static NEXT_PORT: AtomicU16 = AtomicU16::new(26100);
-    for _ in 0..4000 {
-        let p = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        let candidate = if p >= 30900 { 26100 + (p % 4000) } else { p };
-        if StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-            return candidate;
-        }
-    }
-    let l = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    l.local_addr().unwrap().port()
+    super::unique_free_port()
 }
 
 fn encode_msg(tag: u8, body: &[u8]) -> Vec<u8> {

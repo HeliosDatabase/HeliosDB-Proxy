@@ -1312,7 +1312,7 @@ allow_unknown_lag = true
 
     #[test]
     fn vote_state_persists_across_restarts_and_blocks_second_target() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let path = dir.path().join("votes.json");
 
         // Initial boot: observe primary p1, then outage #1 begins.
@@ -1361,7 +1361,7 @@ allow_unknown_lag = true
 
     #[test]
     fn vote_store_fails_closed_on_corrupt_or_wrong_schema_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let corrupt = dir.path().join("corrupt.json");
         std::fs::write(&corrupt, "{ not valid json").unwrap();
         assert!(PromotionVoteStore::open(&corrupt).is_err());
