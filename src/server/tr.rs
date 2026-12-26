@@ -121,6 +121,123 @@ impl BackendFault {
     }
 }
 
+/// Fine-grained reasons why Transaction Replay refused to transparently
+/// continue a session after a backend fault. Complements
+/// `metrics_hist::ReplayRefusal` with explicit sub-reasons under a bounded
+/// Prometheus label set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum TrRefusalReason {
+    CopyInProgress = 0,
+    OutcomeUnknown = 1,
+    TimeoutOrWait = 2,
+    NonFaultRefusal = 3,
+    ModeDisabled = 4,
+    CapExceeded = 5,
+    TxNotReplayable = 6,
+    IncompleteResponse = 7,
+    ReplayDiverged = 8,
+    ReplayCapTimeout = 9,
+    DeadlineExceeded = 10,
+    BackendUnavailable = 11,
+}
+
+impl TrRefusalReason {
+    pub(crate) const ALL: [Self; 12] = [
+        Self::CopyInProgress,
+        Self::OutcomeUnknown,
+        Self::TimeoutOrWait,
+        Self::NonFaultRefusal,
+        Self::ModeDisabled,
+        Self::CapExceeded,
+        Self::TxNotReplayable,
+        Self::IncompleteResponse,
+        Self::ReplayDiverged,
+        Self::ReplayCapTimeout,
+        Self::DeadlineExceeded,
+        Self::BackendUnavailable,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::CopyInProgress => "copy_in_progress",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::TimeoutOrWait => "timeout_or_wait",
+            Self::NonFaultRefusal => "non_fault_refusal",
+            Self::ModeDisabled => "mode_disabled",
+            Self::CapExceeded => "cap_exceeded",
+            Self::TxNotReplayable => "tx_not_replayable",
+            Self::IncompleteResponse => "incomplete_response",
+            Self::ReplayDiverged => "replay_diverged",
+            Self::ReplayCapTimeout => "replay_cap_timeout",
+            Self::DeadlineExceeded => "deadline_exceeded",
+            Self::BackendUnavailable => "backend_unavailable",
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Low-overhead relaxed atomic counters breaking down Transaction Replay
+/// refusals by explicit reason.
+#[derive(Debug, Default)]
+pub(crate) struct TrRefusalCounters {
+    counts: [std::sync::atomic::AtomicU64; TrRefusalReason::ALL.len()],
+}
+
+impl TrRefusalCounters {
+    pub(crate) fn record(&self, reason: TrRefusalReason) {
+        self.counts[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self, reason: TrRefusalReason) -> u64 {
+        self.counts[reason.index()].load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> u64 {
+        TrRefusalReason::ALL.iter().map(|r| self.get(*r)).sum()
+    }
+
+    pub(crate) fn snapshot(&self) -> std::collections::BTreeMap<&'static str, u64> {
+        TrRefusalReason::ALL
+            .iter()
+            .map(|r| (r.label(), self.get(*r)))
+            .collect()
+    }
+
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let map: serde_json::Map<String, serde_json::Value> = self
+            .snapshot()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into()))
+            .collect();
+        serde_json::Value::Object(map)
+    }
+
+    pub(crate) fn write_prometheus(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "# HELP heliosdb_proxy_tr_refusal_details_total Transaction Replay refusals broken down by explicit reason"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE heliosdb_proxy_tr_refusal_details_total counter"
+        );
+        for reason in TrRefusalReason::ALL {
+            let _ = writeln!(
+                out,
+                "heliosdb_proxy_tr_refusal_details_total{{reason=\"{}\"}} {}",
+                reason.label(),
+                self.get(reason)
+            );
+        }
+    }
+}
+
 /// Coarse classification of the statement a fault interrupted (and of every
 /// statement recorded inside an explicit transaction).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4451,14 +4568,36 @@ impl ProxyServer {
         };
         // A backend read timeout does not establish that execution stopped.
         // A login that did not succeed does: nothing was sent.
+        let mut downgraded_reason: Option<TrRefusalReason> = None;
         if !fault.class.proves_not_executed()
             && matches!(action, TrAction::Reexecute | TrAction::ReplayThenReexecute)
         {
+            downgraded_reason = Some(if fault.class == crate::FailureClass::TimeoutOrWait {
+                TrRefusalReason::TimeoutOrWait
+            } else {
+                TrRefusalReason::NonFaultRefusal
+            });
             action = TrAction::ErrorAndContinue(match fault.phase {
                 FaultPhase::NotDelivered => "57P01",
                 FaultPhase::OutcomeUnknown => "08007",
             });
         }
+        let non_continuing_detail = if copying {
+            TrRefusalReason::CopyInProgress
+        } else if let Some(reason) = downgraded_reason {
+            reason
+        } else if tx_cap_exceeded {
+            TrRefusalReason::CapExceeded
+        } else if matches!(mode, TrMode::None)
+            || (matches!(mode, TrMode::Select)
+                && (tx_has_writes || !matches!(kind, StmtKind::Read)))
+        {
+            TrRefusalReason::ModeDisabled
+        } else if in_tx && !tx_replayable {
+            TrRefusalReason::TxNotReplayable
+        } else {
+            TrRefusalReason::OutcomeUnknown
+        };
         action = Self::tr_response_action(action, fault.progress, prior_flush);
         state
             .metrics
@@ -4503,12 +4642,16 @@ impl ProxyServer {
             TrAction::CloseIncompleteResponse => {
                 state.latency.failover_duration.record(fault_seen.elapsed());
                 state.latency.record_refusal(not_replayable);
+                state
+                    .tr_refusal_counters
+                    .record(TrRefusalReason::IncompleteResponse);
                 Self::tr_clear_tx(session).await;
                 Ok(None)
             }
             TrAction::CloseWithError(code) => {
                 state.latency.failover_duration.record(fault_seen.elapsed());
                 state.latency.record_refusal(not_replayable);
+                state.tr_refusal_counters.record(non_continuing_detail);
                 let message = if copying {
                     format!(
                         "backend {} failed during COPY ({}); connection closed",
@@ -4530,6 +4673,13 @@ impl ProxyServer {
                 } else {
                     not_replayable
                 });
+                state.tr_refusal_counters.record(
+                    if code == "08007" && downgraded_reason.is_none() {
+                        TrRefusalReason::OutcomeUnknown
+                    } else {
+                        non_continuing_detail
+                    },
+                );
                 let node = match Self::tr_acquire_replacement(
                     conns,
                     tr,
@@ -4595,13 +4745,17 @@ impl ProxyServer {
                     Ok(n) => n,
                     Err(e) => {
                         state.latency.failover_duration.record(fault_seen.elapsed());
-                        state
-                            .latency
-                            .record_refusal(if tokio::time::Instant::now() >= deadline {
-                                ReplayRefusal::Deadline
-                            } else {
-                                ReplayRefusal::BackendUnavailable
-                            });
+                        let deadline_hit = tokio::time::Instant::now() >= deadline;
+                        state.latency.record_refusal(if deadline_hit {
+                            ReplayRefusal::Deadline
+                        } else {
+                            ReplayRefusal::BackendUnavailable
+                        });
+                        state.tr_refusal_counters.record(if deadline_hit {
+                            TrRefusalReason::DeadlineExceeded
+                        } else {
+                            TrRefusalReason::BackendUnavailable
+                        });
                         return Self::tr_fail_no_replacement(
                             client, &fault, &e, in_tx, wait_ready, session,
                         )
@@ -4687,16 +4841,25 @@ impl ProxyServer {
                                 .tr
                                 .replay_failures
                                 .fetch_add(1, Ordering::Relaxed);
-                            state.latency.record_refusal(match &failure {
-                                ReplayFailure::CapTimeout(_) => ReplayRefusal::Deadline,
-                                ReplayFailure::Statement(_) => ReplayRefusal::Diverged,
+                            let (coarse, detail_reason) = match &failure {
+                                ReplayFailure::CapTimeout(_) => {
+                                    (ReplayRefusal::Deadline, TrRefusalReason::ReplayCapTimeout)
+                                }
+                                ReplayFailure::Statement(_) => {
+                                    (ReplayRefusal::Diverged, TrRefusalReason::ReplayDiverged)
+                                }
                                 ReplayFailure::Backend(_)
                                     if tokio::time::Instant::now() >= deadline =>
                                 {
-                                    ReplayRefusal::Deadline
+                                    (ReplayRefusal::Deadline, TrRefusalReason::DeadlineExceeded)
                                 }
-                                ReplayFailure::Backend(_) => ReplayRefusal::BackendUnavailable,
-                            });
+                                ReplayFailure::Backend(_) => (
+                                    ReplayRefusal::BackendUnavailable,
+                                    TrRefusalReason::BackendUnavailable,
+                                ),
+                            };
+                            state.latency.record_refusal(coarse);
+                            state.tr_refusal_counters.record(detail_reason);
                             let detail = match failure {
                                 ReplayFailure::CapTimeout(t) => t.to_string(),
                                 ReplayFailure::Statement(d) => {

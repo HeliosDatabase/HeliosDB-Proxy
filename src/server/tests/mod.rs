@@ -265,6 +265,143 @@ fn typed_failure_classes_classify_and_demote_accurately() {
 }
 
 #[test]
+fn refusal_counters_break_down_offloads_and_tr_replays_by_reason() {
+    use super::backend_conn::OffloadRefusalReason;
+    use super::tr::TrRefusalReason;
+    use crate::FailureClass;
+
+    let server = ProxyServer::new(test_config()).unwrap();
+
+    // Every offload refusal reason increments monotonically and survives clear().
+    for reason in OffloadRefusalReason::ALL {
+        server.state.offload_refusals.counters.record(reason);
+    }
+    server.state.offload_refusals.clear();
+    assert_eq!(
+        server.state.offload_refusals.counters.total(),
+        OffloadRefusalReason::ALL.len() as u64
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_open_failure_class(FailureClass::LoginRefused),
+        OffloadRefusalReason::AuthRefused
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_open_failure_class(FailureClass::ServerFull),
+        OffloadRefusalReason::ServerFull
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_open_failure_class(FailureClass::ProxyCapRefused),
+        OffloadRefusalReason::ProxyCapReached
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_open_failure_class(FailureClass::TimeoutOrWait),
+        OffloadRefusalReason::Timeout
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_open_failure_class(FailureClass::NodeFault),
+        OffloadRefusalReason::BackendUnavailable
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_mirror_failure_class(FailureClass::NodeFault),
+        OffloadRefusalReason::MirrorNetworkError
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_mirror_failure_class(FailureClass::SessionConfigRefused),
+        OffloadRefusalReason::MirrorSettingsRefused
+    );
+
+    // Every TR refusal reason increments independently.
+    for reason in TrRefusalReason::ALL {
+        server.state.tr_refusal_counters.record(reason);
+    }
+    assert_eq!(
+        server.state.tr_refusal_counters.total(),
+        TrRefusalReason::ALL.len() as u64
+    );
+
+    let offload_json = server.offload_refusal_stats();
+    for reason in OffloadRefusalReason::ALL {
+        assert_eq!(offload_json[reason.label()], 1, "{offload_json}");
+    }
+    let tr_json = server.tr_refusal_stats();
+    for reason in TrRefusalReason::ALL {
+        assert_eq!(tr_json[reason.label()], 1, "{tr_json}");
+    }
+
+    let mut prom = String::new();
+    server.write_refusal_prometheus(&mut prom);
+    assert!(prom.contains("# TYPE heliosdb_proxy_standby_offload_refusals_total counter\n"));
+    assert!(prom.contains("# TYPE heliosdb_proxy_tr_refusal_details_total counter\n"));
+    for reason in OffloadRefusalReason::ALL {
+        assert!(
+            prom.contains(&format!(
+                "heliosdb_proxy_standby_offload_refusals_total{{reason=\"{}\"}} 1\n",
+                reason.label()
+            )),
+            "{prom}"
+        );
+    }
+    for reason in TrRefusalReason::ALL {
+        assert!(
+            prom.contains(&format!(
+                "heliosdb_proxy_tr_refusal_details_total{{reason=\"{}\"}} 1\n",
+                reason.label()
+            )),
+            "{prom}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn offload_refused_records_typed_reason_counter() {
+    use super::backend_conn::OffloadRefusalReason;
+
+    let mut cfg = test_config();
+    cfg.add_node("pg-s1:5432", "standby").unwrap();
+    let server = ProxyServer::new(cfg).unwrap();
+    let session = make_test_session();
+
+    ProxyServer::offload_refused(
+        &server.state,
+        &session,
+        "pg-s1:5432",
+        &ProxyError::Auth("28P01: no password".into()),
+    )
+    .await;
+    ProxyServer::offload_refused(
+        &server.state,
+        &session,
+        "pg-s1:5432",
+        &ProxyError::PoolExhausted(format!(
+            "backend {} (53300)",
+            super::auth::FULL_SERVER_MARKER
+        )),
+    )
+    .await;
+    ProxyServer::offload_refused(
+        &server.state,
+        &session,
+        "pg-s1:5432",
+        &ProxyError::PoolExhausted(format!("node full: {}", crate::node_slots::REFUSAL_MARKER)),
+    )
+    .await;
+    ProxyServer::offload_refused(
+        &server.state,
+        &session,
+        "pg-s1:5432",
+        &ProxyError::timeout_wait("connect timeout"),
+    )
+    .await;
+
+    let c = server.offload_refusal_counters();
+    assert_eq!(c.get(OffloadRefusalReason::AuthRefused), 1);
+    assert_eq!(c.get(OffloadRefusalReason::ServerFull), 1);
+    assert_eq!(c.get(OffloadRefusalReason::ProxyCapReached), 1);
+    assert_eq!(c.get(OffloadRefusalReason::Timeout), 1);
+    assert_eq!(c.get(OffloadRefusalReason::BackendUnavailable), 0);
+}
+
+#[test]
 fn test_hba_addr_matches() {
     use std::net::IpAddr;
     let v4 = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -757,6 +894,7 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         mirror: None,
         cutover: Arc::new(ArcSwap::from_pointee(None)),
         offload_refusals: OffloadRefusals::default(),
+        tr_refusal_counters: Arc::new(tr::TrRefusalCounters::default()),
         primary_tracker: Arc::new(PrimaryTracker::new_standalone()),
         authoritative_topology: false,
         routing: Arc::new(crate::routing_snapshot::RoutingView::new(false)),
