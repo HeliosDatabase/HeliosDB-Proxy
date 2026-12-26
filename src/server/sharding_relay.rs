@@ -1914,13 +1914,11 @@ impl ProxyServer {
                 return Ok(ShardedExtOutcome::NotApplicable);
             }
             BatchProof::Refuse(sqlstate, message) => {
-                let st = if in_tx { b'E' } else { status };
-                if in_tx {
-                    if let Some(node) = Self::open_tx_shard(session, current_node) {
-                        Self::note_shard_use(session, &node, ShardUse::Read);
-                    }
-                    Self::note_ready_for_query(session, st, true);
-                }
+                // Pre-dispatch refusal: no statement was sent to any shard, so keep
+                // the client's current transaction status (`I`, `T`, or `E`) rather
+                // than aborting a healthy open transaction.
+                let st = status;
+                Self::note_ready_for_query(session, st, true);
                 let mut wire = Self::create_error_response(sqlstate, &message);
                 if ext.wait_ready {
                     wire.extend_from_slice(&Self::create_ready_for_query(st));
