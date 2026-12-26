@@ -7,6 +7,9 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
+use crate::config::{IoDriver, PoolingMode, ProxyConfig, RuntimeConfig, RuntimeMode};
+use crate::{ProxyError, Result};
+
 /// Cache-line-padded load counters for one `thread_per_core` worker.
 #[repr(align(64))]
 pub struct WorkerLoadSlot {
@@ -407,6 +410,497 @@ pub fn pin_current_thread(cpu: usize) -> std::io::Result<()> {
         let _ = cpu;
         Err(std::io::ErrorKind::Unsupported.into())
     }
+}
+
+/// Where the effective runtime worker thread count came from (Row 16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerCountSource {
+    /// Explicit `[runtime] workers` / `--runtime-workers` value (`> 0`).
+    ConfigRuntimeWorkers,
+    /// Inherited `TOKIO_WORKER_THREADS` environment variable (`workers = 0`).
+    EnvTokioWorkerThreads,
+    /// Automatic CPU / cgroup-quota detection (`std::thread::available_parallelism`).
+    AvailableParallelism,
+}
+
+impl WorkerCountSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfigRuntimeWorkers => "config_runtime_workers",
+            Self::EnvTokioWorkerThreads => "env_tokio_worker_threads",
+            Self::AvailableParallelism => "available_parallelism",
+        }
+    }
+}
+
+/// Resolved worker plan for either `work_stealing` or `thread_per_core` mode
+/// (Row 16).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuntimeWorkerPlan {
+    pub mode: RuntimeMode,
+    pub configured_workers: usize,
+    pub effective_workers: usize,
+    pub source: WorkerCountSource,
+    pub pin_cores: bool,
+    pub pinned_cores: Vec<usize>,
+}
+
+/// Resolve effective worker count and its source for any runtime mode.
+///
+/// Precedence:
+/// 1. Explicit `configured` (`[runtime] workers` / `--runtime-workers`) when `> 0`.
+/// 2. Valid positive `TOKIO_WORKER_THREADS` override (`tokio_env`) when `configured == 0`.
+/// 3. `std::thread::available_parallelism()` (cgroup-quota-aware on Linux).
+pub fn resolve_worker_count_with_env(
+    configured: usize,
+    tokio_env: Option<&str>,
+) -> (usize, WorkerCountSource) {
+    if configured > 0 {
+        return (configured, WorkerCountSource::ConfigRuntimeWorkers);
+    }
+    if let Some(n) = tokio_env
+        .map(str::trim)
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0 && n <= RuntimeConfig::MAX_WORKERS)
+    {
+        return (n, WorkerCountSource::EnvTokioWorkerThreads);
+    }
+    let auto = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (auto, WorkerCountSource::AvailableParallelism)
+}
+
+/// Plan the exact worker count, source, and CPU pinning layout for `rt_cfg`
+/// across both `work_stealing` and `thread_per_core` modes.
+pub fn plan_runtime(rt_cfg: &RuntimeConfig) -> RuntimeWorkerPlan {
+    let tokio_env = std::env::var("TOKIO_WORKER_THREADS").ok();
+    plan_runtime_with_env(rt_cfg, tokio_env.as_deref())
+}
+
+/// Deterministic counterpart of [`plan_runtime`] taking an explicit
+/// `TOKIO_WORKER_THREADS` value.
+pub fn plan_runtime_with_env(rt_cfg: &RuntimeConfig, tokio_env: Option<&str>) -> RuntimeWorkerPlan {
+    match rt_cfg.mode {
+        RuntimeMode::WorkStealing => {
+            let (effective_workers, source) =
+                resolve_worker_count_with_env(rt_cfg.workers, tokio_env);
+            RuntimeWorkerPlan {
+                mode: RuntimeMode::WorkStealing,
+                configured_workers: rt_cfg.workers,
+                effective_workers,
+                source,
+                pin_cores: false,
+                pinned_cores: Vec::new(),
+            }
+        }
+        RuntimeMode::ThreadPerCore => {
+            let (effective_workers, source) =
+                resolve_worker_count_with_env(rt_cfg.workers, tokio_env);
+            let (_, pinned_cores) =
+                if rt_cfg.workers > 0 || source == WorkerCountSource::EnvTokioWorkerThreads {
+                    plan_workers(effective_workers, rt_cfg.pin_cores)
+                } else {
+                    plan_workers(0, rt_cfg.pin_cores)
+                };
+            RuntimeWorkerPlan {
+                mode: RuntimeMode::ThreadPerCore,
+                configured_workers: rt_cfg.workers,
+                effective_workers,
+                source,
+                pin_cores: rt_cfg.pin_cores,
+                pinned_cores,
+            }
+        }
+    }
+}
+
+/// Build the daemon's Tokio runtime honoring `[runtime] workers` in BOTH
+/// `work_stealing` and `thread_per_core` modes (Row 16).
+///
+/// - In `work_stealing` mode, configures exact `worker_threads(plan.effective_workers)`.
+/// - In `thread_per_core` mode, configures a lean coordinator runtime (capped
+///   at `2.min(effective_workers)` unless `TOKIO_WORKER_THREADS` is explicitly
+///   set) so the coordinator does not oversubscribe the dedicated pinned
+///   per-core workers spawned by `TpcRuntime`.
+pub fn build_tokio_runtime(
+    rt_cfg: &RuntimeConfig,
+) -> std::io::Result<(tokio::runtime::Runtime, RuntimeWorkerPlan)> {
+    rt_cfg
+        .validate()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let plan = plan_runtime(rt_cfg);
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    match rt_cfg.mode {
+        RuntimeMode::WorkStealing => {
+            builder.worker_threads(plan.effective_workers);
+        }
+        RuntimeMode::ThreadPerCore => {
+            let coord_workers = std::env::var("TOKIO_WORKER_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0 && n <= RuntimeConfig::MAX_WORKERS)
+                .unwrap_or_else(|| plan.effective_workers.clamp(1, 2));
+            builder.worker_threads(coord_workers);
+        }
+    }
+    let rt = builder.build()?;
+    Ok((rt, plan))
+}
+
+/// Host platform facts used to validate `[runtime]` compatibility (Row 33).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimePlatform {
+    pub is_linux: bool,
+    pub affinity_cpus: usize,
+    pub available_parallelism: usize,
+}
+
+impl RuntimePlatform {
+    /// Detect the current host's OS, CPU affinity mask width, and cgroup-aware
+    /// parallelism.
+    pub fn detect() -> Self {
+        Self {
+            is_linux: cfg!(target_os = "linux"),
+            affinity_cpus: query_affinity_cpus().len().max(1),
+            available_parallelism: std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .max(1),
+        }
+    }
+}
+
+/// Severity of a [`RuntimeDiagnostic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeDiagnosticSeverity {
+    Warning,
+    Error,
+}
+
+/// Machine-readable diagnostic codes for the 6 configurations that fail or
+/// degrade silently under `[runtime] mode = "thread_per_core"` (Row 33).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RuntimeCompatCode {
+    /// Non-Linux platform requesting `driver = "epoll"` (Error) or
+    /// `pin_cores = true` (Warning: `sched_setaffinity` unavailable).
+    TpcNonLinuxPlatform,
+    /// `pin_cores = true` with `workers > affinity_cpus` (modulo wraparound
+    /// pinning multiple workers to the same core) or container CPU quota below
+    /// affinity mask silently disabling pinning.
+    TpcPinOversubscribedOrQuota,
+    /// Pooling mismatch: `mode = "session"` (no per-worker idle pool sharding
+    /// and no hot-session rebalancing) or pooled `max_pool_size < workers`
+    /// forcing cross-worker socket stealing on checkout.
+    TpcPoolShardingMismatch,
+    /// Outbound backend TLS in pooled `thread_per_core` mode with multiple
+    /// workers (cross-worker TLS socket stealing duplicates FDs and re-registers
+    /// epoll reactors).
+    TpcBackendTlsCrossWorker,
+    /// Synchronous WASM plugins (`[plugins] enabled = true`) executing on a
+    /// single-threaded `LocalSet` worker, stalling all co-resident sessions on
+    /// that core.
+    TpcBlockingWasmPlugins,
+    /// Coordinator-hosted HTTP/GraphQL/MCP gateways or cross-core
+    /// sharding/INSERT-batching enabled alongside `thread_per_core`.
+    TpcCoordinatorGatewaysOrSharding,
+}
+
+impl RuntimeCompatCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TpcNonLinuxPlatform => "TPC_NON_LINUX_PLATFORM",
+            Self::TpcPinOversubscribedOrQuota => "TPC_PIN_OVERSUBSCRIBED_OR_QUOTA",
+            Self::TpcPoolShardingMismatch => "TPC_POOL_SHARDING_MISMATCH",
+            Self::TpcBackendTlsCrossWorker => "TPC_BACKEND_TLS_CROSS_WORKER",
+            Self::TpcBlockingWasmPlugins => "TPC_BLOCKING_WASM_PLUGINS",
+            Self::TpcCoordinatorGatewaysOrSharding => "TPC_COORDINATOR_GATEWAYS_OR_SHARDING",
+        }
+    }
+}
+
+/// One actionable startup compatibility diagnostic for `[runtime]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuntimeDiagnostic {
+    pub code: RuntimeCompatCode,
+    pub severity: RuntimeDiagnosticSeverity,
+    pub setting: &'static str,
+    pub message: String,
+    pub remediation: String,
+}
+
+/// Complete compatibility audit report for a [`ProxyConfig`] under `[runtime]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RuntimeCompatibilityReport {
+    pub diagnostics: Vec<RuntimeDiagnostic>,
+}
+
+impl RuntimeCompatibilityReport {
+    /// True when no compatibility warnings or errors were found.
+    pub fn is_clean(&self) -> bool {
+        self.diagnostics.is_empty()
+    }
+
+    /// True when at least one hard `Error` diagnostic is present.
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| d.severity == RuntimeDiagnosticSeverity::Error)
+    }
+
+    /// Iterate over hard `Error` diagnostics.
+    pub fn errors(&self) -> impl Iterator<Item = &RuntimeDiagnostic> {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == RuntimeDiagnosticSeverity::Error)
+    }
+
+    /// Iterate over `Warning` diagnostics.
+    pub fn warnings(&self) -> impl Iterator<Item = &RuntimeDiagnostic> {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == RuntimeDiagnosticSeverity::Warning)
+    }
+
+    /// True when `code` appears anywhere in this report.
+    pub fn contains(&self, code: RuntimeCompatCode) -> bool {
+        self.diagnostics.iter().any(|d| d.code == code)
+    }
+
+    /// Emit structured `tracing::error!` / `tracing::warn!` startup messages
+    /// for every diagnostic in the report.
+    pub fn emit_logs(&self) {
+        for d in &self.diagnostics {
+            match d.severity {
+                RuntimeDiagnosticSeverity::Error => tracing::error!(
+                    code = d.code.as_str(),
+                    setting = d.setting,
+                    remediation = %d.remediation,
+                    "[runtime] {}",
+                    d.message
+                ),
+                RuntimeDiagnosticSeverity::Warning => tracing::warn!(
+                    code = d.code.as_str(),
+                    setting = d.setting,
+                    remediation = %d.remediation,
+                    "[runtime] {}",
+                    d.message
+                ),
+            }
+        }
+    }
+
+    /// Return `Err(ProxyError::Config)` if any hard `Error` diagnostic exists.
+    pub fn check(&self) -> Result<()> {
+        self.check_strict(false)
+    }
+
+    /// Return `Err(ProxyError::Config)` if any `Error` diagnostic exists, or
+    /// when `strict` is `true`, if any `Warning` diagnostic exists as well.
+    pub fn check_strict(&self, strict: bool) -> Result<()> {
+        let failing: Vec<String> = self
+            .diagnostics
+            .iter()
+            .filter(|d| strict || d.severity == RuntimeDiagnosticSeverity::Error)
+            .map(|d| {
+                format!(
+                    "[{}] {}: {} ({})",
+                    d.code.as_str(),
+                    d.setting,
+                    d.message,
+                    d.remediation
+                )
+            })
+            .collect();
+        if failing.is_empty() {
+            Ok(())
+        } else {
+            Err(ProxyError::Config(format!(
+                "runtime compatibility check failed: {}",
+                failing.join("; ")
+            )))
+        }
+    }
+}
+
+/// Audit `config` against the current host platform for configurations that
+/// fail or degrade silently under `[runtime] mode = "thread_per_core"` (Row 33).
+pub fn validate_runtime_compatibility(config: &ProxyConfig) -> RuntimeCompatibilityReport {
+    validate_runtime_compatibility_for_platform(config, RuntimePlatform::detect())
+}
+
+/// Deterministic counterpart of [`validate_runtime_compatibility`] accepting an
+/// explicit [`RuntimePlatform`] so every platform/quota scenario can be verified
+/// in tests on any OS.
+pub fn validate_runtime_compatibility_for_platform(
+    config: &ProxyConfig,
+    platform: RuntimePlatform,
+) -> RuntimeCompatibilityReport {
+    let mut diagnostics = Vec::new();
+    let rt = &config.runtime;
+
+    if rt.mode != RuntimeMode::ThreadPerCore {
+        return RuntimeCompatibilityReport { diagnostics };
+    }
+
+    let effective_workers = if rt.workers > 0 {
+        rt.workers
+    } else {
+        platform.available_parallelism.max(1)
+    };
+
+    // 1. Non-Linux platform requesting Linux-only epoll driver or core pinning.
+    if !platform.is_linux {
+        if rt.driver == IoDriver::Epoll {
+            diagnostics.push(RuntimeDiagnostic {
+                code: RuntimeCompatCode::TpcNonLinuxPlatform,
+                severity: RuntimeDiagnosticSeverity::Error,
+                setting: "runtime.driver",
+                message: "runtime.driver = \"epoll\" is Linux-only and unavailable on this platform"
+                    .to_string(),
+                remediation: "Set runtime.driver = \"auto\" (uses kqueue on macOS/BSD) or switch to runtime.mode = \"work_stealing\""
+                    .to_string(),
+            });
+        }
+        if rt.pin_cores {
+            diagnostics.push(RuntimeDiagnostic {
+                code: RuntimeCompatCode::TpcNonLinuxPlatform,
+                severity: RuntimeDiagnosticSeverity::Warning,
+                setting: "runtime.pin_cores",
+                message: "runtime.pin_cores = true requires Linux sched_setaffinity and will run unpinned on this OS"
+                    .to_string(),
+                remediation: "Set runtime.pin_cores = false on non-Linux hosts to avoid silent fallback"
+                    .to_string(),
+            });
+        }
+    }
+
+    // 2. Oversubscribed CPU core pinning or cgroup CPU quota silently disabling pinning.
+    if platform.is_linux && rt.pin_cores {
+        if effective_workers > platform.affinity_cpus {
+            diagnostics.push(RuntimeDiagnostic {
+                code: RuntimeCompatCode::TpcPinOversubscribedOrQuota,
+                severity: RuntimeDiagnosticSeverity::Warning,
+                setting: "runtime.workers",
+                message: format!(
+                    "runtime.workers = {effective_workers} exceeds allowed affinity CPUs ({}); \
+                     pin_cores = true will wrap and pin multiple single-threaded workers onto the same core",
+                    platform.affinity_cpus
+                ),
+                remediation: format!(
+                    "Lower runtime.workers to <= {} or set runtime.pin_cores = false",
+                    platform.affinity_cpus
+                ),
+            });
+        } else if quota_limited(rt.workers, effective_workers, platform.affinity_cpus) {
+            diagnostics.push(RuntimeDiagnostic {
+                code: RuntimeCompatCode::TpcPinOversubscribedOrQuota,
+                severity: RuntimeDiagnosticSeverity::Warning,
+                setting: "runtime.pin_cores",
+                message: format!(
+                    "container CPU quota limits automatic workers to {effective_workers} below {} affinity CPUs; \
+                     pin_cores = true is automatically disabled to avoid container core pile-up",
+                    platform.affinity_cpus
+                ),
+                remediation: "Set an explicit runtime.workers count with dedicated CPU sets, or set runtime.pin_cores = false"
+                    .to_string(),
+            });
+        }
+    }
+
+    // 3. Pooling mode / pool size mismatch with per-worker idle pool sharding.
+    if config.pool_mode.mode == PoolingMode::Session && effective_workers > 1 {
+        diagnostics.push(RuntimeDiagnostic {
+            code: RuntimeCompatCode::TpcPoolShardingMismatch,
+            severity: RuntimeDiagnosticSeverity::Warning,
+            setting: "pool_mode.mode",
+            message: "pool_mode.mode = \"session\" does not use per-worker idle pool sharding and keeps long-lived sessions pinned to their initial worker without rebalancing"
+                .to_string(),
+            remediation: "Use pool_mode.mode = \"transaction\" to benefit from worker-local pool sharding, or runtime.mode = \"work_stealing\" for skewed long-lived sessions"
+                .to_string(),
+        });
+    } else if config.pool_mode.pooled()
+        && config.pool_mode.max_pool_size > 0
+        && (config.pool_mode.max_pool_size as usize) < effective_workers
+    {
+        diagnostics.push(RuntimeDiagnostic {
+            code: RuntimeCompatCode::TpcPoolShardingMismatch,
+            severity: RuntimeDiagnosticSeverity::Warning,
+            setting: "pool_mode.max_pool_size",
+            message: format!(
+                "pool_mode.max_pool_size ({}) is smaller than thread_per_core workers ({effective_workers}); \
+                 workers will frequently steal idle sockets across shards and pay cross-reactor re-registration overhead",
+                config.pool_mode.max_pool_size
+            ),
+            remediation: format!(
+                "Raise pool_mode.max_pool_size to at least {effective_workers} (preferably >= {}) or lower runtime.workers",
+                effective_workers.saturating_mul(2)
+            ),
+        });
+    }
+
+    // 4. Outbound backend TLS with pooled multi-worker thread_per_core.
+    if config.pool_mode.pooled()
+        && effective_workers > 1
+        && config.backend_tls_mode() != crate::backend::TlsMode::Disable
+    {
+        diagnostics.push(RuntimeDiagnostic {
+            code: RuntimeCompatCode::TpcBackendTlsCrossWorker,
+            severity: RuntimeDiagnosticSeverity::Warning,
+            setting: "tls.backend_tls_mode",
+            message: "outbound backend TLS under pooled thread_per_core clones the underlying socket descriptor and re-registers reactors whenever a worker leases a connection parked on another shard"
+                .to_string(),
+            remediation: "Keep pool_mode.max_pool_size >= 2 * runtime.workers to maximize same-worker cache locality, or use runtime.mode = \"work_stealing\" under high cross-identity TLS churn"
+                .to_string(),
+        });
+    }
+
+    // 5. Synchronous WASM plugins on single-threaded LocalSet workers.
+    if config.plugins.enabled {
+        diagnostics.push(RuntimeDiagnostic {
+            code: RuntimeCompatCode::TpcBlockingWasmPlugins,
+            severity: RuntimeDiagnosticSeverity::Warning,
+            setting: "plugins.enabled",
+            message: "WASM plugin hooks execute synchronously on each single-threaded thread_per_core LocalSet worker, stalling all co-resident sessions on that core during hook execution"
+                .to_string(),
+            remediation: "Keep plugin fuel/timeout limits tight or use runtime.mode = \"work_stealing\" for CPU-intensive WASM plugins"
+                .to_string(),
+        });
+    }
+
+    // 6. Coordinator-hosted gateways or cross-core sharding/batch coordination.
+    let mut coord_features = Vec::new();
+    if config.http_gateway.enabled {
+        coord_features.push("http_gateway");
+    }
+    if config.graphql_gateway.enabled {
+        coord_features.push("graphql_gateway");
+    }
+    if config.mcp.enabled {
+        coord_features.push("mcp");
+    }
+    if config.sharding.enabled {
+        coord_features.push("sharding");
+    }
+    if config.batch.enabled {
+        coord_features.push("batch");
+    }
+    if !coord_features.is_empty() {
+        diagnostics.push(RuntimeDiagnostic {
+            code: RuntimeCompatCode::TpcCoordinatorGatewaysOrSharding,
+            severity: RuntimeDiagnosticSeverity::Warning,
+            setting: "runtime.mode",
+            message: format!(
+                "enabled subsystem(s) [{}] run on the coordinator work-stealing runtime or require cross-core coordination outside single-threaded thread_per_core locality",
+                coord_features.join(", ")
+            ),
+            remediation: "Reserve CPU headroom (runtime.workers < available CPUs) or use runtime.mode = \"work_stealing\" when gateways, scatter sharding, or INSERT coalescing dominate traffic"
+                .to_string(),
+        });
+    }
+
+    RuntimeCompatibilityReport { diagnostics }
 }
 
 #[cfg(test)]

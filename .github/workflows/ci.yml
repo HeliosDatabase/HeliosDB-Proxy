@@ -137,6 +137,29 @@ jobs:
             cargo test --features "${{ matrix.features }}"
           fi
 
+  # ── Thread-per-core runtime coverage (Linux) ────────────────────────
+  thread-per-core:
+    name: Thread-per-core runtime (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.101.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: thread-per-core
+      - name: Prepare private test temp directory
+        run: |
+          mkdir -p -m 700 "$HOME/.cache/wt-tmp"
+          chmod 700 "$HOME/.cache/wt-tmp"
+          echo "HDB_TEST_TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
+          echo "TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
+      - name: Run thread_per_core runtime and compatibility tests
+        run: >-
+          cargo test --locked
+          --features "all-features,postgres-topology"
+          --test runtime_tpc
+          --test tpc_runtime_compat
+
   # ── MSRV check ──────────────────────────────────────────────────────
   msrv:
     name: MSRV (rust 1.86)
@@ -176,6 +199,7 @@ jobs:
           python3 scripts/tests/bench_gate_hot_test.py
           python3 scripts/tests/bench_gate_paired_test.py
           python3 scripts/tests/compare_usertp_test.py
+          python3 scripts/tests/bench_tpc_matrix_test.py
       - name: Release script tests
         run: |
           python3 scripts/tests/downstream_check_test.py
@@ -298,6 +322,22 @@ jobs:
           HELIOS_TEST_PG_USER: helios
           HELIOS_TEST_PG_PASSWORD: helios_test
           HELIOS_TEST_PG_DB: helios_test
+        run: >-
+          cargo test --test integration
+          --features "all-features,postgres-topology"
+          -- --include-ignored
+
+      - name: Integration tests against PostgreSQL 18 (thread_per_core)
+        continue-on-error: false
+        env:
+          HELIOS_TEST_BACKEND: postgres
+          HELIOS_TEST_PG_HOST: localhost
+          HELIOS_TEST_PG_PORT: "5432"
+          HELIOS_TEST_PG_USER: helios
+          HELIOS_TEST_PG_PASSWORD: helios_test
+          HELIOS_TEST_PG_DB: helios_test
+          HELIOS_TEST_RUNTIME_MODE: thread_per_core
+          HELIOS_TEST_RUNTIME_WORKERS: "2"
         run: >-
           cargo test --test integration
           --features "all-features,postgres-topology"
