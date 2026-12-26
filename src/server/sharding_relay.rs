@@ -1312,25 +1312,11 @@ impl ProxyServer {
         }
     }
 
+    /// Handles split `COPY` messages, streaming rows directly on the client's
+    /// open transaction connections.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn handle_sharded_copy_msg(
-        client: &mut ClientStream,
-        msg: &Message,
-        session: &Arc<ClientSession>,
-        state: &Arc<ServerState>,
-        config: &ProxyConfig,
-    ) -> Result<()> {
-        Self::handle_sharded_copy_msg_inner(client, None, None, msg, session, state, config).await
-    }
-
-    /// Transaction-aware variant of [`Self::handle_sharded_copy_msg`] that streams
-    /// split `COPY` rows directly on the client's open transaction connections.
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)]
     pub(super) async fn handle_sharded_copy_msg_in_tx(
         client: &mut ClientStream,
         conns: &mut ConnMap,
