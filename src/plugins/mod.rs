@@ -1087,19 +1087,21 @@ impl PluginManager {
         let Some(plugins) = self.hook_plugins(HookType::Rewrite) else {
             return PreQueryResult::Continue;
         };
-        let mut current = ctx.clone();
+        let mut current: Option<QueryContext> = None;
         let mut rewritten: Option<String> = None;
         for plugin in plugins.iter() {
             let name = plugin.metadata.name.as_str();
             let start = std::time::Instant::now();
-            match self.runtime.call_rewrite(plugin, &current) {
+            let active_ctx = current.as_ref().unwrap_or(ctx);
+            match self.runtime.call_rewrite(plugin, active_ctx) {
                 Ok(result) => {
                     self.metrics
                         .record_hook_call(name, HookType::Rewrite, start.elapsed(), true);
                     match result {
                         PreQueryResult::Continue => continue,
                         PreQueryResult::Rewrite(sql) => {
-                            current.query = sql.clone();
+                            let next = current.get_or_insert_with(|| ctx.clone());
+                            next.query = sql.clone();
                             rewritten = Some(sql);
                         }
                         other => return other,
