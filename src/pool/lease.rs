@@ -3,6 +3,7 @@
 //! Tracks connection state and determines when to release connections based on pooling mode.
 
 use super::mode::{PoolingMode, TransactionEvent};
+use super::owner::{ConnectionOwnerState, PoolOwnerKey};
 use crate::connection_pool::PooledConnection;
 use std::time::Instant;
 use uuid::Uuid;
@@ -23,6 +24,8 @@ pub struct ConnectionLease {
     client_id: ClientId,
     /// Current transaction nesting level (for savepoints)
     transaction_depth: u32,
+    /// Row 14 owner-change reset tracking state.
+    owner_state: ConnectionOwnerState,
 }
 
 /// Client identifier for tracking leases
@@ -66,7 +69,40 @@ impl ConnectionLease {
             statements_executed: 0,
             client_id,
             transaction_depth: 0,
+            owner_state: ConnectionOwnerState::new(),
         }
+    }
+
+    /// Return whether `owner` differs from the last owner recorded on this
+    /// lease (fail-closed when untracked).
+    pub fn owner_changed(&self, owner: &PoolOwnerKey) -> bool {
+        self.owner_state.owner_changed(owner)
+    }
+
+    /// Return whether this lease holds un-reset state that must be reset for
+    /// `owner`.
+    pub fn needs_reset_for(&self, owner: &PoolOwnerKey) -> bool {
+        self.owner_state.needs_reset_for(owner)
+    }
+
+    /// Record `owner` as the current owner of this lease.
+    pub fn mark_owner(&mut self, owner: PoolOwnerKey) {
+        self.owner_state.mark_owner(owner);
+    }
+
+    /// Mark that the current owner modified session state on this lease.
+    pub fn mark_dirty(&mut self) {
+        self.owner_state.mark_dirty();
+    }
+
+    /// Clear pending owner-change reset state after a successful reset.
+    pub fn mark_reset_complete(&mut self, owner: Option<PoolOwnerKey>) {
+        self.owner_state.mark_reset_complete(owner);
+    }
+
+    /// Inspect the underlying Row 14 [`ConnectionOwnerState`].
+    pub fn owner_state(&self) -> &ConnectionOwnerState {
+        &self.owner_state
     }
 
     /// Get the underlying connection (immutable)

@@ -48,6 +48,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
+use super::deferred::{DeferredPoolStats, DeferredSessionGuard, DeferredSessionTracker};
+use super::handoff::{
+    DeliveryContext, DeliveryResult, HandoffCoordinator, HandoffStats, HandoffTicket, ReleasePlan,
+};
+use super::owner::{ConnectionOwnerState, PoolOwnerKey};
+
 /// Build the pool key for a `(node, user, database)` triple. NUL-delimited so
 /// the three components can never collide across boundaries.
 pub fn pool_key(node: &str, user: &str, database: &str) -> String {
@@ -203,9 +209,70 @@ impl PooledBackendConn {
     }
 }
 
+/// Checked-out pooled backend connection paired with its Row 14
+/// [`ConnectionOwnerState`].
+pub struct OwnedBackendLease {
+    /// The checked-out backend connection.
+    pub conn: PooledBackendConn,
+    /// Last-owner / pending-reset tracking state for Row 14.
+    pub owner_state: ConnectionOwnerState,
+}
+
+impl OwnedBackendLease {
+    /// Fail-closed check whether `owner` differs from the connection's last
+    /// recorded owner.
+    pub fn owner_changed(&self, owner: &PoolOwnerKey) -> bool {
+        self.owner_state.owner_changed(owner)
+    }
+
+    /// Whether the connection carries un-reset state from a different owner.
+    pub fn needs_reset_for(&self, owner: &PoolOwnerKey) -> bool {
+        self.owner_state.needs_reset_for(owner)
+    }
+
+    /// Record `owner` as the current owner of this connection.
+    pub fn mark_owner(&mut self, owner: PoolOwnerKey) {
+        self.owner_state.mark_owner(owner);
+    }
+
+    /// Mark that the current owner modified session state on this connection.
+    pub fn mark_dirty(&mut self) {
+        self.owner_state.mark_dirty();
+    }
+
+    /// Clear pending owner-change reset state after a reset completes.
+    pub fn mark_reset_complete(&mut self, owner: Option<PoolOwnerKey>) {
+        self.owner_state.mark_reset_complete(owner);
+    }
+}
+
+/// Outcome of [`BackendIdlePool::deliver_or_park`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryOutcome {
+    /// Delivered live directly to a compatible waiting session (0 dials).
+    HandedOff,
+    /// Closed socket and yielded its slot to an incompatible/direct waiter.
+    YieldedSlot,
+    /// Parked cleanly in the idle pool.
+    Parked,
+    /// Shed because the per-key or global idle cap was reached.
+    DroppedOverCapacity,
+}
+
+/// Internal checkout criteria passed to [`BackendIdlePool::checkout_parked`]
+/// and [`BackendIdlePool::checkout_sharded`].
+#[derive(Clone, Copy)]
+struct CheckoutFilter<'a> {
+    wanted_guc_digest: Option<[u8; 32]>,
+    wanted_owner: Option<&'a PoolOwnerKey>,
+    plain_only: bool,
+    count_reuse: bool,
+}
+
 /// One parked connection.
 struct Parked {
     conn: PooledBackendConn,
+    owner_state: ConnectionOwnerState,
     parked_at: Instant,
 }
 
@@ -310,6 +377,10 @@ pub struct BackendIdlePool {
     /// holds every parked connection instead of `idle`
     /// ([`Self::shard_by_worker`]). Never set in the default mode.
     worker_shards: std::sync::OnceLock<Box<super::local_pool::WorkerShards>>,
+    /// Row 15: per-node fair cross-identity direct connection handoff queue.
+    handoff: Arc<HandoffCoordinator>,
+    /// Row 18: lightweight logical session admission & startup parameter cache.
+    deferred: Arc<DeferredSessionTracker>,
 }
 
 impl BackendIdlePool {
@@ -339,6 +410,8 @@ impl BackendIdlePool {
             handed_over: AtomicU64::new(0),
             no_credential_warned: std::sync::atomic::AtomicBool::new(false),
             worker_shards: std::sync::OnceLock::new(),
+            handoff: Arc::new(HandoffCoordinator::new()),
+            deferred: Arc::new(DeferredSessionTracker::new()),
         }
     }
 
@@ -391,7 +464,18 @@ impl BackendIdlePool {
 
     /// Take the newest parked plain-TCP connection of `key` usable under `opts`.
     pub fn checkout_conn_with(&self, key: &str, opts: LeaseOptions) -> Option<PooledConn> {
-        self.checkout_parked(key, opts, None, true)?.into_plain()
+        self.checkout_parked(
+            key,
+            opts,
+            CheckoutFilter {
+                wanted_guc_digest: None,
+                wanted_owner: None,
+                plain_only: true,
+                count_reuse: true,
+            },
+        )?
+        .conn
+        .into_plain()
     }
 
     /// Like [`Self::checkout_conn_with`], preferring the newest parked
@@ -402,8 +486,18 @@ impl BackendIdlePool {
         opts: LeaseOptions,
         wanted_guc_digest: [u8; 32],
     ) -> Option<PooledConn> {
-        self.checkout_parked(key, opts, Some(wanted_guc_digest), true)?
-            .into_plain()
+        self.checkout_parked(
+            key,
+            opts,
+            CheckoutFilter {
+                wanted_guc_digest: Some(wanted_guc_digest),
+                wanted_owner: None,
+                plain_only: true,
+                count_reuse: true,
+            },
+        )?
+        .conn
+        .into_plain()
     }
 
     /// TLS-capable and v3.2-capable counterpart to [`Self::checkout_conn_with`].
@@ -412,7 +506,17 @@ impl BackendIdlePool {
         key: &str,
         opts: LeaseOptions,
     ) -> Option<PooledBackendConn> {
-        self.checkout_parked(key, opts, None, false)
+        self.checkout_parked(
+            key,
+            opts,
+            CheckoutFilter {
+                wanted_guc_digest: None,
+                wanted_owner: None,
+                plain_only: false,
+                count_reuse: true,
+            },
+        )
+        .map(|lease| lease.conn)
     }
 
     /// TLS-capable and v3.2-capable counterpart to [`Self::checkout_conn_matching`].
@@ -422,7 +526,40 @@ impl BackendIdlePool {
         opts: LeaseOptions,
         wanted_guc_digest: [u8; 32],
     ) -> Option<PooledBackendConn> {
-        self.checkout_parked(key, opts, Some(wanted_guc_digest), false)
+        self.checkout_parked(
+            key,
+            opts,
+            CheckoutFilter {
+                wanted_guc_digest: Some(wanted_guc_digest),
+                wanted_owner: None,
+                plain_only: false,
+                count_reuse: true,
+            },
+        )
+        .map(|lease| lease.conn)
+    }
+
+    /// Row 14 owner-aware checkout: prefers a parked connection of `key` whose
+    /// last owner matches `owner` (enabling zero-RTT same-owner reuse), then
+    /// `wanted_guc_digest`, then the newest usable parked connection, returning
+    /// both the connection and its [`ConnectionOwnerState`].
+    pub fn checkout_backend_for_owner(
+        &self,
+        key: &str,
+        opts: LeaseOptions,
+        wanted_guc_digest: Option<[u8; 32]>,
+        owner: &PoolOwnerKey,
+    ) -> Option<OwnedBackendLease> {
+        self.checkout_parked(
+            key,
+            opts,
+            CheckoutFilter {
+                wanted_guc_digest,
+                wanted_owner: Some(owner),
+                plain_only: false,
+                count_reuse: true,
+            },
+        )
     }
 
     /// Park connections in one shard per worker from now on
@@ -441,13 +578,19 @@ impl BackendIdlePool {
         shards: &super::local_pool::WorkerShards,
         key: &str,
         opts: LeaseOptions,
-        wanted_guc_digest: Option<[u8; 32]>,
-        plain_only: bool,
-    ) -> Option<PooledBackendConn> {
+        filter: CheckoutFilter<'_>,
+    ) -> Option<OwnedBackendLease> {
         let worker = crate::runtime::worker_id();
-        while let Some(parked) = shards.take(worker, key, wanted_guc_digest, plain_only) {
+        while let Some(parked) = shards.take(
+            worker,
+            key,
+            filter.wanted_guc_digest,
+            filter.wanted_owner,
+            filter.plain_only,
+        ) {
             self.total_idle.fetch_sub(1, Ordering::Relaxed);
             let mut conn = parked.conn;
+            let owner_state = parked.owner_state;
             if conn.expired(opts.max_lifetime) {
                 self.lifetime_expired.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -458,15 +601,20 @@ impl BackendIdlePool {
             let leased = if !alive {
                 None
             } else if parked.home == worker {
-                Some(conn)
+                Some(OwnedBackendLease { conn, owner_state })
             } else {
                 match conn.stream.into_current_runtime(opts.probe) {
-                    Ok(stream) => Some(PooledBackendConn { stream, ..conn }),
+                    Ok(stream) => Some(OwnedBackendLease {
+                        conn: PooledBackendConn { stream, ..conn },
+                        owner_state,
+                    }),
                     Err(_) => None,
                 }
             };
             if leased.is_some() {
-                self.reuses.fetch_add(1, Ordering::Relaxed);
+                if filter.count_reuse {
+                    self.reuses.fetch_add(1, Ordering::Relaxed);
+                }
                 return leased;
             }
             self.stale_evicted.fetch_add(1, Ordering::Relaxed);
@@ -478,13 +626,46 @@ impl BackendIdlePool {
         &self,
         key: &str,
         opts: LeaseOptions,
-        wanted_guc_digest: Option<[u8; 32]>,
-        plain_only: bool,
-    ) -> Option<PooledBackendConn> {
+        filter: CheckoutFilter<'_>,
+    ) -> Option<OwnedBackendLease> {
         if let Some(shards) = self.worker_shards.get() {
-            return self.checkout_sharded(shards, key, opts, wanted_guc_digest, plain_only);
+            return self.checkout_sharded(shards, key, opts, filter);
         }
+        let CheckoutFilter {
+            wanted_guc_digest,
+            wanted_owner,
+            plain_only,
+            count_reuse,
+        } = filter;
         let mut guard = self.idle.get_mut(key)?;
+        if let Some(owner) = wanted_owner {
+            let mut idx = guard.len();
+            while idx > 0 {
+                idx -= 1;
+                if guard[idx].owner_state.owner_changed(owner)
+                    || (plain_only && guard[idx].conn.stream.is_tls())
+                {
+                    continue;
+                }
+                let Parked {
+                    mut conn,
+                    owner_state,
+                    ..
+                } = guard.remove(idx);
+                self.total_idle.fetch_sub(1, Ordering::Relaxed);
+                if conn.expired(opts.max_lifetime) {
+                    self.lifetime_expired.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if !opts.probe || Self::probe_alive(&mut conn.stream) {
+                    if count_reuse {
+                        self.reuses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Some(OwnedBackendLease { conn, owner_state });
+                }
+                self.stale_evicted.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if let Some(wanted) = wanted_guc_digest {
             let mut idx = guard.len();
             while idx > 0 {
@@ -494,15 +675,21 @@ impl BackendIdlePool {
                 {
                     continue;
                 }
-                let Parked { mut conn, .. } = guard.remove(idx);
+                let Parked {
+                    mut conn,
+                    owner_state,
+                    ..
+                } = guard.remove(idx);
                 self.total_idle.fetch_sub(1, Ordering::Relaxed);
                 if conn.expired(opts.max_lifetime) {
                     self.lifetime_expired.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 if !opts.probe || Self::probe_alive(&mut conn.stream) {
-                    self.reuses.fetch_add(1, Ordering::Relaxed);
-                    return Some(conn);
+                    if count_reuse {
+                        self.reuses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Some(OwnedBackendLease { conn, owner_state });
                 }
                 self.stale_evicted.fetch_add(1, Ordering::Relaxed);
             }
@@ -514,29 +701,42 @@ impl BackendIdlePool {
                 if guard[idx].conn.stream.is_tls() {
                     continue;
                 }
-                let Parked { mut conn, .. } = guard.remove(idx);
+                let Parked {
+                    mut conn,
+                    owner_state,
+                    ..
+                } = guard.remove(idx);
                 self.total_idle.fetch_sub(1, Ordering::Relaxed);
                 if conn.expired(opts.max_lifetime) {
                     self.lifetime_expired.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 if !opts.probe || Self::probe_alive(&mut conn.stream) {
-                    self.reuses.fetch_add(1, Ordering::Relaxed);
-                    return Some(conn);
+                    if count_reuse {
+                        self.reuses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Some(OwnedBackendLease { conn, owner_state });
                 }
                 self.stale_evicted.fetch_add(1, Ordering::Relaxed);
             }
             return None;
         }
-        while let Some(Parked { mut conn, .. }) = guard.pop() {
+        while let Some(Parked {
+            mut conn,
+            owner_state,
+            ..
+        }) = guard.pop()
+        {
             self.total_idle.fetch_sub(1, Ordering::Relaxed);
             if conn.expired(opts.max_lifetime) {
                 self.lifetime_expired.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             if !opts.probe || Self::probe_alive(&mut conn.stream) {
-                self.reuses.fetch_add(1, Ordering::Relaxed);
-                return Some(conn);
+                if count_reuse {
+                    self.reuses.fetch_add(1, Ordering::Relaxed);
+                }
+                return Some(OwnedBackendLease { conn, owner_state });
             }
             self.stale_evicted.fetch_add(1, Ordering::Relaxed);
         }
@@ -613,15 +813,47 @@ impl BackendIdlePool {
         conn: PooledBackendConn,
         max_idle: usize,
     ) -> bool {
+        self.checkin_backend_with_owner(key, conn, max_idle, ConnectionOwnerState::new())
+    }
+
+    /// Row 14 owner-aware check-in: parks `conn` together with its
+    /// [`ConnectionOwnerState`] under `key` (subject to `max_idle` and
+    /// `max_total_idle`).
+    pub fn checkin_backend_with_owner(
+        &self,
+        key: &str,
+        conn: PooledBackendConn,
+        max_idle: usize,
+        owner_state: ConnectionOwnerState,
+    ) -> bool {
+        self.checkin_backend_inner(key, conn, max_idle, owner_state, true)
+    }
+
+    fn checkin_backend_inner(
+        &self,
+        key: &str,
+        conn: PooledBackendConn,
+        max_idle: usize,
+        owner_state: ConnectionOwnerState,
+        count_parked: bool,
+    ) -> bool {
         if self.total_idle.fetch_add(1, Ordering::Relaxed) >= self.max_total_idle {
             self.total_idle.fetch_sub(1, Ordering::Relaxed);
             self.over_capacity.fetch_add(1, Ordering::Relaxed);
             return false; // `conn` dropped here → socket closed.
         }
         if let Some(shards) = self.worker_shards.get() {
-            let parked = shards.park(crate::runtime::worker_id(), key, conn, max_idle);
+            let parked = shards.park(
+                crate::runtime::worker_id(),
+                key,
+                conn,
+                owner_state,
+                max_idle,
+            );
             if parked {
-                self.parked.fetch_add(1, Ordering::Relaxed);
+                if count_parked {
+                    self.parked.fetch_add(1, Ordering::Relaxed);
+                }
             } else {
                 self.total_idle.fetch_sub(1, Ordering::Relaxed);
                 self.over_capacity.fetch_add(1, Ordering::Relaxed);
@@ -637,10 +869,178 @@ impl BackendIdlePool {
         }
         entry.push(Parked {
             conn,
+            owner_state,
             parked_at: Instant::now(),
         });
-        self.parked.fetch_add(1, Ordering::Relaxed);
+        if count_parked {
+            self.parked.fetch_add(1, Ordering::Relaxed);
+        }
         true
+    }
+
+    // ── Row 15: Fair direct connection handoff ───────────────────────────
+
+    /// Snapshot of Row 15 direct-handoff statistics.
+    pub fn handoff_stats(&self) -> HandoffStats {
+        self.handoff.stats()
+    }
+
+    /// Total live backend connections handed directly from a releasing session
+    /// to a waiting session without closing or re-dialing.
+    pub fn direct_handoffs(&self) -> u64 {
+        self.handoff.stats().direct_handoffs
+    }
+
+    /// Tune the cross-identity fairness skip bound (compatible handoffs allowed
+    /// past a progressing incompatible FIFO head before yielding a slot).
+    pub fn set_handoff_max_skips(&self, max_skips: usize) {
+        self.handoff.set_max_skips(max_skips);
+    }
+
+    /// Tune how many compatible handoffs may bypass an incompatible FIFO head
+    /// waiter whose identity has not released any connection since it queued.
+    pub fn set_handoff_zero_progress_skips(&self, skips: usize) {
+        self.handoff.set_zero_progress_skips(skips);
+    }
+
+    /// Whether any session is queued for direct handoff on `node`.
+    pub fn has_handoff_waiters(&self, node: &str) -> bool {
+        self.handoff.has_waiters_for_node(node)
+    }
+
+    /// Liveness probe exposed for Row 15 handed-off sockets.
+    pub(crate) fn is_stream_alive(stream: &mut crate::backend::Stream) -> bool {
+        Self::probe_alive(stream)
+    }
+
+    pub(crate) fn register_handoff_waiter(
+        &self,
+        node: &str,
+        key: String,
+        tenant_suffix: Option<String>,
+        wanted_guc_digest: Option<[u8; 32]>,
+        owner_key: Option<PoolOwnerKey>,
+    ) -> HandoffTicket {
+        self.handoff
+            .register(node, key, tenant_suffix, wanted_guc_digest, owner_key)
+    }
+
+    pub(crate) fn plan_release(
+        &self,
+        node: &str,
+        key: &str,
+        has_direct_waiter: bool,
+    ) -> ReleasePlan {
+        self.handoff.plan_release(node, key, has_direct_waiter)
+    }
+
+    pub(crate) fn deliver_yielded_slot(
+        &self,
+        node: &str,
+        conn_tenant_suffix: Option<&str>,
+        node_slot: crate::node_slots::Slot,
+        tenant_slot: crate::node_slots::Slot,
+    ) -> bool {
+        self.handoff
+            .deliver_yielded_slot(node, conn_tenant_suffix, node_slot, tenant_slot)
+    }
+
+    /// Atomically hand off a live released connection to an eligible waiting
+    /// session (or yield its slot for fairness) or park it in the idle pool,
+    /// closing the Dekker race window against concurrent waiter registration.
+    pub(crate) fn deliver_or_park(
+        &self,
+        ctx: &DeliveryContext<'_>,
+        conn: PooledBackendConn,
+        owner_state: ConnectionOwnerState,
+        max_idle: usize,
+    ) -> DeliveryOutcome {
+        match self.handoff.try_deliver_conn(ctx, conn, owner_state) {
+            DeliveryResult::HandedOff => {
+                self.reuses.fetch_add(1, Ordering::Relaxed);
+                self.handed_over.fetch_add(1, Ordering::Relaxed);
+                return DeliveryOutcome::HandedOff;
+            }
+            DeliveryResult::YieldedSlot => {
+                self.handed_over.fetch_add(1, Ordering::Relaxed);
+                return DeliveryOutcome::YieldedSlot;
+            }
+            DeliveryResult::NotConsumed(conn, owner_state) => {
+                if !self.checkin_backend_with_owner(ctx.key, *conn, max_idle, *owner_state) {
+                    return DeliveryOutcome::DroppedOverCapacity;
+                }
+            }
+        }
+        // Store-load barrier paired with `HandoffCoordinator::register`: if a
+        // waiter registered concurrently right before we parked, wake it now.
+        if self.handoff.has_waiters_for_node(ctx.node) {
+            if let Some(lease) = self.checkout_parked(
+                ctx.key,
+                LeaseOptions {
+                    probe: false,
+                    max_lifetime: None,
+                },
+                CheckoutFilter {
+                    wanted_guc_digest: None,
+                    wanted_owner: None,
+                    plain_only: false,
+                    count_reuse: false,
+                },
+            ) {
+                match self
+                    .handoff
+                    .try_deliver_conn(ctx, lease.conn, lease.owner_state)
+                {
+                    DeliveryResult::HandedOff => {
+                        self.reuses.fetch_add(1, Ordering::Relaxed);
+                        self.handed_over.fetch_add(1, Ordering::Relaxed);
+                        return DeliveryOutcome::HandedOff;
+                    }
+                    DeliveryResult::YieldedSlot => {
+                        self.handed_over.fetch_add(1, Ordering::Relaxed);
+                        return DeliveryOutcome::YieldedSlot;
+                    }
+                    DeliveryResult::NotConsumed(c, o) => {
+                        let _ = self.checkin_backend_inner(ctx.key, *c, max_idle, *o, false);
+                    }
+                }
+            }
+        }
+        DeliveryOutcome::Parked
+    }
+
+    // ── Row 18: Deferred checkout & logical session admission ────────────
+
+    /// Admit a logical client session without holding an open backend socket.
+    pub fn admit_deferred_session(&self, node: impl Into<String>) -> DeferredSessionGuard {
+        self.deferred.admit(node)
+    }
+
+    /// Record that a freshly authenticated startup connection was released back
+    /// into the shared idle pool immediately after login (Row 18 Step 1).
+    pub fn note_startup_release(&self) {
+        self.deferred.note_startup_release();
+    }
+
+    /// Snapshot of Row 18 deferred-session accounting.
+    pub fn deferred_stats(&self) -> DeferredPoolStats {
+        self.deferred.stats()
+    }
+
+    /// Cache observed backend startup `ParameterStatus` pairs for `node`
+    /// (Row 18 Step 2).
+    pub fn record_startup_params(&self, node: &str, params: Vec<(String, String)>) {
+        self.deferred.record_startup_params(node, params);
+    }
+
+    /// Return cached backend startup `ParameterStatus` pairs for `node`.
+    pub fn cached_startup_params(&self, node: &str) -> Option<Arc<Vec<(String, String)>>> {
+        self.deferred.cached_startup_params(node)
+    }
+
+    /// Cheap check whether `node` already has cached startup parameters.
+    pub fn has_cached_startup_params(&self, node: &str) -> bool {
+        self.deferred.cached_startup_params(node).is_some()
     }
 
     /// Close the connections `worker` parked, as that worker exits: their

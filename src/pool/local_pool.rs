@@ -24,10 +24,12 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use super::backend_pool::PooledBackendConn;
+use super::owner::{ConnectionOwnerState, PoolOwnerKey};
 
 /// One connection parked in a shard.
 pub(crate) struct LocalParked {
     pub(crate) conn: PooledBackendConn,
+    pub(crate) owner_state: ConnectionOwnerState,
     /// The worker that parked it, whose runtime its socket is registered
     /// with; `None` when no worker did (the idle reaper opens connections
     /// ahead of use on the main runtime).
@@ -116,6 +118,7 @@ impl WorkerShards {
         worker: Option<usize>,
         key: &str,
         conn: PooledBackendConn,
+        owner_state: ConnectionOwnerState,
         max_idle: usize,
     ) -> bool {
         let shard = worker.unwrap_or_else(|| self.next.fetch_add(1, Ordering::Relaxed));
@@ -134,6 +137,7 @@ impl WorkerShards {
                 Some(stack) if stack.total.fetch_add(1, Ordering::Relaxed) < max_idle.max(1) => {
                     stack.parked.push(LocalParked {
                         conn,
+                        owner_state,
                         home: worker,
                         parked_at: Instant::now(),
                     });
@@ -152,24 +156,34 @@ impl WorkerShards {
 
     /// Take a parked connection of `key`: `worker`'s own first, then any
     /// other worker's. The caller checks that it is alive, outside the
-    /// shard's lock. With a `wanted` settings digest every shard is asked for
-    /// a connection that has it before any other is taken: moving a socket
-    /// costs far less than the round trips that change its settings.
+    /// shard's lock. With `wanted_owner` (Row 14) a same-owner connection is
+    /// preferred first; with `wanted` GUC digest every shard is asked for a
+    /// connection that has it before any other is taken: moving a socket costs
+    /// far less than the round trips that change its settings.
     pub(crate) fn take(
         &self,
         worker: Option<usize>,
         key: &str,
         wanted: Option<[u8; 32]>,
+        wanted_owner: Option<&PoolOwnerKey>,
         plain_only: bool,
     ) -> Option<LocalParked> {
         let own = worker.unwrap_or(0) % self.shards.len();
         let usable = |p: &LocalParked| !(plain_only && p.conn.stream.is_tls());
         (0..LOOKS).find_map(|_| {
-            let matching = wanted.and_then(|digest| {
-                let has_it = |p: &LocalParked| p.conn.settings.guc_digest == digest;
-                self.look(own, key, |p| usable(p) && has_it(p))
+            let owner_hit = wanted_owner.and_then(|owner| {
+                self.look(own, key, |p| {
+                    usable(p) && !p.owner_state.owner_changed(owner)
+                })
             });
-            matching.or_else(|| self.look(own, key, usable))
+            owner_hit
+                .or_else(|| {
+                    wanted.and_then(|digest| {
+                        let has_it = |p: &LocalParked| p.conn.settings.guc_digest == digest;
+                        self.look(own, key, |p| usable(p) && has_it(p))
+                    })
+                })
+                .or_else(|| self.look(own, key, usable))
         })
     }
 

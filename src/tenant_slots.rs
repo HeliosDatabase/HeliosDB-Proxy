@@ -277,18 +277,20 @@ impl TenantPool {
         // meanwhile either sees a waiter and closes it, or parks it before
         // `free_idle` looks.
         let announced = Waiting::new(&cap.waiting, None);
+        let direct = Waiting::new(&cap.direct_waiting, None);
         if free_idle() {
             if let Ok(p) = cap.sem.clone().try_acquire_owned() {
                 return Ok((Some(p), None));
             }
         }
-        match cap
+        let res = cap
             .wait_for(Some(wait), None, || {
                 drop(announced);
                 cap.sem.clone().acquire_owned()
             })
-            .await
-        {
+            .await;
+        drop(direct);
+        match res {
             Ok((p, waited)) => Ok((Some(p), Some(waited))),
             Err(_) => Err(format!(
                 "tenant {} is at its pool_max_connections ({}): {} reached",
@@ -299,11 +301,59 @@ impl TenantPool {
         }
     }
 
+    /// Whether this tenant pool enforces a `pool_max_connections` cap.
+    pub fn is_capped(&self) -> bool {
+        self.cap.is_some()
+    }
+
     /// A session of the tenant is waiting for a slot now.
     pub fn has_waiters(&self) -> bool {
         self.cap
             .as_ref()
             .is_some_and(|c| c.waiting.load(Ordering::Relaxed) > 0)
+    }
+
+    /// A session of the tenant is waiting for a *raw* slot (e.g., startup dial
+    /// or Session mode, not registered in the pool's direct-handoff queue).
+    pub fn has_direct_waiters(&self) -> bool {
+        self.cap
+            .as_ref()
+            .is_some_and(|c| c.direct_waiting.load(Ordering::Relaxed) > 0)
+    }
+
+    /// Wait on this tenant pool's semaphore as the fallback arm alongside the
+    /// pool's direct-handoff queue (Row 15). Increments `waiting` and `waits`,
+    /// but NOT `direct_waiting`.
+    #[cfg(feature = "pool-modes")]
+    pub async fn wait_for_handoff_fallback(
+        &self,
+    ) -> Option<(Option<OwnedSemaphorePermit>, Duration)> {
+        let cap = self.cap.as_ref()?;
+        let _waiting = Waiting::new(&cap.waiting, None);
+        cap.waits.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let permit = cap.sem.clone().acquire_owned().await.ok()?;
+        Some((Some(permit), started.elapsed()))
+    }
+
+    /// Record a refusal when a Row 15 handoff wait reaches
+    /// `[limits] backend_slot_wait_ms` without obtaining a connection or slot.
+    #[cfg(feature = "pool-modes")]
+    pub fn note_slot_refusal(&self) -> String {
+        let Some(cap) = self.cap.as_ref() else {
+            return format!(
+                "tenant {} is at its pool_max_connections: {} reached",
+                self.tenant,
+                crate::node_slots::REFUSAL_MARKER
+            );
+        };
+        cap.refuse();
+        format!(
+            "tenant {} is at its pool_max_connections ({}): {} reached",
+            self.tenant,
+            cap.limit(),
+            crate::node_slots::REFUSAL_MARKER
+        )
     }
 
     /// A slot without waiting and without closing a parked connection (the
@@ -455,6 +505,7 @@ struct TenantSlot {
     /// [`TenantSlot::resize`]).
     debt: Arc<SlotDebt>,
     waiting: AtomicUsize,
+    direct_waiting: AtomicUsize,
     waits: AtomicU64,
     refusals: AtomicU64,
 }
@@ -534,6 +585,7 @@ impl TenantSlot {
             sem: Arc::new(Semaphore::new(limit)),
             debt: Arc::default(),
             waiting: AtomicUsize::new(0),
+            direct_waiting: AtomicUsize::new(0),
             waits: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
         }
