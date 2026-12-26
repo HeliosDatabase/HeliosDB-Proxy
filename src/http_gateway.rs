@@ -1240,7 +1240,7 @@ impl HttpGateway {
         backend_auth: Option<&(String, String)>,
         tenant: Option<&GatewayTenant>,
         array_mode: bool,
-    ) -> std::result::Result<Vec<Value>, SqlError> {
+    ) -> std::result::Result<Vec<Value>, Box<SqlError>> {
         let node = format!("{}:{}", cfg.backend_host, cfg.backend_port);
         let (buser, bpassword) = match backend_auth {
             Some((role, pwd)) => (role.clone(), Some(pwd.clone())),
@@ -1261,17 +1261,22 @@ impl HttpGateway {
         };
         let mut client = pool.acquire(&bcfg).await.map_err(|e| {
             policy.record(&node, false, &e.to_string());
-            SqlError::new(
+            Box::new(SqlError::new(
                 400,
                 format!("backend connect: {}", e),
                 "backend connect failed",
                 None,
-            )
+            ))
         })?;
         if let Err(e) = client.simple_query_bounded(begin_sql, 0, 0).await {
             let sqlstate = client.last_error_sqlstate().map(str::to_string);
             pool.discard(client);
-            return Err(SqlError::new(400, e.to_string(), "backend error", sqlstate));
+            return Err(Box::new(SqlError::new(
+                400,
+                e.to_string(),
+                "backend error",
+                sqlstate,
+            )));
         }
         let mut results = Vec::with_capacity(items.len());
         let mut clean = true;
@@ -1282,12 +1287,12 @@ impl HttpGateway {
                 Err(denied) => {
                     let _ = client.simple_query_bounded("ROLLBACK", 0, 0).await;
                     pool.discard(client);
-                    return Err(SqlError::new(
+                    return Err(Box::new(SqlError::new(
                         400,
                         denied.to_string(),
                         "statement refused",
                         None,
-                    ));
+                    )));
                 }
             };
             let sql = filtered.as_ref();
@@ -1319,7 +1324,12 @@ impl HttpGateway {
                             cfg.max_result_rows,
                             cfg.max_result_bytes,
                         );
-                        return Err(SqlError::new(413, message, "result too large", None));
+                        return Err(Box::new(SqlError::new(
+                            413,
+                            message,
+                            "result too large",
+                            None,
+                        )));
                     }
                     if !statement_is_session_neutral(sql) {
                         clean = false;
@@ -1330,14 +1340,24 @@ impl HttpGateway {
                     let sqlstate = client.last_error_sqlstate().map(str::to_string);
                     let _ = client.simple_query_bounded("ROLLBACK", 0, 0).await;
                     pool.discard(client);
-                    return Err(SqlError::new(400, e.to_string(), "backend error", sqlstate));
+                    return Err(Box::new(SqlError::new(
+                        400,
+                        e.to_string(),
+                        "backend error",
+                        sqlstate,
+                    )));
                 }
             }
         }
         if let Err(e) = client.simple_query_bounded("COMMIT", 0, 0).await {
             let sqlstate = client.last_error_sqlstate().map(str::to_string);
             pool.discard(client);
-            return Err(SqlError::new(400, e.to_string(), "backend error", sqlstate));
+            return Err(Box::new(SqlError::new(
+                400,
+                e.to_string(),
+                "backend error",
+                sqlstate,
+            )));
         }
         policy.record(&node, true, "");
         if clean {
