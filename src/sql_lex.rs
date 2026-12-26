@@ -646,8 +646,8 @@ pub(crate) fn lex_units(sql: &str) -> Option<Vec<LexUnit>> {
 /// backend-ambiguous rest ([`Piece::Rest`]): no comment after it is yielded.
 /// The lexer reads nothing past the first piece that starts after `last`.
 /// Used by the routing hint parser, which passes the offset of the last
-/// `helios:` in the text: no comment after it holds a hint.
-#[cfg(any(feature = "routing-hints", test))]
+/// `helios:` in the text: no comment after it holds a hint, and by the
+/// unconditional sharding extractor.
 pub(crate) fn comments(sql: &str, last: usize) -> impl Iterator<Item = (usize, &str)> {
     Pieces::new(sql)
         .take_while(move |&(at, _)| at <= last)
