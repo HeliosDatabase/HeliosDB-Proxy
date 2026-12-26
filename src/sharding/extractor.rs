@@ -1828,15 +1828,15 @@ impl RoutingPlanCache {
         snap: &ShardMapSnapshot,
         session_tenant: Option<&str>,
     ) -> RoutePlan {
-        let mut chosen: Option<(
-            usize,
-            String,
-            String,
-            Option<u16>,
-            RouteReason,
-            Option<String>,
-            bool,
-        )> = None;
+        struct ChosenShard {
+            shard_idx: usize,
+            shard_id: String,
+            target_addr: String,
+            slot: Option<u16>,
+            reason: RouteReason,
+            table: Option<String>,
+        }
+        let mut chosen: Option<ChosenShard> = None;
         let mut any_write = false;
         let mut saw_ref_read = false;
 
@@ -1867,7 +1867,7 @@ impl RoutingPlanCache {
                     }
                     any_write |= is_write;
                     match &chosen {
-                        Some((prev_idx, _, _, _, _, _, _)) if *prev_idx != shard_idx => {
+                        Some(prev) if prev.shard_idx != shard_idx => {
                             return RoutePlan::Refuse {
                                 sqlstate: "0A000",
                                 message: "multi-statement query targets multiple shards; send statements separately"
@@ -1876,15 +1876,14 @@ impl RoutingPlanCache {
                             };
                         }
                         None => {
-                            chosen = Some((
+                            chosen = Some(ChosenShard {
                                 shard_idx,
                                 shard_id,
                                 target_addr,
                                 slot,
                                 reason,
                                 table,
-                                is_write,
-                            ));
+                            });
                         }
                         Some(_) => {}
                     }
@@ -1940,7 +1939,15 @@ impl RoutingPlanCache {
             }
         }
 
-        if let Some((shard_idx, shard_id, target_addr, slot, reason, table, _)) = chosen {
+        if let Some(ChosenShard {
+            shard_idx,
+            shard_id,
+            target_addr,
+            slot,
+            reason,
+            table,
+        }) = chosen
+        {
             RoutePlan::SingleShard {
                 shard_idx,
                 shard_id,
