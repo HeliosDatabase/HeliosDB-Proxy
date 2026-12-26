@@ -59,7 +59,12 @@ class = "reference"
 - **Plans**: `EXPLAIN SHARD <sql>` displays mapped slots/shards without reaching backends; `EXPLAIN (HELIOS [, FORMAT JSON]) <sql>` includes a `sharding` diagnostic section.
 - **Extended Protocol**: Decodes both text and binary `Parse`/`Bind` parameters (`int2`, `int4`, `int8`, `bool`, `float8`, `numeric`, `text`, `bytea`, `date`, `timestamp`, `uuid`, and `auto`) to route single-shard batches or execute scatter/fan-out queries.
 - **Residency & Colocation**: Enforces optional `residency_column` pinning and rejects non-colocated cross-table joins with SQLSTATE `0A000`.
-- **Shard errors (`HD001` / `HD002`)**: When a shard answers a simple-protocol statement with `HD001` (`not_shard_owner` / `handover` / `new_shard`) or `HD002` (`stale_shard_epoch`), the proxy refreshes the active `ShardMap`, invalidates query/edge caches and, outside an open transaction, runs the statement again. With the extended protocol (prepared statements) the client gets the error of a single-shard statement, and the map is not refreshed.
+- **Shard errors (`HD001` / `HD002` / `HD003`)**: When a shard answers a simple-protocol statement with `HD001` (`reason=handover|importing|exporting|not_owned|retained|map_unset|map_unconfirmed`), `HD002` (stale `shard_map_version` or `authority_epoch`), or `HD003` (reference broadcaster required), the proxy updates its monotonic map version / shard authority epoch, fences older versions, invalidates query/edge caches, and — outside an open transaction — recovers cleanly:
+  - `HD001` `handover` / `importing` / `exporting`: advances any `Preparing` handover into `Holding` and holds/retries against the active handover state machine (or bounded backoff if no proxy-side handover is registered) without falling back to the old owner.
+  - `HD001` `not_owned` / `retained`: applies redirect ownership (`new_shard` / `owner`) if present, refreshes the active `ShardMap`, and retries once on the new owner (`retained` never silently re-sends writes to the old owner if ownership did not change).
+  - `HD002`: refreshes `shard_map_version` and `authority_epoch`, fences older versions monotonically, and retries once outside a transaction.
+  - `HD003`: when `[sharding] reference_broadcast_guc = true`, retries the write once as a reference broadcast (`BEGIN; SET LOCAL hdb.reference_broadcast = 'on'; ...; COMMIT`) across all shards; otherwise returns a clear `HD003` error.
+  - Inside an open transaction, or over the extended protocol for single-shard statements, the backend error is returned to the client without hidden retries (while extended-protocol single-shard writes still honor the handover hold state machine before dispatch).
 
 ## Scatter-Gather & Write Coordination
 
@@ -88,14 +93,23 @@ The proxy gives no error in these cases unless one is named. `EXPLAIN SHARD <sql
 
 ## Live Slot Range Moves & Advisor
 
-- `POST /api/sharding/map` accepts direct map updates (one that is not valid is refused with HTTP 400) as well as live handover transitions (`{"action": "begin_handover", "shard_id": "s0", "start_slot": 0, "end_slot": 1023}` and `{"action": "complete_move", "from_shard": "s0", "to_shard": "s1", ...}`).
-- `begin_handover` holds new writes to the moving slots until `complete_move` sends them to the destination shard and flushes stale caches, for `[switchover] max_hold_ms` at most (5000 by default). After that they run on the old owner, because the map has not changed. Reads are held only with `[switchover] hold_reads = true`. Statements in an open transaction and writes to several shards (a split `INSERT` or `COPY`, a fan-out, DDL) are not held. Other slots are not affected.
+> **Preview**: `[sharding]` and live slot-range handovers remain in **preview** while multi-proxy coordination and database-specific resharding workflows mature.
+
+- **Durable Per-Range Handover State Machine**: Each migrating slot range follows a strict, monotonic lifecycle:
+  `Idle -> Preparing -> Holding -> Cutover -> Finalized | Aborted`.
+  Every transition increments a monotonic generation counter and, when a handover state file is configured (`ShardRuntime::with_handover_state_path` / `[sharding] handover_state_path`), is persisted atomically (`write` + `fsync` + `rename` + parent directory `fsync`) before taking effect in memory. Illegal skips, regressive phases, stale generations, stale `shard_map_version` / `authority_epoch` values, and overlapping active ranges are rejected fail-closed. On crash/restart, the proxy reloads persisted confirmed slot ownership and in-flight ranges so holds remain active across restarts.
+- **No Fallback on Gate Timer Expiry**: While a slot range is in `Preparing`, `Holding`, or `Cutover`, single-shard writes (simple and extended protocol) targeting slots inside that range are held. Even if `[switchover] max_hold_ms` (default `5000` ms) expires on the `SwitchoverGate`, the proxy consults the handover state machine and **continues holding** up to `write_timeout_secs`, then refuses with retryable SQLSTATE `57P03` (`the statement was not run`) rather than silently falling back to the old owner.
+- **Confirm vs. Abort Semantics**:
+  - **Confirm (`Cutover -> Finalized`)**: Requires explicit destination confirmation with a strictly newer `shard_map_version` and monotonic `authority_epoch`. Atomically persists the new ownership, updates `ShardMap`, flushes stale caches, and wakes held writes to route directly to the new owner at the confirmed map version.
+  - **Abort (`Preparing | Holding | Cutover -> Aborted`)**: Explicitly cancels an in-flight move while keeping the original owner in `ShardMap`, flushes caches, and wakes held writes to proceed on the old owner.
+- **Scope & Reads**: Reads follow `[switchover] hold_reads` (`false` by default — reads are not held unless `hold_reads = true`). Statements already inside an open transaction and multi-shard statements (split `INSERT` / `COPY`, fan-out, DDL) are not held. Slots outside the migrating range continue unblocked.
+- **Admin & CLI Control**: `POST /api/sharding/map` accepts direct map updates (invalid maps return HTTP 400) and handover actions (`begin_handover`, `complete_move`, plus explicit state-machine actions `prepare_handover`, `cutover_handover`, `confirm_handover`, `abort_handover` when wired). The CLI exposes `heliosdb-proxy shard handover {prepare,begin,cutover,confirm,abort,complete,status}`.
 - Observability endpoints:
   - `GET /api/sharding/status` — active map version, shard epochs, handover ranges, in-doubt 2PC count.
   - `GET /api/sharding/skew` — per-shard request counters, 16,384-slot distribution, max-to-median skew ratio.
   - `GET /api/sharding/advisor` — candidate shard-key and colocation recommendations.
   - `POST /api/sharding/what_if` — dry-run a candidate `[sharding]` layout over captured or supplied queries.
-  - `GET /topology` includes `"sharding"` metadata; `GET /metrics/prometheus` exports `helios_shard_*` gauges and counters (`GET /api/stats` remains unchanged for schema compatibility).
+  - `GET /topology` includes `"sharding"` metadata; `GET /metrics/prometheus` exports `helios_shard_*` gauges and counters including `helios_shard_handover_{active_ranges,generation,holds_total,finalized_total,aborts_total,timeouts_total}` (`GET /api/stats` remains unchanged for schema compatibility).
 
 ## Sharding CLI (`heliosdb-proxy shard`)
 
