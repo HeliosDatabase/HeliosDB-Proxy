@@ -580,6 +580,7 @@ impl ProxyServer {
     /// contain complete Execute/Sync frames. `write_all` and its timeout do not
     /// report a trustworthy zero-delivery guarantee (including buffered TLS).
     /// Conservatively preserve uncertainty even if the first write fails.
+    #[cfg(test)]
     pub(super) async fn tr_write_batch<W: tokio::io::AsyncWrite + Unpin>(
         stream: &mut W,
         batch: &[u8],
@@ -3308,6 +3309,7 @@ impl ProxyServer {
     }
 
     /// Bookkeeping after a simple-query response.
+    #[cfg(test)]
     pub(super) async fn tr_after_simple(
         tr: &mut TrSession,
         msg: &Message,

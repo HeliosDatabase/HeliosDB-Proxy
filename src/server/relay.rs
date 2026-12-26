@@ -3145,13 +3145,13 @@ impl ProxyServer {
         if !proven {
             backend.forget_cache_scope();
         }
-        // Row 14: when `[pool_mode] reset_on_owner_change` is enabled and this
-        // socket has a deferred owner-change reset pending, pipeline the reset
-        // `Query` frame ahead of any pipelined `Parse`/batch in a single write
-        // so an owner switch costs 1 backend RTT instead of 2-3.
+        // Row 14: when `[pool_mode] reset_on_owner_change` is enabled, compare
+        // the session's owner digest against `backend.owner_key_hash` and
+        // pipeline a single reset `Query` frame ahead of any pipelined
+        // `Parse`/batch in one write whenever the owner changed or a deferred
+        // reset is pending (1 backend RTT instead of 2-3).
         #[cfg(feature = "pool-modes")]
         let owner_reset_wire: Vec<u8> = if config.pool_mode.reset_on_owner_change
-            && backend.pending_owner_reset
             && starts_cycle
             && wait_ready
             && !settles
@@ -3159,10 +3159,24 @@ impl ProxyServer {
             && !needs_sql_reprepare
             && backend.response_buf.is_empty()
         {
-            BackendConn::build_owner_reset_wire(
-                &config.pool_mode.reset_query,
-                backend.owner_role_changed,
-            )
+            let (guc_digest, has_role) = {
+                let snap = session.guc_snapshot.lock();
+                (snap.guc_digest, snap.has_role)
+            };
+            let (user, db) = {
+                let vars = session.variables.read().await;
+                (
+                    vars.get("user").cloned().unwrap_or_default(),
+                    vars.get("database").cloned().unwrap_or_default(),
+                )
+            };
+            let tenant = session.tenant.get().map(|p| p.id());
+            let owner_digest = BackendConn::compute_owner_identity_digest(
+                &user, &db, None, tenant, guc_digest, has_role,
+            );
+            backend
+                .plan_owner_transition(owner_digest, has_role, &config.pool_mode.reset_query)
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
