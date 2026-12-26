@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use super::hash::HDB_SLOT_COUNT;
+use super::hash::{ShardHashMode, HDB_SLOT_COUNT};
 
 fn default_true() -> bool {
     true
@@ -156,6 +156,7 @@ pub struct ShardMapSnapshot {
     pub region_shards: HashMap<String, Vec<usize>>,
     pub tables: HashMap<String, TablePlacement>,
     pub handover_ranges: Vec<(String, u16, u16)>,
+    pub hash_mode: ShardHashMode,
 }
 
 impl ShardMapSnapshot {
@@ -165,6 +166,24 @@ impl ShardMapSnapshot {
         shards: Vec<ShardGroupState>,
         tables: HashMap<String, TablePlacement>,
         handover_ranges: Vec<(String, u16, u16)>,
+    ) -> Self {
+        Self::compile_with_hash_mode(
+            version,
+            cluster_id,
+            shards,
+            tables,
+            handover_ranges,
+            ShardHashMode::LegacyV1,
+        )
+    }
+
+    pub fn compile_with_hash_mode(
+        version: u64,
+        cluster_id: Option<String>,
+        shards: Vec<ShardGroupState>,
+        tables: HashMap<String, TablePlacement>,
+        handover_ranges: Vec<(String, u16, u16)>,
+        hash_mode: ShardHashMode,
     ) -> Self {
         let mut by_id = HashMap::with_capacity(shards.len());
         let mut addr_to_shard = HashMap::with_capacity(shards.len() * 2);
@@ -218,6 +237,7 @@ impl ShardMapSnapshot {
             region_shards,
             tables,
             handover_ranges,
+            hash_mode,
         }
     }
 
@@ -268,8 +288,14 @@ impl ShardMapSnapshot {
     }
 
     /// Lookup table placement policy (`None` if unconfigured table).
+    /// Avoids allocating when `raw_name` is already normalized lowercase unquoted.
+    #[inline]
     pub fn table(&self, raw_name: &str) -> Option<&TablePlacement> {
-        self.tables.get(&normalize_ident(raw_name))
+        let trimmed = raw_name.trim();
+        if !trimmed.contains(['.', '"']) && !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.tables.get(trimmed);
+        }
+        self.tables.get(&normalize_ident(trimmed))
     }
 
     /// True if all sharded tables share identical colocation or only 1 table / reference tables participate.
@@ -424,6 +450,30 @@ impl ShardMap {
         self.current.load().version
     }
 
+    /// Active shard key canonicalization mode on the current snapshot.
+    #[inline]
+    pub fn hash_mode(&self) -> ShardHashMode {
+        self.current.load().hash_mode
+    }
+
+    /// Atomically switch the shard key canonicalization mode (`LegacyV1` or `StrictV2`).
+    pub fn set_hash_mode(&self, mode: ShardHashMode) {
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load();
+        if snap.hash_mode == mode {
+            return;
+        }
+        let next = ShardMapSnapshot::compile_with_hash_mode(
+            snap.version,
+            snap.cluster_id.clone(),
+            snap.shards.clone(),
+            snap.tables.clone(),
+            snap.handover_ranges.clone(),
+            mode,
+        );
+        self.current.store(Arc::new(next));
+    }
+
     /// Whether `node_addr` is currently writable according to observed `hdb_writable`
     /// (`true` when never observed as `off`/`false`).
     pub fn is_node_writable(&self, node_addr: &str) -> bool {
@@ -554,12 +604,13 @@ impl ShardMap {
         if snap.version >= min_version {
             return snap.version;
         }
-        let next = ShardMapSnapshot::compile(
+        let next = ShardMapSnapshot::compile_with_hash_mode(
             min_version,
             snap.cluster_id.clone(),
             snap.shards.clone(),
             snap.tables.clone(),
             snap.handover_ranges.clone(),
+            snap.hash_mode,
         );
         self.current.store(Arc::new(next));
         min_version
@@ -576,12 +627,13 @@ impl ShardMap {
         }
         let mut shards = snap.shards.clone();
         shards[idx].authority_epoch = epoch;
-        let next = ShardMapSnapshot::compile(
+        let next = ShardMapSnapshot::compile_with_hash_mode(
             snap.version,
             snap.cluster_id.clone(),
             shards,
             snap.tables.clone(),
             snap.handover_ranges.clone(),
+            snap.hash_mode,
         );
         self.current.store(Arc::new(next));
     }
@@ -600,12 +652,13 @@ impl ShardMap {
         }
         let mut shards = snap.shards.clone();
         shards[idx].writable = writable;
-        let next = ShardMapSnapshot::compile(
+        let next = ShardMapSnapshot::compile_with_hash_mode(
             snap.version,
             snap.cluster_id.clone(),
             shards,
             snap.tables.clone(),
             snap.handover_ranges.clone(),
+            snap.hash_mode,
         );
         self.current.store(Arc::new(next));
     }
@@ -648,12 +701,13 @@ impl ShardMap {
         shards[idx].supports_2pc = next_supports_2pc;
         shards[idx].capabilities = next_caps;
         shards[idx].server_version = next_sv;
-        let next = ShardMapSnapshot::compile(
+        let next = ShardMapSnapshot::compile_with_hash_mode(
             snap.version,
             snap.cluster_id.clone(),
             shards,
             snap.tables.clone(),
             snap.handover_ranges.clone(),
+            snap.hash_mode,
         );
         self.current.store(Arc::new(next));
     }
@@ -708,12 +762,13 @@ impl ShardMap {
             }
             None => snap.tables.clone(),
         };
-        let next = ShardMapSnapshot::compile(
+        let next = ShardMapSnapshot::compile_with_hash_mode(
             version,
             snap.cluster_id.clone(),
             shards,
             tables,
             handover_ranges,
+            snap.hash_mode,
         );
         self.current.store(Arc::new(next));
         version
@@ -742,12 +797,13 @@ impl ShardMap {
         if let Some(entry) = tables.get_mut(&norm_tbl) {
             entry.columns = cleaned;
         }
-        let next = ShardMapSnapshot::compile(
+        let next = ShardMapSnapshot::compile_with_hash_mode(
             snap.version + 1,
             snap.cluster_id.clone(),
             snap.shards.clone(),
             tables,
             snap.handover_ranges.clone(),
+            snap.hash_mode,
         );
         self.current.store(Arc::new(next));
     }
@@ -767,12 +823,13 @@ impl ShardMap {
         if let Some(entry) = tables.get_mut(&norm_tbl) {
             entry.columns.clear();
         }
-        let next = ShardMapSnapshot::compile(
+        let next = ShardMapSnapshot::compile_with_hash_mode(
             snap.version + 1,
             snap.cluster_id.clone(),
             snap.shards.clone(),
             tables,
             snap.handover_ranges.clone(),
+            snap.hash_mode,
         );
         self.current.store(Arc::new(next));
     }
@@ -835,12 +892,13 @@ impl ShardMap {
             .cloned()
             .collect();
         let version = snap.version + 1;
-        let next = ShardMapSnapshot::compile(
+        let next = ShardMapSnapshot::compile_with_hash_mode(
             version,
             snap.cluster_id.clone(),
             shards,
             snap.tables.clone(),
             handover,
+            snap.hash_mode,
         );
         self.current.store(Arc::new(next));
         Ok(version)

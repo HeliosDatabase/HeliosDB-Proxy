@@ -14,14 +14,15 @@ pub mod write_coord;
 
 pub use advisor::ShardAdvisor;
 pub use extractor::{BindValue, RoutePlan, RouteReason, RoutingPlanCache};
-pub use hash::{hdb_slot_v1, pg_hash_slot, KeyDatum};
+pub use hash::{hdb_slot_v1, pg_hash_slot, KeyDatum, ShardHashMode};
 pub use map::{
     parse_hd001_redirect, parse_shard_error_fields, ShardBackendError, ShardMap, ShardMapSnapshot,
 };
 pub use merge::{execute_scatter_gather, merge_shard_results, MergedQueryResult, ScatterPlan};
 pub use write_coord::{
-    build_per_shard_inserts, execute_copy_split, split_copy_rows_by_shard, CopySplitTarget,
-    RangeMoveFollower, ShardCopyRows, ShardingSqlError, TwoPhaseCoordinator, TwoPhaseFaultPoint,
+    build_per_shard_inserts, execute_copy_split, split_copy_rows_by_shard,
+    split_copy_rows_by_shard_with_mode, CopySplitTarget, RangeMoveFollower, ShardCopyRows,
+    ShardingSqlError, TwoPhaseCoordinator, TwoPhaseFaultPoint,
 };
 
 use crate::backend::{BackendConfig, TlsMode};
@@ -74,6 +75,23 @@ impl ShardRuntime {
             invalidate_cb: Mutex::new(None),
             logged_nano_1pc_negotiation: AtomicBool::new(false),
         })
+    }
+
+    /// Builder selecting the shard key canonicalization mode (`LegacyV1` default in 3.6.0;
+    /// opt-in `StrictV2` via `[sharding] hash_mode = "strict_v2"`).
+    pub fn with_hash_mode(self, mode: ShardHashMode) -> Self {
+        self.map.set_hash_mode(mode);
+        self
+    }
+
+    /// Update the active shard key canonicalization mode on the live shard map snapshot.
+    pub fn set_hash_mode(&self, mode: ShardHashMode) {
+        self.map.set_hash_mode(mode);
+    }
+
+    /// Active shard key canonicalization mode.
+    pub fn hash_mode(&self) -> ShardHashMode {
+        self.map.hash_mode()
     }
 
     fn note_nano_1pc_negotiation(&self) {
