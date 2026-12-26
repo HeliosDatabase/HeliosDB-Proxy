@@ -1318,6 +1318,9 @@ impl QueryCache {
                 start_opt = Some(start);
                 if let Some(conn_id) = context.connection_id {
                     let l1 = self.get_l1_cache(conn_id);
+                    if l1_key.is_none() {
+                        l1.sync_simple_namespace(*namespace);
+                    }
                     let hit = match l1.get(l1_text) {
                         Some(result) if self.is_current(&result) => {
                             (result.tables.len() <= self.max_dependency_tables).then_some(result)
@@ -1424,6 +1427,9 @@ impl QueryCache {
         if !fast_checked_l1 && self.config.l1.enabled && hints.allows_l1() {
             if let Some(conn_id) = context.connection_id {
                 let l1 = self.get_l1_cache(conn_id);
+                if l1_key.is_none() {
+                    l1.sync_simple_namespace(*namespace);
+                }
                 let hit = match l1.get(l1_text) {
                     Some(result) if self.is_current(&result) => {
                         young_enough(&result).then_some(result)
@@ -1973,16 +1979,18 @@ impl QueryCache {
             generation,
         };
 
+        let ns = *prep.namespace();
         // Store in L1 (exact match, or extended-protocol `l1_key`), raw
         let l1_key = prep.extra().and_then(|ex| ex.l1_key.as_deref());
         if self.config.l1.enabled && hints.allows_l1() {
             if let Some(conn_id) = context.connection_id {
                 let l1 = self.get_l1_cache(conn_id);
+                if l1_key.is_none() {
+                    l1.sync_simple_namespace(ns);
+                }
                 self.l1_store(&l1, l1_key.unwrap_or(query), result.clone());
             }
         }
-
-        let ns = *prep.namespace();
 
         // Store in L2 (normalized), in the form made above
         if let (Some(l2), Some(payload)) = (&self.l2_cache, l2_payload) {

@@ -126,9 +126,7 @@ fn build_batch_begin_sql(
             }
             "serializable" => " ISOLATION LEVEL SERIALIZABLE",
             other => {
-                return Err(format!(
-                    "invalid Neon-Batch-Isolation-Level '{other}'"
-                ));
+                return Err(format!("invalid Neon-Batch-Isolation-Level '{other}'"));
             }
         };
         sql.push_str(clause);
@@ -1375,8 +1373,8 @@ impl HttpGateway {
             #[cfg(feature = "oads")]
             oads_tables,
         } = request;
-        let bypass_cache_for_consistency = min_lsn.is_some()
-            || read_consistency == Some(ReadConsistency::Strong);
+        let bypass_cache_for_consistency =
+            min_lsn.is_some() || read_consistency == Some(ReadConsistency::Strong);
         #[cfg(not(feature = "query-cache"))]
         let _ = bypass_cache_for_consistency;
         let rewritten = policy.rewrite(sql);
@@ -2896,7 +2894,13 @@ mod tests {
             ..HttpGatewayConfig::default()
         };
         let err_pool: SharedBackendPool = Arc::new(crate::gateway_pool::BackendClientPool::new(0));
-        let resp = exchange(err_cfg, err_pool, Arc::default(), &post_sql("", "SELECT * FROM nope")).await;
+        let resp = exchange(
+            err_cfg,
+            err_pool,
+            Arc::default(),
+            &post_sql("", "SELECT * FROM nope"),
+        )
+        .await;
         assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
         assert!(resp.contains("\"code\":\"42P01\""), "{resp}");
         assert!(resp.contains("\"severity\":\"ERROR\""), "{resp}");

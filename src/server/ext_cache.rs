@@ -966,7 +966,10 @@ mod tests {
         let refused = ProxyServer::write_backendless_hit(&mut sink2, &unnamed_plan, payload)
             .await
             .unwrap();
-        assert_eq!(refused, None, "unnamed batch must not bypass backend slot sync");
+        assert_eq!(
+            refused, None,
+            "unnamed batch must not bypass backend slot sync"
+        );
         assert!(sink2.is_empty());
     }
 }

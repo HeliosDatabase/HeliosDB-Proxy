@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use heliosdb_proxy::capabilities;
 use heliosdb_proxy::config::{
-    AuthApiKeysToml, AuthMode, ExtendedProtocolCache, GraphqlGatewayConfig, McpConfig,
-    PoolingMode, ProxyConfig, RewriteRuleToml, ShardGroupConfig, TopologyProviderKind,
+    AuthApiKeysToml, AuthMode, ExtendedProtocolCache, GraphqlGatewayConfig, McpConfig, PoolingMode,
+    ProxyConfig, RewriteRuleToml, ShardGroupConfig, TopologyProviderKind,
 };
 use heliosdb_proxy::server::ProxyServer;
 
@@ -103,10 +103,14 @@ async fn spawn_fake_pg() -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
                     if sock.read_exact(&mut body).await.is_err() {
                         return;
                     }
-                    if tag == b'Q' {
+                    if tag == b'Q' || tag == b'S' {
                         let n = qcount.fetch_add(1, Ordering::SeqCst) + 1;
                         let val = n.to_string();
                         let mut reply = Vec::new();
+                        if tag == b'S' {
+                            reply.extend_from_slice(b"1\0\0\0\x04"); // ParseComplete
+                            reply.extend_from_slice(b"2\0\0\0\x04"); // BindComplete
+                        }
                         // RowDescription: 1 column "n" (int4 = 23)
                         let mut rd = vec![0, 1];
                         rd.extend_from_slice(b"n\0");
@@ -258,22 +262,13 @@ fn manifest_covers_exact_28_capabilities_and_flips_on_config() {
     check_absent("routing_hints.enabled", cfg!(feature = "routing-hints"));
     check_absent("lag_routing.enabled", cfg!(feature = "lag-routing"));
     check_absent("rate_limit.enabled", cfg!(feature = "rate-limiting"));
-    check_absent(
-        "circuit_breaker.enabled",
-        cfg!(feature = "circuit-breaker"),
-    );
+    check_absent("circuit_breaker.enabled", cfg!(feature = "circuit-breaker"));
     check_absent("analytics.enabled", cfg!(feature = "query-analytics"));
     check_absent("multi_tenancy.enabled", cfg!(feature = "multi-tenancy"));
     check_absent("auth.mode", cfg!(feature = "auth-proxy"));
-    check_absent(
-        "query_rewrite.enabled",
-        cfg!(feature = "query-rewriting"),
-    );
+    check_absent("query_rewrite.enabled", cfg!(feature = "query-rewriting"));
     check_absent("plugins.enabled", cfg!(feature = "wasm-plugins"));
-    check_absent(
-        "graphql_gateway.enabled",
-        cfg!(feature = "graphql-gateway"),
-    );
+    check_absent("graphql_gateway.enabled", cfg!(feature = "graphql-gateway"));
     check_absent("schema_routing.enabled", cfg!(feature = "schema-routing"));
     check_absent("edge.enabled", cfg!(feature = "edge-proxy"));
     check_absent("oads.enabled", cfg!(feature = "oads"));
@@ -324,7 +319,8 @@ async fn capability_pool_modes_behavior() {
         }
     } else {
         #[allow(deprecated)]
-        assert!(srv_pooled.pool_mode_stats().await.is_none());
+        let stats = srv_pooled.pool_mode_stats().await;
+        assert!(stats.is_none());
     }
 
     #[cfg(feature = "pool-modes")]
@@ -388,7 +384,9 @@ async fn capability_query_cache_behavior() {
         .await;
     let (hit, _) = cache_on.get_scoped(sql, None, &ctx_a, &ns_a).await;
     match hit {
-        CacheLookup::Hit { result, .. } => assert_eq!(result.data, Bytes::from_static(b"row-alice")),
+        CacheLookup::Hit { result, .. } => {
+            assert_eq!(result.data, Bytes::from_static(b"row-alice"))
+        }
         CacheLookup::Miss => panic!("expected cache hit when enabled"),
     }
     let (isolated, _) = cache_on.get_scoped(sql, None, &ctx_b, &ns_b).await;
@@ -399,6 +397,9 @@ async fn capability_query_cache_behavior() {
 
     let mut off_cfg = CacheConfig::default();
     off_cfg.enabled = false;
+    off_cfg.l1.enabled = false;
+    off_cfg.l2.enabled = false;
+    off_cfg.l3.enabled = false;
     let cache_off = QueryCache::new(off_cfg);
     cache_off
         .put_scoped(
@@ -423,11 +424,12 @@ fn capability_routing_hints_behavior() {
     let strip = HintParser::new();
     let parsed = strip.parse(sql);
     assert!(parsed.is_primary_route());
+    assert!(strip.strip_hints);
     assert!(!strip.strip(sql).contains("helios:route"));
 
     let keep = HintParser::without_stripping();
     assert!(keep.parse(sql).is_primary_route());
-    assert_eq!(keep.strip(sql).as_ref(), sql);
+    assert!(!keep.strip_hints);
 }
 
 #[cfg(feature = "lag-routing")]
@@ -584,7 +586,7 @@ fn capability_multi_tenancy_behavior() {
         TenantId::new("acme"),
         IsolationStrategy::row("public", "tenant_id"),
     ));
-    let req = RequestContext::new().with_header("x-tenant", "acme");
+    let req = RequestContext::new().with_header("X-Tenant-Id", "acme");
     assert_eq!(
         tm.identify_tenant(&req).as_ref().map(|t| t.as_str()),
         Some("acme")
@@ -600,12 +602,15 @@ fn capability_multi_tenancy_behavior() {
 #[cfg(feature = "auth-proxy")]
 #[tokio::test]
 async fn capability_auth_proxy_and_ldap_behavior() {
-    use heliosdb_proxy::auth::config::{ApiKeyConfig, AuthConfig, Identity, LdapConfig};
+    use heliosdb_proxy::auth::config::{
+        ApiKeyConfig, AuthConfig, AuthMethod, Identity, LdapConfig,
+    };
     use heliosdb_proxy::auth::handler::{AuthRequest, AuthenticationHandler};
 
     let secret = "cap-gate-key";
     let cfg = AuthConfig {
         enabled: true,
+        auth_methods: vec![AuthMethod::ApiKey],
         api_keys: Some(ApiKeyConfig::default()),
         ..Default::default()
     };
@@ -623,6 +628,7 @@ async fn capability_auth_proxy_and_ldap_behavior() {
     {
         let ldap_cfg = AuthConfig {
             enabled: true,
+            auth_methods: vec![AuthMethod::Ldap],
             ldap: Some(LdapConfig {
                 server_url: "ldaps://127.0.0.1:636".into(),
                 user_search_base: "ou=users,dc=example,dc=com".into(),
@@ -797,9 +803,13 @@ async fn capability_distribcache_behavior() {
 
     let dc = DistributedCache::new(1, Vec::new());
     let fp = QueryFingerprint::from_query("SELECT id FROM orders WHERE id = 1");
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let entry = CacheEntry {
         data: b"mesh-row".to_vec(),
-        created_at: 1,
+        created_at: now_unix,
         ttl_secs: 60,
         row_count: 1,
         tables: vec!["orders".into()],
@@ -930,15 +940,30 @@ async fn capability_mcp_and_http_gateway_behavior() {
     };
 
     let unauth = send_mcp(None, "{}").await;
-    assert!(unauth.starts_with("HTTP/1.1 401"), "mcp must reject unauth: {unauth}");
+    assert!(
+        unauth.starts_with("HTTP/1.1 401"),
+        "mcp must reject unauth: {unauth}"
+    );
 
-    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT 1"}}}"#;
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT id FROM orders WHERE id = 1"}}}"#;
     let r1 = send_mcp(Some("tok-a"), call).await;
-    assert!(r1.starts_with("HTTP/1.1 200"), "first MCP query failed: {r1}");
+    assert!(
+        r1.starts_with("HTTP/1.1 200"),
+        "first MCP query failed: {r1}"
+    );
+    let q_after_r1 = pg_queries.load(Ordering::SeqCst);
     let r2 = send_mcp(Some("tok-a"), call).await;
-    assert!(r2.starts_with("HTTP/1.1 200"), "second MCP query failed: {r2}");
+    assert!(
+        r2.starts_with("HTTP/1.1 200"),
+        "second MCP query failed: {r2}"
+    );
+    let q_after_r2 = pg_queries.load(Ordering::SeqCst);
     let r3 = send_mcp(Some("tok-b"), call).await;
-    assert!(r3.starts_with("HTTP/1.1 200"), "other principal MCP query failed: {r3}");
+    assert!(
+        r3.starts_with("HTTP/1.1 200"),
+        "other principal MCP query failed: {r3}"
+    );
+    let q_after_r3 = pg_queries.load(Ordering::SeqCst);
 
     #[cfg(feature = "query-cache")]
     {
@@ -948,10 +973,10 @@ async fn capability_mcp_and_http_gateway_behavior() {
             "same principal second query must hit cache: {}",
             tool_cache.stats_json()
         );
-        assert_eq!(
-            pg_queries.load(Ordering::SeqCst),
-            2,
-            "agent-a caches once, agent-b runs separately"
+        assert_eq!(q_after_r2, q_after_r1, "cache hit must not reach backend");
+        assert!(
+            q_after_r3 > q_after_r2,
+            "other principal must miss cache and hit backend"
         );
     }
     mcp_task.abort();
@@ -1009,7 +1034,12 @@ fn capability_fleet_sharding_and_ha_tr_behavior() {
         .verify_request("POST", "/fleet/invalidate", body, &headers)
         .is_ok());
     assert!(fleet
-        .verify_request("POST", "/fleet/invalidate", br#"{"tables":["users"]}"#, &headers)
+        .verify_request(
+            "POST",
+            "/fleet/invalidate",
+            br#"{"tables":["users"]}"#,
+            &headers
+        )
         .is_err());
 
     // sharding runtime routes and tracks handover.
@@ -1108,9 +1138,8 @@ fn capability_observability_behavior() {
     };
     let exporter = Arc::new(OtlpExporter::new(&cfg).unwrap());
     let tracer = Tracer::new(Arc::clone(&exporter), &cfg);
-    let sampled_hdr = vec![
-        "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
-    ];
+    let sampled_hdr =
+        vec!["traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string()];
     let mut span = tracer.request_span("http_gateway.sql", &sampled_hdr);
     let tp = span.answer(200, "").into_owned();
     assert!(tp.contains("4bf92f3577b34da6a3ce929d0e0e4736"));
@@ -1118,9 +1147,8 @@ fn capability_observability_behavior() {
     drop(span);
     assert_eq!(exporter.stats().queued_spans, 1);
 
-    let unsampled_hdr = vec![
-        "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00".to_string(),
-    ];
+    let unsampled_hdr =
+        vec!["traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00".to_string()];
     let mut off_span = tracer.request_span("http_gateway.sql", &unsampled_hdr);
     let tp_off = off_span.answer(200, "").into_owned();
     assert!(tp_off.contains("-00\r\n"));

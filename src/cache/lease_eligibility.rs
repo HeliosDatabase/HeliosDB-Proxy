@@ -338,9 +338,7 @@ pub fn classify_lease_statement(sql: &str) -> LeaseEffect {
         "RESET" => match second.as_deref() {
             Some("ALL") => LeaseEffect::ResetSession,
             Some("ROLE") => LeaseEffect::ResetRole,
-            Some("SESSION") if third.as_deref() == Some("AUTHORIZATION") => {
-                LeaseEffect::ResetRole
-            }
+            Some("SESSION") if third.as_deref() == Some("AUTHORIZATION") => LeaseEffect::ResetRole,
             _ => LeaseEffect::Taint(IneligibilityReason::SessionStateMutation),
         },
         "DISCARD" => {
@@ -399,7 +397,13 @@ mod tests {
     use bytes::Bytes;
 
     fn role(user: &str, effective: &str, tenant: Option<&str>) -> RoleScope {
-        RoleScope::new("app", user, effective, tenant.map(str::to_string), [0u8; 32])
+        RoleScope::new(
+            "app",
+            user,
+            effective,
+            tenant.map(str::to_string),
+            [0u8; 32],
+        )
     }
 
     /// Covers all 11 ordinary session patterns so leases never stay permanently
@@ -456,7 +460,10 @@ mod tests {
 
         // 6. DISCARD ALL clears taint (even temp tables) and bumps clean state.
         s.record_statement("CREATE TEMP TABLE scratch (id int)");
-        assert_eq!(s.ineligibility_reason(), Some(IneligibilityReason::TempObject));
+        assert_eq!(
+            s.ineligibility_reason(),
+            Some(IneligibilityReason::TempObject)
+        );
         s.record_statement("DISCARD ALL");
         assert!(s.is_eligible());
 
@@ -561,7 +568,9 @@ mod tests {
         );
 
         let (hit_a, _) = cache.get_scoped(sql, None, &ctx, &ns_a).await;
-        assert!(matches!(hit_a, CacheLookup::Hit { ref result, .. } if result.data == Bytes::from_static(b"rows-for-role-a")));
+        assert!(
+            matches!(hit_a, CacheLookup::Hit { ref result, .. } if result.data == Bytes::from_static(b"rows-for-role-a"))
+        );
 
         let (miss_b, _) = cache.get_scoped(sql, None, &ctx, &ns_b).await;
         assert!(
@@ -571,7 +580,11 @@ mod tests {
 
         // Expired proof disables backend-less hit until re-proven.
         assert_eq!(
-            lease.can_serve_backendless(&role_a, Duration::from_millis(10), now + Duration::from_secs(1)),
+            lease.can_serve_backendless(
+                &role_a,
+                Duration::from_millis(10),
+                now + Duration::from_secs(1)
+            ),
             None
         );
     }
