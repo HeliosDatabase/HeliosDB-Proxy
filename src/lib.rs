@@ -274,9 +274,77 @@ pub mod skills;
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Typed classification of a data-path or backend-connect failure so health
+/// demotion, circuit breaking, and refusal counters never rely on scanning
+/// error message strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureClass {
+    /// Real loss or connect failure of the backend node (reset, EOF, broken
+    /// pipe, connect/TLS failure, server shutdown / fatal SQLSTATE).
+    NodeFault,
+    /// Client-side read/write error or timeout; never penalizes a backend.
+    ClientError,
+    /// Backend read/write/response/replay/recovery wait timed out while the
+    /// backend may be running a slow query or waiting on a lock.
+    TimeoutOrWait,
+    /// This proxy's own per-node/acquire/reconnect/replay cap refused the call.
+    ProxyCapRefused,
+    /// Backend explicitly answered a login with a per-login refusal (wrong
+    /// password, missing database, pg_hba) or auth exchange mismatch.
+    LoginRefused,
+    /// Backend explicitly refused a new connection at `max_connections` (53300).
+    ServerFull,
+    /// Backend explicitly rejected a replayed statement or returned a diverged
+    /// result while otherwise healthy.
+    ReplayStatementRefused,
+    /// Backend refused a session/tenant setup statement (e.g. `search_path`).
+    SessionConfigRefused,
+}
+
+impl FailureClass {
+    /// True only when this failure indicates the backend node itself is
+    /// unhealthy and should be demoted in-band / trip its circuit breaker.
+    pub const fn is_node_fault(self) -> bool {
+        matches!(self, Self::NodeFault)
+    }
+
+    /// True when the error originated on the client socket rather than the
+    /// backend.
+    pub const fn is_client_error(self) -> bool {
+        matches!(self, Self::ClientError)
+    }
+
+    /// True when this failure proves the backend never executed the request
+    /// (allowing Transaction Replay to safely re-execute on a replacement node
+    /// when the fault phase permits).
+    pub const fn proves_not_executed(self) -> bool {
+        matches!(self, Self::NodeFault | Self::LoginRefused)
+    }
+
+    /// Stable lowercase label for logs and metrics.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NodeFault => "node_fault",
+            Self::ClientError => "client_error",
+            Self::TimeoutOrWait => "timeout_or_wait",
+            Self::ProxyCapRefused => "proxy_cap_refused",
+            Self::LoginRefused => "login_refused",
+            Self::ServerFull => "server_full",
+            Self::ReplayStatementRefused => "replay_statement_refused",
+            Self::SessionConfigRefused => "session_config_refused",
+        }
+    }
+}
+
 /// Proxy error types
 #[derive(Debug, Error)]
 pub enum ProxyError {
+    #[error("{message}")]
+    Classified {
+        class: FailureClass,
+        message: String,
+    },
+
     #[error("Configuration error: {0}")]
     Config(String),
 
@@ -336,6 +404,36 @@ pub enum ProxyError {
 
     #[error("Internal error: {0}")]
     Internal(String),
+}
+
+impl ProxyError {
+    /// Construct a typed failure error preserving the exact display message.
+    pub fn classified(class: FailureClass, message: impl Into<String>) -> Self {
+        Self::Classified {
+            class,
+            message: message.into(),
+        }
+    }
+
+    /// Client-side I/O error or timeout (never penalizes a backend).
+    pub fn client_error(message: impl Into<String>) -> Self {
+        Self::classified(FailureClass::ClientError, message)
+    }
+
+    /// Backend/replay read, write, response, or recovery deadline timeout.
+    pub fn timeout_wait(message: impl Into<String>) -> Self {
+        Self::classified(FailureClass::TimeoutOrWait, message)
+    }
+
+    /// Backend rejected a replayed statement or diverged during replay.
+    pub fn replay_statement_refused(message: impl Into<String>) -> Self {
+        Self::classified(FailureClass::ReplayStatementRefused, message)
+    }
+
+    /// Backend refused a session/tenant setup statement (e.g. `search_path`).
+    pub fn session_config_refused(message: impl Into<String>) -> Self {
+        Self::classified(FailureClass::SessionConfigRefused, message)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ProxyError>;

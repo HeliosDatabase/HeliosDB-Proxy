@@ -55,6 +55,7 @@ pub(super) struct ResponseProgress {
 pub(super) struct ResponseFailure {
     pub(super) error: ProxyError,
     pub(super) progress: ResponseProgress,
+    pub(super) class: crate::FailureClass,
 }
 
 impl std::fmt::Display for ResponseFailure {
@@ -72,6 +73,8 @@ pub(super) struct BackendFault {
     pub(super) progress: ResponseProgress,
     /// Populated by recovery after classifying the whole interrupted request.
     pub(super) kind: Option<StmtKind>,
+    /// Structured classification of the failure (populated at fault origin).
+    pub(super) class: crate::FailureClass,
     /// Human-readable cause (used in the client-visible error message).
     pub(super) error: String,
 }
@@ -85,8 +88,8 @@ impl BackendFault {
         phase: FaultPhase,
         err: &ProxyError,
     ) {
-        let error = err.to_string();
-        if error.contains("Client") {
+        let class = ProxyServer::classify_proxy_error(err);
+        if class.is_client_error() {
             return;
         }
         *slot = Some(BackendFault {
@@ -94,7 +97,8 @@ impl BackendFault {
             phase,
             progress: ResponseProgress::default(),
             kind: None,
-            error,
+            class,
+            error: err.to_string(),
         });
     }
 
@@ -103,10 +107,17 @@ impl BackendFault {
         node: &str,
         failure: &ResponseFailure,
     ) {
-        Self::set(slot, node, FaultPhase::OutcomeUnknown, &failure.error);
-        if let Some(fault) = slot {
-            fault.progress = failure.progress;
+        if failure.class.is_client_error() {
+            return;
         }
+        *slot = Some(BackendFault {
+            node: node.to_string(),
+            phase: FaultPhase::OutcomeUnknown,
+            progress: failure.progress,
+            kind: None,
+            class: failure.class,
+            error: failure.error.to_string(),
+        });
     }
 }
 
@@ -3644,7 +3655,7 @@ impl ProxyServer {
         client
             .write_all(&resp)
             .await
-            .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+            .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
         Ok(resp.len() as u64)
     }
 
@@ -3698,7 +3709,7 @@ impl ProxyServer {
             buf.reserve(4096);
             let n = tokio::time::timeout(read_timeout, backend.read_buf(&mut buf))
                 .await
-                .map_err(|_| ProxyError::Network("replay drain read timeout".to_string()))?
+                .map_err(|_| ProxyError::timeout_wait("replay drain read timeout"))?
                 .map_err(|e| ProxyError::Network(format!("replay drain read error: {}", e)))?;
             if n == 0 {
                 return Err(ProxyError::Connection(
@@ -3726,20 +3737,20 @@ impl ProxyServer {
         .encode();
         tokio::time::timeout(write_timeout, backend.write_all(&msg))
             .await
-            .map_err(|_| ProxyError::Network("replay write timeout".to_string()))?
+            .map_err(|_| ProxyError::timeout_wait("replay write timeout"))?
             .map_err(|e| ProxyError::Network(format!("replay write error: {}", e)))?;
         let (want, mut obs) = expected.unzip();
         let (status, had_error) =
             Self::drain_until_ready(backend, read_timeout, max_frame_bytes, obs.as_mut()).await?;
         if had_error {
-            return Err(ProxyError::Protocol(format!(
+            return Err(ProxyError::replay_statement_refused(format!(
                 "{REPLAY_REFUSED_MARKER}: {}",
                 Self::tr_short_sql(sql)
             )));
         }
         if let (Some(want), Some(obs)) = (want, obs.as_ref()) {
             if obs.finish() != Some(want) {
-                return Err(ProxyError::Protocol(format!(
+                return Err(ProxyError::replay_statement_refused(format!(
                     "replayed statement returned a different result than the client observed: {}",
                     Self::tr_short_sql(sql)
                 )));
@@ -3864,7 +3875,7 @@ impl ProxyServer {
         deadline: tokio::time::Instant,
         replays_transaction: bool,
     ) -> Result<String> {
-        let expired = || ProxyError::Network("recovery deadline exceeded".to_string());
+        let expired = || ProxyError::timeout_wait("recovery deadline exceeded");
         // The request's responses now come from two backends (and a replay
         // in between): its tally is not whole.
         session.cycle_counted.store(false, Ordering::Relaxed);
@@ -3986,7 +3997,13 @@ impl ProxyServer {
                             );
                             return Ok(node);
                         }
-                        Err(e @ ProxyError::Protocol(_)) => {
+                        Err(
+                            e @ (ProxyError::Protocol(_)
+                            | ProxyError::Classified {
+                                class: crate::FailureClass::ReplayStatementRefused,
+                                ..
+                            }),
+                        ) => {
                             return Err(e);
                         }
                         Err(e) => {
@@ -4011,7 +4028,12 @@ impl ProxyServer {
                 }
                 Err(e) => e,
             };
-            Self::record_backend_failure(state, &node, &err.to_string());
+            Self::record_backend_failure_class(
+                state,
+                &node,
+                Self::classify_proxy_error(&err),
+                &err.to_string(),
+            );
             if restore_failed {
                 Self::abandon_conn(conns, &node, session, state).await;
             }
@@ -4093,7 +4115,11 @@ impl ProxyServer {
                     Self::tr_run_discard(&mut bc.stream, &st.sql, wt, rt, mf, expected)
                         .await
                         .map_err(|e| match e {
-                            ProxyError::Protocol(_) => ReplayFailure::Statement(format!(
+                            ProxyError::Protocol(_)
+                            | ProxyError::Classified {
+                                class: crate::FailureClass::ReplayStatementRefused,
+                                ..
+                            } => ReplayFailure::Statement(format!(
                                 "statement {}/{} rejected: {}",
                                 i + 1,
                                 total,
@@ -4174,9 +4200,7 @@ impl ProxyServer {
                     tokio::time::timeout(wt, bc.stream.write_all(&wire))
                         .await
                         .map_err(|_| {
-                            ReplayFailure::Backend(ProxyError::Network(
-                                "replay write timeout".to_string(),
-                            ))
+                            ReplayFailure::Backend(ProxyError::timeout_wait("replay write timeout"))
                         })?
                         .map_err(|e| {
                             ReplayFailure::Backend(ProxyError::Network(format!(
@@ -4270,7 +4294,7 @@ impl ProxyServer {
         wire.extend_from_slice(&[b'S', 0, 0, 0, 4]);
         tokio::time::timeout(write_timeout, backend.write_all(&wire))
             .await
-            .map_err(|_| ProxyError::Network("Backend write timeout: re-prepare".to_string()))?
+            .map_err(|_| ProxyError::timeout_wait("Backend write timeout: re-prepare"))?
             .map_err(|e| ProxyError::Network(format!("re-prepare write error: {}", e)))?;
         let (_, had_error) =
             Self::drain_until_ready(backend, read_timeout, max_frame_bytes, None).await?;
@@ -4427,8 +4451,7 @@ impl ProxyServer {
         };
         // A backend read timeout does not establish that execution stopped.
         // A login that did not succeed does: nothing was sent.
-        if !Self::is_backend_fault(&fault.error)
-            && !super::auth::login_was_answered(&fault.error)
+        if !fault.class.proves_not_executed()
             && matches!(action, TrAction::Reexecute | TrAction::ReplayThenReexecute)
         {
             action = TrAction::ErrorAndContinue(match fault.phase {
@@ -4614,8 +4637,8 @@ impl ProxyServer {
                             )
                             .await
                             .unwrap_or_else(|_| {
-                                Err(ReplayFailure::Backend(ProxyError::Network(
-                                    "recovery deadline exceeded during replay".to_string(),
+                                Err(ReplayFailure::Backend(ProxyError::timeout_wait(
+                                    "recovery deadline exceeded during replay",
                                 )))
                             })
                         }
@@ -4693,7 +4716,12 @@ impl ProxyServer {
                                     d
                                 }
                                 ReplayFailure::Backend(e) => {
-                                    Self::record_backend_failure(state, &node, &e.to_string());
+                                    Self::record_backend_failure_class(
+                                        state,
+                                        &node,
+                                        Self::classify_proxy_error(&e),
+                                        &e.to_string(),
+                                    );
                                     Self::abandon_conn(conns, &node, session, state).await;
                                     format!("replacement backend {} failed: {}", node, e)
                                 }
@@ -4824,7 +4852,11 @@ impl ProxyServer {
         session: &Arc<ClientSession>,
     ) -> Result<Option<(Option<String>, u64)>> {
         let message = match err {
-            ProxyError::Protocol(_) => format!(
+            ProxyError::Protocol(_)
+            | ProxyError::Classified {
+                class: crate::FailureClass::ReplayStatementRefused,
+                ..
+            } => format!(
                 "backend {} failed ({}); session state could not be restored on the new primary: {}",
                 fault.node, fault.error, err
             ),
@@ -5102,6 +5134,7 @@ mod tr_stage1b_tests {
                 phase: FaultPhase::NotDelivered,
                 progress: ResponseProgress::default(),
                 kind: None,
+                class: crate::FailureClass::NodeFault,
                 error,
             },
             InFlight::Extended {
@@ -5325,6 +5358,7 @@ mod tr_stage1b_tests {
                     phase,
                     progress,
                     kind: None,
+                    class: crate::FailureClass::NodeFault,
                     error: "backend connection closed while the session was idle".to_string(),
                 },
                 InFlight::Simple(&q),
@@ -5435,6 +5469,7 @@ mod tr_stage1b_tests {
                 phase: FaultPhase::NotDelivered,
                 progress: ResponseProgress::default(),
                 kind: None,
+                class: crate::FailureClass::NodeFault,
                 error: "backend connection closed while the session was idle".to_string(),
             },
             InFlight::Simple(&q),

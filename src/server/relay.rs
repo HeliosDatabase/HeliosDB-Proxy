@@ -143,7 +143,7 @@ impl ProxyServer {
         client
             .write_all(&response)
             .await
-            .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+            .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
         Ok(response.len() as u64)
     }
 
@@ -166,7 +166,7 @@ impl ProxyServer {
         client
             .write_all(&resp)
             .await
-            .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+            .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
         Ok((None, resp.len() as u64))
     }
 
@@ -429,11 +429,11 @@ impl ProxyServer {
             client
                 .write_all(&response)
                 .await
-                .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+                .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
             client
                 .shutdown()
                 .await
-                .map_err(|e| ProxyError::Network(format!("Client shutdown error: {}", e)))?;
+                .map_err(|e| ProxyError::client_error(format!("Client shutdown error: {}", e)))?;
             return Err(ProxyError::Protocol("invalid simple Query payload".into()));
         }
         // `[batch]` (W05-3): the client loop's verdict on coalescing this
@@ -450,10 +450,9 @@ impl ProxyServer {
                     let report = Self::explain_for_session(session, state, config, &inner_sql);
                     let rfq = session.last_rfq_status.load(Ordering::Relaxed);
                     let wire = report.encode_pg_wire(fmt, rfq);
-                    client
-                        .write_all(&wire)
-                        .await
-                        .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+                    client.write_all(&wire).await.map_err(|e| {
+                        ProxyError::client_error(format!("Client write error: {}", e))
+                    })?;
                     return Ok((None, wire.len() as u64));
                 }
             }
@@ -461,7 +460,7 @@ impl ProxyServer {
                 match res {
                     Ok(wire) => {
                         client.write_all(&wire).await.map_err(|e| {
-                            ProxyError::Network(format!("Client write error: {}", e))
+                            ProxyError::client_error(format!("Client write error: {}", e))
                         })?;
                         return Ok((None, wire.len() as u64));
                     }
@@ -513,7 +512,7 @@ impl ProxyServer {
             client
                 .write_all(&resp)
                 .await
-                .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+                .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
             return Ok((None, resp.len() as u64));
         }
 
@@ -553,7 +552,7 @@ impl ProxyServer {
             client
                 .write_all(&response)
                 .await
-                .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+                .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
             return Ok((None, response.len() as u64));
         }
 
@@ -627,7 +626,7 @@ impl ProxyServer {
                 client
                     .write_all(&reply)
                     .await
-                    .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+                    .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
                 return Ok((None, reply.len() as u64));
             }
         }
@@ -996,10 +995,9 @@ impl ProxyServer {
                     resp.extend_from_slice(&Self::create_ready_for_query(
                         session.last_rfq_status.load(Ordering::Relaxed),
                     ));
-                    client
-                        .write_all(&resp)
-                        .await
-                        .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+                    client.write_all(&resp).await.map_err(|e| {
+                        ProxyError::client_error(format!("Client write error: {}", e))
+                    })?;
                     return Ok((None, resp.len() as u64));
                 }
             },
@@ -1043,12 +1041,22 @@ impl ProxyServer {
         let wait = !offloaded || strict;
         if let Err(e) = Self::open_conn(conns, &target, session, config, state, wait).await {
             if strict {
-                Self::record_backend_failure(state, &target, &e.to_string());
+                Self::record_backend_failure_class(
+                    state,
+                    &target,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
                 let reason = Self::placed_node_unusable(&target, &e.to_string());
                 return Self::refuse_placed_read(client, session, &reason, true).await;
             }
             if !Self::read_goes_home(offloaded, placed, &target, &e, state, config) {
-                Self::record_backend_failure(state, &target, &e.to_string());
+                Self::record_backend_failure_class(
+                    state,
+                    &target,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 return Err(e);
             }
@@ -1073,7 +1081,12 @@ impl ProxyServer {
                 leased_here = !conns.contains_key(&target);
             }
             if let Err(e) = Self::ensure_conn(conns, &target, session, config, state).await {
-                Self::record_backend_failure(state, &target, &e.to_string());
+                Self::record_backend_failure_class(
+                    state,
+                    &target,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 return Err(e);
             }
@@ -1118,7 +1131,12 @@ impl ProxyServer {
                 leased_here = !conns.contains_key(&target);
             }
             if let Err(e) = Self::ensure_conn(conns, &target, session, config, state).await {
-                Self::record_backend_failure(state, &target, &e.to_string());
+                Self::record_backend_failure_class(
+                    state,
+                    &target,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 return Err(e);
             }
@@ -1283,7 +1301,7 @@ impl ProxyServer {
                     if let Some(entry) = state.edge_cache.get(&key) {
                         tracing::debug!(target: "helios::edge", "edge cache hit");
                         client.write_all(&entry.response_bytes).await.map_err(|e| {
-                            ProxyError::Network(format!("Client write error: {}", e))
+                            ProxyError::client_error(format!("Client write error: {}", e))
                         })?;
                         // Scope verification leased this exact target. A hit
                         // still returns no business-query node, but must not
@@ -1379,7 +1397,7 @@ impl ProxyServer {
                         if let crate::cache::CacheLookup::Hit { result, level } = lookup {
                             tracing::debug!(target: "helios::cache", level = %level, "cache hit");
                             client.write_all(&result.data).await.map_err(|e| {
-                                ProxyError::Network(format!("Client write error: {}", e))
+                                ProxyError::client_error(format!("Client write error: {}", e))
                             })?;
                             // Scope verification leased this exact target. A hit
                             // still returns no business-query node, but must not
@@ -1698,9 +1716,10 @@ impl ProxyServer {
                                         false
                                     }
                                     Err(e) => {
-                                        Self::record_backend_failure(
+                                        Self::record_backend_failure_class(
                                             state,
                                             &target,
+                                            Self::classify_proxy_error(&e),
                                             &e.to_string(),
                                         );
                                         scope_probe_failed = true;
@@ -1920,7 +1939,7 @@ impl ProxyServer {
                 #[cfg(all(feature = "circuit-breaker", not(feature = "query-analytics")))]
                 let _ = note;
                 // Drop the broken connection so the next use redials.
-                Self::record_backend_failure(state, &target, &e.to_string());
+                Self::record_backend_failure_class(state, &target, e.class, &e.to_string());
                 BackendFault::set_response(fault, &target, &e);
                 Self::abandon_conn(conns, &target, session, state).await;
                 #[cfg(feature = "query-analytics")]
@@ -2091,7 +2110,7 @@ impl ProxyServer {
                         let rfq = session.last_rfq_status.load(Ordering::Relaxed);
                         let wire = report.encode_pg_wire_extended(fmt, rfq, batch);
                         client.write_all(&wire).await.map_err(|e| {
-                            ProxyError::Network(format!("Client write error: {}", e))
+                            ProxyError::client_error(format!("Client write error: {}", e))
                         })?;
                         return Ok((None, wire.len() as u64));
                     }
@@ -2146,7 +2165,7 @@ impl ProxyServer {
             client
                 .write_all(&resp)
                 .await
-                .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+                .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
             return Ok((None, resp.len() as u64));
         }
 
@@ -2355,7 +2374,7 @@ impl ProxyServer {
                 client
                     .write_all(&reply)
                     .await
-                    .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+                    .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
                 return Ok((None, reply.len() as u64));
             }
         }
@@ -2412,7 +2431,7 @@ impl ProxyServer {
                                 ));
                             }
                             client.write_all(&resp).await.map_err(|e| {
-                                ProxyError::Network(format!("Client write error: {}", e))
+                                ProxyError::client_error(format!("Client write error: {}", e))
                             })?;
                             return Ok((None, resp.len() as u64));
                         }
@@ -2542,10 +2561,9 @@ impl ProxyServer {
                             session.last_rfq_status.load(Ordering::Relaxed),
                         ));
                     }
-                    client
-                        .write_all(&resp)
-                        .await
-                        .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+                    client.write_all(&resp).await.map_err(|e| {
+                        ProxyError::client_error(format!("Client write error: {}", e))
+                    })?;
                     return Ok((None, resp.len() as u64));
                 }
             },
@@ -2554,12 +2572,22 @@ impl ProxyServer {
         let wait = !offloaded || strict;
         if let Err(e) = Self::open_conn(conns, &target, session, config, state, wait).await {
             if strict {
-                Self::record_backend_failure(state, &target, &e.to_string());
+                Self::record_backend_failure_class(
+                    state,
+                    &target,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
                 let reason = Self::placed_node_unusable(&target, &e.to_string());
                 return Self::refuse_placed_read(client, session, &reason, wait_ready).await;
             }
             if !Self::read_goes_home(offloaded, placed, &target, &e, state, config) {
-                Self::record_backend_failure(state, &target, &e.to_string());
+                Self::record_backend_failure_class(
+                    state,
+                    &target,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 return Err(e);
             }
@@ -2582,7 +2610,12 @@ impl ProxyServer {
                 .0
             };
             if let Err(e) = Self::ensure_conn(conns, &target, session, config, state).await {
-                Self::record_backend_failure(state, &target, &e.to_string());
+                Self::record_backend_failure_class(
+                    state,
+                    &target,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 return Err(e);
             }
@@ -2622,7 +2655,12 @@ impl ProxyServer {
                 .0
             };
             if let Err(e) = Self::ensure_conn(conns, &target, session, config, state).await {
-                Self::record_backend_failure(state, &target, &e.to_string());
+                Self::record_backend_failure_class(
+                    state,
+                    &target,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 return Err(e);
             }
@@ -2742,7 +2780,10 @@ impl ProxyServer {
                 Err(e) => {
                     // A socket-level failure is a backend fault (the batch
                     // was never sent); anything else is propagated.
-                    if matches!(e, ProxyError::Network(_)) {
+                    if matches!(
+                        Self::classify_proxy_error(&e),
+                        crate::FailureClass::NodeFault | crate::FailureClass::TimeoutOrWait
+                    ) {
                         Self::send_failed(conns, &target, &e, session, state);
                         BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                     }
@@ -2815,7 +2856,10 @@ impl ProxyServer {
                 }
                 // The connection failed before the batch was written.
                 Err(e) => {
-                    if matches!(e, ProxyError::Network(_)) {
+                    if matches!(
+                        Self::classify_proxy_error(&e),
+                        crate::FailureClass::NodeFault | crate::FailureClass::TimeoutOrWait
+                    ) {
                         Self::send_failed(conns, &target, &e, session, state);
                         BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                     }
@@ -2879,7 +2923,7 @@ impl ProxyServer {
                     backend.stream.write_all(parse_msg),
                 )
                 .await
-                .map_err(|_| ProxyError::Network("Backend write timeout".to_string()))
+                .map_err(|_| ProxyError::timeout_wait("Backend write timeout"))
                 .and_then(|r| {
                     r.map_err(|e| ProxyError::Network(format!("Backend write error: {}", e)))
                 }) {
@@ -2921,10 +2965,10 @@ impl ProxyServer {
             {
                 Ok(Ok(n)) => written = n,
                 failed => {
-                    let e = ProxyError::Network(match failed {
-                        Ok(Err(e)) => format!("Backend write error: {}", e),
-                        _ => "Backend write timeout".to_string(),
-                    });
+                    let e = match failed {
+                        Ok(Err(e)) => ProxyError::Network(format!("Backend write error: {}", e)),
+                        _ => ProxyError::timeout_wait("Backend write timeout"),
+                    };
                     Self::send_failed(conns, &target, &e, session, state);
                     BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                     Self::drop_undelivered(conns, &target, false, session, state).await;
@@ -2939,7 +2983,12 @@ impl ProxyServer {
         )
         .await
         {
-            Self::record_backend_failure(state, &target, &e.to_string());
+            Self::record_backend_failure_class(
+                state,
+                &target,
+                Self::classify_proxy_error(&e),
+                &e.to_string(),
+            );
             BackendFault::set(fault, &target, phase, &e);
             Self::abandon_conn(conns, &target, session, state).await;
             return Err(e);
@@ -2998,7 +3047,7 @@ impl ProxyServer {
             if let Err(e) = client
                 .write_all(&[b'1', 0, 0, 0, 4])
                 .await
-                .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))
+                .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))
             {
                 Self::abandon_conn(conns, &target, session, state).await;
                 return Err(e);
@@ -3151,7 +3200,12 @@ impl ProxyServer {
                         // The client has its answer: a failed proof only
                         // costs this socket.
                         if let Err(e) = stored {
-                            Self::record_backend_failure(state, &target, &e.to_string());
+                            Self::record_backend_failure_class(
+                                state,
+                                &target,
+                                Self::classify_proxy_error(&e),
+                                &e.to_string(),
+                            );
                             Self::abandon_conn(conns, &target, session, state).await;
                         }
                     }
@@ -3167,7 +3221,7 @@ impl ProxyServer {
                 };
                 #[cfg(all(feature = "circuit-breaker", not(feature = "query-analytics")))]
                 let _ = note;
-                Self::record_backend_failure(state, &target, &e.to_string());
+                Self::record_backend_failure_class(state, &target, e.class, &e.to_string());
                 e.progress.bytes += injected;
                 BackendFault::set_response(fault, &target, &e);
                 Self::abandon_conn(conns, &target, session, state).await;
@@ -3216,7 +3270,7 @@ impl ProxyServer {
         wire.extend_from_slice(&[b'H', 0, 0, 0, 4]);
         tokio::time::timeout(limit, backend.stream.write_all(&wire))
             .await
-            .map_err(|_| ProxyError::Network("Backend write timeout ahead of a batch".into()))?
+            .map_err(|_| ProxyError::timeout_wait("Backend write timeout ahead of a batch"))?
             .map_err(|e| {
                 ProxyError::Network(format!("Backend write error ahead of a batch: {e}"))
             })?;
@@ -3268,7 +3322,7 @@ impl ProxyServer {
             buf.reserve(16 * 1024);
             let n = tokio::time::timeout(limit, backend.stream.read_buf(buf))
                 .await
-                .map_err(|_| ProxyError::Network("Backend read timeout ahead of a batch".into()))?
+                .map_err(|_| ProxyError::timeout_wait("Backend read timeout ahead of a batch"))?
                 .map_err(|e| {
                     ProxyError::Network(format!("Backend read error ahead of a batch: {e}"))
                 })?;
@@ -3312,13 +3366,14 @@ impl ProxyServer {
         wire.extend_from_slice(&[b'H', 0, 0, 0, 4]);
         tokio::time::timeout(timeout, backend.write_all(&wire))
             .await
-            .map_err(|_| ProxyError::Network("Backend write timeout: re-prepare".to_string()))?
+            .map_err(|_| ProxyError::timeout_wait("Backend write timeout: re-prepare"))?
             .map_err(|e| ProxyError::Network(format!("re-prepare write error: {}", e)))?;
         loop {
             let read = Self::read_one_frame_type(backend, max_frame_bytes);
-            match tokio::time::timeout(timeout, read).await.map_err(|_| {
-                ProxyError::Network("Backend read timeout: re-prepare".to_string())
-            })?? {
+            match tokio::time::timeout(timeout, read)
+                .await
+                .map_err(|_| ProxyError::timeout_wait("Backend read timeout: re-prepare"))??
+            {
                 mtype if mtype == done => return Ok(()),
                 b'N' | b'S' | b'A' => {} // notice, parameter change, notification
                 b'E' => {
@@ -3354,7 +3409,7 @@ impl ProxyServer {
         wire.extend_from_slice(&[b'S', 0, 0, 0, 4]);
         tokio::time::timeout(timeout, backend.write_all(&wire))
             .await
-            .map_err(|_| ProxyError::Network("Backend write timeout: prepare".to_string()))?
+            .map_err(|_| ProxyError::timeout_wait("Backend write timeout: prepare"))?
             .map_err(|e| ProxyError::Network(format!("out-of-band prepare write error: {}", e)))?;
         let mut reply = Vec::new();
         let mut parsed = false;
@@ -3363,7 +3418,7 @@ impl ProxyServer {
             let mut header = [0u8; 5];
             tokio::time::timeout(timeout, backend.read_exact(&mut header))
                 .await
-                .map_err(|_| ProxyError::Network("Backend read timeout: prepare".to_string()))?
+                .map_err(|_| ProxyError::timeout_wait("Backend read timeout: prepare"))?
                 .map_err(|e| {
                     ProxyError::Network(format!("out-of-band prepare read error: {}", e))
                 })?;
@@ -3374,7 +3429,7 @@ impl ProxyServer {
             frame.resize(len + 1, 0);
             tokio::time::timeout(timeout, backend.read_exact(&mut frame[5..]))
                 .await
-                .map_err(|_| ProxyError::Network("Backend read timeout: prepare".to_string()))?
+                .map_err(|_| ProxyError::timeout_wait("Backend read timeout: prepare"))?
                 .map_err(|e| {
                     ProxyError::Network(format!("out-of-band prepare read error: {}", e))
                 })?;
@@ -3862,8 +3917,8 @@ impl ProxyServer {
                             client.write_all(to_client),
                         )
                         .await
-                        .map_err(|_| ProxyError::Network("Client write timeout".to_string()))?
-                        .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+                        .map_err(|_| ProxyError::client_error("Client write timeout"))?
+                        .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
                     } else {
                         let total = pending_prefix.len() + to_client.len();
                         if total <= 4096 {
@@ -3875,9 +3930,9 @@ impl ProxyServer {
                                 client.write_all(&stack[..total]),
                             )
                             .await
-                            .map_err(|_| ProxyError::Network("Client write timeout".to_string()))?
+                            .map_err(|_| ProxyError::client_error("Client write timeout"))?
                             .map_err(|e| {
-                                ProxyError::Network(format!("Client write error: {}", e))
+                                ProxyError::client_error(format!("Client write error: {}", e))
                             })?;
                         } else {
                             let mut combined = Vec::with_capacity(total);
@@ -3886,10 +3941,10 @@ impl ProxyServer {
                             tokio::time::timeout(client_write_timeout, client.write_all(&combined))
                                 .await
                                 .map_err(|_| {
-                                    ProxyError::Network("Client write timeout".to_string())
+                                    ProxyError::client_error("Client write timeout")
                                 })?
                                 .map_err(|e| {
-                                    ProxyError::Network(format!("Client write error: {}", e))
+                                    ProxyError::client_error(format!("Client write error: {}", e))
                                 })?;
                         }
                         sent += std::mem::take(&mut pending_prefix).len() as u64;
@@ -3949,7 +4004,7 @@ impl ProxyServer {
                     backend.read_buf(&mut *buf),
                 )
                 .await
-                .map_err(|_| ProxyError::Network("Backend read timeout".to_string()))?
+                .map_err(|_| ProxyError::timeout_wait("Backend read timeout"))?
                 .map_err(|e| ProxyError::Network(format!("Backend read error: {}", e)))?;
                 if n == 0 {
                     return Err(ProxyError::Connection(
@@ -3959,17 +4014,21 @@ impl ProxyServer {
             }
         }
         .await;
-        response.map_err(|error| ResponseFailure {
-            error,
-            progress: ResponseProgress {
-                bytes: sent,
-                terminal: if holding {
-                    published_terminal
-                } else {
-                    had_error || command_complete
+        response.map_err(|error| {
+            let class = Self::classify_proxy_error(&error);
+            ResponseFailure {
+                error,
+                progress: ResponseProgress {
+                    bytes: sent,
+                    terminal: if holding {
+                        published_terminal
+                    } else {
+                        had_error || command_complete
+                    },
+                    raw: false,
                 },
-                raw: false,
-            },
+                class,
+            }
         })
     }
 
@@ -4169,8 +4228,10 @@ impl ProxyServer {
                     let to_client = filtered.as_ref();
                     tokio::time::timeout(relay.client_write_timeout, client.write_all(to_client))
                         .await
-                        .map_err(|_| ProxyError::Network("Client write timeout".to_string()))?
-                        .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+                        .map_err(|_| ProxyError::client_error("Client write timeout"))?
+                        .map_err(|e| {
+                            ProxyError::client_error(format!("Client write error: {}", e))
+                        })?;
                     if !oversize {
                         if captured.len().saturating_add(to_client.len()) > max_capture_bytes {
                             oversize = true;
@@ -4235,7 +4296,7 @@ impl ProxyServer {
                     backend.read_buf(&mut *buf),
                 )
                 .await
-                .map_err(|_| ProxyError::Network("Backend read timeout".to_string()))?
+                .map_err(|_| ProxyError::timeout_wait("Backend read timeout"))?
                 .map_err(|e| ProxyError::Network(format!("Backend read error: {}", e)))?;
                 if n == 0 {
                     return Err(ProxyError::Connection(
@@ -4245,17 +4306,21 @@ impl ProxyServer {
             }
         }
         .await;
-        response.map_err(|error| ResponseFailure {
-            error,
-            progress: ResponseProgress {
-                bytes: sent,
-                terminal: if holding {
-                    published_terminal
-                } else {
-                    had_error || command_complete
+        response.map_err(|error| {
+            let class = Self::classify_proxy_error(&error);
+            ResponseFailure {
+                error,
+                progress: ResponseProgress {
+                    bytes: sent,
+                    terminal: if holding {
+                        published_terminal
+                    } else {
+                        had_error || command_complete
+                    },
+                    raw: false,
                 },
-                raw: false,
-            },
+                class,
+            }
         })
     }
 
@@ -4675,8 +4740,8 @@ impl ProxyServer {
                 client.write_all(filtered.as_ref()),
             )
             .await
-            .map_err(|_| ProxyError::Network("Client write timeout".to_string()))?
-            .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+            .map_err(|_| ProxyError::client_error("Client write timeout"))?
+            .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
             let _ = buf.split_to(whole);
             if let Some(cycle) = cycle {
                 Self::journal_observe_finish(session, state, cycle).await;
@@ -4797,7 +4862,7 @@ impl ProxyServer {
             Ok(())
         })
         .await
-        .map_err(|_| ProxyError::Network("Backend read timeout: pending frame".to_string()))?
+        .map_err(|_| ProxyError::timeout_wait("Backend read timeout: pending frame"))?
     }
 
     /// Relay whatever the backend has *already* produced in response to a
@@ -4847,13 +4912,17 @@ impl ProxyServer {
             }
         }
         .await;
-        response.map_err(|error| ResponseFailure {
-            error,
-            progress: ResponseProgress {
-                bytes: sent,
-                terminal: false,
-                raw: sent > 0,
-            },
+        response.map_err(|error| {
+            let class = Self::classify_proxy_error(&error);
+            ResponseFailure {
+                error,
+                progress: ResponseProgress {
+                    bytes: sent,
+                    terminal: false,
+                    raw: sent > 0,
+                },
+                class,
+            }
         })
     }
 
@@ -4912,7 +4981,7 @@ impl ProxyServer {
                 let read =
                     tokio::time::timeout(wait, backend.stream.read_buf(&mut backend.response_buf))
                         .await
-                        .map_err(|_| ProxyError::Network("Backend read timeout".to_string()))?
+                        .map_err(|_| ProxyError::timeout_wait("Backend read timeout"))?
                         .map_err(|e| ProxyError::Network(format!("Backend read error: {}", e)))?;
                 if read == 0 {
                     return Err(ProxyError::Connection(
@@ -4922,13 +4991,17 @@ impl ProxyServer {
             }
         }
         .await;
-        response.map_err(|error| ResponseFailure {
-            error,
-            progress: ResponseProgress {
-                bytes: sent,
-                terminal: false,
-                raw: sent > 0,
-            },
+        response.map_err(|error| {
+            let class = Self::classify_proxy_error(&error);
+            ResponseFailure {
+                error,
+                progress: ResponseProgress {
+                    bytes: sent,
+                    terminal: false,
+                    raw: sent > 0,
+                },
+                class,
+            }
         })
     }
 
