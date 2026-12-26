@@ -99,7 +99,12 @@ impl TimingRegistry {
     }
 
     /// Snapshot per-node and per-shard timings.
-    pub fn snapshot(&self) -> (BTreeMap<String, StatementTiming>, BTreeMap<String, StatementTiming>) {
+    pub fn snapshot(
+        &self,
+    ) -> (
+        BTreeMap<String, StatementTiming>,
+        BTreeMap<String, StatementTiming>,
+    ) {
         (self.nodes.read().clone(), self.shards.read().clone())
     }
 }
@@ -127,7 +132,10 @@ pub fn record_shard_timing(shard: &str, duration: Duration, is_error: bool) {
 }
 
 /// Snapshot current per-node and per-shard statement timings.
-pub fn timing_snapshot() -> (BTreeMap<String, StatementTiming>, BTreeMap<String, StatementTiming>) {
+pub fn timing_snapshot() -> (
+    BTreeMap<String, StatementTiming>,
+    BTreeMap<String, StatementTiming>,
+) {
     TIMINGS
         .get()
         .map(TimingRegistry::snapshot)
@@ -215,9 +223,10 @@ pub fn pg_client_span(
     shard: Option<&str>,
 ) -> Option<ClientSpan> {
     #[cfg(test)]
-    if let Some(span) = TEST_TRACER
-        .with_borrow(|t| t.as_ref().map(|t| t.pg_client_span(operation, sql, node, shard)))
-    {
+    if let Some(span) = TEST_TRACER.with_borrow(|t| {
+        t.as_ref()
+            .map(|t| t.pg_client_span(operation, sql, node, shard))
+    }) {
         return Some(span);
     }
     TRACER
@@ -452,7 +461,11 @@ mod tests {
         reg.record_node("n1:5432", Duration::from_micros(80), true);
         reg.record_shard("s0", Duration::from_micros(45), false);
         for i in 0..(MAX_TIMING_LABELS + 10) {
-            reg.record_node(&format!("ephemeral-{i}:5432"), Duration::from_micros(1), false);
+            reg.record_node(
+                &format!("ephemeral-{i}:5432"),
+                Duration::from_micros(1),
+                false,
+            );
         }
         let (nodes, shards) = reg.snapshot();
         assert_eq!(nodes["n1:5432"].count, 2);

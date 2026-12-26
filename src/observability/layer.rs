@@ -98,7 +98,10 @@ impl Tracer {
                 AttributeValue::String(node.to_string()),
             ));
             if let Some(s) = shard {
-                attributes.push(("db.shard".to_string(), AttributeValue::String(s.to_string())));
+                attributes.push((
+                    "db.shard".to_string(),
+                    AttributeValue::String(s.to_string()),
+                ));
             }
         }
         ClientSpan {
@@ -306,8 +309,10 @@ impl ClientSpan {
     pub fn set_node(&mut self, node: &str) {
         self.node = (!node.is_empty()).then(|| node.to_string());
         if self.context.is_sampled() && !node.is_empty() {
-            self.attributes
-                .push(("db.node".to_string(), AttributeValue::String(node.to_string())));
+            self.attributes.push((
+                "db.node".to_string(),
+                AttributeValue::String(node.to_string()),
+            ));
         }
     }
 
@@ -315,8 +320,10 @@ impl ClientSpan {
     pub fn set_shard(&mut self, shard: &str) {
         self.shard = (!shard.is_empty()).then(|| shard.to_string());
         if self.context.is_sampled() && !shard.is_empty() {
-            self.attributes
-                .push(("db.shard".to_string(), AttributeValue::String(shard.to_string())));
+            self.attributes.push((
+                "db.shard".to_string(),
+                AttributeValue::String(shard.to_string()),
+            ));
         }
     }
 
@@ -345,8 +352,14 @@ impl ClientSpan {
                 "db.system".to_string(),
                 AttributeValue::String("postgresql".to_string()),
             ));
-            attributes.push(("db.shard".to_string(), AttributeValue::String(shard.to_string())));
-            attributes.push(("db.node".to_string(), AttributeValue::String(node.to_string())));
+            attributes.push((
+                "db.shard".to_string(),
+                AttributeValue::String(shard.to_string()),
+            ));
+            attributes.push((
+                "db.node".to_string(),
+                AttributeValue::String(node.to_string()),
+            ));
         }
         ClientSpan {
             exporter: Arc::clone(&self.exporter),
@@ -539,7 +552,8 @@ mod tests {
     #[test]
     fn scatter_query_emits_one_parent_and_n_child_client_spans() {
         let tracing = TestTracing::start(1.0, true);
-        let sql = format!("/*traceparent=00-{TRACE}-00f067aa0ba902b7-01*/ SELECT count(*) FROM orders");
+        let sql =
+            format!("/*traceparent=00-{TRACE}-00f067aa0ba902b7-01*/ SELECT count(*) FROM orders");
         let mut parent = tracing.pg_span("pg.scatter", &sql, "obs-test-coord:5432", None);
         for (idx, (shard, node)) in [
             ("obs-s0", "obs-shard-0:5432"),
@@ -561,7 +575,11 @@ mod tests {
         drop(parent);
 
         let spans = tracing.spans();
-        assert_eq!(spans.len(), 4, "expected 1 parent + 3 child spans: {spans:?}");
+        assert_eq!(
+            spans.len(),
+            4,
+            "expected 1 parent + 3 child spans: {spans:?}"
+        );
         let p = spans
             .iter()
             .find(|s| s.name == "pg.scatter")
@@ -573,7 +591,10 @@ mod tests {
         );
         assert_eq!(p.kind, SpanKind::Client);
 
-        let children: Vec<_> = spans.iter().filter(|s| s.name == "pg.shard.query").collect();
+        let children: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "pg.shard.query")
+            .collect();
         assert_eq!(children.len(), 3);
         let mut seen_ids = std::collections::BTreeSet::new();
         for ch in children {
@@ -585,10 +606,8 @@ mod tests {
             assert!(ch.attributes.iter().any(|(k, _)| k == "db.shard"));
             assert!(ch.attributes.iter().any(|(k, _)| k == "db.node"));
         }
-        assert!(spans
-            .iter()
-            .any(|s| s.status_code == StatusCode::Error
-                && s.status_message.as_deref() == Some("shard timeout")));
+        assert!(spans.iter().any(|s| s.status_code == StatusCode::Error
+            && s.status_message.as_deref() == Some("shard timeout")));
 
         let (nodes, shards) = crate::observability::timing_snapshot();
         assert!(nodes.get("obs-shard-0:5432").is_some_and(|t| t.count >= 1));
