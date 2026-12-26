@@ -57,6 +57,27 @@ impl SqlParser {
         self.dialect
     }
 
+    /// Strip leading SQL comments (`/* ... */` and `-- ...`) and whitespace
+    /// so statements carrying routing hints are classified by their SQL verb.
+    fn strip_leading_comments(mut sql: &str) -> &str {
+        loop {
+            sql = sql.trim_start();
+            if let Some(rest) = sql.strip_prefix("/*") {
+                if let Some(end) = rest.find("*/") {
+                    sql = &rest[end + 2..];
+                    continue;
+                }
+            } else if let Some(rest) = sql.strip_prefix("--") {
+                if let Some(nl) = rest.find('\n') {
+                    sql = &rest[nl + 1..];
+                    continue;
+                }
+                return "";
+            }
+            return sql;
+        }
+    }
+
     /// Parse a SQL query
     pub fn parse(&self, sql: &str) -> Result<ParsedQuery, ParseError> {
         let trimmed = sql.trim();
@@ -65,7 +86,10 @@ impl SqlParser {
             return Err(ParseError::EmptyQuery);
         }
 
-        let first_word = trimmed.split_whitespace().next().unwrap_or("");
+        let first_word = Self::strip_leading_comments(trimmed)
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
 
         let is_select = eq_ascii_upper_word(first_word, "SELECT");
         let is_insert = eq_ascii_upper_word(first_word, "INSERT");

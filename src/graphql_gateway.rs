@@ -679,27 +679,32 @@ impl GraphqlGateway {
             Err(_) => return Self::respond_busy(&mut writer).await,
         };
 
-        let preview_sql = policy
-            .estimates_rate_limit_cost()
-            .then(|| engine.preview_sql(&gql_request))
-            .flatten();
-
-        let who = crate::gateway_policy::RequestIdentity {
-            peer,
-            user: &effective_user,
-            database: cfg.backend_database.as_deref(),
-            tenant: tenant.as_ref(),
-            sql: preview_sql.as_deref(),
-        };
-        let _rate_guard = match policy.admit_request_guarded(who).await {
-            Ok(guard) => guard,
-            Err(denied) => {
-                return Self::respond(
-                    &mut writer,
-                    denied.http_status(),
-                    &json!({"errors":[{"message": denied.to_string()}]}),
-                )
-                .await;
+        // SQL-executing GraphQL requests pass through the unified admission
+        // pipeline (`src/server/admission.rs`) inside `GraphQLEngine::run_statement`
+        // (anomaly -> plugins -> rewrite -> tenant filter -> rate limit on final
+        // SQL). Only non-SQL requests (e.g. introspection or validation errors)
+        // check the rate limiter here so requests are never double-charged.
+        let has_sql = engine.preview_sql(&gql_request).is_some();
+        let _rate_guard = if has_sql {
+            crate::gateway_policy::GatewayGuard::default()
+        } else {
+            let who = crate::gateway_policy::RequestIdentity {
+                peer,
+                user: &effective_user,
+                database: cfg.backend_database.as_deref(),
+                tenant: tenant.as_ref(),
+                sql: None,
+            };
+            match policy.admit_request_guarded(who).await {
+                Ok(guard) => guard,
+                Err(denied) => {
+                    return Self::respond(
+                        &mut writer,
+                        denied.http_status(),
+                        &json!({"errors":[{"message": denied.to_string()}]}),
+                    )
+                    .await;
+                }
             }
         };
 
@@ -743,6 +748,32 @@ impl GraphqlGateway {
         if let (Some(span), Some(e)) = (&mut writer.span, response.errors.iter().flatten().next()) {
             span.fail(format!("GraphQL error {:?}", e.code));
         }
+        let has_non_null_data = match &response.data {
+            Some(Value::Object(map)) => map.values().any(|v| !v.is_null()),
+            Some(v) => !v.is_null(),
+            None => false,
+        };
+        let http_status = if !has_non_null_data {
+            match response.errors.as_deref() {
+                Some(errs)
+                    if errs
+                        .iter()
+                        .any(|e| matches!(e.code, crate::graphql::ErrorCode::RateLimited)) =>
+                {
+                    429
+                }
+                Some(errs)
+                    if errs
+                        .iter()
+                        .any(|e| matches!(e.code, crate::graphql::ErrorCode::Forbidden)) =>
+                {
+                    403
+                }
+                _ => 200,
+            }
+        } else {
+            200
+        };
         let errors = response.errors.map(|errs| {
             errs.iter()
                 .map(|e| {
@@ -769,7 +800,7 @@ impl GraphqlGateway {
         }
         let body = Value::Object(body_map);
         let extra = policy.commit_lsn_extra_header();
-        Self::respond_with_extra_headers(&mut writer, 200, &body, &extra).await
+        Self::respond_with_extra_headers(&mut writer, http_status, &body, &extra).await
     }
 
     async fn respond_sdl<W: AsyncWriteExt + Unpin>(

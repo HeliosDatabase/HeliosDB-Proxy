@@ -38,6 +38,11 @@ impl ProxyServer {
             Some(rw) => policy.with_rewriter(rw.clone()),
             None => policy,
         };
+        #[cfg(feature = "wasm-plugins")]
+        let policy = match self.state.plugin_manager.as_ref() {
+            Some(pm) => policy.with_plugin_manager(pm.clone()),
+            None => policy,
+        };
         #[cfg(feature = "circuit-breaker")]
         let policy = match self.state.circuit_breaker.as_ref() {
             Some(cb) => policy.with_circuit_breaker(cb.clone()),

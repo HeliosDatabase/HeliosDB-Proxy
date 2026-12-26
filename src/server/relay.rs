@@ -129,6 +129,37 @@ impl OadsRelayCursor {
     }
 }
 
+/// Outcome of running the unified admission pipeline (`src/server/admission.rs`)
+/// ahead of `forward_simple_query_prevalidated` in `client.rs`, carried through
+/// so `relay.rs` skips re-running admission while keeping the client's original
+/// SQL for cache-hint inspection (`/*helios:cache=skip*/`).
+pub(super) struct PreAdmittedSimple {
+    pub(super) route: RouteOverride,
+    #[cfg(feature = "query-cache")]
+    pub(super) original_sql: Option<String>,
+}
+
+/// Whether `sql` may be a proxy-local control command (`EXPLAIN HELIOS`,
+/// `SET/SHOW helios.resume_token`, `SET/SHOW helios.shard`/`helios.tenant`)
+/// handled inside `forward_simple_query_inner` ahead of statement admission.
+pub(super) fn may_be_proxy_control_sql(
+    sql: &str,
+    continues_cycle: bool,
+    state: &ServerState,
+) -> bool {
+    if continues_cycle {
+        return false;
+    }
+    if explain_helios::may_be_explain_helios(sql)
+        || crate::protocol::contains_ci(sql, "helios.resume_token")
+    {
+        return true;
+    }
+    state.sharding.is_some()
+        && (crate::protocol::contains_ci(sql, "shard")
+            || crate::protocol::contains_ci(sql, "helios.tenant"))
+}
+
 impl ProxyServer {
     /// Zero-allocation fast path when `conns` already holds a ready connection
     /// for `target`; boxes the cold dial/pool-checkout future so `dial_backend`
@@ -280,7 +311,7 @@ impl ProxyServer {
         fwd: ForwardCtx<'_>,
         msg: &Message,
     ) -> Result<(Option<String>, u64)> {
-        Self::forward_simple_query_settled(fwd, msg, None, None).await
+        Self::forward_simple_query_settled(fwd, msg, None, None, None).await
     }
 
     /// Forward a Query frame already structurally and UTF-8 validated by the
@@ -291,10 +322,18 @@ impl ProxyServer {
         msg: &Message,
         query_end: usize,
         validated_sql: Option<&str>,
+        pre_admitted: Option<&PreAdmittedSimple>,
     ) -> Result<(Option<String>, u64)> {
         debug_assert_eq!(query_end + 1, msg.payload.len());
         debug_assert_eq!(msg.payload.get(query_end), Some(&0));
-        Self::forward_simple_query_settled(fwd, msg, Some(query_end), Some(validated_sql)).await
+        Self::forward_simple_query_settled(
+            fwd,
+            msg,
+            Some(query_end),
+            Some(validated_sql),
+            pre_admitted,
+        )
+        .await
     }
 
     /// [`Self::forward_simple_query_inner`], sent once more on a fresh
@@ -307,6 +346,7 @@ impl ProxyServer {
         msg: &Message,
         validated_query_end: Option<usize>,
         validated_sql: Option<Option<&str>>,
+        pre_admitted: Option<&PreAdmittedSimple>,
     ) -> Result<(Option<String>, u64)> {
         let ForwardCtx {
             client,
@@ -336,6 +376,7 @@ impl ProxyServer {
                 msg,
                 validated_query_end,
                 validated_sql,
+                pre_admitted,
             )
             .await;
             match sent {
@@ -527,6 +568,7 @@ impl ProxyServer {
         msg: &Message,
         validated_query_end: Option<usize>,
         validated_sql: Option<Option<&str>>,
+        pre_admitted: Option<&PreAdmittedSimple>,
     ) -> Result<(Option<String>, u64)> {
         let ForwardCtx {
             client,
@@ -597,50 +639,6 @@ impl ProxyServer {
                 }
             }
         }
-        // Without the limiter nothing charges a continuation.
-        #[cfg(not(feature = "rate-limiting"))]
-        let _ = continues_cycle.map(|cycle| cycle.runs);
-        // Rate-limit gate: deny before any backend selection (never a query
-        // that continues a cycle the backend holds open: it belongs to a
-        // request admitted already, and is paced instead).
-        #[cfg(feature = "rate-limiting")]
-        let limited = match continues_cycle {
-            None => {
-                let sql = facts.sql();
-                Self::rate_limit_check(
-                    session,
-                    state,
-                    config,
-                    || Self::tx_end_exempt(sql),
-                    |scope| scope.statement_cost(sql),
-                )
-                .await
-            }
-            Some(cycle) => {
-                if cycle.runs {
-                    let sql = facts.sql();
-                    Self::rate_limit_pace(session, state, config, |scope| {
-                        scope.statement_cost(sql)
-                    })
-                    .await;
-                }
-                None
-            }
-        };
-        #[cfg(feature = "rate-limiting")]
-        if let Some(mut resp) = limited {
-            // Nothing reached the backend: its status is the last one relayed
-            // ('T'/'E' inside a transaction that stays open there).
-            resp.extend_from_slice(&Self::create_ready_for_query(
-                session.last_rfq_status.load(Ordering::Relaxed),
-            ));
-            client
-                .write_all(&resp)
-                .await
-                .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
-            return Ok((None, resp.len() as u64));
-        }
-
         let sharded = state
             .sharding
             .as_ref()
@@ -651,6 +649,111 @@ impl ProxyServer {
                 return Ok((None, sent));
             }
         }
+
+        // Single canonical admission pipeline (Row 23): anomaly observation ->
+        // WASM plugins (pre_query, rewrite, route) -> `[query_rewrite]` rules ->
+        // `[multi_tenancy]` row filter -> `[rate_limit]` on final SQL.
+        // Zero-cost fast path when no policy is active on `state`. If `client.rs`
+        // already ran Stages 1–4 ahead of the tenant gate / lost-backend check,
+        // finish Stage 5 (`[rate_limit]`) here on the final SQL without
+        // re-running Stages 1–4.
+        let mut plugin_override = RouteOverride::None;
+        let mut admitted_msg: Option<Message> = None;
+        if let Some(pre) = pre_admitted {
+            plugin_override = pre.route.clone();
+            let rl_mode = match continues_cycle {
+                None => admission::RateLimitMode::Check,
+                Some(cycle) if cycle.runs => admission::RateLimitMode::Pace,
+                Some(_) => admission::RateLimitMode::Defer,
+            };
+            if let Err(refusal) =
+                admission::admit_pg_rate_limit(facts.sql, session, state, config, rl_mode).await
+            {
+                let sent = Self::write_statement_refusal(
+                    client,
+                    session,
+                    refusal.sqlstate(),
+                    &refusal.message,
+                )
+                .await?;
+                return Ok((None, sent));
+            }
+        } else if admission::any_policy_active(state) {
+            let rl_mode = match continues_cycle {
+                None => admission::RateLimitMode::Check,
+                Some(cycle) if cycle.runs => admission::RateLimitMode::Pace,
+                Some(_) => admission::RateLimitMode::Defer,
+            };
+            let admitted = if sharded.is_some() {
+                admission::admit_sharded_statement(facts.sql, session, state, config, rl_mode).await
+            } else {
+                admission::admit_pg_statement(
+                    admission::AdmissionEntryPoint::PgSimple,
+                    facts.sql,
+                    session,
+                    state,
+                    config,
+                    rl_mode,
+                )
+                .await
+            };
+            match admitted {
+                Ok(admitted) => {
+                    #[cfg(feature = "wasm-plugins")]
+                    if continues_cycle.is_none() {
+                        if let Some(bytes) = admitted.cached.as_deref() {
+                            let status = session.last_rfq_status.load(Ordering::Relaxed);
+                            match Self::synthesise_cached_response(bytes, status) {
+                                Ok(reply) => {
+                                    client.write_all(&reply).await.map_err(|e| {
+                                        ProxyError::client_error(format!(
+                                            "Client write error: {}",
+                                            e
+                                        ))
+                                    })?;
+                                    return Ok((None, reply.len() as u64));
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "failed to synthesise cached response; falling back to backend"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let sql_changed = admitted.sql_changed();
+                    plugin_override = admitted.route;
+                    if admitted.rewritten_by_rule {
+                        session.cycle_counted.store(false, Ordering::Relaxed);
+                    }
+                    if sql_changed {
+                        session.tr_replay_tainted.store(true, Ordering::Relaxed);
+                        admitted_msg = Some(
+                            crate::protocol::QueryMessage {
+                                query: admitted.sql.into_owned(),
+                            }
+                            .encode(),
+                        );
+                    }
+                }
+                Err(refusal) => {
+                    let sent = Self::write_statement_refusal(
+                        client,
+                        session,
+                        refusal.sqlstate(),
+                        &refusal.message,
+                    )
+                    .await?;
+                    return Ok((None, sent));
+                }
+            }
+        }
+        let admitted_ref = admitted_msg.as_ref().unwrap_or(msg);
+        if admitted_msg.is_some() {
+            facts = StmtFacts::of_query(admitted_ref);
+        }
+
         let cycle = continues_cycle.filter(|cycle| conns.contains_key(cycle.node));
         if let Some(cycle) = cycle.filter(|_| state.sharding.is_some()) {
             let statement = [(facts.sql.to_string(), Vec::new())];
@@ -661,25 +764,6 @@ impl ProxyServer {
         }
 
         let default_is_write = facts.is_write();
-        let plugin_override = Self::apply_route_hook(msg, state, session);
-
-        // Block short-circuits before any backend selection.
-        #[cfg(feature = "wasm-plugins")]
-        if let RouteOverride::Block(reason) = plugin_override {
-            let mut response = Vec::with_capacity(64 + reason.len());
-            response.extend_from_slice(&Self::create_error_response(
-                "42000",
-                &format!("Query blocked by route plugin: {}", reason),
-            ));
-            response.extend_from_slice(&Self::create_ready_for_query(
-                session.last_rfq_status.load(Ordering::Relaxed),
-            ));
-            client
-                .write_all(&response)
-                .await
-                .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
-            return Ok((None, response.len() as u64));
-        }
 
         // A route plugin's branch answer moves the session (below).
         let plugin_branch = Self::plugin_branch(&plugin_override);
@@ -696,7 +780,13 @@ impl ProxyServer {
             max_lag: hint_max_lag,
             min_lsn: hint_min_lsn,
             resume_token_err,
-        } = Self::resolve_simple_route(msg, plugin_override, default_is_write, state, config);
+        } = Self::resolve_simple_route(
+            admitted_ref,
+            plugin_override,
+            default_is_write,
+            state,
+            config,
+        );
         #[cfg(not(feature = "routing-hints"))]
         let (
             route_override,
@@ -774,96 +864,10 @@ impl ProxyServer {
         }
 
         // Forward the stripped message when routing-hints rewrote it, else the
-        // original (borrowed, no copy).
-        let forward_msg = stripped_msg.as_ref().unwrap_or(msg);
-
-        // Query rewriting: apply rules to the SQL; if any rule fired, forward a
-        // rebuilt Query carrying the rewritten SQL (so caching + the backend
-        // both see the rewritten form).
-        #[cfg(feature = "query-rewriting")]
-        let rewritten_msg: Option<Message> = state.rewriter.as_ref().and_then(|rw| {
-            let sql = crate::protocol::query_text(&forward_msg.payload)?;
-            match rw.rewrite(sql) {
-                Ok(res) if res.was_rewritten() => {
-                    tracing::debug!(target: "helios::rewrite", rules = ?res.rules_applied, "query rewritten");
-                    Some(crate::protocol::QueryMessage { query: res.query().to_string() }.encode())
-                }
-                _ => None,
-            }
-        });
-        #[cfg(feature = "query-rewriting")]
-        if rewritten_msg.is_some() {
-            // The recorded client text is not what executes — the enclosing
-            // transaction must not be blindly replayed after a failover, and
-            // the response's completions are not the client text's.
-            session
-                .tr_replay_tainted
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            session
-                .cycle_counted
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-        #[cfg(feature = "query-rewriting")]
-        let forward_msg = rewritten_msg.as_ref().unwrap_or(forward_msg);
-
-        // Multi-tenancy: resolve the session's tenant and inject a row-level
-        // tenant filter. Done BEFORE the cache lookup so each tenant's results
-        // are cached under their own (filtered) SQL — no cross-tenant leakage.
-        #[cfg(feature = "multi-tenancy")]
-        let tenant_verdict = match state.tenant_manager.as_ref() {
-            Some(tm) => match crate::protocol::query_text(&forward_msg.payload) {
-                Some(sql) => Self::tenant_statement(tm, sql, session).await,
-                None => TenantStatement::Unchanged,
-            },
-            None => TenantStatement::Unchanged,
-        };
-        // A refused tenant statement (a shape the row filter cannot cover, or
-        // a tenant table named by a session with no identified tenant) is
-        // answered here, with SQLSTATE 42501 and ReadyForQuery, and never
-        // reaches a backend.
-        #[cfg(feature = "multi-tenancy")]
-        let tenant_msg: Option<Message> = match tenant_verdict {
-            TenantStatement::Refused(reason) => {
-                tracing::info!(target: "helios::tenant", reason = %reason, "tenant statement refused");
-                let sent = Self::write_statement_refusal(
-                    client,
-                    session,
-                    crate::multi_tenancy::transformer::REFUSAL_SQLSTATE,
-                    &reason,
-                )
-                .await?;
-                return Ok((None, sent));
-            }
-            TenantStatement::Filtered(query) => {
-                Some(crate::protocol::QueryMessage { query }.encode())
-            }
-            TenantStatement::Unchanged => None,
-        };
-        #[cfg(feature = "multi-tenancy")]
-        if tenant_msg.is_some() {
-            session
-                .tr_replay_tainted
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        #[cfg(feature = "multi-tenancy")]
-        let forward_msg = tenant_msg.as_ref().unwrap_or(forward_msg);
-
-        // `forward_msg` is now final. The hint strip / rewrite / tenant
-        // transforms above may each have replaced the SQL, and facts only
-        // describe the text they were derived from — so rebuild them (which
-        // clears every memo cell) when any of them fired. An untouched query
-        // (the common path) keeps the value built from the original message,
-        // and rebuilding classifies nothing by itself. Every build needs this:
-        // the journal and the analytics record the text the backend runs.
-        {
-            let sql_changed = stripped_msg.is_some();
-            #[cfg(feature = "query-rewriting")]
-            let sql_changed = sql_changed || rewritten_msg.is_some();
-            #[cfg(feature = "multi-tenancy")]
-            let sql_changed = sql_changed || tenant_msg.is_some();
-            if sql_changed {
-                facts = StmtFacts::of_query(forward_msg);
-            }
+        // admitted message (borrowed, no copy).
+        let forward_msg = stripped_msg.as_ref().unwrap_or(admitted_ref);
+        if stripped_msg.is_some() {
+            facts = StmtFacts::of_query(forward_msg);
         }
 
         // Which shards run the final text: as on the extended protocol, the
@@ -1508,9 +1512,13 @@ impl ProxyServer {
                         // transform may have removed the client's cache hints
                         // from the forwarded text: read them from the client's
                         // own text as well.
-                        let client_sql = (!std::ptr::eq(forward_msg, msg))
-                            .then(|| crate::protocol::query_text(&msg.payload))
-                            .flatten();
+                        let client_sql = pre_admitted
+                            .and_then(|p| p.original_sql.as_deref())
+                            .or_else(|| {
+                                (!std::ptr::eq(forward_msg, msg))
+                                    .then(|| crate::protocol::query_text(&msg.payload))
+                                    .flatten()
+                            });
                         Self::cache_use_namespace(session, qc, namespace);
                         let (mut lookup, mut prep) =
                             Box::pin(qc.get_scoped(sql, client_sql, &ctx, &namespace)).await;

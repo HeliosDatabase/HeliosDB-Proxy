@@ -1820,31 +1820,22 @@ impl McpServer {
         policy
             .check_hba(cfg.enforce_hba, gateway.peer, effective_user, target_db)
             .map_err(|denied| denied.to_string())?;
-        policy.observe_sql(sql, gateway.tenant);
-        let guard = policy
-            .admit_request_guarded(RequestIdentity {
+        let admitted = crate::server::admission::admit_gateway_statement(
+            crate::server::admission::AdmissionEntryPoint::McpQuery,
+            sql,
+            policy,
+            RequestIdentity {
                 peer: gateway.peer,
                 user: effective_user,
                 database: target_db,
                 tenant: gateway.tenant,
                 sql: Some(sql),
-            })
-            .await
-            .map_err(|denied| denied.to_string())?;
-        let rewritten = policy.rewrite(sql);
-        let filtered = policy
-            .tenant_sql(&rewritten, gateway.tenant)
-            .map_err(|denied| denied.to_string())?;
-        // Borrowed: the tenant filter left the rewritten text as it was.
-        let filtered = match filtered {
-            Cow::Borrowed(_) => None,
-            Cow::Owned(text) => Some(text),
-        };
-        let text = match filtered {
-            Some(text) => Cow::Owned(text),
-            None => rewritten,
-        };
-        Ok((text, guard))
+            },
+            crate::server::admission::RateLimitMode::Check,
+        )
+        .await
+        .map_err(|refusal| refusal.message)?;
+        Ok((admitted.sql, admitted.rate_guard))
     }
 
     /// Run the final statement ([`Self::prepare_sql_on_db`]) on the backend: the

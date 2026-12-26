@@ -121,6 +121,7 @@ mod sql_prepared;
 #[cfg(feature = "pool-modes")]
 mod pool_topup;
 
+pub(crate) mod admission;
 mod policy;
 #[cfg(feature = "multi-tenancy")]
 use policy::TenantStatement;
@@ -489,7 +490,7 @@ pub(crate) struct ShardNodeIdentity {
 }
 
 /// Server runtime state
-struct ServerState {
+pub(crate) struct ServerState {
     /// Operational limits/timeouts resolved from `[limits]` config at startup.
     limits: ResolvedLimits,
     /// Permit pool bounding concurrently-served client connections, sized from
@@ -893,6 +894,7 @@ pub(crate) fn bind_reuseport(addr: &str) -> Result<TcpListener> {
 /// What the pre-query plugin hook decided for a simple `Query`
 /// (`apply_pre_query_hook`). Without the `wasm-plugins` feature the hook is
 /// compiled out and `Forward` is the only variant.
+#[cfg(test)]
 #[derive(Debug)]
 enum PreQueryAction {
     /// Send the message to the backend (possibly rewritten by the hook).
@@ -902,11 +904,9 @@ enum PreQueryAction {
     /// backend forwarding.
     #[cfg(feature = "wasm-plugins")]
     Block(String),
-    /// A plugin returned a cached result (JSON rows): `client_loop` answers
-    /// with `synthesise_cached_response`, and forwards the query (with a
-    /// warning) only when the payload cannot be synthesised.
+    /// A plugin returned a cached result (JSON rows).
     #[cfg(feature = "wasm-plugins")]
-    Cached(Vec<u8>),
+    Cached,
 }
 
 /// Routing override for a statement, from the Route plugin hook
@@ -920,7 +920,7 @@ enum PreQueryAction {
 /// so a cutover never overrides it. Without either feature `None` is the
 /// only variant.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum RouteOverride {
+pub(crate) enum RouteOverride {
     /// No override — use the default SQL-verb-based routing.
     #[default]
     None,

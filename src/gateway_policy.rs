@@ -63,6 +63,8 @@ pub enum PolicyDenied {
     TenantQueryLimit { message: String },
     /// `[[hba]]` host-based admission denied the request.
     Hba { reason: String },
+    /// A WASM plugin (`pre_query`, `rewrite`, or `route`) blocked the statement.
+    PluginBlocked { reason: String },
 }
 
 impl PolicyDenied {
@@ -73,7 +75,8 @@ impl PolicyDenied {
             PolicyDenied::CircuitOpen { .. } => 503,
             PolicyDenied::Tenant { .. }
             | PolicyDenied::TenantStatement { .. }
-            | PolicyDenied::Hba { .. } => 403,
+            | PolicyDenied::Hba { .. }
+            | PolicyDenied::PluginBlocked { .. } => 403,
             PolicyDenied::TenantQueryLimit { .. } => 429,
         }
     }
@@ -99,6 +102,7 @@ impl std::fmt::Display for PolicyDenied {
             PolicyDenied::TenantStatement { reason } => write!(f, "{reason}"),
             PolicyDenied::TenantQueryLimit { message } => write!(f, "{message}"),
             PolicyDenied::Hba { reason } => write!(f, "{reason}"),
+            PolicyDenied::PluginBlocked { reason } => write!(f, "{reason}"),
         }
     }
 }
@@ -357,9 +361,46 @@ pub struct GatewayPolicy {
     /// Optional OADS hook registry (`[oads]` + `ProxyServer::with_oads_registry`).
     #[cfg(feature = "oads")]
     oads: Option<Arc<crate::oads::OadsRegistry>>,
+    /// Shared WASM plugin manager (`[plugins]`), invoked by the unified
+    /// admission pipeline (`src/server/admission.rs`) on every gateway SQL
+    /// statement.
+    #[cfg(feature = "wasm-plugins")]
+    plugin_manager: Option<Arc<crate::plugins::PluginManager>>,
 }
 
 impl GatewayPolicy {
+    /// Attach the daemon's [`crate::plugins::PluginManager`] so gateways run
+    /// the same `pre_query`, `rewrite`, and `route` hooks as PG wire.
+    #[cfg(feature = "wasm-plugins")]
+    pub fn with_plugin_manager(mut self, pm: Arc<crate::plugins::PluginManager>) -> Self {
+        self.plugin_manager = Some(pm);
+        self
+    }
+
+    #[cfg(feature = "wasm-plugins")]
+    pub(crate) fn plugin_manager(&self) -> Option<&Arc<crate::plugins::PluginManager>> {
+        self.plugin_manager.as_ref()
+    }
+
+    #[cfg(feature = "query-rewriting")]
+    pub(crate) fn rewriter(&self) -> Option<&Arc<crate::rewriter::QueryRewriter>> {
+        self.rewriter.as_ref()
+    }
+
+    #[cfg(feature = "multi-tenancy")]
+    pub(crate) fn tenant_manager(&self) -> Option<&Arc<crate::multi_tenancy::TenantManager>> {
+        self.tenancy.as_ref().map(|(tm, _)| tm)
+    }
+
+    #[cfg(feature = "anomaly-detection")]
+    pub(crate) fn anomaly_enabled(&self) -> bool {
+        self.anomaly.as_ref().is_some_and(|a| a.is_enabled())
+    }
+
+    #[cfg(feature = "rate-limiting")]
+    pub(crate) fn rate_limiting_enabled(&self) -> bool {
+        self.rate_limiter.is_some()
+    }
     /// Attach an [`crate::oads::OadsRegistry`] for HTTP `/sql` and MCP gateway hooks.
     #[cfg(feature = "oads")]
     pub fn with_oads_registry(mut self, registry: Option<Arc<crate::oads::OadsRegistry>>) -> Self {
