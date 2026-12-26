@@ -521,8 +521,10 @@ mod tests {
     /// text must never share cached entries or backend-less hits.
     #[tokio::test]
     async fn two_role_rls_isolation_prevents_cross_role_cache_leak() {
-        let mut cfg = CacheConfig::default();
-        cfg.enabled = true;
+        let cfg = CacheConfig {
+            enabled: true,
+            ..Default::default()
+        };
         let cache = QueryCache::new(cfg);
 
         let sql = "SELECT secret FROM tenant_rows ORDER BY id";
