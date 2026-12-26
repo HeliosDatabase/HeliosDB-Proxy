@@ -41,9 +41,12 @@
 //! pgbench / production traffic); a per-row checksum on top of the
 //! row-count parity check is a stricter follow-on.
 
+pub mod barrier;
+pub use barrier::{BarrierConflict, BarrierTicket, PlannedMoveBarrier, PlannedMoveKind};
+
 use crate::backend::{BackendClient, BackendConfig, BackendResult, TextValue};
 use crate::failover_replay::pg_lsn_to_u64;
-use crate::switchover_buffer::SwitchoverBuffer;
+use crate::switchover_buffer::{HoldScope, ReleaseCause, SwitchoverBuffer};
 use crate::{ProxyError, Result};
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
@@ -173,6 +176,10 @@ pub struct UpgradeOrchestrator {
     /// the constructor keeps the orchestrator decoupled from the
     /// rest of the proxy and easy to unit-test.
     switchover: Arc<SwitchoverBuffer>,
+    /// Unified planned primary-move barrier wrapping `switchover`.
+    barrier: PlannedMoveBarrier,
+    /// Per-job barrier tickets held from Stage 4 until Stage 6 / abort / cancel.
+    job_tickets: RwLock<HashMap<Uuid, BarrierTicket>>,
     /// Backend-connection template. Host/port swapped to source /
     /// target at each step.
     backend_template: BackendConfig,
@@ -183,13 +190,21 @@ pub struct UpgradeOrchestrator {
 
 impl UpgradeOrchestrator {
     pub fn new(switchover: Arc<SwitchoverBuffer>, backend_template: BackendConfig) -> Self {
+        let barrier = PlannedMoveBarrier::new(switchover.clone());
         Self {
             jobs: Arc::new(RwLock::new(HashMap::new())),
             switchover,
+            barrier,
+            job_tickets: RwLock::new(HashMap::new()),
             backend_template,
             #[cfg(feature = "oads")]
             oads: RwLock::new(None),
         }
+    }
+
+    /// Unified planned primary-move barrier used by Stage 4-6 cutover.
+    pub fn barrier(&self) -> &PlannedMoveBarrier {
+        &self.barrier
     }
 
     /// Attach or clear an [`crate::oads::OadsRegistry`] used to gate Stage 4 cutover.
@@ -513,20 +528,29 @@ impl UpgradeOrchestrator {
                 )));
             }
         }
-        self.switchover.start_buffering();
-        tracing::info!(job = %job.id, "stage 4: switchover_buffer engaged; checking target recovery state");
+        let mut ticket = self
+            .barrier
+            .try_begin(PlannedMoveKind::Upgrade, HoldScope::Global)
+            .map_err(|e| ProxyError::FailoverFailed(e.to_string()))?;
+        tracing::info!(job = %job.id, "stage 4: unified upgrade barrier engaged; checking target recovery state");
 
         let target_cfg = match self.backend_for(&job.to_address) {
             Ok(c) => c,
             Err(e) => {
-                self.abort_buffer("upgrade cutover failed");
+                ticket.abort("upgrade cutover failed");
                 return Err(e);
             }
         };
-        let mut target = BackendClient::connect(&target_cfg).await.map_err(|e| {
-            self.abort_buffer("upgrade cutover failed");
-            ProxyError::FailoverFailed(format!("connect target for cutover: {}", e))
-        })?;
+        let mut target = match BackendClient::connect(&target_cfg).await {
+            Ok(c) => c,
+            Err(e) => {
+                ticket.abort("upgrade cutover failed");
+                return Err(ProxyError::FailoverFailed(format!(
+                    "connect target for cutover: {}",
+                    e
+                )));
+            }
+        };
 
         let cutover_probe = async {
             let recovery_val = target
@@ -569,10 +593,11 @@ impl UpgradeOrchestrator {
         target.close().await;
 
         if let Err(e) = cutover_probe {
-            self.abort_buffer("upgrade cutover failed");
+            ticket.abort("upgrade cutover failed");
             return Err(e);
         }
 
+        self.job_tickets.write().insert(job.id, ticket);
         Ok(UpgradeState::Cutover)
     }
 
@@ -587,7 +612,11 @@ impl UpgradeOrchestrator {
         match self.replication_lag(job).await {
             Ok(0) => {
                 if let Err(e) = self.finalize_logical_cutover(job).await {
-                    self.abort_buffer(&format!("upgrade drain finalization failed: {}", e));
+                    self.abort_job_barrier(
+                        job.id,
+                        job.state,
+                        &format!("upgrade drain finalization failed: {}", e),
+                    );
                     return Err(e);
                 }
                 tracing::info!(
@@ -601,7 +630,7 @@ impl UpgradeOrchestrator {
                 Ok(UpgradeState::Cutover)
             }
             Err(e) => {
-                self.abort_buffer(&format!("upgrade drain failed: {}", e));
+                self.abort_job_barrier(job.id, job.state, &format!("upgrade drain failed: {}", e));
                 Err(e)
             }
         }
@@ -785,43 +814,54 @@ impl UpgradeOrchestrator {
     /// but does not fail the job, because the upgrade itself has
     /// succeeded.
     async fn stage_retire(&self, job: &UpgradeJob) -> Result<UpgradeState> {
-        self.switchover.stop_buffering();
-        tracing::info!(job = %job.id, "stage 6: switchover_buffer released");
-
-        let target = match self.backend_for(&job.to_address) {
-            Ok(cfg) => BackendClient::connect(&cfg)
-                .await
-                .map_err(|e| ProxyError::FailoverFailed(format!("connect new primary: {}", e))),
-            Err(e) => Err(e),
-        };
-        let target = match target {
-            Ok(t) => t,
-            Err(e) => {
-                self.abort_buffer(&format!("cannot replay buffered writes: {}", e));
-                return Err(e);
-            }
-        };
-
-        let before = self.switchover.stats();
-        let target = Arc::new(tokio::sync::Mutex::new(target));
-        self.switchover
-            .drain(|sql, params| {
-                let target = target.clone();
-                async move { replay_buffered(&target, &sql, &params).await }
-            })
-            .await;
-        let after = self.switchover.stats();
-        let failed = (after.failed_replays - before.failed_replays)
-            + (after.timed_out_queries - before.timed_out_queries);
-        if failed > 0 {
-            tracing::warn!(
+        self.release_job_barrier(job.id, job.state);
+        if self.switchover.is_buffering() {
+            tracing::info!(
                 job = %job.id,
-                failed,
-                "stage 6: buffered writes not applied on the new primary (their clients got the error)"
+                "stage 6: stronger operator hold remains active; skipping drain to preserve it"
             );
-        }
-        if let Ok(target) = Arc::try_unwrap(target) {
-            target.into_inner().close().await;
+        } else {
+            tracing::info!(job = %job.id, "stage 6: unified upgrade barrier released");
+
+            let target = match self.backend_for(&job.to_address) {
+                Ok(cfg) => BackendClient::connect(&cfg)
+                    .await
+                    .map_err(|e| ProxyError::FailoverFailed(format!("connect new primary: {}", e))),
+                Err(e) => Err(e),
+            };
+            let target = match target {
+                Ok(t) => t,
+                Err(e) => {
+                    self.abort_job_barrier(
+                        job.id,
+                        job.state,
+                        &format!("cannot replay buffered writes: {}", e),
+                    );
+                    return Err(e);
+                }
+            };
+
+            let before = self.switchover.stats();
+            let target = Arc::new(tokio::sync::Mutex::new(target));
+            self.switchover
+                .drain(|sql, params| {
+                    let target = target.clone();
+                    async move { replay_buffered(&target, &sql, &params).await }
+                })
+                .await;
+            let after = self.switchover.stats();
+            let failed = (after.failed_replays - before.failed_replays)
+                + (after.timed_out_queries - before.timed_out_queries);
+            if failed > 0 {
+                tracing::warn!(
+                    job = %job.id,
+                    failed,
+                    "stage 6: buffered writes not applied on the new primary (their clients got the error)"
+                );
+            }
+            if let Ok(target) = Arc::try_unwrap(target) {
+                target.into_inner().close().await;
+            }
         }
 
         let pub_name = publication_name(job.id);
@@ -850,12 +890,27 @@ impl UpgradeOrchestrator {
             .map_err(|e| ProxyError::FailoverFailed(e.to_string()))
     }
 
-    /// Release the switchover buffer after a failure, answering every
-    /// buffered write with `SwitchoverFailed` instead of leaving it
-    /// waiting.
-    fn abort_buffer(&self, reason: &str) {
-        self.switchover.stop_buffering();
-        self.switchover.fail_all(reason);
+    /// Release the switchover barrier owned by `job_id`. If the job bypassed
+    /// Stage 4 (e.g. a unit test called `start_buffering()` directly on a job
+    /// already in `Cutover` / `Draining`), release with `ReleaseCause::Cutover`.
+    /// Pre-cutover jobs without a ticket never disturb an unrelated hold.
+    fn release_job_barrier(&self, job_id: Uuid, state: UpgradeState) {
+        if let Some(mut ticket) = self.job_tickets.write().remove(&job_id) {
+            let _ = ticket.release();
+        } else if matches!(state, UpgradeState::Cutover | UpgradeState::Draining) {
+            self.switchover.release_for(ReleaseCause::Cutover);
+        }
+    }
+
+    /// Release `job_id`'s barrier after a failure, answering every buffered
+    /// write with `SwitchoverFailed` instead of leaving it waiting.
+    fn abort_job_barrier(&self, job_id: Uuid, state: UpgradeState, reason: &str) {
+        if let Some(mut ticket) = self.job_tickets.write().remove(&job_id) {
+            let _ = ticket.abort(reason);
+        } else if matches!(state, UpgradeState::Cutover | UpgradeState::Draining) {
+            self.switchover.release_for(ReleaseCause::Cutover);
+            self.switchover.fail_all(reason);
+        }
     }
 
     /// Build a BackendConfig pointing at `addr` ("host:port") using
@@ -884,12 +939,9 @@ impl UpgradeOrchestrator {
         }
         // Release the safety-critical side effect synchronously so client
         // traffic can never stall after a cancel, answering each buffered
-        // write with `SwitchoverFailed`. Dropping the replication
-        // publication/subscription artefacts is best-effort and left to the
-        // operator (or a follow-up retire tick) since this entry point is
-        // sync; a Failed job's artefacts are harmless and idempotently
-        // re-creatable on a fresh run.
-        self.abort_buffer(&format!("upgrade cancelled: {}", reason));
+        // write with `SwitchoverFailed`. Pre-cutover jobs without a ticket
+        // leave unrelated holds untouched.
+        self.abort_job_barrier(id, job.state, &format!("upgrade cancelled: {}", reason));
         job.fail(format!("cancelled: {}", reason));
         Ok(job.clone())
     }
@@ -1680,5 +1732,122 @@ mod tests {
                 .await;
             c.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn unified_barrier_rejects_conflicting_cutover_and_upgrade_and_drops_cleanly() {
+        use crate::switchover_buffer::HoldReason;
+
+        let buffer = switchover();
+        let barrier = PlannedMoveBarrier::new(buffer.clone());
+
+        let mut cutover = barrier
+            .try_begin(PlannedMoveKind::Cutover, HoldScope::Global)
+            .unwrap();
+        assert_eq!(barrier.active_move(), Some(PlannedMoveKind::Cutover));
+        assert_eq!(buffer.hold_status().reason, Some(HoldReason::Cutover));
+
+        // A concurrent Upgrade move must fail closed with BarrierConflict.
+        let err = barrier
+            .try_begin(PlannedMoveKind::Upgrade, HoldScope::Global)
+            .err()
+            .expect("upgrade must conflict with active cutover");
+        assert_eq!(err.active, PlannedMoveKind::Cutover);
+        assert_eq!(err.requested, PlannedMoveKind::Upgrade);
+
+        // Operator Switchover may escalate the active Cutover hold to Manual.
+        let mut sw = barrier
+            .try_begin(PlannedMoveKind::Switchover, HoldScope::Global)
+            .unwrap();
+        assert_eq!(barrier.active_move(), Some(PlannedMoveKind::Switchover));
+        assert_eq!(buffer.hold_status().reason, Some(HoldReason::Manual));
+
+        // Finishing the escalated Cutover ticket must NOT release the Manual hold.
+        assert!(!cutover.release());
+        assert!(buffer.is_buffering());
+        assert_eq!(buffer.hold_status().reason, Some(HoldReason::Manual));
+
+        // Releasing the Manual Switchover ticket opens the gate cleanly.
+        assert!(sw.release());
+        assert!(!buffer.is_buffering());
+        assert_eq!(barrier.active_move(), None);
+
+        // Dropping a ticket without explicit release still opens the gate.
+        {
+            let _scoped = barrier
+                .try_begin(PlannedMoveKind::Upgrade, HoldScope::Global)
+                .unwrap();
+            assert!(buffer.is_buffering());
+        }
+        assert!(!buffer.is_buffering());
+        assert_eq!(barrier.active_move(), None);
+    }
+
+    #[tokio::test]
+    async fn cancelling_pending_upgrade_preserves_unrelated_switchover_hold() {
+        use crate::switchover_buffer::HoldReason;
+
+        let buffer = switchover();
+        let orch = UpgradeOrchestrator::new(buffer.clone(), template());
+        let _manual = buffer.begin_hold(HoldReason::Manual).unwrap();
+        assert_eq!(buffer.hold_status().reason, Some(HoldReason::Manual));
+
+        let id = orch
+            .start(PlanRequest {
+                from_version: 15,
+                to_version: 17,
+                from_address: "a:1".into(),
+                to_address: "b:2".into(),
+            })
+            .unwrap();
+        let cancelled = orch.cancel(id, "aborted before cutover").unwrap();
+        assert_eq!(cancelled.state, UpgradeState::Failed);
+        assert!(
+            buffer.is_buffering(),
+            "cancelling a Pending upgrade must not release an unrelated hold"
+        );
+        assert_eq!(buffer.hold_status().reason, Some(HoldReason::Manual));
+    }
+
+    #[tokio::test]
+    async fn upgrade_cutover_uses_cutover_reason_and_preserves_operator_manual_hold() {
+        use crate::switchover_buffer::HoldReason;
+
+        let target = ScriptedPg::spawn(|q| {
+            if q == "SELECT pg_is_in_recovery()" {
+                Reply::Rows(vec![Some("f".into())])
+            } else {
+                Reply::Command("OK")
+            }
+        })
+        .await;
+
+        let buffer = switchover();
+        let orch = UpgradeOrchestrator::new(buffer.clone(), template());
+        let id = job_in(
+            &orch,
+            UpgradeState::Validated,
+            &target.address(),
+            &target.address(),
+        );
+        let job = orch.tick(id).await.unwrap();
+        assert_eq!(job.state, UpgradeState::Cutover);
+        assert_eq!(buffer.hold_status().reason, Some(HoldReason::Cutover));
+        assert_eq!(orch.barrier().active_move(), Some(PlannedMoveKind::Upgrade));
+
+        // Operator escalates to Manual mid-upgrade; retiring the upgrade must
+        // leave the Manual hold intact until the operator releases it.
+        let mut sw = orch
+            .barrier()
+            .try_begin(PlannedMoveKind::Switchover, HoldScope::Global)
+            .unwrap();
+        assert_eq!(buffer.hold_status().reason, Some(HoldReason::Manual));
+        orch.jobs.write().get_mut(&id).unwrap().state = UpgradeState::Draining;
+        let done = orch.tick(id).await.unwrap();
+        assert_eq!(done.state, UpgradeState::Complete);
+        assert!(buffer.is_buffering());
+        assert_eq!(buffer.hold_status().reason, Some(HoldReason::Manual));
+        assert!(sw.release());
+        assert!(!buffer.is_buffering());
     }
 }

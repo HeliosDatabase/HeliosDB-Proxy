@@ -21,8 +21,11 @@ use super::*;
 use crate::config::SwitchoverToml;
 use crate::routing_snapshot::PublishOutcome;
 use crate::switchover_buffer::{
-    is_pure_readonly_single_statement, BufferConfig, HoldError, HoldOutcome, HoldReason,
+    is_pure_readonly_single_statement, BufferConfig, HoldError, HoldOutcome, HoldReason, HoldScope,
     ReleaseCause, SwitchoverBuffer,
+};
+use crate::upgrade_orchestrator::{
+    BarrierConflict, BarrierTicket, PlannedMoveBarrier, PlannedMoveKind,
 };
 
 /// SQLSTATE of a request whose hold outlasted `write_timeout_secs`
@@ -38,6 +41,8 @@ pub(super) const HOLD_FULL_SQLSTATE: &str = "53400";
 pub(super) struct Switchover {
     /// The hold gate, shared with the admin API and gateways.
     pub(super) gate: Arc<SwitchoverBuffer>,
+    /// Unified barrier coordinating switchover, cutover, and upgrade moves.
+    pub(super) barrier: PlannedMoveBarrier,
     pub(super) hold_reads: bool,
     auto_hold_on_leader_loss: bool,
     pub(super) release_jitter_ms: u64,
@@ -49,14 +54,18 @@ pub(super) struct Switchover {
 
 impl Switchover {
     pub(super) fn from_config(c: &SwitchoverToml, latency_buckets_ms: &[f64]) -> Self {
-        let gate = SwitchoverBuffer::new(BufferConfig {
-            buffer_timeout: Duration::from_millis(c.max_hold_ms),
-            max_buffered_queries: c.max_held_requests,
-            ..BufferConfig::default()
-        })
-        .with_latency_buckets(latency_buckets_ms);
+        let gate = Arc::new(
+            SwitchoverBuffer::new(BufferConfig {
+                buffer_timeout: Duration::from_millis(c.max_hold_ms),
+                max_buffered_queries: c.max_held_requests,
+                ..BufferConfig::default()
+            })
+            .with_latency_buckets(latency_buckets_ms),
+        );
+        let barrier = PlannedMoveBarrier::new(gate.clone());
         Self {
-            gate: Arc::new(gate),
+            gate,
+            barrier,
             hold_reads: c.hold_reads,
             auto_hold_on_leader_loss: c.auto_hold_on_leader_loss,
             release_jitter_ms: c.release_jitter_ms,
@@ -99,6 +108,36 @@ impl Switchover {
 }
 
 impl ProxyServer {
+    /// Acquire the unified planned primary-move barrier (`Switchover`,
+    /// `Cutover`, or `Upgrade`) over this server's shared switchover gate.
+    #[allow(dead_code)]
+    pub(super) fn begin_planned_move(
+        state: &ServerState,
+        kind: PlannedMoveKind,
+        scope: HoldScope,
+    ) -> std::result::Result<BarrierTicket, BarrierConflict> {
+        state.switchover.barrier.try_begin(kind, scope)
+    }
+
+    /// Run a planned primary-move closure under the unified barrier, releasing
+    /// only the acquired ticket generation on completion or cancellation.
+    #[allow(dead_code)]
+    pub(super) async fn run_planned_move<F, T>(
+        state: &ServerState,
+        kind: PlannedMoveKind,
+        scope: HoldScope,
+        f: F,
+    ) -> std::result::Result<T, BarrierConflict>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        state
+            .switchover
+            .barrier
+            .run_under_barrier(kind, scope, f)
+            .await
+    }
+
     /// The configured reconnect backoff (`[switchover]
     /// reconnect_backoff_base_ms` / `reconnect_backoff_cap_ms`): see
     /// [`Switchover::backoff`].
@@ -420,5 +459,57 @@ impl ProxyServer {
         if outcome.lost && sw.auto_hold_on_leader_loss {
             sw.gate.begin_hold(HoldReason::LeaderLost);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unified_planned_move_barrier_coordinates_switchover_cutover_and_upgrade() {
+        let cfg = ProxyConfig::default();
+        let server = ProxyServer::new(cfg).unwrap();
+        let state = &server.state;
+
+        // Run a cutover under the unified barrier; gate closes during closure
+        // and re-opens cleanly after completion.
+        let ran = ProxyServer::run_planned_move(
+            state,
+            PlannedMoveKind::Cutover,
+            HoldScope::Global,
+            async {
+                assert!(state.switchover.gate.is_buffering());
+                assert_eq!(
+                    state.switchover.gate.hold_status().reason,
+                    Some(HoldReason::Cutover)
+                );
+                // Conflicting upgrade is rejected while cutover owns barrier.
+                let conflict = ProxyServer::begin_planned_move(
+                    state,
+                    PlannedMoveKind::Upgrade,
+                    HoldScope::Global,
+                )
+                .err()
+                .expect("upgrade must conflict with cutover");
+                assert_eq!(conflict.active, PlannedMoveKind::Cutover);
+                42
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ran, 42);
+        assert!(!state.switchover.gate.is_buffering());
+
+        // Manual switchover hold is acquired and released cleanly.
+        let mut sw =
+            ProxyServer::begin_planned_move(state, PlannedMoveKind::Switchover, HoldScope::Global)
+                .unwrap();
+        assert_eq!(
+            state.switchover.gate.hold_status().reason,
+            Some(HoldReason::Manual)
+        );
+        assert!(sw.release());
+        assert!(!state.switchover.gate.is_buffering());
     }
 }

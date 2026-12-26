@@ -12,11 +12,13 @@
 //! (Result diffing for blue/green validation already lives in
 //! `shadow_execute`; this module is the continuous write tail.)
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::backend::types::TextValue;
@@ -24,6 +26,211 @@ use crate::backend::{
     tls::default_client_config, BackendClient, BackendConfig, ParamValue, TlsMode,
 };
 use crate::config::MirrorConfig;
+
+/// Default post-flip retention window for committed-transaction audit/rollback.
+pub const DEFAULT_RETENTION_WINDOW: Duration = Duration::from_secs(60);
+/// Default maximum number of committed transactions kept in post-flip retention.
+pub const DEFAULT_RETENTION_MAX_ENTRIES: usize = 1024;
+
+/// Which client protocol/path originated a mirrored write or transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorOrigin {
+    Simple,
+    Extended,
+    Gateway,
+    Raw,
+}
+
+/// One write statement inside a mirrored committed transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorStatement {
+    pub sql: String,
+    #[serde(default)]
+    pub params: Vec<Option<String>>,
+}
+
+impl MirrorStatement {
+    pub fn simple(sql: impl Into<String>) -> Self {
+        Self {
+            sql: sql.into(),
+            params: Vec::new(),
+        }
+    }
+
+    pub fn with_params(sql: impl Into<String>, params: Vec<Option<String>>) -> Self {
+        Self {
+            sql: sql.into(),
+            params,
+        }
+    }
+}
+
+/// A committed transaction handed to the mirror (or retained post-flip).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedTx {
+    pub tx_seq: u64,
+    pub flip_epoch: u64,
+    pub origin: MirrorOrigin,
+    pub statements: Vec<MirrorStatement>,
+    pub pre_flip: bool,
+    pub committed_at_ms: u64,
+}
+
+/// One committed transaction retained across a migration cutover flip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedTx {
+    pub tx: CommittedTx,
+    pub applied_to_mirror: bool,
+}
+
+/// Retention bounds for pre- and post-flip committed transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionConfig {
+    pub window: Duration,
+    pub max_entries: usize,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            window: DEFAULT_RETENTION_WINDOW,
+            max_entries: DEFAULT_RETENTION_MAX_ENTRIES,
+        }
+    }
+}
+
+/// Per-session or per-request staging buffer ensuring only **committed**
+/// transactions (simple, extended, or gateway) are sent to the mirror.
+#[derive(Debug, Default)]
+pub struct TxMirrorBuffer {
+    origin: Option<MirrorOrigin>,
+    flip_epoch: u64,
+    statements: Vec<MirrorStatement>,
+}
+
+impl TxMirrorBuffer {
+    /// Start staging writes for a transaction begun at `flip_epoch`.
+    pub fn begin(&mut self, origin: MirrorOrigin, flip_epoch: u64) {
+        self.origin = Some(origin);
+        self.flip_epoch = flip_epoch;
+        self.statements.clear();
+    }
+
+    /// Append a simple (parameterless) write statement.
+    pub fn push_simple(&mut self, sql: impl Into<String>) {
+        self.statements.push(MirrorStatement::simple(sql));
+    }
+
+    /// Append a parameterized write statement (extended protocol or gateway).
+    pub fn push(&mut self, sql: impl Into<String>, params: Vec<Option<String>>) {
+        self.statements
+            .push(MirrorStatement::with_params(sql, params));
+    }
+
+    /// Discard all staged writes (e.g. on `ROLLBACK` or statement error).
+    pub fn rollback(&mut self) {
+        self.origin = None;
+        self.statements.clear();
+    }
+
+    /// Number of staged write statements.
+    pub fn len(&self) -> usize {
+        self.statements.len()
+    }
+
+    /// Whether no writes are currently staged.
+    pub fn is_empty(&self) -> bool {
+        self.statements.is_empty()
+    }
+
+    /// Take the staged writes as a [`CommittedTx`] ready for
+    /// [`MirrorHandle::offer_committed_tx`]. Returns `None` if empty.
+    pub fn take_committed(&mut self) -> Option<CommittedTx> {
+        let origin = self.origin.take().unwrap_or(MirrorOrigin::Raw);
+        if self.statements.is_empty() {
+            return None;
+        }
+        let statements = std::mem::take(&mut self.statements);
+        Some(CommittedTx {
+            tx_seq: 0,
+            flip_epoch: self.flip_epoch,
+            origin,
+            statements,
+            pre_flip: true,
+            committed_at_ms: now_epoch_ms(),
+        })
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+struct RetentionEntry {
+    recorded_at: Instant,
+    entry: RetainedTx,
+}
+
+#[derive(Default)]
+struct RetentionState {
+    config: RetentionConfig,
+    entries: VecDeque<RetentionEntry>,
+}
+
+impl RetentionState {
+    fn prune(&mut self, now: Instant) {
+        while let Some(front) = self.entries.front() {
+            let expired = now.saturating_duration_since(front.recorded_at) > self.config.window;
+            let over_cap = self.entries.len() > self.config.max_entries;
+            if expired || over_cap {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record(&mut self, tx: CommittedTx, applied_to_mirror: bool) {
+        let now = Instant::now();
+        self.prune(now);
+        if self.config.max_entries == 0 {
+            return;
+        }
+        self.entries.push_back(RetentionEntry {
+            recorded_at: now,
+            entry: RetainedTx {
+                tx,
+                applied_to_mirror,
+            },
+        });
+        self.prune(now);
+    }
+
+    fn mark_applied(&mut self, tx_seq: u64) {
+        if let Some(item) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|e| e.entry.tx.tx_seq == tx_seq)
+        {
+            item.entry.applied_to_mirror = true;
+        }
+    }
+
+    fn snapshot(&mut self) -> Vec<RetainedTx> {
+        self.prune(Instant::now());
+        self.entries.iter().map(|e| e.entry.clone()).collect()
+    }
+}
+
+enum MirrorItem {
+    Simple(String),
+    Tx(CommittedTx),
+}
 
 /// Counters surfaced for observability.
 #[derive(Default)]
@@ -40,6 +247,9 @@ pub struct MirrorMetrics {
     /// extended protocol, those `sample_rate` left out, and simple ones that
     /// their first word does not show as writes.
     pub unmirrored: AtomicU64,
+    /// Post-flip committed writes recorded in the retention ring without being
+    /// re-executed on the promoted target.
+    pub post_flip_retained: AtomicU64,
     /// Woken after each statement the worker applies or fails, so a cutover
     /// that holds writes waits for the backlog to drain without polling.
     pub progress: tokio::sync::Notify,
@@ -91,11 +301,15 @@ pub fn status(target: &str, writes_only: bool, m: &MirrorMetrics) -> MigrationSt
 
 /// Handle held by the server: a bounded sender plus the sampling policy.
 pub struct MirrorHandle {
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<MirrorItem>,
     sample_rate: f64,
     writes_only: bool,
     target: String,
     pub metrics: Arc<MirrorMetrics>,
+    flipped: Arc<AtomicBool>,
+    flip_epoch: Arc<AtomicU64>,
+    next_tx_seq: Arc<AtomicU64>,
+    retention: Arc<Mutex<RetentionState>>,
     #[cfg(feature = "oads")]
     oads: Arc<arc_swap::ArcSwapOption<crate::oads::OadsRegistry>>,
 }
@@ -117,6 +331,57 @@ impl MirrorHandle {
     pub fn writes_only(&self) -> bool {
         self.writes_only
     }
+
+    /// Current cutover flip epoch (captured when a transaction begins).
+    pub fn flip_epoch(&self) -> u64 {
+        self.flip_epoch.load(Ordering::Acquire)
+    }
+
+    /// Whether cutover has flipped client traffic onto the target.
+    pub fn is_flipped(&self) -> bool {
+        self.flipped.load(Ordering::Acquire)
+    }
+
+    /// Mark cutover flipped onto the promoted target, advancing `flip_epoch`.
+    /// Pre-flip transactions (`tx.flip_epoch < returned_epoch`) still drain to
+    /// the mirror; post-flip transactions are retained without re-executing.
+    pub fn mark_flipped(&self) -> u64 {
+        let next = self.flip_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.flipped.store(true, Ordering::Release);
+        next
+    }
+
+    /// Roll back a flip: clears `flipped` (re-enabling live mirroring) while
+    /// keeping the retention ring intact, and returns all retained post-flip
+    /// committed transactions for reconciliation back to the original primary.
+    pub fn rollback_flip(&self) -> Vec<RetainedTx> {
+        let post_flip = self.retained_post_flip();
+        self.flipped.store(false, Ordering::Release);
+        post_flip
+    }
+
+    /// Configure the post-flip retention window and entry cap.
+    pub fn set_retention(&self, config: RetentionConfig) {
+        let mut r = self.retention.lock();
+        r.config = config;
+        r.prune(Instant::now());
+    }
+
+    /// Snapshot all non-expired retained committed transactions.
+    pub fn retained(&self) -> Vec<RetainedTx> {
+        self.retention.lock().snapshot()
+    }
+
+    /// Snapshot only post-flip retained transactions (writes executed directly
+    /// on the promoted target after the flip).
+    pub fn retained_post_flip(&self) -> Vec<RetainedTx> {
+        self.retention
+            .lock()
+            .snapshot()
+            .into_iter()
+            .filter(|r| !r.tx.pre_flip)
+            .collect()
+    }
 }
 
 impl MirrorHandle {
@@ -127,6 +392,14 @@ impl MirrorHandle {
             .fetch_add(n as u64, Ordering::Relaxed);
     }
 
+    fn sampled_in(&self) -> bool {
+        if self.sample_rate >= 1.0 {
+            return true;
+        }
+        use rand::Rng;
+        rand::thread_rng().gen::<f64>() < self.sample_rate
+    }
+
     /// Offer one statement to the mirror. `is_write` is the data path's
     /// already-computed verb classification (avoids re-parsing). Non-blocking:
     /// drops (and counts) when the queue is full. Returns immediately.
@@ -134,15 +407,28 @@ impl MirrorHandle {
         if self.writes_only && !is_write {
             return;
         }
-        if self.sample_rate < 1.0 {
-            // Cheap per-call sample without locking a shared RNG.
-            use rand::Rng;
-            if rand::thread_rng().gen::<f64>() >= self.sample_rate {
-                self.note_unmirrored(usize::from(is_write));
-                return;
+        if self.is_flipped() {
+            if is_write {
+                let tx = CommittedTx {
+                    tx_seq: self.next_tx_seq.fetch_add(1, Ordering::Relaxed) + 1,
+                    flip_epoch: self.flip_epoch(),
+                    origin: MirrorOrigin::Simple,
+                    statements: vec![MirrorStatement::simple(sql)],
+                    pre_flip: false,
+                    committed_at_ms: now_epoch_ms(),
+                };
+                self.retention.lock().record(tx, false);
+                self.metrics
+                    .post_flip_retained
+                    .fetch_add(1, Ordering::Relaxed);
             }
+            return;
         }
-        match self.tx.try_send(sql.to_string()) {
+        if !self.sampled_in() {
+            self.note_unmirrored(usize::from(is_write));
+            return;
+        }
+        match self.tx.try_send(MirrorItem::Simple(sql.to_string())) {
             Ok(()) => {
                 self.metrics.enqueued.fetch_add(1, Ordering::Relaxed);
             }
@@ -152,12 +438,94 @@ impl MirrorHandle {
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
+
+    /// Mirror a committed transaction (simple, extended, or gateway).
+    ///
+    /// - Before flip (or when `tx.flip_epoch < current_flip_epoch`, i.e. a
+    ///   pre-flip in-flight transaction finishing after the flip): enqueues to
+    ///   the mirror worker and records in retention with `pre_flip = true`.
+    /// - After flip with `tx.flip_epoch >= current_flip_epoch`: does NOT
+    ///   enqueue (prevents double-execution on the promoted target), and keeps
+    ///   the transaction in the retention ring with `pre_flip = false`.
+    ///
+    /// Returns `true` if the transaction was enqueued to the mirror worker.
+    pub fn offer_committed_tx(&self, mut tx: CommittedTx) -> bool {
+        if tx.statements.is_empty() {
+            return false;
+        }
+        tx.tx_seq = self.next_tx_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        if tx.committed_at_ms == 0 {
+            tx.committed_at_ms = now_epoch_ms();
+        }
+        let current_epoch = self.flip_epoch();
+        let is_post_flip = self.is_flipped() && tx.flip_epoch >= current_epoch;
+        tx.pre_flip = !is_post_flip;
+
+        if is_post_flip {
+            self.retention.lock().record(tx, false);
+            self.metrics
+                .post_flip_retained
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if !self.sampled_in() {
+            self.note_unmirrored(tx.statements.len());
+            return false;
+        }
+        self.retention.lock().record(tx.clone(), false);
+        match self.tx.try_send(MirrorItem::Tx(tx)) {
+            Ok(()) => {
+                self.metrics.enqueued.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Mirror one committed extended-protocol write (parameterized SQL).
+    pub fn offer_extended_write(
+        &self,
+        sql: &str,
+        params: Vec<Option<String>>,
+        tx_flip_epoch: Option<u64>,
+    ) -> bool {
+        self.offer_committed_tx(CommittedTx {
+            tx_seq: 0,
+            flip_epoch: tx_flip_epoch.unwrap_or_else(|| self.flip_epoch()),
+            origin: MirrorOrigin::Extended,
+            statements: vec![MirrorStatement::with_params(sql, params)],
+            pre_flip: true,
+            committed_at_ms: now_epoch_ms(),
+        })
+    }
+
+    /// Mirror one committed gateway write (HTTP, GraphQL, MCP).
+    pub fn offer_gateway_write(
+        &self,
+        sql: &str,
+        params: Vec<Option<String>>,
+        tx_flip_epoch: Option<u64>,
+    ) -> bool {
+        self.offer_committed_tx(CommittedTx {
+            tx_seq: 0,
+            flip_epoch: tx_flip_epoch.unwrap_or_else(|| self.flip_epoch()),
+            origin: MirrorOrigin::Gateway,
+            statements: vec![MirrorStatement::with_params(sql, params)],
+            pre_flip: true,
+            committed_at_ms: now_epoch_ms(),
+        })
+    }
 }
 
 /// Spawn the mirror worker. Returns a handle for the data path to feed.
 pub fn spawn(config: MirrorConfig) -> MirrorHandle {
-    let (tx, rx) = mpsc::channel::<String>(config.queue_size.max(1));
+    let (tx, rx) = mpsc::channel::<MirrorItem>(config.queue_size.max(1));
     let metrics = Arc::new(MirrorMetrics::default());
+    let retention = Arc::new(Mutex::new(RetentionState::default()));
     #[cfg(feature = "oads")]
     let oads = Arc::new(arc_swap::ArcSwapOption::empty());
     let handle = MirrorHandle {
@@ -166,13 +534,17 @@ pub fn spawn(config: MirrorConfig) -> MirrorHandle {
         writes_only: config.writes_only,
         target: format!("{}:{}", config.backend_host, config.backend_port),
         metrics: metrics.clone(),
+        flipped: Arc::new(AtomicBool::new(false)),
+        flip_epoch: Arc::new(AtomicU64::new(0)),
+        next_tx_seq: Arc::new(AtomicU64::new(0)),
+        retention: retention.clone(),
         #[cfg(feature = "oads")]
         oads: oads.clone(),
     };
     #[cfg(feature = "oads")]
-    tokio::spawn(worker(config, rx, metrics, oads));
+    tokio::spawn(worker(config, rx, metrics, retention, oads));
     #[cfg(not(feature = "oads"))]
-    tokio::spawn(worker(config, rx, metrics));
+    tokio::spawn(worker(config, rx, metrics, retention));
     handle
 }
 
@@ -422,10 +794,47 @@ pub async fn snapshot_tables(
     Ok(report)
 }
 
+async fn apply_tx(
+    client: &mut BackendClient,
+    tx: &CommittedTx,
+) -> crate::backend::BackendResult<()> {
+    let multi = tx.statements.len() > 1;
+    if multi {
+        client.simple_query("BEGIN").await?;
+    }
+    let result = async {
+        for stmt in &tx.statements {
+            if stmt.params.is_empty() {
+                client.simple_query(&stmt.sql).await?;
+            } else {
+                let params: Vec<ParamValue> = stmt
+                    .params
+                    .iter()
+                    .map(|p| match p {
+                        Some(s) => ParamValue::Text(s.clone()),
+                        None => ParamValue::Null,
+                    })
+                    .collect();
+                client.query_with_params(&stmt.sql, &params).await?;
+            }
+        }
+        if multi {
+            client.simple_query("COMMIT").await?;
+        }
+        Ok(())
+    }
+    .await;
+    if result.is_err() && multi {
+        let _ = client.simple_query("ROLLBACK").await;
+    }
+    result
+}
+
 async fn worker(
     config: MirrorConfig,
-    mut rx: mpsc::Receiver<String>,
+    mut rx: mpsc::Receiver<MirrorItem>,
     metrics: Arc<MirrorMetrics>,
+    retention: Arc<Mutex<RetentionState>>,
     #[cfg(feature = "oads")] oads: Arc<arc_swap::ArcSwapOption<crate::oads::OadsRegistry>>,
 ) {
     let bcfg = BackendConfig {
@@ -443,7 +852,7 @@ async fn worker(
     tracing::info!(target = %bcfg.address(), "traffic mirror worker started");
 
     let mut client: Option<BackendClient> = None;
-    while let Some(sql) = rx.recv().await {
+    while let Some(item) = rx.recv().await {
         // (Re)connect lazily so a temporarily-down mirror doesn't crash-loop.
         if client.is_none() {
             match BackendClient::connect(&bcfg).await {
@@ -457,13 +866,26 @@ async fn worker(
             }
         }
         let c = client.as_mut().unwrap();
-        if let Err(e) = c.simple_query(&sql).await {
+        let (tx_seq, res) = match &item {
+            MirrorItem::Simple(sql) => (None, c.simple_query(sql).await.map(|_| ())),
+            MirrorItem::Tx(tx) => (Some(tx.tx_seq), apply_tx(c, tx).await),
+        };
+        #[cfg(feature = "oads")]
+        let event_sql = match &item {
+            MirrorItem::Simple(sql) => sql.clone(),
+            MirrorItem::Tx(tx) => tx
+                .statements
+                .first()
+                .map(|s| s.sql.clone())
+                .unwrap_or_default(),
+        };
+        if let Err(e) = res {
             metrics.errors.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "oads")]
             if let Some(reg) = oads.load_full() {
                 reg.notify_mesh_event(&crate::oads::OadsMeshEvent {
                     target: bcfg.address(),
-                    sql: sql.clone(),
+                    sql: event_sql,
                     applied: false,
                     error: Some(e.to_string()),
                 });
@@ -475,11 +897,14 @@ async fn worker(
             }
         } else {
             metrics.mirrored.fetch_add(1, Ordering::Relaxed);
+            if let Some(seq) = tx_seq {
+                retention.lock().mark_applied(seq);
+            }
             #[cfg(feature = "oads")]
             if let Some(reg) = oads.load_full() {
                 reg.notify_mesh_event(&crate::oads::OadsMeshEvent {
                     target: bcfg.address(),
-                    sql: sql.clone(),
+                    sql: event_sql,
                     applied: true,
                     error: None,
                 });
@@ -565,5 +990,211 @@ mod tests {
         let st = status("mirror:5432", true, &m);
         assert_eq!((st.unmirrored, st.lag), (1, 0));
         assert!(!st.migration_ready);
+    }
+
+    async fn spawn_recording_pg() -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let len = stream.read_u32().await.ok()? as usize;
+                    let mut startup = vec![0u8; len.saturating_sub(4)];
+                    stream.read_exact(&mut startup).await.ok()?;
+                    stream
+                        .write_all(&frame(b'R', &0u32.to_be_bytes()))
+                        .await
+                        .ok()?;
+                    stream.write_all(&frame(b'Z', b"I")).await.ok()?;
+                    while let Ok(tag) = stream.read_u8().await {
+                        let len = stream.read_u32().await.ok()? as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        stream.read_exact(&mut body).await.ok()?;
+                        match tag {
+                            b'X' => return Some(()),
+                            b'Q' => {
+                                let sql = String::from_utf8_lossy(
+                                    body.strip_suffix(b"\0").unwrap_or(&body),
+                                )
+                                .into_owned();
+                                recorded.lock().push(format!("Q:{sql}"));
+                                let mut out = frame(b'C', b"OK\0");
+                                out.extend(frame(b'Z', b"I"));
+                                stream.write_all(&out).await.ok()?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(())
+                });
+            }
+        });
+        (port, seen, handle)
+    }
+
+    #[tokio::test]
+    async fn committed_tx_extended_and_gateway_writes_mirror_while_rollbacks_are_dropped() {
+        let (port, seen, task) = spawn_recording_pg().await;
+        let cfg = MirrorConfig {
+            enabled: true,
+            backend_host: "127.0.0.1".into(),
+            backend_port: port,
+            backend_user: "postgres".into(),
+            sample_rate: 1.0,
+            writes_only: true,
+            queue_size: 16,
+            ..MirrorConfig::default()
+        };
+        let handle = spawn(cfg);
+
+        // Rolled-back staged transaction must never hit the mirror.
+        let mut buf = TxMirrorBuffer::default();
+        buf.begin(MirrorOrigin::Simple, handle.flip_epoch());
+        buf.push_simple("INSERT INTO rolled_back VALUES (1)");
+        buf.rollback();
+        assert!(buf.take_committed().is_none());
+
+        // Multi-statement committed transaction (mixed simple + extended param).
+        buf.begin(MirrorOrigin::Extended, handle.flip_epoch());
+        buf.push_simple("INSERT INTO orders (id) VALUES (1)");
+        buf.push(
+            "INSERT INTO order_items (order_id, sku) VALUES ($1, $2)",
+            vec![Some("1".into()), Some("book".into())],
+        );
+        let tx = buf.take_committed().unwrap();
+        assert!(handle.offer_committed_tx(tx));
+
+        // Direct extended and gateway convenience hooks.
+        assert!(handle.offer_extended_write(
+            "UPDATE accounts SET balance = $1 WHERE id = $2",
+            vec![Some("99".into()), Some("7".into())],
+            None,
+        ));
+        assert!(handle.offer_gateway_write(
+            "INSERT INTO api_events (name) VALUES ($1)",
+            vec![Some("signup".into())],
+            None,
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handle.metrics.mirrored.load(Ordering::Relaxed) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "mirror worker timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(handle.status().migration_ready);
+
+        let recorded = seen.lock().clone();
+        assert!(
+            !recorded.iter().any(|s| s.contains("rolled_back")),
+            "rolled-back writes must never reach mirror: {recorded:?}"
+        );
+        assert_eq!(
+            recorded,
+            vec![
+                "Q:BEGIN",
+                "Q:INSERT INTO orders (id) VALUES (1)",
+                "Q:INSERT INTO order_items (order_id, sku) VALUES ('1', 'book')",
+                "Q:COMMIT",
+                "Q:UPDATE accounts SET balance = '99' WHERE id = '7'",
+                "Q:INSERT INTO api_events (name) VALUES ('signup')",
+            ]
+        );
+        assert_eq!(handle.retained().len(), 3);
+        assert!(handle
+            .retained()
+            .iter()
+            .all(|r| r.applied_to_mirror && r.tx.pre_flip));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn post_flip_retention_drains_preflip_without_reapplying_postflip_and_supports_rollback()
+    {
+        let (port, seen, task) = spawn_recording_pg().await;
+        let cfg = MirrorConfig {
+            enabled: true,
+            backend_host: "127.0.0.1".into(),
+            backend_port: port,
+            backend_user: "postgres".into(),
+            sample_rate: 1.0,
+            writes_only: true,
+            queue_size: 16,
+            ..MirrorConfig::default()
+        };
+        let handle = spawn(cfg);
+        handle.set_retention(RetentionConfig {
+            window: Duration::from_secs(30),
+            max_entries: 4,
+        });
+
+        let pre_epoch = handle.flip_epoch();
+        assert!(!handle.is_flipped());
+        let flip_epoch = handle.mark_flipped();
+        assert!(handle.is_flipped());
+        assert_eq!(flip_epoch, pre_epoch + 1);
+
+        // Pre-flip in-flight transaction finishing AFTER the flip still drains.
+        let mut inflight = TxMirrorBuffer::default();
+        inflight.begin(MirrorOrigin::Simple, pre_epoch);
+        inflight.push_simple("INSERT INTO t VALUES ('pre_flip_inflight')");
+        assert!(handle.offer_committed_tx(inflight.take_committed().unwrap()));
+
+        // Post-flip writes executed on promoted target are retained ONLY, never
+        // re-applied to the mirror worker (zero duplicate execution).
+        assert!(!handle.offer_gateway_write(
+            "INSERT INTO t VALUES ($1)",
+            vec![Some("post_flip_gw".into())],
+            Some(flip_epoch),
+        ));
+        handle.offer("INSERT INTO t VALUES ('post_flip_simple')", true);
+        assert_eq!(handle.metrics.enqueued.load(Ordering::Relaxed), 1);
+        assert_eq!(handle.metrics.post_flip_retained.load(Ordering::Relaxed), 2);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handle.metrics.mirrored.load(Ordering::Relaxed) < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pre-flip drain timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            seen.lock().clone(),
+            vec!["Q:INSERT INTO t VALUES ('pre_flip_inflight')"]
+        );
+
+        // Rollback clears `flipped` and returns the post-flip delta intact.
+        let delta = handle.rollback_flip();
+        assert!(!handle.is_flipped());
+        assert_eq!(delta.len(), 2);
+        assert!(delta.iter().all(|r| !r.tx.pre_flip && !r.applied_to_mirror));
+
+        // Retention cap evicts oldest entries cleanly.
+        for i in 0..5 {
+            handle.mark_flipped();
+            let ep = handle.flip_epoch();
+            let _ = handle.offer_gateway_write(
+                "INSERT INTO t VALUES ($1)",
+                vec![Some(format!("x{i}"))],
+                Some(ep),
+            );
+        }
+        assert_eq!(handle.retained().len(), 4);
+        task.abort();
     }
 }
