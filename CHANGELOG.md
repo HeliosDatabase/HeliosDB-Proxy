@@ -7,9 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.5.1] - 2026-12-26
+
+Patch release fixing a static-failover Transaction Replay race where a session stayed bound to an unhealthy home node, plus test, performance-gate, and CI toolchain hardening. No configuration or protocol changes from `3.5.0`. Notes: [docs/releases/3.5.1.md](docs/releases/3.5.1.md).
+
+### Fixed
+
+- **Static-failover session re-homing during Transaction Replay:** when a non-sharded session's home node becomes unhealthy, the session is now eligible to re-home onto the healthy node instead of failing or staying pinned to the unhealthy backend (`fault_matrix` regression case `savepoint/sent:Z:BEGIN@1/crash/1`).
+
+### Added
+
+- **Real-daemon HA fault matrix & mutant harness (`tests/fault_matrix`).** Exercises failover during savepoints, `COPY`, extended protocol, and `SIGUSR2`, with a mutant-checking harness to verify detection coverage.
+- **Real-server sharding test battery (`tests/sharding_battery`).** Differential and crash-point test suite against PostgreSQL 18 reference and shard servers (offline tests run without servers; server tests require `HELIOS_SHARD_PG_URLS` or `HELIOS_SHARD_PG_BIN`).
+
 ### Changed
 
 - **User-path performance gate (`scripts/perf-gate-userpath.sh`, `scripts/regress/compare-usertp.py`).** Gates read cells as well as committed-write cells (exit `1` on regression/collapse/failed txns, exit `2` for `INVALID` runs such as reused labels or thread/protocol/backend mismatches; `GATE_SCOPE=committed_write` keeps the pre-3.6.0 rule for comparisons), records full run metadata in `<label>-compare-summary.json`, adds HeliosDB-Nano backend support (`BK=nano` / `REGRESS_BACKEND`), and adds `scripts/perf-gate-selfcheck.sh` to verify noise bounds and a `5%` planted slowdown (`scripts/regress/slow-process.py`).
+- **CI Rust toolchain pin:** pins GitHub Actions `ci.yml` and `release.yml` Rust jobs to `1.101.0` so compiler updates cannot break releases unexpectedly (`msrv` stays `1.86`).
 
 ## [3.5.0] - 2026-12-25
 

@@ -1,6 +1,6 @@
 [package]
 name = "heliosdb-proxy"
-version = "3.5.0"
+version = "3.5.1"
 edition = "2021"
 rust-version = "1.86"
 description = "HeliosProxy - Apache-2.0 Rust PostgreSQL wire proxy: pooling with RLS multiplexing, failover-safe Transaction Replay, causal LSN reads, 1-hop sharding, catalog-verified cache, zero-trust auth, WASM plugins, and HTTP/GraphQL/MCP gateways"

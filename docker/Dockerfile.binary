@@ -8,7 +8,7 @@
 FROM debian:bookworm-slim
 
 ARG TARGETARCH
-ARG VERSION=3.5.0
+ARG VERSION=3.5.1
 ARG REVISION=unknown
 ARG CREATED=unknown
 

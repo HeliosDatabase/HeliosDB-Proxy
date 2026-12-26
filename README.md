@@ -44,7 +44,7 @@ HeliosProxy works at the PostgreSQL wire protocol level (`v3.0` / PG 18 `v3.2`),
 
 ```
 ┌──────────────┐     ┌───────────────────────────────────────────────┐     ┌──────────────────┐
-│              │     │                HeliosProxy 3.5.0              │     │ Primary / Shards │
+│              │     │                HeliosProxy 3.5.1              │     │ Primary / Shards │
 │  Application ├────►│  Pooling · R/W Split · 1-Hop Sharding · TR    ├────►│ (PG / HeliosDB)  │
 │  (any PG     │     │  ───────────────────────────────────────────  │     └──────────────────┘
 │   driver)    │     │  Optional: Cache · Auth · WASM · HTTP/GQL/MCP │     ┌──────────────────┐
@@ -82,7 +82,7 @@ heliosdb-proxy top --admin http://127.0.0.1:9090 --once --ascii
 docker rm -f hp-demo-pg
 ```
 
-- **Prebuilt binaries, installer & multi-arch Docker (`all-features,postgres-topology,oads,observability`):** grab Linux/macOS binaries from [GitHub Releases](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases) (or run `scripts/install.sh`), install via Homebrew (`brew tap heliosdatabase/tap && brew install heliosdb-proxy`), or run multi-arch `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0` (`linux/amd64`, `linux/arm64`).
+- **Prebuilt binaries, installer & multi-arch Docker (`all-features,postgres-topology,oads,observability`):** grab Linux/macOS binaries from [GitHub Releases](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases) (or run `scripts/install.sh`), install via Homebrew (`brew tap heliosdatabase/tap && brew install heliosdb-proxy`), or run multi-arch `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.1` (`linux/amd64`, `linux/arm64`).
 - **Config-file setup:** start from [config/proxy.ha-continuity.toml](config/proxy.ha-continuity.toml) (`tr_enabled = true`, `tr_mode = "transaction"`) for HA continuity, or [config/proxy.minimal.toml](config/proxy.minimal.toml) for a bare pooler — validate offline with `heliosdb-proxy check --strict -c config/proxy.ha-continuity.toml`.
 - **Live 3-cluster arena:** compare HeliosDB-Nano v5.0, PostgreSQL 18.4 HA, and Citus 13 side-by-side in `heliosdb-proxy top` with `./demos/top-arena/demo.sh up` ([demos/top-arena](demos/top-arena/README.md)).
 
@@ -101,7 +101,7 @@ If HeliosProxy saves you a PgBouncer plus an HAProxy, a ⭐ helps others find it
 | Follows promoted primary | Yes (`postgres`, `patroni`, `heliosdb` providers) | No (re-point config/DNS) [2] | Via external health checks [4][5] |
 | Query cache & extensibility | Opt-in commit-aware cache; sandboxed WASM plugins | None | HTTP cache only; Lua [5] |
 | Promotes / fences databases | No by default (pairs with Patroni / HA manager) | No | No |
-| Maturity & ecosystem | `v3.5.0` · `#![forbid(unsafe_code)]` · `3,761` Rust tests passed · `13`-engine live matrix, recorded for `3.3.2` (newer ecosystem) | Very mature (decades) | Very mature (decades) |
+| Maturity & ecosystem | `v3.5.1` · `#![forbid(unsafe_code)]` · `3,761` Rust tests passed (`3.5.0` baseline) · `13`-engine live matrix, recorded for `3.3.2` (newer ecosystem) | Very mature (decades) | Very mature (decades) |
 
 *Competitor cells checked against official docs on 2026-10-12: [1] [PgBouncer features](https://www.pgbouncer.org/features.html) · [2] [PgBouncer config](https://www.pgbouncer.org/config.html) · [3] [PgBouncer 1.24](https://www.pgbouncer.org/2025/01/pgbouncer-1.24.0) · [4] [Patroni REST API](https://patroni.readthedocs.io/en/latest/rest_api.html) · [5] [HAProxy 3.0 manual](https://docs.haproxy.org/3.0/configuration.html).*
 
@@ -159,7 +159,7 @@ Part of the **HeliosDatabase** family: [HeliosDB-Nano](https://github.com/Helios
 | Admin REST API, `/api/stats`, Prometheus & Web UI | [docs/admin-api.md](docs/admin-api.md) |
 | Cargo feature flags & subsystem wiring (`src/capabilities.rs`) | [docs/feature-flags.md](docs/feature-flags.md) |
 | 13-engine compatibility matrix | [docs/compatibility.md](docs/compatibility.md) |
-| `3.5.0` release notes | [docs/releases/3.5.0.md](docs/releases/3.5.0.md) · [v3.5.0 JSON-LD](docs/release-notes/v3.5.0.jsonld) |
+| `3.5.1` release notes | [docs/releases/3.5.1.md](docs/releases/3.5.1.md) · [v3.5.1 JSON-LD](docs/release-notes/v3.5.1.jsonld) |
 | Machine-readable benchmark summary (`3.3.x` results) | [summary.json](docs/benchmarks/summary.json) |
 | LLM & MCP agent machine specs | [`llms.txt`](llms.txt) · [`docs/llms.txt`](docs/llms.txt) · [`context7.json`](context7.json) · [`server.json`](server.json) · [`smithery.yaml`](smithery.yaml) |
 
@@ -177,10 +177,10 @@ Apache-2.0 ([LICENSE](LICENSE)). Community contributions are welcome — open an
 
 ```yaml
 project: heliosdb-proxy
-version: 3.5.0
+version: 3.5.1
 msrv: "1.86"
 license: Apache-2.0
-image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0
+image: ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.1
 default_ports:
   pg_wire: 6432
   admin_http: 9090 # loopback-only unless admin_token or admin_allow_insecure is set
@@ -209,7 +209,7 @@ heliosdb-proxy install skills
 - `llms.txt` & `docs/llms.txt` — compact LLM/crawler capability specs and validated `proxy.toml` recipes
 - `context7.json` / `server.json` / `smithery.yaml` / `glama.json` — Context7 & MCP Registry manifests
 - `docs/FAQ.md` — 14 citation-ready technical Q&As and explicit non-use-case boundaries
-- `docs/release-notes/v3.5.0.jsonld` & `docs/benchmarks/summary.json` — Schema.org `@graph` metadata and structured benchmark JSON (`3.3.x` results)
+- `docs/release-notes/v3.5.1.jsonld` & `docs/benchmarks/summary.json` — Schema.org `@graph` metadata and structured benchmark JSON (`3.3.x` results)
 - `config/proxy.minimal.toml` / `config/proxy.full.toml` — minimal and full config schemas
 - `docs/comparisons.md` & `docs/comparisons/` — competitor matrices and focused 1-v-1 guides
 - `examples/starters/` & `examples/builders/` — validated Docker Compose starters and TypeScript/JWT/MCP stacks
@@ -218,11 +218,11 @@ heliosdb-proxy install skills
 - `docs/sharding.md` — shard keys, `SHARD REFERENCE`, `two_phase_commit_mode`, standby offload
 - `docs/admin-api.md` — all HTTP admin, metrics, chaos, shadow, replay, upgrade, and sharding endpoints
 - `docs/fleet-and-ha.md` — `heliosdb-proxy top`, `/api/admin/tune`, `[fleet]`, `[switchover]`
-- `docs/releases/3.5.0.md` & `CHANGELOG.md` — exact `3.5.0` release delta
+- `docs/releases/3.5.1.md` & `CHANGELOG.md` — exact `3.5.1` release delta
 - `docs/benchmarks/top-arena-durability-parity-2026-12.json` — full 27-run parity + drill dataset
 - `AGENTS.md` — repository build, test, clippy, and style rules
 
-### Non-Negotiable `3.5.0` Config Invariants
+### Non-Negotiable `3.5.1` Config Invariants
 
 - Top-level keys (`listen_address`, `admin_address`) live at the TOML root — there is **no** `[proxy]` table.
 - Pooling mode lives under `[pool_mode] mode = "session" | "transaction" | "statement"`, not `[pool]`.
