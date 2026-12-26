@@ -168,6 +168,7 @@ pub mod cursor_restore;
 pub mod failover_replay;
 pub mod journal_capture;
 pub mod journal_store;
+pub mod release_manifest;
 pub mod replay;
 pub mod session_migrate;
 pub mod transaction_journal;
