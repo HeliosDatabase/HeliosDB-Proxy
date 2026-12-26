@@ -89,6 +89,10 @@ impl ProxyServer {
         let policy = policy
             .with_backend_tls(backend_tls_mode, backend_tls_cfg.clone())
             .with_route_explainer(self.state.clone());
+        let policy = match self.state.mirror.as_ref() {
+            Some(mirror) => policy.with_mirror(mirror.clone()),
+            None => policy,
+        };
         #[cfg(feature = "oads")]
         let policy = policy.with_oads_registry(self.state.oads.load_full());
         if self.config.branch.enabled {

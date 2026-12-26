@@ -973,8 +973,16 @@ impl McpMemory {
         params: &[Option<&str>],
         ctx: &MemoryCall<'_>,
     ) -> Result<BoundedQueryResult, Refusal> {
+        let mirror_flip_epoch = ctx.policy.mirror_flip_epoch();
         let res = self.query(client, sql, params, 1, ctx.cfg).await;
         ctx.policy.note_statement(sql, GatewayKind::Mcp).await;
+        if res.is_ok() && ctx.policy.has_mirror() {
+            ctx.policy.offer_gateway_write(
+                sql,
+                params.iter().map(|p| p.map(str::to_string)).collect(),
+                mirror_flip_epoch,
+            );
+        }
         res
     }
 
