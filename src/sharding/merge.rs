@@ -1,28 +1,43 @@
-//! Bounded-memory streaming scatter-gather merge engine (`PX-W09` `S2`).
+//! Scatter-gather SQL planner, wire encoder, and batch/streaming merge facade (`PX-W09` `S2`, Wave 2).
 //!
-//! Executes cross-shard `SELECT` queries concurrently across shards bounded by
-//! `max_scatter_wait_ms` and `max_merge_memory_bytes` (`53200` on memory overflow),
-//! rewriting `AVG`/`LIMIT+OFFSET`/`COUNT`/`SUM`/`MIN`/`MAX` cleanly and supporting
-//! `ORDER BY`, `DISTINCT`, `GROUP BY`, `HAVING`, `STRING_AGG`/`ARRAY_AGG`/`BOOL_*`,
-//! and `partial_results = "fail" | "warn"`.
+//! Compiles cross-shard `SELECT` queries into a [`ScatterPlan`] that pushes
+//! `ORDER BY` (including group-key ordering for streaming `GROUP BY` and full-row
+//! ordering for streaming `DISTINCT`), expands `LIMIT + OFFSET`, rewrites `AVG`
+//! into exact `(SUM, COUNT)` pairs, projects hidden `GROUP BY`/`ORDER BY` keys,
+//! strips `HAVING`/`OFFSET`, and delegates execution to the bounded-memory
+//! streaming k-way merge engine in [`crate::sharding::stream_merge`].
 
 use crate::backend::{BackendClient, BackendConfig, ColumnMeta, QueryResult, TextValue};
 use crate::config::PartialResultPolicy;
 use crate::protocol::{ErrorResponse, Message, MessageType};
+use crate::sharding::pg_binary::{self, PgNumeric};
+use crate::sharding::stream_merge::{
+    stream_merge_shards, ShardStreamError, VecRowSink, VecRowSource,
+};
 use crate::sql_lex::{Piece, Pieces};
 use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Ordering;
 use std::time::Duration;
 
 /// Sort direction for one `ORDER BY` key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SortKey {
-    /// Resolved 0-based column index (or fallback column name when resolved lazily).
+    /// Lowercase column name or alias (e.g. `"total"` or `"__hdb_ord_0"`).
     pub col_name: String,
+    /// Optional raw expression with qualifier (e.g. `"i.id"`).
+    #[serde(default)]
+    pub raw_expr: String,
     pub positional_1based: Option<usize>,
     pub descending: bool,
     pub nulls_first: Option<bool>,
+}
+
+/// One `GROUP BY` reference (by column name/expression or 1-based position).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupByKey {
+    Name { col: String, raw_expr: String },
+    Positional(usize),
 }
 
 /// Supported cross-shard aggregate function merged in-proxy.
@@ -43,9 +58,13 @@ pub enum AggOp {
 pub struct ProjectedAgg {
     pub op: AggOp,
     pub output_name: String,
+    /// Canonical lowercase aggregate call (e.g. `"count(*)"`, `"sum(amt)"`) for HAVING matching.
+    pub canonical_expr: String,
     /// Indices inside the rewritten shard result (for `Avg`: `(sum_idx, count_idx)`).
     pub shard_sum_idx: usize,
     pub shard_cnt_idx: Option<usize>,
+    /// Extracted string separator for `STRING_AGG(col, '<sep>')` (defaults to `","`).
+    pub string_agg_sep: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +77,7 @@ pub enum HavingCmp {
     Ne,
 }
 
+/// Legacy single-predicate `HAVING` summary (preserved for backwards API inspection).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HavingFilter {
     pub col_name: String,
@@ -65,180 +85,630 @@ pub struct HavingFilter {
     pub threshold: f64,
 }
 
-/// Parsed scatter-gather rewrite & merge plan.
+/// Compound `HAVING` boolean predicate tree evaluated with exact typed comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HavingExpr {
+    And(Box<HavingExpr>, Box<HavingExpr>),
+    Or(Box<HavingExpr>, Box<HavingExpr>),
+    Cmp {
+        target: String,
+        agg_fn_fallback: Option<String>,
+        op: HavingCmp,
+        rhs_text: String,
+    },
+    IsNull {
+        target: String,
+        agg_fn_fallback: Option<String>,
+        negated: bool,
+    },
+}
+
+/// One projected visible column from the original `SELECT` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedSelectItem {
+    pub output_name: String,
+    pub raw_expr: String,
+    pub shard_start_idx: usize,
+    pub is_agg: bool,
+}
+
+/// Parsed scatter-gather rewrite & streaming merge plan.
 #[derive(Debug, Clone)]
 pub struct ScatterPlan {
     pub original_sql: String,
     pub shard_sql: String,
     pub distinct: bool,
+    /// True when shard SQL orders by all projected columns so streaming `DISTINCT`
+    /// only retains the single previous row (`O(1)` memory).
+    pub distinct_sorted_all: bool,
+    /// User-requested `ORDER BY` keys (against output columns).
     pub order_by: Vec<SortKey>,
+    /// Sort keys matching the order emitted by each shard for non-grouped k-way merge.
+    pub merge_sort_keys: Vec<SortKey>,
     pub limit: Option<usize>,
     pub offset: usize,
+    /// Legacy lowercase group-by column names.
     pub group_by_cols: Vec<String>,
+    /// Structured `GROUP BY` keys (supporting positional `GROUP BY 1` and hidden columns).
+    pub group_by_keys: Vec<GroupByKey>,
+    /// Sort keys that shards are ordered by for streaming `GROUP BY` merge.
+    pub group_sort_keys: Vec<SortKey>,
+    /// True when `shard_sql` was guaranteed to sort by `group_sort_keys`.
+    pub group_order_pushed: bool,
+    /// True when a grouped query has a post-aggregate `ORDER BY` not satisfied by `group_sort_keys`.
+    pub needs_post_group_sort: bool,
     pub aggregates: Vec<ProjectedAgg>,
     pub having: Option<HavingFilter>,
+    pub having_expr: Option<HavingExpr>,
+    /// 0-based shard column indices appended internally (`__hdb_grp_*` / `__hdb_ord_*`)
+    /// that must be stripped before sending `RowDescription`/`DataRow` to the client.
+    pub hidden_shard_cols: Vec<usize>,
+    /// Mapping from 0-based original SELECT item index -> 0-based shard column index.
+    pub orig_to_shard_pos: Vec<usize>,
     pub window_partition_pushed_down: bool,
 }
 
 impl ScatterPlan {
-    /// Analyze `sql` and rewrite shard SQL (`LIMIT+OFFSET` expansion & `AVG -> SUM, COUNT`).
+    /// Analyze `sql` and compile a streaming scatter-gather rewrite plan.
     pub fn compile(sql: &str) -> Self {
         let trimmed = sql.trim().trim_end_matches(';').trim();
-        let words = lex_words(trimmed);
+        let toks = scan_tokens(trimmed);
+        let top_words = top_level_words(&toks);
 
-        let distinct = words.len() >= 2
-            && words[0].eq_ignore_ascii_case("SELECT")
-            && words[1].eq_ignore_ascii_case("DISTINCT");
-        let (limit, offset, limit_kw_char_pos) = parse_limit_offset(trimmed, &words);
-        let order_by = parse_order_by(&words);
-        let group_by_cols = parse_group_by(&words);
-        let having = parse_having(&words);
-        let window_partition_pushed_down = contains_seq_ci(&words, &["OVER", "("])
-            && contains_seq_ci(&words, &["PARTITION", "BY"]);
+        // Detect SELECT DISTINCT (excluding DISTINCT ON (...)).
+        let distinct = top_words.len() >= 2
+            && top_words[0].text.eq_ignore_ascii_case("SELECT")
+            && top_words[1].text.eq_ignore_ascii_case("DISTINCT")
+            && !top_words
+                .get(2)
+                .is_some_and(|w| w.text.eq_ignore_ascii_case("ON"));
 
-        // Detect SELECT ... FROM slice to handle AVG(x) -> SUM(x), COUNT(x) rewrite.
-        let (rewritten_select, aggregates) = rewrite_select_aggs(trimmed);
+        let window_partition_pushed_down = contains_seq_ci_all(&toks, &["OVER", "("])
+            && contains_seq_ci_all(&toks, &["PARTITION", "BY"]);
 
-        let mut shard_sql = rewritten_select.unwrap_or_else(|| trimmed.to_string());
-        if having.is_some() {
-            shard_sql = strip_having_clause(&shard_sql);
-        }
-        if let (Some(lim), true) = (limit, offset > 0) {
-            if let Some(pos) = rfind_kw_ci(&shard_sql, "LIMIT") {
-                let prefix = shard_sql[..pos].trim_end();
-                let expanded = lim.saturating_add(offset);
-                shard_sql = format!("{prefix} LIMIT {expanded}");
+        let clauses = locate_top_level_clauses(&toks, trimmed.len());
+        let (limit, offset) = parse_limit_offset_from_clauses(&toks, &clauses);
+        let mut order_by = parse_order_by_slice(&toks, clauses.order_by);
+        let group_by_keys = parse_group_by_slice(&toks, clauses.group_by);
+        let group_by_cols: Vec<String> = group_by_keys
+            .iter()
+            .map(|k| match k {
+                GroupByKey::Name { col, .. } => col.clone(),
+                GroupByKey::Positional(p) => p.to_string(),
+            })
+            .collect();
+        let having_expr = clauses
+            .having
+            .and_then(|(s, e)| parse_having_expr(&toks[s..e]));
+        let having = having_expr.as_ref().and_then(legacy_having_filter);
+
+        // Analyze SELECT list: AVG expansion, aggregates, projected columns, `*`.
+        let sel = analyze_select_list(trimmed);
+        let has_grouping = !sel.aggregates.is_empty() || !group_by_keys.is_empty();
+
+        let mut shard_items = sel.rewritten_items.clone();
+        let mut next_shard_col = sel.next_shard_col;
+        let mut hidden_shard_cols = Vec::new();
+        let mut did_select_rewrite = sel.did_rewrite;
+        let mut effective_group_keys = group_by_keys.clone();
+
+        // Project hidden GROUP BY columns when not in SELECT (and not SELECT *).
+        if !sel.has_star && sel.has_from && !effective_group_keys.is_empty() {
+            let mut hidden_idx = 0usize;
+            for gk in &mut effective_group_keys {
+                if let GroupByKey::Name { col, raw_expr } = gk {
+                    let already_projected = sel.projected.iter().any(|p| {
+                        !p.is_agg
+                            && (p.output_name.eq_ignore_ascii_case(col)
+                                || tail_ident(&p.raw_expr).eq_ignore_ascii_case(col))
+                    });
+                    if !already_projected {
+                        let alias = format!("__hdb_grp_{hidden_idx}");
+                        hidden_idx += 1;
+                        shard_items.push(format!("{raw_expr} AS {alias}"));
+                        hidden_shard_cols.push(next_shard_col);
+                        next_shard_col += 1;
+                        did_select_rewrite = true;
+                        *col = alias;
+                    }
+                }
             }
         }
-        let _ = limit_kw_char_pos;
+
+        // Project hidden ORDER BY columns for non-grouped, non-DISTINCT queries.
+        if !sel.has_star && sel.has_from && !has_grouping && !distinct && !order_by.is_empty() {
+            let mut hidden_idx = 0usize;
+            for sk in &mut order_by {
+                if sk.positional_1based.is_some() {
+                    continue;
+                }
+                let already_projected = sel.projected.iter().any(|p| {
+                    p.output_name.eq_ignore_ascii_case(&sk.col_name)
+                        || tail_ident(&p.raw_expr).eq_ignore_ascii_case(&sk.col_name)
+                });
+                if !already_projected && !sk.raw_expr.is_empty() && !sk.raw_expr.contains('(') {
+                    let alias = format!("__hdb_ord_{hidden_idx}");
+                    hidden_idx += 1;
+                    shard_items.push(format!("{} AS {alias}", sk.raw_expr));
+                    hidden_shard_cols.push(next_shard_col);
+                    next_shard_col += 1;
+                    did_select_rewrite = true;
+                    sk.col_name = alias;
+                }
+            }
+        }
+
+        // Determine shard ORDER BY & merge strategy.
+        let mut group_sort_keys = Vec::new();
+        let mut group_order_pushed = false;
+        let mut needs_post_group_sort = false;
+        let mut merge_sort_keys = order_by.clone();
+        let mut distinct_sorted_all = false;
+        let mut shard_order_by_clause: Option<String> = None;
+        let mut strip_shard_order_by = false;
+
+        // Remap a 1-based original SELECT position into the rewritten shard SELECT position.
+        let remap_pos1 = |pos1: usize| -> usize {
+            pos1.checked_sub(1)
+                .and_then(|i| sel.orig_to_shard_pos.get(i).copied())
+                .map(|s| s + 1)
+                .unwrap_or(pos1)
+        };
+
+        if !effective_group_keys.is_empty() {
+            // Build streaming GROUP BY shard ORDER BY clause.
+            // Check whether user's ORDER BY aligns with group keys so no post-sort is needed.
+            let plan_group = plan_group_order(
+                &effective_group_keys,
+                &group_by_keys,
+                &order_by,
+                &sel.projected,
+                &remap_pos1,
+            );
+            group_sort_keys = plan_group.group_sort_keys;
+            group_order_pushed = plan_group.pushed;
+            needs_post_group_sort = plan_group.needs_post_sort;
+            shard_order_by_clause = plan_group.shard_order_sql;
+            if !group_order_pushed && clauses.order_by.is_some() {
+                strip_shard_order_by = true;
+            }
+        } else if !sel.aggregates.is_empty() {
+            // Global aggregate (no GROUP BY): single output row, strip ORDER BY / LIMIT / OFFSET.
+            strip_shard_order_by = clauses.order_by.is_some();
+        } else if distinct && !sel.has_star && sel.has_from && !sel.projected.is_empty() {
+            // Push full-column ORDER BY so streaming DISTINCT needs only 1 previous row.
+            let n_cols = sel.projected.len();
+            let mut exprs = Vec::new();
+            let mut keys = Vec::new();
+            let mut covered_positions = std::collections::HashSet::new();
+
+            for sk in &order_by {
+                let expr = if let Some(p1) = sk.positional_1based {
+                    covered_positions.insert(p1);
+                    format_order_item(&remap_pos1(p1).to_string(), sk.descending, sk.nulls_first)
+                } else {
+                    if let Some(idx) = sel.projected.iter().position(|p| {
+                        p.output_name.eq_ignore_ascii_case(&sk.col_name)
+                            || tail_ident(&p.raw_expr).eq_ignore_ascii_case(&sk.col_name)
+                    }) {
+                        covered_positions.insert(idx + 1);
+                    }
+                    let base = if !sk.raw_expr.is_empty() {
+                        sk.raw_expr.as_str()
+                    } else {
+                        sk.col_name.as_str()
+                    };
+                    format_order_item(base, sk.descending, sk.nulls_first)
+                };
+                exprs.push(expr);
+                keys.push(sk.clone());
+            }
+            for p1 in 1..=n_cols {
+                if !covered_positions.contains(&p1) {
+                    let shard_p1 = remap_pos1(p1);
+                    exprs.push(shard_p1.to_string());
+                    keys.push(SortKey {
+                        col_name: sel.projected[p1 - 1].output_name.clone(),
+                        raw_expr: sel.projected[p1 - 1].raw_expr.clone(),
+                        positional_1based: Some(p1),
+                        descending: false,
+                        nulls_first: None,
+                    });
+                }
+            }
+            shard_order_by_clause = Some(format!("ORDER BY {}", exprs.join(", ")));
+            merge_sort_keys = keys;
+            distinct_sorted_all = true;
+        } else if !order_by.is_empty() && did_select_rewrite {
+            // Remap positional ORDER BY if AVG or hidden cols shifted anything (non-grouped).
+            let mut exprs = Vec::with_capacity(order_by.len());
+            for sk in &order_by {
+                let base = if let Some(p1) = sk.positional_1based {
+                    remap_pos1(p1).to_string()
+                } else if !sk.raw_expr.is_empty() {
+                    sk.raw_expr.clone()
+                } else {
+                    sk.col_name.clone()
+                };
+                exprs.push(format_order_item(&base, sk.descending, sk.nulls_first));
+            }
+            shard_order_by_clause = Some(format!("ORDER BY {}", exprs.join(", ")));
+        }
+
+        // Decide shard LIMIT clause.
+        let shard_limit_clause = if has_grouping || having_expr.is_some() {
+            // Never push LIMIT into shards for GROUP BY / aggregates / HAVING.
+            None
+        } else if distinct && !distinct_sorted_all && order_by.is_empty() {
+            // Unordered `SELECT DISTINCT *`: shards could overlap arbitrarily.
+            None
+        } else {
+            limit.map(|lim| format!("LIMIT {}", lim.saturating_add(offset)))
+        };
+
+        // Reconstruct `shard_sql` cleanly from original SQL slices.
+        let shard_sql = rebuild_shard_sql(
+            RebuildShardSqlArgs {
+                sql: trimmed,
+                clauses: &clauses,
+                sel: &sel,
+                did_select_rewrite,
+                shard_items: &shard_items,
+                orig_group_keys: &group_by_keys,
+                strip_having: having_expr.is_some(),
+                shard_order_by: shard_order_by_clause.as_deref(),
+                strip_order_by: strip_shard_order_by,
+                shard_limit: shard_limit_clause.as_deref(),
+                rewrite_limit_offset: limit.is_some() || offset > 0,
+            },
+            &remap_pos1,
+        );
 
         Self {
             original_sql: sql.to_string(),
             shard_sql,
             distinct,
+            distinct_sorted_all,
             order_by,
+            merge_sort_keys,
             limit,
             offset,
             group_by_cols,
-            aggregates,
+            group_by_keys: effective_group_keys,
+            group_sort_keys,
+            group_order_pushed,
+            needs_post_group_sort,
+            aggregates: sel.aggregates,
             having,
+            having_expr,
+            hidden_shard_cols,
+            orig_to_shard_pos: sel.orig_to_shard_pos,
             window_partition_pushed_down,
         }
     }
 }
 
-fn lex_words(sql: &str) -> Vec<String> {
+// =============================================================================
+// Top-Level SQL Tokenizer & Clause Scanner
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct SqlTok {
+    text: String,
+    raw: String,
+    start: usize,
+    depth: usize,
+    is_ident: bool,
+    is_str: bool,
+}
+
+fn scan_tokens(sql: &str) -> Vec<SqlTok> {
     let mut out = Vec::new();
-    for (_, piece) in Pieces::new(sql) {
+    let mut depth = 0usize;
+    for (start, piece) in Pieces::new(sql) {
         match piece {
             Piece::Space(_) | Piece::Comment(_) => {}
-            Piece::Text(t) | Piece::Number(t) | Piece::Rest(t) => out.push(t.to_string()),
-            Piece::Ident(id) => out.push(id.trim_matches('"').to_string()),
-            Piece::Str(s) => out.push(s.to_string()),
-            Piece::Dollar(d, _) => out.push(d.to_string()),
+            Piece::Rest(t) => {
+                if t == "(" {
+                    out.push(SqlTok {
+                        text: t.to_string(),
+                        raw: t.to_string(),
+                        start,
+                        depth,
+                        is_ident: false,
+                        is_str: false,
+                    });
+                    depth += 1;
+                } else if t == ")" {
+                    depth = depth.saturating_sub(1);
+                    out.push(SqlTok {
+                        text: t.to_string(),
+                        raw: t.to_string(),
+                        start,
+                        depth,
+                        is_ident: false,
+                        is_str: false,
+                    });
+                } else {
+                    out.push(SqlTok {
+                        text: t.to_string(),
+                        raw: t.to_string(),
+                        start,
+                        depth,
+                        is_ident: false,
+                        is_str: false,
+                    });
+                }
+            }
+            Piece::Text(t) | Piece::Number(t) => {
+                out.push(SqlTok {
+                    text: t.to_string(),
+                    raw: t.to_string(),
+                    start,
+                    depth,
+                    is_ident: false,
+                    is_str: false,
+                });
+            }
+            Piece::Ident(id) => {
+                out.push(SqlTok {
+                    text: id.trim_matches('"').to_string(),
+                    raw: id.to_string(),
+                    start,
+                    depth,
+                    is_ident: true,
+                    is_str: false,
+                });
+            }
+            Piece::Str(s) => {
+                out.push(SqlTok {
+                    text: s.to_string(),
+                    raw: s.to_string(),
+                    start,
+                    depth,
+                    is_ident: false,
+                    is_str: true,
+                });
+            }
+            Piece::Dollar(d, _) => {
+                out.push(SqlTok {
+                    text: d.to_string(),
+                    raw: d.to_string(),
+                    start,
+                    depth,
+                    is_ident: false,
+                    is_str: true,
+                });
+            }
         }
     }
     out
 }
 
-fn contains_seq_ci(words: &[String], seq: &[&str]) -> bool {
-    if seq.is_empty() || words.len() < seq.len() {
+fn top_level_words(toks: &[SqlTok]) -> Vec<&SqlTok> {
+    toks.iter().filter(|t| t.depth == 0).collect()
+}
+
+fn contains_seq_ci_all(toks: &[SqlTok], seq: &[&str]) -> bool {
+    if seq.is_empty() || toks.len() < seq.len() {
         return false;
     }
-    words.windows(seq.len()).any(|w| {
+    toks.windows(seq.len()).any(|w| {
         w.iter()
             .zip(seq.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            .all(|(a, b)| a.text.eq_ignore_ascii_case(b))
     })
 }
 
-fn parse_limit_offset(sql: &str, words: &[String]) -> (Option<usize>, usize, Option<usize>) {
-    let mut limit = None;
-    let mut offset = 0usize;
-    let mut limit_byte = None;
+/// Token index spans `(start_tok_idx, end_tok_idx)` and byte ranges of top-level clauses.
+#[derive(Debug, Default)]
+struct TopClauses {
+    group_by: Option<(usize, usize)>,
+    group_by_bytes: Option<(usize, usize)>,
+    having: Option<(usize, usize)>,
+    having_bytes: Option<(usize, usize)>,
+    order_by: Option<(usize, usize)>,
+    order_by_bytes: Option<(usize, usize)>,
+    limit_offset_bytes: Option<(usize, usize)>,
+    limit_tok: Option<usize>,
+    offset_tok: Option<usize>,
+    for_clause_byte: Option<usize>,
+}
+
+fn locate_top_level_clauses(toks: &[SqlTok], sql_len: usize) -> TopClauses {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        GroupBy,
+        Having,
+        OrderBy,
+        Limit,
+        Offset,
+        For,
+    }
+    let mut markers: Vec<(Kind, usize, usize)> = Vec::new(); // (kind, tok_idx_of_kw, tok_idx_of_body)
     let mut i = 0usize;
-    while i < words.len() {
-        if words[i].eq_ignore_ascii_case("LIMIT") {
-            if let Some(v) = words.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
-                limit = Some(v);
-                if limit_byte.is_none() {
-                    limit_byte = rfind_kw_ci(sql, "LIMIT");
-                }
+    while i < toks.len() {
+        if toks[i].depth == 0 && !toks[i].is_str && !toks[i].is_ident {
+            let t = toks[i].text.as_str();
+            if t.eq_ignore_ascii_case("GROUP")
+                && toks
+                    .get(i + 1)
+                    .is_some_and(|n| n.depth == 0 && n.text.eq_ignore_ascii_case("BY"))
+            {
+                markers.push((Kind::GroupBy, i, i + 2));
+                i += 2;
+                continue;
             }
-        } else if words[i].eq_ignore_ascii_case("OFFSET") {
-            if let Some(v) = words.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
-                offset = v;
+            if t.eq_ignore_ascii_case("HAVING") {
+                markers.push((Kind::Having, i, i + 1));
+                i += 1;
+                continue;
+            }
+            if t.eq_ignore_ascii_case("ORDER")
+                && toks
+                    .get(i + 1)
+                    .is_some_and(|n| n.depth == 0 && n.text.eq_ignore_ascii_case("BY"))
+            {
+                markers.push((Kind::OrderBy, i, i + 2));
+                i += 2;
+                continue;
+            }
+            if t.eq_ignore_ascii_case("LIMIT") {
+                markers.push((Kind::Limit, i, i + 1));
+                i += 1;
+                continue;
+            }
+            if t.eq_ignore_ascii_case("OFFSET") {
+                markers.push((Kind::Offset, i, i + 1));
+                i += 1;
+                continue;
+            }
+            if t.eq_ignore_ascii_case("FOR") {
+                markers.push((Kind::For, i, i + 1));
+                i += 1;
+                continue;
             }
         }
         i += 1;
     }
-    (limit, offset, limit_byte)
-}
 
-fn rfind_kw_ci(sql: &str, kw: &str) -> Option<usize> {
-    let lower = sql.to_ascii_lowercase();
-    let needle = kw.to_ascii_lowercase();
-    lower.rfind(&needle)
-}
+    let mut out = TopClauses::default();
+    let mut lo_start_byte: Option<usize> = None;
+    let mut lo_end_byte: Option<usize> = None;
 
-fn parse_order_by(words: &[String]) -> Vec<SortKey> {
-    let mut keys = Vec::new();
-    let Some(pos) = words
-        .windows(2)
-        .position(|w| w[0].eq_ignore_ascii_case("ORDER") && w[1].eq_ignore_ascii_case("BY"))
-    else {
-        return keys;
-    };
-    let mut i = pos + 2;
-    while i < words.len() {
-        if words[i].eq_ignore_ascii_case("LIMIT")
-            || words[i].eq_ignore_ascii_case("OFFSET")
-            || words[i].eq_ignore_ascii_case("FOR")
-        {
-            break;
+    for (idx, &(kind, kw_tok, body_tok)) in markers.iter().enumerate() {
+        let next_kw_tok = markers
+            .get(idx + 1)
+            .map(|&(_, nk, _)| nk)
+            .unwrap_or(toks.len());
+        let start_b = toks[kw_tok].start;
+        let end_b = if next_kw_tok < toks.len() {
+            toks[next_kw_tok].start
+        } else {
+            sql_len
+        };
+        match kind {
+            Kind::GroupBy => {
+                out.group_by = Some((body_tok, next_kw_tok));
+                out.group_by_bytes = Some((start_b, end_b));
+            }
+            Kind::Having => {
+                out.having = Some((body_tok, next_kw_tok));
+                out.having_bytes = Some((start_b, end_b));
+            }
+            Kind::OrderBy => {
+                out.order_by = Some((body_tok, next_kw_tok));
+                out.order_by_bytes = Some((start_b, end_b));
+            }
+            Kind::Limit => {
+                out.limit_tok = Some(body_tok);
+                lo_start_byte = Some(lo_start_byte.map_or(start_b, |p| p.min(start_b)));
+                lo_end_byte = Some(lo_end_byte.map_or(end_b, |p| p.max(end_b)));
+            }
+            Kind::Offset => {
+                out.offset_tok = Some(body_tok);
+                lo_start_byte = Some(lo_start_byte.map_or(start_b, |p| p.min(start_b)));
+                lo_end_byte = Some(lo_end_byte.map_or(end_b, |p| p.max(end_b)));
+            }
+            Kind::For => {
+                if out.for_clause_byte.is_none() {
+                    out.for_clause_byte = Some(start_b);
+                }
+            }
         }
-        if words[i] == "," {
+    }
+    if let (Some(s), Some(e)) = (lo_start_byte, lo_end_byte) {
+        out.limit_offset_bytes = Some((s, e));
+    }
+    out
+}
+
+fn parse_limit_offset_from_clauses(
+    toks: &[SqlTok],
+    clauses: &TopClauses,
+) -> (Option<usize>, usize) {
+    let limit = clauses
+        .limit_tok
+        .and_then(|idx| toks.get(idx))
+        .and_then(|t| t.text.parse::<usize>().ok());
+    let offset = clauses
+        .offset_tok
+        .and_then(|idx| toks.get(idx))
+        .and_then(|t| t.text.parse::<usize>().ok())
+        .unwrap_or(0);
+    (limit, offset)
+}
+
+fn parse_order_by_slice(toks: &[SqlTok], span: Option<(usize, usize)>) -> Vec<SortKey> {
+    let Some((start, end)) = span else {
+        return Vec::new();
+    };
+    let slice = &toks[start..end];
+    let mut keys = Vec::new();
+    let mut i = 0usize;
+    while i < slice.len() {
+        if slice[i].text == "," {
             i += 1;
             continue;
         }
-        let col_raw = words[i].clone();
-        // Skip alias prefix `t.col` -> `col`.
-        let col_name = if words.get(i + 1).is_some_and(|w| w == ".") {
-            i += 2;
-            words.get(i).cloned().unwrap_or(col_raw)
-        } else {
-            col_raw
-        };
-        let positional_1based = col_name.parse::<usize>().ok();
-        let mut descending = false;
-        let mut nulls_first = None;
-        i += 1;
-        while i < words.len() {
-            if words[i] == ","
-                || words[i].eq_ignore_ascii_case("LIMIT")
-                || words[i].eq_ignore_ascii_case("OFFSET")
-            {
-                break;
-            }
-            if words[i].eq_ignore_ascii_case("DESC") {
-                descending = true;
-            } else if words[i].eq_ignore_ascii_case("ASC") {
-                descending = false;
-            } else if words[i].eq_ignore_ascii_case("NULLS") {
-                if let Some(next) = words.get(i + 1) {
-                    if next.eq_ignore_ascii_case("FIRST") {
-                        nulls_first = Some(true);
-                        i += 1;
-                    } else if next.eq_ignore_ascii_case("LAST") {
-                        nulls_first = Some(false);
-                        i += 1;
-                    }
-                }
-            }
+        // Capture item until top-level comma.
+        let item_start = i;
+        while i < slice.len() && !(slice[i].depth == 0 && slice[i].text == ",") {
             i += 1;
         }
+        let item = &slice[item_start..i];
+        if item.is_empty() {
+            continue;
+        }
+        // Scan trailing ASC/DESC/NULLS FIRST/NULLS LAST modifiers.
+        let mut expr_end = item.len();
+        let mut descending = false;
+        let mut nulls_first = None;
+
+        // Parse trailing NULLS FIRST / NULLS LAST.
+        if expr_end >= 2
+            && item[expr_end - 2].depth == 0
+            && item[expr_end - 2].text.eq_ignore_ascii_case("NULLS")
+        {
+            if item[expr_end - 1].text.eq_ignore_ascii_case("FIRST") {
+                nulls_first = Some(true);
+                expr_end -= 2;
+            } else if item[expr_end - 1].text.eq_ignore_ascii_case("LAST") {
+                nulls_first = Some(false);
+                expr_end -= 2;
+            }
+        }
+        // Parse trailing ASC / DESC.
+        if expr_end >= 1 && item[expr_end - 1].depth == 0 {
+            if item[expr_end - 1].text.eq_ignore_ascii_case("DESC") {
+                descending = true;
+                expr_end -= 1;
+            } else if item[expr_end - 1].text.eq_ignore_ascii_case("ASC") {
+                descending = false;
+                expr_end -= 1;
+            }
+        }
+        if expr_end == 0 {
+            continue;
+        }
+        let expr_toks = &item[..expr_end];
+        let raw_expr = join_expr_tokens(expr_toks);
+        let (col_name, positional_1based) = if expr_toks.len() == 1 {
+            let t = &expr_toks[0].text;
+            let pos = if !expr_toks[0].is_ident && !expr_toks[0].is_str {
+                t.parse::<usize>().ok()
+            } else {
+                None
+            };
+            (t.to_ascii_lowercase(), pos)
+        } else if expr_toks.len() == 3 && expr_toks[1].text == "." {
+            (expr_toks[2].text.to_ascii_lowercase(), None)
+        } else {
+            (raw_expr.to_ascii_lowercase(), None)
+        };
         keys.push(SortKey {
-            col_name: col_name.to_ascii_lowercase(),
+            col_name,
+            raw_expr,
             positional_1based,
             descending,
             nulls_first,
@@ -247,106 +717,743 @@ fn parse_order_by(words: &[String]) -> Vec<SortKey> {
     keys
 }
 
-fn parse_group_by(words: &[String]) -> Vec<String> {
-    let mut cols = Vec::new();
-    let Some(pos) = words
-        .windows(2)
-        .position(|w| w[0].eq_ignore_ascii_case("GROUP") && w[1].eq_ignore_ascii_case("BY"))
-    else {
-        return cols;
+fn parse_group_by_slice(toks: &[SqlTok], span: Option<(usize, usize)>) -> Vec<GroupByKey> {
+    let Some((start, end)) = span else {
+        return Vec::new();
     };
-    let mut i = pos + 2;
-    while i < words.len() {
-        if words[i].eq_ignore_ascii_case("HAVING")
-            || words[i].eq_ignore_ascii_case("ORDER")
-            || words[i].eq_ignore_ascii_case("LIMIT")
-            || words[i].eq_ignore_ascii_case("OFFSET")
-        {
-            break;
-        }
-        if words[i] == "," {
+    let slice = &toks[start..end];
+    let mut keys = Vec::new();
+    let mut i = 0usize;
+    while i < slice.len() {
+        if slice[i].text == "," {
             i += 1;
             continue;
         }
-        let col = if words.get(i + 1).is_some_and(|w| w == ".") {
-            i += 2;
-            words.get(i).cloned().unwrap_or_default()
+        let item_start = i;
+        while i < slice.len() && !(slice[i].depth == 0 && slice[i].text == ",") {
+            i += 1;
+        }
+        let item = &slice[item_start..i];
+        if item.is_empty() {
+            continue;
+        }
+        if item.len() == 1 && !item[0].is_ident && !item[0].is_str {
+            if let Ok(pos1) = item[0].text.parse::<usize>() {
+                if pos1 >= 1 {
+                    keys.push(GroupByKey::Positional(pos1));
+                    continue;
+                }
+            }
+        }
+        let raw_expr = join_expr_tokens(item);
+        let col = if item.len() == 3 && item[1].text == "." {
+            item[2].text.to_ascii_lowercase()
+        } else if item.len() == 1 {
+            item[0].text.to_ascii_lowercase()
         } else {
-            words[i].clone()
+            raw_expr.to_ascii_lowercase()
         };
         if !col.is_empty() {
-            cols.push(col.to_ascii_lowercase());
+            keys.push(GroupByKey::Name { col, raw_expr });
         }
-        i += 1;
     }
-    cols
+    keys
 }
 
-fn parse_having(words: &[String]) -> Option<HavingFilter> {
-    let pos = words
-        .iter()
-        .position(|w| w.eq_ignore_ascii_case("HAVING"))?;
-    let tail = &words[pos + 1..];
-    // Handle `HAVING count(*) > 5` or `HAVING sum_amt >= 100`
-    let mut idx;
-    let col_name = if tail.len() >= 4 && tail.get(1).is_some_and(|w| w == "(") {
-        let fn_name = tail[0].to_ascii_lowercase();
-        let arg = tail[2].to_ascii_lowercase();
-        idx = 3;
-        while idx < tail.len() && tail[idx] != ")" {
-            idx += 1;
+fn join_expr_tokens(toks: &[SqlTok]) -> String {
+    let mut s = String::new();
+    for (idx, t) in toks.iter().enumerate() {
+        if idx > 0
+            && t.raw != "."
+            && toks[idx - 1].raw != "."
+            && t.raw != "("
+            && t.raw != ")"
+            && toks[idx - 1].raw != "("
+        {
+            s.push(' ');
         }
-        idx += 1;
-        if fn_name == "count" && arg == "*" {
-            "count".to_string()
-        } else {
-            fn_name
-        }
+        s.push_str(&t.raw);
+    }
+    s
+}
+
+// =============================================================================
+// Compound HAVING Expression Parser
+// =============================================================================
+
+fn parse_having_expr(toks: &[SqlTok]) -> Option<HavingExpr> {
+    let mut pos = 0usize;
+    let expr = parse_having_or(toks, &mut pos)?;
+    if pos == toks.len() {
+        Some(expr)
     } else {
-        let first = tail.first()?;
-        idx = 1;
-        first.to_ascii_lowercase()
+        None
+    }
+}
+
+fn parse_having_or(toks: &[SqlTok], pos: &mut usize) -> Option<HavingExpr> {
+    let mut lhs = parse_having_and(toks, pos)?;
+    while *pos < toks.len() && toks[*pos].text.eq_ignore_ascii_case("OR") {
+        *pos += 1;
+        let rhs = parse_having_and(toks, pos)?;
+        lhs = HavingExpr::Or(Box::new(lhs), Box::new(rhs));
+    }
+    Some(lhs)
+}
+
+fn parse_having_and(toks: &[SqlTok], pos: &mut usize) -> Option<HavingExpr> {
+    let mut lhs = parse_having_atom(toks, pos)?;
+    while *pos < toks.len() && toks[*pos].text.eq_ignore_ascii_case("AND") {
+        *pos += 1;
+        let rhs = parse_having_atom(toks, pos)?;
+        lhs = HavingExpr::And(Box::new(lhs), Box::new(rhs));
+    }
+    Some(lhs)
+}
+
+fn parse_having_atom(toks: &[SqlTok], pos: &mut usize) -> Option<HavingExpr> {
+    if *pos >= toks.len() {
+        return None;
+    }
+    if toks[*pos].text == "(" {
+        *pos += 1;
+        let inner = parse_having_or(toks, pos)?;
+        if toks.get(*pos).is_some_and(|t| t.text == ")") {
+            *pos += 1;
+            return Some(inner);
+        }
+        return None;
+    }
+
+    // Parse LHS: either `fn(args)` or `[table.]col`.
+    let (target, agg_fn_fallback) = if toks.get(*pos + 1).is_some_and(|t| t.text == "(") {
+        let fn_name = toks[*pos].text.to_ascii_lowercase();
+        let open_depth = toks[*pos + 1].depth;
+        *pos += 2;
+        let mut inner_parts = Vec::new();
+        while *pos < toks.len() {
+            if toks[*pos].text == ")" && toks[*pos].depth == open_depth {
+                *pos += 1;
+                break;
+            }
+            inner_parts.push(toks[*pos].text.to_ascii_lowercase());
+            *pos += 1;
+        }
+        let inner = inner_parts.join("");
+        let canonical = format!("{fn_name}({inner})");
+        (canonical, Some(fn_name))
+    } else if toks.get(*pos + 1).is_some_and(|t| t.text == ".") {
+        let col = toks.get(*pos + 2)?.text.to_ascii_lowercase();
+        *pos += 3;
+        (col, None)
+    } else {
+        let col = toks[*pos].text.to_ascii_lowercase();
+        *pos += 1;
+        (col, None)
     };
-    let (op, next_i) = match (
-        tail.get(idx).map(String::as_str),
-        tail.get(idx + 1).map(String::as_str),
+
+    // Check IS [NOT] NULL.
+    if toks
+        .get(*pos)
+        .is_some_and(|t| t.text.eq_ignore_ascii_case("IS"))
+    {
+        *pos += 1;
+        let negated = if toks
+            .get(*pos)
+            .is_some_and(|t| t.text.eq_ignore_ascii_case("NOT"))
+        {
+            *pos += 1;
+            true
+        } else {
+            false
+        };
+        if toks
+            .get(*pos)
+            .is_some_and(|t| t.text.eq_ignore_ascii_case("NULL"))
+        {
+            *pos += 1;
+            return Some(HavingExpr::IsNull {
+                target,
+                agg_fn_fallback,
+                negated,
+            });
+        }
+        return None;
+    }
+
+    // Parse comparison operator.
+    let op = match (
+        toks.get(*pos).map(|t| t.text.as_str()),
+        toks.get(*pos + 1).map(|t| t.text.as_str()),
     ) {
-        (Some(">"), Some("=")) => (HavingCmp::Ge, idx + 2),
-        (Some("<"), Some("=")) => (HavingCmp::Le, idx + 2),
-        (Some("<"), Some(">")) | (Some("!"), Some("=")) => (HavingCmp::Ne, idx + 2),
-        (Some(">="), _) => (HavingCmp::Ge, idx + 1),
-        (Some("<="), _) => (HavingCmp::Le, idx + 1),
-        (Some("!="), _) | (Some("<>"), _) => (HavingCmp::Ne, idx + 1),
-        (Some(">"), _) => (HavingCmp::Gt, idx + 1),
-        (Some("<"), _) => (HavingCmp::Lt, idx + 1),
-        (Some("="), _) => (HavingCmp::Eq, idx + 1),
+        (Some(">"), Some("=")) => {
+            *pos += 2;
+            HavingCmp::Ge
+        }
+        (Some("<"), Some("=")) => {
+            *pos += 2;
+            HavingCmp::Le
+        }
+        (Some("<"), Some(">")) | (Some("!"), Some("=")) => {
+            *pos += 2;
+            HavingCmp::Ne
+        }
+        (Some(">="), _) => {
+            *pos += 1;
+            HavingCmp::Ge
+        }
+        (Some("<="), _) => {
+            *pos += 1;
+            HavingCmp::Le
+        }
+        (Some("!="), _) | (Some("<>"), _) => {
+            *pos += 1;
+            HavingCmp::Ne
+        }
+        (Some(">"), _) => {
+            *pos += 1;
+            HavingCmp::Gt
+        }
+        (Some("<"), _) => {
+            *pos += 1;
+            HavingCmp::Lt
+        }
+        (Some("="), _) => {
+            *pos += 1;
+            HavingCmp::Eq
+        }
         _ => return None,
     };
-    let threshold: f64 = tail.get(next_i)?.parse().ok()?;
-    Some(HavingFilter {
-        col_name,
+
+    // Parse RHS literal (optional leading +/- for numbers, or string literal).
+    let rhs_text = if toks
+        .get(*pos)
+        .is_some_and(|t| t.text == "-" || t.text == "+")
+    {
+        let sign = &toks[*pos].text;
+        *pos += 1;
+        let val = &toks.get(*pos)?.text;
+        *pos += 1;
+        format!("{sign}{val}")
+    } else {
+        let tok = toks.get(*pos)?;
+        *pos += 1;
+        if tok.is_str {
+            unquote_single(&tok.text)
+        } else {
+            tok.text.clone()
+        }
+    };
+
+    Some(HavingExpr::Cmp {
+        target,
+        agg_fn_fallback,
         op,
-        threshold,
+        rhs_text,
     })
 }
 
-fn strip_having_clause(sql: &str) -> String {
-    let lower = sql.to_ascii_lowercase();
-    let Some(h_pos) = find_top_level_kw_ci(&lower, "having") else {
-        return sql.to_string();
+fn unquote_single(s: &str) -> String {
+    if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        inner.replace("''", "'")
+    } else {
+        s.to_string()
+    }
+}
+
+fn legacy_having_filter(expr: &HavingExpr) -> Option<HavingFilter> {
+    match expr {
+        HavingExpr::Cmp {
+            target,
+            agg_fn_fallback,
+            op,
+            rhs_text,
+        } => {
+            let threshold = rhs_text.parse::<f64>().ok()?;
+            let col_name = agg_fn_fallback.clone().unwrap_or_else(|| target.clone());
+            Some(HavingFilter {
+                col_name,
+                op: *op,
+                threshold,
+            })
+        }
+        _ => None,
+    }
+}
+
+// =============================================================================
+// SELECT List Analysis & AVG / Aggregate Rewriting
+// =============================================================================
+
+struct SelectAnalysis {
+    has_from: bool,
+    has_star: bool,
+    did_rewrite: bool,
+    after_sel_start: usize,
+    from_abs_pos: usize,
+    rewritten_items: Vec<String>,
+    projected: Vec<ProjectedSelectItem>,
+    aggregates: Vec<ProjectedAgg>,
+    orig_to_shard_pos: Vec<usize>,
+    next_shard_col: usize,
+}
+
+fn analyze_select_list(sql: &str) -> SelectAnalysis {
+    let empty = SelectAnalysis {
+        has_from: false,
+        has_star: false,
+        did_rewrite: false,
+        after_sel_start: 0,
+        from_abs_pos: 0,
+        rewritten_items: Vec::new(),
+        projected: Vec::new(),
+        aggregates: Vec::new(),
+        orig_to_shard_pos: Vec::new(),
+        next_shard_col: 0,
     };
-    let rest = &lower[h_pos + 6..];
-    let end_rel = ["order ", "limit ", "offset ", "for "]
+    let lower = sql.to_ascii_lowercase();
+    let Some(sel_pos) = find_top_level_kw_ci(&lower, "select") else {
+        return empty;
+    };
+    let rest_after_sel = &lower[sel_pos + 6..];
+    let trim_off = rest_after_sel.len() - rest_after_sel.trim_start().len();
+    let after_sel_start = if rest_after_sel[trim_off..].starts_with("distinct") {
+        let after_dist = &rest_after_sel[trim_off + 8..];
+        let next_is_boundary = after_dist
+            .bytes()
+            .next()
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_');
+        let is_distinct_on = after_dist.trim_start().starts_with("on")
+            && after_dist
+                .trim_start()
+                .as_bytes()
+                .get(2)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        if next_is_boundary && !is_distinct_on {
+            sel_pos + 6 + trim_off + 8
+        } else {
+            sel_pos + 6
+        }
+    } else {
+        sel_pos + 6
+    };
+
+    let Some(from_rel) = find_top_level_from(&sql[after_sel_start..]) else {
+        return empty;
+    };
+    let from_abs_pos = after_sel_start + from_rel;
+    let select_list = &sql[after_sel_start..from_abs_pos];
+    let items = split_top_level_commas(select_list);
+
+    let mut aggs = Vec::new();
+    let mut rewritten_items = Vec::with_capacity(items.len() + 4);
+    let mut projected = Vec::with_capacity(items.len());
+    let mut orig_to_shard_pos = Vec::with_capacity(items.len());
+    let mut did_rewrite = false;
+    let mut has_star = false;
+    let mut shard_col_idx = 0usize;
+
+    for (item_idx, raw_item) in items.iter().enumerate() {
+        let trimmed = raw_item.trim();
+        if trimmed == "*" || trimmed.ends_with(".*") {
+            has_star = true;
+        }
+        orig_to_shard_pos.push(shard_col_idx);
+        let (expr, alias) = split_alias(trimmed);
+        let lower_expr = expr.to_ascii_lowercase();
+
+        if let Some((op, inner_arg, string_agg_sep)) = detect_agg_op(expr, &lower_expr) {
+            let default_name = match op {
+                AggOp::Count => "count",
+                AggOp::Sum => "sum",
+                AggOp::Min => "min",
+                AggOp::Max => "max",
+                AggOp::Avg => "avg",
+                AggOp::BoolAnd => "bool_and",
+                AggOp::BoolOr => "bool_or",
+                AggOp::StringAgg => "string_agg",
+                AggOp::ArrayAgg => "array_agg",
+            };
+            let output_name = alias.unwrap_or_else(|| default_name.to_string());
+            let norm_inner: String = inner_arg
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let canonical_expr = format!("{default_name}({norm_inner})");
+
+            projected.push(ProjectedSelectItem {
+                output_name: output_name.clone(),
+                raw_expr: expr.to_string(),
+                shard_start_idx: shard_col_idx,
+                is_agg: true,
+            });
+
+            if op == AggOp::Avg {
+                did_rewrite = true;
+                let s_alias = format!("__hdb_avg_sum_{item_idx}");
+                let c_alias = format!("__hdb_avg_cnt_{item_idx}");
+                rewritten_items.push(format!("SUM({inner_arg}) AS {s_alias}"));
+                rewritten_items.push(format!("COUNT({inner_arg}) AS {c_alias}"));
+                aggs.push(ProjectedAgg {
+                    op: AggOp::Avg,
+                    output_name,
+                    canonical_expr,
+                    shard_sum_idx: shard_col_idx,
+                    shard_cnt_idx: Some(shard_col_idx + 1),
+                    string_agg_sep: None,
+                });
+                shard_col_idx += 2;
+                continue;
+            }
+            aggs.push(ProjectedAgg {
+                op,
+                output_name,
+                canonical_expr,
+                shard_sum_idx: shard_col_idx,
+                shard_cnt_idx: None,
+                string_agg_sep,
+            });
+            rewritten_items.push(trimmed.to_string());
+            shard_col_idx += 1;
+        } else {
+            let output_name = alias.unwrap_or_else(|| tail_ident(expr).to_ascii_lowercase());
+            projected.push(ProjectedSelectItem {
+                output_name,
+                raw_expr: expr.to_string(),
+                shard_start_idx: shard_col_idx,
+                is_agg: false,
+            });
+            rewritten_items.push(trimmed.to_string());
+            shard_col_idx += 1;
+        }
+    }
+
+    SelectAnalysis {
+        has_from: true,
+        has_star,
+        did_rewrite,
+        after_sel_start,
+        from_abs_pos,
+        rewritten_items,
+        projected,
+        aggregates: aggs,
+        orig_to_shard_pos,
+        next_shard_col: shard_col_idx,
+    }
+}
+
+fn tail_ident(expr: &str) -> &str {
+    let t = expr.trim();
+    let tail = t.rsplit('.').next().unwrap_or(t).trim();
+    tail.trim_matches('"')
+}
+
+struct GroupOrderPlan {
+    group_sort_keys: Vec<SortKey>,
+    pushed: bool,
+    needs_post_sort: bool,
+    shard_order_sql: Option<String>,
+}
+
+fn plan_group_order(
+    effective_group_keys: &[GroupByKey],
+    orig_group_keys: &[GroupByKey],
+    order_by: &[SortKey],
+    projected: &[ProjectedSelectItem],
+    remap_pos1: &impl Fn(usize) -> usize,
+) -> GroupOrderPlan {
+    // Map each group key to its (SortKey, shard ORDER BY expression).
+    let group_items: Vec<(SortKey, String)> = effective_group_keys
         .iter()
-        .filter_map(|kw| find_top_level_kw_ci(rest, kw.trim_end()))
-        .min();
-    match end_rel {
-        Some(rel) => format!(
-            "{} {}",
-            sql[..h_pos].trim_end(),
-            sql[h_pos + 6 + rel..].trim_start()
-        ),
-        None => sql[..h_pos].trim_end().to_string(),
+        .zip(orig_group_keys.iter())
+        .map(|(eff, orig)| match (eff, orig) {
+            (GroupByKey::Positional(p1), _) => {
+                let name = projected
+                    .get(p1.saturating_sub(1))
+                    .map(|p| p.output_name.clone())
+                    .unwrap_or_else(|| p1.to_string());
+                let raw = projected
+                    .get(p1.saturating_sub(1))
+                    .map(|p| p.raw_expr.clone())
+                    .unwrap_or_else(|| p1.to_string());
+                let sk = SortKey {
+                    col_name: name,
+                    raw_expr: raw,
+                    positional_1based: Some(*p1),
+                    descending: false,
+                    nulls_first: None,
+                };
+                (sk, remap_pos1(*p1).to_string())
+            }
+            (GroupByKey::Name { col, .. }, GroupByKey::Name { raw_expr, .. }) => {
+                let sk = SortKey {
+                    col_name: col.clone(),
+                    raw_expr: raw_expr.clone(),
+                    positional_1based: None,
+                    descending: false,
+                    nulls_first: None,
+                };
+                (sk, raw_expr.clone())
+            }
+            (GroupByKey::Name { col, raw_expr }, _) => {
+                let sk = SortKey {
+                    col_name: col.clone(),
+                    raw_expr: raw_expr.clone(),
+                    positional_1based: None,
+                    descending: false,
+                    nulls_first: None,
+                };
+                (sk, raw_expr.clone())
+            }
+        })
+        .collect();
+
+    // Helper: check if an ORDER BY key matches group item `g_idx`.
+    let matches_group = |sk: &SortKey, g_idx: usize| -> bool {
+        let (ref gsk, _) = group_items[g_idx];
+        if let (Some(a), Some(b)) = (sk.positional_1based, gsk.positional_1based) {
+            return a == b;
+        }
+        if let Some(p1) = sk.positional_1based {
+            if let Some(proj) = projected.get(p1.saturating_sub(1)) {
+                return !proj.is_agg
+                    && (proj.output_name.eq_ignore_ascii_case(&gsk.col_name)
+                        || tail_ident(&proj.raw_expr).eq_ignore_ascii_case(&gsk.col_name));
+            }
+        }
+        if let Some(p1) = gsk.positional_1based {
+            if let Some(proj) = projected.get(p1.saturating_sub(1)) {
+                return !proj.is_agg
+                    && (proj.output_name.eq_ignore_ascii_case(&sk.col_name)
+                        || tail_ident(&proj.raw_expr).eq_ignore_ascii_case(&sk.col_name));
+            }
+        }
+        sk.col_name.eq_ignore_ascii_case(&gsk.col_name)
+            || (!sk.raw_expr.is_empty()
+                && tail_ident(&sk.raw_expr).eq_ignore_ascii_case(&gsk.col_name))
+            || (!gsk.raw_expr.is_empty()
+                && tail_ident(&gsk.raw_expr).eq_ignore_ascii_case(&sk.col_name))
+    };
+
+    // Check if every prefix item of `order_by` (up to all group keys) is a group key.
+    let mut aligned_order: Vec<(usize, bool, Option<bool>)> = Vec::new();
+    let mut used = vec![false; group_items.len()];
+    let mut all_user_order_satisfied = true;
+
+    for sk in order_by {
+        if let Some(g_idx) = (0..group_items.len()).find(|&gi| !used[gi] && matches_group(sk, gi)) {
+            used[g_idx] = true;
+            aligned_order.push((g_idx, sk.descending, sk.nulls_first));
+        } else if used.iter().all(|&u| u) {
+            // All group keys already ordered; additional tie-breakers are redundant because
+            // every group key tuple is unique after GROUP BY.
+            break;
+        } else {
+            all_user_order_satisfied = false;
+            break;
+        }
+    }
+
+    if all_user_order_satisfied && !order_by.is_empty() {
+        // Append any remaining group keys not mentioned in ORDER BY (ASC).
+        for (gi, &is_used) in used.iter().enumerate() {
+            if !is_used {
+                aligned_order.push((gi, false, None));
+            }
+        }
+        let mut g_keys = Vec::with_capacity(aligned_order.len());
+        let mut exprs = Vec::with_capacity(aligned_order.len());
+        for (gi, desc, nf) in aligned_order {
+            let (mut sk, base_expr) = group_items[gi].clone();
+            sk.descending = desc;
+            sk.nulls_first = nf;
+            exprs.push(format_order_item(&base_expr, desc, nf));
+            g_keys.push(sk);
+        }
+        GroupOrderPlan {
+            group_sort_keys: g_keys,
+            pushed: true,
+            needs_post_sort: false,
+            shard_order_sql: Some(format!("ORDER BY {}", exprs.join(", "))),
+        }
+    } else {
+        // Push GROUP BY columns in ASC order to shards so grouping still streams in O(K) memory.
+        let mut g_keys = Vec::with_capacity(group_items.len());
+        let mut exprs = Vec::with_capacity(group_items.len());
+        for (sk, base_expr) in group_items {
+            exprs.push(base_expr);
+            g_keys.push(sk);
+        }
+        GroupOrderPlan {
+            group_sort_keys: g_keys,
+            pushed: true,
+            needs_post_sort: !order_by.is_empty(),
+            shard_order_sql: Some(format!("ORDER BY {}", exprs.join(", "))),
+        }
+    }
+}
+
+fn format_order_item(base: &str, descending: bool, nulls_first: Option<bool>) -> String {
+    let mut s = base.to_string();
+    if descending {
+        s.push_str(" DESC");
+    }
+    match nulls_first {
+        Some(true) => s.push_str(" NULLS FIRST"),
+        Some(false) => s.push_str(" NULLS LAST"),
+        None => {}
+    }
+    s
+}
+
+struct RebuildShardSqlArgs<'a> {
+    sql: &'a str,
+    clauses: &'a TopClauses,
+    sel: &'a SelectAnalysis,
+    did_select_rewrite: bool,
+    shard_items: &'a [String],
+    orig_group_keys: &'a [GroupByKey],
+    strip_having: bool,
+    shard_order_by: Option<&'a str>,
+    strip_order_by: bool,
+    shard_limit: Option<&'a str>,
+    rewrite_limit_offset: bool,
+}
+
+fn rebuild_shard_sql(
+    args: RebuildShardSqlArgs<'_>,
+    remap_pos1: &impl Fn(usize) -> usize,
+) -> String {
+    let RebuildShardSqlArgs {
+        sql,
+        clauses,
+        sel,
+        did_select_rewrite,
+        shard_items,
+        orig_group_keys,
+        strip_having,
+        shard_order_by,
+        strip_order_by,
+        shard_limit,
+        rewrite_limit_offset,
+    } = args;
+    // 1. Collect byte ranges to replace or remove (all non-overlapping, sorted by start).
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+
+    if did_select_rewrite && sel.has_from {
+        edits.push((
+            sel.after_sel_start,
+            sel.from_abs_pos,
+            format!(" {} ", shard_items.join(", ")),
+        ));
+    }
+
+    // Remap positional GROUP BY references when AVG expansion shifts column positions.
+    if sel.did_rewrite {
+        if let Some((gs, ge)) = clauses.group_by_bytes {
+            let has_pos = orig_group_keys
+                .iter()
+                .any(|k| matches!(k, GroupByKey::Positional(_)));
+            if has_pos {
+                let items: Vec<String> = orig_group_keys
+                    .iter()
+                    .map(|k| match k {
+                        GroupByKey::Positional(p1) => remap_pos1(*p1).to_string(),
+                        GroupByKey::Name { raw_expr, .. } => raw_expr.clone(),
+                    })
+                    .collect();
+                edits.push((gs, ge, format!("GROUP BY {} ", items.join(", "))));
+            }
+        }
+    }
+
+    if strip_having {
+        if let Some((hs, he)) = clauses.having_bytes {
+            edits.push((hs, he, String::new()));
+        }
+    }
+
+    let mut placed_order = false;
+    if let Some((os, oe)) = clauses.order_by_bytes {
+        if let Some(ob) = shard_order_by {
+            edits.push((os, oe, format!("{ob} ")));
+            placed_order = true;
+        } else if strip_order_by {
+            edits.push((os, oe, String::new()));
+        }
+    }
+
+    let mut placed_limit = false;
+    if rewrite_limit_offset {
+        if let Some((ls, le)) = clauses.limit_offset_bytes {
+            if let Some(lim) = shard_limit {
+                edits.push((ls, le, format!("{lim} ")));
+            } else {
+                edits.push((ls, le, String::new()));
+            }
+            placed_limit = true;
+        }
+    }
+
+    // Apply edits from start to end.
+    edits.sort_by_key(|(s, _, _)| *s);
+    let insert_before = clauses.for_clause_byte.unwrap_or(sql.len());
+
+    let mut out = String::with_capacity(sql.len() + 64);
+    let mut cursor = 0usize;
+    let mut inserted_tail = false;
+
+    for (s, e, repl) in edits {
+        if !inserted_tail && s >= insert_before {
+            out.push_str(&sql[cursor..insert_before]);
+            append_missing_clauses(
+                &mut out,
+                if !placed_order { shard_order_by } else { None },
+                if !placed_limit { shard_limit } else { None },
+            );
+            cursor = insert_before;
+            inserted_tail = true;
+        }
+        if s > cursor {
+            out.push_str(&sql[cursor..s]);
+        }
+        out.push_str(&repl);
+        cursor = e.max(cursor);
+    }
+
+    if !inserted_tail {
+        if insert_before > cursor {
+            out.push_str(&sql[cursor..insert_before]);
+            cursor = insert_before;
+        }
+        append_missing_clauses(
+            &mut out,
+            if !placed_order { shard_order_by } else { None },
+            if !placed_limit { shard_limit } else { None },
+        );
+    }
+    if cursor < sql.len() {
+        if !out.is_empty() && !out.ends_with(' ') && !sql[cursor..].starts_with(' ') {
+            out.push(' ');
+        }
+        out.push_str(&sql[cursor..]);
+    }
+    out.trim().to_string()
+}
+
+fn append_missing_clauses(out: &mut String, order_by: Option<&str>, limit: Option<&str>) {
+    if let Some(ob) = order_by {
+        let trimmed_len = out.trim_end().len();
+        out.truncate(trimmed_len);
+        out.push(' ');
+        out.push_str(ob);
+    }
+    if let Some(lim) = limit {
+        let trimmed_len = out.trim_end().len();
+        out.truncate(trimmed_len);
+        out.push(' ');
+        out.push_str(lim);
     }
 }
 
@@ -386,85 +1493,6 @@ fn find_top_level_kw_ci(lower: &str, kw: &str) -> Option<usize> {
         i += 1;
     }
     None
-}
-
-fn rewrite_select_aggs(sql: &str) -> (Option<String>, Vec<ProjectedAgg>) {
-    let lower = sql.to_ascii_lowercase();
-    let Some(sel_pos) = lower.find("select") else {
-        return (None, Vec::new());
-    };
-    let after_sel_start = if lower[sel_pos + 6..].trim_start().starts_with("distinct") {
-        lower[sel_pos + 6..].find("distinct").unwrap() + sel_pos + 6 + 8
-    } else {
-        sel_pos + 6
-    };
-    let Some(from_rel) = find_top_level_from(&sql[after_sel_start..]) else {
-        return (None, Vec::new());
-    };
-    let select_list = &sql[after_sel_start..after_sel_start + from_rel];
-    let items = split_top_level_commas(select_list);
-    let mut aggs = Vec::new();
-    let mut rewritten_items = Vec::with_capacity(items.len());
-    let mut did_rewrite = false;
-    let mut shard_col_idx = 0usize;
-
-    for (item_idx, raw_item) in items.iter().enumerate() {
-        let trimmed = raw_item.trim();
-        let (expr, alias) = split_alias(trimmed);
-        let lower_expr = expr.to_ascii_lowercase();
-        let detected = detect_agg_op(&lower_expr);
-        if let Some((op, inner_arg)) = detected {
-            let output_name = alias.unwrap_or_else(|| match op {
-                AggOp::Count => "count".to_string(),
-                AggOp::Sum => "sum".to_string(),
-                AggOp::Min => "min".to_string(),
-                AggOp::Max => "max".to_string(),
-                AggOp::Avg => "avg".to_string(),
-                AggOp::BoolAnd => "bool_and".to_string(),
-                AggOp::BoolOr => "bool_or".to_string(),
-                AggOp::StringAgg => "string_agg".to_string(),
-                AggOp::ArrayAgg => "array_agg".to_string(),
-            });
-            if op == AggOp::Avg {
-                did_rewrite = true;
-                let s_alias = format!("__hdb_avg_sum_{item_idx}");
-                let c_alias = format!("__hdb_avg_cnt_{item_idx}");
-                rewritten_items.push(format!("SUM({inner_arg}) AS {s_alias}"));
-                rewritten_items.push(format!("COUNT({inner_arg}) AS {c_alias}"));
-                aggs.push(ProjectedAgg {
-                    op: AggOp::Avg,
-                    output_name,
-                    shard_sum_idx: shard_col_idx,
-                    shard_cnt_idx: Some(shard_col_idx + 1),
-                });
-                shard_col_idx += 2;
-                continue;
-            }
-            aggs.push(ProjectedAgg {
-                op,
-                output_name,
-                shard_sum_idx: shard_col_idx,
-                shard_cnt_idx: None,
-            });
-            rewritten_items.push(trimmed.to_string());
-            shard_col_idx += 1;
-        } else {
-            rewritten_items.push(trimmed.to_string());
-            shard_col_idx += 1;
-        }
-    }
-
-    if did_rewrite {
-        let mut new_sql = String::with_capacity(sql.len() + 32);
-        new_sql.push_str(&sql[..after_sel_start]);
-        new_sql.push(' ');
-        new_sql.push_str(&rewritten_items.join(", "));
-        new_sql.push(' ');
-        new_sql.push_str(sql[after_sel_start + from_rel..].trim_start());
-        (Some(new_sql), aggs)
-    } else {
-        (None, aggs)
-    }
 }
 
 fn find_top_level_from(s: &str) -> Option<usize> {
@@ -529,7 +1557,33 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 
 fn split_alias(item: &str) -> (&str, Option<String>) {
     let lower = item.to_ascii_lowercase();
-    if let Some(pos) = lower.rfind(" as ") {
+    // Look for top-level ` AS <alias>`.
+    let bytes = lower.as_bytes();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut last_as = None;
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && &bytes[i..i + 4] == b" as " => {
+                last_as = Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some(pos) = last_as {
         let alias = item[pos + 4..]
             .trim()
             .trim_matches('"')
@@ -541,14 +1595,37 @@ fn split_alias(item: &str) -> (&str, Option<String>) {
     (item, None)
 }
 
-fn detect_agg_op(lower_expr: &str) -> Option<(AggOp, &str)> {
+fn detect_agg_op<'a>(expr: &'a str, lower_expr: &str) -> Option<(AggOp, &'a str, Option<String>)> {
     let open = lower_expr.find('(')?;
     let close = lower_expr.rfind(')')?;
-    if close <= open {
+    if close <= open || close != lower_expr.trim_end().len() - 1 {
         return None;
     }
+    // Verify the opening `(` matches the final `)` (reject `count(*) + 1` or `sum(a) + sum(b)`).
+    let mut depth = 0usize;
+    let mut in_single = false;
+    for (idx, b) in lower_expr.bytes().enumerate() {
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && idx != close {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+
     let fn_name = lower_expr[..open].trim();
-    let inner = lower_expr[open + 1..close].trim();
+    let inner = expr[open + 1..close].trim();
     let op = match fn_name {
         "count" => AggOp::Count,
         "sum" => AggOp::Sum,
@@ -561,8 +1638,43 @@ fn detect_agg_op(lower_expr: &str) -> Option<(AggOp, &str)> {
         "array_agg" => AggOp::ArrayAgg,
         _ => return None,
     };
-    Some((op, inner))
+    let string_agg_sep = if op == AggOp::StringAgg {
+        extract_string_agg_separator(inner)
+    } else {
+        None
+    };
+    Some((op, inner, string_agg_sep))
 }
+
+fn extract_string_agg_separator(inner: &str) -> Option<String> {
+    let parts = split_top_level_commas(inner);
+    let sep_part = parts.get(1)?.trim();
+    // Strip trailing `ORDER BY ...` inside string_agg(col, ',' ORDER BY ...).
+    let sep_tok = if let Some(s) = sep_part.strip_prefix('\'') {
+        let bytes = s.as_bytes();
+        let mut end = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                end = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        end.map(|e| s[..e].replace("''", "'"))
+    } else {
+        None
+    };
+    sep_tok
+}
+
+// =============================================================================
+// MergedQueryResult & Wire Encoding
+// =============================================================================
 
 /// Output of a cross-shard scatter-gather merge.
 #[derive(Debug, Clone)]
@@ -572,30 +1684,121 @@ pub struct MergedQueryResult {
     pub notices: Vec<String>,
 }
 
+/// Format code requested for column `idx` (`0` = text, `1` = binary).
+pub fn result_format(formats: &[i16], idx: usize) -> i16 {
+    match formats {
+        [] => 0,
+        [all] => *all,
+        each => each.get(idx).copied().unwrap_or(0),
+    }
+}
+
+/// Validate up front that every binary-requested column in `columns` is supported.
+pub fn validate_result_formats(
+    columns: &[ColumnMeta],
+    result_formats: &[i16],
+) -> Result<(), String> {
+    for (idx, col) in columns.iter().enumerate() {
+        if result_format(result_formats, idx) == 1 && !pg_binary::supports_binary_oid(col.type_oid)
+        {
+            let type_name = pg_binary::pg_type_name(col.type_oid);
+            return Err(format!(
+                "column \"{}\" (type {type_name}, oid {}) of a read over several shards \
+                 cannot be returned in binary format: ask for text",
+                col.name, col.type_oid
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Encode `RowDescription` ('T') wire frame for `columns` and `result_formats`.
+pub fn encode_row_description_frame(columns: &[ColumnMeta], result_formats: &[i16]) -> Vec<u8> {
+    let mut rd = BytesMut::with_capacity(2 + columns.len() * 24);
+    rd.put_u16(columns.len() as u16);
+    for (idx, col) in columns.iter().enumerate() {
+        let fmt = result_format(result_formats, idx);
+        rd.extend_from_slice(col.name.as_bytes());
+        rd.put_u8(0);
+        rd.put_i32(0);
+        rd.put_i16(0);
+        rd.put_u32(col.type_oid);
+        rd.put_i16(-1);
+        rd.put_i32(-1);
+        rd.put_i16(fmt);
+    }
+    Message::new(MessageType::RowDescription, rd)
+        .encode()
+        .to_vec()
+}
+
+/// Append one encoded `DataRow` ('D') wire frame into `out`.
+pub fn append_data_row_frame(
+    columns: &[ColumnMeta],
+    row: &[TextValue],
+    result_formats: &[i16],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let mut dr = BytesMut::with_capacity(2 + row.len() * 12);
+    dr.put_u16(row.len() as u16);
+    for (idx, cell) in row.iter().enumerate() {
+        match cell {
+            TextValue::Null => dr.put_i32(-1),
+            TextValue::Text(s) if result_format(result_formats, idx) == 1 => {
+                let col = columns.get(idx);
+                let (name, oid) = col.map_or(("", 25), |c| (c.name.as_str(), c.type_oid));
+                if !pg_binary::put_binary_cell(oid, s, &mut dr) {
+                    let type_name = pg_binary::pg_type_name(oid);
+                    return Err(format!(
+                        "column \"{name}\" (type {type_name}, oid {oid}) of a read over several shards \
+                         cannot be returned in binary format: ask for text"
+                    ));
+                }
+            }
+            TextValue::Text(s) => {
+                dr.put_i32(s.len() as i32);
+                dr.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+    out.extend_from_slice(&Message::new(MessageType::DataRow, dr).encode());
+    Ok(())
+}
+
+/// Encode a `NoticeResponse` ('N') wire frame with SQLSTATE `01000`.
+pub fn encode_notice_frame(notice: &str) -> Vec<u8> {
+    let mut n = BytesMut::with_capacity(notice.len() + 24);
+    n.put_u8(b'S');
+    n.extend_from_slice(b"NOTICE\0");
+    n.put_u8(b'C');
+    n.extend_from_slice(b"01000\0");
+    n.put_u8(b'M');
+    n.extend_from_slice(notice.as_bytes());
+    n.put_u8(0);
+    n.put_u8(0);
+    Message::new(MessageType::NoticeResponse, n)
+        .encode()
+        .to_vec()
+}
+
+/// Encode a `CommandComplete` ('C') wire frame.
+pub fn encode_command_complete_frame(tag: &str) -> Vec<u8> {
+    let mut cc = BytesMut::with_capacity(tag.len() + 1);
+    cc.extend_from_slice(tag.as_bytes());
+    cc.put_u8(0);
+    Message::new(MessageType::CommandComplete, cc)
+        .encode()
+        .to_vec()
+}
+
 impl MergedQueryResult {
     /// Encode `RowDescription` ('T') alone (for Extended protocol `Describe`).
     pub fn encode_row_description(&self, result_formats: &[i16]) -> Vec<u8> {
-        let ncols = self.columns.len();
-        let mut rd = BytesMut::new();
-        rd.put_u16(ncols as u16);
-        for (idx, col) in self.columns.iter().enumerate() {
-            let fmt = result_format(result_formats, idx);
-            rd.extend_from_slice(col.name.as_bytes());
-            rd.put_u8(0);
-            rd.put_i32(0);
-            rd.put_i16(0);
-            rd.put_u32(col.type_oid);
-            rd.put_i16(-1);
-            rd.put_i32(-1);
-            rd.put_i16(fmt);
-        }
-        Message::new(MessageType::RowDescription, rd)
-            .encode()
-            .to_vec()
+        encode_row_description_frame(&self.columns, result_formats)
     }
 
     /// Encode `NoticeResponse*` + `DataRow*` + `CommandComplete` without `RowDescription` or `ReadyForQuery`.
-    /// An `ErrorResponse` instead if a column cannot be given in the format asked for.
+    /// Emits `ErrorResponse` (`0A000`) if a column cannot be returned in binary format.
     pub fn encode_execute_frames(&self, result_formats: &[i16]) -> Vec<u8> {
         let refused = |message: &str| {
             let fields = [
@@ -614,56 +1817,26 @@ impl MergedQueryResult {
             .unwrap_or_else(|message| refused(&message))
     }
 
-    /// [`Self::encode_execute_frames`], or why the client cannot have a column
-    /// in the format it asked for: the shards answer in text, and not every
-    /// type can be converted from that.
+    /// [`Self::encode_execute_frames`], returning `Err(message)` when a column
+    /// cannot be returned in binary format.
     pub(crate) fn execute_frames(&self, result_formats: &[i16]) -> Result<Vec<u8>, String> {
+        validate_result_formats(&self.columns, result_formats)?;
         let mut reply = Vec::with_capacity(256 + self.rows.len() * 64);
         for notice in &self.notices {
-            let mut n = BytesMut::new();
-            n.put_u8(b'S');
-            n.extend_from_slice(b"NOTICE\0");
-            n.put_u8(b'C');
-            n.extend_from_slice(b"01000\0");
-            n.put_u8(b'M');
-            n.extend_from_slice(notice.as_bytes());
-            n.put_u8(0);
-            n.put_u8(0);
-            reply.extend_from_slice(&Message::new(MessageType::NoticeResponse, n).encode());
+            reply.extend_from_slice(&encode_notice_frame(notice));
         }
         for row in &self.rows {
-            let mut dr = BytesMut::new();
-            dr.put_u16(row.len() as u16);
-            for (idx, cell) in row.iter().enumerate() {
-                match cell {
-                    TextValue::Null => dr.put_i32(-1),
-                    TextValue::Text(s) if result_format(result_formats, idx) == 1 => {
-                        let column = self.columns.get(idx);
-                        let (name, oid) =
-                            column.map_or(("", 25), |c| (c.name.as_str(), c.type_oid));
-                        if !put_binary_cell(oid, s, &mut dr) {
-                            return Err(format!(
-                                "column \"{name}\" (type {oid}) of a read over several shards \
-                                 cannot be returned in binary format: ask for text"
-                            ));
-                        }
-                    }
-                    TextValue::Text(s) => {
-                        dr.put_i32(s.len() as i32);
-                        dr.extend_from_slice(s.as_bytes());
-                    }
-                }
-            }
-            reply.extend_from_slice(&Message::new(MessageType::DataRow, dr).encode());
+            append_data_row_frame(&self.columns, row, result_formats, &mut reply)?;
         }
-        let mut cc = BytesMut::new();
-        cc.extend_from_slice(format!("SELECT {}", self.rows.len()).as_bytes());
-        cc.put_u8(0);
-        reply.extend_from_slice(&Message::new(MessageType::CommandComplete, cc).encode());
+        reply.extend_from_slice(&encode_command_complete_frame(&format!(
+            "SELECT {}",
+            self.rows.len()
+        )));
         Ok(reply)
     }
 
-    /// Encode the merged result as a full PG wire response (`NoticeResponse* + RowDescription + DataRow* + CommandComplete + ReadyForQuery`).
+    /// Encode the merged result as a full PG wire response
+    /// (`RowDescription + NoticeResponse* + DataRow* + CommandComplete + [ReadyForQuery]`).
     pub fn encode_pg_wire(
         &self,
         result_formats: &[i16],
@@ -681,497 +1854,288 @@ impl MergedQueryResult {
     }
 }
 
-/// The format asked for column `idx`: text if none is given, and a single one
-/// counts for every column.
-fn result_format(formats: &[i16], idx: usize) -> i16 {
-    match formats {
-        [] => 0,
-        [all] => *all,
-        each => each.get(idx).copied().unwrap_or(0),
-    }
+/// Compare two cells of PostgreSQL type `oid` (`NULL` comparison handled by caller).
+pub(crate) fn cmp_cells(a: &TextValue, b: &TextValue, oid: u32) -> Ordering {
+    let (TextValue::Text(sa), TextValue::Text(sb)) = (a, b) else {
+        return Ordering::Equal;
+    };
+    pg_binary::cmp_pg_text(sa, sb, oid)
 }
 
-/// Append `text`, which is how PostgreSQL prints a value of type `oid`, in the
-/// binary form of that type. `false`, with nothing appended, if that form is
-/// not known here.
-fn put_binary_cell(oid: u32, text: &str, out: &mut BytesMut) -> bool {
-    fn put(value: Option<impl AsRef<[u8]>>, out: &mut BytesMut) -> bool {
-        let Some(value) = value else {
-            return false;
-        };
-        let value = value.as_ref();
-        out.put_i32(value.len() as i32);
-        out.extend_from_slice(value);
-        true
-    }
-    match oid {
-        16 => put(Some([u8::from(matches!(text, "t" | "true" | "1"))]), out),
-        17 => put(text.strip_prefix("\\x").and_then(bytes_of_hex), out),
-        20 => put(text.parse().ok().map(i64::to_be_bytes), out),
-        21 => put(text.parse().ok().map(i16::to_be_bytes), out),
-        23 => put(text.parse().ok().map(i32::to_be_bytes), out),
-        26 => put(text.parse().ok().map(u32::to_be_bytes), out),
-        700 => put(text.parse().ok().map(f32::to_be_bytes), out),
-        701 => put(text.parse().ok().map(f64::to_be_bytes), out),
-        2950 => put(text.parse().ok().map(uuid::Uuid::into_bytes), out),
-        // jsonb: a version number, then the text.
-        3802 => put(Some([b"\x01", text.as_bytes()].concat()), out),
-        // The binary form of "char", name, text, json, xml, unknown, bpchar,
-        // varchar, cstring and void is the text. So is that of an enum, for
-        // which a type that is not built in is taken.
-        18 | 19 | 25 | 114 | 142 | 705 | 1042 | 1043 | 2275 | 2278 | 16_384.. => {
-            put(Some(text), out)
+/// Evaluate a [`HavingExpr`] against a finalized aggregate row using exact typed comparison.
+pub(crate) fn eval_having_expr(
+    expr: &HavingExpr,
+    out_cols: &[ColumnMeta],
+    plan: &ScatterPlan,
+    row: &[TextValue],
+) -> bool {
+    match expr {
+        HavingExpr::And(a, b) => {
+            eval_having_expr(a, out_cols, plan, row) && eval_having_expr(b, out_cols, plan, row)
         }
-        _ => false,
+        HavingExpr::Or(a, b) => {
+            eval_having_expr(a, out_cols, plan, row) || eval_having_expr(b, out_cols, plan, row)
+        }
+        HavingExpr::IsNull {
+            target,
+            agg_fn_fallback,
+            negated,
+        } => {
+            let Some(col_idx) =
+                resolve_having_col(target, agg_fn_fallback.as_deref(), out_cols, plan)
+            else {
+                return false;
+            };
+            let is_null = matches!(row.get(col_idx), None | Some(TextValue::Null));
+            if *negated {
+                !is_null
+            } else {
+                is_null
+            }
+        }
+        HavingExpr::Cmp {
+            target,
+            agg_fn_fallback,
+            op,
+            rhs_text,
+        } => {
+            let Some(col_idx) =
+                resolve_having_col(target, agg_fn_fallback.as_deref(), out_cols, plan)
+            else {
+                return false;
+            };
+            let Some(TextValue::Text(lhs)) = row.get(col_idx) else {
+                return false;
+            };
+            let oid = out_cols.get(col_idx).map(|c| c.type_oid).unwrap_or(25);
+            let ord = match oid {
+                20 | 21 | 23 | 26 | 1700 => {
+                    match (PgNumeric::parse(lhs), PgNumeric::parse(rhs_text)) {
+                        (Some(a), Some(b)) => a.cmp(&b),
+                        _ => pg_binary::cmp_pg_text(lhs, rhs_text, oid),
+                    }
+                }
+                _ => pg_binary::cmp_pg_text(lhs, rhs_text, oid),
+            };
+            match op {
+                HavingCmp::Gt => ord == Ordering::Greater,
+                HavingCmp::Ge => ord != Ordering::Less,
+                HavingCmp::Lt => ord == Ordering::Less,
+                HavingCmp::Le => ord != Ordering::Greater,
+                HavingCmp::Eq => ord == Ordering::Equal,
+                HavingCmp::Ne => ord != Ordering::Equal,
+            }
+        }
     }
 }
 
-fn bytes_of_hex(hex: &str) -> Option<Vec<u8>> {
-    let digits = |pair| std::str::from_utf8(pair).ok();
-    hex.as_bytes()
-        .chunks(2)
-        .map(|pair| u8::from_str_radix(digits(pair)?, 16).ok())
-        .collect()
-}
-
-fn estimate_result_bytes(res: &QueryResult) -> usize {
-    res.columns.iter().map(|c| c.name.len() + 32).sum::<usize>()
-        + res
-            .rows
+fn resolve_having_col(
+    target: &str,
+    agg_fn_fallback: Option<&str>,
+    out_cols: &[ColumnMeta],
+    plan: &ScatterPlan,
+) -> Option<usize> {
+    // 1. Direct match on output column name / alias.
+    if let Some(pos) = out_cols
+        .iter()
+        .position(|c| c.name.eq_ignore_ascii_case(target))
+    {
+        return Some(pos);
+    }
+    // 2. Match canonical aggregate expression (e.g. `HAVING count(*) > 1` -> `count(*) AS n`).
+    if let Some(agg) = plan
+        .aggregates
+        .iter()
+        .find(|a| a.canonical_expr.eq_ignore_ascii_case(target))
+    {
+        if let Some(pos) = out_cols
             .iter()
-            .map(|r| {
-                r.iter()
-                    .map(|c| match c {
-                        TextValue::Null => 8,
-                        TextValue::Text(s) => 16 + s.len(),
-                    })
-                    .sum::<usize>()
-            })
-            .sum::<usize>()
+            .position(|c| c.name.eq_ignore_ascii_case(&agg.output_name))
+        {
+            return Some(pos);
+        }
+    }
+    // 3. Fallback by bare aggregate function name (when unambiguous).
+    if let Some(fn_name) = agg_fn_fallback {
+        if let Some(pos) = out_cols
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(fn_name))
+        {
+            return Some(pos);
+        }
+        let matching: Vec<&ProjectedAgg> = plan
+            .aggregates
+            .iter()
+            .filter(|a| a.canonical_expr.starts_with(&format!("{fn_name}(")))
+            .collect();
+        if matching.len() == 1 {
+            return out_cols
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(&matching[0].output_name));
+        }
+    }
+    None
 }
 
 /// Merge shard `QueryResult` batches according to `plan`, enforcing `max_memory_bytes` (`53200`)
 /// and `partial_policy`.
+///
+/// Delegates to the same exact streaming k-way merge engine used on the wire path
+/// (with in-memory `VecRowSource` adapters; pre-sorts per-shard inputs when a
+/// batch caller passes unsorted fixtures).
 pub fn merge_shard_results(
     plan: &ScatterPlan,
     shard_outcomes: Vec<(String, Result<QueryResult, String>)>,
     partial_policy: PartialResultPolicy,
     max_memory_bytes: usize,
 ) -> Result<MergedQueryResult, (&'static str, String)> {
-    let mut ok_results = Vec::with_capacity(shard_outcomes.len());
-    let mut failed_shards = Vec::new();
-    let mut mem_used = 0usize;
+    let mut sources = Vec::with_capacity(shard_outcomes.len());
+    let mut failures = Vec::new();
+    let mut input_bytes = 0usize;
 
     for (shard_id, outcome) in shard_outcomes {
         match outcome {
-            Ok(res) => {
-                mem_used = mem_used.saturating_add(estimate_result_bytes(&res));
-                if mem_used > max_memory_bytes {
+            Ok(mut res) => {
+                input_bytes = input_bytes.saturating_add(estimate_result_bytes(&res));
+                if input_bytes > max_memory_bytes {
                     return Err((
                         "53200",
                         format!(
-                            "scatter-gather merge exceeded max_merge_memory_bytes ({mem_used} > {max_memory_bytes})"
+                            "scatter-gather merge exceeded max_merge_memory_bytes ({input_bytes} > {max_memory_bytes})"
                         ),
                     ));
                 }
-                ok_results.push(res);
+                // Batch callers may pass unsorted mock shard rows; sort each shard
+                // locally to match the SQL ORDER BY that real shards execute.
+                if !plan.group_sort_keys.is_empty() && plan.group_order_pushed {
+                    sort_rows(&mut res.rows, &res.columns, &plan.group_sort_keys, plan);
+                } else if !plan.merge_sort_keys.is_empty()
+                    && plan.aggregates.is_empty()
+                    && plan.group_by_keys.is_empty()
+                {
+                    sort_rows(&mut res.rows, &res.columns, &plan.merge_sort_keys, plan);
+                }
+                sources.push(VecRowSource::new(shard_id, res.columns, res.rows));
             }
-            Err(err) => failed_shards.push((shard_id, err)),
+            Err(err) => {
+                let (sqlstate, msg) = split_sqlstate_prefix(&err);
+                failures.push(ShardStreamError {
+                    shard_id,
+                    sqlstate,
+                    message: msg,
+                });
+            }
         }
     }
 
-    if !failed_shards.is_empty() && partial_policy == PartialResultPolicy::Fail {
-        let details = failed_shards
-            .iter()
-            .map(|(id, e)| format!("{id}: {e}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(("08006", format!("scatter-gather shard failure: {details}")));
+    let mut sink = VecRowSink::default();
+    let merge_res = poll_immediate_stream(stream_merge_shards(
+        plan,
+        &mut sources,
+        failures,
+        partial_policy,
+        max_memory_bytes,
+        &mut sink,
+    ));
+
+    match merge_res {
+        Ok(_stats) => Ok(MergedQueryResult {
+            columns: sink.columns,
+            rows: sink.rows,
+            notices: sink.notices,
+        }),
+        Err(err) => Err((static_sqlstate(&err.sqlstate), err.message)),
     }
-
-    let notices = if failed_shards.is_empty() {
-        Vec::new()
-    } else {
-        let ids: Vec<&str> = failed_shards.iter().map(|(id, _)| id.as_str()).collect();
-        vec![format!(
-            "partial results returned; missing shards: {}",
-            ids.join(", ")
-        )]
-    };
-
-    let Some(first_meta) = ok_results.first().map(|r| r.columns.clone()) else {
-        return Ok(MergedQueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            notices,
-        });
-    };
-
-    // Aggregate / GROUP BY merge path when aggregates are projected.
-    if !plan.aggregates.is_empty() {
-        return merge_aggregates(plan, &first_meta, &ok_results, notices, max_memory_bytes);
-    }
-
-    // Streaming merge / concatenated merge + DISTINCT + ORDER BY + OFFSET/LIMIT.
-    let mut rows: Vec<Vec<TextValue>> = Vec::new();
-    for res in ok_results {
-        for r in res.rows {
-            rows.push(r);
-        }
-    }
-
-    if plan.distinct {
-        let mut seen: HashSet<Vec<Option<String>>> = HashSet::with_capacity(rows.len());
-        rows.retain(|r| {
-            let key: Vec<Option<String>> = r
-                .iter()
-                .map(|c| match c {
-                    TextValue::Null => None,
-                    TextValue::Text(s) => Some(s.clone()),
-                })
-                .collect();
-            seen.insert(key)
-        });
-    }
-
-    if !plan.order_by.is_empty() {
-        sort_rows(&mut rows, &first_meta, &plan.order_by);
-    }
-
-    let final_rows = apply_offset_limit(rows, plan.offset, plan.limit);
-    Ok(MergedQueryResult {
-        columns: first_meta,
-        rows: final_rows,
-        notices,
-    })
 }
 
-fn merge_aggregates(
-    plan: &ScatterPlan,
-    shard_cols: &[ColumnMeta],
-    results: &[QueryResult],
-    notices: Vec<String>,
-    max_memory_bytes: usize,
-) -> Result<MergedQueryResult, (&'static str, String)> {
-    // Reconstruct output columns (collapsing `__hdb_avg_sum_i` + `__hdb_avg_cnt_i` into `avg`).
-    let mut out_cols = Vec::new();
-    let mut is_avg_cnt_skip = HashSet::new();
-    let agg_by_sum_idx: HashMap<usize, &ProjectedAgg> = plan
-        .aggregates
-        .iter()
-        .map(|a| (a.shard_sum_idx, a))
-        .collect();
-    for a in &plan.aggregates {
-        if let Some(cidx) = a.shard_cnt_idx {
-            is_avg_cnt_skip.insert(cidx);
-        }
+fn split_sqlstate_prefix(err: &str) -> (String, String) {
+    if err.len() >= 7
+        && err.as_bytes()[5] == b':'
+        && err.as_bytes()[..5]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric())
+    {
+        (err[..5].to_string(), err[6..].trim().to_string())
+    } else {
+        ("08006".to_string(), err.to_string())
     }
-    let mut col_plan: Vec<(Option<&ProjectedAgg>, usize)> = Vec::new();
-    for (idx, meta) in shard_cols.iter().enumerate() {
-        if is_avg_cnt_skip.contains(&idx) {
-            continue;
-        }
-        if let Some(agg) = agg_by_sum_idx.get(&idx) {
-            let oid = if agg.op == AggOp::Avg {
-                1700
-            } else {
-                meta.type_oid
-            };
-            out_cols.push(ColumnMeta {
-                name: agg.output_name.clone(),
-                type_oid: oid,
-            });
-            col_plan.push((Some(agg), idx));
-        } else {
-            out_cols.push(meta.clone());
-            col_plan.push((None, idx));
-        }
-    }
+}
 
-    let group_col_indices: Vec<usize> = plan
-        .group_by_cols
+pub(crate) fn static_sqlstate(code: &str) -> &'static str {
+    match code {
+        "53200" => "53200",
+        "0A000" => "0A000",
+        "08006" => "08006",
+        "08007" => "08007",
+        "22012" => "22012",
+        "22003" => "22003",
+        "22P02" => "22P02",
+        "22P04" => "22P04",
+        "23505" => "23505",
+        "23503" => "23503",
+        "25P02" => "25P02",
+        "40001" => "40001",
+        "42501" => "42501",
+        "42601" => "42601",
+        "42703" => "42703",
+        "42P01" => "42P01",
+        "57014" => "57014",
+        _ => "XX000",
+    }
+}
+
+/// Poll an always-ready in-memory async future synchronously without requiring a Tokio runtime.
+fn poll_immediate_stream<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut fut = std::pin::pin!(fut);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(val) => val,
+        Poll::Pending => {
+            panic!("in-memory VecRowSource/VecRowSink future unexpectedly yielded Pending")
+        }
+    }
+}
+
+pub(crate) fn estimate_result_bytes(res: &QueryResult) -> usize {
+    res.columns.iter().map(|c| c.name.len() + 32).sum::<usize>()
+        + res
+            .rows
+            .iter()
+            .map(|r| estimate_row_bytes(r))
+            .sum::<usize>()
+}
+
+pub(crate) fn estimate_row_bytes(row: &[TextValue]) -> usize {
+    24 + row
         .iter()
-        .filter_map(|name| {
-            shard_cols
-                .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(name))
+        .map(|c| match c {
+            TextValue::Null => 8,
+            TextValue::Text(s) => 16 + s.len(),
         })
-        .collect();
-
-    // Accumulator state per output column per group key.
-    #[derive(Clone)]
-    enum AggAcc {
-        Pass(TextValue),
-        Count(i64),
-        Sum { val: f64, all_int: bool, seen: bool },
-        Min(Option<TextValue>, u32),
-        Max(Option<TextValue>, u32),
-        Avg { sum: f64, count: i64 },
-        BoolAnd(Option<bool>),
-        BoolOr(Option<bool>),
-        StringAgg(Vec<String>),
-        ArrayAgg(Vec<String>),
-    }
-
-    let mut groups: BTreeMap<Vec<Option<String>>, Vec<AggAcc>> = BTreeMap::new();
-    let mut row_mem = 0usize;
-
-    for res in results {
-        for row in &res.rows {
-            let gkey: Vec<Option<String>> = group_col_indices
-                .iter()
-                .map(|&idx| match row.get(idx) {
-                    Some(TextValue::Text(s)) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect();
-
-            let entry = groups.entry(gkey).or_insert_with(|| {
-                row_mem += 64;
-                col_plan
-                    .iter()
-                    .map(|(maybe_agg, shard_idx)| match maybe_agg {
-                        None => {
-                            AggAcc::Pass(row.get(*shard_idx).cloned().unwrap_or(TextValue::Null))
-                        }
-                        Some(agg) => match agg.op {
-                            AggOp::Count => AggAcc::Count(0),
-                            AggOp::Sum => AggAcc::Sum {
-                                val: 0.0,
-                                all_int: true,
-                                seen: false,
-                            },
-                            AggOp::Min => {
-                                let oid =
-                                    shard_cols.get(*shard_idx).map(|c| c.type_oid).unwrap_or(25);
-                                AggAcc::Min(None, oid)
-                            }
-                            AggOp::Max => {
-                                let oid =
-                                    shard_cols.get(*shard_idx).map(|c| c.type_oid).unwrap_or(25);
-                                AggAcc::Max(None, oid)
-                            }
-                            AggOp::Avg => AggAcc::Avg { sum: 0.0, count: 0 },
-                            AggOp::BoolAnd => AggAcc::BoolAnd(None),
-                            AggOp::BoolOr => AggAcc::BoolOr(None),
-                            AggOp::StringAgg => AggAcc::StringAgg(Vec::new()),
-                            AggOp::ArrayAgg => AggAcc::ArrayAgg(Vec::new()),
-                        },
-                    })
-                    .collect()
-            });
-
-            if row_mem > max_memory_bytes {
-                return Err((
-                    "53200",
-                    "scatter-gather aggregate exceeded memory cap".into(),
-                ));
-            }
-
-            for (acc_idx, (maybe_agg, shard_idx)) in col_plan.iter().enumerate() {
-                let Some(agg) = maybe_agg else {
-                    continue;
-                };
-                let cell = row.get(*shard_idx).unwrap_or(&TextValue::Null);
-                match &mut entry[acc_idx] {
-                    AggAcc::Pass(_) => {}
-                    AggAcc::Count(c) => {
-                        if let TextValue::Text(s) = cell {
-                            *c += s.parse::<i64>().unwrap_or(0);
-                        }
-                    }
-                    AggAcc::Sum { val, all_int, seen } => {
-                        if let TextValue::Text(s) = cell {
-                            *seen = true;
-                            if s.parse::<i64>().is_err() {
-                                *all_int = false;
-                            }
-                            *val += s.parse::<f64>().unwrap_or(0.0);
-                        }
-                    }
-                    AggAcc::Min(cur, oid) => {
-                        if !matches!(cell, TextValue::Null) {
-                            match cur {
-                                None => *cur = Some(cell.clone()),
-                                Some(existing) => {
-                                    if cmp_cells(cell, existing, *oid) == std::cmp::Ordering::Less {
-                                        *existing = cell.clone();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    AggAcc::Max(cur, oid) => {
-                        if !matches!(cell, TextValue::Null) {
-                            match cur {
-                                None => *cur = Some(cell.clone()),
-                                Some(existing) => {
-                                    if cmp_cells(cell, existing, *oid)
-                                        == std::cmp::Ordering::Greater
-                                    {
-                                        *existing = cell.clone();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    AggAcc::Avg { sum, count } => {
-                        if let TextValue::Text(s) = cell {
-                            *sum += s.parse::<f64>().unwrap_or(0.0);
-                        }
-                        if let Some(cnt_idx) = agg.shard_cnt_idx {
-                            if let Some(TextValue::Text(cs)) = row.get(cnt_idx) {
-                                *count += cs.parse::<i64>().unwrap_or(0);
-                            }
-                        }
-                    }
-                    AggAcc::BoolAnd(cur) => {
-                        if let TextValue::Text(s) = cell {
-                            let b = matches!(s.as_str(), "t" | "true" | "1");
-                            *cur = Some(cur.map_or(b, |prev| prev && b));
-                        }
-                    }
-                    AggAcc::BoolOr(cur) => {
-                        if let TextValue::Text(s) = cell {
-                            let b = matches!(s.as_str(), "t" | "true" | "1");
-                            *cur = Some(cur.map_or(b, |prev| prev || b));
-                        }
-                    }
-                    AggAcc::StringAgg(parts) => {
-                        if let TextValue::Text(s) = cell {
-                            if !s.is_empty() {
-                                parts.push(s.clone());
-                            }
-                        }
-                    }
-                    AggAcc::ArrayAgg(parts) => {
-                        if let TextValue::Text(s) = cell {
-                            let inner = s.trim_start_matches('{').trim_end_matches('}');
-                            if !inner.is_empty() {
-                                parts.push(inner.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Handle empty input without GROUP BY -> PG still returns 1 aggregate row (`count = 0`, `sum = NULL`).
-    let mut rows: Vec<Vec<TextValue>> = Vec::with_capacity(groups.len().max(1));
-    if groups.is_empty() && plan.group_by_cols.is_empty() {
-        let row = col_plan
-            .iter()
-            .map(|(maybe_agg, _)| match maybe_agg {
-                Some(agg) if agg.op == AggOp::Count => TextValue::Text("0".to_string()),
-                _ => TextValue::Null,
-            })
-            .collect();
-        rows.push(row);
-    } else {
-        for (_, accs) in groups {
-            let row: Vec<TextValue> = accs
-                .into_iter()
-                .map(|acc| match acc {
-                    AggAcc::Pass(v) => v,
-                    AggAcc::Count(c) => TextValue::Text(c.to_string()),
-                    AggAcc::Sum { val, all_int, seen } => {
-                        if !seen {
-                            TextValue::Null
-                        } else if all_int && val.fract() == 0.0 {
-                            TextValue::Text(format!("{}", val as i64))
-                        } else {
-                            TextValue::Text(format!("{val}"))
-                        }
-                    }
-                    AggAcc::Min(v, _) | AggAcc::Max(v, _) => v.unwrap_or(TextValue::Null),
-                    AggAcc::Avg { sum, count } => {
-                        if count <= 0 {
-                            TextValue::Null
-                        } else {
-                            let avg = sum / (count as f64);
-                            TextValue::Text(format!("{avg}"))
-                        }
-                    }
-                    AggAcc::BoolAnd(b) | AggAcc::BoolOr(b) => match b {
-                        None => TextValue::Null,
-                        Some(true) => TextValue::Text("t".into()),
-                        Some(false) => TextValue::Text("f".into()),
-                    },
-                    AggAcc::StringAgg(parts) => {
-                        if parts.is_empty() {
-                            TextValue::Null
-                        } else {
-                            TextValue::Text(parts.join(","))
-                        }
-                    }
-                    AggAcc::ArrayAgg(parts) => {
-                        if parts.is_empty() {
-                            TextValue::Null
-                        } else {
-                            TextValue::Text(format!("{{{}}}", parts.join(",")))
-                        }
-                    }
-                })
-                .collect();
-            rows.push(row);
-        }
-    }
-
-    if let Some(having) = &plan.having {
-        if let Some(col_idx) = out_cols
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(&having.col_name))
-        {
-            rows.retain(|r| match r.get(col_idx) {
-                Some(TextValue::Text(s)) => {
-                    if let Ok(v) = s.parse::<f64>() {
-                        match having.op {
-                            HavingCmp::Gt => v > having.threshold,
-                            HavingCmp::Ge => v >= having.threshold,
-                            HavingCmp::Lt => v < having.threshold,
-                            HavingCmp::Le => v <= having.threshold,
-                            HavingCmp::Eq => (v - having.threshold).abs() < 1e-12,
-                            HavingCmp::Ne => (v - having.threshold).abs() >= 1e-12,
-                        }
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            });
-        }
-    }
-
-    if !plan.order_by.is_empty() {
-        sort_rows(&mut rows, &out_cols, &plan.order_by);
-    }
-    let final_rows = apply_offset_limit(rows, plan.offset, plan.limit);
-    Ok(MergedQueryResult {
-        columns: out_cols,
-        rows: final_rows,
-        notices,
-    })
+        .sum::<usize>()
 }
 
-fn apply_offset_limit(
-    rows: Vec<Vec<TextValue>>,
-    offset: usize,
-    limit: Option<usize>,
-) -> Vec<Vec<TextValue>> {
-    let iter = rows.into_iter().skip(offset);
-    match limit {
-        Some(lim) => iter.take(lim).collect(),
-        None => iter.collect(),
-    }
-}
-
-fn sort_rows(rows: &mut [Vec<TextValue>], cols: &[ColumnMeta], keys: &[SortKey]) {
-    let resolved: Vec<(usize, u32, bool, bool)> = keys
-        .iter()
+pub(crate) fn resolve_sort_keys(
+    cols: &[ColumnMeta],
+    keys: &[SortKey],
+    plan: &ScatterPlan,
+    for_shard_cols: bool,
+) -> Vec<(usize, u32, bool, bool)> {
+    keys.iter()
         .filter_map(|k| {
             let idx = if let Some(pos1) = k.positional_1based {
-                pos1.checked_sub(1).filter(|&i| i < cols.len())
+                let raw_idx = pos1.checked_sub(1)?;
+                let mapped = if for_shard_cols {
+                    plan.orig_to_shard_pos
+                        .get(raw_idx)
+                        .copied()
+                        .unwrap_or(raw_idx)
+                } else {
+                    raw_idx
+                };
+                (mapped < cols.len()).then_some(mapped)
             } else {
                 cols.iter()
                     .position(|c| c.name.eq_ignore_ascii_case(&k.col_name))
@@ -1181,70 +2145,63 @@ fn sort_rows(rows: &mut [Vec<TextValue>], cols: &[ColumnMeta], keys: &[SortKey])
             let nulls_first = k.nulls_first.unwrap_or(k.descending);
             Some((idx, oid, k.descending, nulls_first))
         })
-        .collect();
+        .collect()
+}
+
+pub(crate) fn cmp_rows_by_resolved(
+    a: &[TextValue],
+    b: &[TextValue],
+    resolved: &[(usize, u32, bool, bool)],
+) -> Ordering {
+    for &(idx, oid, desc, nulls_first) in resolved {
+        let ca = a.get(idx).unwrap_or(&TextValue::Null);
+        let cb = b.get(idx).unwrap_or(&TextValue::Null);
+        let ord = match (ca, cb) {
+            (TextValue::Null, TextValue::Null) => Ordering::Equal,
+            (TextValue::Null, _) => {
+                if nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (_, TextValue::Null) => {
+                if nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            _ => {
+                let c = cmp_cells(ca, cb, oid);
+                if desc {
+                    c.reverse()
+                } else {
+                    c
+                }
+            }
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+pub(crate) fn sort_rows(
+    rows: &mut [Vec<TextValue>],
+    cols: &[ColumnMeta],
+    keys: &[SortKey],
+    plan: &ScatterPlan,
+) {
+    let resolved = resolve_sort_keys(cols, keys, plan, true);
     if resolved.is_empty() {
         return;
     }
-    rows.sort_by(|a, b| {
-        for &(idx, oid, desc, nulls_first) in &resolved {
-            let ca = a.get(idx).unwrap_or(&TextValue::Null);
-            let cb = b.get(idx).unwrap_or(&TextValue::Null);
-            let ord = match (ca, cb) {
-                (TextValue::Null, TextValue::Null) => std::cmp::Ordering::Equal,
-                (TextValue::Null, _) => {
-                    if nulls_first {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Greater
-                    }
-                }
-                (_, TextValue::Null) => {
-                    if nulls_first {
-                        std::cmp::Ordering::Greater
-                    } else {
-                        std::cmp::Ordering::Less
-                    }
-                }
-                _ => {
-                    let c = cmp_cells(ca, cb, oid);
-                    if desc {
-                        c.reverse()
-                    } else {
-                        c
-                    }
-                }
-            };
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        std::cmp::Ordering::Equal
-    });
+    rows.sort_by(|a, b| cmp_rows_by_resolved(a, b, &resolved));
 }
 
-fn cmp_cells(a: &TextValue, b: &TextValue, oid: u32) -> std::cmp::Ordering {
-    let (TextValue::Text(sa), TextValue::Text(sb)) = (a, b) else {
-        return std::cmp::Ordering::Equal;
-    };
-    match oid {
-        20 | 21 | 23 | 26 => match (sa.parse::<i128>(), sb.parse::<i128>()) {
-            (Ok(ia), Ok(ib)) => ia.cmp(&ib),
-            _ => sa.cmp(sb),
-        },
-        700 | 701 | 1700 => match (sa.parse::<f64>(), sb.parse::<f64>()) {
-            (Ok(fa), Ok(fb)) => fa.total_cmp(&fb),
-            _ => sa.cmp(sb),
-        },
-        16 => {
-            let ba = matches!(sa.as_str(), "t" | "true" | "1");
-            let bb = matches!(sb.as_str(), "t" | "true" | "1");
-            ba.cmp(&bb)
-        }
-        _ => sa.cmp(sb),
-    }
-}
-
-/// Execute `plan.shard_sql` concurrently across `shard_configs` within `timeout_ms` and merge.
+/// Execute `plan.shard_sql` concurrently across `shard_targets` within `timeout_ms` and merge.
 pub async fn execute_scatter_gather(
     plan: &ScatterPlan,
     shard_targets: Vec<(String, BackendConfig)>,
@@ -1322,8 +2279,8 @@ mod tests {
         assert_eq!(find_top_level_from("numéro FROM 表"), Some(8));
     }
 
-    /// The shards answer in text: what a client wants in binary is converted,
-    /// or the result is refused.
+    /// Supported binary types convert cleanly; genuinely unsupported built-in types
+    /// fail closed with `0A000` naming the column and type.
     #[test]
     fn a_binary_column_is_converted_or_refused() {
         let converted: &[(u32, &str, &[u8])] = &[
@@ -1336,6 +2293,15 @@ mod tests {
             (700, "1.5", &1.5f32.to_be_bytes()),
             (701, "-Infinity", &f64::NEG_INFINITY.to_be_bytes()),
             (1043, "é", "é".as_bytes()),
+            (1082, "2026-12-24", &9_854i32.to_be_bytes()),
+            (
+                1083,
+                "01:02:03.000004",
+                &((3723i64 * 1_000_000) + 4).to_be_bytes(),
+            ),
+            (1114, "2000-01-01 00:00:00", &0i64.to_be_bytes()),
+            (1184, "2000-01-01 02:00:00+02", &0i64.to_be_bytes()),
+            (1700, "12.5", &[0, 2, 0, 0, 0, 0, 0, 1, 0, 12, 0x13, 0x88]),
             (
                 2950,
                 "00000000-0000-0000-0000-0000000000ff",
@@ -1346,16 +2312,38 @@ mod tests {
         ];
         for (oid, text, binary) in converted {
             let mut cell = BytesMut::new();
-            assert!(put_binary_cell(*oid, text, &mut cell), "{oid}");
+            assert!(pg_binary::put_binary_cell(*oid, text, &mut cell), "{oid}");
             assert_eq!(cell[..4], (binary.len() as u32).to_be_bytes(), "{oid}");
             assert_eq!(&cell[4..], *binary, "{oid}");
         }
-        // numeric, date, timestamp, int4[], and bytea in its escape format.
+
+        // Arrays are now supported in binary too.
+        for (oid, text) in [
+            (1007, "{1,2,NULL}"),
+            (1016, "{100,200}"),
+            (1231, "{10.10,20.20}"),
+            (1182, "{2000-01-01,2026-12-24}"),
+            (1115, "{2000-01-01 00:00:00}"),
+            (1185, "{2000-01-01 02:00:00+02}"),
+            (1009, "{alpha,\"beta,gamma\"}"),
+            (1000, "{t,f,NULL}"),
+        ] {
+            let result = MergedQueryResult {
+                columns: vec![meta("a", 23), meta("b", oid)],
+                rows: vec![vec![
+                    TextValue::Text("1".into()),
+                    TextValue::Text(text.into()),
+                ]],
+                notices: Vec::new(),
+            };
+            assert!(result.execute_frames(&[1, 1]).is_ok(), "oid={oid}");
+        }
+
+        // Genuinely unsupported built-in types (point, inet, int4range) and malformed bytea escape fail closed with 0A000.
         let refused = [
-            (1700, "12.5"),
-            (1082, "2026-12-24"),
-            (1114, "2026-12-24 00:00:00"),
-            (1007, "{1}"),
+            (600, "(1,2)"),
+            (869, "127.0.0.1"),
+            (3904, "[1,10)"),
             (17, "a\\000"),
         ];
         for (oid, text) in refused {
@@ -1382,8 +2370,9 @@ mod tests {
             "SELECT DISTINCT customer_id, total FROM orders ORDER BY total DESC, customer_id ASC LIMIT 2 OFFSET 1",
         );
         assert!(plan.distinct);
-        assert!(plan.shard_sql.contains("LIMIT 3"));
-        assert!(!plan.shard_sql.contains("OFFSET 1"));
+        assert!(plan.distinct_sorted_all);
+        assert!(plan.shard_sql.contains("LIMIT 3"), "{}", plan.shard_sql);
+        assert!(!plan.shard_sql.contains("OFFSET 1"), "{}", plan.shard_sql);
         let cols = vec![meta("customer_id", 23), meta("total", 23)];
         let s0 = QueryResult {
             columns: cols.clone(),
@@ -1396,7 +2385,7 @@ mod tests {
         let s1 = QueryResult {
             columns: cols,
             rows: vec![
-                vec![TextValue::Text("1".into()), TextValue::Text("100".into())], // duplicate
+                vec![TextValue::Text("1".into()), TextValue::Text("100".into())],
                 vec![TextValue::Text("3".into()), TextValue::Text("200".into())],
             ],
             command_tag: "SELECT 2".into(),
@@ -1408,25 +2397,17 @@ mod tests {
             1024 * 1024,
         )
         .unwrap();
-        // Distinct ordered desc by total: (3,200), (1,100), (2,50) -> offset 1 limit 2 -> (1,100), (2,50)
         assert_eq!(merged.rows.len(), 2);
         assert_eq!(merged.rows[0][0], TextValue::Text("1".into()));
         assert_eq!(merged.rows[1][0], TextValue::Text("2".into()));
 
-        // 2. AVG rewrite + GROUP BY + HAVING
+        // 2. AVG rewrite (exact numeric scale) + GROUP BY + HAVING
         let avg_plan = ScatterPlan::compile(
             "SELECT region, AVG(amount) AS avg_amt, COUNT(*) AS cnt FROM orders GROUP BY region HAVING cnt > 2",
         );
-        assert!(
-            avg_plan.shard_sql.contains("__hdb_avg_sum_1"),
-            "{}",
-            avg_plan.shard_sql
-        );
-        assert!(
-            avg_plan.shard_sql.contains("__hdb_avg_cnt_1"),
-            "{}",
-            avg_plan.shard_sql
-        );
+        assert!(avg_plan.shard_sql.contains("__hdb_avg_sum_1"));
+        assert!(avg_plan.shard_sql.contains("__hdb_avg_cnt_1"));
+        assert!(avg_plan.shard_sql.contains("ORDER BY region"));
         let acols = vec![
             meta("region", 25),
             meta("__hdb_avg_sum_1", 1700),
@@ -1470,7 +2451,10 @@ mod tests {
         .unwrap();
         assert_eq!(amerged.rows.len(), 1);
         assert_eq!(amerged.rows[0][0], TextValue::Text("eu".into()));
-        assert_eq!(amerged.rows[0][1], TextValue::Text("75".into()));
+        assert_eq!(
+            amerged.rows[0][1],
+            TextValue::Text("75.0000000000000000".into())
+        );
         assert_eq!(amerged.rows[0][2], TextValue::Text("4".into()));
 
         // 3. Memory budget overflow -> SQLSTATE 53200

@@ -6,14 +6,23 @@
 //! = 0 on unsharded traffic.
 
 pub mod advisor;
+pub mod copy_split;
 pub mod extractor;
 pub mod hash;
 pub mod map;
 pub mod merge;
+pub mod pg_binary;
 pub mod replication;
+pub mod stream_merge;
 pub mod write_coord;
 
 pub use advisor::ShardAdvisor;
+pub use copy_split::{
+    build_shard_copy_sql, encode_binary_copy_tuple, extract_copy_error_line,
+    make_binary_copy_header, parse_copy_format, split_binary_copy_by_shard, BinaryShardCopyStream,
+    CopyFormat, RoutedCopyRow, ShardRowMap, StreamingCopyConfig, StreamingCopySplitter,
+    COPY_STREAM_FLUSH_BYTES, PG_BINARY_COPY_SIGNATURE, PG_BINARY_COPY_TRAILER,
+};
 pub use extractor::{BindValue, RoutePlan, RouteReason, RoutingPlanCache};
 pub use hash::{hdb_slot_v1, pg_hash_slot, KeyDatum, ShardHashMode};
 pub use map::{
@@ -21,14 +30,24 @@ pub use map::{
     ShardMapSnapshot,
 };
 pub use merge::{execute_scatter_gather, merge_shard_results, MergedQueryResult, ScatterPlan};
+pub use pg_binary::{
+    array_elem_oid, cmp_pg_text, decode_binary_array_payload, decode_binary_to_text,
+    encode_binary_array_payload, parse_pg_array_text, parse_pg_date_days,
+    parse_pg_timestamp_micros, put_binary_cell, supports_binary_oid, NumericSign, PgArray,
+    PgInterval, PgNumeric, PgTimeTz,
+};
 pub use replication::{
     ShardGroupReplicationStatus, ShardMemberProbe, ShardMemberRole, ShardMemberState,
     ShardPollOutcome, ShardReplicationConfig, ShardReplicationGroup, ShardReplicationManager,
 };
+pub use stream_merge::{
+    stream_merge_shards, MergeMemoryTracker, MergeRowSink, PgWireRowSink, PgWireShardStream,
+    ShardRowSource, ShardStreamError, StreamMergeError, StreamMergeStats, VecRowSink, VecRowSource,
+};
 pub use write_coord::{
-    build_per_shard_inserts, execute_copy_split, split_copy_rows_by_shard,
-    split_copy_rows_by_shard_with_mode, CopySplitTarget, RangeMoveFollower, ShardCopyRows,
-    ShardingSqlError, TwoPhaseCoordinator, TwoPhaseFaultPoint,
+    build_per_shard_inserts, execute_binary_copy_split, execute_copy_split,
+    split_copy_rows_by_shard, split_copy_rows_by_shard_with_mode, CopySplitTarget,
+    RangeMoveFollower, ShardCopyRows, ShardingSqlError, TwoPhaseCoordinator, TwoPhaseFaultPoint,
 };
 
 use crate::backend::{BackendConfig, TlsMode};
