@@ -5129,7 +5129,19 @@ impl ProxyServer {
                             let edge = config.edge.enabled;
                             #[cfg(not(feature = "edge-proxy"))]
                             let edge = false;
-                            rl || qa || cb || oads || edge
+                            #[cfg(feature = "wasm-plugins")]
+                            let wp = state.plugin_manager.is_some();
+                            #[cfg(not(feature = "wasm-plugins"))]
+                            let wp = false;
+                            #[cfg(feature = "query-rewriting")]
+                            let rw = state.rewriter.is_some();
+                            #[cfg(not(feature = "query-rewriting"))]
+                            let rw = false;
+                            #[cfg(feature = "multi-tenancy")]
+                            let mt = state.tenant_manager.is_some();
+                            #[cfg(not(feature = "multi-tenancy"))]
+                            let mt = false;
+                            rl || qa || cb || oads || edge || wp || rw || mt
                         };
                         let can_pipeline_sync = wait_ready
                             && !buffer.is_empty()
@@ -5141,8 +5153,6 @@ impl ProxyServer {
                             && !refused_flush
                             && !cycle_refused
                             && hook_refusal.is_none()
-                            && !ext_hooks_on
-                            && !super::admission::any_policy_active(state)
                             && state.sharding.is_none()
                             && state.mirror.is_none()
                             && !statement_pooling

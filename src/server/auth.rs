@@ -1286,6 +1286,8 @@ impl ProxyServer {
             session.explicit_min_lsn.store(true, Ordering::Release);
         }
         session.invalidate_journal_identity();
+        #[cfg(not(feature = "wasm-plugins"))]
+        let _ = state;
         // What plugin hook calls of this session carry (the client's own
         // startup parameters, not a cutover's substitutes).
         #[cfg(feature = "wasm-plugins")]

@@ -5825,8 +5825,11 @@ impl ProxyServer {
         stmt_facts: &mut HashMap<String, Arc<PreparedStmtFacts>>,
         unnamed_facts: &mut Option<Arc<PreparedStmtFacts>>,
         session_unnamed_parse: &mut Option<(Bytes, Bytes)>,
-        state: &ServerState,
+        ctx: (&Arc<ClientSession>, &Arc<ServerState>),
     ) -> std::result::Result<Option<PipelinedSyncCycle>, ()> {
+        let (session, state) = ctx;
+        #[cfg(not(feature = "anomaly-detection"))]
+        let _ = session;
         let limits = &state.limits;
         let mut at = 0usize;
         let mut sync_end: Option<usize> = None;
@@ -5916,6 +5919,10 @@ impl ProxyServer {
                 b'P' => {
                     let name = Self::parse_stmt_name(payload);
                     let facts = PreparedStmtFacts::from_parse_payload(payload);
+                    #[cfg(feature = "anomaly-detection")]
+                    if let Some(sql) = facts.sql() {
+                        Self::record_anomaly_sql(sql, state, session);
+                    }
                     if name.is_empty() {
                         parses_unnamed = true;
                         *unnamed_facts = Some(facts);
@@ -6049,7 +6056,7 @@ impl ProxyServer {
                 stmt_facts,
                 unnamed_facts,
                 session_unnamed_parse,
-                state,
+                (session, state),
             ) {
                 Ok(Some(c)) => initial_cycles.push(c),
                 Ok(None) => break,
@@ -6296,7 +6303,7 @@ impl ProxyServer {
                                     stmt_facts,
                                     unnamed_facts,
                                     session_unnamed_parse,
-                                    state,
+                                    (session, state),
                                 ) {
                                     Ok(Some(extra)) => {
                                         enqueue_one(

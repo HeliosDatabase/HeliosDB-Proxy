@@ -615,7 +615,11 @@ fn sample_populated_config() -> ProxyConfig {
     full.cache.warm_queries.push("SELECT 1".into());
     full.cache.warm_database = Some("postgres".into());
     full.cache.peer_mesh_listen = Some("127.0.0.1:19100".into());
+    full.cache.peer_mesh_secret = Some("example-peer-mesh-secret".into());
     full.cache.peer_mesh_peers.push("127.0.0.1:19101".into());
+    full.auto_promote.state_path = Some(std::path::PathBuf::from(
+        "/var/lib/helios/auto-promote-votes.json",
+    ));
     full.cache.tables.push(CacheTableToml {
         name: "orders".into(),
         ttl_secs: Some(60),
