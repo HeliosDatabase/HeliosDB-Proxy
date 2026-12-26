@@ -172,6 +172,9 @@ pub struct JournalCoverage {
     /// Committed transactions the durable sink could not accept or write
     /// since start.
     pub dropped_transactions: u64,
+    /// Explicit visible gap records observed (torn tail, corrupt record, drops,
+    /// lost writes, unknown outcomes).
+    pub gaps_recorded: u64,
     /// Committed transactions are appended to a durable segment store.
     pub survives_restart: bool,
     /// Committed transaction boundaries are preserved.
@@ -224,6 +227,7 @@ impl ReplayEngine {
             max_committed_bytes: stats.max_committed_bytes,
             commit_seq_high: stats.commit_seq_high,
             dropped_transactions: stats.dropped_total,
+            gaps_recorded: stats.gaps_total,
             survives_restart: stats.durable,
             transaction_boundaries: true,
             parameter_values: true,
