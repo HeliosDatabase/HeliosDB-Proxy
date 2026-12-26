@@ -322,8 +322,9 @@ impl ProxyServer {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let generation = session.journal_identity_generation.load(Acquire);
         if session.journal_identity_resolved.load(Acquire) != generation {
-            let (user, database, configured_tenant) = {
+            let (user, database, configured_tenant, settings) = {
                 let vars = session.variables.read().await;
+                let snapshot = session.guc_snapshot.lock().clone();
                 (
                     session
                         .verified_user_id()
@@ -332,6 +333,7 @@ impl ProxyServer {
                         .unwrap_or_default(),
                     vars.get("database").cloned().unwrap_or_default(),
                     vars.get("tenant_id").cloned(),
+                    journal_session_settings(&vars, &snapshot),
                 )
             };
             // The startup-resolved tenant is attached once to the session's
@@ -349,6 +351,7 @@ impl ProxyServer {
             identity.user = user;
             identity.database = database;
             identity.tenant = tenant;
+            identity.session_settings = settings;
             // The generation read before the variables: a change that raced
             // this resolution leaves the identity stale for the next call.
             session.journal_identity_resolved.store(generation, Release);
@@ -870,5 +873,230 @@ impl ProxyServer {
         exec.session_id = Some(session.session_id_str.clone());
         exec.error = error;
         analytics.record(exec);
+    }
+
+    /// The GUC name and value a tracked `SET` statement assigns (`SET
+    /// search_path TO a, b` gives `("search_path", "a, b")`, `SET TIME ZONE
+    /// 'UTC'` gives `("timezone", "UTC")`). `None` for a statement that is
+    /// not a `SET` or whose value cannot be located.
+    pub(super) fn journal_guc_setting(sql: &str) -> Option<(String, String)> {
+        let name = Self::tr_guc_name(sql)?;
+        let words = Self::tr_lead_words(sql, 5)?;
+        let kw = |i: usize, k: &str| Self::tr_word_is(sql, &words, i, k);
+        if !kw(0, "SET") {
+            return None;
+        }
+        let end_of = |i: usize| words.get(i).map(|&(at, len, _)| at + len);
+        let lead = if kw(1, "SESSION") && !kw(2, "AUTHORIZATION") && !kw(2, "CHARACTERISTICS") {
+            2
+        } else {
+            1
+        };
+        let value_at = if kw(1, "SESSION") && kw(2, "AUTHORIZATION") {
+            end_of(2)?
+        } else if kw(1, "SESSION") && kw(2, "CHARACTERISTICS") {
+            // `SET SESSION CHARACTERISTICS AS TRANSACTION <modes>`.
+            end_of(if kw(3, "AS") { 3 } else { 2 })?
+        } else if (kw(lead, "TIME") && kw(lead + 1, "ZONE"))
+            || (kw(lead, "XML") && kw(lead + 1, "OPTION"))
+        {
+            end_of(lead + 1)?
+        } else if ["SCHEMA", "NAMES", "SEED", "ROLE"]
+            .iter()
+            .any(|k| kw(lead, k))
+        {
+            end_of(lead)?
+        } else {
+            // `<name> = <value>` or `<name> TO <value>`: the first `=` outside
+            // a quoted identifier, or the first unquoted `TO` after the name.
+            let (start, _, _) = *words.get(lead)?;
+            let bytes = sql.as_bytes();
+            let mut quoted = false;
+            let mut eq = None;
+            for (off, &b) in bytes.iter().enumerate().skip(start) {
+                match b {
+                    b'"' => quoted = !quoted,
+                    b'=' if !quoted => {
+                        eq = Some(off + 1);
+                        break;
+                    }
+                    b'\'' if !quoted => break,
+                    _ => {}
+                }
+            }
+            let to = (lead + 1..words.len())
+                .find(|&i| kw(i, "TO"))
+                .and_then(|i| end_of(i));
+            match (eq, to) {
+                (Some(e), Some(t)) => e.min(t),
+                (Some(e), None) => e,
+                (None, Some(t)) => t,
+                (None, None) => return None,
+            }
+        };
+        let raw = sql.get(value_at..)?.trim().trim_end_matches(';').trim_end();
+        let value = match raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+            Some(inner) if !inner.replace("''", "").contains('\'') => inner.replace("''", "'"),
+            _ => raw.to_string(),
+        };
+        Some((name, value))
+    }
+}
+
+/// Startup parameters that are not settings: the journal records identity
+/// separately (`user`, `database`) and never records credentials.
+fn journal_startup_param_excluded(key: &str) -> bool {
+    matches!(
+        key,
+        "user" | "database" | "password" | "replication" | "tenant_id"
+    ) || key.starts_with("helios.")
+}
+
+/// The session settings ([`crate::transaction_journal::SourceIdentity::session_settings`])
+/// in effect for a journaled transaction: the client's startup parameters
+/// (identity and proxy-private `helios.*` keys excluded), overridden by its
+/// tracked session-level `SET`s when tracking is valid. Names are folded to
+/// lower case, as PostgreSQL folds GUC names.
+pub(super) fn journal_session_settings(
+    vars: &HashMap<String, String>,
+    snapshot: &super::session::SessionGucSnapshot,
+) -> std::collections::BTreeMap<String, String> {
+    let mut settings: std::collections::BTreeMap<String, String> = vars
+        .iter()
+        .filter(|(k, _)| !journal_startup_param_excluded(k))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect();
+    if snapshot.valid {
+        for sql in snapshot.gucs.iter() {
+            if let Some((name, value)) = ProxyServer::journal_guc_setting(sql) {
+                settings.insert(name, value);
+            }
+        }
+    }
+    settings
+}
+
+#[cfg(test)]
+mod session_settings_tests {
+    use super::*;
+
+    #[test]
+    fn guc_setting_parses_set_forms() {
+        let cases = [
+            (
+                "SET search_path TO app, public",
+                ("search_path", "app, public"),
+            ),
+            ("set statement_timeout = '5s';", ("statement_timeout", "5s")),
+            ("SET SESSION work_mem TO '64MB'", ("work_mem", "64MB")),
+            ("SET TIME ZONE 'UTC'", ("timezone", "UTC")),
+            (
+                "SET SESSION TIME ZONE 'Europe/Paris'",
+                ("timezone", "Europe/Paris"),
+            ),
+            ("SET ROLE reporting", ("role", "reporting")),
+            ("SET SCHEMA 'app'", ("search_path", "app")),
+            ("SET NAMES 'UTF8'", ("client_encoding", "UTF8")),
+            ("SET app.tenant = 'it''s'", ("app.tenant", "it's")),
+            (
+                "/* c */ SET DateStyle TO ISO, MDY",
+                ("datestyle", "ISO, MDY"),
+            ),
+            (
+                "SET SESSION AUTHORIZATION alice",
+                ("session_authorization", "alice"),
+            ),
+        ];
+        for (sql, (name, value)) in cases {
+            assert_eq!(
+                ProxyServer::journal_guc_setting(sql),
+                Some((name.to_string(), value.to_string())),
+                "{sql}"
+            );
+        }
+        assert_eq!(ProxyServer::journal_guc_setting("SELECT 1"), None);
+        assert_eq!(ProxyServer::journal_guc_setting("RESET search_path"), None);
+    }
+
+    #[test]
+    fn session_settings_merge_startup_params_and_tracked_sets() {
+        let vars: HashMap<String, String> = [
+            ("user", "u"),
+            ("database", "d"),
+            ("password", "secret"),
+            ("helios.resume_token", "tok"),
+            ("application_name", "app"),
+            ("TimeZone", "UTC"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let mut snapshot = super::super::session::SessionGucSnapshot {
+            gucs: Arc::from(
+                &[
+                    "SET TimeZone TO 'Asia/Tokyo'".to_string(),
+                    "SET search_path = app".to_string(),
+                ][..],
+            ),
+            ..Default::default()
+        };
+        let settings = journal_session_settings(&vars, &snapshot);
+        let expected: std::collections::BTreeMap<String, String> = [
+            ("application_name", "app"),
+            ("search_path", "app"),
+            ("timezone", "Asia/Tokyo"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(settings, expected);
+
+        // Untracked (invalid) SET state: only the startup parameters.
+        snapshot.valid = false;
+        let settings = journal_session_settings(&vars, &snapshot);
+        assert_eq!(settings.get("timezone").map(String::as_str), Some("UTC"));
+        assert!(!settings.contains_key("search_path"));
+        assert!(!settings.contains_key("password"));
+        assert!(!settings.keys().any(|k| k.starts_with("helios.")));
+    }
+
+    #[tokio::test]
+    async fn journal_source_carries_session_settings_and_follows_sets() {
+        let session = ClientSession::new_for_test();
+        {
+            let mut vars = session.variables.write().await;
+            vars.insert("user".into(), "u".into());
+            vars.insert("database".into(), "d".into());
+            vars.insert("application_name".into(), "app".into());
+        }
+        {
+            let source = ProxyServer::journal_source(&session).await;
+            assert_eq!(source.user, "u");
+            assert_eq!(
+                source
+                    .session_settings
+                    .get("application_name")
+                    .map(String::as_str),
+                Some("app")
+            );
+            assert!(!source.session_settings.contains_key("search_path"));
+        }
+        // A tracked SET publishes a new snapshot and invalidates the identity.
+        let tr = {
+            let mut tr = super::super::tr::TrSession::new(TrMode::Session);
+            tr.gucs.push("SET search_path TO app".to_string());
+            tr.guc_epoch += 1;
+            tr
+        };
+        let mut synced = (0, true);
+        ProxyServer::sync_session_gucs(&tr, &session, &mut synced);
+        let source = ProxyServer::journal_source(&session).await;
+        assert_eq!(
+            source
+                .session_settings
+                .get("search_path")
+                .map(String::as_str),
+            Some("app")
+        );
     }
 }

@@ -238,7 +238,11 @@ impl ProxyServer {
             continues_cycle,
         } = fwd;
         let mut retried = false;
-        loop {
+        #[cfg(feature = "observability")]
+        let span = super::dispatch_span::start("pg.query", current_node, || {
+            super::dispatch_span::simple_sql(msg, validated_query_end)
+        });
+        let result = loop {
             let sent = Self::forward_simple_query_inner(
                 ForwardCtx {
                     client: &mut *client,
@@ -258,15 +262,22 @@ impl ProxyServer {
             match sent {
                 Err(_) if !retried && Self::retry_stale_lease(session, fault) => retried = true,
                 Err(e) => {
-                    return match Self::answer_no_connection(&e, fault, client, session, true).await
-                    {
+                    break match Self::answer_no_connection(&e, fault, client, session, true).await {
                         Some(answered) => answered,
                         None => Err(e),
                     };
                 }
-                ok => return ok,
+                ok => break ok,
             }
-        }
+        };
+        #[cfg(feature = "observability")]
+        super::dispatch_span::finish(span, current_node, &result, session);
+        #[cfg(feature = "query-cache")]
+        session.finish_lease_pending_clear(
+            matches!(result, Ok((Some(_), _)))
+                && !session.last_response_error.load(Ordering::Relaxed),
+        );
+        result
     }
 
     async fn maybe_handle_resume_token_sql(
@@ -791,18 +802,12 @@ impl ProxyServer {
             && !session.in_transaction.load(Ordering::Relaxed)
             && Self::result_cache_consulted(session, state, config);
 
-        // Invalidate eligibility before any cache can answer this statement.
-        // The flag stays set even if the backend rejects or rolls it back.
+        // Update per-lease result-cache eligibility before any cache can answer
+        // this statement (fail-closed for taints; clearing effects such as
+        // RESET ALL / COMMIT are deferred until the backend succeeds).
         #[cfg(feature = "query-cache")]
-        if state.query_cache.is_some()
-            && !session
-                .cache_ineligible
-                .load(std::sync::atomic::Ordering::Relaxed)
-            && Self::cache_context_may_change(facts.sql())
-        {
-            session
-                .cache_ineligible
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+        if state.query_cache.is_some() {
+            session.note_lease_statement_before(facts.sql());
         }
 
         // Edge cache: independent of the query-cache below — when both are
@@ -2024,7 +2029,11 @@ impl ProxyServer {
             continues_cycle,
         } = fwd;
         let mut retried = false;
-        loop {
+        #[cfg(feature = "observability")]
+        let span = super::dispatch_span::start("pg.query", current_node, || {
+            super::dispatch_span::extended_sql(&ext, reprepare, registry)
+        });
+        let result = loop {
             let sent = Self::forward_extended_batch_once(
                 ForwardCtx {
                     client: &mut *client,
@@ -2048,7 +2057,7 @@ impl ProxyServer {
             match sent {
                 Err(_) if !retried && Self::retry_stale_lease(session, fault) => retried = true,
                 Err(e) => {
-                    return match Self::answer_no_connection(
+                    break match Self::answer_no_connection(
                         &e,
                         fault,
                         client,
@@ -2061,9 +2070,17 @@ impl ProxyServer {
                         None => Err(e),
                     };
                 }
-                ok => return ok,
+                ok => break ok,
             }
-        }
+        };
+        #[cfg(feature = "observability")]
+        super::dispatch_span::finish(span, current_node, &result, session);
+        #[cfg(feature = "query-cache")]
+        session.finish_lease_pending_clear(
+            matches!(result, Ok((Some(_), _)))
+                && !session.last_response_error.load(Ordering::Relaxed),
+        );
+        result
     }
 
     async fn forward_extended_batch_once(
@@ -2569,6 +2586,32 @@ impl ProxyServer {
             },
         };
 
+        // Backend-less prepared cache fast-path (`Row 17`): when this session
+        // holds a fresh verified scope for `(role, target)` and the batch is a
+        // named prepared read, serve hits directly with 0 backend round trips
+        // before checking out or touching a backend connection.
+        #[cfg(feature = "query-cache")]
+        let pre_cache_lookup = if starts_cycle
+            && wait_ready
+            && unnamed.is_none()
+            && conns.get(&target).is_none_or(|b| {
+                b.response_buf.is_empty() && !b.unnamed_untracked && !b.unnamed_stale.any()
+            }) {
+            match Self::extended_cache_backendless_lookup(
+                client, session, state, config, &target, batch, registry,
+            )
+            .await?
+            {
+                super::ext_cache::BackendlessLookup::Hit(sent) => {
+                    return Ok((None, sent));
+                }
+                super::ext_cache::BackendlessLookup::Miss(pre) => Some(pre),
+                super::ext_cache::BackendlessLookup::Skip => None,
+            }
+        } else {
+            None
+        };
+
         let wait = !offloaded || strict;
         if let Err(e) = Self::open_conn(conns, &target, session, config, state, wait).await {
             if strict {
@@ -2834,19 +2877,21 @@ impl ProxyServer {
             use super::ext_cache::ExtendedLookup;
             let registered = (config.tr_enabled || Self::cache_needs_capture(state))
                 .then(|| (&batch[..], unnamed.map(|(msg, _)| &msg[..])));
-            let looked_up = Self::extended_cache_lookup(
-                &mut super::ext_cache::CacheConn {
-                    client: &mut *client,
-                    backend: &mut *backend,
-                    session,
-                    state,
-                    config,
-                    node: &target,
-                },
-                plan,
-                registered,
-            )
-            .await;
+            let mut cache_conn = super::ext_cache::CacheConn {
+                client: &mut *client,
+                backend: &mut *backend,
+                session,
+                state,
+                config,
+                node: &target,
+            };
+            #[cfg(feature = "query-cache")]
+            let looked_up = match pre_cache_lookup {
+                Some(pre) => Self::extended_cache_finish_pre(&mut cache_conn, plan, pre).await,
+                None => Self::extended_cache_lookup(&mut cache_conn, plan, registered).await,
+            };
+            #[cfg(not(feature = "query-cache"))]
+            let looked_up = Self::extended_cache_lookup(&mut cache_conn, plan, registered).await;
             match looked_up {
                 Ok(ExtendedLookup::Bypass) => {}
                 Ok(ExtendedLookup::Miss(fill)) => cache_fill = Some(fill),
@@ -3799,7 +3844,9 @@ impl ProxyServer {
                     if mtype == b'S' {
                         #[cfg(feature = "query-cache")]
                         if state.query_cache.is_some() {
-                            session.cache_ineligible.store(true, Ordering::Relaxed);
+                            session.taint_lease_cache(
+                                crate::cache::IneligibilityReason::SessionStateMutation,
+                            );
                         }
                         #[cfg(feature = "edge-proxy")]
                         session.edge_ineligible.store(true, Ordering::Relaxed);
@@ -4153,7 +4200,9 @@ impl ProxyServer {
                     Self::tally_frame(session, mtype);
                     #[cfg(feature = "query-cache")]
                     if mtype == b'S' {
-                        session.cache_ineligible.store(true, Ordering::Relaxed);
+                        session.taint_lease_cache(
+                            crate::cache::IneligibilityReason::SessionStateMutation,
+                        );
                     }
                     #[cfg(feature = "edge-proxy")]
                     if mtype == b'S' {

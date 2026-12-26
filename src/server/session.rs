@@ -92,10 +92,18 @@ pub struct ClientSession {
     /// transaction the commit does again.
     #[cfg(feature = "query-cache")]
     pub(crate) cache_unseen_write: std::sync::atomic::AtomicBool,
-    /// Fail-closed result-cache eligibility. Any statement whose effects on
-    /// execution context are not provably neutral makes this sticky.
+    /// Fail-closed result-cache eligibility mirror (fast lock-free read of
+    /// [`Self::lease_cache`]'s non-transaction taint state).
     #[cfg(feature = "query-cache")]
     pub(crate) cache_ineligible: std::sync::atomic::AtomicBool,
+    /// Per-lease result-cache eligibility and verified-scope state (`Row 17`).
+    #[cfg(feature = "query-cache")]
+    pub(crate) lease_cache: parking_lot::Mutex<SessionLeaseCache>,
+    /// Set when the statement in flight is a `RESET ALL`/`DISCARD ALL`/
+    /// `RESET ROLE`/`COMMIT`/`ROLLBACK` whose clearing effect on
+    /// [`Self::lease_cache`] applies only if the backend succeeds.
+    #[cfg(feature = "query-cache")]
+    pub(crate) lease_pending_clear: std::sync::atomic::AtomicBool,
     /// ParameterStatus messages relayed to this session so far: a reused
     /// settings proof ([`CacheScopeMemo`]) is valid only while none arrived.
     #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
@@ -306,14 +314,11 @@ pub struct ClientSession {
     pub tenant_override: parking_lot::Mutex<Option<String>>,
     /// Buffered client `COPY FROM STDIN` stream awaiting shard split (`PX-W09` `S3`).
     pub(crate) pending_sharded_copy: parking_lot::Mutex<Option<PendingShardedCopy>>,
-    /// The shards that the current explicit transaction is open on (`PX-W09` `S3`).
-    pub(crate) sharded_tx_participants:
-        parking_lot::Mutex<Vec<(String, super::sharding_relay::ShardUse)>>,
-    /// Shard addresses where `SET LOCAL hdb.reference_broadcast = 'on'` has been issued in the current tx.
-    pub(crate) sharded_tx_ref_guc: parking_lot::Mutex<std::collections::HashSet<String>>,
-    /// What a shard that joins the current explicit transaction runs first:
-    /// its `BEGIN` with its modes, and its savepoint statements so far.
-    pub(crate) sharded_tx_begin: parking_lot::Mutex<String>,
+    /// The current explicit transaction's sharding state (`PX-W09` `S3`): its
+    /// participant shards, where the reference-broadcast GUC was issued, and
+    /// what a joining shard runs first. One lock for all three, so they are
+    /// read and reset together ([`ShardedTxState`]).
+    pub(crate) sharded_tx: parking_lot::Mutex<ShardedTxState>,
     /// The Flush batch just answered left no cycle open: the proxy ended it as
     /// if a Sync had followed (`[sharding]` only). Taken at the batch boundary.
     pub(crate) flush_settled: std::sync::atomic::AtomicBool,
@@ -330,6 +335,37 @@ pub struct ClientSession {
     pub oads_session: Arc<crate::oads::OadsSessionState>,
 }
 
+/// The sharding state of a session's current explicit transaction
+/// (`PX-W09` `S3`), held behind the single [`ClientSession::sharded_tx`] lock.
+#[derive(Debug, Default)]
+pub(crate) struct ShardedTxState {
+    /// The shards the transaction is open on, with what it did on each.
+    pub(crate) participants: Vec<(String, super::sharding_relay::ShardUse)>,
+    /// Shard addresses where `SET LOCAL hdb.reference_broadcast = 'on'` has
+    /// been issued in the transaction.
+    pub(crate) ref_guc: std::collections::HashSet<String>,
+    /// What a shard that joins the transaction runs first: its `BEGIN` with
+    /// its modes, and its savepoint statements so far.
+    pub(crate) begin: String,
+}
+
+impl ShardedTxState {
+    /// The transaction ended: forget its shards and reference-broadcast GUCs.
+    /// `begin` is reset by the next statement outside a transaction.
+    pub(crate) fn clear(&mut self) {
+        self.participants.clear();
+        self.ref_guc.clear();
+    }
+
+    /// [`Self::clear`] when the session is idle (`!in_tx`) and the
+    /// transaction had participants.
+    pub(crate) fn clear_if_idle(&mut self, in_tx: bool) {
+        if !in_tx && !self.participants.is_empty() {
+            self.clear();
+        }
+    }
+}
+
 /// Pending client-supplied `COPY ... FROM STDIN` buffered for shard splitting (`PX-W09` `S3`).
 #[derive(Clone, Debug)]
 pub(crate) struct PendingShardedCopy {
@@ -340,13 +376,25 @@ pub(crate) struct PendingShardedCopy {
     pub buf: Vec<u8>,
 }
 
+/// Per-session wrapper around [`crate::cache::LeaseCacheState`] (`Row 17`),
+/// binding the verified backend scope proof to the target node and
+/// `ParameterStatus` generation at which it was taken.
+#[cfg(feature = "query-cache")]
+#[derive(Debug, Default)]
+pub(crate) struct SessionLeaseCache {
+    pub(crate) state: crate::cache::LeaseCacheState,
+    pub(crate) verified_node: Option<String>,
+    pub(crate) verified_param_changes: u64,
+    pub(crate) pending_clear: Option<crate::cache::LeaseEffect>,
+}
+
 /// Snapshot of a client session's committed session-level `SET`s (`TrSession::gucs`),
 /// shared lock-free in the steady state with `[pool_mode] multiplex_session_settings`
 /// (`D2`) and `[batch]` (`PX-W05`).
 #[derive(Clone, Debug)]
 pub(super) struct SessionGucSnapshot {
     /// Domain-separated SHA-256 digest of `gucs` (`[0; 32]` iff `gucs` is empty).
-    #[cfg(feature = "pool-modes")]
+    #[cfg(any(feature = "pool-modes", feature = "query-cache"))]
     pub(super) guc_digest: [u8; 32],
     /// Committed session-level `SET` SQL strings in replay order.
     pub(super) gucs: Arc<[String]>,
@@ -360,7 +408,7 @@ pub(super) struct SessionGucSnapshot {
 impl Default for SessionGucSnapshot {
     fn default() -> Self {
         Self {
-            #[cfg(feature = "pool-modes")]
+            #[cfg(any(feature = "pool-modes", feature = "query-cache"))]
             guc_digest: [0; 32],
             gucs: Arc::from(&[][..]),
             #[cfg(feature = "pool-modes")]
@@ -370,7 +418,7 @@ impl Default for SessionGucSnapshot {
     }
 }
 
-#[cfg(feature = "pool-modes")]
+#[cfg(any(feature = "pool-modes", feature = "query-cache"))]
 impl SessionGucSnapshot {
     /// Compute the domain-separated 256-bit digest of `gucs` (`[0; 32]` iff empty).
     pub(super) fn digest_of(gucs: &[String]) -> [u8; 32] {
@@ -419,6 +467,247 @@ impl ClientSession {
     pub(crate) fn holds_rate_permit(&self) -> bool {
         self.rate_permit_held
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The whole sharded-transaction state, under its one lock. The guard
+    /// must not be held across an await.
+    #[inline]
+    pub(crate) fn sharded_tx(&self) -> parking_lot::MutexGuard<'_, ShardedTxState> {
+        self.sharded_tx.lock()
+    }
+
+    /// The current transaction's participant shards (locks `sharded_tx`).
+    #[inline]
+    pub(crate) fn sharded_tx_participants(
+        &self,
+    ) -> parking_lot::MappedMutexGuard<'_, Vec<(String, super::sharding_relay::ShardUse)>> {
+        parking_lot::MutexGuard::map(self.sharded_tx.lock(), |s| &mut s.participants)
+    }
+
+    /// The shards the reference-broadcast GUC was issued on in the current
+    /// transaction (locks `sharded_tx`).
+    #[inline]
+    pub(crate) fn sharded_tx_ref_guc(
+        &self,
+    ) -> parking_lot::MappedMutexGuard<'_, std::collections::HashSet<String>> {
+        parking_lot::MutexGuard::map(self.sharded_tx.lock(), |s| &mut s.ref_guc)
+    }
+
+    /// What a shard joining the current transaction runs first (locks
+    /// `sharded_tx`).
+    #[inline]
+    pub(crate) fn sharded_tx_begin(&self) -> parking_lot::MappedMutexGuard<'_, String> {
+        parking_lot::MutexGuard::map(self.sharded_tx.lock(), |s| &mut s.begin)
+    }
+
+    /// Forget the transaction's shards and reference-broadcast GUCs at once.
+    #[inline]
+    pub(crate) fn sharded_tx_clear(&self) {
+        self.sharded_tx.lock().clear();
+    }
+
+    /// [`Self::sharded_tx_clear`] when the session is idle and the
+    /// transaction had participants, under one lock acquisition.
+    #[inline]
+    pub(crate) fn sharded_tx_clear_if_idle(&self, in_tx: bool) {
+        if !in_tx {
+            self.sharded_tx.lock().clear_if_idle(in_tx);
+        }
+    }
+
+    /// Mirror [`crate::cache::LeaseCacheState`]'s non-transaction taint state
+    /// into [`Self::cache_ineligible`] for lock-free hot-path checks.
+    #[cfg(feature = "query-cache")]
+    fn sync_cache_ineligible_locked(&self, state: &crate::cache::LeaseCacheState) {
+        let tainted = state
+            .ineligibility_reason()
+            .is_some_and(|r| r != crate::cache::IneligibilityReason::InTransaction);
+        self.cache_ineligible.store(tainted, Ordering::Relaxed);
+    }
+
+    /// Explicitly taint the active lease and drop any cached verified scope.
+    #[cfg(feature = "query-cache")]
+    pub(crate) fn taint_lease_cache(&self, reason: crate::cache::IneligibilityReason) {
+        let mut lease = self.lease_cache.lock();
+        lease.state.taint(reason);
+        lease.verified_node = None;
+        self.sync_cache_ineligible_locked(&lease.state);
+    }
+
+    /// Drop any cached backend-less verified scope without tainting the lease.
+    #[cfg(feature = "query-cache")]
+    pub(crate) fn clear_lease_verified_scope(&self) {
+        let mut lease = self.lease_cache.lock();
+        lease.state.clear_verified_scope();
+        lease.verified_node = None;
+    }
+
+    /// Reset per-lease eligibility after a pooled connection reset/check-in.
+    #[cfg(all(feature = "query-cache", any(feature = "pool-modes", test)))]
+    pub(crate) fn on_lease_pool_reset(&self) {
+        let mut lease = self.lease_cache.lock();
+        lease.state.on_pool_reset();
+        lease.verified_node = None;
+        lease.pending_clear = None;
+        self.lease_pending_clear.store(false, Ordering::Relaxed);
+        self.sync_cache_ineligible_locked(&lease.state);
+    }
+
+    /// Reset per-lease eligibility when the active lease was tainted and its
+    /// backend socket was just returned/reset to the pool.
+    #[cfg(all(feature = "query-cache", feature = "pool-modes"))]
+    pub(crate) fn on_lease_pool_reset_if_tainted(&self) {
+        if self.cache_ineligible.load(Ordering::Relaxed) {
+            self.on_lease_pool_reset();
+        }
+    }
+
+    /// Observe `sql` before forwarding to update per-lease cache eligibility.
+    ///
+    /// Tainting and transaction-opening effects apply immediately (fail-closed).
+    /// Clearing effects (`RESET ALL`, `DISCARD ALL`, `RESET ROLE`, `COMMIT`,
+    /// `ROLLBACK`) drop any cached verified scope immediately and are queued
+    /// to take effect only if the backend succeeds ([`Self::finish_lease_pending_clear`]).
+    #[cfg(feature = "query-cache")]
+    pub(crate) fn note_lease_statement_before(&self, sql: &str) {
+        use crate::cache::{classify_lease_statement, IneligibilityReason, LeaseEffect};
+        let effect = classify_lease_statement(sql);
+        match effect {
+            LeaseEffect::ReadOnlyClean | LeaseEffect::MetadataRead => {
+                if !ProxyServer::cache_context_may_change(sql) {
+                    return;
+                }
+                self.taint_lease_cache(IneligibilityReason::UnverifiedFunction);
+            }
+            LeaseEffect::ResetSession | LeaseEffect::ResetRole | LeaseEffect::EndTx => {
+                let mut lease = self.lease_cache.lock();
+                lease.state.clear_verified_scope();
+                lease.verified_node = None;
+                lease.pending_clear = Some(effect);
+                self.lease_pending_clear.store(true, Ordering::Relaxed);
+            }
+            LeaseEffect::BeginTx | LeaseEffect::SetLocal | LeaseEffect::Taint(_) => {
+                let mut lease = self.lease_cache.lock();
+                lease.state.record_statement(sql);
+                lease.verified_node = None;
+                self.sync_cache_ineligible_locked(&lease.state);
+            }
+        }
+    }
+
+    /// Complete a queued clearing transition (`RESET ALL`/`DISCARD ALL`/
+    /// `RESET ROLE`/`COMMIT`/`ROLLBACK`) once the statement settles.
+    ///
+    /// Single `Relaxed` atomic load on the hot path when no clearing statement
+    /// ran. A failed statement (`!succeeded`) discards the pending clear
+    /// without removing any lease taint.
+    #[cfg(feature = "query-cache")]
+    pub(crate) fn finish_lease_pending_clear(&self, succeeded: bool) {
+        if !self.lease_pending_clear.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut lease = self.lease_cache.lock();
+        self.lease_pending_clear.store(false, Ordering::Relaxed);
+        let Some(effect) = lease.pending_clear.take() else {
+            return;
+        };
+        if !succeeded {
+            return;
+        }
+        let apply_sql = match effect {
+            crate::cache::LeaseEffect::ResetSession => "RESET ALL",
+            crate::cache::LeaseEffect::ResetRole => "RESET ROLE",
+            crate::cache::LeaseEffect::EndTx => {
+                if self.in_transaction.load(Ordering::Relaxed) {
+                    return;
+                }
+                "COMMIT"
+            }
+            _ => return,
+        };
+        lease.state.record_statement(apply_sql);
+        lease.verified_node = None;
+        self.sync_cache_ineligible_locked(&lease.state);
+    }
+
+    /// Build the [`crate::cache::RoleScope`] describing this session's active
+    /// database, identity, effective role, tenant, and GUC digest.
+    #[cfg(feature = "query-cache")]
+    pub(crate) async fn role_scope(&self) -> crate::cache::RoleScope {
+        let (database, startup_user, configured_tenant) = {
+            let vars = self.variables.read().await;
+            (
+                vars.get("database").cloned().unwrap_or_default(),
+                vars.get("user").cloned().unwrap_or_default(),
+                vars.get("tenant_id").cloned(),
+            )
+        };
+        let session_user = self
+            .verified_user_id()
+            .map(str::to_owned)
+            .unwrap_or(startup_user);
+        let tenant = self
+            .tenant_budget()
+            .map(|b| b.tenant().to_owned())
+            .or_else(|| self.tenant.get().map(|p| p.id().to_owned()))
+            .or(configured_tenant);
+        let (guc_digest, effective_role) = {
+            let snap = self.guc_snapshot.lock();
+            let role = snap
+                .gucs
+                .iter()
+                .rev()
+                .find_map(|sql| {
+                    ProxyServer::journal_guc_setting(sql).and_then(|(k, v)| {
+                        matches!(k.as_str(), "role" | "session_authorization").then_some(v)
+                    })
+                })
+                .unwrap_or_else(|| session_user.clone());
+            (snap.guc_digest, role)
+        };
+        crate::cache::RoleScope::new(database, session_user, effective_role, tenant, guc_digest)
+    }
+
+    /// Record a verified backend settings scope for `node` and `role` so
+    /// subsequent eligible prepared reads may be served without a backend
+    /// round trip.
+    #[cfg(feature = "query-cache")]
+    pub(crate) fn record_lease_verified_scope(
+        &self,
+        scope: [u8; 32],
+        node: &str,
+        role: &crate::cache::RoleScope,
+        immutable: bool,
+        now: std::time::Instant,
+    ) {
+        let mut lease = self.lease_cache.lock();
+        if !lease.state.is_eligible() {
+            return;
+        }
+        lease
+            .state
+            .record_verified_scope(scope, role, immutable, now);
+        lease.verified_node = Some(node.to_string());
+        lease.verified_param_changes = self.parameter_changes.load(Ordering::Relaxed);
+    }
+
+    /// Return the proven backend scope iff this session may serve a prepared
+    /// cache hit for `(role, node)` with 0 backend round trips.
+    #[cfg(feature = "query-cache")]
+    pub(crate) fn can_serve_backendless(
+        &self,
+        role: &crate::cache::RoleScope,
+        node: &str,
+        proof_ttl: Duration,
+        now: std::time::Instant,
+    ) -> Option<[u8; 32]> {
+        let lease = self.lease_cache.lock();
+        if lease.verified_node.as_deref() != Some(node)
+            || lease.verified_param_changes != self.parameter_changes.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        lease.state.can_serve_backendless(role, proof_ttl, now)
     }
 
     /// The session's startup variables or tenant changed: the next journaled
@@ -626,6 +915,10 @@ impl ClientSession {
             plugin_context: std::sync::OnceLock::new(),
             #[cfg(feature = "query-cache")]
             cache_ineligible: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "query-cache")]
+            lease_cache: Default::default(),
+            #[cfg(feature = "query-cache")]
+            lease_pending_clear: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
             parameter_changes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
@@ -678,9 +971,7 @@ impl ClientSession {
             shard_override: parking_lot::Mutex::new(None),
             tenant_override: parking_lot::Mutex::new(None),
             pending_sharded_copy: parking_lot::Mutex::new(None),
-            sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
-            sharded_tx_ref_guc: parking_lot::Mutex::new(std::collections::HashSet::new()),
-            sharded_tx_begin: Default::default(),
+            sharded_tx: parking_lot::Mutex::new(ShardedTxState::default()),
             flush_settled: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
             response_error_code: std::sync::atomic::AtomicU64::new(0),
@@ -1321,5 +1612,54 @@ impl std::future::Future for DrainSignal<'_> {
         } else {
             std::task::Poll::Pending
         }
+    }
+}
+
+#[cfg(test)]
+mod sharded_tx_tests {
+    use super::super::sharding_relay::ShardUse;
+    use super::*;
+
+    #[test]
+    fn sharded_tx_state_shares_one_lock_and_clears_together() {
+        let session = ClientSession::new_for_test();
+        session
+            .sharded_tx_participants()
+            .push(("a:5432".into(), ShardUse::Read));
+        session.sharded_tx_ref_guc().insert("a:5432".into());
+        session.sharded_tx_begin().push_str("BEGIN");
+        {
+            let tx = session.sharded_tx();
+            assert_eq!(tx.participants.len(), 1);
+            assert!(tx.ref_guc.contains("a:5432"));
+            assert_eq!(tx.begin, "BEGIN");
+            // One lock: a field accessor cannot be taken while the state is held.
+            assert!(session.sharded_tx.try_lock().is_none());
+        }
+
+        // Inside a transaction nothing is cleared.
+        session.sharded_tx_clear_if_idle(true);
+        assert_eq!(session.sharded_tx_participants().len(), 1);
+
+        // Idle: participants and reference GUCs go together (no nested lock).
+        session.sharded_tx_clear_if_idle(false);
+        {
+            let tx = session.sharded_tx();
+            assert!(tx.participants.is_empty());
+            assert!(tx.ref_guc.is_empty());
+            assert_eq!(tx.begin, "BEGIN", "begin is reset by the next statement");
+        }
+
+        // Idle without participants leaves the reference GUCs alone.
+        session.sharded_tx_ref_guc().insert("b:5432".into());
+        session.sharded_tx_clear_if_idle(false);
+        assert!(session.sharded_tx_ref_guc().contains("b:5432"));
+
+        session
+            .sharded_tx_participants()
+            .push(("b:5432".into(), ShardUse::Wrote));
+        session.sharded_tx_clear();
+        let tx = session.sharded_tx();
+        assert!(tx.participants.is_empty() && tx.ref_guc.is_empty());
     }
 }

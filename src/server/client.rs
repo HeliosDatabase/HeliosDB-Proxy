@@ -1268,6 +1268,10 @@ impl ProxyServer {
                 continue;
             }
             Self::release_to_pool_if_idle(conns, Some(node.as_str()), session, state, config).await;
+            #[cfg(feature = "query-cache")]
+            if !conns.contains_key(&node) {
+                session.on_lease_pool_reset_if_tainted();
+            }
         }
     }
 
@@ -1284,17 +1288,24 @@ impl ProxyServer {
     ) {
         // The transaction these shards took part in ended without the proxy
         // ending it on each: closed, a connection takes its part with it.
-        let open = std::mem::take(&mut *session.sharded_tx_participants.lock());
-        if open.len() > 1 && !session.in_transaction.load(Ordering::Relaxed) {
-            for (part, _) in &open {
-                conns.remove(part);
+        let closed = {
+            let mut tx = session.sharded_tx();
+            if tx.participants.len() > 1 && !session.in_transaction.load(Ordering::Relaxed) {
+                std::mem::take(&mut tx.participants)
+            } else {
+                Vec::new()
             }
-        } else {
-            *session.sharded_tx_participants.lock() = open;
+        };
+        for (part, _) in &closed {
+            conns.remove(part);
         }
         let only_that = conns.len() < 2 && node.is_none_or(|node| conns.contains_key(node));
         if state.sharding.is_none() || state.backend_pool.is_none() || only_that {
             Self::release_to_pool_if_idle(conns, node, session, state, config).await;
+            #[cfg(feature = "query-cache")]
+            if node.is_none_or(|n| !conns.contains_key(n)) {
+                session.on_lease_pool_reset_if_tainted();
+            }
             return;
         }
         // Side by side: each reset is a round trip to another server.
@@ -1750,6 +1761,10 @@ impl ProxyServer {
             plugin_context: std::sync::OnceLock::new(),
             #[cfg(feature = "query-cache")]
             cache_ineligible: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "query-cache")]
+            lease_cache: Default::default(),
+            #[cfg(feature = "query-cache")]
+            lease_pending_clear: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
             parameter_changes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
@@ -1802,9 +1817,7 @@ impl ProxyServer {
             shard_override: parking_lot::Mutex::new(None),
             tenant_override: parking_lot::Mutex::new(None),
             pending_sharded_copy: parking_lot::Mutex::new(None),
-            sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
-            sharded_tx_ref_guc: parking_lot::Mutex::new(std::collections::HashSet::new()),
-            sharded_tx_begin: Default::default(),
+            sharded_tx: Default::default(),
             flush_settled: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
             response_error_code: std::sync::atomic::AtomicU64::new(0),
@@ -4585,19 +4598,16 @@ impl ProxyServer {
                                     }
                                 }
                                 // Parse can change session context before a later
-                                // simple query; refuse future cache reuse immediately.
+                                // simple query; update per-lease cache state immediately.
                                 #[cfg(feature = "query-cache")]
-                                if state.query_cache.is_some()
-                                    && !session
-                                        .cache_ineligible
-                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                    && parsed_facts
-                                        .sql()
-                                        .is_none_or(Self::cache_context_may_change)
-                                {
-                                    session
-                                        .cache_ineligible
-                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                if state.query_cache.is_some() {
+                                    if let Some(q) = parsed_facts.sql() {
+                                        session.note_lease_statement_before(q);
+                                    } else {
+                                        session.taint_lease_cache(
+                                            crate::cache::IneligibilityReason::ContextControl,
+                                        );
+                                    }
                                 }
                                 // Edge invalidation metadata: classify every
                                 // Parse'd statement ONCE (is it DML? which

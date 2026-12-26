@@ -109,6 +109,9 @@ use fastpath::FunctionCallClass;
 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
 mod ext_cache;
 
+#[cfg(feature = "observability")]
+mod dispatch_span;
+
 mod relay;
 
 mod sql_classify;
