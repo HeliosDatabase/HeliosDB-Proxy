@@ -152,6 +152,7 @@ pub mod server;
 pub mod shard_cli;
 pub mod sharding;
 pub mod switchover_buffer;
+pub mod tenant_controls;
 pub mod tenant_slots;
 #[cfg(test)]
 pub(crate) mod test_tmp;

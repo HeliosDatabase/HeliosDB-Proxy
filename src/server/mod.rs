@@ -608,6 +608,11 @@ struct ServerState {
     /// H-05: per-tenant client caps (`[multi_tenancy] max_clients_per_tenant`
     /// / `tenant_max_clients`); empty without the `multi-tenancy` feature.
     tenant_slots: Arc<crate::tenant_slots::TenantSlots>,
+    /// Per-tenant runtime cache-tier overrides (`SUP-113`), shared with admin.
+    tenant_controls: Arc<crate::tenant_controls::TenantRuntimeControls>,
+    /// Optional per-tenant statement latency histograms (`SUP-115`), `None`
+    /// when `[multi_tenancy] latency_histogram = false` (zero hot-path cost).
+    tenant_latency: Option<Arc<crate::metrics_hist::TenantLatency>>,
     /// H-06: per-gateway idle pools for the HTTP, MCP and GraphQL gateways
     /// (sized by `[limits] gateway_pool_max_idle`), shared with the admin API
     /// for their counters.
@@ -1133,7 +1138,15 @@ impl ProxyServer {
     }
 
     /// Create a new proxy server
-    pub fn new(config: ProxyConfig) -> Result<Self> {
+    pub fn new(mut config: ProxyConfig) -> Result<Self> {
+        let restored_quotas = config.apply_persisted_tenant_quotas()?;
+        if restored_quotas > 0 {
+            tracing::info!(
+                tenants = restored_quotas,
+                path = ?config.multi_tenancy.quota_state_path,
+                "[multi_tenancy] loaded persisted tenant quota state"
+            );
+        }
         Self::check_gateway_tenancy(&config)?;
         let (shutdown_tx, _) = broadcast::channel(1);
 
@@ -1809,6 +1822,21 @@ impl ProxyServer {
             tenant_slots: Arc::new(crate::tenant_slots::TenantSlots::from_config(&config)),
             #[cfg(not(feature = "multi-tenancy"))]
             tenant_slots: Arc::new(crate::tenant_slots::TenantSlots::default()),
+            tenant_controls: Arc::new(crate::tenant_controls::TenantRuntimeControls::from_config(
+                &config,
+            )),
+            tenant_latency: if config.multi_tenancy.enabled
+                && config.multi_tenancy.latency_histogram
+            {
+                let tl = crate::metrics_hist::TenantLatency::new(
+                    &config.limits.latency_buckets_ms,
+                    config.multi_tenancy.latency_max_tenants,
+                );
+                tl.preregister(config.multi_tenancy.tenant_ids());
+                Some(Arc::new(tl))
+            } else {
+                None
+            },
             latency: Arc::new(crate::metrics_hist::ProxyLatency::new(
                 &config.limits.latency_buckets_ms,
             )),
@@ -2250,6 +2278,9 @@ impl ProxyServer {
                     new_config.multi_tenancy = old.multi_tenancy.clone();
                 }
             }
+            state
+                .tenant_controls
+                .sync_from_multi_tenancy(&new_config.multi_tenancy);
         }
         // tr_mode follows a reload for new sessions; the tenant replay-byte
         // budgets apply only to sessions that record their transactions.
@@ -3770,6 +3801,12 @@ impl ProxyServer {
             admin_state
                 .with_tenant_slots(state.tenant_slots.clone())
                 .await;
+            admin_state
+                .with_tenant_controls(state.tenant_controls.clone())
+                .await;
+            if let Some(tl) = state.tenant_latency.as_ref() {
+                admin_state.with_tenant_latency(tl.clone()).await;
+            }
             admin_state
                 .with_gateway_pools(state.gateway_pools.clone())
                 .await;
