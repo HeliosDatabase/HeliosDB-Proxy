@@ -216,7 +216,8 @@ heliosdb-proxy install skills
 - `docs/recipes/` — task-ready production configuration guides
 - `docs/configuration.md` — every `proxy.toml` key and default
 - `docs/sharding.md` — shard keys, `SHARD REFERENCE`, `two_phase_commit_mode`, standby offload
-- `docs/admin-api.md` — all HTTP admin, metrics, chaos, shadow, replay, upgrade, and sharding endpoints
+- `docs/admin-api.md` — all HTTP admin, per-tenant controls (`/api/tenants/*`), metrics, chaos, shadow, replay, upgrade, and sharding endpoints
+- `scripts/release/emit-manifests.sh` & `heliosdb-proxy manifest --out <dir>` — byte-deterministic JSON/Markdown release manifest generator (all `ProxyConfig` keys/types/defaults, compiled features, and embedded skill count for `check --strict` validation)
 - `docs/fleet-and-ha.md` — `heliosdb-proxy top`, `/api/admin/tune`, `[fleet]`, `[switchover]`
 - `docs/releases/3.5.1.md` & `CHANGELOG.md` — exact `3.5.1` release delta
 - `docs/benchmarks/top-arena-durability-parity-2026-12.json` — full 27-run parity + drill dataset
