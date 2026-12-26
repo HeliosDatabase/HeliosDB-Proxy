@@ -1584,8 +1584,8 @@ fn tr07_conn_str(host: &str, port: u16, b: &fixture::BackendInfo, db: &str) -> S
 }
 
 /// Complete records in the journal segments in `dir` (`journal-*.log`; each
-/// record is the magic `HJ02`, a big-endian u32 payload length, a CRC and the
-/// payload).
+/// record is the magic `HJ02` or `HJ03`, a big-endian u32 payload length, a CRC
+/// and the payload).
 fn tr07_records_on_disk(dir: &std::path::Path) -> usize {
     let mut count = 0;
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -1597,7 +1597,7 @@ fn tr07_records_on_disk(dir: &std::path::Path) -> usize {
             continue;
         };
         let mut at = 0;
-        while at + 12 <= bytes.len() && bytes[at..at + 4] == *b"HJ02" {
+        while at + 12 <= bytes.len() && matches!(&bytes[at..at + 4], b"HJ02" | b"HJ03") {
             let len =
                 u32::from_be_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]])
                     as usize;
@@ -2002,7 +2002,7 @@ async fn test_tr07_committed_history_replay_reproduces_the_ledger() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await; // > fsync interval
     drop(a);
     drop(b2);
-    drop(fx);
+    fx.stop().await;
     let dir_for_second = dir_str.clone();
     let fx2 = fixture::start_proxy_with(move |c| {
         c.tr_enabled = true;
