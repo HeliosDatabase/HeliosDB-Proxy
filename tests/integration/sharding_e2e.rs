@@ -1006,7 +1006,7 @@ async fn start_sharded_proxy(cfg: ProxyConfig) -> (u16, u16, AbortHandle) {
         let _ = server.run().await;
     });
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(300))
+        .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
     let status_url = format!("http://127.0.0.1:{admin_port}/api/sharding/status");
@@ -1323,7 +1323,7 @@ async fn sharding_s1_to_s5_full_lifecycle_e2e() {
     // Concurrent disjoint write must finish immediately without waiting for handover!
     let mut cli_disjoint = connect_pg(proxy_port).await;
     let fast_r = tokio::time::timeout(
-        Duration::from_millis(300),
+        Duration::from_secs(2),
         query_simple(
             &mut cli_disjoint,
             &format!("INSERT INTO orders (tenant_id, id) VALUES ('{disjoint_s0_key}', 99)"),

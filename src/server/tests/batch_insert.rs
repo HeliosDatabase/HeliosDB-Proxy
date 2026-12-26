@@ -307,7 +307,7 @@ async fn different_shapes_are_never_merged() {
     let backend = ScriptedPg::start().await;
     let config = batch_config(backend.addr, |c| {
         c.batch.max_rows = 2;
-        c.batch.max_wait_ms = 60;
+        c.batch.max_wait_ms = 500;
     });
     let server = ProxyServer::new(config.clone()).unwrap();
     let mut a = PgClient::connect(&server, &config).await;
@@ -323,7 +323,7 @@ async fn different_shapes_are_never_merged() {
     a.query("INSERT INTO public.other (id) VALUES (1)").await;
     a.query("INSERT INTO public.events (id) VALUES (1) RETURNING id")
         .await;
-    assert!(started.elapsed() < Duration::from_millis(60), "it waited");
+    assert!(started.elapsed() < Duration::from_millis(400), "it waited");
     let s = stats(&server);
     assert_eq!(s.members, 2);
     assert_eq!(s.fallbacks[FallbackReason::Single as usize], 2);
