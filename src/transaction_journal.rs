@@ -127,6 +127,53 @@ pub struct SourceIdentity {
     pub backend: String,
     /// Tenant id when multi-tenancy assigned one to the session.
     pub tenant: Option<String>,
+    /// Session settings (GUCs such as `search_path`, `TimeZone`,
+    /// `standard_conforming_strings`) active when the transaction ran.
+    /// Persisted in `HJ03` segment records (`HJ02` decodes with an empty map).
+    #[serde(default)]
+    pub session_settings: BTreeMap<String, String>,
+}
+
+impl SourceIdentity {
+    /// Attach session settings metadata to this source identity.
+    pub fn with_session_settings(mut self, settings: BTreeMap<String, String>) -> Self {
+        self.session_settings = settings;
+        self
+    }
+}
+
+/// Kind of visible gap in durable or in-memory journal history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GapKind {
+    /// Newest segment ended in a torn/truncated record.
+    TornTail,
+    /// Segment contained a corrupt record (bad magic, length, CRC, or decode error).
+    CorruptRecord,
+    /// One or more committed records were dropped because the writer queue was full.
+    QueueDropped,
+    /// A committed record could not be written to disk after leaving the queue.
+    WriteLost,
+    /// A journaled write's backend outcome could not be observed.
+    UnknownOutcome,
+}
+
+/// Explicit visible record representing lost, torn, or unknown journal history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalGap {
+    pub kind: GapKind,
+    pub recorded_at: DateTime<Utc>,
+    /// Highest known commit sequence immediately before this gap (`0` if unknown/earliest).
+    pub after_commit_seq: u64,
+    /// Segment filename where the tear/corruption occurred, when applicable.
+    pub segment: Option<String>,
+    /// Byte offset where the segment tear/corruption began.
+    pub offset: Option<u64>,
+    /// Bytes truncated or ignored after `offset`.
+    pub lost_bytes: Option<u64>,
+    /// Number of affected transactions/records (best known lower bound, >= 1).
+    pub count: u64,
+    /// Human-readable cause for operators and replay refusals.
+    pub detail: String,
 }
 
 /// Statement type classification
@@ -288,6 +335,9 @@ impl TransactionJournalEntry {
         total = total.saturating_add(self.source.backend.len());
         if let Some(tenant) = &self.source.tenant {
             total = total.saturating_add(tenant.len());
+        }
+        for (k, v) in &self.source.session_settings {
+            total = total.saturating_add(k.len()).saturating_add(v.len());
         }
         total = total.saturating_add(self.commit_tag.as_ref().map_or(0, |tag| tag.len()));
         total = total.saturating_add(
@@ -626,6 +676,13 @@ pub trait JournalSink: Send + Sync {
     /// sink's sync policy. Called once at shutdown; a sink that keeps no
     /// buffered state has nothing to do.
     fn flush(&self) {}
+    /// Flush all accepted records and release any exclusive directory owner
+    /// lock so a successor process (for example during a `SIGUSR2` binary
+    /// handoff) can take over the directory cleanly. Further appends after
+    /// `release` are rejected by locking sinks.
+    fn release(&self) {
+        self.flush();
+    }
     /// Records accepted by `append` that could not be written afterwards.
     fn lost(&self) -> u64 {
         0
@@ -718,6 +775,10 @@ struct CommittedStore {
     /// History missing elsewhere: evicted for its tenant's budget, too large
     /// for it, or lost on its way to disk.
     gap: Option<Missing>,
+    /// Explicit visible gap records retained for diagnostics (bounded ring).
+    gaps: VecDeque<JournalGap>,
+    /// Total gap records observed (including any rotated out of `gaps`).
+    gaps_total: u64,
 }
 
 /// Whether `budget` has room for `bytes` more.
@@ -1093,6 +1154,54 @@ impl TransactionJournal {
         if let Some(sink) = &self.sink {
             sink.flush();
         }
+    }
+
+    /// Flush all accepted records and release any exclusive sink lock so a
+    /// successor process (such as a `SIGUSR2` binary handoff) can take over.
+    pub fn release_sink(&self) {
+        if let Some(sink) = &self.sink {
+            sink.release();
+        }
+    }
+
+    /// Record an explicit visible gap in journal history so lost, torn, or
+    /// unknown-outcome records are never silently hidden.
+    pub fn record_gap(&self, gap: JournalGap) {
+        const MAX_RETAINED_GAPS: usize = 4096;
+        let mut store = self.committed.lock();
+        store.gaps_total = store.gaps_total.saturating_add(1);
+        if gap.after_commit_seq == 0 {
+            self.capture_gap.store(true, Ordering::Release);
+        } else {
+            let count = gap.count.max(1);
+            let first_seq = gap.after_commit_seq.saturating_add(1);
+            let last_seq = gap.after_commit_seq.saturating_add(count);
+            Missing::widen(
+                &mut store.gap,
+                Missing {
+                    first_seq,
+                    last_seq,
+                    from: DateTime::<Utc>::MIN_UTC,
+                    to: gap.recorded_at,
+                },
+            );
+        }
+        store.gaps.push_back(gap);
+        while store.gaps.len() > MAX_RETAINED_GAPS {
+            store.gaps.pop_front();
+        }
+    }
+
+    /// Record multiple persisted gap records (for example recovered from disk).
+    pub fn record_gaps(&self, gaps: impl IntoIterator<Item = JournalGap>) {
+        for gap in gaps {
+            self.record_gap(gap);
+        }
+    }
+
+    /// Snapshot explicit visible gap records recorded for this journal.
+    pub fn gaps(&self) -> Vec<JournalGap> {
+        self.committed.lock().gaps.iter().cloned().collect()
     }
 
     /// Whether a sink is attached (a `[journal] dir` is configured).
@@ -1852,6 +1961,7 @@ impl TransactionJournal {
             rolled_back_total: self.rolled_back_total.load(Ordering::Relaxed),
             dropped_total: self.dropped_total.load(Ordering::Relaxed)
                 + self.sink.as_ref().map_or(0, |sink| sink.lost()),
+            gaps_total: committed.gaps_total,
             durable: self.is_durable(),
         }
     }
@@ -1926,6 +2036,8 @@ pub struct JournalStats {
     pub rolled_back_total: u64,
     /// Committed transactions the durable sink could not accept or write.
     pub dropped_total: u64,
+    /// Explicit visible gap records observed (torn tail, drops, lost writes, unknown outcomes).
+    pub gaps_total: u64,
     /// Committed transactions are handed to a durable sink.
     pub durable: bool,
 }
@@ -1944,6 +2056,7 @@ mod tests {
             database: "db".into(),
             backend: "node".into(),
             tenant: Some("tenant".into()),
+            session_settings: BTreeMap::from([("search_path".into(), "public".into())]),
         };
         tx.add_entry(JournalEntry {
             sequence: 1,
@@ -1965,7 +2078,7 @@ mod tests {
         });
         tx.create_savepoint("s1".into());
         let size = tx.retained_size_bytes();
-        assert!(size > 512 + "clientuserdbnodetenant".len());
+        assert!(size > 512 + "clientuserdbnodetenantsearch_pathpublic".len());
         assert_eq!(size, tx.retained_size_bytes());
 
         let before = size;

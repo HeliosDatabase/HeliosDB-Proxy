@@ -125,14 +125,19 @@ impl QueryRewriter {
             return Ok(RewriteResult::unchanged(query));
         }
 
+        // Fast path: skip Instant::now(), parsing, and fingerprinting when
+        // no enabled rule is registered.
+        let rules = self.rules.read();
+        if !rules.iter().any(|r| r.enabled) {
+            return Ok(RewriteResult::unchanged(query));
+        }
+
         let start = std::time::Instant::now();
 
-        // Parse query to get fingerprint
+        // Parse query (fingerprint is computed lazily only if a rule applies).
         let parsed = self.parser.parse(query)?;
-        let fingerprint = parsed.fingerprint();
 
         // Match rules
-        let rules = self.rules.read();
         let matcher = self.matcher.read();
         let matched = matcher.match_query(&parsed, &rules);
 
@@ -180,6 +185,7 @@ impl QueryRewriter {
         if applied_rules.is_empty() {
             Ok(RewriteResult::unchanged(query))
         } else {
+            let fingerprint = parsed.fingerprint();
             if self.config.log_rewrites {
                 println!("Rewritten query:");
                 println!("  Original: {}", query);
@@ -294,14 +300,13 @@ impl QueryRewriter {
         self.metrics.stats()
     }
 
-    /// Evaluate a condition
+    /// Evaluate a condition without allocating uppercased copies of `query`.
     fn evaluate_condition(&self, condition: &Condition, query: &str) -> bool {
         match condition {
-            Condition::NoExistingLimit => !query.to_uppercase().contains("LIMIT"),
-            Condition::NoExistingOrderBy => !query.to_uppercase().contains("ORDER BY"),
+            Condition::NoExistingLimit => !contains_ascii_ci(query, b"LIMIT"),
+            Condition::NoExistingOrderBy => !contains_ascii_ci(query, b"ORDER BY"),
             Condition::HasSelectStar => {
-                let upper = query.to_uppercase();
-                upper.contains("SELECT *") || upper.contains("SELECT  *")
+                contains_ascii_ci(query, b"SELECT *") || contains_ascii_ci(query, b"SELECT  *")
             }
             Condition::And(conditions) => {
                 conditions.iter().all(|c| self.evaluate_condition(c, query))
@@ -312,6 +317,21 @@ impl QueryRewriter {
             Condition::Not(condition) => !self.evaluate_condition(condition, query),
         }
     }
+}
+
+/// Allocation-free ASCII case-insensitive substring check.
+///
+/// `needle_upper` must contain only uppercase ASCII bytes; UTF-8 multi-byte
+/// sequences only use bytes `>= 0x80`, so byte matching cannot split a char.
+pub(crate) fn contains_ascii_ci(haystack: &str, needle_upper: &[u8]) -> bool {
+    if needle_upper.is_empty() {
+        return true;
+    }
+    haystack.as_bytes().windows(needle_upper.len()).any(|w| {
+        w.iter()
+            .zip(needle_upper)
+            .all(|(a, b)| a.to_ascii_uppercase() == *b)
+    })
 }
 
 /// Query rewriter builder
@@ -546,5 +566,32 @@ mod tests {
         rewriter.set_rule_enabled("test", false);
 
         assert!(!rewriter.get_rule("test").unwrap().enabled);
+    }
+
+    #[test]
+    fn test_rewriter_fast_path_no_enabled_rules_and_ci_conditions() {
+        let rewriter = QueryRewriter::builder().enabled(true).build();
+        let res = rewriter.rewrite("SELECT * FROM users").unwrap();
+        assert!(!res.was_rewritten());
+        assert_eq!(res.fingerprint, 0);
+
+        rewriter.add_rule(
+            RewriteRule::build("disabled")
+                .pattern(QueryPattern::All)
+                .transform(Transformation::AddLimit(10)),
+        );
+        rewriter.set_rule_enabled("disabled", false);
+        assert!(!rewriter
+            .rewrite("SELECT * FROM users")
+            .unwrap()
+            .was_rewritten());
+
+        assert!(contains_ascii_ci("select  * from t limit 5", b"SELECT  *"));
+        assert!(contains_ascii_ci(
+            "select * from t order by id",
+            b"ORDER BY"
+        ));
+        assert!(contains_ascii_ci("select * from t limit 5", b"LIMIT"));
+        assert!(!contains_ascii_ci("select * from t", b"LIMIT"));
     }
 }

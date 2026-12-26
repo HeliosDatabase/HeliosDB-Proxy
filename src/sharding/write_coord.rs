@@ -21,7 +21,7 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
 use super::extractor::resolve_shard_for_key;
-use super::hash::parse_datum_for_family;
+use super::hash::{parse_datum_for_family_with_mode, KeyDatum, ShardHashMode};
 use super::map::{ShardMap, ShardMapSnapshot};
 
 /// Fault injection step for testing durable 2PC crash recovery (`S3`).
@@ -373,6 +373,14 @@ impl TwoPhaseCoordinator {
             .read(true)
             .append(true)
             .open(path)?;
+        #[cfg(unix)]
+        if let Err(e) = rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "cannot acquire exclusive flock on 2PC coordinator log before append"
+            );
+        }
         if !std::mem::take(&mut *whole_lines) && !ends_with_line_break(&mut f)? {
             line.insert(0, '\n');
         }
@@ -383,6 +391,7 @@ impl TwoPhaseCoordinator {
     }
 
     /// Replay the durable coordinator log on startup to compute the latest state per `tx_id`.
+    /// Acquires the coordinator file lock before reading.
     pub fn load_latest_states(&self) -> std::io::Result<BTreeMap<String, TwoPhaseJournalRecord>> {
         let mut latest = BTreeMap::new();
         self.read_log(|rec| {
@@ -391,10 +400,14 @@ impl TwoPhaseCoordinator {
         Ok(latest)
     }
 
-    /// The transactions of the log that have no end record.
-    fn load_unfinished(&self) -> std::io::Result<Vec<TwoPhaseJournalRecord>> {
+    /// The transactions of the log that have no end record. Caller must hold
+    /// `self.log_owner` (`owns_lock_file = true` when the exclusive owner lock is held).
+    fn load_unfinished_locked(
+        &self,
+        owns_lock_file: bool,
+    ) -> std::io::Result<Vec<TwoPhaseJournalRecord>> {
         let mut open = BTreeMap::new();
-        self.read_log(|rec| match rec.state {
+        self.read_log_locked(owns_lock_file, |rec| match rec.state {
             TwoPhaseRecordState::Preparing | TwoPhaseRecordState::Committing => {
                 open.insert(rec.tx_id.clone(), rec);
             }
@@ -405,22 +418,84 @@ impl TwoPhaseCoordinator {
         Ok(open.into_values().collect())
     }
 
-    /// Pass every intact record of the log to `each`, oldest first.
-    fn read_log(&self, mut each: impl FnMut(TwoPhaseJournalRecord)) -> std::io::Result<()> {
+    /// Pass every intact record of the log to `each`, oldest first, acquiring
+    /// the coordinator lock file (shared, non-blocking when not already owned)
+    /// and the log file's shared `flock` before reading.
+    ///
+    /// Lock order everywhere is strictly: `log_owner` -> `write_lock` -> log `flock`.
+    fn read_log(&self, each: impl FnMut(TwoPhaseJournalRecord)) -> std::io::Result<()> {
+        let owner = self.log_owner.lock();
+        self.read_log_locked(owner.is_some(), each)
+    }
+
+    fn read_log_locked(
+        &self,
+        owns_lock_file: bool,
+        mut each: impl FnMut(TwoPhaseJournalRecord),
+    ) -> std::io::Result<()> {
         let Some(path) = &self.log_path else {
             return Ok(());
+        };
+        let _whole_lines = self.write_lock.lock();
+        let _owner_shared = if !owns_lock_file {
+            let lock_path = path.with_extension("lock");
+            match File::open(&lock_path) {
+                Ok(lf) => {
+                    #[cfg(unix)]
+                    match rustix::fs::flock(&lf, rustix::fs::FlockOperation::NonBlockingLockShared)
+                    {
+                        Ok(()) => {}
+                        Err(rustix::io::Errno::WOULDBLOCK) => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::WouldBlock,
+                                format!(
+                                    "another process holds the exclusive lock on {}; refusing unlocked read of 2PC log",
+                                    lock_path.display()
+                                ),
+                            ));
+                        }
+                        Err(e) => tracing::warn!(
+                            path = %lock_path.display(),
+                            error = %e,
+                            "cannot acquire shared flock on 2PC lock file before read"
+                        ),
+                    }
+                    Some(lf)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
         };
         let file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        let reader = BufReader::new(file);
-        for line in reader.lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(_) => break, // ignore torn trailing bytes on crash
+        #[cfg(unix)]
+        if let Err(e) = rustix::fs::flock(&file, rustix::fs::FlockOperation::LockShared) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "cannot acquire shared flock on 2PC coordinator log before read"
+            );
+        }
+        let mut reader = BufReader::new(file);
+        let mut raw_line = Vec::new();
+        loop {
+            raw_line.clear();
+            match reader.read_until(b'\n', &mut raw_line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            // Skip torn lines containing invalid UTF-8 bytes so intact records
+            // appended after a crash are still recovered.
+            let Ok(line) = std::str::from_utf8(&raw_line) else {
+                continue;
             };
+            let line = line.trim_end_matches(['\n', '\r']);
             let Some((hex_crc, json)) = line.split_once('|') else {
                 continue;
             };
@@ -504,14 +579,19 @@ impl TwoPhaseCoordinator {
             .map_err(log_write_error)?;
 
         let mut total_rows = 0u64;
+        let mut prepared_conns: Vec<Option<BackendClient>> = Vec::with_capacity(participants.len());
         for (i, (sid, cfg, stmts)) in participants.iter().enumerate() {
             match self.prepare(sid, cfg, stmts, tx.gid(i)).await {
-                Ok(rows) => total_rows = total_rows.saturating_add(rows),
-                Err(e) => return Err(tx.undo(i, e).await),
+                Ok((rows, cli)) => {
+                    total_rows = total_rows.saturating_add(rows);
+                    prepared_conns.push(Some(cli));
+                }
+                Err(e) => return Err(tx.undo_with_conns(i, e, prepared_conns).await),
             }
         }
 
         if fault == TwoPhaseFaultPoint::CrashAfterPrepareBeforeLog {
+            drop(prepared_conns);
             return Err((
                 Some("58000".to_string()),
                 format!(
@@ -524,10 +604,13 @@ impl TwoPhaseCoordinator {
         if let Err(e) = tx.decide_commit() {
             let (code, message) = log_write_error(e);
             let why = NotPrepared::refused(code.as_deref(), message);
-            return Err(tx.undo(participants.len(), why).await);
+            return Err(tx
+                .undo_with_conns(participants.len(), why, prepared_conns)
+                .await);
         }
 
         if fault == TwoPhaseFaultPoint::CrashAfterLogBeforeCommit {
+            drop(prepared_conns);
             return Err((
                 Some("58000".to_string()),
                 format!(
@@ -537,18 +620,21 @@ impl TwoPhaseCoordinator {
             ));
         }
 
-        tx.commit(participants.len()).await?;
+        tx.commit_with_conns(participants.len(), prepared_conns)
+            .await?;
         Ok(total_rows)
     }
 
-    /// Run `stmts` on one shard in a transaction and prepare it as `gid`.
+    /// Run `stmts` on one shard in a transaction and prepare it as `gid`,
+    /// returning the open authenticated client so `COMMIT PREPARED` /
+    /// `ROLLBACK PREPARED` can reuse it without reconnecting.
     async fn prepare(
         &self,
         sid: &str,
         cfg: &BackendConfig,
         stmts: &[String],
         gid: &str,
-    ) -> Result<u64, NotPrepared> {
+    ) -> Result<(u64, BackendClient), NotPrepared> {
         let mut cli = self.connect(cfg).await.map_err(|e| {
             NotPrepared::refused(Some("08006"), format!("2PC shard {sid} connect error: {e}"))
         })?;
@@ -577,9 +663,13 @@ impl TwoPhaseCoordinator {
                 }
             }
         }
-        let prepared = prepare_transaction(&mut cli, sid, gid).await;
-        cli.close().await;
-        prepared.map(|()| rows)
+        match prepare_transaction(&mut cli, sid, gid).await {
+            Ok(()) => Ok((rows, cli)),
+            Err(e) => {
+                cli.close().await;
+                Err(e)
+            }
+        }
     }
 
     /// End the prepared transaction `gid` on its shard.
@@ -860,7 +950,7 @@ impl TwoPhaseCoordinator {
             ),
         }
         let left = self
-            .load_unfinished()
+            .load_unfinished_locked(true)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mut open = self.open.lock();
         for record in left {
@@ -1030,13 +1120,31 @@ impl CommittingTransaction<'_> {
     /// asked before and did not answer. Only there may a part that has to
     /// commit be gone already; anywhere else its shard has lost it.
     pub(crate) async fn finish(
-        mut self,
+        self,
         now: &[usize],
         later: Option<usize>,
         asked: &[usize],
     ) -> Result<(), String> {
+        self.finish_with_conns(now, later, asked, Vec::new()).await
+    }
+
+    /// Like [`Self::finish`], but reuses already-authenticated prepared
+    /// connections when provided, falling back to a fresh connection only if
+    /// missing or failed.
+    async fn finish_with_conns(
+        mut self,
+        now: &[usize],
+        later: Option<usize>,
+        asked: &[usize],
+        mut conns: Vec<Option<BackendClient>>,
+    ) -> Result<(), String> {
         let commit = self.record.state == TwoPhaseRecordState::Committing;
         let sure: Vec<bool> = now.iter().map(|i| commit && !asked.contains(i)).collect();
+        let selected_conns: Vec<Option<BackendClient>> = now
+            .iter()
+            .map(|&i| conns.get_mut(i).and_then(Option::take))
+            .collect();
+        drop(conns);
         self.keep(&[now, later.as_slice()].concat());
         if later.is_some() {
             if let Some(open) = self.coord.open.lock().get_mut(&self.record.tx_id) {
@@ -1044,10 +1152,25 @@ impl CommittingTransaction<'_> {
                 open.preparing = Some((gid, std::time::Instant::now()));
             }
         }
-        let ends = self
-            .coord
-            .end_parts(&self.record, &self.logins[..now.len()])
-            .await;
+        let ends = join_all_futures(
+            self.record
+                .participants
+                .iter()
+                .zip(&self.logins[..now.len()])
+                .zip(selected_conns)
+                .map(|(((sid, gid), cfg), reused)| async move {
+                    if let Some(mut cli) = reused {
+                        let res = end_prepared_on(&mut cli, sid, gid, commit).await;
+                        cli.close().await;
+                        if res.is_ok() {
+                            return res;
+                        }
+                    }
+                    self.coord.end_prepared(sid, cfg, gid, commit).await
+                })
+                .collect(),
+        )
+        .await;
         let mut left = Vec::new();
         let mut problems = Vec::new();
         for (i, end) in ends.into_iter().enumerate() {
@@ -1103,10 +1226,18 @@ impl CommittingTransaction<'_> {
     /// Roll back after participant `failed` could not be prepared; `failed` is
     /// the number of participants when all were and the decision to commit
     /// could not be logged.
-    async fn undo(self, failed: usize, why: NotPrepared) -> ShardFailure {
+    async fn undo_with_conns(
+        self,
+        failed: usize,
+        why: NotPrepared,
+        conns: Vec<Option<BackendClient>>,
+    ) -> ShardFailure {
         let prepared: Vec<usize> = (0..failed).collect();
         let unanswered = why.unanswered.then_some(failed);
-        if let Err(e) = self.finish(&prepared, unanswered, &[]).await {
+        if let Err(e) = self
+            .finish_with_conns(&prepared, unanswered, &[], conns)
+            .await
+        {
             tracing::warn!(
                 error = %e,
                 "a cross-shard transaction is not rolled back on every shard yet; the proxy goes on"
@@ -1116,10 +1247,14 @@ impl CommittingTransaction<'_> {
     }
 
     /// Commit the `parts` prepared parts, the decision being logged.
-    async fn commit(self, parts: usize) -> Result<(), ShardFailure> {
+    async fn commit_with_conns(
+        self,
+        parts: usize,
+        conns: Vec<Option<BackendClient>>,
+    ) -> Result<(), ShardFailure> {
         let tx_id = self.record.tx_id.clone();
         let parts: Vec<usize> = (0..parts).collect();
-        self.finish(&parts, None, &[])
+        self.finish_with_conns(&parts, None, &[], conns)
             .await
             .map_err(|e| (Some("08007".to_string()), unconfirmed_commit(&tx_id, &e)))
     }
@@ -1188,14 +1323,37 @@ pub struct CopySplitTarget<'a> {
     pub session_tenant: Option<&'a str>,
 }
 
-/// Parse incoming `COPY ... FROM STDIN` text/CSV rows and route each row to its owning shard (`S3`).
+/// Parse incoming `COPY ... FROM STDIN` text/CSV rows and route each row to its owning shard (`S3`)
+/// using [`ShardHashMode::LegacyV1`] for backward compatibility.
 pub fn split_copy_rows_by_shard(
     data: &[u8],
     target: &CopySplitTarget<'_>,
 ) -> Result<ShardCopyRows, ShardingSqlError> {
+    split_copy_rows_by_shard_with_mode(data, target, target.snap.hash_mode)
+}
+
+/// Parse incoming `COPY ... FROM STDIN` text/CSV rows under an explicit [`ShardHashMode`].
+///
+/// Treats `\N` directly as [`KeyDatum::Null`] so literal `"null"` strings stay distinct
+/// under [`ShardHashMode::StrictV2`].
+pub fn split_copy_rows_by_shard_with_mode(
+    data: &[u8],
+    target: &CopySplitTarget<'_>,
+    hash_mode: ShardHashMode,
+) -> Result<ShardCopyRows, ShardingSqlError> {
     let text = std::str::from_utf8(data)
         .map_err(|e| ("22021", format!("COPY payload is not valid UTF-8: {e}")))?;
     let mut by_shard: ShardCopyRows = BTreeMap::new();
+    let policy = super::map::TablePlacement {
+        name: target.table_name.to_string(),
+        class: crate::config::TableShardClass::Sharded,
+        key_columns: target.key_columns.to_vec(),
+        columns: Vec::new(),
+        function: target.function,
+        keyless_write: crate::config::KeylessWritePolicy::Refuse,
+        colocation_group: None,
+        residency_column: None,
+    };
 
     for (line_idx, raw_line) in text.lines().enumerate() {
         if raw_line.is_empty() || raw_line == "\\." {
@@ -1216,32 +1374,22 @@ pub fn split_copy_rows_by_shard(
                     ),
                 )
             })?;
-            let clean = if field == "\\N" {
-                "NULL"
-            } else {
-                field.trim_matches('"')
-            };
-            let d = parse_datum_for_family(kc.family, clean).map_err(|e| {
+            if field == "\\N" {
+                datums.push(KeyDatum::Null);
+                raws.push(None);
+                continue;
+            }
+            let clean = field.trim_matches('"');
+            let d = parse_datum_for_family_with_mode(kc.family, clean, hash_mode).map_err(|e| {
                 (
                     e.sqlstate(),
                     format!("COPY input row {}: {e}", line_idx + 1),
                 )
             })?;
             datums.push(d);
-            raws.push((clean != "NULL").then(|| clean.to_string()));
+            raws.push(Some(clean.to_string()));
         }
 
-        // Reuse the extractor's policy lookup cleanly via a temporary TablePlacement:
-        let policy = super::map::TablePlacement {
-            name: target.table_name.to_string(),
-            class: crate::config::TableShardClass::Sharded,
-            key_columns: target.key_columns.to_vec(),
-            columns: Vec::new(),
-            function: target.function,
-            keyless_write: crate::config::KeylessWritePolicy::Refuse,
-            colocation_group: None,
-            residency_column: None,
-        };
         let (shard_idx, _slot) = resolve_shard_for_key(
             &policy,
             &datums,
@@ -1311,7 +1459,7 @@ pub(crate) async fn copy_to_shards(
                     with_stored_parts(message, &stored),
                 )
             })?;
-            let count = send_single_shard_copy(coord, sid, cfg, &copy_stmt, &rows, None)
+            let (count, _) = send_single_shard_copy(coord, sid, cfg, &copy_stmt, &rows, None)
                 .await
                 .map_err(|e| (e.sqlstate, with_stored_parts(e.message, &stored)))?;
             total = total.saturating_add(count);
@@ -1332,18 +1480,25 @@ pub(crate) async fn copy_to_shards(
     }
     let mut tx = coord.begin(participants.clone()).map_err(log_write_error)?;
     let mut total = 0u64;
+    let mut prepared_conns: Vec<Option<BackendClient>> = Vec::with_capacity(participants.len());
     for (i, ((sid, cfg), rows)) in participants.iter().zip(by_shard.values()).enumerate() {
         match send_single_shard_copy(coord, sid, cfg, &copy_stmt, rows, Some(tx.gid(i))).await {
-            Ok(cnt) => total = total.saturating_add(cnt),
-            Err(e) => return Err(tx.undo(i, e).await),
+            Ok((cnt, cli)) => {
+                total = total.saturating_add(cnt);
+                prepared_conns.push(cli);
+            }
+            Err(e) => return Err(tx.undo_with_conns(i, e, prepared_conns).await),
         }
     }
     if let Err(e) = tx.decide_commit() {
         let (code, message) = log_write_error(e);
         let why = NotPrepared::refused(code.as_deref(), message);
-        return Err(tx.undo(participants.len(), why).await);
+        return Err(tx
+            .undo_with_conns(participants.len(), why, prepared_conns)
+            .await);
     }
-    tx.commit(participants.len()).await?;
+    tx.commit_with_conns(participants.len(), prepared_conns)
+        .await?;
     Ok(total)
 }
 
@@ -1354,7 +1509,7 @@ async fn send_single_shard_copy(
     copy_stmt: &str,
     rows: &[(usize, String)],
     prepare_gid: Option<&str>,
-) -> Result<u64, NotPrepared> {
+) -> Result<(u64, Option<BackendClient>), NotPrepared> {
     let lost = |e: String| NotPrepared::refused(Some("08006"), format!("COPY shard {sid}: {e}"));
     let mut cli = coord
         .connect(cfg)
@@ -1422,10 +1577,14 @@ async fn send_single_shard_copy(
     let cnt = parse_affected_rows(&tag);
 
     if let Some(gid) = prepare_gid {
-        prepare_transaction(&mut cli, sid, gid).await?;
+        if let Err(e) = prepare_transaction(&mut cli, sid, gid).await {
+            cli.close().await;
+            return Err(e);
+        }
+        return Ok((cnt, Some(cli)));
     }
     cli.close().await;
-    Ok(cnt)
+    Ok((cnt, None))
 }
 
 /// The type and body of the next message from a shard.
@@ -1441,7 +1600,9 @@ async fn read_reply(stream: &mut crate::backend::Stream) -> std::io::Result<(u8,
 
 /// Wait until the shard takes the data. The error carries no SQLSTATE when the
 /// connection was lost before the shard answered.
-async fn drain_until_copy_in(stream: &mut crate::backend::Stream) -> Result<(), ShardFailure> {
+pub(crate) async fn drain_until_copy_in(
+    stream: &mut crate::backend::Stream,
+) -> Result<(), ShardFailure> {
     loop {
         match read_reply(stream).await {
             Ok((b'G', _)) => return Ok(()),
@@ -1458,7 +1619,9 @@ async fn drain_until_copy_in(stream: &mut crate::backend::Stream) -> Result<(), 
 
 /// Wait for the end of the `COPY` and return its command tag. The error
 /// carries no SQLSTATE when the connection was lost before the shard answered.
-async fn drain_until_rfq(stream: &mut crate::backend::Stream) -> Result<String, ShardFailure> {
+pub(crate) async fn drain_until_rfq(
+    stream: &mut crate::backend::Stream,
+) -> Result<String, ShardFailure> {
     let mut cmd_tag = String::new();
     let mut refused = None;
     loop {
@@ -1795,5 +1958,352 @@ mod tests {
             vec!["BEGIN", &stmts[0], &stmts[1], "ROLLBACK"]
         );
         h2.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_reader_rejects_when_owner_lock_is_held_exclusively() {
+        let dir = crate::test_tmp::tempdir();
+        let writer = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        let rec = TwoPhaseJournalRecord {
+            tx_id: "hdb2pc_1_lock".into(),
+            state: TwoPhaseRecordState::Preparing,
+            participants: vec![("s0".into(), "hdb2pc_1_lock_0".into())],
+        };
+        writer.append_fsync(&rec).unwrap();
+        writer.adopt_log().unwrap();
+
+        // A separate coordinator must fail closed (`WouldBlock`) while the owner
+        // lock is held exclusively by a live process.
+        let reader = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        let err = reader.load_latest_states().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        // The owner itself can still read without self-deadlocking.
+        let own = writer.load_latest_states().unwrap();
+        assert_eq!(own["hdb2pc_1_lock"].state, TwoPhaseRecordState::Preparing);
+
+        // Once the owner drops, the reader acquires the shared lock and succeeds.
+        drop(writer);
+        let after = reader.load_latest_states().unwrap();
+        assert_eq!(after["hdb2pc_1_lock"].state, TwoPhaseRecordState::Preparing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_reader_waits_for_exclusive_log_file_lock() {
+        let dir = crate::test_tmp::tempdir();
+        let coord = Arc::new(TwoPhaseCoordinator::new(Some(dir.path())).unwrap());
+        coord
+            .append_fsync(&TwoPhaseJournalRecord {
+                tx_id: "hdb2pc_1_wait".into(),
+                state: TwoPhaseRecordState::Committing,
+                participants: vec![("s0".into(), "hdb2pc_1_wait_0".into())],
+            })
+            .unwrap();
+
+        let log_path = dir.path().join("hdb_2pc_coordinator.log");
+        let lock_fd = OpenOptions::new().read(true).open(&log_path).unwrap();
+        rustix::fs::flock(&lock_fd, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let coord_bg = Arc::clone(&coord);
+        let handle = std::thread::spawn(move || {
+            let states = coord_bg.load_latest_states().unwrap();
+            let _ = done_tx.send(states.len());
+        });
+
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(120))
+                .is_err(),
+            "reader bypassed exclusive flock on coordinator log"
+        );
+        drop(lock_fd);
+        assert_eq!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            1
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn journal_recovers_past_torn_invalid_utf8_record() {
+        let dir = crate::test_tmp::tempdir();
+        let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        coord
+            .append_fsync(&TwoPhaseJournalRecord {
+                tx_id: "hdb2pc_1_ok".into(),
+                state: TwoPhaseRecordState::Preparing,
+                participants: vec![("s0".into(), "hdb2pc_1_ok_0".into())],
+            })
+            .unwrap();
+        // Inject raw invalid UTF-8 bytes without a trailing newline to mimic a crash tear.
+        let log_path = dir.path().join("hdb_2pc_coordinator.log");
+        let mut raw = OpenOptions::new().append(true).open(&log_path).unwrap();
+        raw.write_all(b"\xff\xfe|{\"tx_id\":\"torn").unwrap();
+        raw.sync_all().unwrap();
+        drop(raw);
+
+        // Fresh coordinator sees missing newline and appends cleanly on a new line.
+        let restarted = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        restarted
+            .append_fsync(&TwoPhaseJournalRecord {
+                tx_id: "hdb2pc_2_ok".into(),
+                state: TwoPhaseRecordState::Committing,
+                participants: vec![("s1".into(), "hdb2pc_2_ok_0".into())],
+            })
+            .unwrap();
+        let states = restarted.load_latest_states().unwrap();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states["hdb2pc_1_ok"].state, TwoPhaseRecordState::Preparing);
+        assert_eq!(states["hdb2pc_2_ok"].state, TwoPhaseRecordState::Committing);
+    }
+
+    #[tokio::test]
+    async fn crash_recovery_replays_committing_rolls_back_preparing_and_reuses_conns() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        async fn spawn_2pc_mock() -> (
+            u16,
+            Arc<parking_lot::Mutex<usize>>,
+            Arc<parking_lot::Mutex<Vec<String>>>,
+            Arc<parking_lot::Mutex<Vec<String>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let conns = Arc::new(parking_lot::Mutex::new(0usize));
+            let log = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+            let prepared = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+            let (c_bg, l_bg, p_bg) = (conns.clone(), log.clone(), prepared.clone());
+            let h = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        return;
+                    };
+                    *c_bg.lock() += 1;
+                    let (l, p) = (l_bg.clone(), p_bg.clone());
+                    tokio::spawn(async move {
+                        let mut len_buf = [0u8; 4];
+                        if sock.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let len = i32::from_be_bytes(len_buf) as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        if sock.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let _ = sock.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await;
+                        loop {
+                            let mut hdr = [0u8; 5];
+                            if sock.read_exact(&mut hdr).await.is_err() {
+                                break;
+                            }
+                            let mlen = i32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+                            let mut mbuf = vec![0u8; mlen.saturating_sub(4)];
+                            if !mbuf.is_empty() && sock.read_exact(&mut mbuf).await.is_err() {
+                                break;
+                            }
+                            if hdr[0] == b'X' {
+                                break;
+                            }
+                            if hdr[0] != b'Q' {
+                                continue;
+                            }
+                            let sql = String::from_utf8_lossy(
+                                mbuf.split(|&b| b == 0).next().unwrap_or(&mbuf),
+                            )
+                            .to_string();
+                            l.lock().push(sql.clone());
+                            let upper = sql.trim().to_ascii_uppercase();
+                            let write_tag = |tag: &str, rfq: u8| {
+                                let mut out = Vec::new();
+                                let mut c = tag.as_bytes().to_vec();
+                                c.push(0);
+                                let cl = (c.len() + 4) as i32;
+                                out.push(b'C');
+                                out.extend_from_slice(&cl.to_be_bytes());
+                                out.extend_from_slice(&c);
+                                out.extend_from_slice(&[b'Z', 0, 0, 0, 5, rfq]);
+                                out
+                            };
+                            if upper == "BEGIN" {
+                                let _ = sock.write_all(&write_tag("BEGIN", b'T')).await;
+                            } else if let Some(rest) = upper.strip_prefix("PREPARE TRANSACTION ") {
+                                let gid = sql[sql.len() - rest.len()..].trim().trim_matches('\'');
+                                p.lock().push(gid.to_string());
+                                let _ = sock
+                                    .write_all(&write_tag("PREPARE TRANSACTION", b'I'))
+                                    .await;
+                            } else if let Some(rest) = upper.strip_prefix("COMMIT PREPARED ") {
+                                let gid = sql[sql.len() - rest.len()..].trim().trim_matches('\'');
+                                p.lock().retain(|g| g != gid);
+                                let _ = sock.write_all(&write_tag("COMMIT PREPARED", b'I')).await;
+                            } else if let Some(rest) = upper.strip_prefix("ROLLBACK PREPARED ") {
+                                let gid = sql[sql.len() - rest.len()..].trim().trim_matches('\'');
+                                p.lock().retain(|g| g != gid);
+                                let _ = sock.write_all(&write_tag("ROLLBACK PREPARED", b'I')).await;
+                            } else if upper.contains("PG_PREPARED_XACTS") {
+                                let rows: Vec<String> = p.lock().clone();
+                                let mut out = Vec::new();
+                                let mut rd = Vec::new();
+                                rd.extend_from_slice(&2u16.to_be_bytes());
+                                for col in ["gid", "database"] {
+                                    rd.extend_from_slice(col.as_bytes());
+                                    rd.push(0);
+                                    rd.extend_from_slice(&0i32.to_be_bytes());
+                                    rd.extend_from_slice(&0i16.to_be_bytes());
+                                    rd.extend_from_slice(&25u32.to_be_bytes());
+                                    rd.extend_from_slice(&(-1i16).to_be_bytes());
+                                    rd.extend_from_slice(&(-1i32).to_be_bytes());
+                                    rd.extend_from_slice(&0i16.to_be_bytes());
+                                }
+                                let rdl = (rd.len() + 4) as i32;
+                                out.push(b'T');
+                                out.extend_from_slice(&rdl.to_be_bytes());
+                                out.extend_from_slice(&rd);
+                                for gid in &rows {
+                                    let mut dr = Vec::new();
+                                    dr.extend_from_slice(&2u16.to_be_bytes());
+                                    for val in [gid.as_str(), "postgres"] {
+                                        dr.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                                        dr.extend_from_slice(val.as_bytes());
+                                    }
+                                    let drl = (dr.len() + 4) as i32;
+                                    out.push(b'D');
+                                    out.extend_from_slice(&drl.to_be_bytes());
+                                    out.extend_from_slice(&dr);
+                                }
+                                out.extend_from_slice(&write_tag(
+                                    &format!("SELECT {}", rows.len()),
+                                    b'I',
+                                ));
+                                let _ = sock.write_all(&out).await;
+                            } else {
+                                let _ = sock.write_all(&write_tag("INSERT 0 1", b'T')).await;
+                            }
+                        }
+                    });
+                }
+            });
+            (port, conns, log, prepared, h)
+        }
+
+        let mk_cfg = |port| BackendConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "postgres".into(),
+            password: None,
+            database: Some("postgres".into()),
+            application_name: None,
+            tls_mode: crate::backend::TlsMode::Disable,
+            connect_timeout: std::time::Duration::from_secs(2),
+            query_timeout: std::time::Duration::from_secs(2),
+            tls_config: crate::backend::tls::default_client_config(),
+        };
+
+        let (p0, c0, l0, prep0, h0) = spawn_2pc_mock().await;
+        let (p1, c1, l1, prep1, h1) = spawn_2pc_mock().await;
+        let dir = crate::test_tmp::tempdir();
+        let shards = vec![("s0".into(), mk_cfg(p0)), ("s1".into(), mk_cfg(p1))];
+
+        // 1. Normal 2PC commit reuses the prepared connection (1 TCP connect per shard).
+        let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        let rows = coord
+            .execute_on_shards(
+                vec![
+                    (
+                        "s0".into(),
+                        mk_cfg(p0),
+                        vec!["INSERT INTO t VALUES (1)".into()],
+                    ),
+                    (
+                        "s1".into(),
+                        mk_cfg(p1),
+                        vec!["INSERT INTO t VALUES (2)".into()],
+                    ),
+                ],
+                true,
+                TwoPhaseFaultPoint::None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows, 2);
+        assert_eq!(*c0.lock(), 1, "shard 0 should reuse prepared connection");
+        assert_eq!(*c1.lock(), 1, "shard 1 should reuse prepared connection");
+        assert!(prep0.lock().is_empty());
+        assert!(prep1.lock().is_empty());
+
+        // 2. CrashAfterPrepareBeforeLog -> fresh coordinator rolls back prepared xacts.
+        let err = coord
+            .execute_on_shards(
+                vec![
+                    (
+                        "s0".into(),
+                        mk_cfg(p0),
+                        vec!["INSERT INTO t VALUES (3)".into()],
+                    ),
+                    (
+                        "s1".into(),
+                        mk_cfg(p1),
+                        vec!["INSERT INTO t VALUES (4)".into()],
+                    ),
+                ],
+                true,
+                TwoPhaseFaultPoint::CrashAfterPrepareBeforeLog,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0.as_deref(), Some("58000"));
+        assert_eq!(prep0.lock().len(), 1);
+        assert_eq!(prep1.lock().len(), 1);
+        drop(coord);
+
+        let rec1 = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        assert_eq!(rec1.recover_in_doubt(&shards).await.unwrap(), 2);
+        assert!(prep0.lock().is_empty());
+        assert!(prep1.lock().is_empty());
+        assert!(l0.lock().iter().any(|s| s.starts_with("ROLLBACK PREPARED")));
+        assert!(l1.lock().iter().any(|s| s.starts_with("ROLLBACK PREPARED")));
+
+        // 3. CrashAfterLogBeforeCommit -> fresh coordinator commits prepared xacts.
+        let err2 = rec1
+            .execute_on_shards(
+                vec![
+                    (
+                        "s0".into(),
+                        mk_cfg(p0),
+                        vec!["INSERT INTO t VALUES (5)".into()],
+                    ),
+                    (
+                        "s1".into(),
+                        mk_cfg(p1),
+                        vec!["INSERT INTO t VALUES (6)".into()],
+                    ),
+                ],
+                true,
+                TwoPhaseFaultPoint::CrashAfterLogBeforeCommit,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err2.0.as_deref(), Some("58000"));
+        assert_eq!(prep0.lock().len(), 1);
+        assert_eq!(prep1.lock().len(), 1);
+        drop(rec1);
+
+        let rec2 = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        assert_eq!(rec2.recover_in_doubt(&shards).await.unwrap(), 2);
+        assert!(prep0.lock().is_empty());
+        assert!(prep1.lock().is_empty());
+        assert_eq!(rec2.in_doubt_count(), 0);
+        // Second recovery pass finds nothing left.
+        assert_eq!(rec2.recover_in_doubt(&shards).await.unwrap(), 0);
+
+        h0.abort();
+        h1.abort();
     }
 }

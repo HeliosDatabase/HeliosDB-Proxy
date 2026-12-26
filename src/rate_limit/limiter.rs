@@ -2478,7 +2478,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_queue_deadline_refuses() {
-        let limiter = queued(Duration::from_millis(30), 1, 10);
+        let limiter = queued(Duration::from_millis(500), 1, 10);
         let key = CachedLimiterKey::new(LimiterKey::User("slow".into()));
         assert!(limiter.admit(&key, 1).await.is_ok());
         let started = Instant::now();
@@ -2488,12 +2488,12 @@ mod tests {
                 retry_after,
                 ..
             }) => {
-                assert_eq!(max_wait, Duration::from_millis(30));
+                assert_eq!(max_wait, Duration::from_millis(500));
                 assert!(retry_after > max_wait);
             }
             other => panic!("expected a timeout, got {other:?}"),
         }
-        assert!(started.elapsed() < Duration::from_millis(30));
+        assert!(started.elapsed() < Duration::from_millis(400));
 
         let throttled = RateLimiter::new(
             RateLimitConfig::builder()

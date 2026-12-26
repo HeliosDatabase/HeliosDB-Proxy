@@ -198,23 +198,35 @@ impl QueryStatistics {
         // Update last seen
         self.last_seen.store(now_nanos(), Ordering::Relaxed);
 
-        // User attribution
-        self.users
-            .entry(execution.user.clone())
-            .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(1, Ordering::Relaxed);
+        // User attribution (probe borrowed key first to avoid cloning on steady-state hits)
+        if let Some(counter) = self.users.get(&execution.user) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.users
+                .entry(execution.user.clone())
+                .or_insert_with(|| AtomicU64::new(0))
+                .fetch_add(1, Ordering::Relaxed);
+        }
 
         // Client attribution
-        self.clients
-            .entry(execution.client_ip.clone())
-            .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(1, Ordering::Relaxed);
+        if let Some(counter) = self.clients.get(&execution.client_ip) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.clients
+                .entry(execution.client_ip.clone())
+                .or_insert_with(|| AtomicU64::new(0))
+                .fetch_add(1, Ordering::Relaxed);
+        }
 
         // Database attribution
-        self.databases
-            .entry(execution.database.clone())
-            .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(1, Ordering::Relaxed);
+        if let Some(counter) = self.databases.get(&execution.database) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.databases
+                .entry(execution.database.clone())
+                .or_insert_with(|| AtomicU64::new(0))
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn update_min(&self, value: u64) {
@@ -400,10 +412,14 @@ impl StatisticsStore {
 
     /// Record execution for a fingerprint
     pub fn record(&self, fingerprint: &QueryFingerprint, execution: &QueryExecution) {
+        if let Some(stats) = self.stats.get(&fingerprint.hash) {
+            stats.record(execution);
+            return;
+        }
         let max_fp = self.max_fingerprints.load(Ordering::Relaxed);
         // Enforce max fingerprints before entering the entry API
         // (reading len() inside or_insert_with would deadlock on DashMap)
-        if !self.stats.contains_key(&fingerprint.hash) && self.stats.len() >= max_fp {
+        if self.stats.len() >= max_fp {
             self.evict_oldest();
         }
 

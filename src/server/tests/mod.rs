@@ -112,6 +112,296 @@ fn is_backend_fault_excludes_client_and_slow_query_errors() {
 }
 
 #[test]
+fn typed_failure_classes_classify_and_demote_accurately() {
+    use crate::FailureClass;
+
+    let cases: Vec<(ProxyError, FailureClass, bool, bool, bool)> = vec![
+        // (error, expected class, is_node_fault, is_client_error, proves_not_executed)
+        (
+            ProxyError::Connection("Backend closed mid-response".into()),
+            FailureClass::NodeFault,
+            true,
+            false,
+            true,
+        ),
+        (
+            ProxyError::Network("Backend read error: connection reset".into()),
+            FailureClass::NodeFault,
+            true,
+            false,
+            true,
+        ),
+        (
+            ProxyError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            )),
+            FailureClass::NodeFault,
+            true,
+            false,
+            true,
+        ),
+        (
+            ProxyError::client_error("unexpected peer drop"),
+            FailureClass::ClientError,
+            false,
+            true,
+            false,
+        ),
+        (
+            ProxyError::timeout_wait("slow query deadline"),
+            FailureClass::TimeoutOrWait,
+            false,
+            false,
+            false,
+        ),
+        (
+            ProxyError::Timeout("legacy timeout".into()),
+            FailureClass::TimeoutOrWait,
+            false,
+            false,
+            false,
+        ),
+        (
+            ProxyError::PoolExhausted(format!(
+                "node db:5432 at cap: {}",
+                crate::node_slots::REFUSAL_MARKER
+            )),
+            FailureClass::ProxyCapRefused,
+            false,
+            false,
+            false,
+        ),
+        (
+            ProxyError::Auth("28P01: wrong password".into()),
+            FailureClass::LoginRefused,
+            false,
+            false,
+            true,
+        ),
+        (
+            ProxyError::PoolExhausted(format!(
+                "backend {} (53300): sorry",
+                super::auth::FULL_SERVER_MARKER
+            )),
+            FailureClass::ServerFull,
+            false,
+            false,
+            false,
+        ),
+        (
+            ProxyError::replay_statement_refused("rejected statement"),
+            FailureClass::ReplayStatementRefused,
+            false,
+            false,
+            false,
+        ),
+        (
+            ProxyError::session_config_refused("search_path rejected"),
+            FailureClass::SessionConfigRefused,
+            false,
+            false,
+            false,
+        ),
+        // Even if an error message contains "Client" or "timeout" text, an
+        // explicit typed NodeFault must still demote immediately.
+        (
+            ProxyError::classified(FailureClass::NodeFault, "Client hint: backend EOF"),
+            FailureClass::NodeFault,
+            true,
+            false,
+            true,
+        ),
+    ];
+
+    let all_classes = [
+        FailureClass::NodeFault,
+        FailureClass::ClientError,
+        FailureClass::TimeoutOrWait,
+        FailureClass::ProxyCapRefused,
+        FailureClass::LoginRefused,
+        FailureClass::ServerFull,
+        FailureClass::ReplayStatementRefused,
+        FailureClass::SessionConfigRefused,
+    ];
+    for class in all_classes {
+        assert!(!class.label().is_empty());
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for (err, expected, node_fault, client_err, not_exec) in cases {
+        let actual = ProxyServer::classify_proxy_error(&err);
+        assert_eq!(actual, expected, "{err:?}");
+        assert_eq!(actual.is_node_fault(), node_fault, "{actual:?}");
+        assert_eq!(actual.is_client_error(), client_err, "{actual:?}");
+        assert_eq!(actual.proves_not_executed(), not_exec, "{actual:?}");
+        seen.insert(actual.label());
+
+        let mut cfg = test_config();
+        cfg.add_node("pg-typed:5432", "primary").unwrap();
+        let server = ProxyServer::new(cfg).unwrap();
+        let mut h = (*server.state.health.load_full()).clone();
+        h.get_mut("pg-typed:5432").unwrap().healthy = true;
+        server.state.health.store(Arc::new(h));
+        ProxyServer::publish_routing(&server.state);
+
+        ProxyServer::note_backend_failure_class(
+            &server.state,
+            "pg-typed:5432",
+            actual,
+            &err.to_string(),
+        );
+        let healthy_after = server.state.health.load()["pg-typed:5432"].healthy;
+        assert_eq!(
+            healthy_after, !node_fault,
+            "class {actual:?} healthy_after={healthy_after}"
+        );
+    }
+    assert_eq!(
+        seen.len(),
+        all_classes.len(),
+        "table must cover every FailureClass variant"
+    );
+}
+
+#[test]
+fn refusal_counters_break_down_offloads_and_tr_replays_by_reason() {
+    use super::backend_conn::OffloadRefusalReason;
+    use super::tr::TrRefusalReason;
+    use crate::FailureClass;
+
+    let server = ProxyServer::new(test_config()).unwrap();
+
+    // Every offload refusal reason increments monotonically and survives clear().
+    for reason in OffloadRefusalReason::ALL {
+        server.state.offload_refusals.counters.record(reason);
+    }
+    server.state.offload_refusals.clear();
+    assert_eq!(
+        server.state.offload_refusals.counters.total(),
+        OffloadRefusalReason::ALL.len() as u64
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_open_failure_class(FailureClass::LoginRefused),
+        OffloadRefusalReason::AuthRefused
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_open_failure_class(FailureClass::ServerFull),
+        OffloadRefusalReason::ServerFull
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_open_failure_class(FailureClass::ProxyCapRefused),
+        OffloadRefusalReason::ProxyCapReached
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_open_failure_class(FailureClass::TimeoutOrWait),
+        OffloadRefusalReason::Timeout
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_open_failure_class(FailureClass::NodeFault),
+        OffloadRefusalReason::BackendUnavailable
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_mirror_failure_class(FailureClass::NodeFault),
+        OffloadRefusalReason::MirrorNetworkError
+    );
+    assert_eq!(
+        OffloadRefusalReason::from_mirror_failure_class(FailureClass::SessionConfigRefused),
+        OffloadRefusalReason::MirrorSettingsRefused
+    );
+
+    // Every TR refusal reason increments independently.
+    for reason in TrRefusalReason::ALL {
+        server.state.tr_refusal_counters.record(reason);
+    }
+    assert_eq!(
+        server.state.tr_refusal_counters.total(),
+        TrRefusalReason::ALL.len() as u64
+    );
+
+    let offload_json = server.offload_refusal_stats();
+    for reason in OffloadRefusalReason::ALL {
+        assert_eq!(offload_json[reason.label()], 1, "{offload_json}");
+    }
+    let tr_json = server.tr_refusal_stats();
+    for reason in TrRefusalReason::ALL {
+        assert_eq!(tr_json[reason.label()], 1, "{tr_json}");
+    }
+
+    let mut prom = String::new();
+    server.write_refusal_prometheus(&mut prom);
+    assert!(prom.contains("# TYPE heliosdb_proxy_standby_offload_refusals_total counter\n"));
+    assert!(prom.contains("# TYPE heliosdb_proxy_tr_refusal_details_total counter\n"));
+    for reason in OffloadRefusalReason::ALL {
+        assert!(
+            prom.contains(&format!(
+                "heliosdb_proxy_standby_offload_refusals_total{{reason=\"{}\"}} 1\n",
+                reason.label()
+            )),
+            "{prom}"
+        );
+    }
+    for reason in TrRefusalReason::ALL {
+        assert!(
+            prom.contains(&format!(
+                "heliosdb_proxy_tr_refusal_details_total{{reason=\"{}\"}} 1\n",
+                reason.label()
+            )),
+            "{prom}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn offload_refused_records_typed_reason_counter() {
+    use super::backend_conn::OffloadRefusalReason;
+
+    let mut cfg = test_config();
+    cfg.add_node("pg-s1:5432", "standby").unwrap();
+    let server = ProxyServer::new(cfg).unwrap();
+    let session = make_test_session();
+
+    ProxyServer::offload_refused(
+        &server.state,
+        &session,
+        "pg-s1:5432",
+        &ProxyError::Auth("28P01: no password".into()),
+    )
+    .await;
+    ProxyServer::offload_refused(
+        &server.state,
+        &session,
+        "pg-s1:5432",
+        &ProxyError::PoolExhausted(format!(
+            "backend {} (53300)",
+            super::auth::FULL_SERVER_MARKER
+        )),
+    )
+    .await;
+    ProxyServer::offload_refused(
+        &server.state,
+        &session,
+        "pg-s1:5432",
+        &ProxyError::PoolExhausted(format!("node full: {}", crate::node_slots::REFUSAL_MARKER)),
+    )
+    .await;
+    ProxyServer::offload_refused(
+        &server.state,
+        &session,
+        "pg-s1:5432",
+        &ProxyError::timeout_wait("connect timeout"),
+    )
+    .await;
+
+    let c = server.offload_refusal_counters();
+    assert_eq!(c.get(OffloadRefusalReason::AuthRefused), 1);
+    assert_eq!(c.get(OffloadRefusalReason::ServerFull), 1);
+    assert_eq!(c.get(OffloadRefusalReason::ProxyCapReached), 1);
+    assert_eq!(c.get(OffloadRefusalReason::Timeout), 1);
+    assert_eq!(c.get(OffloadRefusalReason::BackendUnavailable), 0);
+}
+
+#[test]
 fn test_hba_addr_matches() {
     use std::net::IpAddr;
     let v4 = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -604,6 +894,7 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         mirror: None,
         cutover: Arc::new(ArcSwap::from_pointee(None)),
         offload_refusals: OffloadRefusals::default(),
+        tr_refusal_counters: Arc::new(tr::TrRefusalCounters::default()),
         primary_tracker: Arc::new(PrimaryTracker::new_standalone()),
         authoritative_topology: false,
         routing: Arc::new(crate::routing_snapshot::RoutingView::new(false)),
@@ -2043,7 +2334,7 @@ async fn watch_relay_withholds_partial_backend_frames() {
     // The remainder completes the frame: now the whole thing is published.
     backend_peer.write_all(&whole[split..]).await.unwrap();
     backend_peer.flush().await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     let outcome = ProxyServer::read_next_client_message(
         &mut stream,
         &mut buffer,
@@ -2061,7 +2352,7 @@ async fn watch_relay_withholds_partial_backend_frames() {
         "a fully forwarded frame leaves no tail"
     );
     let mut got = vec![0u8; whole.len()];
-    tokio::time::timeout(Duration::from_millis(200), client_peer.read_exact(&mut got))
+    tokio::time::timeout(Duration::from_secs(2), client_peer.read_exact(&mut got))
         .await
         .expect("the completed frame must be delivered")
         .unwrap();

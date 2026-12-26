@@ -43,8 +43,8 @@
 use crate::protocol::{contains_ci, skip_leading_comments};
 use crate::tenant_slots::TenantJournalBudget;
 use crate::transaction_journal::{
-    next_auto_commit_tx_id, JournalValue, NewEntry, SourceIdentity, StatementOutcome,
-    TransactionJournal, TransactionJournalEntry, WireProtocol,
+    next_auto_commit_tx_id, GapKind, JournalGap, JournalValue, NewEntry, SourceIdentity,
+    StatementOutcome, TransactionJournal, TransactionJournalEntry, WireProtocol,
 };
 use crate::NodeId;
 use std::borrow::Cow;
@@ -1151,7 +1151,20 @@ impl SessionCapture {
                 continue;
             }
             match Self::resolve(&p, outcome) {
-                Resolved::Unresolved => {}
+                Resolved::Unresolved => {
+                    if p.kind.is_journaled() && outcome.error.is_none() {
+                        const UNKNOWN_OUTCOME_REASON: &str =
+                            "journaled statement outcome could not be observed";
+                        if let Some(o) = self.open.as_ref() {
+                            ops.push(JournalOp::Incomplete {
+                                tx_id: o.tx_id,
+                                reason: UNKNOWN_OUTCOME_REASON.to_string(),
+                            });
+                        } else {
+                            block.mark_incomplete(UNKNOWN_OUTCOME_REASON);
+                        }
+                    }
+                }
                 Resolved::Failed(code, msg) => {
                     if let Some(o) = self.open.as_mut() {
                         o.aborted = true;
@@ -1490,11 +1503,26 @@ impl SessionCapture {
 
     pub fn close(&mut self) -> Vec<JournalOp> {
         self.raw_prepared_published = 0;
+        let had_inflight_write = self.pending.iter().any(|p| p.kind.is_journaled());
         self.pending.clear();
         self.portals.clear();
         let mut ops = std::mem::take(&mut self.deferred);
         if let Some(o) = self.open.take() {
+            if had_inflight_write {
+                ops.push(JournalOp::Incomplete {
+                    tx_id: o.tx_id,
+                    reason: "session closed with in-flight write of unknown outcome".to_string(),
+                });
+            }
             ops.push(JournalOp::Rollback { tx_id: o.tx_id });
+        } else if had_inflight_write {
+            ops.push(JournalOp::AutoCommit {
+                entries: Vec::new(),
+                tag: "UNKNOWN".to_string(),
+                incomplete: Some(
+                    "session closed with in-flight write of unknown outcome".to_string(),
+                ),
+            });
         }
         ops
     }
@@ -1796,11 +1824,26 @@ pub fn apply_ops_with_tenant_budget(
                     applied.statements += 1;
                     tx.add_entry(e.into_journal_entry(seq));
                 }
-                if let Some(r) = incomplete {
-                    tx.mark_incomplete(r);
+                if let Some(r) = &incomplete {
+                    tx.mark_incomplete(r.clone());
                 }
-                if record_commit(journal, tx, &tag, budget) {
+                let is_unknown = tag == "UNKNOWN";
+                let unknown_detail = incomplete.clone();
+                if record_commit(journal, tx, &tag, budget) && !is_unknown {
                     applied.committed += 1;
+                }
+                if is_unknown {
+                    journal.record_gap(JournalGap {
+                        kind: GapKind::UnknownOutcome,
+                        recorded_at: chrono::Utc::now(),
+                        after_commit_seq: journal.commit_seq_high().saturating_sub(1),
+                        segment: None,
+                        offset: None,
+                        lost_bytes: None,
+                        count: 1,
+                        detail: unknown_detail
+                            .unwrap_or_else(|| "unknown write outcome".to_string()),
+                    });
                 }
             }
         }
@@ -2890,6 +2933,7 @@ mod tests {
             database: "db".into(),
             backend: "pg:5432".into(),
             tenant: None,
+            session_settings: Default::default(),
         };
         let mut all = Vec::new();
         all.extend(simple(&mut c, "BEGIN", ok(b'T', &["BEGIN"])));
@@ -2960,6 +3004,7 @@ mod tests {
             database: "d".into(),
             backend: "b".into(),
             tenant: Some("t".into()),
+            session_settings: Default::default(),
         };
         let mut ops = simple(&mut capture, "BEGIN", ok(b'T', &["BEGIN"]));
         ops.extend(simple(
@@ -3198,6 +3243,7 @@ mod tests {
             database: "d".into(),
             backend: "b".into(),
             tenant: Some("t".into()),
+            session_settings: Default::default(),
         };
         let ops = simple(
             &mut capture,
@@ -3236,6 +3282,7 @@ mod tests {
             database: "d".into(),
             backend: "b".into(),
             tenant: Some("t".into()),
+            session_settings: Default::default(),
         };
         let mut explicit_capture = SessionCapture::default();
         let mut explicit_ops = simple(&mut explicit_capture, "BEGIN", ok(b'T', &["BEGIN"]));
@@ -3359,6 +3406,73 @@ mod tests {
             vec![JournalValue::TextRaw(vec![0xff, 0xfe])]
         );
         assert!(bind_params(&[0, 0, 0]).is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_outcome_on_observe_and_close_emits_visible_gap_marker() {
+        let sid = Uuid::new_v4();
+        let node = NodeId::new();
+        let src = SourceIdentity {
+            database: "appdb".into(),
+            ..SourceIdentity::default()
+        };
+
+        // 1. Unresolved extended write outcome inside an explicit transaction marks it incomplete.
+        let mut c = SessionCapture::default();
+        let tx = match &simple(&mut c, "BEGIN", ok(b'T', &["BEGIN"]))[..] {
+            [JournalOp::Begin { tx_id }] => *tx_id,
+            other => panic!("{other:?}"),
+        };
+        c.begin_cycle();
+        c.note_parse("", "INSERT INTO t VALUES (1)", vec![]);
+        c.note_bind(&bind_payload("", "", &[], &[]));
+        assert!(c.note_execute(""));
+        let ops = c.observe(&ResponseOutcome::status_only(b'T'));
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, JournalOp::Incomplete { tx_id, .. } if *tx_id == tx)),
+            "expected Incomplete op on unresolved write, got {ops:?}"
+        );
+
+        // 2. Closing an explicit transaction with an in-flight write emits Incomplete + Rollback.
+        let mut c = SessionCapture::default();
+        let tx = match &simple(&mut c, "BEGIN", ok(b'T', &["BEGIN"]))[..] {
+            [JournalOp::Begin { tx_id }] => *tx_id,
+            other => panic!("{other:?}"),
+        };
+        c.begin_cycle();
+        c.register_simple("UPDATE t SET v = 2");
+        let close_ops = c.close();
+        assert!(matches!(
+            &close_ops[..],
+            [
+                JournalOp::Incomplete { tx_id, .. },
+                JournalOp::Rollback { tx_id: rb_tx }
+            ] if *tx_id == tx && *rb_tx == tx
+        ));
+
+        // 3. Closing outside a transaction with an in-flight write emits UNKNOWN AutoCommit + visible gap.
+        let journal = TransactionJournal::new();
+        let mut c = SessionCapture::default();
+        c.begin_cycle();
+        c.register_simple("DELETE FROM t WHERE id = 1");
+        let close_ops = c.close();
+        assert!(matches!(
+            &close_ops[..],
+            [JournalOp::AutoCommit { tag, incomplete: Some(_), .. }] if tag == "UNKNOWN"
+        ));
+        let mut local = None;
+        let applied = apply_ops(&journal, close_ops, sid, node, &src, &mut local);
+        // UNKNOWN outcome markers are recorded as gaps, not proven commits.
+        assert_eq!(applied.committed, 0);
+        let committed = journal.committed_after(0).await;
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].commit_tag.as_deref(), Some("UNKNOWN"));
+        assert!(committed[0].incomplete_reason.is_some());
+        let gaps = journal.gaps();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].kind, GapKind::UnknownOutcome);
+        assert_eq!(journal.stats().await.gaps_total, 1);
     }
 }
 

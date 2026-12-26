@@ -29,30 +29,164 @@ use crate::gateway_policy::{GatewayPolicy, GatewayTenant, RequestIdentity, Share
 use crate::gateway_pool::{statement_is_session_neutral, SharedBackendPool};
 use crate::{ProxyError, Result};
 
+/// Header carrying the desired read consistency (`strong` / `causal` / `eventual`).
+const READ_CONSISTENCY_HEADER: &str = "x-helios-read-consistency";
+
+/// Parsed value of `X-Helios-Read-Consistency` (or `options.read_consistency`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadConsistency {
+    /// Bypass result caches and serve fresh primary-level state.
+    Strong,
+    /// Preserve read-your-writes / `min_lsn` causality; bypass cache when `min_lsn` is set.
+    Causal,
+    /// Allow cached or replica-fresh reads.
+    Eventual,
+}
+
+impl ReadConsistency {
+    fn parse(raw: &str) -> std::result::Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strong" | "primary" | "leader" => Ok(Self::Strong),
+            "causal" | "ryw" | "session" => Ok(Self::Causal),
+            "eventual" | "replica" | "standby" => Ok(Self::Eventual),
+            other => Err(format!(
+                "invalid X-Helios-Read-Consistency value '{other}' (expected strong, causal, or eventual)"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Strong => "strong",
+            Self::Causal => "causal",
+            Self::Eventual => "eventual",
+        }
+    }
+}
+
+/// Optional per-request gateway overrides parsed from JSON body `options` or top-level keys.
+#[derive(Debug, Default)]
+struct BodyGatewayOptions<'a> {
+    array_mode: Option<bool>,
+    min_lsn: Option<&'a str>,
+    resume_token: Option<&'a str>,
+    tenant: Option<&'a str>,
+    read_consistency: Option<&'a str>,
+}
+
+impl<'a> BodyGatewayOptions<'a> {
+    fn from_request(req: &'a Value) -> Self {
+        let opts = req.get("options").and_then(Value::as_object);
+        let lookup_str = |k: &str| {
+            opts.and_then(|o| o.get(k))
+                .or_else(|| req.get(k))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let lookup_bool = |k1: &str, k2: &str| {
+            opts.and_then(|o| o.get(k1).or_else(|| o.get(k2)))
+                .or_else(|| req.get(k1).or_else(|| req.get(k2)))
+                .and_then(Value::as_bool)
+        };
+        Self {
+            array_mode: lookup_bool("arrayMode", "array_mode"),
+            min_lsn: lookup_str("min_lsn").or_else(|| lookup_str("minLsn")),
+            resume_token: lookup_str("resume_token").or_else(|| lookup_str("resumeToken")),
+            tenant: lookup_str("tenant"),
+            read_consistency: lookup_str("read_consistency")
+                .or_else(|| lookup_str("readConsistency")),
+        }
+    }
+}
+
+/// One statement inside a Neon-compatible batch payload (`{ "queries": [...] }`).
+struct BatchQueryItem {
+    sql: String,
+    params: Vec<ParamValue>,
+}
+
+/// Build the `BEGIN ...` statement for a transactional batch using allowlisted SQL keywords only.
+fn build_batch_begin_sql(
+    isolation: Option<&str>,
+    read_only: bool,
+    deferrable: bool,
+) -> std::result::Result<String, String> {
+    let mut sql = String::from("BEGIN");
+    if let Some(level) = isolation {
+        let clause = match level.trim().to_ascii_lowercase().as_str() {
+            "readuncommitted" | "read uncommitted" | "read_uncommitted" => {
+                " ISOLATION LEVEL READ UNCOMMITTED"
+            }
+            "readcommitted" | "read committed" | "read_committed" => {
+                " ISOLATION LEVEL READ COMMITTED"
+            }
+            "repeatableread" | "repeatable read" | "repeatable_read" => {
+                " ISOLATION LEVEL REPEATABLE READ"
+            }
+            "serializable" => " ISOLATION LEVEL SERIALIZABLE",
+            other => {
+                return Err(format!("invalid Neon-Batch-Isolation-Level '{other}'"));
+            }
+        };
+        sql.push_str(clause);
+    }
+    if read_only {
+        sql.push_str(" READ ONLY");
+    }
+    if deferrable {
+        sql.push_str(" DEFERRABLE");
+    }
+    Ok(sql)
+}
+
 /// Why a `/sql` statement produced no result.
 struct SqlError {
     /// 413 for a result past a result cap, 400 for any other failure.
     status: u16,
     message: String,
+    severity: &'static str,
+    sqlstate: Option<String>,
+    detail: Option<String>,
+    hint: Option<String>,
     /// What failed, for the trace span: `message` can quote the statement.
     #[cfg(feature = "observability")]
     kind: &'static str,
-    #[cfg(feature = "observability")]
-    sqlstate: Option<String>,
 }
 
 impl SqlError {
     fn new(status: u16, message: String, kind: &'static str, sqlstate: Option<String>) -> Self {
         #[cfg(not(feature = "observability"))]
-        let _ = (kind, sqlstate);
+        let _ = kind;
         Self {
             status,
             message,
+            severity: "ERROR",
+            sqlstate,
+            detail: None,
+            hint: None,
             #[cfg(feature = "observability")]
             kind,
-            #[cfg(feature = "observability")]
-            sqlstate,
         }
+    }
+
+    /// Encode error using both legacy `error` and Neon/PG-compatible fields
+    /// (`message`, `severity`, `code`, and optional `detail` / `hint`).
+    fn to_neon_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("error".into(), Value::String(self.message.clone()));
+        obj.insert("message".into(), Value::String(self.message.clone()));
+        obj.insert("severity".into(), Value::String(self.severity.to_string()));
+        if let Some(code) = &self.sqlstate {
+            obj.insert("code".into(), Value::String(code.clone()));
+        }
+        if let Some(detail) = &self.detail {
+            obj.insert("detail".into(), Value::String(detail.clone()));
+        }
+        if let Some(hint) = &self.hint {
+            obj.insert("hint".into(), Value::String(hint.clone()));
+        }
+        Value::Object(obj)
     }
 }
 
@@ -193,6 +327,7 @@ struct HttpSqlRequest<'a> {
     params: &'a [ParamValue],
     array_mode: bool,
     min_lsn: Option<u64>,
+    read_consistency: Option<ReadConsistency>,
     #[cfg(feature = "oads")]
     oads_ctx: Option<&'a crate::oads::OadsRequestContext>,
     #[cfg(feature = "oads")]
@@ -405,16 +540,22 @@ impl HttpGateway {
                 policy.record_auth_outcome("", Some(peer.ip()), false);
                 return Self::respond(&mut writer, 401, &json!({"error":"unauthorized"})).await;
             }
-            // H-06: the tenant this request acts for, when `tenant_header` is set.
-            let tenant = match policy.request_tenant(|name| head.header(name)) {
-                Ok(t) => t,
-                Err(denied) => {
-                    return Self::respond(
-                        &mut writer,
-                        denied.http_status(),
-                        &json!({"error": denied.to_string()}),
-                    )
-                    .await
+            // H-06: defer tenant resolution on `POST /sql` until JSON body `options.tenant`
+            // is parsed so headerless body-specified tenants are still validated through
+            // `policy.request_tenant` (while refusing header/body mismatches).
+            let tenant = if method == "POST" && path == "/sql" {
+                None
+            } else {
+                match policy.request_tenant(|name| head.header(name)) {
+                    Ok(t) => t,
+                    Err(denied) => {
+                        return Self::respond(
+                            &mut writer,
+                            denied.http_status(),
+                            &json!({"error": denied.to_string()}),
+                        )
+                        .await
+                    }
                 }
             };
             (cfg.backend_user.clone(), None, tenant)
@@ -436,11 +577,20 @@ impl HttpGateway {
             )
             .await;
         }
-        let min_lsn = match policy.request_min_lsn(|name| head.header(name)) {
+        let mut min_lsn = match policy.request_min_lsn(|name| head.header(name)) {
             Ok(v) => v,
             Err(err) => {
                 return Self::respond(&mut writer, 400, &json!({"error": err.to_string()})).await
             }
+        };
+        let header_consistency = match head.header(READ_CONSISTENCY_HEADER) {
+            Some(raw) => match ReadConsistency::parse(raw) {
+                Ok(c) => Some(c),
+                Err(msg) => {
+                    return Self::respond(&mut writer, 400, &json!({"error": msg})).await;
+                }
+            },
+            None => None,
         };
         #[cfg(feature = "oads")]
         if path != "/sql" {
@@ -537,6 +687,250 @@ impl HttpGateway {
                 .await
             }
         };
+        let body_opts = BodyGatewayOptions::from_request(&req);
+        let array_mode = array_mode || body_opts.array_mode.unwrap_or(false);
+        let read_consistency = match body_opts.read_consistency {
+            Some(raw) => match ReadConsistency::parse(raw) {
+                Ok(body_c) => match header_consistency {
+                    Some(hdr_c) if hdr_c != body_c => {
+                        return Self::respond(
+                            &mut writer,
+                            400,
+                            &json!({"error": "conflicting read_consistency between header and request body"}),
+                        )
+                        .await;
+                    }
+                    _ => Some(body_c),
+                },
+                Err(msg) => return Self::respond(&mut writer, 400, &json!({"error": msg})).await,
+            },
+            None => header_consistency,
+        };
+        if body_opts.min_lsn.is_some() || body_opts.resume_token.is_some() {
+            match policy.request_min_lsn(|name| match name {
+                crate::gateway_policy::MIN_LSN_HEADER => body_opts.min_lsn,
+                crate::gateway_policy::RESUME_TOKEN_HEADER => body_opts.resume_token,
+                _ => None,
+            }) {
+                Ok(Some(lsn)) => {
+                    min_lsn = Some(min_lsn.map_or(lsn, |cur| cur.max(lsn)));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return Self::respond(&mut writer, 400, &json!({"error": err.to_string()}))
+                        .await;
+                }
+            }
+        }
+        // Resolve and validate tenant from header (preferred) or body `options.tenant`.
+        let tenant = if cfg.use_proxy_auth {
+            match (tenant, body_opts.tenant) {
+                (Some(hdr_t), Some(body_t)) if hdr_t.0 != body_t => {
+                    return Self::respond(
+                        &mut writer,
+                        403,
+                        &json!({"error": "tenant mismatch between header and request body"}),
+                    )
+                    .await;
+                }
+                (hdr_t, _) => hdr_t,
+            }
+        } else {
+            let mut saw_hdr: Option<&str> = None;
+            let resolved = policy.request_tenant(|name| {
+                let h = head.header(name);
+                saw_hdr = h;
+                h.or(body_opts.tenant)
+            });
+            if let (Some(h), Some(b)) = (saw_hdr, body_opts.tenant) {
+                if h != b {
+                    return Self::respond(
+                        &mut writer,
+                        403,
+                        &json!({"error": "tenant mismatch between header and request body"}),
+                    )
+                    .await;
+                }
+            }
+            match resolved {
+                Ok(t) => t,
+                Err(denied) => {
+                    return Self::respond(
+                        &mut writer,
+                        denied.http_status(),
+                        &json!({"error": denied.to_string()}),
+                    )
+                    .await;
+                }
+            }
+        };
+
+        // Neon-compatible transactional batch payload: `{ "queries": [{ "query": "...", "params": [...] }, ...] }`.
+        if let Some(queries_val) = req.get("queries") {
+            let Some(arr) = queries_val.as_array() else {
+                return Self::respond(
+                    &mut writer,
+                    400,
+                    &json!({"error": "'queries' must be an array"}),
+                )
+                .await;
+            };
+            if arr.is_empty() {
+                return Self::respond(
+                    &mut writer,
+                    400,
+                    &json!({"error": "'queries' must not be empty"}),
+                )
+                .await;
+            }
+            let mut items = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let q = item
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if q.is_empty() {
+                    return Self::respond(
+                        &mut writer,
+                        400,
+                        &json!({"error": format!("queries[{idx}] missing 'query'")}),
+                    )
+                    .await;
+                }
+                items.push(BatchQueryItem {
+                    sql: q.to_string(),
+                    params: parse_params(item.get("params")),
+                });
+            }
+            let read_only = head
+                .header("neon-batch-read-only")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let deferrable = head
+                .header("neon-batch-deferrable")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let begin_sql = match build_batch_begin_sql(
+                head.header("neon-batch-isolation-level"),
+                read_only,
+                deferrable,
+            ) {
+                Ok(s) => s,
+                Err(msg) => {
+                    return Self::respond(&mut writer, 400, &json!({"error": msg})).await;
+                }
+            };
+            let _permit = match admission.try_acquire() {
+                Ok(p) => p,
+                Err(_) => return Self::respond_busy(&mut writer).await,
+            };
+            if let Err(denied) = policy
+                .await_switchover(
+                    &items[0].sql,
+                    !read_only,
+                    Duration::from_millis(cfg.query_timeout_ms),
+                )
+                .await
+            {
+                let retry_after = format!(
+                    "Retry-After: {}\r\n",
+                    crate::http_util::GATEWAY_BUSY_RETRY_AFTER_SECS
+                );
+                return Self::respond_with_extra_headers(
+                    &mut writer,
+                    denied.http_status(),
+                    &json!({"error": denied.to_string()}),
+                    &retry_after,
+                )
+                .await;
+            }
+            let node = format!("{}:{}", cfg.backend_host, cfg.backend_port);
+            let who = RequestIdentity {
+                peer: Some(peer.ip()),
+                user: &effective_user,
+                database: cfg.backend_database.as_deref(),
+                tenant: tenant.as_ref(),
+                sql: Some(&items[0].sql),
+            };
+            let _rate_guard = match policy.admit_request_guarded(who).await {
+                Ok(guard) => guard,
+                Err(denied) => {
+                    return Self::respond(
+                        &mut writer,
+                        denied.http_status(),
+                        &json!({"error": denied.to_string()}),
+                    )
+                    .await;
+                }
+            };
+            let _node_admission = match policy.check_node(&node) {
+                Ok(a) => a,
+                Err(denied) => {
+                    return Self::respond(
+                        &mut writer,
+                        denied.http_status(),
+                        &json!({"error": denied.to_string()}),
+                    )
+                    .await;
+                }
+            };
+            let _query_permit = match policy.admit_tenant_query(tenant.as_ref()).await {
+                Ok(p) => p,
+                Err(denied) => {
+                    return Self::respond(
+                        &mut writer,
+                        denied.http_status(),
+                        &json!({"error": denied.to_string()}),
+                    )
+                    .await;
+                }
+            };
+            let mut extra = String::new();
+            if let Some(rc) = read_consistency {
+                extra.push_str(&format!("X-Helios-Read-Consistency: {}\r\n", rc.as_str()));
+            }
+            match Self::run_batch(
+                &cfg,
+                &pool,
+                &policy,
+                &begin_sql,
+                &items,
+                backend_auth.as_ref(),
+                tenant.as_ref(),
+                array_mode,
+            )
+            .await
+            {
+                Ok(results) => {
+                    extra.push_str(&policy.commit_lsn_extra_header());
+                    return Self::respond_with_extra_headers(
+                        &mut writer,
+                        200,
+                        &json!({ "results": results }),
+                        &extra,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    #[cfg(feature = "observability")]
+                    if let Some(span) = &mut writer.span {
+                        span.fail(match &e.sqlstate {
+                            Some(code) => format!("{} {code}", e.kind),
+                            None => e.kind.to_string(),
+                        });
+                    }
+                    return Self::respond_with_extra_headers(
+                        &mut writer,
+                        e.status,
+                        &e.to_neon_json(),
+                        &extra,
+                    )
+                    .await;
+                }
+            }
+        }
+
         let sql = req
             .get("query")
             .and_then(|q| q.as_str())
@@ -766,6 +1160,7 @@ impl HttpGateway {
                 params: &params,
                 array_mode,
                 min_lsn,
+                read_consistency,
                 #[cfg(feature = "oads")]
                 oads_ctx: oads_ctx.as_ref(),
                 #[cfg(feature = "oads")]
@@ -818,6 +1213,9 @@ impl HttpGateway {
         let mut extra = outcome
             .map(|o| format!("X-Helios-Cache: {}\r\n", o.as_str()))
             .unwrap_or_default();
+        if let Some(rc) = read_consistency {
+            extra.push_str(&format!("X-Helios-Read-Consistency: {}\r\n", rc.as_str()));
+        }
         #[cfg(feature = "oads")]
         extra.push_str(&oads_extra_headers);
         match result {
@@ -826,10 +1224,148 @@ impl HttpGateway {
                 Self::respond_with_extra_headers(&mut writer, 200, &body, &extra).await
             }
             Err(e) => {
-                let body = json!({ "error": e.message });
+                let body = e.to_neon_json();
                 Self::respond_with_extra_headers(&mut writer, e.status, &body, &extra).await
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_batch(
+        cfg: &HttpGatewayConfig,
+        pool: &SharedBackendPool,
+        policy: &GatewayPolicy,
+        begin_sql: &str,
+        items: &[BatchQueryItem],
+        backend_auth: Option<&(String, String)>,
+        tenant: Option<&GatewayTenant>,
+        array_mode: bool,
+    ) -> std::result::Result<Vec<Value>, Box<SqlError>> {
+        let node = format!("{}:{}", cfg.backend_host, cfg.backend_port);
+        let (buser, bpassword) = match backend_auth {
+            Some((role, pwd)) => (role.clone(), Some(pwd.clone())),
+            None => (cfg.backend_user.clone(), cfg.backend_password.clone()),
+        };
+        let (tls_mode, tls_config) = policy.backend_tls();
+        let bcfg = BackendConfig {
+            host: cfg.backend_host.clone(),
+            port: cfg.backend_port,
+            user: buser,
+            password: bpassword,
+            database: cfg.backend_database.clone(),
+            application_name: Some("heliosproxy-http".to_string()),
+            tls_mode,
+            connect_timeout: Duration::from_secs(5),
+            query_timeout: Duration::from_millis(cfg.query_timeout_ms),
+            tls_config,
+        };
+        let mut client = pool.acquire(&bcfg).await.map_err(|e| {
+            policy.record(&node, false, &e.to_string());
+            Box::new(SqlError::new(
+                400,
+                format!("backend connect: {}", e),
+                "backend connect failed",
+                None,
+            ))
+        })?;
+        if let Err(e) = client.simple_query_bounded(begin_sql, 0, 0).await {
+            let sqlstate = client.last_error_sqlstate().map(str::to_string);
+            pool.discard(client);
+            return Err(Box::new(SqlError::new(
+                400,
+                e.to_string(),
+                "backend error",
+                sqlstate,
+            )));
+        }
+        let mut results = Vec::with_capacity(items.len());
+        let mut clean = true;
+        for item in items {
+            let rewritten = policy.rewrite(&item.sql);
+            let filtered = match policy.tenant_sql(&rewritten, tenant) {
+                Ok(f) => f,
+                Err(denied) => {
+                    let _ = client.simple_query_bounded("ROLLBACK", 0, 0).await;
+                    pool.discard(client);
+                    return Err(Box::new(SqlError::new(
+                        400,
+                        denied.to_string(),
+                        "statement refused",
+                        None,
+                    )));
+                }
+            };
+            let sql = filtered.as_ref();
+            let res = if item.params.is_empty() {
+                client
+                    .simple_query_bounded(sql, cfg.max_result_rows, cfg.max_result_bytes)
+                    .await
+            } else {
+                let bound = params_to_bound(&item.params);
+                let refs: Vec<Option<&str>> = bound.iter().map(|v| v.as_deref()).collect();
+                client
+                    .query_bound_bounded(sql, &refs, cfg.max_result_rows, cfg.max_result_bytes)
+                    .await
+            };
+            policy
+                .note_statement(sql, crate::gateway_policy::GatewayKind::Http)
+                .await;
+            match res {
+                Ok(bounded) => {
+                    if bounded.truncation.is_truncated() {
+                        crate::gateway_policy::note_result_refused(
+                            crate::gateway_policy::ResultGateway::Http,
+                        );
+                        let _ = client.simple_query_bounded("ROLLBACK", 0, 0).await;
+                        pool.release(&bcfg, client);
+                        let message = crate::gateway_policy::result_cap_message(
+                            "http_gateway",
+                            bounded.truncation,
+                            cfg.max_result_rows,
+                            cfg.max_result_bytes,
+                        );
+                        return Err(Box::new(SqlError::new(
+                            413,
+                            message,
+                            "result too large",
+                            None,
+                        )));
+                    }
+                    if !statement_is_session_neutral(sql) {
+                        clean = false;
+                    }
+                    results.push(neon_result(&bounded.result, array_mode));
+                }
+                Err(e) => {
+                    let sqlstate = client.last_error_sqlstate().map(str::to_string);
+                    let _ = client.simple_query_bounded("ROLLBACK", 0, 0).await;
+                    pool.discard(client);
+                    return Err(Box::new(SqlError::new(
+                        400,
+                        e.to_string(),
+                        "backend error",
+                        sqlstate,
+                    )));
+                }
+            }
+        }
+        if let Err(e) = client.simple_query_bounded("COMMIT", 0, 0).await {
+            let sqlstate = client.last_error_sqlstate().map(str::to_string);
+            pool.discard(client);
+            return Err(Box::new(SqlError::new(
+                400,
+                e.to_string(),
+                "backend error",
+                sqlstate,
+            )));
+        }
+        policy.record(&node, true, "");
+        if clean {
+            pool.release(&bcfg, client);
+        } else {
+            pool.discard(client);
+        }
+        Ok(results)
     }
 
     async fn run_sql(
@@ -851,11 +1387,16 @@ impl HttpGateway {
             params,
             array_mode,
             min_lsn,
+            read_consistency,
             #[cfg(feature = "oads")]
             oads_ctx,
             #[cfg(feature = "oads")]
             oads_tables,
         } = request;
+        let bypass_cache_for_consistency =
+            min_lsn.is_some() || read_consistency == Some(ReadConsistency::Strong);
+        #[cfg(not(feature = "query-cache"))]
+        let _ = bypass_cache_for_consistency;
         let rewritten = policy.rewrite(sql);
         let filtered = match policy.tenant_sql(&rewritten, tenant) {
             Ok(f) => f,
@@ -887,7 +1428,7 @@ impl HttpGateway {
                 .unwrap_or(cfg.backend_user.as_str());
             match _sql_cache.for_role(cfg, backend_role) {
                 None => (None, None, None),
-                Some(gw_cache) if min_lsn.is_some() => {
+                Some(gw_cache) if bypass_cache_for_consistency => {
                     crate::gateway_cache::record(
                         crate::gateway_policy::GatewayKind::Http,
                         crate::gateway_cache::CacheOutcome::Bypass,
@@ -990,13 +1531,17 @@ impl HttpGateway {
         let started = policy.has_analytics().then(std::time::Instant::now);
         // Bounded reads: a result past `max_result_rows` / `max_result_bytes`
         // is drained (the connection stays in sync) and then refused.
+        // Parameterized queries use PostgreSQL extended protocol (`Parse`/`Bind`)
+        // via `query_bound_bounded` so parameter values are never spliced into SQL.
         let res = if params.is_empty() {
             client
                 .simple_query_bounded(sql, cfg.max_result_rows, cfg.max_result_bytes)
                 .await
         } else {
+            let bound = params_to_bound(params);
+            let refs: Vec<Option<&str>> = bound.iter().map(|v| v.as_deref()).collect();
             client
-                .query_with_params_bounded(sql, params, cfg.max_result_rows, cfg.max_result_bytes)
+                .query_bound_bounded(sql, &refs, cfg.max_result_rows, cfg.max_result_bytes)
                 .await
         };
         // C-02: a write retires the cached reads of its tables, whatever the
@@ -1207,6 +1752,29 @@ impl HttpGateway {
         );
         crate::http_util::write_response_bounded(writer, head.as_bytes(), &payload, "write").await
     }
+}
+
+/// Convert typed `ParamValue` entries to extended-protocol text bind values
+/// (`None` = SQL NULL) without any SQL literal quoting or interpolation.
+fn params_to_bound(params: &[ParamValue]) -> Vec<Option<String>> {
+    params
+        .iter()
+        .map(|p| match p {
+            ParamValue::Null => None,
+            ParamValue::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+            ParamValue::Int(i) => Some(i.to_string()),
+            ParamValue::Float(f) => {
+                if f.is_nan() {
+                    Some("NaN".to_string())
+                } else if f.is_infinite() {
+                    Some(if *f > 0.0 { "Infinity" } else { "-Infinity" }.to_string())
+                } else {
+                    Some(format!("{f:?}"))
+                }
+            }
+            ParamValue::Text(s) | ParamValue::Lsn(s) => Some(s.clone()),
+        })
+        .collect()
 }
 
 /// Map a JSON `params` array to text-format ParamValues.
@@ -2116,5 +2684,243 @@ mod tests {
             assert!(!response.contains("traceparent: "), "{response}");
             assert!(traces.spans().is_empty());
         }
+    }
+
+    #[test]
+    fn neon_error_json_includes_sqlstate_and_severity_fields() {
+        let mut err = SqlError::new(
+            400,
+            "relation \"orders\" does not exist".into(),
+            "backend error",
+            Some("42P01".into()),
+        );
+        err.detail = Some("missing table".into());
+        err.hint = Some("run migrations".into());
+        let v = err.to_neon_json();
+        assert_eq!(v["error"], "relation \"orders\" does not exist");
+        assert_eq!(v["message"], "relation \"orders\" does not exist");
+        assert_eq!(v["severity"], "ERROR");
+        assert_eq!(v["code"], "42P01");
+        assert_eq!(v["detail"], "missing table");
+        assert_eq!(v["hint"], "run migrations");
+    }
+
+    #[test]
+    fn read_consistency_and_batch_begin_sql_validate_allowlisted_values() {
+        assert_eq!(
+            ReadConsistency::parse("strong").unwrap(),
+            ReadConsistency::Strong
+        );
+        assert_eq!(
+            ReadConsistency::parse("PRIMARY").unwrap(),
+            ReadConsistency::Strong
+        );
+        assert_eq!(
+            ReadConsistency::parse("causal").unwrap(),
+            ReadConsistency::Causal
+        );
+        assert_eq!(
+            ReadConsistency::parse("replica").unwrap(),
+            ReadConsistency::Eventual
+        );
+        assert!(ReadConsistency::parse("linearizable").is_err());
+
+        assert_eq!(build_batch_begin_sql(None, false, false).unwrap(), "BEGIN");
+        assert_eq!(
+            build_batch_begin_sql(Some("Serializable"), true, true).unwrap(),
+            "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE"
+        );
+        assert!(build_batch_begin_sql(Some("SERIALIZABLE; DROP TABLE t"), false, false).is_err());
+    }
+
+    #[test]
+    fn body_options_extract_min_lsn_tenant_resume_token_and_array_mode() {
+        let req = json!({
+            "query": "SELECT 1",
+            "options": {
+                "arrayMode": true,
+                "min_lsn": "0/16B3758",
+                "resume_token": "tok-123",
+                "tenant": "acme",
+                "read_consistency": "strong"
+            }
+        });
+        let opts = BodyGatewayOptions::from_request(&req);
+        assert_eq!(opts.array_mode, Some(true));
+        assert_eq!(opts.min_lsn, Some("0/16B3758"));
+        assert_eq!(opts.resume_token, Some("tok-123"));
+        assert_eq!(opts.tenant, Some("acme"));
+        assert_eq!(opts.read_consistency, Some("strong"));
+    }
+
+    #[test]
+    fn params_to_bound_preserves_hostile_strings_without_sql_quoting() {
+        let hostile = "'; DROP TABLE users; \\' --";
+        let bound = params_to_bound(&[
+            ParamValue::Null,
+            ParamValue::Bool(true),
+            ParamValue::Int(-42),
+            ParamValue::Float(2.5),
+            ParamValue::Text(hostile.into()),
+            ParamValue::Lsn("0/10".into()),
+        ]);
+        assert_eq!(
+            bound,
+            vec![
+                None,
+                Some("true".into()),
+                Some("-42".into()),
+                Some("2.5".into()),
+                Some(hostile.into()),
+                Some("0/10".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_echoes_read_consistency_and_runs_extended_bound_params() {
+        use tokio::io::AsyncWriteExt;
+
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let saw_extended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_extended);
+        tokio::spawn(async move {
+            let (mut sock, _) = backend.accept().await.unwrap();
+            let len = sock.read_u32().await.unwrap() as usize;
+            sock.read_exact(&mut vec![0u8; len - 4]).await.unwrap();
+            sock.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            let mut got_parse = false;
+            while let Ok(tag) = sock.read_u8().await {
+                let len = sock.read_u32().await.unwrap() as usize;
+                let mut body = vec![0u8; len - 4];
+                sock.read_exact(&mut body).await.unwrap();
+                match tag {
+                    b'P' => {
+                        got_parse = true;
+                        saw_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    b'S' if got_parse => {
+                        // ParseComplete, BindComplete, NoData, CommandComplete, ReadyForQuery
+                        let mut reply = Vec::new();
+                        reply.extend_from_slice(b"1\0\0\0\x04");
+                        reply.extend_from_slice(b"2\0\0\0\x04");
+                        reply.extend_from_slice(b"n\0\0\0\x04");
+                        let tag_bytes = b"SELECT 0\0";
+                        reply.push(b'C');
+                        reply.extend_from_slice(&((tag_bytes.len() + 4) as u32).to_be_bytes());
+                        reply.extend_from_slice(tag_bytes);
+                        reply.extend_from_slice(b"Z\0\0\0\x05I");
+                        sock.write_all(&reply).await.unwrap();
+                        break;
+                    }
+                    b'X' => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let cfg = HttpGatewayConfig {
+            backend_port: port,
+            ..HttpGatewayConfig::default()
+        };
+        let pool: SharedBackendPool = Arc::new(crate::gateway_pool::BackendClientPool::new(0));
+        let body = r#"{"query":"SELECT $1","params":["'; DROP TABLE users; --"],"options":{"read_consistency":"strong"}}"#;
+        let req = format!(
+            "POST /sql HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = exchange(cfg, pool, Arc::default(), &req).await;
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+        assert!(
+            resp.contains("X-Helios-Read-Consistency: strong\r\n"),
+            "{resp}"
+        );
+        assert!(
+            saw_extended.load(std::sync::atomic::Ordering::SeqCst),
+            "parameterized query must use extended protocol Parse/Bind, not SQL interpolation"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_batch_executes_in_transaction_and_reports_sqlstate() {
+        let fake = crate::gateway_fake_pg::spawn(1, 4).await;
+        let cfg = HttpGatewayConfig {
+            backend_port: fake.port,
+            ..HttpGatewayConfig::default()
+        };
+        let pool: SharedBackendPool = Arc::new(crate::gateway_pool::BackendClientPool::new(2));
+        let body = r#"{"queries":[{"query":"SELECT 1"},{"query":"SELECT 2"}]}"#;
+        let req = format!(
+            "POST /sql HTTP/1.1\r\nNeon-Batch-Read-Only: true\r\nNeon-Batch-Isolation-Level: Serializable\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = exchange(cfg.clone(), pool.clone(), Arc::default(), &req).await;
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+        assert!(resp.contains("\"results\":["), "{resp}");
+
+        // Invalid isolation level rejected with 400 before contacting backend.
+        let bad_req = format!(
+            "POST /sql HTTP/1.1\r\nNeon-Batch-Isolation-Level: bogus\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let bad = exchange(cfg, pool, Arc::default(), &bad_req).await;
+        assert!(bad.starts_with("HTTP/1.1 400 "), "{bad}");
+    }
+
+    #[tokio::test]
+    async fn handle_rejects_invalid_read_consistency_and_returns_sqlstate_code() {
+        let fake = crate::gateway_fake_pg::spawn(1, 4).await;
+        let cfg = HttpGatewayConfig {
+            backend_port: fake.port,
+            ..HttpGatewayConfig::default()
+        };
+        let pool: SharedBackendPool = Arc::new(crate::gateway_pool::BackendClientPool::new(0));
+        let bad = exchange(
+            cfg,
+            pool,
+            Arc::default(),
+            &post_sql("X-Helios-Read-Consistency: bogus\r\n", "SELECT 1"),
+        )
+        .await;
+        assert!(bad.starts_with("HTTP/1.1 400 "), "{bad}");
+
+        // Backend ErrorResponse includes Neon `code` (SQLSTATE) and `message`.
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = backend.accept().await.unwrap();
+            let len = sock.read_u32().await.unwrap() as usize;
+            sock.read_exact(&mut vec![0u8; len - 4]).await.unwrap();
+            sock.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            assert_eq!(sock.read_u8().await.unwrap(), b'Q');
+            let len = sock.read_u32().await.unwrap() as usize;
+            sock.read_exact(&mut vec![0u8; len - 4]).await.unwrap();
+            let fields = b"SERROR\0C42P01\0Mmissing relation\0\0";
+            let mut reply = vec![b'E', 0, 0, 0, fields.len() as u8 + 4];
+            reply.extend_from_slice(fields);
+            reply.extend_from_slice(b"Z\0\0\0\x05I");
+            sock.write_all(&reply).await.unwrap();
+        });
+        let err_cfg = HttpGatewayConfig {
+            backend_port: port,
+            ..HttpGatewayConfig::default()
+        };
+        let err_pool: SharedBackendPool = Arc::new(crate::gateway_pool::BackendClientPool::new(0));
+        let resp = exchange(
+            err_cfg,
+            err_pool,
+            Arc::default(),
+            &post_sql("", "SELECT * FROM nope"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+        assert!(resp.contains("\"code\":\"42P01\""), "{resp}");
+        assert!(resp.contains("\"severity\":\"ERROR\""), "{resp}");
+        assert!(resp.contains("\"message\":"), "{resp}");
     }
 }

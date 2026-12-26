@@ -545,7 +545,43 @@ impl ProxyServer {
     ///
     /// Still faults (return `true`): a backend read/write *error* (reset, EOF,
     /// broken pipe), and any connect-time failure.
-    pub(super) fn is_backend_fault(err: &str) -> bool {
+    /// Classify a [`ProxyError`] into a typed [`crate::FailureClass`] without
+    /// scanning error strings for typed variants (`Classified`, `Auth`,
+    /// `Timeout`, `PoolExhausted`, `Io`, `Connection`).
+    ///
+    /// Note: unowned callers (`frames.rs`, `batch_insert.rs`, `cache_scope.rs`,
+    /// `fastpath.rs`) still emit raw `ProxyError::Network("Backend ... timeout")`
+    /// strings, so `ProxyError::Network` falls through to
+    /// [`Self::legacy_classify_message`] to avoid false demotions until those
+    /// modules adopt `ProxyError::timeout_wait` / `ProxyError::client_error`.
+    pub(super) fn classify_proxy_error(err: &ProxyError) -> crate::FailureClass {
+        use crate::FailureClass;
+        match err {
+            ProxyError::Classified { class, .. } => *class,
+            ProxyError::Auth(_) => FailureClass::LoginRefused,
+            ProxyError::Timeout(_) => FailureClass::TimeoutOrWait,
+            ProxyError::PoolExhausted(msg) => {
+                if msg.contains(super::auth::FULL_SERVER_MARKER) {
+                    FailureClass::ServerFull
+                } else {
+                    FailureClass::ProxyCapRefused
+                }
+            }
+            ProxyError::Io(_) | ProxyError::Connection(_) => FailureClass::NodeFault,
+            ProxyError::Network(msg) => Self::legacy_classify_message(msg),
+            ProxyError::Protocol(msg) if msg.contains(super::tr::REPLAY_REFUSED_MARKER) => {
+                FailureClass::ReplayStatementRefused
+            }
+            _ => FailureClass::NodeFault,
+        }
+    }
+
+    /// Legacy string-based classifier retained solely for unowned callers
+    /// that still pass `&str` into `is_backend_fault` / `note_backend_failure`
+    /// / `record_backend_failure`, and for raw `ProxyError::Network` messages
+    /// emitted outside the core server modules.
+    fn legacy_classify_message(err: &str) -> crate::FailureClass {
+        use crate::FailureClass;
         const WAITS: [&str; 6] = [
             "Backend read timeout",
             "Backend write timeout",
@@ -554,23 +590,39 @@ impl ProxyServer {
             "replay write timeout",
             "recovery deadline exceeded",
         ];
-        !err.contains("Client")
-            && !WAITS.iter().any(|wait| err.contains(wait))
-            // H-05: this proxy's own per-node cap refused a connection; the
-            // node itself is fine.
-            && !err.contains(crate::node_slots::REFUSAL_MARKER)
-            // The backend answered this one login with a refusal: the node
-            // itself is fine, and other users still log in.
-            && !super::auth::login_was_answered(err)
-            && !err.contains(super::auth::FULL_SERVER_MARKER)
-            && !err.contains(super::tr::REPLAY_REFUSED_MARKER)
+        if err.contains("Client") {
+            FailureClass::ClientError
+        } else if WAITS.iter().any(|wait| err.contains(wait)) {
+            FailureClass::TimeoutOrWait
+        } else if err.contains(crate::node_slots::REFUSAL_MARKER) {
+            FailureClass::ProxyCapRefused
+        } else if super::auth::login_was_answered(err) {
+            FailureClass::LoginRefused
+        } else if err.contains(super::auth::FULL_SERVER_MARKER) {
+            FailureClass::ServerFull
+        } else if err.contains(super::tr::REPLAY_REFUSED_MARKER) {
+            FailureClass::ReplayStatementRefused
+        } else {
+            FailureClass::NodeFault
+        }
     }
 
-    /// Errors that do not demote a backend are filtered via `is_backend_fault`:
-    /// a client disconnecting mid-query, or one merely-slow query, must never
-    /// take a healthy backend out of rotation for every session.
-    pub(super) fn note_backend_failure(state: &Arc<ServerState>, addr: &str, err: &str) {
-        if !Self::is_backend_fault(err) {
+    #[cfg(test)]
+    pub(super) fn is_backend_fault(err: &str) -> bool {
+        Self::legacy_classify_message(err).is_node_fault()
+    }
+
+    /// Demote `addr` in-band only when `class` is [`crate::FailureClass::NodeFault`].
+    /// Client errors, slow-query/wait timeouts, proxy caps, refused logins,
+    /// full-server refusals, rejected replay statements, and session-config
+    /// refusals never mark a healthy node unhealthy.
+    pub(super) fn note_backend_failure_class(
+        state: &Arc<ServerState>,
+        addr: &str,
+        class: crate::FailureClass,
+        detail: &str,
+    ) {
+        if !class.is_node_fault() {
             return;
         }
         // Serialize the read-modify-write of the shared health snapshot. ArcSwap
@@ -590,10 +642,11 @@ impl ProxyServer {
             if let Some(nh) = next.get_mut(addr) {
                 nh.healthy = false;
                 nh.failure_count = nh.failure_count.saturating_add(1);
-                nh.last_error = Some(format!("in-band failure: {}", err));
+                nh.last_error = Some(format!("in-band failure: {}", detail));
                 tracing::warn!(
                     node = %addr,
-                    error = %err,
+                    class = class.label(),
+                    error = %detail,
                     "in-band failure — node marked unhealthy for fast failover"
                 );
             }
@@ -602,17 +655,35 @@ impl ProxyServer {
         }
     }
 
-    /// Record a backend forward failure: demote the node's health in-band AND
-    /// (when the feature is on) trip its circuit breaker — the single place the
-    /// data path reports "this backend just failed". Both signals consult the
-    /// same `is_backend_fault` classifier, so they can never drift apart: a
-    /// client-side error or a slow-query read timeout penalizes neither.
-    pub(super) fn record_backend_failure(state: &Arc<ServerState>, node: &str, err: &str) {
-        Self::note_backend_failure(state, node, err);
+    /// Errors that do not demote a backend are filtered via `legacy_classify_message`:
+    /// a client disconnecting mid-query, or one merely-slow query, must never
+    /// take a healthy backend out of rotation for every session.
+    #[cfg(test)]
+    pub(super) fn note_backend_failure(state: &Arc<ServerState>, addr: &str, err: &str) {
+        Self::note_backend_failure_class(state, addr, Self::legacy_classify_message(err), err);
+    }
+
+    /// Record a typed backend forward failure: demote the node's health in-band
+    /// AND (when the feature is on) trip its circuit breaker — both keyed off
+    /// the same [`crate::FailureClass`] so they can never drift apart.
+    pub(super) fn record_backend_failure_class(
+        state: &Arc<ServerState>,
+        node: &str,
+        class: crate::FailureClass,
+        detail: &str,
+    ) {
+        Self::note_backend_failure_class(state, node, class, detail);
         #[cfg(feature = "circuit-breaker")]
-        if Self::is_backend_fault(err) {
-            Self::circuit_record(state, node, false, err);
+        if class.is_node_fault() {
+            Self::circuit_record(state, node, false, detail);
         }
+    }
+
+    /// Record a backend forward failure from a raw string (compat wrapper for
+    /// unowned callers).
+    pub(super) fn record_backend_failure(state: &Arc<ServerState>, node: &str, err: &str) {
+        let class = Self::legacy_classify_message(err);
+        Self::record_backend_failure_class(state, node, class, err);
     }
 
     /// True when `node`'s circuit would turn a request away now, so reads

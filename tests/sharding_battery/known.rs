@@ -213,14 +213,14 @@ impl Known {
 
 pub static KNOWN: &[Known] = &[
     // ---- Where a statement runs ----
-    known("or-condition", Fails(Kind::Rows), |d| {
+    known("or-condition", Fixed, |d| {
         vec![check_that(format!(
             "SELECT id FROM items WHERE id = {} OR amt > 0 ORDER BY id",
             d.a
         ))]
     })
     .documented(),
-    known("not-condition", Fails(Kind::Tag), |d| {
+    known("not-condition", Expect::Refused, |d| {
         vec![check_that(format!(
             "DELETE FROM items WHERE NOT (id = {})",
             d.a
@@ -228,7 +228,7 @@ pub static KNOWN: &[Known] = &[
     })
     .documented(),
     // `k.id = g` is taken for a condition on `items.id`.
-    known("key-of-another-table", Fails(Kind::Rows), |d| {
+    known("key-of-another-table", Fixed, |d| {
         vec![check_that(format!(
             "SELECT i.id FROM items i JOIN kinds k ON k.id = i.grp WHERE k.id = {} ORDER BY i.id",
             d.g
@@ -241,7 +241,7 @@ pub static KNOWN: &[Known] = &[
             d.a
         ))]
     }),
-    known("key-expression", Fails(Kind::Rows), |d| {
+    known("key-expression", Fixed, |d| {
         vec![check_that(format!(
             "SELECT id FROM items WHERE id = {} + {}",
             d.a,
@@ -249,50 +249,45 @@ pub static KNOWN: &[Known] = &[
         ))]
     })
     .documented(),
-    known("insert-key-expression", Fails(Kind::Rows), |d| {
-        vec![
-            setup(format!(
-                "INSERT INTO items (id, amt) VALUES ({} + {}, 1)",
-                d.x,
-                d.y - d.x
-            )),
-            check_that(read(d.y)),
-        ]
+    known("insert-key-expression", Expect::Refused, |d| {
+        vec![check_that(format!(
+            "INSERT INTO items (id, amt) VALUES ({} + {}, 1)",
+            d.x,
+            d.y - d.x
+        ))]
     })
     .documented(),
-    known("insert-key-function", Fails(Kind::Rows), |d| {
+    known("insert-key-function", Expect::Refused, |d| {
         // The row goes to the shard of the key NULL: take a key of another.
         let null = d.keys.shard_of_text(None);
         let key = d.keys.int_after((null + 1) % d.keys.shards(), d.y);
-        vec![
-            setup(format!(
-                "INSERT INTO items (id, amt) VALUES (abs({key}), 1)"
-            )),
-            check_that(read(key)),
-        ]
+        vec![check_that(format!(
+            "INSERT INTO items (id, amt) VALUES (abs({key}), 1)"
+        ))]
     })
     .documented(),
-    known("comma-join", Fails(Kind::Rows), |_| {
+    known("comma-join", Expect::Refused, |_| {
         vec![check_that(
             "SELECT i.id, p.k FROM items i, people p WHERE p.n = i.grp ORDER BY i.id",
         )]
     })
     .documented(),
-    known("update-from", Fails(Kind::Tag), |d| {
+    known("update-from", Expect::Refused, |d| {
         vec![check_that(format!(
             "UPDATE items SET amt = p.n FROM people p WHERE items.id = {} AND p.n = {}",
             d.a, d.g
         ))]
     })
     .documented(),
-    known("several-statements", Fails(Kind::Rows), |d| {
-        vec![
-            setup(format!("{}; {}", insert(&[d.x]), insert(&[d.y]))),
-            check_that(read(d.y)),
-        ]
+    known("several-statements", Expect::Refused, |d| {
+        vec![check_that(format!(
+            "{}; {}",
+            insert(&[d.x]),
+            insert(&[d.y])
+        ))]
     })
     .documented(),
-    known("begin-in-string", Fails(Kind::Rows), |d| {
+    known("begin-in-string", Fixed, |d| {
         vec![
             setup(read(d.a)),
             setup(format!("BEGIN; {}; COMMIT", insert(&[d.y]))),
@@ -300,18 +295,18 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("pipelined-binds", Fails(Kind::Rows), |d| {
+    known("pipelined-binds", Expect::Refused, |d| {
         let part = |id: i32| {
             let sql = "INSERT INTO items (id, amt) VALUES ($1, 1)".to_string();
             (sql, vec![Param::text(0, &id.to_string())])
         };
-        vec![
-            Act::new(Role::Setup, Stmt::batch(vec![part(d.x), part(d.y)])),
-            check_that(read(d.y)),
-        ]
+        vec![Act::new(
+            Role::Check,
+            Stmt::batch(vec![part(d.x), part(d.y)]),
+        )]
     })
     .documented(),
-    known("begin-in-batch", Fails(Kind::Rows), |d| {
+    known("begin-in-batch", Fixed, |d| {
         let parts = vec![
             ("BEGIN".to_string(), Vec::new()),
             (insert(&[d.y]), Vec::new()),
@@ -392,31 +387,30 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("key-update", Fails(Kind::Rows), |d| {
-        vec![
-            setup(format!("UPDATE items SET id = {} WHERE id = {}", d.y, d.a)),
-            check_that(read(d.y)),
-        ]
-    }),
-    known("insert-select", Fails(Kind::Rows), |d| {
-        vec![
-            setup(format!(
-                "INSERT INTO items (id, amt) SELECT {}, amt FROM items WHERE id = {}",
-                d.y, d.a
-            )),
-            check_that(read(d.y)),
-        ]
-    }),
-    known("insert-in-cte", Fails(Kind::Rows), |d| {
+    known("key-update", Expect::Refused, |d| {
+        vec![check_that(format!(
+            "UPDATE items SET id = {} WHERE id = {}",
+            d.y, d.a
+        ))]
+    })
+    .documented(),
+    known("insert-select", Expect::Refused, |d| {
+        vec![check_that(format!(
+            "INSERT INTO items (id, amt) SELECT {}, amt FROM items WHERE id = {}",
+            d.y, d.a
+        ))]
+    })
+    .documented(),
+    known("insert-in-cte", Expect::Refused, |d| {
         vec![
             setup(read(d.a)),
-            setup(format!(
+            check_that(format!(
                 "WITH n AS ({} RETURNING id) SELECT id FROM n",
                 insert(&[d.y])
             )),
-            check_that(read(d.y)),
         ]
-    }),
+    })
+    .documented(),
     known("cursor", Fails(Kind::Rows), |_| {
         vec![
             setup("BEGIN"),
@@ -424,11 +418,11 @@ pub static KNOWN: &[Known] = &[
             check_that("FETCH ALL FROM c"),
         ]
     }),
-    known("parenthesised-select", Fails(Kind::Rows), |_| {
+    known("parenthesised-select", Fixed, |_| {
         vec![check_that("(SELECT id FROM items)")]
     }),
     // ---- Writes for several shards ----
-    known("split-insert-rollback", Fails(Kind::Rows), |d| {
+    known("split-insert-rollback", Fixed, |d| {
         vec![
             setup("BEGIN"),
             setup(insert(&[d.x, d.y])),
@@ -455,7 +449,7 @@ pub static KNOWN: &[Known] = &[
         ))
         .failing()]
     }),
-    known("copy-rollback", Fails(Kind::Rows), |d| {
+    known("copy-rollback", Fixed, |d| {
         let rows = format!("{}\t1\n{}\t1\n", d.x, d.y);
         vec![
             setup("BEGIN"),
@@ -959,7 +953,225 @@ fn gone(known: &Known, how: &str, now: Expect) -> String {
 pub static OFFLINE: &[Offline] = &[
     ("known-names-are-unique", check_names),
     ("known-cases-are-judged", check_judge),
+    ("strict-v2-hash-mode", check_strict_v2_hash_mode),
+    ("batch-routing-is-provable", check_batch_routing),
 ];
+
+fn check_strict_v2_hash_mode() -> Result<Outcome, String> {
+    use heliosdb_proxy::config::{
+        KeyFamily, ShardGroupConfig, ShardKeyColumn, ShardedTableConfig, ShardingConfig,
+        TableShardClass,
+    };
+    use heliosdb_proxy::sharding::extractor::{RoutePlan, RoutingPlanCache};
+    use heliosdb_proxy::sharding::hash::{
+        hdb_slot_v1, parse_datum_for_family_with_mode, KeyDatum, ShardHashMode,
+    };
+    use heliosdb_proxy::sharding::map::ShardMap;
+    use heliosdb_proxy::sharding::{split_copy_rows_by_shard_with_mode, CopySplitTarget};
+
+    let cfg = ShardingConfig {
+        enabled: true,
+        shards: vec![
+            ShardGroupConfig {
+                id: "s0".into(),
+                primary: "127.0.0.1:5431".into(),
+                slot_ranges: vec![(0, 8191)],
+                ..Default::default()
+            },
+            ShardGroupConfig {
+                id: "s1".into(),
+                primary: "127.0.0.1:5432".into(),
+                slot_ranges: vec![(8192, 16383)],
+                ..Default::default()
+            },
+        ],
+        tables: vec![ShardedTableConfig {
+            name: "people".into(),
+            class: TableShardClass::Sharded,
+            key_columns: vec![ShardKeyColumn {
+                name: "k".into(),
+                family: KeyFamily::Text,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let map = ShardMap::from_config(&cfg);
+    let legacy = map.snapshot();
+    if legacy.hash_mode != ShardHashMode::LegacyV1 {
+        return Err("default hash_mode must remain LegacyV1 in 3.6.0".into());
+    }
+    map.set_hash_mode(ShardHashMode::StrictV2);
+    let strict = map.snapshot();
+    if strict.hash_mode != ShardHashMode::StrictV2 {
+        return Err("set_hash_mode did not publish StrictV2".into());
+    }
+
+    let null_slot = hdb_slot_v1(&[KeyDatum::Null]).map_err(|e| e.to_string())?.1;
+    let lit_null_datum =
+        parse_datum_for_family_with_mode(KeyFamily::Text, "null", ShardHashMode::StrictV2)
+            .map_err(|e| e.to_string())?;
+    let lit_null_slot = hdb_slot_v1(&[lit_null_datum]).map_err(|e| e.to_string())?.1;
+    let spaced_slot = hdb_slot_v1(&[KeyDatum::Text {
+        value: " s1".into(),
+        char_trimmed: false,
+    }])
+    .map_err(|e| e.to_string())?
+    .1;
+
+    let cache = RoutingPlanCache::new();
+    let slot_of = |plan: RoutePlan| match plan {
+        RoutePlan::SingleShard { slot, .. } => slot,
+        other => panic!("expected SingleShard, got {other:?}"),
+    };
+    if slot_of(cache.plan(
+        "SELECT * FROM people WHERE k = 'null'",
+        &[],
+        &legacy,
+        None,
+        None,
+    )) != Some(null_slot)
+    {
+        return Err("LegacyV1 changed 'null' routing".into());
+    }
+    if slot_of(cache.plan(
+        "SELECT * FROM people WHERE k = 'null'",
+        &[],
+        &strict,
+        None,
+        None,
+    )) != Some(lit_null_slot)
+    {
+        return Err("StrictV2 must not collapse literal 'null' to NULL".into());
+    }
+    if slot_of(cache.plan(
+        "SELECT * FROM people WHERE k = ' s1'",
+        &[],
+        &strict,
+        None,
+        None,
+    )) != Some(spaced_slot)
+    {
+        return Err("StrictV2 must preserve leading space in text keys".into());
+    }
+
+    let payload = b"\\N\t1\nnull\t2\n s1\t3\n";
+    let target = CopySplitTarget {
+        delimiter: '\t',
+        key_col_indices: &[0],
+        key_columns: &cfg.tables[0].key_columns,
+        table_name: "people",
+        function: cfg.default_function,
+        snap: &strict,
+        session_tenant: None,
+    };
+    let split = split_copy_rows_by_shard_with_mode(payload, &target, ShardHashMode::StrictV2)
+        .map_err(|(c, m)| format!("{c}: {m}"))?;
+    let null_shard = strict.shard_for_slot(null_slot).unwrap();
+    let lit_null_shard = strict.shard_for_slot(lit_null_slot).unwrap();
+    let spaced_shard = strict.shard_for_slot(spaced_slot).unwrap();
+    if !split[&null_shard].iter().any(|(r, _)| *r == 1)
+        || !split[&lit_null_shard].iter().any(|(r, _)| *r == 2)
+        || !split[&spaced_shard].iter().any(|(r, _)| *r == 3)
+    {
+        return Err(format!(
+            "COPY StrictV2 routed rows to wrong shards: {split:?}"
+        ));
+    }
+    Ok(Outcome::Passed)
+}
+
+fn check_batch_routing() -> Result<Outcome, String> {
+    use heliosdb_proxy::config::{
+        KeyFamily, ShardGroupConfig, ShardKeyColumn, ShardedTableConfig, ShardingConfig,
+        TableShardClass,
+    };
+    use heliosdb_proxy::sharding::extractor::{RoutePlan, RoutingPlanCache};
+    use heliosdb_proxy::sharding::map::ShardMapSnapshot;
+
+    let keys = Keys::new(2);
+    let x = keys.int_after(0, 0);
+    let y = keys.int_after(1, x);
+    let snap = ShardMapSnapshot::from_config(&ShardingConfig {
+        enabled: true,
+        shards: vec![
+            ShardGroupConfig {
+                id: "s0".into(),
+                primary: "127.0.0.1:5431".into(),
+                slot_ranges: vec![(0, 8191)],
+                ..Default::default()
+            },
+            ShardGroupConfig {
+                id: "s1".into(),
+                primary: "127.0.0.1:5432".into(),
+                slot_ranges: vec![(8192, 16383)],
+                ..Default::default()
+            },
+        ],
+        tables: vec![ShardedTableConfig {
+            name: "items".into(),
+            class: TableShardClass::Sharded,
+            key_columns: vec![ShardKeyColumn {
+                name: "id".into(),
+                family: KeyFamily::Integer,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let cache = RoutingPlanCache::new();
+    let refused = |sql: &str| {
+        matches!(
+            cache.plan(sql, &[], &snap, None, None),
+            RoutePlan::Refuse {
+                sqlstate: "0A000",
+                ..
+            }
+        )
+    };
+    for sql in [
+        format!("INSERT INTO items (id, amt) VALUES ({x}, 1); INSERT INTO items (id, amt) VALUES ({y}, 1)"),
+        format!("INSERT INTO items (id, amt) VALUES ({x} + 1, 1)"),
+        format!("INSERT INTO items (id, amt) VALUES (abs({y}), 1)"),
+        format!("INSERT INTO items (id, amt) SELECT {y}, amt FROM items WHERE id = {x}"),
+        format!("UPDATE items SET id = {y} WHERE id = {x}"),
+        format!("DELETE FROM items WHERE NOT (id = {x})"),
+        format!("WITH n AS (INSERT INTO items (id, amt) VALUES ({y}, 1) RETURNING id) SELECT id FROM n"),
+    ] {
+        if !refused(&sql) {
+            return Err(format!("expected 0A000 refusal for {sql}"));
+        }
+    }
+    if !matches!(
+        cache.plan(
+            &format!("BEGIN; INSERT INTO items (id, amt) VALUES ({y}, 1); COMMIT"),
+            &[],
+            &snap,
+            None,
+            None
+        ),
+        RoutePlan::SingleShard {
+            shard_idx: 1,
+            is_write: true,
+            ..
+        }
+    ) {
+        return Err("expected BEGIN; INSERT y; COMMIT to route to shard 1".into());
+    }
+    if !matches!(
+        cache.plan(
+            &format!("SELECT id FROM items WHERE id = {x} OR amt > 0"),
+            &[],
+            &snap,
+            None,
+            None
+        ),
+        RoutePlan::ScatterRead { .. }
+    ) {
+        return Err("expected OR query to scatter instead of single-shard routing".into());
+    }
+    Ok(Outcome::Passed)
+}
 
 fn check_names() -> Result<Outcome, String> {
     let data = Data::new(&Keys::new(DEFAULT_SHARDS));

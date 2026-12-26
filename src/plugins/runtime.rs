@@ -47,11 +47,67 @@ use parking_lot::RwLock;
 use wasmtime::{Engine, Instance, InstancePre, Linker, Memory, Module, Store, TypedFunc};
 
 use super::config::PluginRuntimeConfig;
-use super::host_imports::{register_crypto_imports, register_kv_imports, KvBackend, StoreCtx};
+use super::host_imports::{
+    register_abi_1_1_imports, register_crypto_imports, register_kv_imports, CounterBackend,
+    KvBackend, StoreCtx,
+};
 use super::sandbox::{PluginSandbox, ResourceLimits, SecurityPolicy};
 use super::{
     AuthRequest, AuthResult, HookType, PluginMetadata, PreQueryResult, QueryContext, RouteResult,
 };
+
+/// Plugin ABI version (`major.minor`).
+///
+/// Plugins omitting both a `helios_abi_version` export and custom section are
+/// treated as ABI `1.0` for full backward compatibility. Plugins declaring a
+/// different major version or a minor version newer than [`HOST_ABI_VERSION`]
+/// are refused at instantiation time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AbiVersion {
+    pub major: u16,
+    pub minor: u16,
+}
+
+impl AbiVersion {
+    /// Original ABI version (KV + crypto host imports, no version marker required).
+    pub const V1_0: Self = Self { major: 1, minor: 0 };
+    /// ABI 1.1 (adds monotonic clock, atomic counters, and version check).
+    pub const V1_1: Self = Self { major: 1, minor: 1 };
+
+    /// Encode as `(major << 16) | minor`.
+    pub const fn encode_i32(self) -> i32 {
+        (((self.major as u32) << 16) | (self.minor as u32)) as i32
+    }
+
+    /// Decode from `(major << 16) | minor`, rejecting negative values.
+    pub const fn from_i32(raw: i32) -> Option<Self> {
+        if raw < 0 {
+            return None;
+        }
+        let bits = raw as u32;
+        Some(Self {
+            major: (bits >> 16) as u16,
+            minor: (bits & 0xFFFF) as u16,
+        })
+    }
+
+    /// Parse `"major.minor"` (UTF-8 custom section payload).
+    pub fn parse_str(s: &str) -> Option<Self> {
+        let (maj, min) = s.trim().split_once('.')?;
+        let major = maj.parse::<u16>().ok()?;
+        let minor = min.parse::<u16>().ok()?;
+        Some(Self { major, minor })
+    }
+}
+
+impl std::fmt::Display for AbiVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+/// Highest ABI version supported by this runtime host.
+pub const HOST_ABI_VERSION: AbiVersion = AbiVersion::V1_1;
 
 /// Error types for plugin operations
 #[derive(Debug, Clone)]
@@ -148,6 +204,9 @@ pub struct LoadedPlugin {
     /// built with [`LoadedPlugin::new`] directly).
     wasm_sha256: String,
 
+    /// Negotiated plugin ABI version (`1.0` if undeclared).
+    abi_version: AbiVersion,
+
     /// Security sandbox
     sandbox: PluginSandbox,
 
@@ -183,6 +242,7 @@ impl LoadedPlugin {
             module,
             instance_pre: OnceLock::new(),
             wasm_sha256: String::new(),
+            abi_version: AbiVersion::V1_0,
             sandbox,
             memory_used: AtomicUsize::new(0),
             fuel_consumed: AtomicU64::new(0),
@@ -200,6 +260,11 @@ impl LoadedPlugin {
     /// Lower-case hex SHA-256 of the module bytes.
     pub fn wasm_sha256(&self) -> &str {
         &self.wasm_sha256
+    }
+
+    /// Negotiated plugin ABI version (`1.0` for legacy plugins without a version marker).
+    pub fn abi_version(&self) -> AbiVersion {
+        self.abi_version
     }
 
     /// Linear-memory size after the latest call, in bytes.
@@ -261,6 +326,9 @@ pub struct WasmPluginRuntime {
     /// across calls so plugins can persist state between hooks.
     kv: KvBackend,
 
+    /// Per-plugin atomic counter backend backing ABI 1.1 counter imports.
+    counters: CounterBackend,
+
     /// Compiled modules by the SHA-256 of their bytes (when
     /// `cache_modules` is on). A reload of unchanged bytes — a sidecar or
     /// trust-root change, a rename — reuses the compiled module instead of
@@ -313,6 +381,7 @@ impl WasmPluginRuntime {
         let mut linker: Linker<StoreCtx> = Linker::new(&engine);
         register_kv_imports(&mut linker)?;
         register_crypto_imports(&mut linker)?;
+        register_abi_1_1_imports(&mut linker)?;
 
         // Background epoch ticker: bumps the engine epoch every ~1ms so
         // that per-call epoch deadlines actually enforce a wall-clock
@@ -355,6 +424,11 @@ impl WasmPluginRuntime {
                 config.kv_max_plugins,
                 config.kv_max_total_bytes,
             ),
+            counters: CounterBackend::with_limits(
+                config.kv_max_value_bytes,
+                config.kv_max_keys_per_plugin,
+                config.kv_max_plugins,
+            ),
             module_cache: RwLock::new(HashMap::new()),
             default_policy,
             created_at: Instant::now(),
@@ -365,6 +439,11 @@ impl WasmPluginRuntime {
     /// or inspect a plugin's state without going through WASM.
     pub fn kv(&self) -> &KvBackend {
         &self.kv
+    }
+
+    /// Expose the shared per-plugin atomic counter backend (ABI 1.1).
+    pub fn counters(&self) -> &CounterBackend {
+        &self.counters
     }
     /// Expose the engine so tests can build new `Store`s against it.
     #[cfg(test)]
@@ -458,9 +537,17 @@ impl WasmPluginRuntime {
         let instance_pre = self.linker.instantiate_pre(&module).map_err(|e| {
             PluginError::InstantiationError(format!("link {}: {}", metadata.name, e))
         })?;
+        let abi_version = self.check_abi_version(
+            &module,
+            &instance_pre,
+            wasm_bytes,
+            &metadata.name,
+            metadata.max_memory,
+        )?;
 
         let mut plugin = LoadedPlugin::new(metadata, manifest.path.clone(), module, sandbox);
         plugin.wasm_sha256 = digest;
+        plugin.abi_version = abi_version;
         plugin.instance_pre = OnceLock::from(instance_pre);
         Ok(plugin)
     }
@@ -514,12 +601,32 @@ impl WasmPluginRuntime {
         // Record invocation
         plugin.record_invocation();
 
+        // Fail fast before instantiating WASM if the serialized input cannot
+        // fit within the plugin's linear-memory ceiling or ABI i32 length.
+        let in_len = i32::try_from(args.len()).map_err(|_| {
+            PluginError::MemoryExceeded(format!(
+                "plugin {} input exceeds ABI i32 limit ({} bytes)",
+                plugin.metadata.name,
+                args.len()
+            ))
+        })?;
+        if args.len() > plugin.metadata.max_memory {
+            return Err(PluginError::MemoryExceeded(format!(
+                "plugin {} input ({} bytes) exceeds memory limit ({} bytes)",
+                plugin.metadata.name,
+                args.len(),
+                plugin.metadata.max_memory
+            )));
+        }
+
         // Fresh per-call store; not Sync, so we never share across calls.
         // The data carries the plugin's identity + a clone of the shared
         // KV backend so host imports can route to the right namespace.
         let store_ctx = StoreCtx {
             plugin_name: plugin.metadata.name.clone(),
             kv: self.kv.clone(),
+            counters: self.counters.clone(),
+            monotonic_origin: self.created_at,
             limits: wasmtime::StoreLimitsBuilder::new()
                 .memory_size(plugin.metadata.max_memory)
                 .instances(1)
@@ -576,11 +683,16 @@ impl WasmPluginRuntime {
 
         // Allocate input slot inside the plugin's address space and
         // copy `args` in.
-        let in_len = args.len() as i32;
         let in_ptr = alloc
             .call(&mut store, in_len)
             .map_err(|e| PluginError::ExecutionError(format!("alloc({}): {}", in_len, e)))?;
         if in_len > 0 {
+            if in_ptr <= 0 {
+                return Err(PluginError::ExecutionError(format!(
+                    "alloc({}) returned invalid pointer {}",
+                    in_len, in_ptr
+                )));
+            }
             write_memory(&memory, &mut store, in_ptr, args)?;
         }
 
@@ -595,6 +707,12 @@ impl WasmPluginRuntime {
                 })?;
                 let out_ptr = (packed >> 32) as i32;
                 let out_len = (packed & 0xFFFF_FFFF) as i32;
+                if out_len < 0 || (out_len > 0 && out_ptr < 0) {
+                    return Err(PluginError::ExecutionError(format!(
+                        "hook {} returned invalid slice ({}, {})",
+                        export_name, out_ptr, out_len
+                    )));
+                }
                 if out_len > 0 {
                     let bytes = read_memory(&memory, &store, out_ptr, out_len)?;
                     // Free the plugin-allocated output slot.
@@ -738,6 +856,95 @@ impl WasmPluginRuntime {
             timeout: self.config.timeout,
         }
     }
+
+    /// Negotiate and verify the plugin's declared ABI version.
+    ///
+    /// Plugins omitting both a `helios_abi_version` custom section and export
+    /// default to ABI `1.0` (backward compatibility). Declared versions must
+    /// agree if both are present, have the same major version as
+    /// [`HOST_ABI_VERSION`], and not exceed its minor version.
+    fn check_abi_version(
+        &self,
+        module: &Module,
+        instance_pre: &InstancePre<StoreCtx>,
+        wasm_bytes: &[u8],
+        plugin_name: &str,
+        max_memory: usize,
+    ) -> Result<AbiVersion, PluginError> {
+        use wasmtime::ExternType;
+        let section_version = read_abi_version_custom_section(wasm_bytes, plugin_name)?;
+        let export_version = match module.get_export("helios_abi_version") {
+            None => None,
+            Some(ExternType::Func(func_ty)) => {
+                if func_ty.params().len() != 0
+                    || func_ty.results().len() != 1
+                    || !func_ty.results().next().is_some_and(|t| t.is_i32())
+                {
+                    return Err(PluginError::InstantiationError(format!(
+                        "plugin {plugin_name}: `helios_abi_version` export must be () -> i32"
+                    )));
+                }
+                let store_ctx = StoreCtx {
+                    plugin_name: plugin_name.to_string(),
+                    kv: self.kv.clone(),
+                    counters: self.counters.clone(),
+                    monotonic_origin: self.created_at,
+                    limits: wasmtime::StoreLimitsBuilder::new()
+                        .memory_size(max_memory)
+                        .instances(1)
+                        .build(),
+                };
+                let mut store = Store::new(&self.engine, store_ctx);
+                store.limiter(|ctx| &mut ctx.limits);
+                if self.config.fuel_metering {
+                    store
+                        .set_fuel(self.config.fuel_limit)
+                        .map_err(|e| PluginError::RuntimeError(format!("set_fuel: {e}")))?;
+                }
+                let deadline_ticks =
+                    self.config.timeout.as_millis().max(1).min(u64::MAX as u128) as u64;
+                store.set_epoch_deadline(deadline_ticks);
+                let instance = instance_pre.instantiate(&mut store).map_err(|e| {
+                    PluginError::InstantiationError(format!(
+                        "plugin {plugin_name}: instantiate for ABI check: {e}"
+                    ))
+                })?;
+                let ver_fn = get_typed::<_, (), i32>(&instance, &mut store, "helios_abi_version")?;
+                let raw = ver_fn.call(&mut store, ()).map_err(|e| {
+                    PluginError::InstantiationError(format!(
+                        "plugin {plugin_name}: call `helios_abi_version`: {e}"
+                    ))
+                })?;
+                Some(AbiVersion::from_i32(raw).ok_or_else(|| {
+                    PluginError::InstantiationError(format!(
+                        "plugin {plugin_name}: invalid `helios_abi_version` return value {raw}"
+                    ))
+                })?)
+            }
+            Some(_) => {
+                return Err(PluginError::InstantiationError(format!(
+                    "plugin {plugin_name}: `helios_abi_version` export is not a function"
+                )));
+            }
+        };
+
+        let declared = match (section_version, export_version) {
+            (Some(sec), Some(exp)) if sec != exp => {
+                return Err(PluginError::InstantiationError(format!(
+                    "plugin {plugin_name}: `helios_abi_version` mismatch between custom section ({sec}) and export ({exp})"
+                )));
+            }
+            (Some(v), _) | (_, Some(v)) => v,
+            (None, None) => return Ok(AbiVersion::V1_0),
+        };
+
+        if declared.major != HOST_ABI_VERSION.major || declared.minor > HOST_ABI_VERSION.minor {
+            return Err(PluginError::InstantiationError(format!(
+                "plugin {plugin_name}: incompatible ABI version {declared} (host supports {HOST_ABI_VERSION})"
+            )));
+        }
+        Ok(declared)
+    }
 }
 
 impl Drop for WasmPluginRuntime {
@@ -785,6 +992,94 @@ impl serde::Serialize for QueryContext {
         state.serialize_field("hook_context", &self.hook_context)?;
         state.end()
     }
+}
+
+/// Parse an optional `helios_abi_version` WASM custom section (`"major.minor"` UTF-8).
+fn read_abi_version_custom_section(
+    wasm_bytes: &[u8],
+    plugin_name: &str,
+) -> Result<Option<AbiVersion>, PluginError> {
+    fn read_uleb128_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+        let mut result: u32 = 0;
+        let mut shift: u32 = 0;
+        loop {
+            let b = *bytes.get(*pos)?;
+            *pos += 1;
+            let low = (b & 0x7f) as u32;
+            if shift == 28 && low > 0x0f {
+                return None;
+            }
+            result |= low << shift;
+            if b & 0x80 == 0 {
+                return Some(result);
+            }
+            shift += 7;
+            if shift > 28 {
+                return None;
+            }
+        }
+    }
+
+    if wasm_bytes.len() < 8 {
+        return Ok(None);
+    }
+    let mut pos = 8;
+    let mut found: Option<AbiVersion> = None;
+    while pos < wasm_bytes.len() {
+        let section_id = wasm_bytes[pos];
+        pos += 1;
+        let Some(section_len) = read_uleb128_u32(wasm_bytes, &mut pos) else {
+            return Err(PluginError::InstantiationError(format!(
+                "plugin {plugin_name}: malformed WASM section length"
+            )));
+        };
+        let Some(section_end) = pos.checked_add(section_len as usize) else {
+            return Err(PluginError::InstantiationError(format!(
+                "plugin {plugin_name}: truncated WASM section"
+            )));
+        };
+        let Some(payload) = wasm_bytes.get(pos..section_end) else {
+            return Err(PluginError::InstantiationError(format!(
+                "plugin {plugin_name}: truncated WASM section"
+            )));
+        };
+        pos = section_end;
+
+        if section_id != 0 {
+            continue;
+        }
+        let mut cpos = 0;
+        let Some(name_len) = read_uleb128_u32(payload, &mut cpos) else {
+            continue;
+        };
+        let Some(name_end) = cpos.checked_add(name_len as usize) else {
+            continue;
+        };
+        let Some(name) = payload.get(cpos..name_end) else {
+            continue;
+        };
+        if name != b"helios_abi_version" {
+            continue;
+        }
+        if found.is_some() {
+            return Err(PluginError::InstantiationError(format!(
+                "plugin {plugin_name}: duplicate `helios_abi_version` custom section"
+            )));
+        }
+        let raw_val = &payload[name_end..];
+        let text = std::str::from_utf8(raw_val).map_err(|_| {
+            PluginError::InstantiationError(format!(
+                "plugin {plugin_name}: `helios_abi_version` custom section is not valid UTF-8"
+            ))
+        })?;
+        let version = AbiVersion::parse_str(text).ok_or_else(|| {
+            PluginError::InstantiationError(format!(
+                "plugin {plugin_name}: invalid `helios_abi_version` custom section {text:?}"
+            ))
+        })?;
+        found = Some(version);
+    }
+    Ok(found)
 }
 
 /// Check that `module` exports what the ABI calls: `memory`,
@@ -1820,5 +2115,285 @@ mod tests {
             ..Default::default()
         })
         .is_err());
+    }
+
+    fn append_custom_section(wasm: &mut Vec<u8>, name: &str, value: &[u8]) {
+        fn push_uleb128(out: &mut Vec<u8>, mut v: usize) {
+            loop {
+                let mut byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        let mut body = Vec::new();
+        push_uleb128(&mut body, name.len());
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(value);
+        wasm.push(0); // custom section id
+        push_uleb128(wasm, body.len());
+        wasm.extend_from_slice(&body);
+    }
+
+    #[test]
+    fn abi_1_0_backward_compat_and_abi_1_1_version_check() {
+        let runtime = WasmPluginRuntime::new(&PluginRuntimeConfig {
+            fuel_metering: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Legacy ABI 1.0 module (no export, no custom section) loads as 1.0.
+        let legacy = grow_module(1, 0);
+        let p = runtime
+            .instantiate(&manifest("legacy", vec![HookType::PreQuery]), &legacy)
+            .unwrap();
+        assert_eq!(p.abi_version(), AbiVersion::V1_0);
+
+        // 2. Module with ABI 1.1 custom section loads as 1.1.
+        let mut with_sec = grow_module(1, 0);
+        append_custom_section(&mut with_sec, "helios_abi_version", b"1.1");
+        let p = runtime
+            .instantiate(&manifest("sec11", vec![HookType::PreQuery]), &with_sec)
+            .unwrap();
+        assert_eq!(p.abi_version(), AbiVersion::V1_1);
+
+        // 3. Module with ABI 1.1 export + matching custom section loads as 1.1.
+        let with_exp = wat::parse_str(
+            r#"(module
+                 (memory (export "memory") 1)
+                 (func (export "alloc") (param i32) (result i32) (i32.const 4096))
+                 (func (export "dealloc") (param i32 i32))
+                 (func (export "helios_abi_version") (result i32) (i32.const 65537))
+                 (func (export "pre_query") (param i32 i32) (result i64) (i64.const 0)))"#,
+        )
+        .unwrap();
+        let p = runtime
+            .instantiate(&manifest("exp11", vec![HookType::PreQuery]), &with_exp)
+            .unwrap();
+        assert_eq!(p.abi_version(), AbiVersion::V1_1);
+        let mut both_match = with_exp.clone();
+        append_custom_section(&mut both_match, "helios_abi_version", b"1.1");
+        assert_eq!(
+            runtime
+                .instantiate(&manifest("both11", vec![HookType::PreQuery]), &both_match)
+                .unwrap()
+                .abi_version(),
+            AbiVersion::V1_1
+        );
+
+        // 4. Mismatched section vs export is refused.
+        let mut mismatch = with_exp;
+        append_custom_section(&mut mismatch, "helios_abi_version", b"1.0");
+        assert!(runtime
+            .instantiate(&manifest("mismatch", vec![HookType::PreQuery]), &mismatch)
+            .is_err());
+
+        // 5. Incompatible minor (1.2) and major (2.0) and duplicate/bad sections are refused.
+        for bad in [b"1.2".as_slice(), b"2.0".as_slice(), b"nope".as_slice()] {
+            let mut m = grow_module(1, 0);
+            append_custom_section(&mut m, "helios_abi_version", bad);
+            assert!(
+                runtime
+                    .instantiate(&manifest("bad", vec![HookType::PreQuery]), &m)
+                    .is_err(),
+                "expected refusal for {bad:?}"
+            );
+        }
+        let mut dup = grow_module(1, 0);
+        append_custom_section(&mut dup, "helios_abi_version", b"1.1");
+        append_custom_section(&mut dup, "helios_abi_version", b"1.1");
+        assert!(runtime
+            .instantiate(&manifest("dup", vec![HookType::PreQuery]), &dup)
+            .is_err());
+
+        // 6. Negative return and wrong signature on export are refused.
+        let neg = wat::parse_str(
+            r#"(module
+                 (memory (export "memory") 1)
+                 (func (export "alloc") (param i32) (result i32) (i32.const 4096))
+                 (func (export "dealloc") (param i32 i32))
+                 (func (export "helios_abi_version") (result i32) (i32.const -1))
+                 (func (export "pre_query") (param i32 i32) (result i64) (i64.const 0)))"#,
+        )
+        .unwrap();
+        assert!(runtime
+            .instantiate(&manifest("neg", vec![HookType::PreQuery]), &neg)
+            .is_err());
+        let bad_sig = wat::parse_str(
+            r#"(module
+                 (memory (export "memory") 1)
+                 (func (export "alloc") (param i32) (result i32) (i32.const 4096))
+                 (func (export "dealloc") (param i32 i32))
+                 (func (export "helios_abi_version") (result i64) (i64.const 65537))
+                 (func (export "pre_query") (param i32 i32) (result i64) (i64.const 0)))"#,
+        )
+        .unwrap();
+        assert!(runtime
+            .instantiate(&manifest("badsig", vec![HookType::PreQuery]), &bad_sig)
+            .is_err());
+    }
+
+    #[test]
+    fn abi_1_1_monotonic_clock_and_host_version_work() {
+        let runtime = WasmPluginRuntime::new(&PluginRuntimeConfig {
+            fuel_metering: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let bytes = wat::parse_str(
+            r#"(module
+                 (import "env" "abi_version" (func $abi_version (result i32)))
+                 (import "env" "monotonic_nanos" (func $mono (result i64)))
+                 (memory (export "memory") 1)
+                 (func (export "alloc") (param i32) (result i32) (i32.const 4096))
+                 (func (export "dealloc") (param i32 i32))
+                 (func (export "helios_abi_version") (result i32) (i32.const 65537))
+                 (func (export "pre_query") (param i32 i32) (result i64)
+                   (i32.store (i32.const 100) (call $abi_version))
+                   (i64.store (i32.const 104) (call $mono))
+                   (i64.or (i64.shl (i64.const 100) (i64.const 32)) (i64.const 12))))"#,
+        )
+        .unwrap();
+        let plugin = runtime
+            .instantiate(&manifest("clock", vec![HookType::PreQuery]), &bytes)
+            .unwrap();
+        let a = runtime
+            .call_hook(&plugin, HookType::PreQuery, b"{}")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let b = runtime
+            .call_hook(&plugin, HookType::PreQuery, b"{}")
+            .unwrap();
+        let ver_a = i32::from_le_bytes(a[0..4].try_into().unwrap());
+        let t_a = i64::from_le_bytes(a[4..12].try_into().unwrap());
+        let t_b = i64::from_le_bytes(b[4..12].try_into().unwrap());
+        assert_eq!(ver_a, AbiVersion::V1_1.encode_i32());
+        assert!(t_a >= 0);
+        assert!(t_b >= t_a, "monotonic clock went backwards: {t_a} -> {t_b}");
+    }
+
+    #[test]
+    fn abi_1_1_atomic_counter_budget_enforced_across_64_concurrent_tasks() {
+        let runtime = Arc::new(
+            WasmPluginRuntime::new(&PluginRuntimeConfig {
+                fuel_metering: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        // Calls env.counter_try_add("budget", 1, 3, out_ptr=200);
+        // returns {"kind":"continue"} when rc == 0, else {"kind":"block","reason":"over"}.
+        let bytes = wat::parse_str(
+            r#"(module
+                 (import "env" "counter_try_add"
+                   (func $try_add (param i32 i32 i64 i64 i32) (result i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 100) "budget")
+                 (data (i32.const 300) "{\"kind\":\"continue\"}")
+                 (data (i32.const 400) "{\"kind\":\"block\",\"reason\":\"over\"}")
+                 (func (export "alloc") (param i32) (result i32) (i32.const 4096))
+                 (func (export "dealloc") (param i32 i32))
+                 (func (export "helios_abi_version") (result i32) (i32.const 65537))
+                 (func (export "pre_query") (param i32 i32) (result i64)
+                   (if (result i64)
+                     (i32.eqz
+                       (call $try_add
+                         (i32.const 100) (i32.const 6)
+                         (i64.const 1) (i64.const 3)
+                         (i32.const 200)))
+                     (then (i64.or (i64.shl (i64.const 300) (i64.const 32)) (i64.const 19)))
+                     (else (i64.or (i64.shl (i64.const 400) (i64.const 32)) (i64.const 32))))))"#,
+        )
+        .unwrap();
+        let plugin = Arc::new(
+            runtime
+                .instantiate(&manifest("budget64", vec![HookType::PreQuery]), &bytes)
+                .unwrap(),
+        );
+        let ctx = Arc::new(QueryContext {
+            query: "SELECT 1".into(),
+            normalized: "SELECT ?".into(),
+            tables: Vec::new(),
+            is_read_only: true,
+            hook_context: super::super::HookContext::default(),
+        });
+
+        const TASKS: usize = 64;
+        let barrier = Arc::new(std::sync::Barrier::new(TASKS));
+        let mut handles = Vec::with_capacity(TASKS);
+        for _ in 0..TASKS {
+            let rt = Arc::clone(&runtime);
+            let p = Arc::clone(&plugin);
+            let c = Arc::clone(&ctx);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                rt.call_pre_query(&p, &c).unwrap()
+            }));
+        }
+
+        let mut allowed = 0usize;
+        let mut blocked = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                PreQueryResult::Continue => allowed += 1,
+                PreQueryResult::Block(_) => blocked += 1,
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+        assert_eq!(
+            allowed, 3,
+            "exact budget 3 must be enforced under 64 concurrent tasks"
+        );
+        assert_eq!(blocked, TASKS - 3);
+        assert_eq!(runtime.counters().get("budget64", b"budget"), Some(3));
+    }
+
+    #[test]
+    fn abi_1_1_window_counter_resets_via_wasm_host_import() {
+        let runtime = WasmPluginRuntime::new(&PluginRuntimeConfig {
+            fuel_metering: false,
+            ..Default::default()
+        })
+        .unwrap();
+        // Window = 20_000_000 ns (20 ms), limit = 2.
+        let bytes = wat::parse_str(
+            r#"(module
+                 (import "env" "counter_window_try_add"
+                   (func $win_add (param i32 i32 i64 i64 i64 i32) (result i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 100) "win")
+                 (func (export "alloc") (param i32) (result i32) (i32.const 4096))
+                 (func (export "dealloc") (param i32 i32))
+                 (func (export "helios_abi_version") (result i32) (i32.const 65537))
+                 (func (export "pre_query") (param i32 i32) (result i64)
+                   (i32.store (i32.const 200)
+                     (call $win_add
+                       (i32.const 100) (i32.const 3)
+                       (i64.const 1) (i64.const 2) (i64.const 20000000)
+                       (i32.const 208)))
+                   (i64.or (i64.shl (i64.const 200) (i64.const 32)) (i64.const 4))))"#,
+        )
+        .unwrap();
+        let plugin = runtime
+            .instantiate(&manifest("winp", vec![HookType::PreQuery]), &bytes)
+            .unwrap();
+        let rc = || {
+            let out = runtime
+                .call_hook(&plugin, HookType::PreQuery, b"{}")
+                .unwrap();
+            i32::from_le_bytes(out[0..4].try_into().unwrap())
+        };
+        assert_eq!(rc(), 0);
+        assert_eq!(rc(), 0);
+        assert_eq!(rc(), 1);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(rc(), 0);
     }
 }

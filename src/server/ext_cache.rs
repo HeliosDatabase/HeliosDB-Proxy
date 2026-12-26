@@ -273,6 +273,46 @@ impl ProxyServer {
         Ok((scope, reply))
     }
 
+    /// Serve a cached named-statement hit directly to `writer` without holding
+    /// or checking out a backend connection (`Row 17`).
+    ///
+    /// Refuses batches carrying an unnamed `Parse` signature (`unnamed_sig.is_some()`),
+    /// since serving those without aligning the backend's unnamed statement slot
+    /// would cause signature drift on a subsequent `Bind`.
+    pub(super) async fn write_backendless_hit<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
+        plan: &CacheableBatch<'_>,
+        data: &[u8],
+    ) -> Result<Option<u64>> {
+        if plan.unnamed_sig.is_some() {
+            return Ok(None);
+        }
+        writer
+            .write_all(data)
+            .await
+            .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+        Ok(Some(data.len() as u64))
+    }
+
+    /// Answer `plan`'s named-statement batch from cache without touching a backend
+    /// connection, updating session frame tallies and transaction status.
+    #[allow(dead_code)]
+    pub(super) async fn extended_hit_backendless(
+        client: &mut ClientStream,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        plan: &CacheableBatch<'_>,
+        data: &[u8],
+    ) -> Result<Option<u64>> {
+        let Some(sent) = Self::write_backendless_hit(client, plan, data).await? else {
+            return Ok(None);
+        };
+        Self::tally_frames(session, data);
+        Self::note_ready_for_query(session, b'I', false);
+        Self::journal_observe_status(session, state).await;
+        Ok(Some(sent))
+    }
+
     /// Answer `plan`'s batch with cached response `data`, keeping unnamed
     /// statement tracking and journal capture consistent.
     async fn extended_hit(
@@ -903,5 +943,33 @@ mod tests {
         assert!(!extended_hint_opts_in(
             "SELECT 1 /*helios:cache=on,cache_ttl=0*/"
         ));
+    }
+
+    #[tokio::test]
+    async fn backendless_hit_serves_named_batch_and_refuses_unnamed_batch() {
+        let registry = registry();
+        let unnamed = held(SQL, &[23]);
+        let payload = b"2\0\0\0\x04C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I";
+
+        let named_batch = [bind("", "s1", 0, b"7", 0), execute("", 0), sync()].concat();
+        let named_plan = CacheableBatch::of(&named_batch, None, &registry).unwrap();
+        let mut sink = Vec::new();
+        let sent = ProxyServer::write_backendless_hit(&mut sink, &named_plan, payload)
+            .await
+            .unwrap();
+        assert_eq!(sent, Some(payload.len() as u64));
+        assert_eq!(sink.as_slice(), payload);
+
+        let unnamed_batch = [bind("", "", 0, b"7", 0), execute("", 0), sync()].concat();
+        let unnamed_plan = CacheableBatch::of(&unnamed_batch, Some(&unnamed), &registry).unwrap();
+        let mut sink2 = Vec::new();
+        let refused = ProxyServer::write_backendless_hit(&mut sink2, &unnamed_plan, payload)
+            .await
+            .unwrap();
+        assert_eq!(
+            refused, None,
+            "unnamed batch must not bypass backend slot sync"
+        );
+        assert!(sink2.is_empty());
     }
 }

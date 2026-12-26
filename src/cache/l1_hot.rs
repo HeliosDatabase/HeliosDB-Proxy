@@ -48,6 +48,11 @@ pub struct L1HotCache {
 
     /// Aggregate retained bytes (C-01), including fixed per-entry overhead.
     retained_bytes: AtomicUsize,
+
+    /// Last non-extended (`l1_key = None`) backend scope namespace stored in
+    /// this connection's L1 map. Guards against cross-role/RLS leaks if a
+    /// caller switches effective scope without retiring L1 first.
+    simple_namespace: RwLock<Option<[u8; 32]>>,
 }
 
 /// Heap charge of one entry: payload + key bytes + fixed struct overhead.
@@ -66,8 +71,24 @@ impl L1HotCache {
         Self {
             entries: RwLock::new(LruCache::new(cap)),
             retained_bytes: AtomicUsize::new(0),
+            simple_namespace: RwLock::new(None),
             config,
         }
+    }
+
+    /// Ensure simple-protocol (raw SQL key) entries in this connection's L1
+    /// map belong exclusively to `namespace`, clearing the map when switching
+    /// to a different scope (`SDK-77` defense-in-depth).
+    pub(crate) fn sync_simple_namespace(&self, namespace: [u8; 32]) {
+        if *self.simple_namespace.read() == Some(namespace) {
+            return;
+        }
+        let mut current = self.simple_namespace.write();
+        if current.is_some_and(|old| old != namespace) {
+            self.entries.write().clear();
+            self.retained_bytes.store(0, Ordering::Relaxed);
+        }
+        *current = Some(namespace);
     }
 
     /// Look up a query in the cache.
@@ -154,6 +175,7 @@ impl L1HotCache {
 
     /// Clear all entries
     pub fn clear(&self) {
+        *self.simple_namespace.write() = None;
         self.entries.write().clear();
         self.retained_bytes.store(0, Ordering::Relaxed);
     }

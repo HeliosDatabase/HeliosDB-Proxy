@@ -54,7 +54,9 @@ pub use loader::{
     PluginLoadError, PluginLoader, PluginManifest, SignatureVerifier, VerifiedPlugin,
 };
 pub use metrics::{HookLatency, PluginMetrics, PluginStats};
-pub use runtime::{LoadedPlugin, PluginError, PluginState, WasmPluginRuntime};
+pub use runtime::{
+    AbiVersion, LoadedPlugin, PluginError, PluginState, WasmPluginRuntime, HOST_ABI_VERSION,
+};
 pub use sandbox::{Permission, PluginSandbox, ResourceLimits, SecurityPolicy};
 
 use arc_swap::ArcSwap;
@@ -1053,6 +1055,11 @@ impl PluginManager {
         self.runtime.kv()
     }
 
+    /// Borrow the shared per-plugin atomic counter backend (ABI 1.1).
+    pub fn counters(&self) -> &host_imports::CounterBackend {
+        self.runtime.counters()
+    }
+
     /// A loaded plugin by name.
     pub fn plugin(&self, name: &str) -> Option<Arc<LoadedPlugin>> {
         self.plugins.get(name).map(|p| Arc::clone(p.value()))
@@ -1087,19 +1094,21 @@ impl PluginManager {
         let Some(plugins) = self.hook_plugins(HookType::Rewrite) else {
             return PreQueryResult::Continue;
         };
-        let mut current = ctx.clone();
+        let mut current: Option<QueryContext> = None;
         let mut rewritten: Option<String> = None;
         for plugin in plugins.iter() {
             let name = plugin.metadata.name.as_str();
             let start = std::time::Instant::now();
-            match self.runtime.call_rewrite(plugin, &current) {
+            let active_ctx = current.as_ref().unwrap_or(ctx);
+            match self.runtime.call_rewrite(plugin, active_ctx) {
                 Ok(result) => {
                     self.metrics
                         .record_hook_call(name, HookType::Rewrite, start.elapsed(), true);
                     match result {
                         PreQueryResult::Continue => continue,
                         PreQueryResult::Rewrite(sql) => {
-                            current.query = sql.clone();
+                            let next = current.get_or_insert_with(|| ctx.clone());
+                            next.query = sql.clone();
                             rewritten = Some(sql);
                         }
                         other => return other,
@@ -1108,7 +1117,12 @@ impl PluginManager {
                 Err(e) => {
                     self.metrics
                         .record_hook_call(name, HookType::Rewrite, start.elapsed(), false);
-                    tracing::warn!(plugin = %name, error = %e, "Rewrite hook failed");
+                    tracing::warn!(
+                        plugin = %name,
+                        error = %e,
+                        "Rewrite hook failed; blocking query (fail closed)"
+                    );
+                    return PreQueryResult::Block(format!("rewrite plugin {name} failed: {e}"));
                 }
             }
         }
@@ -1138,7 +1152,12 @@ impl PluginManager {
                 Err(e) => {
                     self.metrics
                         .record_hook_call(name, HookType::PreQuery, start.elapsed(), false);
-                    tracing::warn!(plugin = %name, error = %e, "Pre-query hook failed");
+                    tracing::warn!(
+                        plugin = %name,
+                        error = %e,
+                        "Pre-query hook failed; blocking query (fail closed)"
+                    );
+                    return PreQueryResult::Block(format!("plugin {name} failed: {e}"));
                 }
             }
         }
@@ -1221,7 +1240,12 @@ impl PluginManager {
                         start.elapsed(),
                         false,
                     );
-                    tracing::warn!(plugin = %name, error = %e, "Authenticate hook failed");
+                    tracing::warn!(
+                        plugin = %name,
+                        error = %e,
+                        "Authenticate hook failed; denying authentication (fail closed)"
+                    );
+                    return AuthResult::Denied(format!("authentication plugin {name} failed: {e}"));
                 }
             }
         }
@@ -1248,7 +1272,12 @@ impl PluginManager {
                 Err(e) => {
                     self.metrics
                         .record_hook_call(name, HookType::Route, start.elapsed(), false);
-                    tracing::warn!(plugin = %name, error = %e, "Route hook failed");
+                    tracing::warn!(
+                        plugin = %name,
+                        error = %e,
+                        "Route hook failed; blocking query (fail closed)"
+                    );
+                    return RouteResult::Block(format!("route plugin {name} failed: {e}"));
                 }
             }
         }
@@ -1940,5 +1969,151 @@ mod tests {
         assert!(json.contains("\"success\":false"));
         assert!(json.contains("\"elapsed_us\":1234"));
         assert!(json.contains("backend timeout"));
+    }
+
+    #[test]
+    fn failing_guard_masking_route_and_auth_hooks_fail_closed() {
+        let dir = crate::test_tmp::tempdir();
+        let write_custom = |stem: &str, name: &str, hooks: &[&str], wat_body: &str| {
+            let path = dir.path().join(format!("{stem}.wasm"));
+            std::fs::write(&path, wat::parse_str(wat_body).expect("wat parses")).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{stem}.json")),
+                serde_json::json!({ "name": name, "version": "1.0.0", "hooks": hooks }).to_string(),
+            )
+            .unwrap();
+        };
+
+        // 1. Pre-query guard whose alloc returns 0 for inputs > 512 bytes (fails closed on
+        //    1 KB, 64 KB, and 1 MB comment-padded SQL instead of forwarding unchecked).
+        write_custom(
+            "10-guard",
+            "guard-small-buf",
+            &["pre_query"],
+            r#"(module
+                 (memory (export "memory") 1)
+                 (func (export "alloc") (param $n i32) (result i32)
+                   (if (result i32) (i32.gt_u (local.get $n) (i32.const 512))
+                     (then (i32.const 0))
+                     (else (i32.const 4096))))
+                 (func (export "dealloc") (param i32 i32))
+                 (func (export "pre_query") (param i32 i32) (result i64)
+                   (i64.const 0)))"#,
+        );
+        // 2. Masking rewrite plugin returning invalid JSON.
+        let bad = r#"{not-json"#;
+        let bad_esc: String = bad.bytes().map(|b| format!("\\{b:02x}")).collect();
+        write_custom(
+            "20-mask",
+            "mask-bad-json",
+            &["rewrite"],
+            &format!(
+                r#"(module
+                     (memory (export "memory") 1)
+                     (func (export "alloc") (param i32) (result i32) (i32.const 4096))
+                     (func (export "dealloc") (param i32 i32))
+                     (func (export "rewrite") (param i32 i32) (result i64)
+                       (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {len})))
+                     (data (i32.const 1024) "{bad_esc}"))"#,
+                len = bad.len()
+            ),
+        );
+        // 3. Route plugin returning a negative output length.
+        write_custom(
+            "30-route",
+            "route-neg-len",
+            &["route"],
+            r#"(module
+                 (memory (export "memory") 1)
+                 (func (export "alloc") (param i32) (result i32) (i32.const 4096))
+                 (func (export "dealloc") (param i32 i32))
+                 (func (export "route") (param i32 i32) (result i64)
+                   (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const 0xffffffff))))"#,
+        );
+        // 4. Authenticate plugin that traps unconditionally.
+        write_custom(
+            "40-auth",
+            "auth-trap",
+            &["authenticate"],
+            r#"(module
+                 (memory (export "memory") 1)
+                 (func (export "alloc") (param i32) (result i32) (i32.const 4096))
+                 (func (export "dealloc") (param i32 i32))
+                 (func (export "authenticate") (param i32 i32) (result i64)
+                   (unreachable)))"#,
+        );
+
+        let pm = manager(dir.path(), |c| {
+            c.memory_limit = 2 * 1024 * 1024;
+        });
+        let report = pm.rescan(true);
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(report.loaded.len(), 4);
+
+        for pad in [1024usize, 64 * 1024, 1024 * 1024] {
+            let mut q = ctx();
+            q.query = format!("/*{}*/ SELECT secret FROM users", "a".repeat(pad));
+            q.normalized = q.query.clone();
+            match pm.execute_pre_query(&q) {
+                PreQueryResult::Block(reason) => {
+                    assert!(
+                        reason.contains("guard-small-buf"),
+                        "pad={pad} reason={reason}"
+                    );
+                }
+                other => panic!("expected fail-closed Block for pad={pad}, got {other:?}"),
+            }
+        }
+
+        match pm.execute_rewrite(&ctx()) {
+            PreQueryResult::Block(reason) => {
+                assert!(reason.contains("mask-bad-json"), "reason={reason}");
+            }
+            other => panic!("expected fail-closed Block from rewrite, got {other:?}"),
+        }
+
+        match pm.execute_route(&ctx()) {
+            RouteResult::Block(reason) => {
+                assert!(reason.contains("route-neg-len"), "reason={reason}");
+            }
+            other => panic!("expected fail-closed Block from route, got {other:?}"),
+        }
+
+        let auth_req = AuthRequest {
+            headers: HashMap::new(),
+            username: Some("alice".into()),
+            password: None,
+            client_ip: "127.0.0.1".into(),
+            database: Some("app".into()),
+        };
+        match pm.execute_authenticate(&auth_req) {
+            AuthResult::Denied(reason) => {
+                assert!(reason.contains("auth-trap"), "reason={reason}");
+            }
+            other => panic!("expected fail-closed Denied from authenticate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_input_exceeding_memory_limit_fails_closed() {
+        let dir = crate::test_tmp::tempdir();
+        write_wasm(
+            dir.path(),
+            "guard",
+            "guard",
+            &["pre_query"],
+            r#"{"kind":"continue"}"#,
+        );
+        let pm = manager(dir.path(), |c| {
+            c.memory_limit = 64 * 1024;
+        });
+        assert_eq!(pm.rescan(true).loaded, ["guard"]);
+        let mut q = ctx();
+        q.query = format!("/*{}*/ SELECT 1", "x".repeat(128 * 1024));
+        q.normalized = "SELECT ?".into();
+        match pm.execute_pre_query(&q) {
+            PreQueryResult::Block(reason) => assert!(reason.contains("memory limit"), "{reason}"),
+            other => panic!("expected fail-closed Block on oversized input, got {other:?}"),
+        }
     }
 }

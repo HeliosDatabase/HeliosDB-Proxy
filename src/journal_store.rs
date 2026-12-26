@@ -19,33 +19,286 @@
 //! which shows at the next startup.
 //!
 //! Record layout: `MAGIC(4) | len(4, BE) | crc32(4, BE) | postcard(payload)`,
-//! MAGIC = `HJ02`. `HJ01` (bincode 1 payloads) was only ever written by
-//! pre-release builds of 1.9.0; a segment that starts with it is refused at
-//! startup with an explicit error instead of being truncated as corrupt.
+//! MAGIC = `HJ03` (carries `source.database` and `source.session_settings`).
+//! `HJ02` (previous layout without `source.session_settings`) is still read
+//! seamlessly on startup recovery for backward compatibility. `HJ01` (bincode 1
+//! payloads) was only ever written by pre-release builds of 1.9.0; a segment
+//! that starts with it is refused at startup with an explicit error instead of
+//! being truncated as corrupt.
+//!
+//! Visible gap records are persisted durably in `gaps.log` using magic `HG01`
+//! (`MAGIC(4) | len(4, BE) | crc32(4, BE) | postcard(JournalGap)`) whenever
+//! recovery truncates a torn/corrupt record or the writer drops/loses a record.
+//! An exclusive per-run `owner.lock` (`flock`) guards `[journal] dir` and is
+//! released cleanly on shutdown or `SIGUSR2` handoff via [`JournalSink::release`].
 //! Boundary: the journal is written **after** the backend reported the commit
 //! (the proxy is not a participant in the backend's commit), so a crash
 //! between the two loses that record; the store is a faithful log of what
 //! this proxy observed, not a WAL that the backend waits on (D-02).
 
 use crate::config::{JournalFsync, JournalToml};
-use crate::transaction_journal::{JournalSink, TransactionJournalEntry};
+use crate::transaction_journal::{
+    GapKind, JournalEntry, JournalGap, JournalSink, Savepoint, SourceIdentity,
+    TransactionJournalEntry,
+};
+use crate::NodeId;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
-const MAGIC: [u8; 4] = *b"HJ02";
+/// Current record magic (includes `source.database` + `source.session_settings`).
+const MAGIC: [u8; 4] = *b"HJ03";
+/// Previous record magic (no `source.session_settings`); decoded transparently.
+const V2_MAGIC: [u8; 4] = *b"HJ02";
 /// Record magic of the pre-release bincode format (never shipped in a release).
 const LEGACY_MAGIC: [u8; 4] = *b"HJ01";
+/// Record magic for persistent visible gap records in `gaps.log`.
+const GAP_MAGIC: [u8; 4] = *b"HG01";
 const HEADER: usize = 12;
 const SEGMENT_PREFIX: &str = "journal-";
 const SEGMENT_SUFFIX: &str = ".log";
+const OWNER_LOCK_FILE: &str = "owner.lock";
+const GAP_LOG_FILE: &str = "gaps.log";
 /// Dropped records are logged at most this often.
 const DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Exact `HJ02` wire layout of [`SourceIdentity`] (without `session_settings`).
+#[derive(Deserialize)]
+struct V2SourceIdentity {
+    client_addr: String,
+    user: String,
+    database: String,
+    backend: String,
+    tenant: Option<String>,
+}
+
+/// Exact `HJ02` wire layout of [`TransactionJournalEntry`].
+#[derive(Deserialize)]
+struct V2TransactionJournalEntry {
+    tx_id: Uuid,
+    session_id: Uuid,
+    node_id: NodeId,
+    started_at: DateTime<Utc>,
+    start_lsn: u64,
+    entries: Vec<JournalEntry>,
+    current_sequence: u64,
+    active: bool,
+    has_mutations: bool,
+    savepoints: Vec<Savepoint>,
+    source: V2SourceIdentity,
+    commit_seq: Option<u64>,
+    committed_at: Option<DateTime<Utc>>,
+    commit_tag: Option<Cow<'static, str>>,
+    incomplete_reason: Option<String>,
+}
+
+impl From<V2TransactionJournalEntry> for TransactionJournalEntry {
+    fn from(v2: V2TransactionJournalEntry) -> Self {
+        let mut tx =
+            TransactionJournalEntry::new(v2.tx_id, v2.session_id, v2.node_id, v2.start_lsn)
+                .with_source(SourceIdentity {
+                    client_addr: v2.source.client_addr,
+                    user: v2.source.user,
+                    database: v2.source.database,
+                    backend: v2.source.backend,
+                    tenant: v2.source.tenant,
+                    session_settings: BTreeMap::new(),
+                });
+        tx.started_at = v2.started_at;
+        tx.entries = v2.entries;
+        tx.current_sequence = v2.current_sequence;
+        tx.active = v2.active;
+        tx.has_mutations = v2.has_mutations;
+        tx.savepoints = v2.savepoints;
+        tx.commit_seq = v2.commit_seq;
+        tx.committed_at = v2.committed_at;
+        tx.commit_tag = v2.commit_tag;
+        tx.incomplete_reason = v2.incomplete_reason;
+        tx
+    }
+}
+
+/// Persisted metadata written into `owner.lock` while holding the exclusive OS lock.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OwnerRecord {
+    pid: u32,
+    run_id: String,
+    started_at: String,
+    state: String,
+}
+
+/// Exclusive per-run owner lock on `[journal] dir`.
+///
+/// Uses `flock(LOCK_EX | LOCK_NB)` on Unix so a crashed process's lock is
+/// released automatically by the kernel while live duplicate writers fail
+/// closed with `WouldBlock`. Clean shutdown or `SIGUSR2` handoff calls
+/// [`OwnerLock::release`] to stamp `"state": "released"` before unlocking.
+struct OwnerLock {
+    file: File,
+    path: PathBuf,
+    record: OwnerRecord,
+}
+
+impl OwnerLock {
+    fn acquire(dir: &Path) -> io::Result<Self> {
+        let path = dir.join(OWNER_LOCK_FILE);
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!(
+                            "journal directory {} is exclusively locked by another active owner ({})",
+                            dir.display(),
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    return Err(io::Error::other(format!(
+                        "cannot acquire exclusive lock on {}: {}",
+                        path.display(),
+                        e
+                    )));
+                }
+            }
+        }
+        // Inspect prior owner record once we hold the exclusive lock.
+        let mut prev = String::new();
+        file.seek(SeekFrom::Start(0))?;
+        let _ = file.read_to_string(&mut prev);
+        if let Ok(prior) = serde_json::from_str::<OwnerRecord>(&prev) {
+            if prior.state == "active" {
+                tracing::warn!(
+                    path = %path.display(),
+                    prior_pid = prior.pid,
+                    prior_run_id = %prior.run_id,
+                    "previous journal owner did not release lock cleanly; running crash recovery"
+                );
+            }
+        }
+        let record = OwnerRecord {
+            pid: std::process::id(),
+            run_id: Uuid::new_v4().to_string(),
+            started_at: Utc::now().to_rfc3339(),
+            state: "active".to_string(),
+        };
+        Self::write_record(&mut file, &record)?;
+        Ok(Self { file, path, record })
+    }
+
+    fn write_record(file: &mut File, record: &OwnerRecord) -> io::Result<()> {
+        let bytes = serde_json::to_vec(record)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&bytes)?;
+        file.sync_data()
+    }
+
+    fn release(mut self) {
+        self.record.state = "released".to_string();
+        if let Err(e) = Self::write_record(&mut self.file, &self.record) {
+            tracing::warn!(path = %self.path.display(), error = %e, "failed to mark journal owner lock released");
+        }
+        // Dropping `self.file` releases the OS flock immediately.
+    }
+}
+
+fn gap_log_path(dir: &Path) -> PathBuf {
+    dir.join(GAP_LOG_FILE)
+}
+
+fn append_gap(dir: &Path, gap: &JournalGap, sync: bool) -> io::Result<()> {
+    let payload = postcard::to_stdvec(gap)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let path = gap_log_path(dir);
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    let mut buf = Vec::with_capacity(HEADER + payload.len());
+    buf.extend_from_slice(&GAP_MAGIC);
+    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&crc32(&payload).to_be_bytes());
+    buf.extend_from_slice(&payload);
+    file.write_all(&buf)?;
+    if sync {
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Read all persisted visible gap records from `gaps.log` without acquiring
+/// the exclusive writer lock.
+pub fn read_gaps(dir: &Path) -> io::Result<Vec<JournalGap>> {
+    let path = gap_log_path(dir);
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut reader = BufReader::new(file);
+    let mut out = Vec::new();
+    loop {
+        let mut header = [0u8; HEADER];
+        match reader.read_exact(&mut header[..1]) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+        if reader.read_exact(&mut header[1..]).is_err() {
+            break;
+        }
+        if header[..4] != GAP_MAGIC {
+            break;
+        }
+        let len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        let crc = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+        if len == 0 || len > 16 * 1024 * 1024 {
+            break;
+        }
+        let mut payload = vec![0u8; len];
+        if reader.read_exact(&mut payload).is_err() || crc32(&payload) != crc {
+            break;
+        }
+        match postcard::from_bytes::<JournalGap>(&payload) {
+            Ok(gap) => out.push(gap),
+            Err(_) => break,
+        }
+    }
+    Ok(out)
+}
 
 /// CRC-32 (IEEE 802.3), table-driven; no extra dependency.
 fn crc32(data: &[u8]) -> u32 {
@@ -111,11 +364,15 @@ pub struct Recovered {
     pub truncated_bytes: u64,
     /// Segments found.
     pub segments: usize,
+    /// Explicit visible gap records recovered from `gaps.log` plus any new
+    /// torn/corrupt segment gaps emitted during this open.
+    pub gaps: Vec<JournalGap>,
 }
 
 enum Msg {
     Record(Arc<TransactionJournalEntry>),
     Flush(mpsc::Sender<()>),
+    Release(mpsc::Sender<()>),
 }
 
 /// The `JournalSink` half: hands records to the writer thread.
@@ -134,6 +391,15 @@ impl SegmentSink {
     pub fn flush(&self) {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Msg::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(30));
+        }
+    }
+
+    /// Flush accepted records and release the exclusive `owner.lock` so a
+    /// successor process (for example during `SIGUSR2` handoff) can take over.
+    pub fn release(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Msg::Release(tx)).is_ok() {
             let _ = rx.recv_timeout(Duration::from_secs(30));
         }
     }
@@ -169,6 +435,10 @@ impl JournalSink for SegmentSink {
         SegmentSink::flush(self);
     }
 
+    fn release(&self) {
+        SegmentSink::release(self);
+    }
+
     fn lost(&self) -> u64 {
         self.lost.load(Ordering::Relaxed)
     }
@@ -183,27 +453,47 @@ struct DropLog {
 
 impl DropLog {
     /// Log what was dropped since the last time, if that is long enough ago
-    /// or `now` is set.
-    fn log(&mut self, now: bool) {
+    /// or `now` is set, and persist a visible `QueueDropped` gap record.
+    fn log(&mut self, now: bool, dir: Option<&Path>, after_commit_seq: u64) {
         let dropped = self.dropped.load(Ordering::Relaxed);
         let due = |at: Instant| at.elapsed() >= DROP_LOG_INTERVAL;
         if dropped == self.logged || !(now || self.logged_at.is_none_or(due)) {
             return;
         }
+        let delta = dropped - self.logged;
         tracing::warn!(
-            dropped = dropped - self.logged,
+            dropped = delta,
             total = dropped,
             "journal writer queue was full: committed transactions are missing from the \
              journal directory. Raise [journal] writer_queue or use faster storage"
         );
+        if let Some(dir) = dir {
+            let gap = JournalGap {
+                kind: GapKind::QueueDropped,
+                recorded_at: Utc::now(),
+                after_commit_seq,
+                segment: None,
+                offset: None,
+                lost_bytes: None,
+                count: delta,
+                detail: format!(
+                    "{delta} committed transaction(s) dropped because writer queue was full"
+                ),
+            };
+            if let Err(e) = append_gap(dir, &gap, false) {
+                tracing::debug!(error = %e, "failed to persist QueueDropped gap record");
+            }
+        }
         self.logged = dropped;
         self.logged_at = Some(Instant::now());
     }
 }
 
-/// The segmented store: recovery at open, then a writer thread.
+/// The segmented store: exclusive owner lock, recovery at open, then a writer thread.
 pub struct SegmentStore {
     cfg: StoreConfig,
+    owner_lock: Option<OwnerLock>,
+    last_commit_seq: u64,
 }
 
 fn segment_path(dir: &Path, first_seq: u64) -> PathBuf {
@@ -248,10 +538,10 @@ fn read_record(r: &mut BufReader<File>) -> io::Result<Option<TransactionJournalE
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "segment written by a pre-release build (record format HJ01, bincode); \
-             this version reads HJ02 only: move the journal directory aside to start fresh",
+             this version reads HJ02/HJ03 only: move the journal directory aside to start fresh",
         ));
     }
-    if header[..4] != MAGIC {
+    if header[..4] != MAGIC && header[..4] != V2_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "bad record magic",
@@ -274,9 +564,15 @@ fn read_record(r: &mut BufReader<File>) -> io::Result<Option<TransactionJournalE
             "record crc mismatch",
         ));
     }
-    postcard::from_bytes::<TransactionJournalEntry>(&payload)
-        .map(Some)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    if header[..4] == V2_MAGIC {
+        postcard::from_bytes::<V2TransactionJournalEntry>(&payload)
+            .map(|v2| Some(v2.into()))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    } else {
+        postcard::from_bytes::<TransactionJournalEntry>(&payload)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
 }
 
 #[cfg(unix)]
@@ -326,16 +622,71 @@ fn create_segment(dir: &Path, first_seq: u64) -> io::Result<(PathBuf, File)> {
 }
 
 impl SegmentStore {
-    /// Open (creating the directory) and recover the newest transactions,
-    /// bounded by `max_txs` / `max_bytes` (the journal's committed caps).
+    /// Open (creating the directory), acquire the exclusive per-run owner lock,
+    /// and recover the newest transactions and gap records, bounded by
+    /// `max_txs` / `max_bytes` (the journal's committed caps).
     pub fn open(
         cfg: StoreConfig,
         max_txs: usize,
         max_bytes: usize,
     ) -> io::Result<(Self, Recovered)> {
+        Self::open_with_lock_wait(cfg, max_txs, max_bytes, Duration::ZERO)
+    }
+
+    /// [`Self::open`], retrying the exclusive owner lock for up to `wait` so
+    /// a new binary started during a `SIGUSR2` handoff can take over once the
+    /// old owner calls [`TransactionJournal::release_sink`].
+    pub fn open_with_lock_wait(
+        cfg: StoreConfig,
+        max_txs: usize,
+        max_bytes: usize,
+        wait: Duration,
+    ) -> io::Result<(Self, Recovered)> {
         ensure_journal_dir(&cfg.dir)?;
-        let mut rec = Recovered::default();
-        let segments = list_segments(&cfg.dir)?;
+        let deadline = Instant::now() + wait;
+        let owner_lock = loop {
+            match OwnerLock::acquire(&cfg.dir) {
+                Ok(lock) => break lock,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && !wait.is_zero()
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let rec = Self::recover_dir(&cfg.dir, max_txs, max_bytes, true)?;
+        let last_commit_seq = rec.commit_seq_high;
+        Ok((
+            Self {
+                cfg,
+                owner_lock: Some(owner_lock),
+                last_commit_seq,
+            },
+            rec,
+        ))
+    }
+
+    /// Read-only inspection of segments and gap records without acquiring the
+    /// exclusive writer lock or truncating tails.
+    #[cfg(test)]
+    fn inspect(cfg: StoreConfig, max_txs: usize, max_bytes: usize) -> io::Result<Recovered> {
+        Self::recover_dir(&cfg.dir, max_txs, max_bytes, false)
+    }
+
+    fn recover_dir(
+        dir: &Path,
+        max_txs: usize,
+        max_bytes: usize,
+        repair: bool,
+    ) -> io::Result<Recovered> {
+        let mut rec = Recovered {
+            gaps: read_gaps(dir)?,
+            ..Recovered::default()
+        };
+        let segments = list_segments(dir)?;
         rec.segments = segments.len();
         // By commit sequence, then file position: sessions that commit at the
         // same time may reach the writer queue in another order.
@@ -376,19 +727,48 @@ impl SegmentStore {
                     Err(e) => {
                         let total = fs::metadata(path)?.len();
                         let torn = total.saturating_sub(good_end);
+                        let is_tail = i == last_idx;
                         tracing::warn!(
                             segment = %path.display(),
                             offset = good_end,
                             bytes = torn,
                             error = %e,
                             "journal segment ends in a torn/corrupt record; {}",
-                            if i == last_idx { "truncating" } else { "ignoring the tail" }
+                            if repair && is_tail { "truncating" } else { "ignoring the tail" }
                         );
                         rec.truncated_bytes += torn;
-                        if i == last_idx {
-                            let f = OpenOptions::new().write(true).open(path)?;
-                            f.set_len(good_end)?;
-                            f.sync_all()?;
+                        if repair {
+                            let seg_name =
+                                path.file_name().map(|n| n.to_string_lossy().into_owned());
+                            let already_recorded = !is_tail
+                                && rec.gaps.iter().any(|g| {
+                                    g.segment == seg_name
+                                        && g.offset == Some(good_end)
+                                        && g.lost_bytes == Some(torn)
+                                });
+                            if !already_recorded {
+                                let gap = JournalGap {
+                                    kind: if e.kind() == io::ErrorKind::UnexpectedEof {
+                                        GapKind::TornTail
+                                    } else {
+                                        GapKind::CorruptRecord
+                                    },
+                                    recorded_at: Utc::now(),
+                                    after_commit_seq: rec.commit_seq_high,
+                                    segment: seg_name,
+                                    offset: Some(good_end),
+                                    lost_bytes: Some(torn),
+                                    count: 1,
+                                    detail: format!("{e} at byte {good_end} ({torn} bytes lost)"),
+                                };
+                                append_gap(dir, &gap, true)?;
+                                rec.gaps.push(gap);
+                            }
+                            if is_tail {
+                                let f = OpenOptions::new().write(true).open(path)?;
+                                f.set_len(good_end)?;
+                                f.sync_all()?;
+                            }
                         }
                         break;
                     }
@@ -396,11 +776,11 @@ impl SegmentStore {
             }
         }
         rec.transactions = ring.into_values().collect();
-        Ok((Self { cfg }, rec))
+        Ok(rec)
     }
 
     /// Start the writer thread and return the sink to attach to the journal.
-    pub fn spawn_writer(self) -> io::Result<Arc<SegmentSink>> {
+    pub fn spawn_writer(mut self) -> io::Result<Arc<SegmentSink>> {
         let (tx, rx) = mpsc::sync_channel::<Msg>(self.cfg.queue);
         let healthy = Arc::new(AtomicBool::new(true));
         let lost = Arc::new(AtomicU64::new(0));
@@ -417,6 +797,8 @@ impl SegmentStore {
             dir: self.cfg.dir.clone(),
         });
         let cfg = self.cfg;
+        let mut owner_lock = self.owner_lock.take();
+        let mut last_commit_seq = self.last_commit_seq;
         let mut writer = Writer::open(cfg.clone())?;
         std::thread::Builder::new()
             .name("helios-journal-writer".into())
@@ -429,29 +811,60 @@ impl SegmentStore {
                         _ => Duration::from_secs(1),
                     };
                     match rx.recv_timeout(wait) {
-                        Ok(Msg::Record(tx)) => match writer.append(&tx) {
-                            Ok(()) => {
-                                dirty = true;
-                                if cfg.fsync == JournalFsync::Commit {
-                                    if let Err(e) = writer.sync() {
-                                        tracing::error!(error = %e, "journal fsync failed");
-                                        healthy.store(false, Ordering::Relaxed);
-                                    }
-                                    dirty = false;
-                                }
-                            }
-                            Err(e) => {
+                        Ok(Msg::Record(tx)) => {
+                            if owner_lock.is_none() {
                                 tracing::error!(
-                                    error = %e,
                                     commit_seq = tx.commit_seq.unwrap_or(0),
-                                    "journal append failed"
+                                    "journal append refused after owner lock release"
                                 );
                                 lost.fetch_add(1, Ordering::Relaxed);
                                 healthy.store(false, Ordering::Relaxed);
+                                continue;
                             }
-                        },
+                            match writer.append(&tx) {
+                                Ok(()) => {
+                                    if let Some(seq) = tx.commit_seq {
+                                        last_commit_seq = last_commit_seq.max(seq);
+                                    }
+                                    dirty = true;
+                                    if cfg.fsync == JournalFsync::Commit {
+                                        if let Err(e) = writer.sync() {
+                                            tracing::error!(error = %e, "journal fsync failed");
+                                            healthy.store(false, Ordering::Relaxed);
+                                        }
+                                        dirty = false;
+                                    }
+                                }
+                                Err(e) => {
+                                    let seq = tx.commit_seq.unwrap_or(last_commit_seq);
+                                    tracing::error!(
+                                        error = %e,
+                                        commit_seq = tx.commit_seq.unwrap_or(0),
+                                        "journal append failed"
+                                    );
+                                    lost.fetch_add(1, Ordering::Relaxed);
+                                    healthy.store(false, Ordering::Relaxed);
+                                    let gap = JournalGap {
+                                        kind: GapKind::WriteLost,
+                                        recorded_at: Utc::now(),
+                                        after_commit_seq: seq.saturating_sub(1),
+                                        segment: writer
+                                            .path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned()),
+                                        offset: Some(writer.len),
+                                        lost_bytes: None,
+                                        count: 1,
+                                        detail: format!("journal append failed: {e}"),
+                                    };
+                                    if let Err(ge) = append_gap(&cfg.dir, &gap, false) {
+                                        tracing::debug!(error = %ge, "failed to persist WriteLost gap record");
+                                    }
+                                }
+                            }
+                        }
                         Ok(Msg::Flush(done)) => {
-                            drops.log(true);
+                            drops.log(true, Some(&cfg.dir), last_commit_seq);
                             if let Err(e) = writer.flush_all() {
                                 tracing::error!(error = %e, "journal flush failed");
                                 healthy.store(false, Ordering::Relaxed);
@@ -460,14 +873,30 @@ impl SegmentStore {
                             last_sync = Instant::now();
                             let _ = done.send(());
                         }
+                        Ok(Msg::Release(done)) => {
+                            drops.log(true, Some(&cfg.dir), last_commit_seq);
+                            if let Err(e) = writer.flush_all() {
+                                tracing::error!(error = %e, "journal flush on release failed");
+                                healthy.store(false, Ordering::Relaxed);
+                            }
+                            dirty = false;
+                            if let Some(lock) = owner_lock.take() {
+                                lock.release();
+                            }
+                            healthy.store(false, Ordering::Relaxed);
+                            let _ = done.send(());
+                        }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => {
-                            drops.log(true);
+                            drops.log(true, Some(&cfg.dir), last_commit_seq);
                             let _ = writer.flush_all();
+                            if let Some(lock) = owner_lock.take() {
+                                lock.release();
+                            }
                             return;
                         }
                     }
-                    drops.log(false);
+                    drops.log(false, Some(&cfg.dir), last_commit_seq);
                     if dirty
                         && cfg.fsync == JournalFsync::Interval
                         && last_sync.elapsed() >= cfg.fsync_interval
@@ -666,6 +1095,7 @@ mod tests {
                 database: "d".into(),
                 backend: "b:5432".into(),
                 tenant: Some("t".into()),
+                session_settings: BTreeMap::new(),
             });
         t.add_entry(
             NewEntry {
@@ -804,7 +1234,7 @@ mod tests {
             assert!(sink.append(&Arc::new(tx(i, &format!("insert {i}")))));
         }
         journal.flush_sink();
-        let (_, rec) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
+        let rec = SegmentStore::inspect(cfg(dir.path()), 1000, usize::MAX).unwrap();
         assert_eq!(rec.records_read, 3, "flushed before the writer thread ends");
 
         // The marker of a transaction that was not captured is a record too.
@@ -813,7 +1243,7 @@ mod tests {
         incomplete.mark_incomplete("tenant journal byte budget exceeded");
         journal.record_committed_sync(incomplete, "COMMIT");
         journal.flush_sink();
-        let (_, reopened) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
+        let reopened = SegmentStore::inspect(cfg(dir.path()), 1000, usize::MAX).unwrap();
         assert!(
             reopened
                 .transactions
@@ -843,6 +1273,7 @@ mod tests {
         }
         sink.flush();
         assert!(sink.durable());
+        sink.release();
         drop(sink);
 
         let (_, rec) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
@@ -889,7 +1320,7 @@ mod tests {
         for i in 1..=10 {
             sink.append(&Arc::new(tx(i, "insert")));
         }
-        sink.flush();
+        sink.release();
         drop(sink);
         let (_, rec) = SegmentStore::open(cfg(dir.path()), 3, usize::MAX).unwrap();
         assert_eq!(rec.records_read, 10);
@@ -910,7 +1341,7 @@ mod tests {
         for i in 1..=3 {
             sink.append(&Arc::new(tx(i, "insert")));
         }
-        sink.flush();
+        sink.release();
         drop(sink);
         let (_, path, len) = list_segments(dir.path()).unwrap().pop().unwrap();
         // Chop the last record in half.
@@ -924,7 +1355,7 @@ mod tests {
         let (store, _) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
         let sink = store.spawn_writer().unwrap();
         sink.append(&Arc::new(tx(3, "insert again")));
-        sink.flush();
+        sink.release();
         drop(sink);
         let (_, rec) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
         assert_eq!(rec.records_read, 3);
@@ -954,7 +1385,7 @@ mod tests {
         for i in 1..=40 {
             sink.append(&Arc::new(tx(i, "insert into t values (1)")));
         }
-        sink.flush();
+        sink.release();
         drop(sink);
         let segments = list_segments(dir.path()).unwrap();
         assert!(segments.len() > 1, "rotation happened: {:?}", segments);
@@ -1005,13 +1436,13 @@ mod tests {
             logged: 0,
             logged_at: None,
         };
-        drops.log(false);
+        drops.log(false, None, 0);
         assert_eq!(drops.logged, 1);
         assert!(!sink.append(&Arc::new(tx(3, "c"))));
         drops.logged_at = Some(Instant::now() + Duration::from_secs(3600));
-        drops.log(false);
+        drops.log(false, None, 0);
         assert_eq!(drops.logged, 1, "logged a moment ago");
-        drops.log(true);
+        drops.log(true, None, 0);
         assert_eq!(drops.logged, 2);
     }
 
@@ -1126,5 +1557,190 @@ mod tests {
             let mode = fs::metadata(&seg_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "segment {} mode", seg_path.display());
         }
+    }
+
+    #[test]
+    fn exclusive_owner_lock_rejects_second_owner_and_allows_handoff_release() {
+        let dir = crate::test_tmp::tempdir();
+        let (store, _) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
+        let err = match SegmentStore::open(cfg(dir.path()), 1000, usize::MAX) {
+            Ok(_) => panic!("second live owner must be refused"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+
+        let sink = store.spawn_writer().unwrap();
+        assert!(sink.append(&Arc::new(tx(1, "insert into t values (1)"))));
+        let err = match SegmentStore::open(cfg(dir.path()), 1000, usize::MAX) {
+            Ok(_) => panic!("owner lock must stay held by writer thread"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+
+        // Simulate SIGUSR2 handoff: sibling waits for release while old owner flushes & releases.
+        let sink_for_handoff = sink.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            sink_for_handoff.release();
+        });
+        let (next_store, rec) = SegmentStore::open_with_lock_wait(
+            cfg(dir.path()),
+            1000,
+            usize::MAX,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        releaser.join().unwrap();
+        assert_eq!(rec.records_read, 1);
+        assert!(!sink.durable(), "released owner refuses further writes");
+        assert!(sink.append(&Arc::new(tx(2, "late write"))));
+        sink.flush();
+        assert_eq!(sink.lost(), 1);
+        drop(next_store);
+
+        let owner_meta = fs::read_to_string(dir.path().join(OWNER_LOCK_FILE)).unwrap();
+        let parsed: OwnerRecord = serde_json::from_str(&owner_meta).unwrap();
+        assert_eq!(parsed.state, "active");
+    }
+
+    #[test]
+    fn stale_active_owner_lock_after_crash_recovers_after_drop() {
+        let dir = crate::test_tmp::tempdir();
+        let lock = OwnerLock::acquire(dir.path()).unwrap();
+        let first_run = lock.record.run_id.clone();
+        // Dropping without calling `release()` simulates a crash: OS releases flock,
+        // metadata stays `"active"`.
+        drop(lock);
+        let raw = fs::read_to_string(dir.path().join(OWNER_LOCK_FILE)).unwrap();
+        let prior: OwnerRecord = serde_json::from_str(&raw).unwrap();
+        assert_eq!(prior.state, "active");
+
+        let (store, _) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
+        let after_raw = fs::read_to_string(dir.path().join(OWNER_LOCK_FILE)).unwrap();
+        let after: OwnerRecord = serde_json::from_str(&after_raw).unwrap();
+        assert_ne!(after.run_id, first_run);
+        assert_eq!(after.state, "active");
+        drop(store);
+    }
+
+    #[test]
+    fn torn_tail_emits_persistent_visible_gap_record_across_reopens() {
+        let dir = crate::test_tmp::tempdir();
+        let (store, _) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
+        let sink = store.spawn_writer().unwrap();
+        for i in 1..=3 {
+            assert!(sink.append(&Arc::new(tx(i, "insert"))));
+        }
+        sink.release();
+        drop(sink);
+
+        let (_, path, len) = list_segments(dir.path()).unwrap().pop().unwrap();
+        truncate_file(&path, len - 7).unwrap();
+
+        let (store, rec) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
+        assert_eq!(rec.records_read, 2);
+        assert!(rec.truncated_bytes > 0);
+        assert_eq!(rec.gaps.len(), 1);
+        assert_eq!(rec.gaps[0].kind, GapKind::TornTail);
+        assert_eq!(rec.gaps[0].after_commit_seq, 2);
+        assert_eq!(rec.gaps[0].lost_bytes, Some(rec.truncated_bytes));
+
+        let sink = store.spawn_writer().unwrap();
+        assert!(sink.append(&Arc::new(tx(3, "replayed"))));
+        sink.release();
+        drop(sink);
+
+        // Next clean open still surfaces the historical torn-tail gap record.
+        let (_, rec2) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
+        assert_eq!(rec2.records_read, 3);
+        assert_eq!(rec2.truncated_bytes, 0);
+        assert_eq!(rec2.gaps.len(), 1);
+        assert_eq!(rec2.gaps[0].kind, GapKind::TornTail);
+    }
+
+    #[test]
+    fn hj02_legacy_record_decodes_cleanly_alongside_hj03_source_metadata() {
+        #[derive(Serialize)]
+        struct LegacySource {
+            client_addr: String,
+            user: String,
+            database: String,
+            backend: String,
+            tenant: Option<String>,
+        }
+        #[derive(Serialize)]
+        struct LegacyTx {
+            tx_id: Uuid,
+            session_id: Uuid,
+            node_id: NodeId,
+            started_at: DateTime<Utc>,
+            start_lsn: u64,
+            entries: Vec<JournalEntry>,
+            current_sequence: u64,
+            active: bool,
+            has_mutations: bool,
+            savepoints: Vec<Savepoint>,
+            source: LegacySource,
+            commit_seq: Option<u64>,
+            committed_at: Option<DateTime<Utc>>,
+            commit_tag: Option<Cow<'static, str>>,
+            incomplete_reason: Option<String>,
+        }
+
+        let dir = crate::test_tmp::tempdir();
+        let legacy = LegacyTx {
+            tx_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            node_id: NodeId::new(),
+            started_at: Utc::now(),
+            start_lsn: 0,
+            entries: Vec::new(),
+            current_sequence: 0,
+            active: false,
+            has_mutations: false,
+            savepoints: Vec::new(),
+            source: LegacySource {
+                client_addr: "127.0.0.1:42".into(),
+                user: "legacy_user".into(),
+                database: "legacy_db".into(),
+                backend: "pg:5432".into(),
+                tenant: Some("t1".into()),
+            },
+            commit_seq: Some(1),
+            committed_at: Some(Utc::now()),
+            commit_tag: Some(Cow::Borrowed("COMMIT")),
+            incomplete_reason: None,
+        };
+        let payload = postcard::to_stdvec(&legacy).unwrap();
+        let mut raw = Vec::with_capacity(HEADER + payload.len());
+        raw.extend_from_slice(&V2_MAGIC);
+        raw.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&crc32(&payload).to_be_bytes());
+        raw.extend_from_slice(&payload);
+        fs::write(segment_path(dir.path(), 1), &raw).unwrap();
+
+        let (store, rec) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
+        assert_eq!(rec.records_read, 1);
+        assert_eq!(rec.transactions[0].source.database, "legacy_db");
+        assert!(rec.transactions[0].source.session_settings.is_empty());
+
+        let mut settings = BTreeMap::new();
+        settings.insert("search_path".to_string(), "tenant_a,public".to_string());
+        settings.insert("TimeZone".to_string(), "UTC".to_string());
+        let mut v3 = tx(2, "update accounts set balance = 1");
+        v3.source.database = "billing".into();
+        v3.source = v3.source.with_session_settings(settings.clone());
+
+        let sink = store.spawn_writer().unwrap();
+        assert!(sink.append(&Arc::new(v3)));
+        sink.release();
+        drop(sink);
+
+        let (_, reopened) = SegmentStore::open(cfg(dir.path()), 1000, usize::MAX).unwrap();
+        assert_eq!(reopened.records_read, 2);
+        assert_eq!(reopened.transactions[0].source.database, "legacy_db");
+        assert!(reopened.transactions[0].source.session_settings.is_empty());
+        assert_eq!(reopened.transactions[1].source.database, "billing");
+        assert_eq!(reopened.transactions[1].source.session_settings, settings);
     }
 }

@@ -346,7 +346,7 @@ impl ProxyServer {
             stream
                 .write_all(&bytes)
                 .await
-                .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+                .map_err(|e| ProxyError::client_error(format!("Client write error: {e}")))?;
             state
                 .metrics
                 .bytes_sent
@@ -366,7 +366,7 @@ impl ProxyServer {
                 stream
                     .write_all(&bytes)
                     .await
-                    .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+                    .map_err(|e| ProxyError::client_error(format!("Client write error: {e}")))?;
                 state
                     .metrics
                     .bytes_sent
@@ -378,7 +378,7 @@ impl ProxyServer {
                 stream
                     .write_all(&bytes)
                     .await
-                    .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+                    .map_err(|e| ProxyError::client_error(format!("Client write error: {e}")))?;
                 state
                     .metrics
                     .bytes_sent
@@ -1638,7 +1638,7 @@ impl ProxyServer {
         stream
             .write_all(&resp)
             .await
-            .map_err(|e| ProxyError::Network(format!("Client write error: {}", e)))?;
+            .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
         super::worker_local::record_bytes_sent(&state.metrics, resp.len() as u64);
         if simple {
             // An extended cycle is counted at its Sync.
@@ -3310,7 +3310,7 @@ impl ProxyServer {
                             cycle_refused = false;
                             let rfq = Self::create_ready_for_query(b'I');
                             stream.write_all(&rfq).await.map_err(|e| {
-                                ProxyError::Network(format!("Client write error: {}", e))
+                                ProxyError::client_error(format!("Client write error: {}", e))
                             })?;
                             super::worker_local::record_bytes_sent(
                                 &state.metrics,
@@ -3957,7 +3957,7 @@ impl ProxyServer {
                                 r
                             };
                             stream.write_all(&resp).await.map_err(|e| {
-                                ProxyError::Network(format!("Client write error: {}", e))
+                                ProxyError::client_error(format!("Client write error: {}", e))
                             })?;
                             // Nothing reached a backend: no setting changed.
                             tr.skip_settings = true;
@@ -4038,6 +4038,7 @@ impl ProxyServer {
                                     phase: FaultPhase::NotDelivered,
                                     progress: ResponseProgress::default(),
                                     kind: None,
+                                    class: crate::FailureClass::NodeFault,
                                     error: "backend connection closed while the session was idle"
                                         .to_string(),
                                 });
@@ -4927,7 +4928,7 @@ impl ProxyServer {
                                     resp.extend_from_slice(&Self::create_ready_for_query(status));
                                 }
                                 stream.write_all(&resp).await.map_err(|e| {
-                                    ProxyError::Network(format!("Client write error: {}", e))
+                                    ProxyError::client_error(format!("Client write error: {}", e))
                                 })?;
                                 super::worker_local::record_bytes_sent(
                                     &state.metrics,
@@ -4983,7 +4984,10 @@ impl ProxyServer {
                                 }
                                 if !resp.is_empty() {
                                     stream.write_all(&resp).await.map_err(|e| {
-                                        ProxyError::Network(format!("Client write error: {}", e))
+                                        ProxyError::client_error(format!(
+                                            "Client write error: {}",
+                                            e
+                                        ))
                                     })?;
                                     state
                                         .metrics
@@ -5153,7 +5157,7 @@ impl ProxyServer {
                             // A statement hook refused the cycle at this
                             // point: nothing of the batch reaches a backend.
                             stream.write_all(&refusal).await.map_err(|e| {
-                                ProxyError::Network(format!("Client write error: {}", e))
+                                ProxyError::client_error(format!("Client write error: {}", e))
                             })?;
                             (None, refusal.len() as u64)
                         } else if ends_refused {
@@ -5165,13 +5169,13 @@ impl ProxyServer {
                                     .load(std::sync::atomic::Ordering::Relaxed),
                             );
                             stream.write_all(&rfq).await.map_err(|e| {
-                                ProxyError::Network(format!("Client write error: {}", e))
+                                ProxyError::client_error(format!("Client write error: {}", e))
                             })?;
                             (None, rfq.len() as u64)
                         } else if let Some((reply, parsed_unnamed)) = plugin_reply.take() {
                             // Answered by a plugin: no backend saw the cycle.
                             stream.write_all(&reply).await.map_err(|e| {
-                                ProxyError::Network(format!("Client write error: {}", e))
+                                ProxyError::client_error(format!("Client write error: {}", e))
                             })?;
                             // The client's unnamed portal is the plugin's now
                             // (its unnamed statement too when it sent the
@@ -5193,7 +5197,7 @@ impl ProxyServer {
                         } else if let Some(reply) = oads_reply.take() {
                             // Answered synthetically by an OADS hook.
                             stream.write_all(&reply).await.map_err(|e| {
-                                ProxyError::Network(format!("Client write error: {}", e))
+                                ProxyError::client_error(format!("Client write error: {}", e))
                             })?;
                             Self::orphan_unnamed(
                                 conns,
@@ -5222,6 +5226,7 @@ impl ProxyServer {
                                         phase: FaultPhase::NotDelivered,
                                         progress: ResponseProgress::default(),
                                         kind: None,
+                                        class: crate::FailureClass::NodeFault,
                                         error:
                                             "backend connection closed while the session was idle"
                                                 .to_string(),
@@ -6044,8 +6049,16 @@ impl ProxyServer {
                     // ---- COPY sub-protocol (client -> backend) ----
                     MessageType::CopyData | MessageType::CopyDone | MessageType::CopyFail => {
                         if state.sharding.is_some() && Self::has_pending_sharded_copy(session) {
-                            Self::handle_sharded_copy_msg(stream, &msg, session, state, config)
-                                .await?;
+                            Self::handle_sharded_copy_msg_in_tx(
+                                stream,
+                                conns,
+                                current_node.as_deref(),
+                                &msg,
+                                session,
+                                state,
+                                config,
+                            )
+                            .await?;
                             continue;
                         }
                         let is_copy_end =
@@ -6078,7 +6091,12 @@ impl ProxyServer {
                                     // error, then close (never a bare drop).
                                     let node = current_node.clone().unwrap_or_default();
                                     let err = format!("Backend copy write error: {}", e);
-                                    Self::record_backend_failure(state, &node, &err);
+                                    Self::record_backend_failure_class(
+                                        state,
+                                        &node,
+                                        crate::FailureClass::NodeFault,
+                                        &err,
+                                    );
                                     Self::abandon_conn(conns, &node, session, state).await;
                                     session
                                         .copy_in_progress
@@ -6169,10 +6187,12 @@ impl ProxyServer {
                                         }
                                         Err(e) => {
                                             let err = e.to_string();
-                                            let client_gone = err.contains("Client");
+                                            let client_gone = e.class.is_client_error();
                                             let ended = e.progress.terminal || e.progress.raw;
                                             if !client_gone && !ended {
-                                                Self::record_backend_failure(state, &node, &err);
+                                                Self::record_backend_failure_class(
+                                                    state, &node, e.class, &err,
+                                                );
                                             }
                                             Self::abandon_conn(conns, &node, session, state).await;
                                             if client_gone {

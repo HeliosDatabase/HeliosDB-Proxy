@@ -30,11 +30,260 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use parking_lot::RwLock;
 use wasmtime::{Caller, Linker, Memory};
 
 use super::runtime::PluginError;
+
+/// Encoded ABI 1.1 version returned by `env.abi_version()` (`(major << 16) | minor`).
+pub const HOST_ABI_VERSION_CODE: i32 = 0x0001_0001;
+
+/// Result of an atomic check-and-increment counter operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CounterOutcome {
+    /// Increment fit within the limit; carries the new counter value.
+    Allowed(i64),
+    /// Increment would exceed the limit; counter unchanged, carries current value.
+    Exceeded(i64),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CounterEntry {
+    value: i64,
+    window_start_ns: Option<u64>,
+}
+
+type PluginCounterMap = HashMap<String, HashMap<Vec<u8>, CounterEntry>>;
+
+/// Thread-safe, per-plugin namespaced atomic counter backend backing ABI 1.1
+/// host imports (`counter_get`, `counter_add`, `counter_try_add`,
+/// `counter_window_try_add`, `counter_reset`).
+///
+/// Every read-modify-write executes under one write lock so concurrent hook
+/// invocations enforce exact budgets with no lost updates or overshoots.
+#[derive(Clone, Default)]
+pub struct CounterBackend {
+    inner: Arc<RwLock<PluginCounterMap>>,
+    max_key_bytes: usize,
+    max_keys_per_plugin: usize,
+    max_plugins: usize,
+}
+
+impl CounterBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Construct with explicit caps. `0` on any field means unlimited.
+    pub fn with_limits(
+        max_key_bytes: usize,
+        max_keys_per_plugin: usize,
+        max_plugins: usize,
+    ) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(HashMap::new())),
+            max_key_bytes,
+            max_keys_per_plugin,
+            max_plugins,
+        }
+    }
+
+    fn can_insert_new_key(
+        &self,
+        store: &HashMap<String, HashMap<Vec<u8>, CounterEntry>>,
+        plugin: &str,
+        key: &[u8],
+    ) -> bool {
+        let ns_exists = store.contains_key(plugin);
+        if self.max_plugins != 0 && !ns_exists && store.len() >= self.max_plugins {
+            return false;
+        }
+        let key_exists = store.get(plugin).is_some_and(|m| m.contains_key(key));
+        if self.max_keys_per_plugin != 0 && !key_exists {
+            let cur = store.get(plugin).map_or(0, |m| m.len());
+            if cur >= self.max_keys_per_plugin {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Read the current value of `(plugin, key)`. `None` if absent.
+    pub fn get(&self, plugin: &str, key: &[u8]) -> Option<i64> {
+        let g = self.inner.read();
+        g.get(plugin).and_then(|m| m.get(key)).map(|e| e.value)
+    }
+
+    /// Atomically add `delta` to `(plugin, key)`, failing closed (`None`) on
+    /// integer overflow or cap breach.
+    pub fn add(&self, plugin: &str, key: &[u8], delta: i64) -> Option<i64> {
+        if self.max_key_bytes != 0 && key.len() > self.max_key_bytes {
+            return None;
+        }
+        let mut g = self.inner.write();
+        if !self.can_insert_new_key(&g, plugin, key) {
+            return None;
+        }
+        let current = g
+            .get(plugin)
+            .and_then(|m| m.get(key))
+            .map_or(0, |e| e.value);
+        let next = current.checked_add(delta)?;
+        if let Some(m) = g.get_mut(plugin) {
+            if let Some(entry) = m.get_mut(key) {
+                entry.value = next;
+            } else {
+                m.insert(
+                    key.to_vec(),
+                    CounterEntry {
+                        value: next,
+                        window_start_ns: None,
+                    },
+                );
+            }
+        } else {
+            let mut m = HashMap::new();
+            m.insert(
+                key.to_vec(),
+                CounterEntry {
+                    value: next,
+                    window_start_ns: None,
+                },
+            );
+            g.insert(plugin.to_string(), m);
+        }
+        Some(next)
+    }
+
+    /// Atomically increment `(plugin, key)` by `delta` iff the resulting value
+    /// is `<= limit`. Returns `None` on overflow or cap breach.
+    pub fn try_add_within(
+        &self,
+        plugin: &str,
+        key: &[u8],
+        delta: i64,
+        limit: i64,
+    ) -> Option<CounterOutcome> {
+        if self.max_key_bytes != 0 && key.len() > self.max_key_bytes {
+            return None;
+        }
+        let mut g = self.inner.write();
+        let current = g
+            .get(plugin)
+            .and_then(|m| m.get(key))
+            .map_or(0, |e| e.value);
+        let next = current.checked_add(delta)?;
+        if next > limit {
+            return Some(CounterOutcome::Exceeded(current));
+        }
+        if !self.can_insert_new_key(&g, plugin, key) {
+            return None;
+        }
+        if let Some(m) = g.get_mut(plugin) {
+            if let Some(entry) = m.get_mut(key) {
+                entry.value = next;
+            } else {
+                m.insert(
+                    key.to_vec(),
+                    CounterEntry {
+                        value: next,
+                        window_start_ns: None,
+                    },
+                );
+            }
+        } else {
+            let mut m = HashMap::new();
+            m.insert(
+                key.to_vec(),
+                CounterEntry {
+                    value: next,
+                    window_start_ns: None,
+                },
+            );
+            g.insert(plugin.to_string(), m);
+        }
+        Some(CounterOutcome::Allowed(next))
+    }
+
+    /// Atomically check-and-increment a monotonic fixed-window counter.
+    /// When `now_ns - window_start_ns >= window_ns`, the window resets to `0`
+    /// before checking `delta <= limit`. Returns `None` on `window_ns == 0`,
+    /// overflow, or cap breach.
+    pub fn window_try_add(
+        &self,
+        plugin: &str,
+        key: &[u8],
+        delta: i64,
+        limit: i64,
+        window_ns: u64,
+        now_ns: u64,
+    ) -> Option<CounterOutcome> {
+        if window_ns == 0 || (self.max_key_bytes != 0 && key.len() > self.max_key_bytes) {
+            return None;
+        }
+        let mut g = self.inner.write();
+        let existing = g.get(plugin).and_then(|m| m.get(key)).copied();
+        let (base, window_start, rolled) = match existing {
+            Some(entry) => match entry.window_start_ns {
+                Some(start) if now_ns.saturating_sub(start) < window_ns => {
+                    (entry.value, start, false)
+                }
+                _ => (0, now_ns, true),
+            },
+            None => (0, now_ns, true),
+        };
+        let next = base.checked_add(delta)?;
+        if next > limit {
+            if rolled && existing.is_some() {
+                if let Some(entry) = g.get_mut(plugin).and_then(|m| m.get_mut(key)) {
+                    entry.value = 0;
+                    entry.window_start_ns = Some(window_start);
+                }
+            }
+            return Some(CounterOutcome::Exceeded(base));
+        }
+        if !self.can_insert_new_key(&g, plugin, key) {
+            return None;
+        }
+        if let Some(m) = g.get_mut(plugin) {
+            m.insert(
+                key.to_vec(),
+                CounterEntry {
+                    value: next,
+                    window_start_ns: Some(window_start),
+                },
+            );
+        } else {
+            let mut m = HashMap::new();
+            m.insert(
+                key.to_vec(),
+                CounterEntry {
+                    value: next,
+                    window_start_ns: Some(window_start),
+                },
+            );
+            g.insert(plugin.to_string(), m);
+        }
+        Some(CounterOutcome::Allowed(next))
+    }
+
+    /// Delete `(plugin, key)`, dropping the namespace if it becomes empty.
+    pub fn reset(&self, plugin: &str, key: &[u8]) {
+        let mut g = self.inner.write();
+        let now_empty = match g.get_mut(plugin) {
+            Some(m) => {
+                m.remove(key);
+                m.is_empty()
+            }
+            None => false,
+        };
+        if now_empty {
+            g.remove(plugin);
+        }
+    }
+}
 
 /// KV store type alias: plugin-name -> (key -> value)
 type KvStore = HashMap<String, HashMap<Vec<u8>, Vec<u8>>>;
@@ -283,6 +532,11 @@ impl KvBackend {
 pub struct StoreCtx {
     pub plugin_name: String,
     pub kv: KvBackend,
+    /// Shared per-plugin atomic counters (ABI 1.1).
+    pub counters: CounterBackend,
+    /// Process-local monotonic origin backing `env.monotonic_nanos` and
+    /// `env.counter_window_try_add`.
+    pub monotonic_origin: Instant,
     /// The call's resource limits (linear-memory size, instance count),
     /// installed as the store's limiter.
     pub limits: wasmtime::StoreLimits,
@@ -434,6 +688,214 @@ pub fn register_crypto_imports(linker: &mut Linker<StoreCtx>) -> Result<(), Plug
     Ok(())
 }
 
+/// Register ABI 1.1 host imports under `env`:
+///
+/// - `abi_version() -> i32`: returns `HOST_ABI_VERSION_CODE` (`0x0001_0001`).
+/// - `monotonic_nanos() -> i64`: nanoseconds since runtime creation (non-decreasing).
+/// - `counter_get(key_ptr, key_len, out_ptr) -> i32`: writes `i64` LE at `out_ptr`;
+///   returns `0` if found, `1` if absent (writes `0`), `-1` on error.
+/// - `counter_add(key_ptr, key_len, delta: i64, out_ptr) -> i32`: atomic add;
+///   writes new `i64` LE at `out_ptr`; returns `0` on success, `-1` on error/overflow.
+/// - `counter_try_add(key_ptr, key_len, delta: i64, limit: i64, out_ptr) -> i32`:
+///   atomic check-and-add; returns `0` if allowed (writes new value), `1` if
+///   exceeded (counter unchanged, writes current value), `-1` on error/overflow.
+/// - `counter_window_try_add(key_ptr, key_len, delta: i64, limit: i64, window_ns: i64, out_ptr) -> i32`:
+///   atomic monotonic fixed-window check-and-add; same return codes as `counter_try_add`.
+/// - `counter_reset(key_ptr, key_len) -> i32`: deletes key; `0` on success, `-1` on error.
+pub fn register_abi_1_1_imports(linker: &mut Linker<StoreCtx>) -> Result<(), PluginError> {
+    linker
+        .func_wrap("env", "abi_version", |_: Caller<'_, StoreCtx>| -> i32 {
+            HOST_ABI_VERSION_CODE
+        })
+        .map_err(|e| PluginError::RuntimeError(format!("link abi_version: {}", e)))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "monotonic_nanos",
+            |caller: Caller<'_, StoreCtx>| -> i64 {
+                i64::try_from(caller.data().monotonic_origin.elapsed().as_nanos())
+                    .unwrap_or(i64::MAX)
+            },
+        )
+        .map_err(|e| PluginError::RuntimeError(format!("link monotonic_nanos: {}", e)))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "counter_get",
+            |mut caller: Caller<'_, StoreCtx>, key_ptr: i32, key_len: i32, out_ptr: i32| -> i32 {
+                let memory = match get_memory(&mut caller) {
+                    Some(m) => m,
+                    None => return -1,
+                };
+                let key = match read_bytes(&memory, &caller, key_ptr, key_len) {
+                    Some(b) => b,
+                    None => return -1,
+                };
+                let (status, val) = {
+                    let data = caller.data();
+                    match data.counters.get(&data.plugin_name, &key) {
+                        Some(v) => (0, v),
+                        None => (1, 0),
+                    }
+                };
+                if write_bytes(&memory, &mut caller, out_ptr, &val.to_le_bytes()).is_err() {
+                    return -1;
+                }
+                status
+            },
+        )
+        .map_err(|e| PluginError::RuntimeError(format!("link counter_get: {}", e)))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "counter_add",
+            |mut caller: Caller<'_, StoreCtx>,
+             key_ptr: i32,
+             key_len: i32,
+             delta: i64,
+             out_ptr: i32|
+             -> i32 {
+                let memory = match get_memory(&mut caller) {
+                    Some(m) => m,
+                    None => return -1,
+                };
+                let key = match read_bytes(&memory, &caller, key_ptr, key_len) {
+                    Some(b) => b,
+                    None => return -1,
+                };
+                let next = {
+                    let data = caller.data();
+                    match data.counters.add(&data.plugin_name, &key, delta) {
+                        Some(v) => v,
+                        None => return -1,
+                    }
+                };
+                if write_bytes(&memory, &mut caller, out_ptr, &next.to_le_bytes()).is_err() {
+                    return -1;
+                }
+                0
+            },
+        )
+        .map_err(|e| PluginError::RuntimeError(format!("link counter_add: {}", e)))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "counter_try_add",
+            |mut caller: Caller<'_, StoreCtx>,
+             key_ptr: i32,
+             key_len: i32,
+             delta: i64,
+             limit: i64,
+             out_ptr: i32|
+             -> i32 {
+                let memory = match get_memory(&mut caller) {
+                    Some(m) => m,
+                    None => return -1,
+                };
+                let key = match read_bytes(&memory, &caller, key_ptr, key_len) {
+                    Some(b) => b,
+                    None => return -1,
+                };
+                let outcome = {
+                    let data = caller.data();
+                    match data
+                        .counters
+                        .try_add_within(&data.plugin_name, &key, delta, limit)
+                    {
+                        Some(o) => o,
+                        None => return -1,
+                    }
+                };
+                let (code, val) = match outcome {
+                    CounterOutcome::Allowed(v) => (0, v),
+                    CounterOutcome::Exceeded(v) => (1, v),
+                };
+                if write_bytes(&memory, &mut caller, out_ptr, &val.to_le_bytes()).is_err() {
+                    return -1;
+                }
+                code
+            },
+        )
+        .map_err(|e| PluginError::RuntimeError(format!("link counter_try_add: {}", e)))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "counter_window_try_add",
+            |mut caller: Caller<'_, StoreCtx>,
+             key_ptr: i32,
+             key_len: i32,
+             delta: i64,
+             limit: i64,
+             window_ns: i64,
+             out_ptr: i32|
+             -> i32 {
+                if window_ns <= 0 {
+                    return -1;
+                }
+                let memory = match get_memory(&mut caller) {
+                    Some(m) => m,
+                    None => return -1,
+                };
+                let key = match read_bytes(&memory, &caller, key_ptr, key_len) {
+                    Some(b) => b,
+                    None => return -1,
+                };
+                let outcome = {
+                    let data = caller.data();
+                    let now_ns = u64::try_from(data.monotonic_origin.elapsed().as_nanos())
+                        .unwrap_or(u64::MAX);
+                    match data.counters.window_try_add(
+                        &data.plugin_name,
+                        &key,
+                        delta,
+                        limit,
+                        window_ns as u64,
+                        now_ns,
+                    ) {
+                        Some(o) => o,
+                        None => return -1,
+                    }
+                };
+                let (code, val) = match outcome {
+                    CounterOutcome::Allowed(v) => (0, v),
+                    CounterOutcome::Exceeded(v) => (1, v),
+                };
+                if write_bytes(&memory, &mut caller, out_ptr, &val.to_le_bytes()).is_err() {
+                    return -1;
+                }
+                code
+            },
+        )
+        .map_err(|e| PluginError::RuntimeError(format!("link counter_window_try_add: {}", e)))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "counter_reset",
+            |mut caller: Caller<'_, StoreCtx>, key_ptr: i32, key_len: i32| -> i32 {
+                let memory = match get_memory(&mut caller) {
+                    Some(m) => m,
+                    None => return -1,
+                };
+                let key = match read_bytes(&memory, &caller, key_ptr, key_len) {
+                    Some(b) => b,
+                    None => return -1,
+                };
+                let data = caller.data();
+                data.counters.reset(&data.plugin_name, &key);
+                0
+            },
+        )
+        .map_err(|e| PluginError::RuntimeError(format!("link counter_reset: {}", e)))?;
+
+    Ok(())
+}
+
 fn get_memory(caller: &mut Caller<'_, StoreCtx>) -> Option<Memory> {
     caller.get_export("memory").and_then(|e| e.into_memory())
 }
@@ -444,7 +906,7 @@ fn read_bytes(
     ptr: i32,
     len: i32,
 ) -> Option<Vec<u8>> {
-    if len < 0 {
+    if ptr < 0 || len < 0 {
         return None;
     }
     let start = ptr as usize;
@@ -459,6 +921,9 @@ fn write_bytes(
     ptr: i32,
     bytes: &[u8],
 ) -> Result<(), ()> {
+    if ptr < 0 {
+        return Err(());
+    }
     let start = ptr as usize;
     let end = start.checked_add(bytes.len()).ok_or(())?;
     let data = memory.data_mut(caller);
@@ -647,5 +1112,59 @@ mod tests {
         kv.delete("p", b"k");
         assert!(kv.set("q", b"k".to_vec(), b"aaaa".to_vec()));
         assert_eq!(kv.get("q", b"k"), Some(b"aaaa".to_vec()));
+    }
+
+    #[test]
+    fn counter_backend_enforces_isolation_caps_overflow_and_windows() {
+        let c = CounterBackend::with_limits(8, 2, 2);
+        assert_eq!(c.get("a", b"k"), None);
+        assert_eq!(
+            c.try_add_within("a", b"k", 2, 3),
+            Some(CounterOutcome::Allowed(2))
+        );
+        assert_eq!(
+            c.try_add_within("a", b"k", 2, 3),
+            Some(CounterOutcome::Exceeded(2))
+        );
+        assert_eq!(c.get("a", b"k"), Some(2));
+        // Separate plugin namespace is isolated.
+        assert_eq!(c.get("b", b"k"), None);
+        assert_eq!(c.add("b", b"k", 10), Some(10));
+        // Plugin namespace cap of 2 blocks "c".
+        assert_eq!(c.add("c", b"k", 1), None);
+        // Key cap of 2 per plugin blocks third key in "a", oversized key refused.
+        assert_eq!(c.add("a", b"k2", 1), Some(1));
+        assert_eq!(c.add("a", b"k3", 1), None);
+        assert_eq!(c.add("a", b"123456789", 1), None);
+        // Exceeded budget does not insert a phantom key when key is absent.
+        assert_eq!(
+            c.try_add_within("a", b"k3", 5, 3),
+            Some(CounterOutcome::Exceeded(0))
+        );
+        // Overflow fails closed.
+        assert_eq!(c.add("a", b"k", i64::MAX), None);
+        // Reset reclaims namespace slot when drained.
+        c.reset("b", b"k");
+        assert_eq!(c.add("c", b"k", 7), Some(7));
+
+        // Monotonic window counter resets when window elapses.
+        let wc = CounterBackend::new();
+        assert_eq!(
+            wc.window_try_add("p", b"w", 1, 2, 1_000, 100),
+            Some(CounterOutcome::Allowed(1))
+        );
+        assert_eq!(
+            wc.window_try_add("p", b"w", 1, 2, 1_000, 500),
+            Some(CounterOutcome::Allowed(2))
+        );
+        assert_eq!(
+            wc.window_try_add("p", b"w", 1, 2, 1_000, 900),
+            Some(CounterOutcome::Exceeded(2))
+        );
+        assert_eq!(
+            wc.window_try_add("p", b"w", 1, 2, 1_000, 1_100),
+            Some(CounterOutcome::Allowed(1))
+        );
+        assert_eq!(wc.window_try_add("p", b"w", 1, 2, 0, 1_200), None);
     }
 }

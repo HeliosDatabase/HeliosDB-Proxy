@@ -1055,7 +1055,12 @@ impl ProxyServer {
         let mut backend = match Self::connect_backend_stream(node_addr, config, state).await {
             Ok(s) => s,
             Err(e) => {
-                Self::note_backend_failure(state, node_addr, &e.to_string());
+                Self::note_backend_failure_class(
+                    state,
+                    node_addr,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
                 return Err(e);
             }
         };
@@ -1150,7 +1155,12 @@ impl ProxyServer {
                         return Err(StartupAttemptError::Fatal(e));
                     }
                     Err(StartupAttemptError::Fatal(e)) => {
-                        Self::note_backend_failure(state, node_addr, &e.to_string());
+                        Self::note_backend_failure_class(
+                            state,
+                            node_addr,
+                            Self::classify_proxy_error(&e),
+                            &e.to_string(),
+                        );
                         let err = Self::create_error_response(
                             "08006",
                             &format!("backend authentication failed: {}", e),
@@ -1488,7 +1498,7 @@ impl ProxyServer {
                         client_stream
                             .write_all(&relay)
                             .await
-                            .map_err(|e| StartupAttemptError::Fatal(ProxyError::Network(format!("Client auth write error: {}", e))))?;
+                            .map_err(|e| StartupAttemptError::Fatal(ProxyError::client_error(format!("Client auth write error: {}", e))))?;
                         relayed_any = true;
                     }
                     if let Some(result) = outcome {
@@ -1497,7 +1507,7 @@ impl ProxyServer {
                 }
                 r = client_stream.read(&mut cbuf) => {
                     let n = r.map_err(|e| {
-                        StartupAttemptError::Fatal(ProxyError::Network(format!("Client auth read error: {}", e)))
+                        StartupAttemptError::Fatal(ProxyError::client_error(format!("Client auth read error: {}", e)))
                     })?;
                     if n == 0 {
                         return Err(StartupAttemptError::Fatal(ProxyError::Connection(

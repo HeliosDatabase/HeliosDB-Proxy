@@ -55,6 +55,7 @@ pub use metrics::{
 };
 
 mod tr;
+pub(crate) use tr::TrRefusalCounters;
 #[cfg(test)]
 use tr::{AckedStmt, CycleScan, ReplayFailure, TrAction};
 use tr::{
@@ -96,6 +97,7 @@ mod cancel;
 mod identity_auth;
 
 mod backend_conn;
+pub(crate) use backend_conn::OffloadRefusalCounters;
 use backend_conn::{ForwardCtx, OffloadRefusals, OpenCycle, ReadRoute, ReadRouting};
 
 mod ext_set;
@@ -568,6 +570,8 @@ struct ServerState {
     /// a session holds no credential for a second backend, so such sessions
     /// do not offload reads to a standby that refused their login.
     offload_refusals: OffloadRefusals,
+    /// Detailed atomic counters for Transaction Replay refusals by reason.
+    tr_refusal_counters: Arc<tr::TrRefusalCounters>,
     /// Authoritative primary tracker (H-01). Standalone (manual) by default;
     /// when `[topology] provider != "static"` it is backed by a topology
     /// provider and its answer is authoritative for the write path.
@@ -1169,6 +1173,7 @@ impl ProxyServer {
                 ProxyError::Config(format!("journal.dir {}: writer: {}", dir.display(), e))
             })?;
             journal = journal.with_sink(sink);
+            journal.record_gaps(recovered.gaps);
             journal.set_next_commit_seq(recovered.commit_seq_high + 1);
             journal_recovered = recovered.transactions;
         }
@@ -1771,6 +1776,7 @@ impl ProxyServer {
             mirror,
             cutover: Arc::new(ArcSwap::from_pointee(None)),
             offload_refusals: OffloadRefusals::default(),
+            tr_refusal_counters: Arc::new(tr::TrRefusalCounters::default()),
             primary_tracker,
             authoritative_topology,
             routing: Arc::new(crate::routing_snapshot::RoutingView::new(
@@ -1893,6 +1899,7 @@ impl ProxyServer {
             sharding: if config.sharding.enabled {
                 Some(Arc::new(
                     crate::sharding::ShardRuntime::new(config.sharding.clone())
+                        .map(|rt| rt.with_hash_mode(config.sharding.hash_mode))
                         .map_err(ProxyError::Config)?,
                 ))
             } else {
@@ -2017,7 +2024,7 @@ impl ProxyServer {
         let budget = Self::drain_timeout(state.live_config.load().shutdown_drain_timeout_secs);
         let flushed = tokio::time::timeout(
             budget,
-            tokio::task::spawn_blocking(move || journal.flush_sink()),
+            tokio::task::spawn_blocking(move || journal.release_sink()),
         )
         .await;
         if !matches!(flushed, Ok(Ok(()))) {
@@ -3747,6 +3754,12 @@ impl ProxyServer {
             // P-03: latency histograms and the query cache's counters.
             admin_state.with_latency(state.latency.clone()).await;
             admin_state
+                .with_refusal_counters(
+                    state.offload_refusals.counters.clone(),
+                    state.tr_refusal_counters.clone(),
+                )
+                .await;
+            admin_state
                 .with_session_policy(state.metrics.policy.clone())
                 .await;
             admin_state.with_node_slots(state.node_slots.clone()).await;
@@ -4185,6 +4198,38 @@ impl ProxyServer {
     #[cfg(feature = "oads")]
     pub fn oads_registry(&self) -> Option<Arc<crate::oads::OadsRegistry>> {
         self.state.oads.load_full()
+    }
+
+    /// Handle to the standby read-offload refusal counters by reason.
+    #[allow(dead_code)]
+    pub(crate) fn offload_refusal_counters(&self) -> Arc<backend_conn::OffloadRefusalCounters> {
+        Arc::clone(&self.state.offload_refusals.counters)
+    }
+
+    /// Handle to the detailed Transaction Replay refusal counters by reason.
+    #[allow(dead_code)]
+    pub(crate) fn tr_refusal_counters(&self) -> Arc<tr::TrRefusalCounters> {
+        Arc::clone(&self.state.tr_refusal_counters)
+    }
+
+    /// JSON breakdown of standby read-offload refusals for `/metrics` and `/api/stats`.
+    #[allow(dead_code)]
+    pub(crate) fn offload_refusal_stats(&self) -> serde_json::Value {
+        self.state.offload_refusals.counters.to_json()
+    }
+
+    /// JSON breakdown of Transaction Replay refusals for `/metrics` and `/api/stats`.
+    #[allow(dead_code)]
+    pub(crate) fn tr_refusal_stats(&self) -> serde_json::Value {
+        self.state.tr_refusal_counters.to_json()
+    }
+
+    /// Append Prometheus counters for refused standby read offloads and refused
+    /// Transaction Replays by explicit reason.
+    #[allow(dead_code)]
+    pub(crate) fn write_refusal_prometheus(&self, out: &mut String) {
+        self.state.offload_refusals.counters.write_prometheus(out);
+        self.state.tr_refusal_counters.write_prometheus(out);
     }
 
     /// Shutdown the server

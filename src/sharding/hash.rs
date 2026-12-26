@@ -8,6 +8,7 @@
 //!    / `hash_bytes_extended`, and `hash_combine64`), verified against live PG 18.4.
 
 use crate::config::KeyFamily;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
 
@@ -19,6 +20,30 @@ pub const HDB_SLOT_MASK: u64 = HDB_SLOT_COUNT - 1;
 
 /// PostgreSQL's `HASH_PARTITION_SEED` (`0x7A5B22367996DCFD`).
 pub const PG_HASH_PARTITION_SEED: u64 = 0x7A5B_2236_7996_DCFD;
+
+/// Hash canonicalization mode for shard key literals and text parameters.
+///
+/// `LegacyV1` remains the default in `3.6.0` for backward compatibility with
+/// existing deployments; `StrictV2` is opt-in (`[sharding] hash_mode = "strict_v2"`)
+/// and preserves leading/trailing whitespace and literal `"null"` strings instead
+/// of trimming or collapsing them to SQL `NULL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardHashMode {
+    #[default]
+    LegacyV1,
+    StrictV2,
+}
+
+impl ShardHashMode {
+    /// Wire/config name of this mode (`"legacy_v1"` or `"strict_v2"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LegacyV1 => "legacy_v1",
+            Self::StrictV2 => "strict_v2",
+        }
+    }
+}
 
 /// Errors raised while canonicalizing a shard key value (`22003`, `22023`, `0A000`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -568,10 +593,63 @@ pub fn hdb_slot_v1(keys: &[KeyDatum]) -> Result<(u64, u16), HashError> {
     Ok((hash, slot))
 }
 
-/// Parse a SQL literal string into a [`KeyDatum`] typed by `family`.
+/// Parse a SQL literal string into a [`KeyDatum`] typed by `family` using
+/// [`ShardHashMode::LegacyV1`] for backward compatibility.
 pub fn parse_datum_for_family(family: KeyFamily, raw: &str) -> Result<KeyDatum, HashError> {
+    parse_datum_for_family_with_mode(family, raw, ShardHashMode::LegacyV1)
+}
+
+/// Parse a SQL literal string into a [`KeyDatum`] typed by `family` under `mode`.
+///
+/// Under [`ShardHashMode::StrictV2`], text values preserve leading/trailing
+/// whitespace and literal `"null"` strings (any ASCII case) are hashed as text
+/// rather than collapsed to [`KeyDatum::Null`]. Callers representing true SQL
+/// `NULL` (keyword `NULL`, wire length `-1`, or `COPY` `\N`) must construct
+/// [`KeyDatum::Null`] directly before invoking this parser.
+pub fn parse_datum_for_family_with_mode(
+    family: KeyFamily,
+    raw: &str,
+    mode: ShardHashMode,
+) -> Result<KeyDatum, HashError> {
+    if mode == ShardHashMode::StrictV2 {
+        match family {
+            KeyFamily::Null => return Ok(KeyDatum::Null),
+            KeyFamily::Text => {
+                return Ok(KeyDatum::Text {
+                    value: raw.to_string(),
+                    char_trimmed: false,
+                });
+            }
+            KeyFamily::Auto => {
+                return if let Ok(v) = raw.parse::<i64>() {
+                    Ok(KeyDatum::Int8(v))
+                } else {
+                    Ok(KeyDatum::Text {
+                        value: raw.to_string(),
+                        char_trimmed: false,
+                    })
+                };
+            }
+            KeyFamily::Bytes => {
+                let bytes = if let Some(hex_part) =
+                    raw.strip_prefix("\\x").or_else(|| raw.strip_prefix("\\X"))
+                {
+                    decode_hex_bytes(hex_part).ok_or_else(|| HashError::InvalidLiteral {
+                        family,
+                        literal: raw.to_string(),
+                        reason: "invalid hex bytea",
+                    })?
+                } else {
+                    raw.as_bytes().to_vec()
+                };
+                return Ok(KeyDatum::Bytes(bytes));
+            }
+            _ => {}
+        }
+    }
+
     let t = raw.trim();
-    if t.eq_ignore_ascii_case("NULL") {
+    if mode == ShardHashMode::LegacyV1 && t.eq_ignore_ascii_case("NULL") {
         return Ok(KeyDatum::Null);
     }
     match family {
@@ -1101,6 +1179,129 @@ mod tests {
                 16
             ),
             13
+        );
+    }
+
+    #[test]
+    fn shard_hash_mode_legacy_vs_strict_v2() {
+        assert_eq!(ShardHashMode::default(), ShardHashMode::LegacyV1);
+        assert_eq!(ShardHashMode::LegacyV1.as_str(), "legacy_v1");
+        assert_eq!(ShardHashMode::StrictV2.as_str(), "strict_v2");
+
+        // LegacyV1 preserves historical trimming and `"null"` -> NULL behavior.
+        assert_eq!(
+            parse_datum_for_family(KeyFamily::Text, "  s1  ").unwrap(),
+            KeyDatum::Text {
+                value: "s1".into(),
+                char_trimmed: false,
+            }
+        );
+        for lit in ["null", "NULL", "Null", " nUlL "] {
+            assert_eq!(
+                parse_datum_for_family(KeyFamily::Text, lit).unwrap(),
+                KeyDatum::Null,
+                "legacy text {lit:?}"
+            );
+            assert_eq!(
+                parse_datum_for_family_with_mode(KeyFamily::Auto, lit, ShardHashMode::LegacyV1)
+                    .unwrap(),
+                KeyDatum::Null,
+                "legacy auto {lit:?}"
+            );
+        }
+
+        // StrictV2 preserves whitespace and literal `"null"` spellings as distinct text keys.
+        assert_eq!(
+            parse_datum_for_family_with_mode(KeyFamily::Text, " s1 ", ShardHashMode::StrictV2)
+                .unwrap(),
+            KeyDatum::Text {
+                value: " s1 ".into(),
+                char_trimmed: false,
+            }
+        );
+        assert_ne!(
+            hdb_slot_v1(&[parse_datum_for_family_with_mode(
+                KeyFamily::Text,
+                " s1",
+                ShardHashMode::StrictV2
+            )
+            .unwrap()])
+            .unwrap(),
+            hdb_slot_v1(&[parse_datum_for_family_with_mode(
+                KeyFamily::Text,
+                "s1",
+                ShardHashMode::StrictV2
+            )
+            .unwrap()])
+            .unwrap()
+        );
+        for lit in ["null", "NULL", "Null", " nUlL "] {
+            assert_eq!(
+                parse_datum_for_family_with_mode(KeyFamily::Text, lit, ShardHashMode::StrictV2)
+                    .unwrap(),
+                KeyDatum::Text {
+                    value: lit.into(),
+                    char_trimmed: false,
+                },
+                "strict text {lit:?}"
+            );
+            assert_eq!(
+                parse_datum_for_family_with_mode(KeyFamily::Auto, lit, ShardHashMode::StrictV2)
+                    .unwrap(),
+                KeyDatum::Text {
+                    value: lit.into(),
+                    char_trimmed: false,
+                },
+                "strict auto {lit:?}"
+            );
+            assert_eq!(
+                parse_datum_for_family_with_mode(KeyFamily::Bytes, lit, ShardHashMode::StrictV2)
+                    .unwrap(),
+                KeyDatum::Bytes(lit.as_bytes().to_vec()),
+                "strict bytes {lit:?}"
+            );
+        }
+
+        // StrictV2 treats padded digits in Auto as text (not integer) and rejects `"null"` for typed non-text keys.
+        assert_eq!(
+            parse_datum_for_family_with_mode(KeyFamily::Auto, " 42", ShardHashMode::StrictV2)
+                .unwrap(),
+            KeyDatum::Text {
+                value: " 42".into(),
+                char_trimmed: false,
+            }
+        );
+        assert_eq!(
+            parse_datum_for_family_with_mode(KeyFamily::Auto, "42", ShardHashMode::StrictV2)
+                .unwrap(),
+            KeyDatum::Int8(42)
+        );
+        assert_eq!(
+            parse_datum_for_family_with_mode(KeyFamily::Integer, "null", ShardHashMode::StrictV2)
+                .unwrap_err()
+                .sqlstate(),
+            "22023"
+        );
+        assert_eq!(
+            parse_datum_for_family_with_mode(KeyFamily::Boolean, "NULL", ShardHashMode::StrictV2)
+                .unwrap_err()
+                .sqlstate(),
+            "22023"
+        );
+        assert_eq!(
+            parse_datum_for_family_with_mode(KeyFamily::Null, "anything", ShardHashMode::StrictV2)
+                .unwrap(),
+            KeyDatum::Null
+        );
+
+        // Serde round-trip matches snake_case TOML wiring (`hash_mode = "strict_v2"`).
+        assert_eq!(
+            serde_json::to_string(&ShardHashMode::StrictV2).unwrap(),
+            "\"strict_v2\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ShardHashMode>("\"legacy_v1\"").unwrap(),
+            ShardHashMode::LegacyV1
         );
     }
 }

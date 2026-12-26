@@ -67,6 +67,60 @@ impl Tracer {
         }
         span
     }
+
+    /// Start a PostgreSQL-wire client span for a statement routed to `node`
+    /// (and optional `shard`). Joins a `traceparent` SQL comment when
+    /// propagation is enabled.
+    pub fn pg_client_span(
+        &self,
+        operation: &'static str,
+        sql: &str,
+        node: &str,
+        shard: Option<&str>,
+    ) -> ClientSpan {
+        let mut context = TraceContext::new_root(false);
+        context.trace_flags = should_sample(&context.trace_id, self.sample_threshold).into();
+        let mut parent_span_id = None;
+        if self.propagate {
+            if let Some(caller) = TraceContext::extract_from_sql(sql) {
+                context = caller.child(None);
+                parent_span_id = Some(caller.parent_id);
+            }
+        }
+        let mut attributes = Vec::with_capacity(if shard.is_some() { 3 } else { 2 });
+        if context.is_sampled() {
+            attributes.push((
+                "db.system".to_string(),
+                AttributeValue::String("postgresql".to_string()),
+            ));
+            attributes.push((
+                "db.node".to_string(),
+                AttributeValue::String(node.to_string()),
+            ));
+            if let Some(s) = shard {
+                attributes.push((
+                    "db.shard".to_string(),
+                    AttributeValue::String(s.to_string()),
+                ));
+            }
+        }
+        ClientSpan {
+            exporter: Arc::clone(&self.exporter),
+            propagate: self.propagate,
+            name: operation,
+            kind: SpanKind::Client,
+            context,
+            parent_span_id,
+            start_time_unix_nano: unix_time_nanos(),
+            started: Instant::now(),
+            node: (!node.is_empty()).then(|| node.to_string()),
+            shard: shard.filter(|s| !s.is_empty()).map(str::to_string),
+            attributes,
+            error: None,
+            ok: false,
+            record_timing: true,
+        }
+    }
 }
 
 /// The span of one gateway request. It ends, and is exported if it is sampled,
@@ -124,6 +178,27 @@ impl RequestSpan {
     /// This span as a `traceparent` value; `None` when none is to be sent.
     pub fn traceparent(&self) -> Option<String> {
         self.propagate.then(|| self.context.to_header_value())
+    }
+
+    /// Spawn a child span under this request span (for example, one per backend
+    /// node or shard touched while fulfilling a gateway request).
+    pub fn child_span(&self, name: &'static str, kind: SpanKind) -> ClientSpan {
+        ClientSpan {
+            exporter: Arc::clone(&self.exporter),
+            propagate: self.propagate,
+            name,
+            kind,
+            context: self.context.child(None),
+            parent_span_id: Some(self.context.parent_id),
+            start_time_unix_nano: unix_time_nanos(),
+            started: Instant::now(),
+            node: None,
+            shard: None,
+            attributes: Vec::new(),
+            error: None,
+            ok: false,
+            record_timing: true,
+        }
     }
 
     /// Note the HTTP status the request is answered with. Returns the header
@@ -186,6 +261,165 @@ impl Drop for RequestSpan {
                 StatusCode::Unset
             },
             status_message: error,
+        });
+    }
+}
+
+/// Client or internal child span representing a PostgreSQL-wire statement or
+/// individual shard leg of a scatter query.
+///
+/// Records elapsed duration into per-node/per-shard timing counters and, when
+/// sampled, enqueues an OTLP span record on drop.
+#[derive(Debug)]
+pub struct ClientSpan {
+    exporter: Arc<OtlpExporter>,
+    propagate: bool,
+    name: &'static str,
+    kind: SpanKind,
+    context: TraceContext,
+    parent_span_id: Option<[u8; 8]>,
+    start_time_unix_nano: u64,
+    started: Instant,
+    node: Option<String>,
+    shard: Option<String>,
+    attributes: Vec<(String, AttributeValue)>,
+    error: Option<String>,
+    ok: bool,
+    record_timing: bool,
+}
+
+impl ClientSpan {
+    /// Add a text attribute (no-op allocation when the span is unsampled).
+    pub fn set_attribute(&mut self, key: &str, value: &str) {
+        if self.context.is_sampled() {
+            self.attributes
+                .push((key.to_string(), AttributeValue::String(value.to_string())));
+        }
+    }
+
+    /// Add an integer attribute (no-op when the span is unsampled).
+    pub fn set_int_attribute(&mut self, key: &str, value: i64) {
+        if self.context.is_sampled() {
+            self.attributes
+                .push((key.to_string(), AttributeValue::Int(value)));
+        }
+    }
+
+    /// Attach or update the backend node label for both timing and span export.
+    pub fn set_node(&mut self, node: &str) {
+        self.node = (!node.is_empty()).then(|| node.to_string());
+        if self.context.is_sampled() && !node.is_empty() {
+            self.attributes.push((
+                "db.node".to_string(),
+                AttributeValue::String(node.to_string()),
+            ));
+        }
+    }
+
+    /// Attach or update the shard label for both timing and span export.
+    pub fn set_shard(&mut self, shard: &str) {
+        self.shard = (!shard.is_empty()).then(|| shard.to_string());
+        if self.context.is_sampled() && !shard.is_empty() {
+            self.attributes.push((
+                "db.shard".to_string(),
+                AttributeValue::String(shard.to_string()),
+            ));
+        }
+    }
+
+    /// Mark the statement or shard leg as succeeded (`StatusCode::Ok`).
+    pub fn ok(&mut self) {
+        self.ok = true;
+    }
+
+    /// Mark the statement or shard leg as failed without quoting raw SQL or values.
+    pub fn fail(&mut self, what: impl Into<String>) {
+        self.error = Some(what.into());
+        self.ok = false;
+    }
+
+    /// This span formatted as a W3C `traceparent` header value, if propagating.
+    pub fn traceparent(&self) -> Option<String> {
+        self.propagate.then(|| self.context.to_header_value())
+    }
+
+    /// Spawn a child span for one shard leg of a scatter/fan-out query.
+    pub fn child_shard(&self, shard: &str, node: &str) -> ClientSpan {
+        let mut attributes = Vec::new();
+        if self.context.is_sampled() {
+            attributes.reserve(3);
+            attributes.push((
+                "db.system".to_string(),
+                AttributeValue::String("postgresql".to_string()),
+            ));
+            attributes.push((
+                "db.shard".to_string(),
+                AttributeValue::String(shard.to_string()),
+            ));
+            attributes.push((
+                "db.node".to_string(),
+                AttributeValue::String(node.to_string()),
+            ));
+        }
+        ClientSpan {
+            exporter: Arc::clone(&self.exporter),
+            propagate: self.propagate,
+            name: "pg.shard.query",
+            kind: SpanKind::Client,
+            context: self.context.child(None),
+            parent_span_id: Some(self.context.parent_id),
+            start_time_unix_nano: unix_time_nanos(),
+            started: Instant::now(),
+            node: (!node.is_empty()).then(|| node.to_string()),
+            shard: (!shard.is_empty()).then(|| shard.to_string()),
+            attributes,
+            error: None,
+            ok: false,
+            record_timing: self.record_timing,
+        }
+    }
+
+    /// End the span without exporting it or recording timing.
+    pub fn discard(mut self) {
+        self.context.trace_flags = 0;
+        self.record_timing = false;
+    }
+}
+
+impl Drop for ClientSpan {
+    fn drop(&mut self) {
+        let duration = self.started.elapsed();
+        let is_error = self.error.is_some();
+        if self.record_timing {
+            if let Some(node) = self.node.as_deref() {
+                super::record_node_timing(node, duration, is_error);
+            }
+            if let Some(shard) = self.shard.as_deref() {
+                super::record_shard_timing(shard, duration, is_error);
+            }
+        }
+        if !self.context.is_sampled() {
+            return;
+        }
+        let elapsed = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let status_code = if is_error {
+            StatusCode::Error
+        } else if self.ok {
+            StatusCode::Ok
+        } else {
+            StatusCode::Unset
+        };
+        self.exporter.enqueue(SpanRecord {
+            trace_id: self.context.trace_id,
+            span_id: self.context.parent_id,
+            parent_span_id: self.parent_span_id,
+            name: self.name.to_string(),
+            kind: self.kind,
+            start_time_unix_nano: self.start_time_unix_nano,
+            end_time_unix_nano: self.start_time_unix_nano.saturating_add(elapsed),
+            attributes: std::mem::take(&mut self.attributes),
+            status_code,
+            status_message: self.error.take(),
         });
     }
 }
@@ -313,5 +547,82 @@ mod tests {
             let is_error = spans[0].status_code == StatusCode::Error;
             assert_eq!(is_error, failure.is_some());
         }
+    }
+
+    #[test]
+    fn scatter_query_emits_one_parent_and_n_child_client_spans() {
+        let tracing = TestTracing::start(1.0, true);
+        let sql =
+            format!("/*traceparent=00-{TRACE}-00f067aa0ba902b7-01*/ SELECT count(*) FROM orders");
+        let mut parent = tracing.pg_span("pg.scatter", &sql, "obs-test-coord:5432", None);
+        for (idx, (shard, node)) in [
+            ("obs-s0", "obs-shard-0:5432"),
+            ("obs-s1", "obs-shard-1:5432"),
+            ("obs-s2", "obs-shard-2:5432"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut child = parent.child_shard(shard, node);
+            if idx == 2 {
+                child.fail("shard timeout");
+            } else {
+                child.ok();
+            }
+            drop(child);
+        }
+        parent.ok();
+        drop(parent);
+
+        let spans = tracing.spans();
+        assert_eq!(
+            spans.len(),
+            4,
+            "expected 1 parent + 3 child spans: {spans:?}"
+        );
+        let p = spans
+            .iter()
+            .find(|s| s.name == "pg.scatter")
+            .expect("parent span missing");
+        assert_eq!(encode_hex(&p.trace_id), TRACE);
+        assert_eq!(
+            p.parent_span_id,
+            Some([0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7])
+        );
+        assert_eq!(p.kind, SpanKind::Client);
+
+        let children: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "pg.shard.query")
+            .collect();
+        assert_eq!(children.len(), 3);
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for ch in children {
+            assert_eq!(ch.trace_id, p.trace_id);
+            assert_eq!(ch.parent_span_id, Some(p.span_id));
+            assert_eq!(ch.kind, SpanKind::Client);
+            assert_ne!(ch.span_id, p.span_id);
+            assert!(seen_ids.insert(ch.span_id), "duplicate child span_id");
+            assert!(ch.attributes.iter().any(|(k, _)| k == "db.shard"));
+            assert!(ch.attributes.iter().any(|(k, _)| k == "db.node"));
+        }
+        assert!(spans.iter().any(|s| s.status_code == StatusCode::Error
+            && s.status_message.as_deref() == Some("shard timeout")));
+
+        let (nodes, shards) = crate::observability::timing_snapshot();
+        assert!(nodes.get("obs-shard-0:5432").is_some_and(|t| t.count >= 1));
+        assert!(nodes.get("obs-shard-2:5432").is_some_and(|t| t.errors >= 1));
+        assert!(shards.get("obs-s1").is_some_and(|t| t.count >= 1));
+    }
+
+    #[test]
+    fn unsampled_client_span_drops_without_export() {
+        let tracing = TestTracing::start(0.0, true);
+        let sql = format!("/*traceparent=00-{TRACE}-00f067aa0ba902b7-00*/ SELECT 1");
+        let parent = tracing.pg_span("pg.query", &sql, "obs-unsampled:5432", None);
+        let child = parent.child_shard("obs-su", "obs-shard-u:5432");
+        drop(child);
+        drop(parent);
+        assert!(tracing.spans().is_empty());
     }
 }

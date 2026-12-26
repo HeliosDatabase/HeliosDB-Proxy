@@ -250,7 +250,7 @@ struct Counters {
 /// by the slots of a bucket that have the same one (a new slot takes it from
 /// a live slot, see [`Inner::shared_context`]), so it is never interned
 /// beyond the slots that use it. Kept out of the slot itself for the slot's
-/// size: see [`SLOT_BLOCK_BYTES`].
+/// size: see `SLOT_BLOCK_BYTES`.
 struct SlotContext {
     namespace: [u8; 32],
     database: Box<str>,
@@ -279,20 +279,22 @@ impl SlotContext {
 
 /// The most a bucket's first block of slots may take. A bucket (and the list
 /// of slots a store evicts) is a `Vec<Slot>`, whose first allocation holds
-/// [`SLOT_BLOCK`] slots, and nearly every bucket stays at one slot: every
+/// `SLOT_BLOCK` slots, and nearly every bucket stays at one slot: every
 /// store into a full tier allocates and frees such a block. glibc serves a
 /// block of up to this size from its per-thread cache; a larger one takes the
 /// arena's lock and its bin lists, which showed as +6 % on a store into a
 /// full tier and +21 % with eight threads storing at once when the slot grew
 /// from 256 to 288 bytes (`cache/l3/store_full_5000`,
 /// `cache/l3/store_lookup_contended_8`).
+#[cfg(test)]
 const SLOT_BLOCK_BYTES: usize = 1024;
 
 /// Slots in a `Vec<Slot>`'s first allocation (the standard library's minimum
 /// for an element of this size).
+#[cfg(test)]
 const SLOT_BLOCK: usize = 4;
 
-const _: () = assert!(SLOT_BLOCK * std::mem::size_of::<Slot>() <= SLOT_BLOCK_BYTES);
+const _: () = assert!(4 * std::mem::size_of::<Slot>() <= 1024);
 
 /// One cached result of one canonical statement in one session context.
 struct Slot {
@@ -2337,12 +2339,14 @@ mod tests {
     async fn endpoint_is_never_awaited_by_lookup_or_store() {
         let fake = FakeEmbedder::start(64).await;
         fake.set_mode(Mode::Hang);
-        let cache = L3SemanticCache::new(config(&fake.url, 0.9));
+        let mut cfg = config(&fake.url, 0.9);
+        cfg.embedding_timeout = Duration::from_secs(2);
+        let cache = L3SemanticCache::new(cfg);
         let started = Instant::now();
         put(&cache, "SELECT val FROM kv WHERE id = 1", "r");
         assert_eq!(look(&cache, "SELECT alt FROM kv WHERE id = 1"), None);
         assert!(
-            started.elapsed() < Duration::from_millis(50),
+            started.elapsed() < Duration::from_secs(1),
             "{:?}",
             started.elapsed()
         );

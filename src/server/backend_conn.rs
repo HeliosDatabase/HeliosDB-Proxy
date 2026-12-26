@@ -213,6 +213,131 @@ impl OpenCycle<'_> {
 /// logins. Sessions without a backend credential skip a standby that refused
 /// their login; a SIGHUP reload forgets every refusal.
 ///
+/// Bounded reason set for standby read-offload refusals (fallback to primary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum OffloadRefusalReason {
+    AuthRefused = 0,
+    ServerFull = 1,
+    ProxyCapReached = 2,
+    Timeout = 3,
+    BackendUnavailable = 4,
+    MirrorSettingsRefused = 5,
+    MirrorNetworkError = 6,
+}
+
+impl OffloadRefusalReason {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::AuthRefused,
+        Self::ServerFull,
+        Self::ProxyCapReached,
+        Self::Timeout,
+        Self::BackendUnavailable,
+        Self::MirrorSettingsRefused,
+        Self::MirrorNetworkError,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::AuthRefused => "auth_refused",
+            Self::ServerFull => "server_full",
+            Self::ProxyCapReached => "proxy_cap_reached",
+            Self::Timeout => "timeout",
+            Self::BackendUnavailable => "backend_unavailable",
+            Self::MirrorSettingsRefused => "mirror_settings_refused",
+            Self::MirrorNetworkError => "mirror_network_error",
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub(crate) const fn from_open_failure_class(class: crate::FailureClass) -> Self {
+        match class {
+            crate::FailureClass::LoginRefused => Self::AuthRefused,
+            crate::FailureClass::ServerFull => Self::ServerFull,
+            crate::FailureClass::ProxyCapRefused => Self::ProxyCapReached,
+            crate::FailureClass::TimeoutOrWait => Self::Timeout,
+            crate::FailureClass::NodeFault
+            | crate::FailureClass::ClientError
+            | crate::FailureClass::ReplayStatementRefused
+            | crate::FailureClass::SessionConfigRefused => Self::BackendUnavailable,
+        }
+    }
+
+    pub(crate) const fn from_mirror_failure_class(class: crate::FailureClass) -> Self {
+        match class {
+            crate::FailureClass::TimeoutOrWait => Self::Timeout,
+            crate::FailureClass::NodeFault => Self::MirrorNetworkError,
+            crate::FailureClass::ClientError
+            | crate::FailureClass::ProxyCapRefused
+            | crate::FailureClass::LoginRefused
+            | crate::FailureClass::ServerFull
+            | crate::FailureClass::ReplayStatementRefused
+            | crate::FailureClass::SessionConfigRefused => Self::MirrorSettingsRefused,
+        }
+    }
+}
+
+/// Low-overhead relaxed atomic counters for refused standby read offloads by
+/// explicit reason.
+#[derive(Debug, Default)]
+pub(crate) struct OffloadRefusalCounters {
+    counts: [std::sync::atomic::AtomicU64; OffloadRefusalReason::ALL.len()],
+}
+
+impl OffloadRefusalCounters {
+    pub(crate) fn record(&self, reason: OffloadRefusalReason) {
+        self.counts[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self, reason: OffloadRefusalReason) -> u64 {
+        self.counts[reason.index()].load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> u64 {
+        OffloadRefusalReason::ALL.iter().map(|r| self.get(*r)).sum()
+    }
+
+    pub(crate) fn snapshot(&self) -> std::collections::BTreeMap<&'static str, u64> {
+        OffloadRefusalReason::ALL
+            .iter()
+            .map(|r| (r.label(), self.get(*r)))
+            .collect()
+    }
+
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let map: serde_json::Map<String, serde_json::Value> = self
+            .snapshot()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into()))
+            .collect();
+        serde_json::Value::Object(map)
+    }
+
+    pub(crate) fn write_prometheus(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "# HELP heliosdb_proxy_standby_offload_refusals_total Offloaded standby reads refused and sent to the primary, by reason"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE heliosdb_proxy_standby_offload_refusals_total counter"
+        );
+        for reason in OffloadRefusalReason::ALL {
+            let _ = writeln!(
+                out,
+                "heliosdb_proxy_standby_offload_refusals_total{{reason=\"{}\"}} {}",
+                reason.label(),
+                self.get(reason)
+            );
+        }
+    }
+}
+
 /// Also the nodes that lately refused a connection at their
 /// `max_connections`: a read that another node can serve does not ask them
 /// again for a while.
@@ -223,6 +348,8 @@ pub(super) struct OffloadRefusals {
     any: std::sync::atomic::AtomicBool,
     refused: dashmap::DashSet<(String, String, String)>,
     full: dashmap::DashMap<String, tokio::time::Instant>,
+    /// Monotonic per-reason refusal counters (preserved across `clear()`).
+    pub(super) counters: Arc<OffloadRefusalCounters>,
 }
 
 impl OffloadRefusals {
@@ -483,7 +610,7 @@ impl ProxyServer {
     ) -> bool {
         offloaded
             || (placed
-                && super::auth::login_was_answered(&err.to_string())
+                && Self::classify_proxy_error(err) == crate::FailureClass::LoginRefused
                 && !Self::is_write_target(state, config, target))
     }
 
@@ -506,11 +633,16 @@ impl ProxyServer {
             .metrics
             .read_mirror_failures
             .fetch_add(1, Ordering::Relaxed);
-        if !matches!(err, ProxyError::Auth(_)) {
+        let class = Self::classify_proxy_error(err);
+        state
+            .offload_refusals
+            .counters
+            .record(OffloadRefusalReason::from_open_failure_class(class));
+        if class != crate::FailureClass::LoginRefused {
             if matches!(err, ProxyError::PoolExhausted(_)) {
                 *session.read_node.lock() = None;
             }
-            Self::record_backend_failure(state, node, &err.to_string());
+            Self::record_backend_failure_class(state, node, class, &err.to_string());
             return;
         }
         session
@@ -691,9 +823,14 @@ impl ProxyServer {
                     .metrics
                     .read_mirror_failures
                     .fetch_add(1, Ordering::Relaxed);
-                if matches!(e, ProxyError::Network(_)) {
-                    Self::record_backend_failure(state, target, &e.to_string());
-                } else {
+                let class = Self::classify_proxy_error(&e);
+                state
+                    .offload_refusals
+                    .counters
+                    .record(OffloadRefusalReason::from_mirror_failure_class(class));
+                if class.is_node_fault() {
+                    Self::record_backend_failure_class(state, target, class, &e.to_string());
+                } else if class != crate::FailureClass::TimeoutOrWait {
                     session
                         .reads_pinned
                         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -973,9 +1110,13 @@ impl ProxyServer {
         )
         .await
         .map_err(|e| match e {
-            ProxyError::Protocol(m) => {
-                ProxyError::Connection(format!("the tenant's search_path was refused: {m}"))
-            }
+            ProxyError::Protocol(m)
+            | ProxyError::Classified {
+                class: crate::FailureClass::ReplayStatementRefused,
+                message: m,
+            } => ProxyError::session_config_refused(format!(
+                "the tenant's search_path was refused: {m}"
+            )),
             e => e,
         })?;
         bc.unnamed_destroyed();
@@ -1017,7 +1158,12 @@ impl ProxyServer {
             return;
         }
         let _ = (conns, session);
-        Self::record_backend_failure(state, target, &e.to_string());
+        Self::record_backend_failure_class(
+            state,
+            target,
+            Self::classify_proxy_error(e),
+            &e.to_string(),
+        );
     }
 
     /// A request failed before delivery on a stale unprobed lease
@@ -1065,7 +1211,7 @@ impl ProxyServer {
                 .write_all(&reply)
                 .await
                 .map(|()| (None, reply.len() as u64))
-                .map_err(|e| ProxyError::Network(format!("Client write error: {}", e))),
+                .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e))),
         )
     }
 
