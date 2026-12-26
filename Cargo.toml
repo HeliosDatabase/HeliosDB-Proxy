@@ -152,7 +152,6 @@ msrv-features = [
 tokio = { version = "1", features = ["full"] }
 
 # Networking
-tokio-util = { version = "0.7", features = ["codec"] }
 bytes = "1"
 
 # Serialization
@@ -161,7 +160,6 @@ serde_json = "1"
 
 # Error handling
 thiserror = "1"
-anyhow = "1"
 
 # Logging
 tracing = "0.1"
@@ -187,7 +185,6 @@ lru = { version = "0.18", optional = true }
 socket2 = { version = "0.6", features = ["all"] }
 
 # Configuration
-config = "0.14"
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 # Reports the dotted path of every TOML key that `toml::from_str`/`serde` would

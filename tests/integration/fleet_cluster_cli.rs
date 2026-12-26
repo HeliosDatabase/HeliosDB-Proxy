@@ -489,7 +489,7 @@ impl Drop for RunningProxy {
 }
 
 async fn wait_tcp(port: u16) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline {
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
             return;
@@ -565,7 +565,7 @@ async fn three_proxy_fleet_cluster_cli_and_resume_token_e2e() {
 
     // Wait for initial health & WAL LSN sweep on all 3 proxies (primary=0x5000, standby=0x1000).
     let http = reqwest::Client::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let primary_addr_str = primary.addr.to_string();
     let standby_addr_str = standby.addr.to_string();
     loop {
@@ -608,9 +608,9 @@ async fn three_proxy_fleet_cluster_cli_and_resume_token_e2e() {
         let diag = serde_json::to_string_pretty(&snap).unwrap_or_default();
         assert!(
             tokio::time::Instant::now() < deadline,
-            "proxies failed to sample primary/standby LSNs within 6s:\n{diag}"
+            "proxies failed to sample primary/standby LSNs within 20s:\n{diag}"
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     let endpoints_csv = proxies

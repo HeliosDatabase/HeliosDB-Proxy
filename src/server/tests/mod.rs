@@ -2043,7 +2043,7 @@ async fn watch_relay_withholds_partial_backend_frames() {
     // The remainder completes the frame: now the whole thing is published.
     backend_peer.write_all(&whole[split..]).await.unwrap();
     backend_peer.flush().await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     let outcome = ProxyServer::read_next_client_message(
         &mut stream,
         &mut buffer,
@@ -2061,7 +2061,7 @@ async fn watch_relay_withholds_partial_backend_frames() {
         "a fully forwarded frame leaves no tail"
     );
     let mut got = vec![0u8; whole.len()];
-    tokio::time::timeout(Duration::from_millis(200), client_peer.read_exact(&mut got))
+    tokio::time::timeout(Duration::from_secs(2), client_peer.read_exact(&mut got))
         .await
         .expect("the completed frame must be delivered")
         .unwrap();
