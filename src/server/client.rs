@@ -3838,19 +3838,19 @@ impl ProxyServer {
                                     // limits (`53400`) and failover replay never double-charges.
                                     let rl_mode = super::admission::RateLimitMode::Defer;
                                     let admitted = if state.sharding.is_some() && !continues_cycle {
-                                        super::admission::admit_sharded_statement(
+                                        Box::pin(super::admission::admit_sharded_statement(
                                             raw_sql, session, state, config, rl_mode,
-                                        )
+                                        ))
                                         .await
                                     } else {
-                                        super::admission::admit_pg_statement(
+                                        Box::pin(super::admission::admit_pg_statement(
                                             super::admission::AdmissionEntryPoint::PgSimple,
                                             raw_sql,
                                             session,
                                             state,
                                             config,
                                             rl_mode,
-                                        )
+                                        ))
                                         .await
                                     };
                                     match admitted {
@@ -5128,6 +5128,7 @@ impl ProxyServer {
                             && !cycle_refused
                             && hook_refusal.is_none()
                             && !ext_hooks_on
+                            && !super::admission::any_policy_active(state)
                             && state.sharding.is_none()
                             && state.mirror.is_none()
                             && !statement_pooling

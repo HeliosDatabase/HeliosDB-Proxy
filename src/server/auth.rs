@@ -1050,6 +1050,7 @@ impl ProxyServer {
                 session,
                 state,
                 &effective_params,
+                startup_min_lsn,
                 #[cfg(feature = "wasm-plugins")]
                 client_params,
             )
@@ -1255,6 +1256,7 @@ impl ProxyServer {
             session,
             state,
             params,
+            startup_min_lsn,
             #[cfg(feature = "wasm-plugins")]
             client_params,
         )
@@ -1267,6 +1269,7 @@ impl ProxyServer {
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
         params: &HashMap<String, String>,
+        startup_min_lsn: Option<u64>,
         #[cfg(feature = "wasm-plugins")] client_params: &HashMap<String, String>,
     ) -> Result<()> {
         // Store session variables
