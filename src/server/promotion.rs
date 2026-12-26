@@ -1,5 +1,5 @@
 use super::*;
-use crate::auto_promote::{self, OutageClock, PromoNode, Refusal};
+use crate::auto_promote::{self, OutageClock, PromoNode, PromotionVoteStore, Refusal, VoteStatus};
 
 impl ProxyServer {
     /// Spawn the opt-in automatic-promotion loop (`[auto_promote]`). Returns
@@ -10,17 +10,45 @@ impl ProxyServer {
         if !cfg.auto_promote.enabled {
             return None;
         }
+        let node_addrs: Vec<String> = cfg.nodes.iter().map(|n| n.address().to_string()).collect();
+        let vote_path = auto_promote::default_vote_state_path(&node_addrs);
+        let initial_store = match PromotionVoteStore::open(&vote_path) {
+            Ok(store) => Some(store),
+            Err(e) => {
+                tracing::error!(
+                    path = %vote_path.display(),
+                    error = %e,
+                    "auto_promote: durable vote store failed to load; failing closed"
+                );
+                None
+            }
+        };
         {
             let mut st = self.state.promoter.lock();
             st.enabled = true;
-            st.state = "idle".into();
+            st.state = if initial_store.is_some() {
+                "idle"
+            } else {
+                "vote_store_error"
+            }
+            .into();
+            if let Some(vote) = initial_store.as_ref().and_then(|s| s.active_vote()) {
+                st.last_target = Some(vote.target.clone());
+                st.attempts_this_outage = vote.attempts;
+            }
         }
         let state = self.state.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         Some(tokio::spawn(async move {
+            let mut vote_store = initial_store;
             let mut clock = OutageClock::default();
-            let mut last_leader: Option<String> = None;
-            let mut attempts: u32 = 0;
+            let mut last_leader: Option<String> = vote_store
+                .as_ref()
+                .and_then(|s| s.state().last_leader.clone());
+            let mut attempts: u32 = vote_store
+                .as_ref()
+                .and_then(|s| s.active_vote())
+                .map_or(0, |v| v.attempts);
             let mut cooldown_until: Option<tokio::time::Instant> = None;
             loop {
                 // Re-read each tick so a SIGHUP retunes the loop.
@@ -34,6 +62,27 @@ impl ProxyServer {
                 if !ap.enabled {
                     continue;
                 }
+                if vote_store.is_none() {
+                    match PromotionVoteStore::open(&vote_path) {
+                        Ok(s) => {
+                            last_leader = s.state().last_leader.clone();
+                            attempts = s.active_vote().map_or(0, |v| v.attempts);
+                            vote_store = Some(s);
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                path = %vote_path.display(),
+                                error = %e,
+                                "auto_promote: durable vote store still unreadable; refusing promotion"
+                            );
+                            let mut st = state.promoter.lock();
+                            st.state = "vote_store_error".into();
+                            st.last_result = Some(format!("vote store error: {e}"));
+                            continue;
+                        }
+                    }
+                }
+                let store = vote_store.as_mut().expect("checked is_some");
                 // A leader whose node is disabled here gets no traffic from
                 // this proxy, but it runs: there is no outage to end.
                 let leader =
@@ -42,9 +91,26 @@ impl ProxyServer {
                         let known = tracker.authority_valid();
                         known.then(|| tracker.get_primary_address()).flatten()
                     });
+                let fallback_old = last_leader.clone().unwrap_or_else(|| {
+                    config
+                        .nodes
+                        .iter()
+                        .find(|n| n.role == NodeRole::Primary)
+                        .map(|n| n.address().to_string())
+                        .unwrap_or_default()
+                });
+                if let Err(r) = store.observe_leader(leader.as_deref(), &fallback_old) {
+                    tracing::error!(error = %r, "auto_promote: failed to persist outage observation");
+                    let mut st = state.promoter.lock();
+                    st.state = "vote_store_error".into();
+                    st.last_result = Some(r.to_string());
+                    continue;
+                }
                 if leader.is_some() {
                     last_leader = leader.clone();
-                    attempts = 0;
+                    if store.active_vote().is_none() {
+                        attempts = 0;
+                    }
                 }
                 let absent = clock.observe(std::time::Instant::now(), leader.is_some());
                 {
@@ -61,6 +127,23 @@ impl ProxyServer {
                 let Some(absent) = absent else { continue };
                 if absent < Duration::from_secs(ap.down_after_secs) {
                     continue;
+                }
+                // Never promote a second standby (or re-promote) for an outage
+                // that already has a persisted `Promoted` vote, even across
+                // restarts or after cooldown expires.
+                if let Some(vote) = store.active_vote() {
+                    if vote.status == VoteStatus::Promoted {
+                        let mut st = state.promoter.lock();
+                        st.last_target = Some(vote.target.clone());
+                        st.state =
+                            if cooldown_until.is_some_and(|t| tokio::time::Instant::now() < t) {
+                                "cooldown"
+                            } else {
+                                "voted_promoted"
+                            }
+                            .into();
+                        continue;
+                    }
                 }
                 if attempts >= ap.max_attempts {
                     state.promoter.lock().state = "gave_up".into();
@@ -93,18 +176,19 @@ impl ProxyServer {
                     ap.max_lag_bytes,
                     ap.allow_unknown_lag,
                 );
+                let top_eligible = candidates
+                    .iter()
+                    .find(|c| c.eligible)
+                    .map(|c| c.address.clone());
                 {
                     let mut st = state.promoter.lock();
                     st.candidates = candidates;
                 }
-                let old_primary = last_leader.clone().unwrap_or_else(|| {
-                    config
-                        .nodes
-                        .iter()
-                        .find(|n| n.role == NodeRole::Primary)
-                        .map(|n| n.address().to_string())
-                        .unwrap_or_default()
-                });
+                let old_primary = store
+                    .state()
+                    .active_old_primary
+                    .clone()
+                    .unwrap_or(fallback_old);
 
                 attempts += 1;
                 {
@@ -116,7 +200,9 @@ impl ProxyServer {
                 tracing::warn!(
                     absent_secs = absent.as_secs(),
                     attempt = attempts,
+                    outage_id = ?store.active_outage_id(),
                     old_primary = %old_primary,
+                    voted_target = ?store.voted_target(),
                     "auto_promote: primary absent past down_after_secs, attempting promotion"
                 );
                 let live_cfg = state.live_config.load_full();
@@ -124,10 +210,16 @@ impl ProxyServer {
                     && live_cfg.fleet.quorum_promote
                     && !live_cfg.fleet.peers.is_empty()
                 {
-                    let candidate_hint = nodes
-                        .iter()
-                        .find(|n| n.role == NodeRole::Standby && n.enabled)
-                        .map(|n| n.address())
+                    let candidate_hint = store
+                        .voted_target()
+                        .map(str::to_string)
+                        .or(top_eligible)
+                        .or_else(|| {
+                            nodes
+                                .iter()
+                                .find(|n| n.role == NodeRole::Standby && n.enabled)
+                                .map(|n| n.address())
+                        })
                         .unwrap_or_default();
                     let quorum = state
                         .fleet
@@ -144,7 +236,7 @@ impl ProxyServer {
                         st.record_history(crate::auto_promote::PromotionHistoryEntry {
                             at: chrono::Utc::now(),
                             old_primary: old_primary.clone(),
-                            target: None,
+                            target: store.voted_target().map(str::to_string),
                             outcome: msg,
                             fenced: true,
                         });
@@ -156,8 +248,14 @@ impl ProxyServer {
                     .switchover
                     .gate
                     .begin_hold(crate::switchover_buffer::HoldReason::Promotion);
-                let outcome =
-                    auto_promote::attempt(ap, &config.topology, &nodes, &old_primary).await;
+                let outcome = auto_promote::attempt_with_vote_store(
+                    ap,
+                    &config.topology,
+                    &nodes,
+                    &old_primary,
+                    store,
+                )
+                .await;
                 match hold_gen {
                     Some(g) => {
                         state.switchover.gate.release_generation(
@@ -175,7 +273,12 @@ impl ProxyServer {
                 let mut st = state.promoter.lock();
                 match outcome {
                     Ok(p) => {
-                        tracing::warn!(target = %p.target, fenced = p.fenced, "auto_promote: standby promoted");
+                        tracing::warn!(
+                            target = %p.target,
+                            outage_id = ?store.active_outage_id(),
+                            fenced = p.fenced,
+                            "auto_promote: standby promoted"
+                        );
                         st.promotions_total += 1;
                         st.last_target = Some(p.target.clone());
                         st.last_result = Some("promoted".into());
@@ -200,21 +303,47 @@ impl ProxyServer {
                         if matches!(r, Refusal::PrimaryAlive(_)) {
                             attempts = attempts.saturating_sub(1);
                         }
-                        tracing::error!(refusal = %r, "auto_promote: promotion refused");
+                        let voted_target = store.voted_target().map(str::to_string);
+                        if let Some(ref t) = voted_target {
+                            st.last_target = Some(t.clone());
+                        }
+                        tracing::error!(refusal = %r, voted_target = ?voted_target, "auto_promote: promotion refused");
                         st.last_result = Some(r.to_string());
                         if !matches!(r, Refusal::PrimaryAlive(_)) {
                             st.record_history(crate::auto_promote::PromotionHistoryEntry {
                                 at: chrono::Utc::now(),
                                 old_primary: old_primary.clone(),
-                                target: None,
+                                target: voted_target,
                                 outcome: r.to_string(),
-                                fenced: matches!(r, Refusal::FenceFailed(_)),
+                                fenced: matches!(
+                                    r,
+                                    Refusal::FenceFailed(_)
+                                        | Refusal::AlreadyVoted { .. }
+                                        | Refusal::AlreadyPromoted { .. }
+                                        | Refusal::VoteStoreError(_)
+                                ),
                             });
                         }
-                        st.state = "primary_absent".into();
+                        st.state = if matches!(r, Refusal::AlreadyPromoted { .. }) {
+                            "voted_promoted"
+                        } else if matches!(r, Refusal::VoteStoreError(_)) {
+                            "vote_store_error"
+                        } else {
+                            "primary_absent"
+                        }
+                        .into();
                     }
                 }
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn auto_promote_remains_off_by_default() {
+        assert!(!crate::config::ProxyConfig::default().auto_promote.enabled);
+        assert!(!crate::config::AutoPromoteConfig::default().enabled);
     }
 }

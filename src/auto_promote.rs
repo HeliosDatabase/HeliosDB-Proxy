@@ -17,8 +17,20 @@ use crate::backend::{
     tls::default_client_config, BackendClient, BackendConfig, TextValue, TlsMode,
 };
 use crate::config::{AutoPromoteConfig, NodeRole, PromoteMethod, TopologyConfig};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Schema version for persisted automatic-promotion vote records.
+pub const VOTE_STATE_SCHEMA_VERSION: u32 = 1;
+/// Maximum number of resolved outage votes retained for audit visibility.
+pub const MAX_RESOLVED_VOTES: usize = 64;
+/// Optional environment override for the durable promotion vote file path.
+pub const VOTE_STATE_PATH_ENV: &str = "HELIOS_AUTO_PROMOTE_STATE_PATH";
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One configured node as the promoter sees it.
 #[derive(Debug, Clone)]
@@ -78,6 +90,19 @@ pub enum Refusal {
     FenceFailed(String),
     PromoteFailed(String),
     VerifyFailed(String),
+    /// This outage already committed a durable vote for a different standby.
+    AlreadyVoted {
+        outage_id: u64,
+        target: String,
+        requested: String,
+    },
+    /// This outage already promoted a standby; wait for topology discovery.
+    AlreadyPromoted {
+        outage_id: u64,
+        target: String,
+    },
+    /// Persisting or loading the durable promotion vote state failed (fail closed).
+    VoteStoreError(String),
 }
 
 impl std::fmt::Display for Refusal {
@@ -95,7 +120,420 @@ impl std::fmt::Display for Refusal {
             Refusal::FenceFailed(e) => write!(f, "fence failed: {e}"),
             Refusal::PromoteFailed(e) => write!(f, "promote failed: {e}"),
             Refusal::VerifyFailed(e) => write!(f, "post-promote verification failed: {e}"),
+            Refusal::AlreadyVoted {
+                outage_id,
+                target,
+                requested,
+            } => write!(
+                f,
+                "outage {outage_id} already voted for {target}; refusing {requested}"
+            ),
+            Refusal::AlreadyPromoted { outage_id, target } => write!(
+                f,
+                "outage {outage_id} already promoted {target}; refusing duplicate promotion"
+            ),
+            Refusal::VoteStoreError(e) => write!(f, "promotion vote store error: {e}"),
         }
+    }
+}
+
+/// Lifecycle of the single durable vote allowed per outage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoteStatus {
+    /// Target chosen and persisted before fencing/promoting; retries may target
+    /// only this standby.
+    Voted,
+    /// Promote action is about to execute (or already dispatched); the old
+    /// primary returning must not clear the vote automatically.
+    Promoting,
+    /// Target left recovery (or was confirmed primary); no further promotion
+    /// is permitted for this outage.
+    Promoted,
+}
+
+/// Durable record of the single standby selected for one primary outage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutageVote {
+    pub outage_id: u64,
+    pub old_primary: String,
+    pub target: String,
+    pub status: VoteStatus,
+    pub attempts: u32,
+}
+
+/// Persisted promotion-vote state surviving proxy restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedVoteState {
+    pub schema_version: u32,
+    pub next_outage_id: u64,
+    pub last_leader: Option<String>,
+    pub active_outage_id: Option<u64>,
+    pub active_old_primary: Option<String>,
+    pub active_vote: Option<OutageVote>,
+    #[serde(default)]
+    pub resolved: Vec<OutageVote>,
+}
+
+impl Default for PersistedVoteState {
+    fn default() -> Self {
+        Self {
+            schema_version: VOTE_STATE_SCHEMA_VERSION,
+            next_outage_id: 0,
+            last_leader: None,
+            active_outage_id: None,
+            active_old_primary: None,
+            active_vote: None,
+            resolved: Vec::new(),
+        }
+    }
+}
+
+impl PersistedVoteState {
+    /// Verify schema version and internal consistency before trusting a loaded file.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != VOTE_STATE_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported vote state schema_version {} (expected {VOTE_STATE_SCHEMA_VERSION})",
+                self.schema_version
+            ));
+        }
+        if let Some(id) = self.active_outage_id {
+            if id == 0 || id > self.next_outage_id {
+                return Err(format!(
+                    "invalid active_outage_id {id} (next_outage_id={})",
+                    self.next_outage_id
+                ));
+            }
+        }
+        if let Some(v) = &self.active_vote {
+            if v.outage_id == 0 || v.outage_id > self.next_outage_id {
+                return Err(format!(
+                    "invalid active_vote outage_id {} (next_outage_id={})",
+                    v.outage_id, self.next_outage_id
+                ));
+            }
+            if self.active_outage_id != Some(v.outage_id) {
+                return Err(format!(
+                    "active_vote outage_id {} does not match active_outage_id {:?}",
+                    v.outage_id, self.active_outage_id
+                ));
+            }
+            if v.target.trim().is_empty() {
+                return Err("active_vote target is empty".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Feed the authoritative topology leader (`None` when absent). Returns
+    /// `true` when the durable state changed.
+    pub fn observe_leader(&mut self, leader: Option<&str>, fallback_old_primary: &str) -> bool {
+        match leader {
+            Some(l) => {
+                if let Some(vote) = self.active_vote.clone() {
+                    if l == vote.old_primary && vote.status != VoteStatus::Voted {
+                        // A flapping old primary must not clear a dispatched or
+                        // completed promotion vote for this outage.
+                        return false;
+                    }
+                    self.resolved.push(vote);
+                    if self.resolved.len() > MAX_RESOLVED_VOTES {
+                        let excess = self.resolved.len() - MAX_RESOLVED_VOTES;
+                        self.resolved.drain(0..excess);
+                    }
+                    self.active_vote = None;
+                    self.active_outage_id = None;
+                    self.active_old_primary = None;
+                    self.last_leader = Some(l.to_string());
+                    return true;
+                }
+                let changed = self.active_outage_id.is_some()
+                    || self.active_old_primary.is_some()
+                    || self.last_leader.as_deref() != Some(l);
+                self.active_outage_id = None;
+                self.active_old_primary = None;
+                self.last_leader = Some(l.to_string());
+                changed
+            }
+            None => {
+                if self.active_outage_id.is_none() {
+                    self.next_outage_id = self.next_outage_id.saturating_add(1);
+                    self.active_outage_id = Some(self.next_outage_id);
+                    let old = self
+                        .last_leader
+                        .clone()
+                        .unwrap_or_else(|| fallback_old_primary.to_string());
+                    self.active_old_primary = Some(old);
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    /// Reserve (or confirm retry of) the single successor allowed for the active outage.
+    pub fn authorize_vote(&mut self, candidate: &str, old_primary: &str) -> Result<u64, Refusal> {
+        if candidate.trim().is_empty() {
+            return Err(Refusal::NoCandidate);
+        }
+        if self.active_outage_id.is_none() {
+            self.observe_leader(None, old_primary);
+        }
+        let outage_id = self.active_outage_id.unwrap_or(1);
+        if let Some(v) = &mut self.active_vote {
+            if v.status == VoteStatus::Promoted {
+                return Err(Refusal::AlreadyPromoted {
+                    outage_id: v.outage_id,
+                    target: v.target.clone(),
+                });
+            }
+            if v.target != candidate {
+                return Err(Refusal::AlreadyVoted {
+                    outage_id: v.outage_id,
+                    target: v.target.clone(),
+                    requested: candidate.to_string(),
+                });
+            }
+            v.attempts = v.attempts.saturating_add(1);
+            return Ok(v.outage_id);
+        }
+        let recorded_old = self
+            .active_old_primary
+            .clone()
+            .unwrap_or_else(|| old_primary.to_string());
+        self.active_vote = Some(OutageVote {
+            outage_id,
+            old_primary: recorded_old,
+            target: candidate.to_string(),
+            status: VoteStatus::Voted,
+            attempts: 1,
+        });
+        Ok(outage_id)
+    }
+
+    /// Advance the active vote to [`VoteStatus::Promoting`] right before promotion runs.
+    pub fn mark_promoting(&mut self, target: &str) -> Result<(), Refusal> {
+        match &mut self.active_vote {
+            Some(v) if v.status == VoteStatus::Promoted => Err(Refusal::AlreadyPromoted {
+                outage_id: v.outage_id,
+                target: v.target.clone(),
+            }),
+            Some(v) if v.target == target => {
+                v.status = VoteStatus::Promoting;
+                Ok(())
+            }
+            Some(v) => Err(Refusal::AlreadyVoted {
+                outage_id: v.outage_id,
+                target: v.target.clone(),
+                requested: target.to_string(),
+            }),
+            None => Err(Refusal::VoteStoreError(
+                "cannot mark promoting without an active vote".into(),
+            )),
+        }
+    }
+
+    /// Advance the active vote to [`VoteStatus::Promoted`] once promotion succeeds.
+    pub fn mark_promoted(&mut self, target: &str) -> Result<(), Refusal> {
+        match &mut self.active_vote {
+            Some(v) if v.target == target => {
+                v.status = VoteStatus::Promoted;
+                Ok(())
+            }
+            Some(v) => Err(Refusal::AlreadyVoted {
+                outage_id: v.outage_id,
+                target: v.target.clone(),
+                requested: target.to_string(),
+            }),
+            None => Err(Refusal::VoteStoreError(
+                "cannot mark promoted without an active vote".into(),
+            )),
+        }
+    }
+
+    pub fn active_vote(&self) -> Option<&OutageVote> {
+        self.active_vote.as_ref()
+    }
+
+    pub fn voted_target(&self) -> Option<&str> {
+        self.active_vote.as_ref().map(|v| v.target.as_str())
+    }
+}
+
+/// Derive a deterministic per-cluster default path for the durable promotion
+/// vote store (`HELIOS_AUTO_PROMOTE_STATE_PATH` overrides it).
+pub fn default_vote_state_path(node_addrs: &[String]) -> PathBuf {
+    if let Some(explicit) = std::env::var_os(VOTE_STATE_PATH_ENV) {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    let mut sorted = node_addrs.to_vec();
+    sorted.sort();
+    let mut hasher = Sha256::new();
+    for addr in &sorted {
+        hasher.update(addr.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    let mut key = String::with_capacity(16);
+    for b in &digest[..8] {
+        key.push_str(&format!("{b:02x}"));
+    }
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("state"))
+        })
+        .unwrap_or_else(|| PathBuf::from(".helios-state"));
+    base.join("heliosdb-proxy")
+        .join(format!("promote-votes-{key}.json"))
+}
+
+/// Atomic file-backed (or in-memory for tests) store for [`PersistedVoteState`].
+#[derive(Debug, Clone)]
+pub struct PromotionVoteStore {
+    path: Option<PathBuf>,
+    state: PersistedVoteState,
+}
+
+impl PromotionVoteStore {
+    /// Non-durable store for isolated unit tests and stateless callers.
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            state: PersistedVoteState::default(),
+        }
+    }
+
+    /// Load an existing vote file or initialize an empty store bound to `path`.
+    /// Corrupt, unreadable, or incompatible-schema files return `Err` so the
+    /// promoter fails closed instead of risking a duplicate promotion.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let path = path.into();
+        let state = match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                let parsed: PersistedVoteState = serde_json::from_str(&raw)
+                    .map_err(|e| format!("parse {}: {e}", path.display()))?;
+                parsed
+                    .validate()
+                    .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+                parsed
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PersistedVoteState::default(),
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
+        };
+        Ok(Self {
+            path: Some(path),
+            state,
+        })
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn state(&self) -> &PersistedVoteState {
+        &self.state
+    }
+
+    pub fn active_vote(&self) -> Option<&OutageVote> {
+        self.state.active_vote()
+    }
+
+    pub fn voted_target(&self) -> Option<&str> {
+        self.state.voted_target()
+    }
+
+    pub fn active_outage_id(&self) -> Option<u64> {
+        self.state.active_outage_id
+    }
+
+    fn persist_state(&self, next: &PersistedVoteState) -> Result<(), Refusal> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Refusal::VoteStoreError(format!("mkdir {}: {e}", parent.display())))?;
+        let data = serde_json::to_vec_pretty(next)
+            .map_err(|e| Refusal::VoteStoreError(format!("serialize vote state: {e}")))?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("promote-votes.json");
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp_path).map_err(|e| {
+                Refusal::VoteStoreError(format!("create {}: {e}", tmp_path.display()))
+            })?;
+            if let Err(e) = file.write_all(&data).and_then(|()| file.sync_all()) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(Refusal::VoteStoreError(format!(
+                    "write/sync {}: {e}",
+                    tmp_path.display()
+                )));
+            }
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(Refusal::VoteStoreError(format!(
+                "rename {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            )));
+        }
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
+    pub fn observe_leader(
+        &mut self,
+        leader: Option<&str>,
+        fallback_old_primary: &str,
+    ) -> Result<bool, Refusal> {
+        let mut next = self.state.clone();
+        let changed = next.observe_leader(leader, fallback_old_primary);
+        if changed {
+            self.persist_state(&next)?;
+            self.state = next;
+        }
+        Ok(changed)
+    }
+
+    pub fn authorize_vote(&mut self, candidate: &str, old_primary: &str) -> Result<u64, Refusal> {
+        let mut next = self.state.clone();
+        let outage_id = next.authorize_vote(candidate, old_primary)?;
+        self.persist_state(&next)?;
+        self.state = next;
+        Ok(outage_id)
+    }
+
+    pub fn mark_promoting(&mut self, target: &str) -> Result<(), Refusal> {
+        let mut next = self.state.clone();
+        next.mark_promoting(target)?;
+        self.persist_state(&next)?;
+        self.state = next;
+        Ok(())
+    }
+
+    pub fn mark_promoted(&mut self, target: &str) -> Result<(), Refusal> {
+        let mut next = self.state.clone();
+        next.mark_promoted(target)?;
+        self.persist_state(&next)?;
+        self.state = next;
+        Ok(())
     }
 }
 
@@ -373,12 +811,40 @@ pub async fn attempt(
     nodes: &[PromoNode],
     old_primary: &str,
 ) -> Result<Promoted, Refusal> {
+    let mut store = PromotionVoteStore::in_memory();
+    attempt_with_vote_store(cfg, topo, nodes, old_primary, &mut store).await
+}
+
+/// Durable promotion attempt guarded by `store`: persists at most one voted
+/// target per outage before fencing/promoting, prevents switching to a
+/// different standby on retries or restarts, and refuses duplicate promotion
+/// once the outage's target has been promoted.
+pub async fn attempt_with_vote_store(
+    cfg: &AutoPromoteConfig,
+    topo: &TopologyConfig,
+    nodes: &[PromoNode],
+    old_primary: &str,
+    store: &mut PromotionVoteStore,
+) -> Result<Promoted, Refusal> {
+    if let Some(vote) = store.active_vote() {
+        if vote.status == VoteStatus::Promoted {
+            return Err(Refusal::AlreadyPromoted {
+                outage_id: vote.outage_id,
+                target: vote.target.clone(),
+            });
+        }
+    }
     let probe_timeout = Duration::from_secs(cfg.promote_timeout_secs.clamp(1, 10));
     let mut cands = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
         let (found, runs) = probe(topo, n, probe_timeout).await;
         match found {
-            NodeProbe::Primary => return Err(Refusal::PrimaryAlive(n.address())),
+            NodeProbe::Primary => {
+                if store.voted_target() == Some(n.address().as_str()) {
+                    let _ = store.mark_promoted(&n.address());
+                }
+                return Err(Refusal::PrimaryAlive(n.address()));
+            }
             NodeProbe::Standby { replay_lsn } if n.enabled && n.role == NodeRole::Standby => {
                 cands.push(Candidate {
                     index: i,
@@ -396,15 +862,40 @@ pub async fn attempt(
             _ => {}
         }
     }
-    let best = pick_candidate_with_policy(
-        nodes,
-        &cands,
-        cfg.max_lag_bytes,
-        cfg.allow_unknown_lag,
-        cfg.prefer_sync_standby,
-    )?;
+    let best = if let Some(locked_target) = store.voted_target().map(str::to_string) {
+        let locked = cands
+            .iter()
+            .find(|c| nodes[c.index].address() == locked_target)
+            .cloned()
+            .ok_or_else(|| Refusal::AlreadyVoted {
+                outage_id: store.active_outage_id().unwrap_or(0),
+                target: locked_target.clone(),
+                requested: cands
+                    .first()
+                    .map(|c| nodes[c.index].address())
+                    .unwrap_or_default(),
+            })?;
+        pick_candidate_with_policy(
+            nodes,
+            &[locked],
+            cfg.max_lag_bytes,
+            cfg.allow_unknown_lag,
+            cfg.prefer_sync_standby,
+        )?
+    } else {
+        pick_candidate_with_policy(
+            nodes,
+            &cands,
+            cfg.max_lag_bytes,
+            cfg.allow_unknown_lag,
+            cfg.prefer_sync_standby,
+        )?
+    };
     let target = &nodes[best.index];
     let addr = target.address();
+
+    // Persist the vote BEFORE running any external fence or promote action.
+    store.authorize_vote(&addr, old_primary)?;
 
     let fenced = !cfg.fence_command.is_empty();
     if fenced {
@@ -418,6 +909,10 @@ pub async fn attempt(
         .map_err(Refusal::FenceFailed)?;
     }
 
+    // Persist `Promoting` right before invoking the promotion side effect so a
+    // crash/flap afterwards keeps this outage locked to `addr`.
+    store.mark_promoting(&addr)?;
+
     do_promote(cfg, topo, target, old_primary)
         .await
         .map_err(Refusal::PromoteFailed)?;
@@ -426,6 +921,7 @@ pub async fn attempt(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.promote_timeout_secs);
     loop {
         if probe_node(topo, target, probe_timeout).await == NodeProbe::Primary {
+            store.mark_promoted(&addr)?;
             return Ok(Promoted {
                 target: addr,
                 fenced,
@@ -812,5 +1308,250 @@ allow_unknown_lag = true
         assert_eq!(a.method, PromoteMethod::Command);
         assert_eq!(a.promote_command.len(), 2);
         assert_eq!(a.max_attempts, 3);
+    }
+
+    #[test]
+    fn vote_state_persists_across_restarts_and_blocks_second_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("votes.json");
+
+        // Initial boot: observe primary p1, then outage #1 begins.
+        let mut s1 = PromotionVoteStore::open(&path).unwrap();
+        assert!(s1.observe_leader(Some("p1:5432"), "").unwrap());
+        assert!(s1.observe_leader(None, "p1:5432").unwrap());
+        assert_eq!(s1.active_outage_id(), Some(1));
+        assert_eq!(s1.authorize_vote("s1:5432", "p1:5432").unwrap(), 1);
+        s1.mark_promoting("s1:5432").unwrap();
+
+        // Simulate proxy restart mid-outage while s1 is still pending verification.
+        let mut s2 = PromotionVoteStore::open(&path).unwrap();
+        assert_eq!(s2.active_outage_id(), Some(1));
+        assert_eq!(s2.voted_target(), Some("s1:5432"));
+        assert!(matches!(
+            s2.authorize_vote("s2:5432", "p1:5432"),
+            Err(Refusal::AlreadyVoted { outage_id: 1, .. })
+        ));
+        // Old primary flapping back after `Promoting` must NOT clear the vote.
+        assert!(!s2.observe_leader(Some("p1:5432"), "p1:5432").unwrap());
+        assert_eq!(s2.voted_target(), Some("s1:5432"));
+
+        // Retry of the SAME voted target is allowed and reaches `Promoted`.
+        assert_eq!(s2.authorize_vote("s1:5432", "p1:5432").unwrap(), 1);
+        s2.mark_promoted("s1:5432").unwrap();
+
+        // Another restart after promotion: outage #1 refuses ALL further promotions.
+        let mut s3 = PromotionVoteStore::open(&path).unwrap();
+        assert!(matches!(
+            s3.authorize_vote("s1:5432", "p1:5432"),
+            Err(Refusal::AlreadyPromoted { outage_id: 1, .. })
+        ));
+        assert!(matches!(
+            s3.authorize_vote("s2:5432", "p1:5432"),
+            Err(Refusal::AlreadyPromoted { outage_id: 1, .. })
+        ));
+
+        // Once topology confirms s1 as leader, outage #1 resolves; a later outage gets id 2.
+        assert!(s3.observe_leader(Some("s1:5432"), "p1:5432").unwrap());
+        assert!(s3.active_vote().is_none());
+        assert_eq!(s3.state().resolved.len(), 1);
+        assert!(s3.observe_leader(None, "s1:5432").unwrap());
+        assert_eq!(s3.active_outage_id(), Some(2));
+        assert_eq!(s3.authorize_vote("s2:5432", "s1:5432").unwrap(), 2);
+    }
+
+    #[test]
+    fn vote_store_fails_closed_on_corrupt_or_wrong_schema_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt, "{ not valid json").unwrap();
+        assert!(PromotionVoteStore::open(&corrupt).is_err());
+
+        let bad_schema = dir.path().join("bad_schema.json");
+        let state = PersistedVoteState {
+            schema_version: 999,
+            ..Default::default()
+        };
+        std::fs::write(&bad_schema, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(PromotionVoteStore::open(&bad_schema).is_err());
+
+        let mismatched = dir.path().join("mismatched.json");
+        let bad = PersistedVoteState {
+            schema_version: VOTE_STATE_SCHEMA_VERSION,
+            next_outage_id: 1,
+            last_leader: Some("p1:5432".into()),
+            active_outage_id: None,
+            active_old_primary: None,
+            active_vote: Some(OutageVote {
+                outage_id: 1,
+                old_primary: "p1:5432".into(),
+                target: "s1:5432".into(),
+                status: VoteStatus::Voted,
+                attempts: 1,
+            }),
+            resolved: Vec::new(),
+        };
+        std::fs::write(&mismatched, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(PromotionVoteStore::open(&mismatched).is_err());
+    }
+
+    #[test]
+    fn deterministic_promotion_vote_state_machine_never_votes_two_targets_per_outage() {
+        use std::collections::HashMap;
+
+        fn next_rand(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        let steps: usize = std::env::var("PROMOTION_SM_STEPS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(100_000)
+            .clamp(100_000, 1_000_000);
+
+        let nodes = [
+            "pg-a:5432",
+            "pg-b:5432",
+            "pg-c:5432",
+            "pg-d:5432",
+            "pg-e:5432",
+        ];
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        let mut state = PersistedVoteState::default();
+        state.observe_leader(Some(nodes[0]), "");
+        let mut current_leader: Option<usize> = Some(0);
+        let mut target_per_outage: HashMap<u64, String> = HashMap::new();
+        let mut promoted_outages: HashMap<u64, String> = HashMap::new();
+        let mut max_outage_id_seen: u64 = state.next_outage_id;
+        let mut restarts = 0usize;
+        let mut promotions = 0usize;
+
+        for step in 0..steps {
+            let roll = next_rand(&mut rng) % 100;
+            match roll {
+                // Primary outage begins (or stays absent).
+                0..=14 => {
+                    let old_idx = current_leader.unwrap_or(0);
+                    current_leader = None;
+                    state.observe_leader(None, nodes[old_idx]);
+                }
+                // Old primary flaps or a leader is confirmed by topology.
+                15..=26 => {
+                    let idx = (next_rand(&mut rng) as usize) % nodes.len();
+                    current_leader = Some(idx);
+                    state.observe_leader(Some(nodes[idx]), nodes[0]);
+                }
+                // Attempt to vote/promote a chosen standby (possibly a different
+                // one than an earlier attempt in the same outage).
+                27..=69 => {
+                    let cand_idx = (next_rand(&mut rng) as usize) % nodes.len();
+                    let cand = nodes[cand_idx];
+                    let old = state
+                        .active_old_primary
+                        .clone()
+                        .unwrap_or_else(|| nodes[0].to_string());
+                    match state.authorize_vote(cand, &old) {
+                        Ok(outage_id) => {
+                            assert!(
+                                !promoted_outages.contains_key(&outage_id),
+                                "step {step}: promoted outage {outage_id} re-authorized"
+                            );
+                            if let Some(prev_target) = target_per_outage.get(&outage_id) {
+                                assert_eq!(
+                                    prev_target, cand,
+                                    "step {step}: outage {outage_id} voted two distinct targets: {prev_target} vs {cand}"
+                                );
+                            } else {
+                                target_per_outage.insert(outage_id, cand.to_string());
+                            }
+                            // Randomly simulate fence failure (stays Voted),
+                            // promote dispatch/failure (Promoting), or full promotion.
+                            let outcome = next_rand(&mut rng) % 5;
+                            if outcome >= 2 {
+                                state.mark_promoting(cand).unwrap();
+                            }
+                            if outcome == 4 {
+                                state.mark_promoted(cand).unwrap();
+                                if let Some(prev) =
+                                    promoted_outages.insert(outage_id, cand.to_string())
+                                {
+                                    assert_eq!(prev, cand);
+                                }
+                                promotions += 1;
+                            }
+                        }
+                        Err(Refusal::AlreadyVoted {
+                            outage_id,
+                            target,
+                            requested,
+                        }) => {
+                            assert_ne!(target, requested);
+                            assert_eq!(
+                                target_per_outage.get(&outage_id).map(String::as_str),
+                                Some(target.as_str())
+                            );
+                        }
+                        Err(Refusal::AlreadyPromoted { outage_id, target }) => {
+                            assert_eq!(
+                                promoted_outages.get(&outage_id).map(String::as_str),
+                                Some(target.as_str())
+                            );
+                        }
+                        Err(other) => panic!("step {step}: unexpected refusal {other}"),
+                    }
+                }
+                // Simulate proxy restart via full JSON round-trip.
+                70..=89 => {
+                    let wire = serde_json::to_string(&state).unwrap();
+                    let reloaded: PersistedVoteState = serde_json::from_str(&wire).unwrap();
+                    reloaded.validate().unwrap();
+                    assert!(
+                        reloaded.next_outage_id >= max_outage_id_seen,
+                        "step {step}: outage id regressed"
+                    );
+                    state = reloaded;
+                    restarts += 1;
+                }
+                // Simulate cooldown expiry while leader remains absent.
+                _ => {
+                    if current_leader.is_none() {
+                        state.observe_leader(None, nodes[0]);
+                    }
+                }
+            }
+            state.validate().unwrap();
+            assert!(state.next_outage_id >= max_outage_id_seen);
+            max_outage_id_seen = state.next_outage_id;
+            if let Some(v) = state.active_vote() {
+                assert_eq!(
+                    target_per_outage.get(&v.outage_id).map(String::as_str),
+                    Some(v.target.as_str())
+                );
+            }
+        }
+        assert!(restarts > 1_000, "expected frequent restarts: {restarts}");
+        assert!(
+            promotions > 100,
+            "expected substantial promotions: {promotions}"
+        );
+        assert!(
+            !target_per_outage.is_empty(),
+            "state machine must exercise outages"
+        );
+    }
+
+    #[test]
+    fn default_vote_state_path_respects_env_and_is_deterministic() {
+        let addrs = vec!["10.0.0.2:5432".to_string(), "10.0.0.1:5432".to_string()];
+        let reversed = vec!["10.0.0.1:5432".to_string(), "10.0.0.2:5432".to_string()];
+        if std::env::var_os(VOTE_STATE_PATH_ENV).is_none() {
+            assert_eq!(
+                default_vote_state_path(&addrs),
+                default_vote_state_path(&reversed)
+            );
+        }
     }
 }
