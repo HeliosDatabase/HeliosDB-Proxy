@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use heliosdb_proxy::capabilities;
 use heliosdb_proxy::config::{
-    AuthApiKeysToml, AuthMode, ExtendedProtocolCache, GraphqlGatewayConfig, McpConfig, PoolingMode,
-    ProxyConfig, RewriteRuleToml, ShardGroupConfig, TopologyProviderKind,
+    AuthApiKeysToml, AuthMode, ExtendedProtocolCache, McpConfig, PoolingMode, ProxyConfig,
+    RewriteRuleToml, ShardGroupConfig, TopologyProviderKind,
 };
 use heliosdb_proxy::server::ProxyServer;
 
@@ -244,6 +244,13 @@ fn manifest_covers_exact_28_capabilities_and_flips_on_config() {
             "ldap-auth" | "heliosdb-topology" => {
                 assert!(!entry.enabled, "{name} should be disabled in this config");
             }
+            "anomaly-detection" => {
+                assert_eq!(
+                    entry.enabled,
+                    cfg!(feature = "anomaly-detection"),
+                    "{name} enabled state should match feature compilation"
+                );
+            }
             _ => assert!(entry.enabled, "{name} should be enabled in this config"),
         }
     }
@@ -311,16 +318,17 @@ async fn capability_pool_modes_behavior() {
     session.pool_mode.mode = PoolingMode::Session;
     let srv_session = ProxyServer::new(session).unwrap();
 
-    if cfg!(feature = "pool-modes") {
+    #[cfg(feature = "pool-modes")]
+    {
         #[allow(deprecated)]
         {
             assert!(srv_pooled.pool_mode_stats().await.is_some());
             assert!(srv_session.pool_mode_stats().await.is_none());
         }
-    } else {
-        #[allow(deprecated)]
-        let stats = srv_pooled.pool_mode_stats().await;
-        assert!(stats.is_none());
+    }
+    #[cfg(not(feature = "pool-modes"))]
+    {
+        let _ = (&srv_pooled, &srv_session);
     }
 
     #[cfg(feature = "pool-modes")]
@@ -626,9 +634,7 @@ fn capability_multi_tenancy_behavior() {
 #[cfg(feature = "auth-proxy")]
 #[tokio::test]
 async fn capability_auth_proxy_and_ldap_behavior() {
-    use heliosdb_proxy::auth::config::{
-        ApiKeyConfig, AuthConfig, AuthMethod, Identity, LdapConfig,
-    };
+    use heliosdb_proxy::auth::config::{ApiKeyConfig, AuthConfig, AuthMethod, Identity};
     use heliosdb_proxy::auth::handler::{AuthRequest, AuthenticationHandler};
 
     let secret = "cap-gate-key";
@@ -650,6 +656,7 @@ async fn capability_auth_proxy_and_ldap_behavior() {
 
     #[cfg(feature = "ldap-auth")]
     {
+        use heliosdb_proxy::auth::config::LdapConfig;
         let ldap_cfg = AuthConfig {
             enabled: true,
             auth_methods: vec![AuthMethod::Ldap],
@@ -762,6 +769,7 @@ fn capability_wasm_plugins_behavior() {
 #[cfg(feature = "graphql-gateway")]
 #[test]
 fn capability_graphql_gateway_behavior() {
+    use heliosdb_proxy::config::GraphqlGatewayConfig;
     let cfg = GraphqlGatewayConfig {
         enabled: true,
         tables: vec![heliosdb_proxy::config::GqlTableToml {
@@ -944,11 +952,9 @@ async fn capability_mcp_and_http_gateway_behavior() {
     };
 
     let mcp_pool = Arc::new(heliosdb_proxy::gateway_pool::BackendClientPool::new(2));
-    let mut mcp_srv = heliosdb_proxy::mcp::McpServer::new(mcp_cfg.clone(), None, mcp_pool);
+    let mcp_srv = heliosdb_proxy::mcp::McpServer::new(mcp_cfg.clone(), None, mcp_pool);
     #[cfg(feature = "query-cache")]
-    {
-        mcp_srv = mcp_srv.with_tool_cache(Some(Arc::clone(&tool_cache)));
-    }
+    let mcp_srv = mcp_srv.with_tool_cache(Some(Arc::clone(&tool_cache)));
     let mcp_task = tokio::spawn(async move {
         let _ = mcp_srv.run().await;
     });
@@ -986,19 +992,27 @@ async fn capability_mcp_and_http_gateway_behavior() {
         r1.starts_with("HTTP/1.1 200"),
         "first MCP query failed: {r1}"
     );
+    #[cfg(feature = "query-cache")]
     let q_after_r1 = pg_queries.load(Ordering::SeqCst);
     let r2 = send_mcp(Some("tok-a"), call).await;
     assert!(
         r2.starts_with("HTTP/1.1 200"),
         "second MCP query failed: {r2}"
     );
+    #[cfg(feature = "query-cache")]
     let q_after_r2 = pg_queries.load(Ordering::SeqCst);
     let r3 = send_mcp(Some("tok-b"), call).await;
     assert!(
         r3.starts_with("HTTP/1.1 200"),
         "other principal MCP query failed: {r3}"
     );
+    #[cfg(feature = "query-cache")]
     let q_after_r3 = pg_queries.load(Ordering::SeqCst);
+    #[cfg(not(feature = "query-cache"))]
+    assert!(
+        pg_queries.load(Ordering::SeqCst) >= 3,
+        "without query-cache, all 3 MCP queries should reach backend"
+    );
 
     #[cfg(feature = "query-cache")]
     {
