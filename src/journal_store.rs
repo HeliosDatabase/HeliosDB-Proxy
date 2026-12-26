@@ -150,7 +150,11 @@ struct OwnerLock {
 
 impl OwnerLock {
     fn acquire(dir: &Path) -> io::Result<Self> {
-        let path = dir.join(OWNER_LOCK_FILE);
+        Self::acquire_named(dir, OWNER_LOCK_FILE)
+    }
+
+    fn acquire_named(dir: &Path, lock_file: &str) -> io::Result<Self> {
+        let path = dir.join(lock_file);
         let mut opts = OpenOptions::new();
         opts.create(true).read(true).write(true);
         #[cfg(unix)]
@@ -1065,6 +1069,1129 @@ fn truncate_file(path: &Path, len: u64) -> io::Result<()> {
     f.set_len(len)?;
     f.seek(std::io::SeekFrom::End(0)).map(|_| ())
 }
+
+/// Durable, fsync-backed, SHA-256 hash-chained append-only audit trail built on
+/// the journal store's segment, CRC-32, and exclusive owner-lock primitives
+/// (Row 30).
+///
+/// Unlike an asynchronous in-memory plugin buffer that can drop tail records on
+/// crash or hot-reload, [`AuditTrail::record_matching`] writes and `fsync`s
+/// every policy-matching statement BEFORE returning `Ok(Some(AuditReceipt))`.
+/// Callers answer OK to the client only after `record_matching` succeeds.
+pub mod audit {
+    use super::{crc32, ensure_journal_dir, open_segment_append, OwnerLock, HEADER};
+    use chrono::{DateTime, Utc};
+    use hmac::{Hmac, Mac};
+    use parking_lot::Mutex;
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, BufReader, Read, Seek, Write};
+    use std::path::{Path, PathBuf};
+
+    type HmacSha256 = Hmac<Sha256>;
+
+    /// Binary record magic for durable audit segments (`HA01`).
+    pub const AUDIT_MAGIC: [u8; 4] = *b"HA01";
+    /// Domain separation prefix for audit record SHA-256 chain hashes.
+    const AUDIT_HASH_DOMAIN: &[u8] = b"helios-audit-v1\0";
+    /// Prefix for segmented audit log files.
+    const AUDIT_SEGMENT_PREFIX: &str = "audit-";
+    /// Suffix for segmented audit log files.
+    const AUDIT_SEGMENT_SUFFIX: &str = ".log";
+    /// Exclusive per-run owner lock file for the audit directory.
+    const AUDIT_OWNER_LOCK_FILE: &str = "audit-owner.lock";
+    /// Genesis `prev_hash` for sequence number 1.
+    pub const GENESIS_HASH: [u8; 32] = [0u8; 32];
+    /// Maximum plausible encoded audit record payload (64 MiB).
+    const MAX_AUDIT_RECORD_BYTES: usize = 64 * 1024 * 1024;
+    /// Default segment rotation threshold (64 MiB).
+    pub const DEFAULT_AUDIT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// Durability sync mode enforced before acknowledging a matching statement.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AuditDurability {
+        /// Call `File::sync_data()` (`fdatasync`) on every matching record
+        /// before returning `Ok` to the caller.
+        #[default]
+        FsyncBeforeOk,
+        /// Call `File::sync_all()` (`fsync`, data + file metadata) on every
+        /// matching record before returning `Ok`.
+        FsyncAll,
+    }
+
+    /// How statement SQL text is persisted inside each audit record so personal
+    /// data is not leaked when redaction is enabled.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RedactionMode {
+        /// Persist verbatim SQL text alongside its SHA-256 digest.
+        Full,
+        /// Replace string, dollar-quoted, hex/bit, numeric literals, and SQL
+        /// comments with `$?` while preserving statement structure and table/column
+        /// names (safe default).
+        #[default]
+        LiteralsMasked,
+        /// Omit SQL text (`sql_text = None`); keep only the SHA-256 / keyed
+        /// HMAC-SHA256 digest (`sql_digest`) and metadata.
+        HashedOnly,
+        /// Omit SQL text (`sql_text = None`) and zero `sql_digest`.
+        Omitted,
+    }
+
+    /// Coarse statement category used by [`AuditPolicy`] filtering.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AuditStatementKind {
+        Select,
+        Insert,
+        Update,
+        Delete,
+        Ddl,
+        Dcl,
+        Transaction,
+        Utility,
+        Other,
+    }
+
+    impl AuditStatementKind {
+        /// Classify a SQL statement by its first keyword (skipping leading
+        /// whitespace and `--` / `/* ... */` comments).
+        pub fn from_sql(sql: &str) -> Self {
+            let trimmed = skip_leading_ws_and_comments(sql);
+            let word: String = trimmed
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic() || *c == '_')
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            match word.as_str() {
+                "SELECT" | "VALUES" | "TABLE" | "SHOW" | "EXPLAIN" => Self::Select,
+                "INSERT" | "COPY" | "MERGE" => Self::Insert,
+                "UPDATE" => Self::Update,
+                "DELETE" => Self::Delete,
+                "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "COMMENT" | "REINDEX" | "REFRESH" => {
+                    Self::Ddl
+                }
+                "GRANT" | "REVOKE" | "SECURITY" => Self::Dcl,
+                "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "PREPARE" | "RELEASE" => {
+                    Self::Transaction
+                }
+                "SET" | "RESET" | "DISCARD" | "VACUUM" | "ANALYZE" | "CLUSTER" | "CHECKPOINT"
+                | "LISTEN" | "NOTIFY" | "UNLISTEN" | "LOCK" => Self::Utility,
+                "WITH" => {
+                    // Check if a CTE contains a modifying statement.
+                    let upper = trimmed.to_ascii_uppercase();
+                    if upper.contains("DELETE") {
+                        Self::Delete
+                    } else if upper.contains("UPDATE") {
+                        Self::Update
+                    } else if upper.contains("INSERT") {
+                        Self::Insert
+                    } else {
+                        Self::Select
+                    }
+                }
+                _ => Self::Other,
+            }
+        }
+    }
+
+    /// Observed execution/admission outcome persisted in the audit record.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum AuditOutcome {
+        Allowed,
+        Executed {
+            rows_affected: Option<u64>,
+            tag: Option<String>,
+        },
+        Denied {
+            reason: String,
+        },
+        Error {
+            sqlstate: String,
+        },
+    }
+
+    /// Named override rule evaluated inside [`AuditPolicy`].
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct AuditRule {
+        pub name: String,
+        pub enabled: bool,
+        pub users: Vec<String>,
+        pub databases: Vec<String>,
+        pub tables: Vec<String>,
+        pub kinds: Vec<AuditStatementKind>,
+        pub redaction: Option<RedactionMode>,
+    }
+
+    /// Declarative audit policy layered on top of [`AuditTrail`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct AuditPolicy {
+        /// Master enable switch (off by default).
+        pub enabled: bool,
+        /// Directory holding `audit-*.log` segments and `audit-owner.lock`.
+        pub dir: PathBuf,
+        /// Rotation threshold per segment file in bytes.
+        pub segment_bytes: u64,
+        /// Durability barrier applied before returning `Ok`.
+        pub durability: AuditDurability,
+        /// Fail closed (refuse the statement) if audit persistence fails.
+        pub fail_closed: bool,
+        /// Default SQL text redaction / PII handling mode.
+        pub default_redaction: RedactionMode,
+        /// Optional HMAC key/pepper applied when computing `sql_digest` so
+        /// low-entropy personal data cannot be reversed via unsalted SHA-256.
+        #[serde(default, skip_serializing)]
+        pub redaction_pepper: Option<String>,
+        /// Audit read statements (`SELECT`, `SHOW`, `EXPLAIN`).
+        pub include_reads: bool,
+        /// Audit DML write statements (`INSERT`, `UPDATE`, `DELETE`).
+        pub include_writes: bool,
+        /// Audit DDL statements (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`).
+        pub include_ddl: bool,
+        /// Audit privilege/security statements (`GRANT`, `REVOKE`).
+        pub include_dcl: bool,
+        /// Audit denied/blocked statements regardless of statement kind.
+        pub include_denied: bool,
+        /// Optional allow-list of users to audit (empty = all users).
+        pub users: Vec<String>,
+        /// Optional allow-list of databases to audit (empty = all databases).
+        pub databases: Vec<String>,
+        /// Optional allow-list of tables to audit (empty = all tables).
+        pub tables: Vec<String>,
+        /// Optional named fine-grained rules (first matching enabled rule wins).
+        pub rules: Vec<AuditRule>,
+    }
+
+    impl Default for AuditPolicy {
+        fn default() -> Self {
+            Self {
+                enabled: false,
+                dir: PathBuf::new(),
+                segment_bytes: DEFAULT_AUDIT_SEGMENT_BYTES,
+                durability: AuditDurability::FsyncBeforeOk,
+                fail_closed: true,
+                default_redaction: RedactionMode::LiteralsMasked,
+                redaction_pepper: None,
+                include_reads: false,
+                include_writes: true,
+                include_ddl: true,
+                include_dcl: true,
+                include_denied: true,
+                users: Vec::new(),
+                databases: Vec::new(),
+                tables: Vec::new(),
+                rules: Vec::new(),
+            }
+        }
+    }
+
+    /// Match result returned by [`AuditPolicy::evaluate`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AuditMatch {
+        pub rule_name: Option<String>,
+        pub redaction: RedactionMode,
+    }
+
+    impl AuditPolicy {
+        /// Decide whether `event` must be durably audited under this policy and
+        /// which redaction mode applies.
+        pub fn evaluate(&self, event: &AuditEvent) -> Option<AuditMatch> {
+            if !self.enabled {
+                return None;
+            }
+            let kind = AuditStatementKind::from_sql(&event.sql);
+
+            // Check explicit named rules first.
+            for rule in &self.rules {
+                if !rule.enabled {
+                    continue;
+                }
+                if !list_matches_ci(&rule.users, &event.user) {
+                    continue;
+                }
+                if !list_matches_ci(&rule.databases, &event.database) {
+                    continue;
+                }
+                if !rule.tables.is_empty() && !tables_intersect_ci(&rule.tables, &event.tables) {
+                    continue;
+                }
+                if !rule.kinds.is_empty() && !rule.kinds.contains(&kind) {
+                    continue;
+                }
+                return Some(AuditMatch {
+                    rule_name: Some(rule.name.clone()),
+                    redaction: rule.redaction.unwrap_or(self.default_redaction),
+                });
+            }
+
+            if !list_matches_ci(&self.users, &event.user) {
+                return None;
+            }
+            if !list_matches_ci(&self.databases, &event.database) {
+                return None;
+            }
+            if !self.tables.is_empty() && !tables_intersect_ci(&self.tables, &event.tables) {
+                return None;
+            }
+
+            let matched_by_outcome =
+                self.include_denied && matches!(event.outcome, AuditOutcome::Denied { .. });
+            let matched_by_kind = match kind {
+                AuditStatementKind::Select => self.include_reads,
+                AuditStatementKind::Insert
+                | AuditStatementKind::Update
+                | AuditStatementKind::Delete => self.include_writes,
+                AuditStatementKind::Ddl => self.include_ddl,
+                AuditStatementKind::Dcl => self.include_dcl,
+                AuditStatementKind::Transaction
+                | AuditStatementKind::Utility
+                | AuditStatementKind::Other => self.include_reads && self.include_writes,
+            };
+
+            if matched_by_outcome || matched_by_kind {
+                Some(AuditMatch {
+                    rule_name: None,
+                    redaction: self.default_redaction,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    fn list_matches_ci(filter: &[String], value: &str) -> bool {
+        filter.is_empty() || filter.iter().any(|f| f.eq_ignore_ascii_case(value))
+    }
+
+    fn tables_intersect_ci(filter: &[String], tables: &[String]) -> bool {
+        tables
+            .iter()
+            .any(|t| filter.iter().any(|f| f.eq_ignore_ascii_case(t)))
+    }
+
+    /// Input statement event offered to [`AuditTrail`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AuditEvent {
+        pub session_id: String,
+        pub client_addr: String,
+        pub user: String,
+        pub database: String,
+        pub tenant: Option<String>,
+        pub backend: String,
+        pub sql: String,
+        pub tables: Vec<String>,
+        pub outcome: AuditOutcome,
+    }
+
+    /// Canonical hash-covered body of one persisted audit record.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AuditRecordBody {
+        pub seq: u64,
+        pub recorded_at: DateTime<Utc>,
+        pub session_id: String,
+        pub client_addr: String,
+        pub user: String,
+        pub database: String,
+        pub tenant: Option<String>,
+        pub backend: String,
+        pub statement_kind: AuditStatementKind,
+        pub tables: Vec<String>,
+        pub redaction: RedactionMode,
+        pub sql_text: Option<String>,
+        pub sql_digest: [u8; 32],
+        pub outcome: AuditOutcome,
+        pub policy_rule: Option<String>,
+        pub prev_hash: [u8; 32],
+    }
+
+    /// Persisted hash-chained audit record.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AuditRecord {
+        pub body: AuditRecordBody,
+        pub record_hash: [u8; 32],
+    }
+
+    impl AuditRecord {
+        /// Compute the deterministic SHA-256 chain hash for `body`.
+        pub fn hash_body(body: &AuditRecordBody) -> Result<[u8; 32], AuditError> {
+            let encoded =
+                postcard::to_stdvec(body).map_err(|e| AuditError::Serialization(e.to_string()))?;
+            let mut hasher = Sha256::new();
+            hasher.update(AUDIT_HASH_DOMAIN);
+            hasher.update(&encoded);
+            let digest = hasher.finalize();
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&digest);
+            Ok(out)
+        }
+
+        /// Verify that `self.record_hash` matches the recomputed SHA-256 digest
+        /// of `self.body`.
+        pub fn verify_hash(&self) -> Result<bool, AuditError> {
+            Ok(Self::hash_body(&self.body)? == self.record_hash)
+        }
+    }
+
+    /// Durable persistence receipt returned only after write + fsync succeeded.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AuditReceipt {
+        pub seq: u64,
+        pub record_hash: [u8; 32],
+    }
+
+    /// Summary of startup recovery when opening an [`AuditTrail`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AuditRecoveryReport {
+        pub records_verified: u64,
+        pub segments: usize,
+        pub head_seq: u64,
+        pub head_hash: [u8; 32],
+        pub truncated_torn_bytes: u64,
+    }
+
+    /// Full verification result returned by [`verify_audit_dir`].
+    #[derive(Debug, Clone)]
+    pub struct AuditVerificationReport {
+        pub total_records: u64,
+        pub segments: usize,
+        pub head_seq: u64,
+        pub head_hash: [u8; 32],
+        pub records: Vec<AuditRecord>,
+    }
+
+    /// Errors returned by durable audit persistence and verification.
+    #[derive(Debug, thiserror::Error)]
+    pub enum AuditError {
+        #[error("audit I/O error: {0}")]
+        Io(#[from] io::Error),
+        #[error("audit serialization error: {0}")]
+        Serialization(String),
+        #[error("audit directory lock held by another active writer: {0}")]
+        LockHeld(String),
+        #[error("audit tamper detected in {segment} at seq {seq}: {detail}")]
+        TamperDetected {
+            segment: String,
+            seq: u64,
+            detail: String,
+        },
+        #[error("audit hash chain broken in {segment} at seq {seq}: expected prev {expected_prev}, found {found_prev}")]
+        ChainBroken {
+            segment: String,
+            seq: u64,
+            expected_prev: String,
+            found_prev: String,
+        },
+        #[error("audit sequence gap in {segment}: expected seq {expected_seq}, found {found_seq}")]
+        SequenceGap {
+            segment: String,
+            expected_seq: u64,
+            found_seq: u64,
+        },
+        #[error("corrupt audit segment {segment} at byte {offset}: {detail}")]
+        CorruptSegment {
+            segment: String,
+            offset: u64,
+            detail: String,
+        },
+    }
+
+    struct AuditWriterState {
+        dir: PathBuf,
+        segment_bytes: u64,
+        durability: AuditDurability,
+        file: File,
+        path: PathBuf,
+        len: u64,
+        head_seq: u64,
+        head_hash: [u8; 32],
+        owner_lock: Option<OwnerLock>,
+    }
+
+    /// Crash-safe, synchronously fsynced, SHA-256 hash-chained audit trail.
+    pub struct AuditTrail {
+        state: Mutex<AuditWriterState>,
+    }
+
+    impl AuditTrail {
+        /// Open or create an audit trail directory, acquire the exclusive
+        /// `audit-owner.lock`, verify every existing segment and SHA-256 chain
+        /// link, cleanly truncate an unacknowledged torn tail on the newest
+        /// segment (if any), and position the writer for synchronous appends.
+        pub fn open(
+            dir: impl AsRef<Path>,
+            segment_bytes: u64,
+            durability: AuditDurability,
+        ) -> Result<(Self, AuditRecoveryReport), AuditError> {
+            let dir = dir.as_ref().to_path_buf();
+            ensure_journal_dir(&dir)?;
+            let owner_lock = match OwnerLock::acquire_named(&dir, AUDIT_OWNER_LOCK_FILE) {
+                Ok(lock) => lock,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(AuditError::LockHeld(e.to_string()));
+                }
+                Err(e) => return Err(AuditError::Io(e)),
+            };
+
+            let scan = scan_audit_dir(&dir, true, false)?;
+            let rec = scan.report;
+            let last_seg_info = scan.last_segment;
+            let segment_bytes = segment_bytes.max(1);
+            let (path, file, len) = match last_seg_info {
+                Some((path, len)) if len < segment_bytes => {
+                    let f = open_segment_append(&path, false)?;
+                    (path, f, len)
+                }
+                _ => {
+                    let next_seq = rec.head_seq.saturating_add(1);
+                    let (p, f) = create_audit_segment(&dir, next_seq)?;
+                    (p, f, 0)
+                }
+            };
+
+            let trail = Self {
+                state: Mutex::new(AuditWriterState {
+                    dir,
+                    segment_bytes,
+                    durability,
+                    file,
+                    path,
+                    len,
+                    head_seq: rec.head_seq,
+                    head_hash: rec.head_hash,
+                    owner_lock: Some(owner_lock),
+                }),
+            };
+            Ok((trail, rec))
+        }
+
+        /// Current `(head_seq, head_hash)` of the durable hash chain.
+        pub fn head(&self) -> (u64, [u8; 32]) {
+            let st = self.state.lock();
+            (st.head_seq, st.head_hash)
+        }
+
+        /// Evaluate `policy` against `event`; if it matches, synchronously
+        /// write and `fsync` a hash-chained audit record BEFORE returning
+        /// `Ok(Some(AuditReceipt))`.
+        pub fn record_matching(
+            &self,
+            policy: &AuditPolicy,
+            event: &AuditEvent,
+        ) -> Result<Option<AuditReceipt>, AuditError> {
+            let Some(matched) = policy.evaluate(event) else {
+                return Ok(None);
+            };
+            let receipt = self.record_unconditional(
+                event,
+                matched.redaction,
+                policy.redaction_pepper.as_deref(),
+                matched.rule_name,
+            )?;
+            Ok(Some(receipt))
+        }
+
+        /// Synchronously persist and `fsync` an audit record for `event`.
+        pub fn record_unconditional(
+            &self,
+            event: &AuditEvent,
+            redaction: RedactionMode,
+            pepper: Option<&str>,
+            policy_rule: Option<String>,
+        ) -> Result<AuditReceipt, AuditError> {
+            let mut st = self.state.lock();
+            if st.owner_lock.is_none() {
+                return Err(AuditError::LockHeld(
+                    "audit trail owner lock already released".to_string(),
+                ));
+            }
+
+            let next_seq = st.head_seq.saturating_add(1);
+            let sql_text = redact_sql(&event.sql, redaction);
+            let sql_digest = compute_sql_digest(&event.sql, redaction, pepper);
+            let body = AuditRecordBody {
+                seq: next_seq,
+                recorded_at: Utc::now(),
+                session_id: event.session_id.clone(),
+                client_addr: event.client_addr.clone(),
+                user: event.user.clone(),
+                database: event.database.clone(),
+                tenant: event.tenant.clone(),
+                backend: event.backend.clone(),
+                statement_kind: AuditStatementKind::from_sql(&event.sql),
+                tables: event.tables.clone(),
+                redaction,
+                sql_text,
+                sql_digest,
+                outcome: event.outcome.clone(),
+                policy_rule,
+                prev_hash: st.head_hash,
+            };
+            let record_hash = AuditRecord::hash_body(&body)?;
+            let record = AuditRecord { body, record_hash };
+            let payload = postcard::to_stdvec(&record)
+                .map_err(|e| AuditError::Serialization(e.to_string()))?;
+
+            if st.len >= st.segment_bytes && st.len > 0 {
+                st.file.sync_all()?;
+                let (new_path, new_file) = create_audit_segment(&st.dir, next_seq)?;
+                st.path = new_path;
+                st.file = new_file;
+                st.len = 0;
+            }
+
+            let mut frame = Vec::with_capacity(HEADER + payload.len());
+            frame.extend_from_slice(&AUDIT_MAGIC);
+            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&crc32(&payload).to_be_bytes());
+            frame.extend_from_slice(&payload);
+
+            let prev_len = st.len;
+            if let Err(e) = st.file.write_all(&frame) {
+                let _ = st.file.set_len(prev_len);
+                let _ = st.file.sync_all();
+                return Err(AuditError::Io(e));
+            }
+            let sync_res = match st.durability {
+                AuditDurability::FsyncBeforeOk => st.file.sync_data(),
+                AuditDurability::FsyncAll => st.file.sync_all(),
+            };
+            if let Err(e) = sync_res {
+                return Err(AuditError::Io(e));
+            }
+
+            st.len = prev_len + frame.len() as u64;
+            st.head_seq = next_seq;
+            st.head_hash = record_hash;
+            Ok(AuditReceipt {
+                seq: next_seq,
+                record_hash,
+            })
+        }
+
+        /// Flush active segment and cleanly release `audit-owner.lock`.
+        pub fn release(self) {
+            let mut st = self.state.lock();
+            let _ = st.file.sync_all();
+            if let Some(lock) = st.owner_lock.take() {
+                lock.release();
+            }
+        }
+    }
+
+    /// Read-only verification of every `audit-*.log` segment and the complete
+    /// SHA-256 hash chain under `dir`. Fails closed on any tamper, CRC mismatch,
+    /// broken hash link, sequence gap, or corrupt record.
+    pub fn verify_audit_dir(dir: &Path) -> Result<AuditVerificationReport, AuditError> {
+        let scan = scan_audit_dir(dir, false, true)?;
+        let rec = scan.report;
+        Ok(AuditVerificationReport {
+            total_records: rec.records_verified,
+            segments: rec.segments,
+            head_seq: rec.head_seq,
+            head_hash: rec.head_hash,
+            records: scan.records,
+        })
+    }
+
+    /// Compute the SHA-256 (or keyed HMAC-SHA256 when `pepper` is set) digest
+    /// of `sql`. Returns all zeros for [`RedactionMode::Omitted`].
+    pub fn compute_sql_digest(sql: &str, mode: RedactionMode, pepper: Option<&str>) -> [u8; 32] {
+        if mode == RedactionMode::Omitted {
+            return [0u8; 32];
+        }
+        let mut out = [0u8; 32];
+        if let Some(key) = pepper.filter(|k| !k.is_empty()) {
+            let mut mac = HmacSha256::new_from_slice(key.as_bytes())
+                .expect("HMAC-SHA256 accepts arbitrary key length");
+            mac.update(b"helios-audit-sql-v1\0");
+            mac.update(sql.as_bytes());
+            out.copy_from_slice(&mac.finalize().into_bytes());
+        } else {
+            let mut hasher = Sha256::new();
+            hasher.update(sql.as_bytes());
+            out.copy_from_slice(&hasher.finalize());
+        }
+        out
+    }
+
+    /// Redact SQL text according to `mode` so personal data in literals and
+    /// comments is never persisted when redaction is enabled.
+    pub fn redact_sql(sql: &str, mode: RedactionMode) -> Option<String> {
+        match mode {
+            RedactionMode::Full => Some(sql.to_string()),
+            RedactionMode::HashedOnly | RedactionMode::Omitted => None,
+            RedactionMode::LiteralsMasked => Some(mask_sql_literals(sql)),
+        }
+    }
+
+    fn skip_leading_ws_and_comments(sql: &str) -> &str {
+        let bytes = sql.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_whitespace() {
+                i += 1;
+            } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i + 1 < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth > 0 {
+                    return "";
+                }
+            } else {
+                break;
+            }
+        }
+        &sql[i..]
+    }
+
+    fn is_ident_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+    }
+
+    fn parse_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+        if bytes.get(start) != Some(&b'$') {
+            return None;
+        }
+        let mut i = start + 1;
+        if bytes.get(i) == Some(&b'$') {
+            return Some(i + 1);
+        }
+        if !bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            return None;
+        }
+        i += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'$') {
+            Some(i + 1)
+        } else {
+            None
+        }
+    }
+
+    /// Quote- and comment-aware SQL scrubber replacing string literals
+    /// (`'...'`, `E'...'`, `X'...'`, `B'...'`, `$tag$...$tag$`), standalone
+    /// numeric literals, and SQL comments with `$?` / spaces while preserving
+    /// identifiers, double-quoted names, and positional `$1` parameters.
+    fn mask_sql_literals(sql: &str) -> String {
+        let bytes = sql.as_bytes();
+        let mut out = String::with_capacity(sql.len());
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            // Line comment `-- ...\n` -> strip comment contents.
+            if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+                continue;
+            }
+            // Nested block comment `/* ... */` -> strip comment contents.
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+                continue;
+            }
+            // Double-quoted identifier `"..."` -> preserve verbatim.
+            if bytes[i] == b'"' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'"' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+                continue;
+            }
+            // Prefixed string literals: E'...', X'...', B'...', N'...'
+            if i + 1 < bytes.len()
+                && matches!(
+                    bytes[i],
+                    b'e' | b'E' | b'x' | b'X' | b'b' | b'B' | b'n' | b'N'
+                )
+                && bytes[i + 1] == b'\''
+                && (i == 0 || !is_ident_char(bytes[i - 1]))
+            {
+                let backslash_escapes = matches!(bytes[i], b'e' | b'E');
+                i += 2;
+                while i < bytes.len() {
+                    if backslash_escapes && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'\'' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str("$?");
+                continue;
+            }
+            // Standard single-quoted literal `'...'`
+            if bytes[i] == b'\'' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'\'' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str("$?");
+                continue;
+            }
+            // Dollar-quoted literal `$$...$$` or `$tag$...$tag$`
+            if let Some(tag_end) = parse_dollar_tag(bytes, i) {
+                let tag = &bytes[i..tag_end];
+                i = tag_end;
+                while i < bytes.len() {
+                    if bytes[i..].starts_with(tag) {
+                        i += tag.len();
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str("$?");
+                continue;
+            }
+            // Standalone numeric literal (not part of an identifier or `$1`).
+            if bytes[i].is_ascii_digit() && (i == 0 || !is_ident_char(bytes[i - 1])) {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                    let mut j = i + 1;
+                    if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j].is_ascii_digit() {
+                        i = j + 1;
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                }
+                out.push_str("$?");
+                continue;
+            }
+
+            // Copy one UTF-8 char verbatim.
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out.trim_end().to_string()
+    }
+
+    fn audit_segment_path(dir: &Path, first_seq: u64) -> PathBuf {
+        dir.join(format!(
+            "{AUDIT_SEGMENT_PREFIX}{first_seq:020}{AUDIT_SEGMENT_SUFFIX}"
+        ))
+    }
+
+    fn list_audit_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf, u64)>> {
+        let mut out = Vec::new();
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(stem) = name
+                .strip_prefix(AUDIT_SEGMENT_PREFIX)
+                .and_then(|s| s.strip_suffix(AUDIT_SEGMENT_SUFFIX))
+            else {
+                continue;
+            };
+            let Ok(seq) = stem.parse::<u64>() else {
+                continue;
+            };
+            let len = entry.metadata()?.len();
+            out.push((seq, entry.path(), len));
+        }
+        out.sort_by_key(|(seq, _, _)| *seq);
+        Ok(out)
+    }
+
+    fn sync_dir(dir: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            if let Ok(d) = File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = dir;
+        Ok(())
+    }
+
+    fn create_audit_segment(dir: &Path, first_seq: u64) -> io::Result<(PathBuf, File)> {
+        let mut seq = first_seq.max(1);
+        loop {
+            let path = audit_segment_path(dir, seq);
+            match open_segment_append(&path, true) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => seq += 1,
+                Ok(file) => {
+                    sync_dir(dir)?;
+                    return Ok((path, file));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    enum ReadAuditRecord {
+        Eof,
+        Record(Box<AuditRecord>),
+        TornTail(String),
+        Corrupt(String),
+    }
+
+    struct AuditScan {
+        report: AuditRecoveryReport,
+        last_segment: Option<(PathBuf, u64)>,
+        records: Vec<AuditRecord>,
+    }
+
+    fn read_audit_record(r: &mut BufReader<File>) -> io::Result<ReadAuditRecord> {
+        let mut header = [0u8; HEADER];
+        match r.read_exact(&mut header[..1]) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(ReadAuditRecord::Eof),
+            Err(e) => return Err(e),
+        }
+        if let Err(e) = r.read_exact(&mut header[1..]) {
+            return if e.kind() == io::ErrorKind::UnexpectedEof {
+                Ok(ReadAuditRecord::TornTail(
+                    "truncated record header".to_string(),
+                ))
+            } else {
+                Err(e)
+            };
+        }
+        if header[..4] != AUDIT_MAGIC {
+            return Ok(ReadAuditRecord::Corrupt(
+                "bad audit record magic".to_string(),
+            ));
+        }
+        let len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        let crc = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+        if len == 0 || len > MAX_AUDIT_RECORD_BYTES {
+            return Ok(ReadAuditRecord::Corrupt(format!(
+                "implausible audit record length {len}"
+            )));
+        }
+        let mut payload = vec![0u8; len];
+        if let Err(e) = r.read_exact(&mut payload) {
+            return if e.kind() == io::ErrorKind::UnexpectedEof {
+                Ok(ReadAuditRecord::TornTail(
+                    "truncated record payload".to_string(),
+                ))
+            } else {
+                Err(e)
+            };
+        }
+        if crc32(&payload) != crc {
+            return Ok(ReadAuditRecord::Corrupt(
+                "audit record CRC-32 mismatch".to_string(),
+            ));
+        }
+        match postcard::from_bytes::<AuditRecord>(&payload) {
+            Ok(rec) => Ok(ReadAuditRecord::Record(Box::new(rec))),
+            Err(e) => Ok(ReadAuditRecord::Corrupt(format!(
+                "audit record decode failed: {e}"
+            ))),
+        }
+    }
+
+    fn hex_hash(h: &[u8; 32]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::with_capacity(64);
+        for &b in h {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        s
+    }
+
+    fn scan_audit_dir(
+        dir: &Path,
+        repair_tail: bool,
+        collect: bool,
+    ) -> Result<AuditScan, AuditError> {
+        let segments = list_audit_segments(dir)?;
+        let last_idx = segments.len().saturating_sub(1);
+        let mut head_seq: u64 = 0;
+        let mut head_hash: [u8; 32] = GENESIS_HASH;
+        let mut records_verified: u64 = 0;
+        let mut truncated_torn_bytes: u64 = 0;
+        let mut collected = Vec::new();
+        let mut last_seg_info: Option<(PathBuf, u64)> = None;
+
+        for (idx, (_, path, _)) in segments.iter().enumerate() {
+            let seg_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let file = File::open(path)?;
+            let mut reader = BufReader::new(file);
+            let mut good_end: u64 = 0;
+            let is_tail = idx == last_idx;
+
+            loop {
+                match read_audit_record(&mut reader)? {
+                    ReadAuditRecord::Eof => break,
+                    ReadAuditRecord::Record(record) => {
+                        let expected_seq = head_seq.saturating_add(1);
+                        if record.body.seq != expected_seq {
+                            return Err(AuditError::SequenceGap {
+                                segment: seg_name,
+                                expected_seq,
+                                found_seq: record.body.seq,
+                            });
+                        }
+                        if record.body.prev_hash != head_hash {
+                            return Err(AuditError::ChainBroken {
+                                segment: seg_name,
+                                seq: record.body.seq,
+                                expected_prev: hex_hash(&head_hash),
+                                found_prev: hex_hash(&record.body.prev_hash),
+                            });
+                        }
+                        if !record.verify_hash()? {
+                            return Err(AuditError::TamperDetected {
+                                segment: seg_name,
+                                seq: record.body.seq,
+                                detail: "record_hash does not match SHA-256 of record body"
+                                    .to_string(),
+                            });
+                        }
+                        good_end = reader.stream_position()?;
+                        head_seq = record.body.seq;
+                        head_hash = record.record_hash;
+                        records_verified += 1;
+                        if collect {
+                            collected.push(*record);
+                        }
+                    }
+                    ReadAuditRecord::TornTail(detail) if repair_tail && is_tail => {
+                        let total = fs::metadata(path)?.len();
+                        let torn = total.saturating_sub(good_end);
+                        tracing::warn!(
+                            segment = %path.display(),
+                            offset = good_end,
+                            bytes = torn,
+                            detail,
+                            "truncating unacknowledged torn tail at end of newest audit segment"
+                        );
+                        let f = OpenOptions::new().write(true).open(path)?;
+                        f.set_len(good_end)?;
+                        f.sync_all()?;
+                        truncated_torn_bytes += torn;
+                        break;
+                    }
+                    ReadAuditRecord::TornTail(detail) | ReadAuditRecord::Corrupt(detail) => {
+                        return Err(AuditError::CorruptSegment {
+                            segment: seg_name,
+                            offset: good_end,
+                            detail,
+                        });
+                    }
+                }
+            }
+            if is_tail {
+                last_seg_info = Some((path.clone(), good_end));
+            }
+        }
+
+        let report = AuditRecoveryReport {
+            records_verified,
+            segments: segments.len(),
+            head_seq,
+            head_hash,
+            truncated_torn_bytes,
+        };
+        Ok(AuditScan {
+            report,
+            last_segment: last_seg_info,
+            records: collected,
+        })
+    }
+}
+
+pub use audit::{
+    redact_sql, verify_audit_dir, AuditDurability, AuditError, AuditEvent, AuditMatch,
+    AuditOutcome, AuditPolicy, AuditReceipt, AuditRecord, AuditRecordBody, AuditRecoveryReport,
+    AuditRule, AuditStatementKind, AuditTrail, AuditVerificationReport, RedactionMode, AUDIT_MAGIC,
+    GENESIS_HASH,
+};
 
 #[cfg(test)]
 mod tests {
