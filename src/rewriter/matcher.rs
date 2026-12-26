@@ -82,9 +82,11 @@ impl RuleMatcher {
     ) -> Vec<&'a RewriteRule> {
         let mut matched_indices: Vec<usize> = Vec::new();
 
-        // Check fingerprint matches (fast path)
-        if let Some(indices) = self.fingerprint_index.get(&parsed.fingerprint()) {
-            matched_indices.extend(indices);
+        // Check fingerprint matches (fast path — skip hashing when no rule uses fingerprints)
+        if !self.fingerprint_index.is_empty() {
+            if let Some(indices) = self.fingerprint_index.get(&parsed.fingerprint()) {
+                matched_indices.extend(indices);
+            }
         }
 
         // Check regex matches
@@ -112,6 +114,10 @@ impl RuleMatcher {
 
         // Add all-matching rules
         matched_indices.extend(&self.all_rules);
+
+        if matched_indices.is_empty() {
+            return Vec::new();
+        }
 
         // Deduplicate and sort by priority
         matched_indices.sort_unstable();

@@ -196,7 +196,7 @@ impl SessionHistory {
         }
     }
 
-    fn record_query(&mut self, fingerprint: &QueryFingerprint, max_history: usize) {
+    fn record_query(&mut self, fingerprint: &QueryFingerprint, max_history: usize) -> Instant {
         let now = Instant::now();
         self.last_activity = now;
 
@@ -216,22 +216,23 @@ impl SessionHistory {
         while self.recent_fingerprints.len() > max_history {
             self.recent_fingerprints.pop_front();
         }
+        now
     }
 
-    fn count_in_window(&self, window: Duration) -> usize {
+    fn count_in_window(&self, window: Duration, now: Instant) -> usize {
         // `Instant - Duration` panics on underflow, and the monotonic clock
         // can start near zero (e.g. shortly after host boot). When the window
         // predates the process start, every recorded query falls inside it.
-        match Instant::now().checked_sub(window) {
+        match now.checked_sub(window) {
             Some(cutoff) => self.query_times.iter().filter(|t| **t > cutoff).count(),
             None => self.query_times.len(),
         }
     }
 
-    fn count_fingerprint_in_window(&self, hash: u64, window: Duration) -> usize {
+    fn count_fingerprint_in_window(&self, hash: u64, window: Duration, now: Instant) -> usize {
         // See count_in_window: near host boot the window predates process
         // start, so every matching fingerprint counts as in-window.
-        match Instant::now().checked_sub(window) {
+        match now.checked_sub(window) {
             Some(cutoff) => self
                 .recent_fingerprints
                 .iter()
@@ -374,6 +375,9 @@ impl PatternDetector {
         fingerprint: &QueryFingerprint,
     ) {
         let config = self.config.load();
+        if !config.n_plus_one_detection && !config.burst_detection {
+            return;
+        }
         // Periodic cleanup
         self.maybe_cleanup(&config);
 
@@ -390,17 +394,17 @@ impl PatternDetector {
                 .or_insert_with(|| SessionHistory::new(session_id.to_string())),
         };
 
-        // Record the query
-        session.record_query(fingerprint, config.session_history_size);
+        // Record the query once and reuse the timestamp across checks.
+        let now = session.record_query(fingerprint, config.session_history_size);
 
         // Check for N+1 pattern
         if config.n_plus_one_detection {
-            self.check_n_plus_one(&config, &session, fingerprint);
+            self.check_n_plus_one(&config, &session, fingerprint, now);
         }
 
         // Check for burst pattern
         if config.burst_detection {
-            self.check_burst(&config, &session);
+            self.check_burst(&config, &session, now);
         }
     }
 
@@ -411,9 +415,10 @@ impl PatternDetector {
         config: &PatternConfig,
         session: &SessionHistory,
         fingerprint: &QueryFingerprint,
+        now_instant: Instant,
     ) {
         let window = config.n_plus_one_window;
-        let count = session.count_fingerprint_in_window(fingerprint.hash, window);
+        let count = session.count_fingerprint_in_window(fingerprint.hash, window, now_instant);
 
         if count >= config.n_plus_one_threshold {
             let now = now_nanos();
@@ -450,8 +455,8 @@ impl PatternDetector {
     }
 
     /// Check for query burst
-    fn check_burst(&self, config: &PatternConfig, session: &SessionHistory) {
-        let count = session.count_in_window(config.burst_window);
+    fn check_burst(&self, config: &PatternConfig, session: &SessionHistory, now_instant: Instant) {
+        let count = session.count_in_window(config.burst_window, now_instant);
 
         if count >= config.burst_threshold {
             // Get top fingerprints in the burst
@@ -562,6 +567,9 @@ impl PatternDetector {
     /// Cleanup inactive sessions
     fn maybe_cleanup(&self, config: &PatternConfig) {
         let now = Instant::now();
+        if now.duration_since(*self.last_cleanup.read()) < config.session_timeout {
+            return;
+        }
         let mut last_cleanup = self.last_cleanup.write();
 
         // Sessions idle past their timeout are dropped at most once per
@@ -866,9 +874,9 @@ mod tests {
         for _ in 0..3 {
             history.record_query(&fingerprint, 100);
         }
-        assert_eq!(history.count_in_window(huge), 3);
+        assert_eq!(history.count_in_window(huge, Instant::now()), 3);
         assert_eq!(
-            history.count_fingerprint_in_window(fingerprint.hash, huge),
+            history.count_fingerprint_in_window(fingerprint.hash, huge, Instant::now()),
             3
         );
 
@@ -886,5 +894,19 @@ mod tests {
             detector.record_query("s", &execution, &f);
         }
         assert!(!detector.get_burst_alerts().is_empty());
+    }
+
+    #[test]
+    fn disabled_pattern_detection_skips_session_history() {
+        let detector = PatternDetector::new(PatternConfig {
+            n_plus_one_detection: false,
+            burst_detection: false,
+            ..Default::default()
+        });
+        let fp = QueryFingerprinter::new().fingerprint("SELECT 1");
+        let exec = QueryExecution::new("SELECT 1", Duration::from_millis(1));
+        detector.record_query("sess-noop", &exec, &fp);
+        assert_eq!(detector.session_count(), 0);
+        assert_eq!(detector.alert_count(), 0);
     }
 }

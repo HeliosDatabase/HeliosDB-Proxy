@@ -431,6 +431,8 @@ impl WorkflowTrace {
 
 /// Workflow tracer
 pub struct WorkflowTracer {
+    /// Cached classifier (avoids rebuilding pattern Vecs per step)
+    classifier: QueryClassifier,
     /// Active workflows
     workflows: DashMap<String, WorkflowTrace>,
     /// Completed workflows (recent)
@@ -450,6 +452,7 @@ impl WorkflowTracer {
     /// Create with custom limit
     pub fn with_max_completed(max: usize) -> Self {
         Self {
+            classifier: QueryClassifier::new(),
             workflows: DashMap::new(),
             completed: RwLock::new(VecDeque::new()),
             max_completed: max,
@@ -459,16 +462,18 @@ impl WorkflowTracer {
 
     /// Record workflow step
     pub fn record_step(&self, workflow_id: &str, execution: &QueryExecution) {
-        let classifier = QueryClassifier::new();
-        let intent = classifier.classify(&execution.query);
+        let intent = self.classifier.classify(&execution.query);
 
-        let mut workflow = self
-            .workflows
-            .entry(workflow_id.to_string())
-            .or_insert_with(|| {
-                self.total_workflows.fetch_add(1, Ordering::Relaxed);
-                WorkflowTrace::new(workflow_id, &execution.user)
-            });
+        let mut workflow = match self.workflows.get_mut(workflow_id) {
+            Some(existing) => existing,
+            None => self
+                .workflows
+                .entry(workflow_id.to_string())
+                .or_insert_with(|| {
+                    self.total_workflows.fetch_add(1, Ordering::Relaxed);
+                    WorkflowTrace::new(workflow_id, &execution.user)
+                }),
+        };
 
         let step = WorkflowStep {
             index: workflow.steps.len(),
@@ -595,21 +600,27 @@ impl CostAttribution {
         self.total_time_us
             .fetch_add(execution.duration.as_micros() as u64, Ordering::Relaxed);
 
-        // Track by user
-        self.users
-            .entry(execution.user.clone())
-            .or_insert_with(UserCostTracker::new)
-            .record(execution.duration);
-
-        // Track by agent (if workflow is present, use as agent ID)
-        if let Some(ref workflow_id) = execution.workflow_id {
-            // Extract agent ID from workflow ID (e.g., "agent-123-workflow-456" -> "agent-123")
-            let agent_id = workflow_id.split('-').take(2).collect::<Vec<_>>().join("-");
-
-            self.agents
-                .entry(agent_id)
+        // Track by user (probe borrowed key first to avoid cloning on steady-state hits)
+        if let Some(tracker) = self.users.get(&execution.user) {
+            tracker.record(execution.duration);
+        } else {
+            self.users
+                .entry(execution.user.clone())
                 .or_insert_with(UserCostTracker::new)
                 .record(execution.duration);
+        }
+
+        // Track by agent (if workflow is present, use prefix up to second '-')
+        if let Some(ref workflow_id) = execution.workflow_id {
+            let agent_id = agent_id_prefix(workflow_id);
+            if let Some(tracker) = self.agents.get(agent_id) {
+                tracker.record(execution.duration);
+            } else {
+                self.agents
+                    .entry(agent_id.to_string())
+                    .or_insert_with(UserCostTracker::new)
+                    .record(execution.duration);
+            }
         }
     }
 
@@ -675,6 +686,14 @@ impl CostAttribution {
 impl Default for CostAttribution {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Extract agent ID prefix (first two `-`-separated segments) without allocating.
+fn agent_id_prefix(workflow_id: &str) -> &str {
+    match workflow_id.match_indices('-').nth(1) {
+        Some((idx, _)) => &workflow_id[..idx],
+        None => workflow_id,
     }
 }
 
@@ -885,5 +904,21 @@ mod tests {
         assert_eq!(QueryIntent::Retrieval.to_string(), "retrieval");
         assert_eq!(QueryIntent::RagRetrieval.to_string(), "rag_retrieval");
         assert_eq!(QueryIntent::AgentMemory.to_string(), "agent_memory");
+    }
+
+    #[test]
+    fn test_agent_id_prefix_matches_split_take_two() {
+        for input in [
+            "",
+            "solo",
+            "agent-123",
+            "agent-123-workflow-456",
+            "a-b-c-d",
+            "-leading",
+            "trailing-",
+        ] {
+            let expected = input.split('-').take(2).collect::<Vec<_>>().join("-");
+            assert_eq!(agent_id_prefix(input), expected, "{input:?}");
+        }
     }
 }

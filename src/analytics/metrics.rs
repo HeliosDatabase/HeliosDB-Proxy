@@ -240,23 +240,35 @@ impl AnalyticsMetrics {
             .or_insert_with(IntentMetrics::new)
             .record(execution.duration);
 
-        // Per-user
-        self.users
-            .entry(execution.user.clone())
-            .or_insert_with(OperationMetrics::new)
-            .record(execution);
+        // Per-user (probe borrowed key first to avoid cloning on steady-state hits)
+        if let Some(m) = self.users.get(&execution.user) {
+            m.record(execution);
+        } else {
+            self.users
+                .entry(execution.user.clone())
+                .or_insert_with(OperationMetrics::new)
+                .record(execution);
+        }
 
         // Per-database
-        self.databases
-            .entry(execution.database.clone())
-            .or_insert_with(OperationMetrics::new)
-            .record(execution);
+        if let Some(m) = self.databases.get(&execution.database) {
+            m.record(execution);
+        } else {
+            self.databases
+                .entry(execution.database.clone())
+                .or_insert_with(OperationMetrics::new)
+                .record(execution);
+        }
 
         // Per-node
-        self.nodes
-            .entry(execution.node.clone())
-            .or_insert_with(OperationMetrics::new)
-            .record(execution);
+        if let Some(m) = self.nodes.get(&execution.node) {
+            m.record(execution);
+        } else {
+            self.nodes
+                .entry(execution.node.clone())
+                .or_insert_with(OperationMetrics::new)
+                .record(execution);
+        }
 
         // Recent entries
         {

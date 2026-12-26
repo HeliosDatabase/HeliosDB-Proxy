@@ -2,9 +2,19 @@
 //!
 //! Applies transformations to SQL queries.
 
+use super::contains_ascii_ci;
 use super::rules::Transformation;
 use crate::sql_lex::{Piece, Pieces};
+use once_cell::sync::Lazy;
 use regex::Regex;
+
+static SELECT_STAR_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)SELECT\s+(\*|DISTINCT\s+\*|ALL\s+\*)").expect("valid SELECT * regex")
+});
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
 
 /// Transformation engine
 pub struct TransformationEngine {
@@ -120,14 +130,10 @@ impl TransformationEngine {
         query: &str,
         columns: &[String],
     ) -> Result<String, TransformError> {
-        // Find SELECT * pattern and replace with column list
-        let re = Regex::new(r"(?i)SELECT\s+(\*|DISTINCT\s+\*|ALL\s+\*)")
-            .map_err(|e| TransformError::RegexError(e.to_string()))?;
-
-        if let Some(caps) = re.find(query) {
+        if let Some(caps) = SELECT_STAR_RE.find(query) {
             let matched = caps.as_str();
-            let is_distinct = matched.to_uppercase().contains("DISTINCT");
-            let is_all = matched.to_uppercase().contains("ALL");
+            let is_distinct = contains_ascii_ci(matched, b"DISTINCT");
+            let is_all = contains_ascii_ci(matched, b"ALL");
 
             let column_list = columns.join(", ");
             let replacement = if is_distinct {
@@ -138,7 +144,9 @@ impl TransformationEngine {
                 format!("SELECT {}", column_list)
             };
 
-            Ok(re.replace(query, replacement.as_str()).to_string())
+            Ok(SELECT_STAR_RE
+                .replace(query, replacement.as_str())
+                .to_string())
         } else {
             // No SELECT * found, return unchanged
             Ok(query.to_string())
@@ -167,7 +175,7 @@ impl TransformationEngine {
     /// Restrict the rows a statement reads or changes by `condition`, besides
     /// what it asks for itself.
     fn add_condition(&self, query: &str, condition: &str) -> Result<String, TransformError> {
-        let (sql, _) = Self::trimmed_and_upper(query);
+        let sql = query.trim_end_matches(';').trim();
         let places = Place::all(sql);
         if places.is_empty() {
             return Ok(query.to_string());
@@ -194,12 +202,41 @@ impl TransformationEngine {
         Ok(out)
     }
 
-    /// Replace table name
+    /// Replace table name using word-boundary matching without compiling a regex per call.
     fn replace_table(&self, query: &str, from: &str, to: &str) -> Result<String, TransformError> {
-        // Use word-boundary aware replacement
+        if !from.is_empty()
+            && from.chars().next().is_some_and(is_word_char)
+            && from.chars().next_back().is_some_and(is_word_char)
+        {
+            let mut out: Option<String> = None;
+            let mut cursor = 0;
+            let mut search = 0;
+            while let Some(rel) = query[search..].find(from) {
+                let start = search + rel;
+                let end = start + from.len();
+                let left_ok = !query[..start].chars().next_back().is_some_and(is_word_char);
+                let right_ok = !query[end..].chars().next().is_some_and(is_word_char);
+                if left_ok && right_ok {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(query.len()));
+                    buf.push_str(&query[cursor..start]);
+                    buf.push_str(to);
+                    cursor = end;
+                    search = end;
+                } else {
+                    search = start + from.chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            return match out {
+                Some(mut buf) => {
+                    buf.push_str(&query[cursor..]);
+                    Ok(buf)
+                }
+                None => Ok(query.to_string()),
+            };
+        }
+        // Fallback for non-word-bounded patterns.
         let pattern = format!(r"\b{}\b", regex::escape(from));
         let re = Regex::new(&pattern).map_err(|e| TransformError::RegexError(e.to_string()))?;
-
         Ok(re.replace_all(query, to).to_string())
     }
 
@@ -565,6 +602,19 @@ mod tests {
             .unwrap();
         assert!(result.contains("users_v2"));
         assert!(!result.contains("old_users"));
+
+        // Must respect word boundaries (must not rewrite prefix/suffix substrings).
+        let boundary = engine
+            .replace_table(
+                "SELECT * FROM old_users_bak JOIN old_users ON old_users.id = old_users_bak.id",
+                "old_users",
+                "users_v2",
+            )
+            .unwrap();
+        assert_eq!(
+            boundary,
+            "SELECT * FROM old_users_bak JOIN users_v2 ON users_v2.id = old_users_bak.id"
+        );
     }
 
     #[test]

@@ -2,8 +2,24 @@
 //!
 //! SQL parsing utilities for query rewriting.
 
+use super::contains_ascii_ci;
 use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
+
+fn eq_ascii_upper_word(word: &str, upper: &str) -> bool {
+    word.eq_ignore_ascii_case(upper)
+}
+
+fn find_ascii_ci(haystack: &str, needle_upper: &[u8]) -> Option<usize> {
+    if needle_upper.is_empty() {
+        return Some(0);
+    }
+    haystack.as_bytes().windows(needle_upper.len()).position(|w| {
+        w.iter()
+            .zip(needle_upper)
+            .all(|(a, b)| a.to_ascii_uppercase() == *b)
+    })
+}
 
 /// SQL parser
 pub struct SqlParser {
@@ -46,19 +62,21 @@ impl SqlParser {
             return Err(ParseError::EmptyQuery);
         }
 
-        let upper = trimmed.to_uppercase();
-        let first_word = upper.split_whitespace().next().unwrap_or("");
+        let first_word = trimmed.split_whitespace().next().unwrap_or("");
 
-        let is_select = first_word == "SELECT";
-        let is_insert = first_word == "INSERT";
-        let is_update = first_word == "UPDATE";
-        let is_delete = first_word == "DELETE";
-        let is_ddl = matches!(first_word, "CREATE" | "ALTER" | "DROP" | "TRUNCATE");
+        let is_select = eq_ascii_upper_word(first_word, "SELECT");
+        let is_insert = eq_ascii_upper_word(first_word, "INSERT");
+        let is_update = eq_ascii_upper_word(first_word, "UPDATE");
+        let is_delete = eq_ascii_upper_word(first_word, "DELETE");
+        let is_ddl = eq_ascii_upper_word(first_word, "CREATE")
+            || eq_ascii_upper_word(first_word, "ALTER")
+            || eq_ascii_upper_word(first_word, "DROP")
+            || eq_ascii_upper_word(first_word, "TRUNCATE");
 
         let tables = self.extract_tables(trimmed);
         let has_select_star = is_select && self.has_select_star(trimmed);
-        let has_limit = upper.contains(" LIMIT ");
-        let has_where = upper.contains(" WHERE ");
+        let has_limit = contains_ascii_ci(trimmed, b" LIMIT ");
+        let has_where = contains_ascii_ci(trimmed, b" WHERE ");
 
         let normalized = self.normalize(trimmed);
 
@@ -148,28 +166,25 @@ impl SqlParser {
             .to_string()
     }
 
-    /// Extract table names from query
+    /// Extract table names from query in a single allocation-free scan.
     fn extract_tables(&self, sql: &str) -> Vec<String> {
         let mut tables = Vec::new();
-        let upper = sql.to_uppercase();
-        let words: Vec<&str> = sql.split_whitespace().collect();
-        let upper_words: Vec<&str> = upper.split_whitespace().collect();
+        let mut prev_is_table_kw = false;
 
-        // Look for FROM, JOIN, INTO, UPDATE table names
-        let table_keywords = ["FROM", "JOIN", "INTO", "UPDATE"];
-
-        for (i, word) in upper_words.iter().enumerate() {
-            if table_keywords.contains(&word.trim_end_matches(',')) {
-                if let Some(table) = words.get(i + 1) {
-                    let table =
-                        table.trim_matches(|c| c == ',' || c == '(' || c == ')' || c == ';');
-                    if !table.is_empty() && !is_keyword(table) {
-                        // Handle schema.table format
-                        let table_name = table.split('.').next_back().unwrap_or(table);
-                        tables.push(table_name.to_string());
-                    }
+        for word in sql.split_whitespace() {
+            if prev_is_table_kw {
+                let table = word.trim_matches(|c| c == ',' || c == '(' || c == ')' || c == ';');
+                if !table.is_empty() && !is_keyword(table) {
+                    // Handle schema.table format
+                    let table_name = table.split('.').next_back().unwrap_or(table);
+                    tables.push(table_name.to_string());
                 }
             }
+            let kw = word.trim_end_matches(',');
+            prev_is_table_kw = kw.eq_ignore_ascii_case("FROM")
+                || kw.eq_ignore_ascii_case("JOIN")
+                || kw.eq_ignore_ascii_case("INTO")
+                || kw.eq_ignore_ascii_case("UPDATE");
         }
 
         // Deduplicate
@@ -178,26 +193,21 @@ impl SqlParser {
         tables
     }
 
-    /// Check if query has SELECT *
+    /// Check if query has SELECT * without allocating an uppercased copy.
     fn has_select_star(&self, sql: &str) -> bool {
-        let upper = sql.to_uppercase();
+        if let Some(select_pos) = find_ascii_ci(sql, b"SELECT") {
+            let trimmed = sql[select_pos + 6..].trim_start();
 
-        // Check for SELECT * (with potential whitespace variations)
-        if let Some(select_pos) = upper.find("SELECT") {
-            let after_select = &upper[select_pos + 6..];
-            let trimmed = after_select.trim_start();
-
-            // Check for SELECT * or SELECT DISTINCT *
-            if trimmed.starts_with("*") {
+            if trimmed.starts_with('*') {
                 return true;
             }
-            if let Some(after_distinct) = trimmed.strip_prefix("DISTINCT") {
-                if after_distinct.trim_start().starts_with('*') {
+            if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("DISTINCT") {
+                if trimmed[8..].trim_start().starts_with('*') {
                     return true;
                 }
             }
-            if let Some(after_all) = trimmed.strip_prefix("ALL") {
-                if after_all.trim_start().starts_with('*') {
+            if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("ALL") {
+                if trimmed[3..].trim_start().starts_with('*') {
                     return true;
                 }
             }
@@ -251,10 +261,29 @@ pub struct ParsedQuery {
 }
 
 impl ParsedQuery {
-    /// Calculate query fingerprint
+    /// Calculate query fingerprint matching `self.normalized.to_uppercase().hash(...)`
+    /// without allocating a heap `String`.
     pub fn fingerprint(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
-        self.normalized.to_uppercase().hash(&mut hasher);
+        let mut buf = [0u8; 256];
+        let mut filled = 0usize;
+        for ch in self.normalized.chars() {
+            for up in ch.to_uppercase() {
+                let mut enc = [0u8; 4];
+                let bytes = up.encode_utf8(&mut enc).as_bytes();
+                if filled + bytes.len() > buf.len() {
+                    hasher.write(&buf[..filled]);
+                    filled = 0;
+                }
+                buf[filled..filled + bytes.len()].copy_from_slice(bytes);
+                filled += bytes.len();
+            }
+        }
+        if filled > 0 {
+            hasher.write(&buf[..filled]);
+        }
+        // Matches `str::hash` trailing terminator byte.
+        hasher.write_u8(0xff);
         hasher.finish()
     }
 
@@ -284,19 +313,27 @@ pub enum SqlStatement {
 }
 
 impl SqlStatement {
-    /// Parse from SQL string
+    /// Parse from SQL string without allocating.
     pub fn from_sql(sql: &str) -> Self {
         let first_word = sql.split_whitespace().next().unwrap_or("");
-        match first_word.to_uppercase().as_str() {
-            "SELECT" => Self::Select,
-            "INSERT" => Self::Insert,
-            "UPDATE" => Self::Update,
-            "DELETE" => Self::Delete,
-            "CREATE" => Self::Create,
-            "ALTER" => Self::Alter,
-            "DROP" => Self::Drop,
-            "TRUNCATE" => Self::Truncate,
-            _ => Self::Other,
+        if first_word.eq_ignore_ascii_case("SELECT") {
+            Self::Select
+        } else if first_word.eq_ignore_ascii_case("INSERT") {
+            Self::Insert
+        } else if first_word.eq_ignore_ascii_case("UPDATE") {
+            Self::Update
+        } else if first_word.eq_ignore_ascii_case("DELETE") {
+            Self::Delete
+        } else if first_word.eq_ignore_ascii_case("CREATE") {
+            Self::Create
+        } else if first_word.eq_ignore_ascii_case("ALTER") {
+            Self::Alter
+        } else if first_word.eq_ignore_ascii_case("DROP") {
+            Self::Drop
+        } else if first_word.eq_ignore_ascii_case("TRUNCATE") {
+            Self::Truncate
+        } else {
+            Self::Other
         }
     }
 
@@ -346,63 +383,70 @@ impl From<ParseError> for super::RewriteError {
     }
 }
 
-/// Check if a word is a SQL keyword
+/// Check if a word is a SQL keyword without allocating.
 fn is_keyword(word: &str) -> bool {
-    let upper = word.to_uppercase();
+    if word.len() > 9 || !word.is_ascii() {
+        return false;
+    }
+    let mut upper_buf = [0u8; 9];
+    for (dst, src) in upper_buf.iter_mut().zip(word.bytes()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    let upper = &upper_buf[..word.len()];
     matches!(
-        upper.as_str(),
-        "SELECT"
-            | "FROM"
-            | "WHERE"
-            | "AND"
-            | "OR"
-            | "NOT"
-            | "INSERT"
-            | "INTO"
-            | "VALUES"
-            | "UPDATE"
-            | "SET"
-            | "DELETE"
-            | "CREATE"
-            | "ALTER"
-            | "DROP"
-            | "TABLE"
-            | "INDEX"
-            | "VIEW"
-            | "JOIN"
-            | "LEFT"
-            | "RIGHT"
-            | "INNER"
-            | "OUTER"
-            | "CROSS"
-            | "ON"
-            | "GROUP"
-            | "BY"
-            | "ORDER"
-            | "HAVING"
-            | "LIMIT"
-            | "OFFSET"
-            | "UNION"
-            | "INTERSECT"
-            | "EXCEPT"
-            | "AS"
-            | "DISTINCT"
-            | "ALL"
-            | "NULL"
-            | "TRUE"
-            | "FALSE"
-            | "CASE"
-            | "WHEN"
-            | "THEN"
-            | "ELSE"
-            | "END"
-            | "EXISTS"
-            | "IN"
-            | "BETWEEN"
-            | "LIKE"
-            | "IS"
-            | "ASC"
-            | "DESC"
+        upper,
+        b"SELECT"
+            | b"FROM"
+            | b"WHERE"
+            | b"AND"
+            | b"OR"
+            | b"NOT"
+            | b"INSERT"
+            | b"INTO"
+            | b"VALUES"
+            | b"UPDATE"
+            | b"SET"
+            | b"DELETE"
+            | b"CREATE"
+            | b"ALTER"
+            | b"DROP"
+            | b"TABLE"
+            | b"INDEX"
+            | b"VIEW"
+            | b"JOIN"
+            | b"LEFT"
+            | b"RIGHT"
+            | b"INNER"
+            | b"OUTER"
+            | b"CROSS"
+            | b"ON"
+            | b"GROUP"
+            | b"BY"
+            | b"ORDER"
+            | b"HAVING"
+            | b"LIMIT"
+            | b"OFFSET"
+            | b"UNION"
+            | b"INTERSECT"
+            | b"EXCEPT"
+            | b"AS"
+            | b"DISTINCT"
+            | b"ALL"
+            | b"NULL"
+            | b"TRUE"
+            | b"FALSE"
+            | b"CASE"
+            | b"WHEN"
+            | b"THEN"
+            | b"ELSE"
+            | b"END"
+            | b"EXISTS"
+            | b"IN"
+            | b"BETWEEN"
+            | b"LIKE"
+            | b"IS"
+            | b"ASC"
+            | b"DESC"
     )
 }
 
@@ -508,5 +552,27 @@ mod tests {
             SqlStatement::from_sql("CREATE TABLE users"),
             SqlStatement::Create
         );
+    }
+
+    #[test]
+    fn test_fingerprint_matches_to_uppercase_hash_including_unicode() {
+        use std::hash::Hash;
+        let parser = SqlParser::new();
+        for sql in [
+            "select * from users where id = 1",
+            "SELECT * FROM Orders WHERE name = 'café'",
+            "select \u{00df}, \u{0131} from t where x = 42",
+        ] {
+            let parsed = parser.parse(sql).unwrap();
+            let mut hasher = DefaultHasher::new();
+            parsed.normalized.to_uppercase().hash(&mut hasher);
+            assert_eq!(parsed.fingerprint(), hasher.finish(), "{sql:?}");
+        }
+        // Long string crossing the 256-byte stack buffer boundary.
+        let long_sql = format!("select {} from users", "col_name, ".repeat(40));
+        let parsed = parser.parse(&long_sql).unwrap();
+        let mut hasher = DefaultHasher::new();
+        parsed.normalized.to_uppercase().hash(&mut hasher);
+        assert_eq!(parsed.fingerprint(), hasher.finish());
     }
 }

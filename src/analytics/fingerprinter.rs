@@ -3,7 +3,6 @@
 //! Normalize queries and generate fingerprints for grouping similar queries.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -193,29 +192,48 @@ impl QueryFingerprinter {
         replaced.unwrap_or(s)
     }
 
-    /// Normalize query (remove literals, standardize whitespace)
+    /// Normalize query (remove literals, standardize whitespace).
+    /// Cheap byte guards skip regex passes that cannot possibly match.
     pub fn normalize(&self, query: &str) -> String {
         let mut normalized = query.to_string();
 
-        // Replace UUIDs first
-        normalized = Self::replace_all_owned(&self.uuid_re, normalized, "?");
+        // Replace UUIDs first (must be >= 36 bytes and contain '-').
+        if normalized.len() >= 36 && normalized.as_bytes().contains(&b'-') {
+            normalized = Self::replace_all_owned(&self.uuid_re, normalized, "?");
+        }
 
-        // Replace hex values
-        normalized = Self::replace_all_owned(&self.hex_re, normalized, "?");
+        // Replace hex values (case-sensitive "0x").
+        if normalized.as_bytes().windows(2).any(|w| w == b"0x") {
+            normalized = Self::replace_all_owned(&self.hex_re, normalized, "?");
+        }
 
-        // Replace string literals with ?
-        normalized = Self::replace_all_owned(&self.string_literal_re, normalized, "?");
+        // Replace string literals with ?.
+        if normalized.as_bytes().contains(&b'\'') {
+            normalized = Self::replace_all_owned(&self.string_literal_re, normalized, "?");
+        }
 
-        // Replace numeric literals with ?
-        normalized = Self::replace_all_owned(&self.numeric_literal_re, normalized, "?");
+        // Replace numeric literals with ?.
+        if normalized.bytes().any(|b| b.is_ascii_digit()) {
+            normalized = Self::replace_all_owned(&self.numeric_literal_re, normalized, "?");
+        }
 
-        // Replace IN lists with (?)
-        normalized = Self::replace_all_owned(&self.in_list_re, normalized, "IN (?)");
+        // Replace IN lists with (?).
+        if normalized.as_bytes().contains(&b'(') && normalized.as_bytes().contains(&b')') {
+            normalized = Self::replace_all_owned(&self.in_list_re, normalized, "IN (?)");
+        }
 
-        // Normalize whitespace
-        normalized = Self::replace_all_owned(&self.whitespace_re, normalized, " ");
+        // Normalize whitespace only when non-space whitespace or runs exist.
+        if needs_whitespace_collapse(&normalized) {
+            normalized = Self::replace_all_owned(&self.whitespace_re, normalized, " ");
+        }
 
-        normalized.trim().to_lowercase()
+        let trimmed = normalized.trim();
+        if trimmed.len() == normalized.len() && normalized.is_ascii() {
+            normalized.make_ascii_lowercase();
+            normalized
+        } else {
+            trimmed.to_lowercase()
+        }
     }
 
     /// Compute hash of normalized query
@@ -238,11 +256,13 @@ impl QueryFingerprinter {
     /// caller that passes a mismatched copy gets no table rather than a panic
     /// on the shared analytics consumer task.
     fn extract_tables_lower(&self, query: &str, lower: &str) -> Vec<String> {
-        let mut tables = HashSet::new();
-        let push_after = |offset: usize, tables: &mut HashSet<String>| {
+        let mut tables = Vec::new();
+        let push_after = |offset: usize, tables: &mut Vec<String>| {
             if let Some(rest) = query.get(offset..) {
                 if let Some(table) = self.extract_first_identifier(rest) {
-                    tables.insert(table);
+                    if !tables.contains(&table) {
+                        tables.push(table);
+                    }
                 }
             }
         };
@@ -252,20 +272,13 @@ impl QueryFingerprinter {
             push_after(from_pos + 4, &mut tables);
         }
 
-        // JOIN clauses
-        for keyword in [
-            "join",
-            "inner join",
-            "left join",
-            "right join",
-            "outer join",
-        ] {
-            let mut search_pos = 0;
-            while let Some(pos) = lower[search_pos..].find(keyword) {
-                let absolute_pos = search_pos + pos + keyword.len();
-                push_after(absolute_pos, &mut tables);
-                search_pos = absolute_pos;
-            }
+        // JOIN clauses (`inner/left/right/outer join` all end at the same
+        // offset as `join`, so one scan covers every join variant).
+        let mut search_pos = 0;
+        while let Some(pos) = lower[search_pos..].find("join") {
+            let absolute_pos = search_pos + pos + 4;
+            push_after(absolute_pos, &mut tables);
+            search_pos = absolute_pos;
         }
 
         // INSERT INTO
@@ -283,36 +296,26 @@ impl QueryFingerprinter {
             push_after(pos + 11, &mut tables);
         }
 
-        tables.into_iter().collect()
+        tables
     }
 
     /// Extract first identifier from string
     fn extract_first_identifier(&self, s: &str) -> Option<String> {
-        let trimmed = s.trim();
-        let mut chars = trimmed.chars().peekable();
-
-        // Skip leading whitespace
-        while chars.peek().map(|c| c.is_whitespace()).unwrap_or(false) {
-            chars.next();
+        let trimmed = s.trim_start();
+        let end = trimmed
+            .char_indices()
+            .find(|&(_, c)| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '"'))
+            .map_or(trimmed.len(), |(idx, _)| idx);
+        if end == 0 {
+            return None;
         }
-
-        // Collect identifier characters
-        let mut ident = String::new();
-        while let Some(&c) = chars.peek() {
-            if c.is_alphanumeric() || c == '_' || c == '.' || c == '"' {
-                ident.push(c);
-                chars.next();
-            } else {
-                break;
-            }
-        }
-
-        if ident.is_empty() {
-            None
+        let ident = &trimmed[..end];
+        if ident.is_ascii() && !ident.as_bytes().contains(&b'"') {
+            let mut out = ident.to_string();
+            out.make_ascii_lowercase();
+            Some(out)
         } else {
-            // Remove quotes and return lowercase
-            let cleaned = ident.replace('"', "").to_lowercase();
-            Some(cleaned)
+            Some(ident.replace('"', "").to_lowercase())
         }
     }
 
@@ -369,6 +372,23 @@ impl QueryFingerprinter {
 /// keyword match is guaranteed to sit on a char boundary of the original.
 pub fn ascii_lower(query: &str) -> String {
     query.to_ascii_lowercase()
+}
+
+fn needs_whitespace_collapse(s: &str) -> bool {
+    let mut prev_space = false;
+    for c in s.chars() {
+        if c == ' ' {
+            if prev_space {
+                return true;
+            }
+            prev_space = true;
+        } else if c.is_whitespace() {
+            return true;
+        } else {
+            prev_space = false;
+        }
+    }
+    false
 }
 
 impl Default for QueryFingerprinter {
@@ -713,5 +733,27 @@ mod tests {
     fn test_operation_display() {
         assert_eq!(OperationType::Select.to_string(), "SELECT");
         assert_eq!(OperationType::Insert.to_string(), "INSERT");
+    }
+
+    #[test]
+    fn test_guarded_normalize_and_collapsed_join_extraction() {
+        let fp = QueryFingerprinter::with_cache_size(0);
+        // No literals, already lowercase & single-spaced.
+        assert_eq!(fp.normalize("select a from t"), "select a from t");
+        // Tabs/newlines trigger whitespace collapse.
+        assert_eq!(fp.normalize("SELECT\ta\nFROM\rt"), "select a from t");
+        // Hex, UUID, string, number, IN list all still normalize.
+        assert_eq!(
+            fp.normalize("SELECT 0xdeadBEEF FROM t WHERE id = 12345678-1234-1234-1234-123456789abc AND k IN (1, 2) AND s = 'hi'"),
+            "select ? from t where id = ? and k in (?) and s = ?"
+        );
+        // Collapsed join scan extracts every join variant + quoted identifier.
+        let got = fp.fingerprint(
+            "SELECT * FROM \"Users\" u LEFT JOIN orders o ON u.id = o.uid INNER JOIN \"Items\" i ON o.id = i.oid",
+        );
+        assert!(got.tables.contains(&"users".to_string()));
+        assert!(got.tables.contains(&"orders".to_string()));
+        assert!(got.tables.contains(&"items".to_string()));
+        assert_eq!(got.tables.len(), 3);
     }
 }
