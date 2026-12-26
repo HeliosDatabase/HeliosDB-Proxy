@@ -1537,4 +1537,205 @@ mod tests {
             serde_json::from_str(m_delete.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert!(md_json["errors"].is_null(), "{md_json}");
     }
+
+    #[tokio::test]
+    async fn graphql_committed_mutations_mirror_while_reads_and_failed_mutations_do_not() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        // Mock backend PG: serves SELECT and INSERT, fails DELETE with ErrorResponse.
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend_listener.local_addr().unwrap().port();
+        let backend_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = backend_listener.accept().await {
+                tokio::spawn(async move {
+                    let len = sock.read_u32().await.ok()? as usize;
+                    let mut startup = vec![0u8; len.saturating_sub(4)];
+                    sock.read_exact(&mut startup).await.ok()?;
+                    sock.write_all(&frame(b'R', &0u32.to_be_bytes()))
+                        .await
+                        .ok()?;
+                    sock.write_all(&frame(b'Z', b"I")).await.ok()?;
+                    while let Ok(tag) = sock.read_u8().await {
+                        let len = sock.read_u32().await.ok()? as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        sock.read_exact(&mut body).await.ok()?;
+                        match tag {
+                            b'X' => return Some(()),
+                            b'Q' => {
+                                let sql = String::from_utf8_lossy(
+                                    body.strip_suffix(b"\0").unwrap_or(&body),
+                                )
+                                .into_owned();
+                                if sql.starts_with("DELETE ") {
+                                    let mut out =
+                                        frame(b'E', b"SERROR\0C23503\0Mdelete denied\0\0");
+                                    out.extend(frame(b'Z', b"I"));
+                                    sock.write_all(&out).await.ok()?;
+                                } else {
+                                    // RowDescription (id: int4, status: text) + 1 DataRow
+                                    let mut rd = 2u16.to_be_bytes().to_vec();
+                                    for (name, oid) in [("id", 23u32), ("status", 25u32)] {
+                                        rd.extend_from_slice(name.as_bytes());
+                                        rd.push(0);
+                                        rd.extend_from_slice(&0u32.to_be_bytes());
+                                        rd.extend_from_slice(&0u16.to_be_bytes());
+                                        rd.extend_from_slice(&oid.to_be_bytes());
+                                        rd.extend_from_slice(&(-1i16).to_be_bytes());
+                                        rd.extend_from_slice(&(-1i32).to_be_bytes());
+                                        rd.extend_from_slice(&0u16.to_be_bytes());
+                                    }
+                                    let mut dr = 2u16.to_be_bytes().to_vec();
+                                    for cell in ["7", "paid"] {
+                                        dr.extend_from_slice(&(cell.len() as i32).to_be_bytes());
+                                        dr.extend_from_slice(cell.as_bytes());
+                                    }
+                                    let mut out = frame(b'T', &rd);
+                                    out.extend(frame(b'D', &dr));
+                                    out.extend(frame(b'C', b"OK\0"));
+                                    out.extend(frame(b'Z', b"I"));
+                                    sock.write_all(&out).await.ok()?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(())
+                });
+            }
+        });
+
+        // Recording mirror PG.
+        let mirror_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror_port = mirror_listener.local_addr().unwrap().port();
+        let mirror_seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen_clone = mirror_seen.clone();
+        let mirror_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = mirror_listener.accept().await {
+                let seen = seen_clone.clone();
+                tokio::spawn(async move {
+                    let len = sock.read_u32().await.ok()? as usize;
+                    let mut startup = vec![0u8; len.saturating_sub(4)];
+                    sock.read_exact(&mut startup).await.ok()?;
+                    sock.write_all(&frame(b'R', &0u32.to_be_bytes()))
+                        .await
+                        .ok()?;
+                    sock.write_all(&frame(b'Z', b"I")).await.ok()?;
+                    while let Ok(tag) = sock.read_u8().await {
+                        let len = sock.read_u32().await.ok()? as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        sock.read_exact(&mut body).await.ok()?;
+                        match tag {
+                            b'X' => return Some(()),
+                            b'Q' => {
+                                let sql = String::from_utf8_lossy(
+                                    body.strip_suffix(b"\0").unwrap_or(&body),
+                                )
+                                .into_owned();
+                                seen.lock().push(sql);
+                                let mut out = frame(b'C', b"OK\0");
+                                out.extend(frame(b'Z', b"I"));
+                                sock.write_all(&out).await.ok()?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(())
+                });
+            }
+        });
+
+        let mirror = crate::mirror::spawn(crate::config::MirrorConfig {
+            enabled: true,
+            backend_host: "127.0.0.1".into(),
+            backend_port: mirror_port,
+            backend_user: "postgres".into(),
+            sample_rate: 1.0,
+            writes_only: true,
+            queue_size: 16,
+            ..crate::config::MirrorConfig::default()
+        });
+        let policy =
+            Arc::new(crate::gateway_policy::GatewayPolicy::default().with_mirror(mirror.clone()));
+
+        let cfg = GraphqlGatewayConfig {
+            backend_port,
+            read_only: false,
+            introspect: false,
+            cache_enabled: false,
+            tables: vec![crate::config::GqlTableToml {
+                name: "orders".into(),
+                columns: vec!["id".into(), "status".into()],
+            }],
+            ..GraphqlGatewayConfig::default()
+        };
+        let pool: crate::gateway_pool::SharedBackendPool =
+            Arc::new(crate::gateway_pool::BackendClientPool::new(2));
+        let gw = GraphqlGateway::new(cfg.clone(), pool).with_policy(policy);
+        gw.engine.set_tables(&[TableDefinition::new("orders")
+            .column(ColumnDefinition::new("id", "serial").primary_key())
+            .column(ColumnDefinition::new("status", "text").nullable(false))]);
+
+        // 1. Read query does NOT mirror.
+        let rd = post_graphql(&gw, &cfg, r#"{ order(id: 7) { id status } }"#).await;
+        let rd_json: Value = serde_json::from_str(rd.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(rd_json["errors"].is_null(), "{rd_json}");
+        assert_eq!(
+            mirror
+                .metrics
+                .enqueued
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // 2. Committed mutation mirrors via offer_gateway_write.
+        let cr = post_graphql(
+            &gw,
+            &cfg,
+            r#"mutation { createOrders(input: { status: \"paid\" }) { id status } }"#,
+        )
+        .await;
+        let cr_json: Value = serde_json::from_str(cr.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(cr_json["errors"].is_null(), "{cr_json}");
+
+        // 3. Failed mutation does NOT mirror.
+        let del = post_graphql(&gw, &cfg, r#"mutation { deleteOrders(id: 7) { id } }"#).await;
+        let del_json: Value = serde_json::from_str(del.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(!del_json["errors"].is_null(), "{del_json}");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while mirror
+            .metrics
+            .mirrored
+            .load(std::sync::atomic::Ordering::Relaxed)
+            < 1
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "GraphQL mirror worker timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            mirror
+                .metrics
+                .enqueued
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        let recorded = mirror_seen.lock().clone();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert!(
+            recorded[0].starts_with("INSERT INTO public.orders") && recorded[0].contains("'paid'"),
+            "{recorded:?}"
+        );
+        backend_task.abort();
+        mirror_task.abort();
+    }
 }

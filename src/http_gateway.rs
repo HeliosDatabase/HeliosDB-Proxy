@@ -1310,6 +1310,8 @@ impl HttpGateway {
                 None,
             ))
         })?;
+        let mirror_flip_epoch = policy.mirror_flip_epoch();
+        let mut mirror_writes: Vec<crate::mirror::MirrorStatement> = Vec::new();
         if let Err(e) = client.simple_query_bounded(begin_sql, 0, 0).await {
             let sqlstate = client.last_error_sqlstate().map(str::to_string);
             pool.discard(client);
@@ -1362,6 +1364,12 @@ impl HttpGateway {
                     if !statement_is_session_neutral(sql) {
                         clean = false;
                     }
+                    if policy.has_mirror() && crate::mirror::is_mirror_write_sql(sql) {
+                        mirror_writes.push(crate::mirror::MirrorStatement::with_params(
+                            sql,
+                            params_to_bound(&item.params),
+                        ));
+                    }
                     results.push(neon_result(&bounded.result, array_mode));
                 }
                 Err(e) => {
@@ -1386,6 +1394,9 @@ impl HttpGateway {
                 "backend error",
                 sqlstate,
             )));
+        }
+        if !mirror_writes.is_empty() {
+            policy.offer_gateway_committed_writes(mirror_writes, mirror_flip_epoch);
         }
         policy.record(&node, true, "");
         if clean {
@@ -1534,6 +1545,7 @@ impl HttpGateway {
         #[cfg(feature = "query-cache")]
         let cache_observed_lsn = policy.current_primary_lsn().unwrap_or(0);
         let started = policy.has_analytics().then(std::time::Instant::now);
+        let mirror_flip_epoch = policy.mirror_flip_epoch();
         // Bounded reads: a result past `max_result_rows` / `max_result_bytes`
         // is drained (the connection stays in sync) and then refused.
         // Parameterized queries use PostgreSQL extended protocol (`Parse`/`Bind`)
@@ -1557,6 +1569,9 @@ impl HttpGateway {
         match res {
             Ok(bounded) => {
                 policy.record(&node, true, "");
+                if policy.has_mirror() && crate::mirror::is_mirror_write_sql(sql) {
+                    policy.offer_gateway_param_write(sql, params, mirror_flip_epoch);
+                }
                 if let Some(started) = started {
                     policy.record_analytics(crate::gateway_policy::GatewayAnalyticsSample {
                         sql,
@@ -3228,5 +3243,213 @@ mod tests {
             conflict_resp.starts_with("HTTP/1.1 400 "),
             "conflicting read_consistency must fail with 400: {conflict_resp}"
         );
+    }
+
+    async fn spawn_mirror_test_pg(
+        fail_marker: Option<&'static str>,
+    ) -> (
+        u16,
+        Arc<parking_lot::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = recorded.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let len = sock.read_u32().await.ok()? as usize;
+                    let mut startup = vec![0u8; len.saturating_sub(4)];
+                    sock.read_exact(&mut startup).await.ok()?;
+                    sock.write_all(&frame(b'R', &0u32.to_be_bytes()))
+                        .await
+                        .ok()?;
+                    sock.write_all(&frame(b'Z', b"I")).await.ok()?;
+                    let mut last_parsed = String::new();
+                    while let Ok(tag) = sock.read_u8().await {
+                        let len = sock.read_u32().await.ok()? as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        sock.read_exact(&mut body).await.ok()?;
+                        match tag {
+                            b'X' => return Some(()),
+                            b'Q' => {
+                                let sql = String::from_utf8_lossy(
+                                    body.strip_suffix(b"\0").unwrap_or(&body),
+                                )
+                                .into_owned();
+                                seen.lock().push(sql.clone());
+                                if fail_marker.is_some_and(|m| sql.contains(m)) {
+                                    let mut out = frame(
+                                        b'E',
+                                        b"SERROR\0C23505\0Msimulated write failure\0\0",
+                                    );
+                                    out.extend(frame(b'Z', b"I"));
+                                    sock.write_all(&out).await.ok()?;
+                                } else {
+                                    let mut out = frame(b'C', b"OK\0");
+                                    out.extend(frame(b'Z', b"I"));
+                                    sock.write_all(&out).await.ok()?;
+                                }
+                            }
+                            b'P' => {
+                                // stmt\0 sql\0 ...
+                                if let Some(first_nul) = body.iter().position(|&b| b == 0) {
+                                    let rest = &body[first_nul + 1..];
+                                    if let Some(second_nul) = rest.iter().position(|&b| b == 0) {
+                                        last_parsed = String::from_utf8_lossy(&rest[..second_nul])
+                                            .into_owned();
+                                    }
+                                }
+                            }
+                            b'S' => {
+                                seen.lock().push(last_parsed.clone());
+                                let mut out = Vec::new();
+                                out.extend(frame(b'1', &[]));
+                                out.extend(frame(b'2', &[]));
+                                out.extend(frame(b'n', &[]));
+                                if fail_marker.is_some_and(|m| last_parsed.contains(m)) {
+                                    out.extend(frame(
+                                        b'E',
+                                        b"SERROR\0C23505\0Msimulated write failure\0\0",
+                                    ));
+                                } else {
+                                    out.extend(frame(b'C', b"INSERT 0 1\0"));
+                                }
+                                out.extend(frame(b'Z', b"I"));
+                                sock.write_all(&out).await.ok()?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(())
+                });
+            }
+        });
+        (port, recorded, task)
+    }
+
+    #[tokio::test]
+    async fn committed_writes_and_batches_mirror_while_reads_and_failures_do_not() {
+        let (backend_port, _backend_seen, backend_task) =
+            spawn_mirror_test_pg(Some("FAIL_WRITE")).await;
+        let (mirror_port, mirror_seen, mirror_task) = spawn_mirror_test_pg(None).await;
+
+        let mirror = crate::mirror::spawn(crate::config::MirrorConfig {
+            enabled: true,
+            backend_host: "127.0.0.1".into(),
+            backend_port: mirror_port,
+            backend_user: "postgres".into(),
+            sample_rate: 1.0,
+            writes_only: true,
+            queue_size: 16,
+            ..crate::config::MirrorConfig::default()
+        });
+        let policy = Arc::new(GatewayPolicy::default().with_mirror(mirror.clone()));
+        let cfg = HttpGatewayConfig {
+            backend_port,
+            ..HttpGatewayConfig::default()
+        };
+        let pool: SharedBackendPool = Arc::new(crate::gateway_pool::BackendClientPool::new(2));
+
+        // 1. Read query must not mirror.
+        let read_resp = exchange(
+            cfg.clone(),
+            pool.clone(),
+            policy.clone(),
+            &post_sql("", "SELECT 1"),
+        )
+        .await;
+        assert!(read_resp.starts_with("HTTP/1.1 200 "), "{read_resp}");
+        assert_eq!(
+            mirror
+                .metrics
+                .enqueued
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // 2. Committed parameterized write mirrors via offer_gateway_write.
+        let param_body = r#"{"query":"INSERT INTO items (name) VALUES ($1)","params":["widget"]}"#;
+        let param_req = format!(
+            "POST /sql HTTP/1.1\r\nContent-Length: {}\r\n\r\n{param_body}",
+            param_body.len()
+        );
+        let write_resp = exchange(cfg.clone(), pool.clone(), policy.clone(), &param_req).await;
+        assert!(write_resp.starts_with("HTTP/1.1 200 "), "{write_resp}");
+
+        // 3. Failed write must NOT mirror.
+        let fail_resp = exchange(
+            cfg.clone(),
+            pool.clone(),
+            policy.clone(),
+            &post_sql("", "INSERT INTO FAIL_WRITE VALUES (1)"),
+        )
+        .await;
+        assert!(fail_resp.starts_with("HTTP/1.1 400 "), "{fail_resp}");
+
+        // 4. Committed transactional batch mirrors all writes atomically.
+        let ok_batch = r#"{"queries":[{"query":"INSERT INTO items (id) VALUES (1)"},{"query":"SELECT 1"},{"query":"INSERT INTO items (id) VALUES (2)"}]}"#;
+        let ok_batch_req = format!(
+            "POST /sql HTTP/1.1\r\nContent-Length: {}\r\n\r\n{ok_batch}",
+            ok_batch.len()
+        );
+        let batch_resp = exchange(cfg.clone(), pool.clone(), policy.clone(), &ok_batch_req).await;
+        assert!(batch_resp.starts_with("HTTP/1.1 200 "), "{batch_resp}");
+
+        // 5. Rolled-back transactional batch must NOT mirror.
+        let bad_batch = r#"{"queries":[{"query":"INSERT INTO items (id) VALUES (99)"},{"query":"INSERT INTO FAIL_WRITE VALUES (100)"}]}"#;
+        let bad_batch_req = format!(
+            "POST /sql HTTP/1.1\r\nContent-Length: {}\r\n\r\n{bad_batch}",
+            bad_batch.len()
+        );
+        let bad_batch_resp = exchange(cfg, pool, policy, &bad_batch_req).await;
+        assert!(
+            bad_batch_resp.starts_with("HTTP/1.1 400 "),
+            "{bad_batch_resp}"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while mirror
+            .metrics
+            .mirrored
+            .load(std::sync::atomic::Ordering::Relaxed)
+            < 2
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "HTTP gateway mirror worker timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            mirror
+                .metrics
+                .enqueued
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            mirror_seen.lock().clone(),
+            vec![
+                "INSERT INTO items (name) VALUES ('widget')",
+                "BEGIN",
+                "INSERT INTO items (id) VALUES (1)",
+                "INSERT INTO items (id) VALUES (2)",
+                "COMMIT",
+            ]
+        );
+        backend_task.abort();
+        mirror_task.abort();
     }
 }

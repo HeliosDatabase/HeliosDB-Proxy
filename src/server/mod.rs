@@ -109,6 +109,9 @@ use fastpath::FunctionCallClass;
 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
 mod ext_cache;
 
+#[cfg(feature = "observability")]
+mod dispatch_span;
+
 mod relay;
 
 mod sql_classify;
@@ -1769,7 +1772,7 @@ impl ProxyServer {
             &config.switchover,
             &config.limits.latency_buckets_ms,
         );
-        let upgrade_switchover_gate = switchover.gate.clone();
+        let upgrade_barrier = switchover.barrier.clone();
         let any_node_unhealthy = health.values().any(|h| !h.healthy);
         let state = Arc::new(ServerState {
             limits: resolved_limits,
@@ -1805,10 +1808,12 @@ impl ProxyServer {
                 upgrade_tpl.database = (!config.topology.database.trim().is_empty())
                     .then(|| config.topology.database.clone());
                 upgrade_tpl.application_name = Some("heliosdb-proxy-upgrade".to_string());
-                Arc::new(crate::upgrade_orchestrator::UpgradeOrchestrator::new(
-                    upgrade_switchover_gate,
-                    upgrade_tpl,
-                ))
+                Arc::new(
+                    crate::upgrade_orchestrator::UpgradeOrchestrator::with_barrier(
+                        upgrade_barrier,
+                        upgrade_tpl,
+                    ),
+                )
             },
             #[cfg(feature = "oads")]
             oads: arc_swap::ArcSwapOption::empty(),
@@ -3701,7 +3706,7 @@ impl ProxyServer {
             }
             admin_state.with_routing_view(state.routing.clone()).await;
             admin_state
-                .with_switchover(state.switchover.gate.clone())
+                .with_planned_move_barrier(state.switchover.barrier.clone())
                 .await;
             if let Some(batcher) = state.batcher.as_ref() {
                 admin_state.with_batch(batcher.clone()).await;
@@ -3860,6 +3865,7 @@ impl ProxyServer {
                             password: config.mirror.backend_password.clone(),
                             database: config.mirror.backend_database.clone(),
                         },
+                        mirror: Some(mirror.clone()),
                     })
                     .await;
             }

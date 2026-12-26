@@ -1789,6 +1789,10 @@ impl GraphQLEngine {
             .as_ref()
             .is_some_and(|p| p.has_analytics())
             .then(Instant::now);
+        let mirror_flip_epoch = spec
+            .force_write
+            .then(|| self.policy.as_ref().and_then(|p| p.mirror_flip_epoch()))
+            .flatten();
         let res = if spec.params.is_empty() {
             client
                 .simple_query_bounded(&sql, self.result_caps.max_rows, self.result_caps.max_bytes)
@@ -1811,6 +1815,9 @@ impl GraphQLEngine {
             Ok(b) => {
                 if let Some(p) = &self.policy {
                     p.record(&node, true, "");
+                    if spec.force_write {
+                        p.offer_gateway_param_write(&sql, spec.params, mirror_flip_epoch);
+                    }
                     if let Some(started) = started {
                         p.record_analytics(crate::gateway_policy::GatewayAnalyticsSample {
                             sql: &sql,

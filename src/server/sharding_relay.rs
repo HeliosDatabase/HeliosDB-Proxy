@@ -56,22 +56,15 @@ impl<'a> ShardedTx<'a> {
     }
 
     pub(super) fn clear(&self) {
-        self.session.sharded_tx_participants.lock().clear();
-        self.session.sharded_tx_ref_guc.lock().clear();
+        self.session.sharded_tx_clear();
     }
 
     pub(super) fn clear_if_idle(&self, in_tx: bool) {
-        if !in_tx {
-            let mut p = self.session.sharded_tx_participants.lock();
-            if !p.is_empty() {
-                p.clear();
-                self.session.sharded_tx_ref_guc.lock().clear();
-            }
-        }
+        self.session.sharded_tx_clear_if_idle(in_tx);
     }
 
     pub(super) fn participants(&self) -> Vec<(String, ShardUse)> {
-        self.session.sharded_tx_participants.lock().clone()
+        self.session.sharded_tx_participants().clone()
     }
 
     /// Execute per-shard split `INSERT` statements directly on the client's
@@ -2738,7 +2731,7 @@ impl ProxyServer {
             ));
         }
         let (known, open, mut writers) = {
-            let mut parts = session.sharded_tx_participants.lock();
+            let mut parts = session.sharded_tx_participants();
             if parts.is_empty() {
                 // `BEGIN` went there.
                 let begun = current_node.filter(|node| *node != target_addr);
@@ -2791,7 +2784,7 @@ impl ProxyServer {
                     format!("shard {target_addr} cannot join the transaction: {e}"),
                 ));
             }
-            let mut begin = session.sharded_tx_begin.lock().clone();
+            let mut begin = session.sharded_tx_begin().clone();
             if begin.is_empty() {
                 begin.push_str("BEGIN");
             }
@@ -2817,7 +2810,7 @@ impl ProxyServer {
 
     /// Remember what the session's open transaction does on the shard `addr`.
     fn note_shard_use(session: &ClientSession, addr: &str, shard_use: ShardUse) {
-        let mut parts = session.sharded_tx_participants.lock();
+        let mut parts = session.sharded_tx_participants();
         match parts.iter_mut().find(|(known, _)| known == addr) {
             Some((_, used)) => *used = shard_use.max(*used),
             None => parts.push((addr.to_string(), shard_use)),
@@ -4012,7 +4005,7 @@ impl ProxyServer {
         .encode()
         .encode();
         let guc_ref_already: std::collections::HashSet<String> = if in_tx && set_broadcaster_guc {
-            session.sharded_tx_ref_guc.lock().clone()
+            session.sharded_tx_ref_guc().clone()
         } else {
             Default::default()
         };
@@ -4144,7 +4137,7 @@ impl ProxyServer {
             }
         }
         if in_tx && set_broadcaster_guc && !any_error {
-            let mut g = session.sharded_tx_ref_guc.lock();
+            let mut g = session.sharded_tx_ref_guc();
             for addr in &addrs {
                 g.insert(addr.clone());
             }
@@ -4231,7 +4224,7 @@ impl ProxyServer {
             .filter(|s| !s.is_empty() && !ext.defines.iter().any(|d| d == *s))
             .and_then(|st| registry.get(st).map(|b| (st.to_string(), b.as_ref())));
         let guc_ref_already: std::collections::HashSet<String> = if in_tx && set_broadcaster_guc {
-            session.sharded_tx_ref_guc.lock().clone()
+            session.sharded_tx_ref_guc().clone()
         } else {
             Default::default()
         };
@@ -4439,7 +4432,7 @@ impl ProxyServer {
             }
         }
         if in_tx && set_broadcaster_guc && first_err.is_none() {
-            let mut g = session.sharded_tx_ref_guc.lock();
+            let mut g = session.sharded_tx_ref_guc();
             for addr in &addrs {
                 g.insert(addr.clone());
             }
@@ -4786,7 +4779,7 @@ impl ProxyServer {
         let word = |w: &str| crate::protocol::leads_with_keyword(lead.as_bytes(), w);
         let savepoint = Self::is_savepoint_statement(sql);
         let opens = !in_tx && (word("BEGIN") || word("START"));
-        let mut begin = session.sharded_tx_begin.lock();
+        let mut begin = session.sharded_tx_begin();
         if !in_tx {
             begin.clear();
         }
@@ -4821,7 +4814,7 @@ impl ProxyServer {
     /// A shard of the open transaction whose connection is gone: it has rolled
     /// back there, so nothing but the transaction's end may run any more.
     fn lost_participant(session: &ClientSession, conns: &ConnMap) -> Option<String> {
-        let parts = session.sharded_tx_participants.lock();
+        let parts = session.sharded_tx_participants();
         let lost = parts.iter().find(|(addr, _)| !conns.contains_key(addr));
         lost.map(|(addr, _)| addr.clone())
     }
@@ -4837,7 +4830,7 @@ impl ProxyServer {
         if !session.in_transaction.load(Ordering::Relaxed) {
             return None;
         }
-        let parts = session.sharded_tx_participants.lock();
+        let parts = session.sharded_tx_participants();
         match current_node {
             Some(node) if parts.is_empty() || parts.iter().any(|(addr, _)| addr == node) => {
                 Some(node.to_string())
@@ -5178,7 +5171,7 @@ impl ProxyServer {
     ) -> Option<String> {
         let sharding = state.sharding.as_ref()?;
         let in_tx = session.in_transaction.load(Ordering::Relaxed);
-        let several = in_tx && session.sharded_tx_participants.lock().len() > 1;
+        let several = in_tx && session.sharded_tx_participants().len() > 1;
         let snap = sharding.map.snapshot();
         // A read outside a transaction may have opened the cycle on a replica.
         let primary = snap
@@ -5272,7 +5265,7 @@ impl ProxyServer {
         let Some(node) = Self::open_tx_shard(session, current_node) else {
             return false;
         };
-        session.sharded_tx_participants.lock().len() < 2 && Self::runs_only_on(plan, snap, &node)
+        session.sharded_tx_participants().len() < 2 && Self::runs_only_on(plan, snap, &node)
     }
 
     /// Answer a statement of the open transaction that runs on no single
@@ -5305,7 +5298,7 @@ impl ProxyServer {
             return answer(Self::create_error_response("25P02", message), b'E', true);
         }
         let shards: Vec<String> = {
-            let parts = session.sharded_tx_participants.lock();
+            let parts = session.sharded_tx_participants();
             parts.iter().map(|(addr, _)| addr.clone()).collect()
         };
         if shards.len() < 2 || !savepoint {

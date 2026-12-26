@@ -11,7 +11,10 @@ impl ProxyServer {
             return None;
         }
         let node_addrs: Vec<String> = cfg.nodes.iter().map(|n| n.address().to_string()).collect();
-        let vote_path = auto_promote::default_vote_state_path(&node_addrs);
+        let vote_path = auto_promote::resolve_vote_state_path(
+            cfg.auto_promote.state_path.as_deref(),
+            &node_addrs,
+        );
         let initial_store = match PromotionVoteStore::open(&vote_path) {
             Ok(store) => Some(store),
             Err(e) => {
@@ -341,9 +344,46 @@ impl ProxyServer {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn auto_promote_remains_off_by_default() {
         assert!(!crate::config::ProxyConfig::default().auto_promote.enabled);
         assert!(!crate::config::AutoPromoteConfig::default().enabled);
+    }
+
+    #[tokio::test]
+    async fn spawn_auto_promoter_loads_configured_state_path() {
+        let dir = crate::test_tmp::tempdir();
+        let state_path = dir.path().join("custom-promote-votes.json");
+
+        // Pre-populate a persisted vote at the configured state_path so we can
+        // prove `spawn_auto_promoter` opened it rather than `default_vote_state_path`.
+        let mut seeded = PromotionVoteStore::open(&state_path).unwrap();
+        seeded
+            .authorize_vote("127.0.0.1:15433", "127.0.0.1:15432")
+            .unwrap();
+
+        let mut cfg = ProxyConfig::default();
+        cfg.topology.provider = crate::config::TopologyProviderKind::Postgres;
+        cfg.add_node("127.0.0.1:15432", "primary").unwrap();
+        cfg.add_node("127.0.0.1:15433", "standby").unwrap();
+        cfg.auto_promote.enabled = true;
+        cfg.auto_promote.check_interval_secs = 60;
+        cfg.auto_promote.state_path = Some(state_path.clone());
+
+        let server = ProxyServer::new(cfg).unwrap();
+        let task = server
+            .spawn_auto_promoter()
+            .expect("auto_promoter spawns when enabled");
+        {
+            let st = server.state.promoter.lock();
+            assert!(st.enabled);
+            assert_eq!(st.state, "idle");
+            assert_eq!(st.last_target.as_deref(), Some("127.0.0.1:15433"));
+            assert_eq!(st.attempts_this_outage, 1);
+        }
+        let _ = server.shutdown_tx.send(());
+        task.abort();
     }
 }

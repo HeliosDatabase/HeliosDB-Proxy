@@ -366,6 +366,9 @@ pub struct GatewayPolicy {
     /// statement.
     #[cfg(feature = "wasm-plugins")]
     plugin_manager: Option<Arc<crate::plugins::PluginManager>>,
+    /// Continuous traffic mirror handle (`[mirror] enabled`) for committed
+    /// gateway writes.
+    mirror: Option<crate::mirror::MirrorHandle>,
 }
 
 impl GatewayPolicy {
@@ -400,6 +403,84 @@ impl GatewayPolicy {
     #[cfg(feature = "rate-limiting")]
     pub(crate) fn rate_limiting_enabled(&self) -> bool {
         self.rate_limiter.is_some()
+    }
+
+    /// Attach the traffic mirror handle so committed HTTP, GraphQL, and MCP
+    /// writes feed [`crate::mirror::MirrorHandle::offer_gateway_write`].
+    pub fn with_mirror(mut self, mirror: crate::mirror::MirrorHandle) -> Self {
+        self.mirror = Some(mirror);
+        self
+    }
+
+    /// Whether a traffic mirror handle is attached to this policy.
+    #[inline]
+    pub fn has_mirror(&self) -> bool {
+        self.mirror.is_some()
+    }
+
+    /// Capture the current mirror cutover flip epoch before executing a
+    /// gateway write or transaction (`None` when mirroring is disabled).
+    #[inline]
+    pub fn mirror_flip_epoch(&self) -> Option<u64> {
+        self.mirror.as_ref().map(|m| m.flip_epoch())
+    }
+
+    /// Mirror one committed gateway write statement (no-op when mirroring is
+    /// disabled). Call only after the backend confirms the write committed.
+    pub fn offer_gateway_write(
+        &self,
+        sql: &str,
+        params: Vec<Option<String>>,
+        tx_flip_epoch: Option<u64>,
+    ) -> bool {
+        let Some(mirror) = &self.mirror else {
+            return false;
+        };
+        mirror.offer_gateway_write(sql, params, tx_flip_epoch)
+    }
+
+    /// Mirror one committed gateway write statement with typed [`crate::backend::ParamValue`]
+    /// parameters (no-op when mirroring is disabled, avoiding parameter conversion).
+    pub fn offer_gateway_param_write(
+        &self,
+        sql: &str,
+        params: &[crate::backend::ParamValue],
+        tx_flip_epoch: Option<u64>,
+    ) -> bool {
+        let Some(mirror) = &self.mirror else {
+            return false;
+        };
+        let encoded = crate::mirror::param_values_to_strings(params);
+        mirror.offer_gateway_write(sql, encoded, tx_flip_epoch)
+    }
+
+    /// Mirror a committed multi-statement gateway transaction (e.g. HTTP `/sql`
+    /// transactional batch). Uses [`crate::mirror::MirrorHandle::offer_gateway_write`]
+    /// for single-write batches and [`crate::mirror::MirrorHandle::offer_committed_tx`]
+    /// to preserve transaction boundaries for multi-write batches.
+    pub fn offer_gateway_committed_writes(
+        &self,
+        mut statements: Vec<crate::mirror::MirrorStatement>,
+        tx_flip_epoch: Option<u64>,
+    ) -> bool {
+        let Some(mirror) = &self.mirror else {
+            return false;
+        };
+        match statements.len() {
+            0 => false,
+            1 => {
+                let stmt = statements.remove(0);
+                mirror.offer_gateway_write(&stmt.sql, stmt.params, tx_flip_epoch)
+            }
+            _ => mirror.offer_committed_tx(crate::mirror::CommittedTx {
+                tx_seq: 0,
+                flip_epoch: tx_flip_epoch.unwrap_or_else(|| mirror.flip_epoch()),
+                origin: crate::mirror::MirrorOrigin::Gateway,
+                statements,
+                pre_flip: true,
+                committed_at_ms: 0,
+            }),
+        }
     }
     /// Attach an [`crate::oads::OadsRegistry`] for HTTP `/sql` and MCP gateway hooks.
     #[cfg(feature = "oads")]
@@ -1349,6 +1430,7 @@ impl std::fmt::Debug for GatewayPolicy {
         d.field("auth_gateway", &self.auth_gateway.is_some());
         #[cfg(feature = "anomaly-detection")]
         d.field("anomaly", &self.anomaly.is_some());
+        d.field("mirror", &self.mirror.is_some());
         d.finish()
     }
 }

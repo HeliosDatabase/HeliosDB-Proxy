@@ -213,6 +213,16 @@ pub fn request_span(name: &'static str, headers: &[String]) -> Option<RequestSpa
     TRACER.get().map(|t| t.request_span(name, headers))
 }
 
+/// Whether OTLP tracing is currently active (single cheap check, zero allocations).
+#[inline]
+pub fn is_tracing_active() -> bool {
+    #[cfg(test)]
+    if TEST_TRACER.with_borrow(|t| t.is_some()) {
+        return true;
+    }
+    TRACER.get().is_some()
+}
+
 /// Start a PG-wire client span for a statement routed to `node` (and optional
 /// `shard`). Zero-allocation `None` fast-path when tracing is off.
 #[inline]

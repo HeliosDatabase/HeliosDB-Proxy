@@ -300,6 +300,10 @@ pub fn status(target: &str, writes_only: bool, m: &MirrorMetrics) -> MigrationSt
 }
 
 /// Handle held by the server: a bounded sender plus the sampling policy.
+///
+/// Cloning is cheap and every clone feeds the same worker, counters, flip
+/// state and retention ring (the admin API and the gateways hold clones).
+#[derive(Clone)]
 pub struct MirrorHandle {
     tx: mpsc::Sender<MirrorItem>,
     sample_rate: f64,
@@ -519,6 +523,243 @@ impl MirrorHandle {
             committed_at_ms: now_epoch_ms(),
         })
     }
+}
+
+/// Whether `sql` contains a data- or schema-modifying statement eligible for
+/// write mirroring (leaves pure reads like `SELECT`, `SHOW`, `VALUES`,
+/// `EXPLAIN SELECT`, and read-only CTEs untouched).
+pub(crate) fn is_mirror_write_sql(sql: &str) -> bool {
+    fn single_is_write(stmt: &str) -> bool {
+        let t = match crate::sql_lex::lead(stmt) {
+            crate::sql_lex::Lead::Start(start) => start,
+            crate::sql_lex::Lead::Rest | crate::sql_lex::Lead::Nothing => return false,
+        };
+        let bytes = t.as_bytes();
+        for kw in [
+            "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT",
+            "REVOKE", "REFRESH", "COMMENT", "SECURITY", "IMPORT", "REASSIGN", "CALL", "DO",
+        ] {
+            if crate::protocol::leads_with_keyword(bytes, kw) {
+                return true;
+            }
+        }
+        if crate::protocol::leads_with_keyword(bytes, "COPY") {
+            return crate::sql_text::may_hold_keyword(t, &["FROM"]);
+        }
+        if crate::protocol::leads_with_keyword(bytes, "WITH")
+            || crate::protocol::leads_with_keyword(bytes, "EXPLAIN")
+        {
+            return crate::sql_text::may_hold_keyword(t, &["INSERT", "UPDATE", "DELETE", "MERGE"]);
+        }
+        false
+    }
+
+    match crate::sql_text::statements(sql) {
+        Some(stmts) => stmts.into_iter().any(single_is_write),
+        None => single_is_write(sql),
+    }
+}
+
+/// Convert typed gateway [`ParamValue`] entries into text-encoded mirror
+/// parameter values (`None` = SQL NULL) without SQL literal quoting.
+pub(crate) fn param_values_to_strings(params: &[ParamValue]) -> Vec<Option<String>> {
+    params
+        .iter()
+        .map(|p| match p {
+            ParamValue::Null => None,
+            ParamValue::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+            ParamValue::Int(i) => Some(i.to_string()),
+            ParamValue::Float(f) => {
+                if f.is_nan() {
+                    Some("NaN".to_string())
+                } else if f.is_infinite() {
+                    Some(if *f > 0.0 { "Infinity" } else { "-Infinity" }.to_string())
+                } else {
+                    Some(format!("{f:?}"))
+                }
+            }
+            ParamValue::Text(s) | ParamValue::Lsn(s) => Some(s.clone()),
+        })
+        .collect()
+}
+
+/// Offer a single committed extended-protocol write to `mirror` (no-op when
+/// mirroring is disabled or `sql` is a read). Returns `true` when enqueued to
+/// the mirror worker.
+pub fn offer_extended_write_committed(
+    mirror: Option<&MirrorHandle>,
+    sql: &str,
+    params: Vec<Option<String>>,
+    tx_flip_epoch: Option<u64>,
+) -> bool {
+    let Some(mirror) = mirror else {
+        return false;
+    };
+    if !is_mirror_write_sql(sql) {
+        return false;
+    }
+    mirror.offer_extended_write(sql, params, tx_flip_epoch)
+}
+
+fn read_cstr(body: &[u8], at: usize) -> Option<(&str, usize)> {
+    let rel = memchr::memchr(0, body.get(at..)?)?;
+    let end = at + rel;
+    let s = std::str::from_utf8(&body[at..end]).ok()?;
+    Some((s, end + 1))
+}
+
+fn parse_msg_sql_from_frame(frame: &[u8]) -> Option<&str> {
+    if frame.first() != Some(&b'P') || frame.len() < 5 {
+        return None;
+    }
+    let body = &frame[5..];
+    let (_, next) = read_cstr(body, 0)?;
+    let (sql, _) = read_cstr(body, next)?;
+    Some(sql)
+}
+
+fn decode_bind_text_params(body: &[u8], mut at: usize) -> Option<Vec<Option<String>>> {
+    let num_fmt = u16::from_be_bytes([*body.get(at)?, *body.get(at + 1)?]) as usize;
+    at += 2;
+    let fmt_bytes = num_fmt.checked_mul(2)?;
+    let fmt_slice = body.get(at..at.checked_add(fmt_bytes)?)?;
+    at += fmt_bytes;
+
+    let num_params = u16::from_be_bytes([*body.get(at)?, *body.get(at + 1)?]) as usize;
+    at += 2;
+    if num_fmt != 0 && num_fmt != 1 && num_fmt != num_params {
+        return None;
+    }
+
+    let mut params = Vec::with_capacity(num_params);
+    for i in 0..num_params {
+        let len_bytes = body.get(at..at + 4)?;
+        at += 4;
+        let plen = i32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
+        if plen == -1 {
+            params.push(None);
+            continue;
+        }
+        if plen < -1 {
+            return None;
+        }
+        let plen = plen as usize;
+        let raw = body.get(at..at.checked_add(plen)?)?;
+        at += plen;
+        let fmt = match num_fmt {
+            0 => 0u16,
+            1 => u16::from_be_bytes([fmt_slice[0], fmt_slice[1]]),
+            _ => u16::from_be_bytes([fmt_slice[i * 2], fmt_slice[i * 2 + 1]]),
+        };
+        if fmt != 0 {
+            // Binary parameter cannot be faithfully text-encoded without type info.
+            return None;
+        }
+        let text = std::str::from_utf8(raw).ok()?;
+        params.push(Some(text.to_string()));
+    }
+    Some(params)
+}
+
+/// Extract and mirror every committed extended-protocol write in a PG wire
+/// `batch` (`Parse`/`Bind`/`Execute`), resolving named statements from
+/// `registry` and unnamed statements from `held_unnamed`.
+///
+/// Text-bound writes are forwarded via [`offer_extended_write_committed`];
+/// writes carrying binary/non-UTF-8 bind parameters are counted as
+/// `unmirrored`. Reads are ignored. Returns the number of enqueued writes.
+pub fn offer_extended_batch_committed(
+    mirror: Option<&MirrorHandle>,
+    batch: &[u8],
+    held_unnamed: Option<&[u8]>,
+    registry: &std::collections::HashMap<String, bytes::Bytes>,
+    tx_flip_epoch: Option<u64>,
+) -> usize {
+    let Some(mirror) = mirror else {
+        return 0;
+    };
+    let mut statements: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Some(sql) = held_unnamed.and_then(parse_msg_sql_from_frame) {
+        statements.insert(String::new(), sql.to_string());
+    }
+    struct BoundPortal {
+        sql: String,
+        params: Option<Vec<Option<String>>>,
+    }
+    let mut portals: std::collections::HashMap<String, BoundPortal> =
+        std::collections::HashMap::new();
+    let mut enqueued = 0usize;
+    let mut at = 0usize;
+    while let Some(head) = batch.get(at..at + 5) {
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        if len < 4 {
+            break;
+        }
+        let Some(frame_end) = at.checked_add(1 + len) else {
+            break;
+        };
+        let Some(body) = batch.get(at + 5..frame_end) else {
+            break;
+        };
+        match head[0] {
+            b'P' => {
+                if let Some((name, next)) = read_cstr(body, 0) {
+                    if let Some((sql, _)) = read_cstr(body, next) {
+                        statements.insert(name.to_string(), sql.to_string());
+                    }
+                }
+            }
+            b'B' => {
+                if let Some((portal, next)) = read_cstr(body, 0) {
+                    if let Some((stmt, params_at)) = read_cstr(body, next) {
+                        let sql = statements.get(stmt).cloned().or_else(|| {
+                            (!stmt.is_empty())
+                                .then(|| registry.get(stmt))
+                                .flatten()
+                                .and_then(|p| parse_msg_sql_from_frame(p))
+                                .map(str::to_string)
+                        });
+                        match sql {
+                            Some(sql) => {
+                                let params = decode_bind_text_params(body, params_at);
+                                portals.insert(portal.to_string(), BoundPortal { sql, params });
+                            }
+                            None => {
+                                portals.remove(portal);
+                            }
+                        }
+                    }
+                }
+            }
+            b'E' => {
+                if let Some((portal, _)) = read_cstr(body, 0) {
+                    if let Some(bound) = portals.get(portal) {
+                        if is_mirror_write_sql(&bound.sql) {
+                            match &bound.params {
+                                Some(p) => {
+                                    if offer_extended_write_committed(
+                                        Some(mirror),
+                                        &bound.sql,
+                                        p.clone(),
+                                        tx_flip_epoch,
+                                    ) {
+                                        enqueued += 1;
+                                    }
+                                }
+                                None => {
+                                    mirror.note_unmirrored(1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        at = frame_end;
+    }
+    enqueued
 }
 
 /// Spawn the mirror worker. Returns a handle for the data path to feed.
@@ -1195,6 +1436,185 @@ mod tests {
             );
         }
         assert_eq!(handle.retained().len(), 4);
+        task.abort();
+    }
+
+    #[test]
+    fn is_mirror_write_sql_classifies_writes_and_skips_reads() {
+        for write in [
+            "INSERT INTO orders (id) VALUES (1)",
+            "UPDATE orders SET status = 'paid' WHERE id = $1",
+            "DELETE FROM orders WHERE id = $1",
+            "/* comment */ insert into items values ($1)",
+            "CREATE TABLE t (id int)",
+            "WITH ins AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM ins",
+            "BEGIN; INSERT INTO t VALUES (1); COMMIT",
+            "COPY t FROM STDIN",
+            "CALL do_write($1)",
+            "DO $$ BEGIN END $$",
+        ] {
+            assert!(is_mirror_write_sql(write), "expected write: {write}");
+        }
+        for read in [
+            "SELECT 1",
+            "SELECT * FROM orders WHERE id = $1",
+            "WITH cte AS (SELECT 1 AS x) SELECT * FROM cte",
+            "SHOW server_version",
+            "VALUES (1, 2)",
+            "EXPLAIN SELECT * FROM orders",
+            "COPY t TO STDOUT",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SET work_mem = '4MB'",
+        ] {
+            assert!(!is_mirror_write_sql(read), "expected non-write: {read}");
+        }
+    }
+
+    fn pg_parse_frame(stmt: &str, sql: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        body.extend_from_slice(sql.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&0u16.to_be_bytes());
+        let mut out = vec![b'P'];
+        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn pg_bind_frame(
+        portal: &str,
+        stmt: &str,
+        fmt_codes: &[u16],
+        params: &[Option<&[u8]>],
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(portal.as_bytes());
+        body.push(0);
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&(fmt_codes.len() as u16).to_be_bytes());
+        for &c in fmt_codes {
+            body.extend_from_slice(&c.to_be_bytes());
+        }
+        body.extend_from_slice(&(params.len() as u16).to_be_bytes());
+        for p in params {
+            match p {
+                None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(bytes) => {
+                    body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    body.extend_from_slice(bytes);
+                }
+            }
+        }
+        body.extend_from_slice(&0u16.to_be_bytes()); // result formats
+        let mut out = vec![b'B'];
+        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn pg_execute_frame(portal: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(portal.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&0u32.to_be_bytes());
+        let mut out = vec![b'E'];
+        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[tokio::test]
+    async fn offer_extended_write_and_batch_committed_mirrors_text_writes_and_notes_binary() {
+        let (port, seen, task) = spawn_recording_pg().await;
+        let cfg = MirrorConfig {
+            enabled: true,
+            backend_host: "127.0.0.1".into(),
+            backend_port: port,
+            backend_user: "postgres".into(),
+            sample_rate: 1.0,
+            writes_only: true,
+            queue_size: 16,
+            ..MirrorConfig::default()
+        };
+        let handle = spawn(cfg);
+
+        // Disabled mirror / read SQL are no-ops.
+        assert!(!offer_extended_write_committed(
+            None,
+            "INSERT INTO t VALUES ($1)",
+            vec![Some("1".into())],
+            None
+        ));
+        assert!(!offer_extended_write_committed(
+            Some(&handle),
+            "SELECT * FROM t WHERE id = $1",
+            vec![Some("1".into())],
+            None
+        ));
+
+        // Direct single extended write helper.
+        assert!(offer_extended_write_committed(
+            Some(&handle),
+            "INSERT INTO t (a, b) VALUES ($1, $2)",
+            vec![Some("alpha".into()), None],
+            None,
+        ));
+
+        // Batch helper: unnamed Parse from held_unnamed + named Parse from registry
+        // + SELECT (ignored) + binary-param write (counted as unmirrored).
+        let held_unnamed = pg_parse_frame("", "UPDATE t SET a = $1 WHERE id = $2");
+        let mut registry = std::collections::HashMap::new();
+        registry.insert(
+            "s_ins".to_string(),
+            bytes::Bytes::from(pg_parse_frame("s_ins", "INSERT INTO t (a) VALUES ($1)")),
+        );
+        let mut batch = Vec::new();
+        // 1. Unnamed statement bound with text params
+        batch.extend(pg_bind_frame("", "", &[], &[Some(b"beta"), Some(b"42")]));
+        batch.extend(pg_execute_frame(""));
+        // 2. Named statement bound with text param
+        batch.extend(pg_bind_frame("p1", "s_ins", &[0], &[Some(b"gamma")]));
+        batch.extend(pg_execute_frame("p1"));
+        // 3. Read statement in batch (must not mirror or increment unmirrored)
+        batch.extend(pg_parse_frame("s_rd", "SELECT * FROM t WHERE id = $1"));
+        batch.extend(pg_bind_frame("p2", "s_rd", &[], &[Some(b"1")]));
+        batch.extend(pg_execute_frame("p2"));
+        // 4. Binary-param write (must increment unmirrored, not enqueue)
+        batch.extend(pg_parse_frame("s_bin", "INSERT INTO t (id) VALUES ($1)"));
+        batch.extend(pg_bind_frame("p3", "s_bin", &[1], &[Some(&[0, 0, 0, 7])]));
+        batch.extend(pg_execute_frame("p3"));
+
+        let enqueued = offer_extended_batch_committed(
+            Some(&handle),
+            &batch,
+            Some(&held_unnamed),
+            &registry,
+            None,
+        );
+        assert_eq!(enqueued, 2);
+        assert_eq!(handle.metrics.unmirrored.load(Ordering::Relaxed), 1);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handle.metrics.mirrored.load(Ordering::Relaxed) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "extended mirror worker timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            seen.lock().clone(),
+            vec![
+                "Q:INSERT INTO t (a, b) VALUES ('alpha', NULL)",
+                "Q:UPDATE t SET a = 'beta' WHERE id = '42'",
+                "Q:INSERT INTO t (a) VALUES ('gamma')",
+            ]
+        );
         task.abort();
     }
 }

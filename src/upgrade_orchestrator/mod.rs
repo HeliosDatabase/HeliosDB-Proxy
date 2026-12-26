@@ -190,7 +190,14 @@ pub struct UpgradeOrchestrator {
 
 impl UpgradeOrchestrator {
     pub fn new(switchover: Arc<SwitchoverBuffer>, backend_template: BackendConfig) -> Self {
-        let barrier = PlannedMoveBarrier::new(switchover.clone());
+        Self::with_barrier(PlannedMoveBarrier::new(switchover), backend_template)
+    }
+
+    /// Construct an orchestrator sharing an existing [`PlannedMoveBarrier`]
+    /// with switchover and migration cutover workflows so concurrent planned
+    /// primary moves are coordinated behind a single barrier.
+    pub fn with_barrier(barrier: PlannedMoveBarrier, backend_template: BackendConfig) -> Self {
+        let switchover = barrier.gate().clone();
         Self {
             jobs: Arc::new(RwLock::new(HashMap::new())),
             switchover,
@@ -205,6 +212,13 @@ impl UpgradeOrchestrator {
     /// Unified planned primary-move barrier used by Stage 4-6 cutover.
     pub fn barrier(&self) -> &PlannedMoveBarrier {
         &self.barrier
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_state_for_test(&self, id: Uuid, state: UpgradeState) {
+        if let Some(job) = self.jobs.write().get_mut(&id) {
+            job.state = state;
+        }
     }
 
     /// Attach or clear an [`crate::oads::OadsRegistry`] used to gate Stage 4 cutover.
@@ -1847,6 +1861,39 @@ mod tests {
         assert_eq!(done.state, UpgradeState::Complete);
         assert!(buffer.is_buffering());
         assert_eq!(buffer.hold_status().reason, Some(HoldReason::Manual));
+        assert!(sw.release());
+        assert!(!buffer.is_buffering());
+    }
+
+    #[tokio::test]
+    async fn with_barrier_shares_conflict_detection_across_orchestrator_and_cutover() {
+        use crate::switchover_buffer::HoldReason;
+
+        let buffer = switchover();
+        let shared = PlannedMoveBarrier::new(buffer.clone());
+        let orch = UpgradeOrchestrator::with_barrier(shared.clone(), template());
+
+        let mut upgrade_ticket = orch
+            .barrier()
+            .try_begin(PlannedMoveKind::Upgrade, HoldScope::Global)
+            .unwrap();
+        assert_eq!(shared.active_move(), Some(PlannedMoveKind::Upgrade));
+
+        // Cutover attempting to acquire the shared barrier must fail closed.
+        let conflict = shared
+            .try_begin(PlannedMoveKind::Cutover, HoldScope::Global)
+            .err()
+            .expect("shared barrier must reject concurrent cutover");
+        assert_eq!(conflict.active, PlannedMoveKind::Upgrade);
+        assert_eq!(conflict.requested, PlannedMoveKind::Cutover);
+
+        // Manual switchover escalates the shared barrier to HoldReason::Manual.
+        let mut sw = shared
+            .try_begin(PlannedMoveKind::Switchover, HoldScope::Global)
+            .unwrap();
+        assert_eq!(buffer.hold_status().reason, Some(HoldReason::Manual));
+        assert!(!upgrade_ticket.release());
+        assert!(buffer.is_buffering());
         assert!(sw.release());
         assert!(!buffer.is_buffering());
     }

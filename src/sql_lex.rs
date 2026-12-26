@@ -444,7 +444,6 @@ pub(crate) fn statement_start(sql: &str) -> Option<&str> {
 
 /// What comes first in a statement past its leading whitespace and
 /// comments ([`lead`]).
-#[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
 pub(crate) enum Lead<'a> {
     /// The statement from its first word.
     Start(&'a str),
@@ -457,7 +456,6 @@ pub(crate) enum Lead<'a> {
 /// What `sql` starts with past its leading whitespace and comments, in one
 /// pass of the lexer up to its first word: [`statement_start`] and
 /// [`leading_rest`] at once.
-#[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
 pub(crate) fn lead(sql: &str) -> Lead<'_> {
     for (start, piece) in Pieces::new(sql) {
         match piece {

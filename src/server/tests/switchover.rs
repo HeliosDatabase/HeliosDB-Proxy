@@ -575,6 +575,7 @@ fn migration(
             password: None,
             database: None,
         },
+        mirror: None,
     };
     (info, cutover)
 }
@@ -661,5 +662,163 @@ async fn a_cutover_holds_writes_until_the_mirror_catches_up_and_expires_cleanly(
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["promoted_to"], "mirror:5432");
     assert!(cutover.load().is_some());
+    assert!(!gate.is_buffering());
+}
+
+#[tokio::test]
+async fn cutover_marks_mirror_flipped_and_rollback_returns_post_flip_retained() {
+    let mirror = crate::mirror::spawn(crate::config::MirrorConfig {
+        enabled: true,
+        backend_host: "127.0.0.1".into(),
+        backend_port: 1,
+        backend_user: "postgres".into(),
+        sample_rate: 1.0,
+        writes_only: true,
+        queue_size: 16,
+        ..crate::config::MirrorConfig::default()
+    });
+    let cutover = Arc::new(arc_swap::ArcSwap::from_pointee(None));
+    let info = crate::admin::MigrationInfo {
+        target: mirror.target().to_string(),
+        writes_only: mirror.writes_only(),
+        metrics: mirror.metrics.clone(),
+        config: crate::config::MirrorConfig::default(),
+        cutover: cutover.clone(),
+        cutover_target: crate::mirror::CutoverTarget {
+            addr: "mirror:5432".into(),
+            user: "app".into(),
+            password: None,
+            database: None,
+        },
+        mirror: Some(mirror.clone()),
+    };
+
+    let state = Arc::new(crate::admin::AdminState::new());
+    state.with_migration(info).await;
+    let server = ProxyServer::new(test_config()).unwrap();
+    state
+        .with_planned_move_barrier(server.state.switchover.barrier.clone())
+        .await;
+
+    assert!(!mirror.is_flipped());
+    let (status, body) = admin("POST", "/api/migration/cutover", None, &state).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["flip_epoch"], 1);
+    assert!(mirror.is_flipped());
+    assert_eq!(mirror.flip_epoch(), 1);
+    assert!(cutover.load().is_some());
+
+    // Post-flip writes are retained for rollback reconciliation without re-executing.
+    assert!(!mirror.offer_gateway_write(
+        "INSERT INTO t (v) VALUES ($1)",
+        vec![Some("post_flip_1".into())],
+        None,
+    ));
+    assert!(!mirror.offer_gateway_write(
+        "INSERT INTO t (v) VALUES ($1)",
+        vec![Some("post_flip_2".into())],
+        None,
+    ));
+
+    let (status, st_body) = admin("GET", "/api/migration/status", None, &state).await;
+    assert_eq!(status, 200, "{st_body}");
+    assert_eq!(st_body["flipped"], true);
+    assert_eq!(st_body["flip_epoch"], 1);
+    assert_eq!(st_body["post_flip_retained"], 2);
+
+    // Rollback clears cutover & flip and exposes the reconciled post-flip count.
+    let (status, rb_body) = admin("POST", "/api/migration/cutover/rollback", None, &state).await;
+    assert_eq!(status, 200, "{rb_body}");
+    assert_eq!(rb_body["rolled_back"], true);
+    assert_eq!(rb_body["post_flip_retained"], 2);
+    assert!(!mirror.is_flipped());
+    assert!(cutover.load().is_none());
+}
+
+#[tokio::test]
+async fn planned_move_barrier_coordinates_admin_switchover_cutover_and_upgrade() {
+    use crate::upgrade_orchestrator::PlannedMoveKind;
+
+    let metrics = Arc::new(crate::mirror::MirrorMetrics::default());
+    let (info, _cutover) = migration(metrics);
+    let server = ProxyServer::new(test_config()).unwrap();
+    let barrier = server.state.switchover.barrier.clone();
+    let gate = server.state.switchover.gate.clone();
+
+    let state = Arc::new(crate::admin::AdminState::new());
+    state.with_migration(info).await;
+    state.with_planned_move_barrier(barrier.clone()).await;
+    state
+        .with_upgrade_orchestrator(server.state.upgrade_orchestrator.clone())
+        .await;
+
+    // 1. Active Upgrade barrier on the shared orchestrator blocks migration cutover with 409.
+    let mut upg = server
+        .state
+        .upgrade_orchestrator
+        .barrier()
+        .try_begin(PlannedMoveKind::Upgrade, HoldScope::Global)
+        .unwrap();
+    assert_eq!(barrier.active_move(), Some(PlannedMoveKind::Upgrade));
+
+    let (status, body) = admin("POST", "/api/migration/cutover?hold_ms=500", None, &state).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["active_move"], "upgrade");
+
+    // 2. Operator manual switchover escalates the active Upgrade barrier to HoldReason::Manual;
+    //    when the upgrade finishes, the Manual hold stays active until operator releases it.
+    let (status, body) = admin(
+        "POST",
+        "/api/switchover",
+        Some(r#"{"action":"hold"}"#),
+        &state,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["reason"], "manual");
+    assert_eq!(gate.hold_status().reason, Some(HoldReason::Manual));
+    assert!(!upg.release());
+    assert!(gate.is_buffering());
+
+    let (status, body) = admin(
+        "POST",
+        "/api/switchover",
+        Some(r#"{"action":"release"}"#),
+        &state,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["state"], "passthrough");
+    assert!(!gate.is_buffering());
+
+    // 3. Operator manual switchover hold records PlannedMoveKind::Switchover (HoldReason::Manual),
+    //    blocking a concurrent held cutover until released.
+    let (status, body) = admin(
+        "POST",
+        "/api/switchover",
+        Some(r#"{"action":"hold"}"#),
+        &state,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["reason"], "manual");
+    assert_eq!(barrier.active_move(), Some(PlannedMoveKind::Switchover));
+
+    let (status, body) = admin("POST", "/api/migration/cutover?hold_ms=500", None, &state).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["active_move"], "switchover");
+
+    let (status, _) = admin(
+        "POST",
+        "/api/switchover",
+        Some(r#"{"action":"release"}"#),
+        &state,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(!gate.is_buffering());
+
+    let (status, body) = admin("POST", "/api/migration/cutover?hold_ms=500", None, &state).await;
+    assert_eq!(status, 200, "{body}");
     assert!(!gate.is_buffering());
 }

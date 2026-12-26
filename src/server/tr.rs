@@ -1968,7 +1968,7 @@ impl ProxyServer {
             return;
         }
         *last = (tr.guc_epoch, valid);
-        #[cfg(feature = "pool-modes")]
+        #[cfg(any(feature = "pool-modes", feature = "query-cache"))]
         let guc_digest = if valid {
             super::session::SessionGucSnapshot::digest_of(&tr.gucs)
         } else {
@@ -1982,13 +1982,15 @@ impl ProxyServer {
             Arc::from(&[][..])
         };
         *session.guc_snapshot.lock() = super::session::SessionGucSnapshot {
-            #[cfg(feature = "pool-modes")]
+            #[cfg(any(feature = "pool-modes", feature = "query-cache"))]
             guc_digest,
             gucs,
             #[cfg(feature = "pool-modes")]
             has_role,
             valid,
         };
+        // The journal's source identity records these settings.
+        session.invalidate_journal_identity();
     }
 
     /// Track `SET [SESSION | LOCAL] helios.min_lsn = '...'` and `RESET` /
