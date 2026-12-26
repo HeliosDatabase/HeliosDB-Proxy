@@ -351,8 +351,10 @@ async fn capability_query_cache_behavior() {
     use bytes::Bytes;
     use heliosdb_proxy::cache::{CacheConfig, CacheContext, CacheLookup, QueryCache};
 
-    let mut on_cfg = CacheConfig::default();
-    on_cfg.enabled = true;
+    let on_cfg = CacheConfig {
+        enabled: true,
+        ..Default::default()
+    };
     let cache_on = QueryCache::new(on_cfg);
     let ctx_a = CacheContext {
         database: "app".into(),
@@ -395,8 +397,10 @@ async fn capability_query_cache_behavior() {
         "different scope/user must not observe alice's cached row"
     );
 
-    let mut off_cfg = CacheConfig::default();
-    off_cfg.enabled = false;
+    let mut off_cfg = CacheConfig {
+        enabled: false,
+        ..Default::default()
+    };
     off_cfg.l1.enabled = false;
     off_cfg.l2.enabled = false;
     off_cfg.l3.enabled = false;
@@ -437,9 +441,11 @@ fn capability_routing_hints_behavior() {
 fn capability_lag_routing_behavior() {
     use heliosdb_proxy::lag::{LagAwareRouter, LagMonitor, LagRoutingConfig, SyncMode};
 
-    let mut cfg = LagRoutingConfig::default();
-    cfg.enabled = true;
-    cfg.default_max_lag = Duration::from_millis(500);
+    let cfg = LagRoutingConfig {
+        enabled: true,
+        default_max_lag: Duration::from_millis(500),
+        ..Default::default()
+    };
     let monitor = Arc::new(LagMonitor::new(cfg.clone()));
     monitor.set_primary("p1");
     monitor.update_primary_lsn(100);
@@ -458,8 +464,10 @@ fn capability_lag_routing_behavior() {
     let ryw = router.route(Some("sess-1"), None, None);
     assert!(ryw.use_primary, "RYW must pin ahead of lagging standby");
 
-    let mut off_cfg = LagRoutingConfig::default();
-    off_cfg.enabled = false;
+    let off_cfg = LagRoutingConfig {
+        enabled: false,
+        ..Default::default()
+    };
     let off_router = LagAwareRouter::with_shared(monitor, off_cfg);
     assert!(off_router.route(None, None, None).use_primary);
 }
@@ -469,19 +477,23 @@ fn capability_lag_routing_behavior() {
 fn capability_rate_limiting_behavior() {
     use heliosdb_proxy::rate_limit::{LimiterKey, RateLimitConfig, RateLimiter};
 
-    let mut cfg = RateLimitConfig::default();
-    cfg.enabled = true;
-    cfg.default_qps = 1;
-    cfg.default_burst = 1;
+    let cfg = RateLimitConfig {
+        enabled: true,
+        default_qps: 1,
+        default_burst: 1,
+        ..Default::default()
+    };
     let limiter = RateLimiter::new(cfg);
     let key = LimiterKey::user("alice");
     assert!(limiter.check(&key, 1).is_allowed());
     assert!(!limiter.check(&key, 1).is_allowed());
 
-    let mut off = RateLimitConfig::default();
-    off.enabled = false;
-    off.default_qps = 1;
-    off.default_burst = 1;
+    let off = RateLimitConfig {
+        enabled: false,
+        default_qps: 1,
+        default_burst: 1,
+        ..Default::default()
+    };
     let off_limiter = RateLimiter::new(off);
     assert!(off_limiter.check(&key, 1).is_allowed());
     assert!(off_limiter.check(&key, 1).is_allowed());
@@ -492,9 +504,11 @@ fn capability_rate_limiting_behavior() {
 fn capability_circuit_breaker_behavior() {
     use heliosdb_proxy::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
 
-    let mut cfg = CircuitBreakerConfig::default();
-    cfg.failure_threshold = 2;
-    cfg.cooldown = Duration::from_secs(60);
+    let cfg = CircuitBreakerConfig {
+        failure_threshold: 2,
+        cooldown: Duration::from_secs(60),
+        ..Default::default()
+    };
     let cb = CircuitBreaker::new("node-1", cfg);
     assert_eq!(cb.get_state(), CircuitState::Closed);
     assert!(cb.allow_request().is_ok());
@@ -503,8 +517,10 @@ fn capability_circuit_breaker_behavior() {
     assert_eq!(cb.get_state(), CircuitState::Open);
     assert!(cb.allow_request().is_err());
 
-    let mut high = CircuitBreakerConfig::default();
-    high.failure_threshold = 10;
+    let high = CircuitBreakerConfig {
+        failure_threshold: 10,
+        ..Default::default()
+    };
     let cb_closed = CircuitBreaker::new("node-2", high);
     cb_closed.record_failure_direct();
     assert!(cb_closed.allow_request().is_ok());
@@ -529,15 +545,19 @@ fn capability_query_analytics_behavior() {
         parameters: None,
     };
 
-    let mut on = AnalyticsConfig::default();
-    on.enabled = true;
+    let on = AnalyticsConfig {
+        enabled: true,
+        ..Default::default()
+    };
     let analytics = QueryAnalytics::new(on);
     assert!(analytics.is_enabled());
     analytics.record_now(exec());
     assert!(analytics.queries_total() >= 1);
 
-    let mut off = AnalyticsConfig::default();
-    off.enabled = false;
+    let off = AnalyticsConfig {
+        enabled: false,
+        ..Default::default()
+    };
     let disabled = QueryAnalytics::new(off);
     assert!(!disabled.is_enabled());
     disabled.record_now(exec());
@@ -551,8 +571,10 @@ fn capability_anomaly_detection_behavior() {
     use std::borrow::Cow;
     use std::time::Instant;
 
-    let mut on = AnomalyConfig::default();
-    on.enabled = true;
+    let on = AnomalyConfig {
+        enabled: true,
+        ..Default::default()
+    };
     let det = AnomalyDetector::new(on);
     let obs = QueryObservation {
         tenant: "acme".into(),
@@ -565,8 +587,10 @@ fn capability_anomaly_detection_behavior() {
         "expected anomaly event when enabled"
     );
 
-    let mut off = AnomalyConfig::default();
-    off.enabled = false;
+    let off = AnomalyConfig {
+        enabled: false,
+        ..Default::default()
+    };
     let det_off = AnomalyDetector::new(off);
     assert!(det_off.record_query(&obs).is_empty());
 }
@@ -653,8 +677,10 @@ fn capability_query_rewriting_behavior() {
         QueryPattern, QueryRewriter, RewriteRule, RewriterConfig, Transformation,
     };
 
-    let mut on = RewriterConfig::default();
-    on.enabled = true;
+    let on = RewriterConfig {
+        enabled: true,
+        ..Default::default()
+    };
     let rewriter = QueryRewriter::new(on);
     rewriter.add_rule(
         RewriteRule::build("add-limit")
@@ -665,8 +691,10 @@ fn capability_query_rewriting_behavior() {
     let out = rewriter.rewrite("SELECT id FROM orders").unwrap();
     assert!(out.query().to_ascii_uppercase().contains("LIMIT 100"));
 
-    let mut off = RewriterConfig::default();
-    off.enabled = false;
+    let off = RewriterConfig {
+        enabled: false,
+        ..Default::default()
+    };
     let disabled = QueryRewriter::new(off);
     disabled.add_rule(
         RewriteRule::build("add-limit")
@@ -734,12 +762,14 @@ fn capability_wasm_plugins_behavior() {
 #[cfg(feature = "graphql-gateway")]
 #[test]
 fn capability_graphql_gateway_behavior() {
-    let mut cfg = GraphqlGatewayConfig::default();
-    cfg.enabled = true;
-    cfg.tables = vec![heliosdb_proxy::config::GqlTableToml {
-        name: "orders".into(),
-        columns: vec!["id".into(), "total".into()],
-    }];
+    let cfg = GraphqlGatewayConfig {
+        enabled: true,
+        tables: vec![heliosdb_proxy::config::GqlTableToml {
+            name: "orders".into(),
+            columns: vec!["id".into(), "total".into()],
+        }],
+        ..Default::default()
+    };
     let tables = heliosdb_proxy::graphql_gateway::GraphqlGateway::listed_tables(&cfg);
     assert_eq!(tables.len(), 1);
     assert_eq!(tables[0].name, "orders");
@@ -824,7 +854,7 @@ async fn capability_distribcache_behavior() {
 
 #[test]
 fn capability_topology_providers_behavior() {
-    let mut base = base_config();
+    let base = base_config();
     assert!(!cap(&capabilities::manifest(&base), "postgres-topology").enabled);
     assert!(!cap(&capabilities::manifest(&base), "heliosdb-topology").enabled);
 
@@ -846,9 +876,10 @@ fn capability_topology_providers_behavior() {
             database: "postgres".into(),
         }]);
         assert!(provider.writable_addresses().is_empty());
-        base.topology.provider = TopologyProviderKind::Postgres;
-        assert!(cap(&capabilities::manifest(&base), "postgres-topology").enabled);
-        let _srv = ProxyServer::new(base.clone()).unwrap();
+        let mut pg_base = base.clone();
+        pg_base.topology.provider = TopologyProviderKind::Postgres;
+        assert!(cap(&capabilities::manifest(&pg_base), "postgres-topology").enabled);
+        let _srv = ProxyServer::new(pg_base).unwrap();
     }
 
     #[cfg(feature = "heliosdb-topology")]
@@ -871,25 +902,27 @@ async fn capability_mcp_and_http_gateway_behavior() {
     let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mcp_addr = mcp_listener.local_addr().unwrap();
     drop(mcp_listener);
-    let mut mcp_cfg = McpConfig::default();
-    mcp_cfg.enabled = true;
-    mcp_cfg.listen_address = mcp_addr.to_string();
-    mcp_cfg.backend_port = pg_port;
-    mcp_cfg.tenant_header = "X-Helios-Tenant".into();
-    mcp_cfg.memory_enabled = true;
-    mcp_cfg.memory_backend_user = Some("postgres".into());
-    mcp_cfg.tool_cache_enabled = true;
-    mcp_cfg.trust_backend_read_effects = true;
-    mcp_cfg.principals = vec![
-        heliosdb_proxy::config::McpPrincipal {
-            id: "agent-a".into(),
-            token: "tok-a".into(),
-        },
-        heliosdb_proxy::config::McpPrincipal {
-            id: "agent-b".into(),
-            token: "tok-b".into(),
-        },
-    ];
+    let mcp_cfg = McpConfig {
+        enabled: true,
+        listen_address: mcp_addr.to_string(),
+        backend_port: pg_port,
+        tenant_header: "X-Helios-Tenant".into(),
+        memory_enabled: true,
+        memory_backend_user: Some("postgres".into()),
+        tool_cache_enabled: true,
+        trust_backend_read_effects: true,
+        principals: vec![
+            heliosdb_proxy::config::McpPrincipal {
+                id: "agent-a".into(),
+                token: "tok-a".into(),
+            },
+            heliosdb_proxy::config::McpPrincipal {
+                id: "agent-b".into(),
+                token: "tok-b".into(),
+            },
+        ],
+        ..Default::default()
+    };
     let mem = heliosdb_proxy::mcp_memory::McpMemory::new(&mcp_cfg);
     assert!(mem.create_sql().contains("CREATE TABLE"));
     assert!(heliosdb_proxy::mcp_memory::MemoryOp::from_tool("memory_put").is_some());
@@ -897,8 +930,10 @@ async fn capability_mcp_and_http_gateway_behavior() {
 
     #[cfg(feature = "query-cache")]
     let tool_cache = {
-        let mut pcfg = ProxyConfig::default();
-        pcfg.mcp = mcp_cfg.clone();
+        let pcfg = ProxyConfig {
+            mcp: mcp_cfg.clone(),
+            ..Default::default()
+        };
         let gens = Arc::new(heliosdb_proxy::cache::TableGenerations::new());
         let volatile = Arc::new(heliosdb_proxy::sql_text::VolatileScan::new(
             std::iter::empty::<&str>(),
@@ -985,11 +1020,13 @@ async fn capability_mcp_and_http_gateway_behavior() {
     let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_addr = http_listener.local_addr().unwrap();
     drop(http_listener);
-    let mut http_cfg = heliosdb_proxy::config::HttpGatewayConfig::default();
-    http_cfg.enabled = true;
-    http_cfg.listen_address = http_addr.to_string();
-    http_cfg.backend_port = pg_port;
-    http_cfg.tenant_header = "X-Helios-Tenant".into();
+    let http_cfg = heliosdb_proxy::config::HttpGatewayConfig {
+        enabled: true,
+        listen_address: http_addr.to_string(),
+        backend_port: pg_port,
+        tenant_header: "X-Helios-Tenant".into(),
+        ..Default::default()
+    };
     let http_pool = Arc::new(heliosdb_proxy::gateway_pool::BackendClientPool::new(2));
     let http_srv = heliosdb_proxy::http_gateway::HttpGateway::new(http_cfg, http_pool);
     let http_task = tokio::spawn(async move {
@@ -1043,8 +1080,10 @@ fn capability_fleet_sharding_and_ha_tr_behavior() {
         .is_err());
 
     // sharding runtime routes and tracks handover.
-    let mut sh_cfg = heliosdb_proxy::config::ShardingConfig::default();
-    sh_cfg.enabled = true;
+    let mut sh_cfg = heliosdb_proxy::config::ShardingConfig {
+        enabled: true,
+        ..Default::default()
+    };
     sh_cfg.shards.push(ShardGroupConfig {
         id: "s0".into(),
         primary: "127.0.0.1:5432".into(),

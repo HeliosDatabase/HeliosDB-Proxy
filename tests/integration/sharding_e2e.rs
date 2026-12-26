@@ -906,6 +906,7 @@ fn build_sharding_cfg(
         sharding: ShardingConfig {
             enabled: true,
             default_function: ShardFunction::HdbSlotV1,
+            hash_mode: Default::default(),
             keyless_write: KeylessWritePolicy::Refuse,
             two_phase_commit: true,
             two_phase_commit_mode: None,

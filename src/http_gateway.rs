@@ -2793,10 +2793,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut got_parse = false;
-            loop {
-                let Ok(tag) = sock.read_u8().await else {
-                    break;
-                };
+            while let Ok(tag) = sock.read_u8().await {
                 let len = sock.read_u32().await.unwrap() as usize;
                 let mut body = vec![0u8; len - 4];
                 sock.read_exact(&mut body).await.unwrap();
