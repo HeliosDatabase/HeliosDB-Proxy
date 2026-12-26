@@ -162,9 +162,9 @@ pub struct AdminState {
     /// `/metrics/prometheus` then include them.
     pub latency: RwLock<Option<Arc<crate::metrics_hist::ProxyLatency>>>,
     /// Per-reason standby offload refusal counters (Row 34).
-    pub offload_refusal_counters: RwLock<Option<Arc<crate::server::OffloadRefusalCounters>>>,
+    pub(crate) offload_refusal_counters: RwLock<Option<Arc<crate::server::OffloadRefusalCounters>>>,
     /// Per-reason Transaction Replay refusal detail counters (Row 34).
-    pub tr_refusal_counters: RwLock<Option<Arc<crate::server::TrRefusalCounters>>>,
+    pub(crate) tr_refusal_counters: RwLock<Option<Arc<crate::server::TrRefusalCounters>>>,
     /// The gateway idle pools (H-06), for their per-gateway counters on
     /// `/metrics`. Attached at startup.
     pub gateway_pools: RwLock<Option<Arc<crate::gateway_pool::GatewayPools>>>,
@@ -6302,7 +6302,7 @@ impl AdminState {
     }
 
     /// Attach per-reason standby offload and TR refusal counters (Row 34).
-    pub async fn with_refusal_counters(
+    pub(crate) async fn with_refusal_counters(
         &self,
         offload: Arc<crate::server::OffloadRefusalCounters>,
         tr: Arc<crate::server::TrRefusalCounters>,
