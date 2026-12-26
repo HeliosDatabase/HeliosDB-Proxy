@@ -906,7 +906,13 @@ async fn drain_until_ready_times_out_on_silent_backend() {
     let (mut a, _b) = tokio::io::duplex(64);
     let r =
         ProxyServer::drain_until_ready(&mut a, Duration::from_millis(50), usize::MAX, None).await;
-    assert!(matches!(r, Err(ProxyError::Network(_))));
+    assert!(matches!(
+        r,
+        Err(ProxyError::Classified {
+            class: crate::FailureClass::TimeoutOrWait,
+            ..
+        })
+    ));
 }
 
 #[tokio::test]
@@ -945,7 +951,16 @@ async fn tr_run_discard_and_restore_session_state() {
         usize::MAX,
     )
     .await;
-    assert!(matches!(r, Err(ProxyError::Protocol(_))), "{r:?}");
+    assert!(
+        matches!(
+            r,
+            Err(ProxyError::Classified {
+                class: crate::FailureClass::ReplayStatementRefused,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
     // Both Query frames reached the backend, in order.
     let seen = backend.await.unwrap();
     assert_eq!(
@@ -2308,7 +2323,16 @@ async fn tr_run_discard_verifies_the_observed_result() {
         Some((want, Observation::new(usize::MAX))),
     )
     .await;
-    assert!(matches!(r, Err(ProxyError::Protocol(_))), "{r:?}");
+    assert!(
+        matches!(
+            r,
+            Err(ProxyError::Classified {
+                class: crate::FailureClass::ReplayStatementRefused,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
 
     // No expectation recorded (e.g. the BEGIN): nothing is verified.
     let (mut a3, b3) = tokio::io::duplex(4096);

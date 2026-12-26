@@ -483,7 +483,7 @@ impl ProxyServer {
     ) -> bool {
         offloaded
             || (placed
-                && super::auth::login_was_answered(&err.to_string())
+                && Self::classify_proxy_error(err) == crate::FailureClass::LoginRefused
                 && !Self::is_write_target(state, config, target))
     }
 
@@ -506,11 +506,12 @@ impl ProxyServer {
             .metrics
             .read_mirror_failures
             .fetch_add(1, Ordering::Relaxed);
-        if !matches!(err, ProxyError::Auth(_)) {
+        let class = Self::classify_proxy_error(err);
+        if class != crate::FailureClass::LoginRefused {
             if matches!(err, ProxyError::PoolExhausted(_)) {
                 *session.read_node.lock() = None;
             }
-            Self::record_backend_failure(state, node, &err.to_string());
+            Self::record_backend_failure_class(state, node, class, &err.to_string());
             return;
         }
         session
@@ -691,9 +692,10 @@ impl ProxyServer {
                     .metrics
                     .read_mirror_failures
                     .fetch_add(1, Ordering::Relaxed);
-                if matches!(e, ProxyError::Network(_)) {
-                    Self::record_backend_failure(state, target, &e.to_string());
-                } else {
+                let class = Self::classify_proxy_error(&e);
+                if class.is_node_fault() {
+                    Self::record_backend_failure_class(state, target, class, &e.to_string());
+                } else if class != crate::FailureClass::TimeoutOrWait {
                     session
                         .reads_pinned
                         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -973,9 +975,13 @@ impl ProxyServer {
         )
         .await
         .map_err(|e| match e {
-            ProxyError::Protocol(m) => {
-                ProxyError::Connection(format!("the tenant's search_path was refused: {m}"))
-            }
+            ProxyError::Protocol(m)
+            | ProxyError::Classified {
+                class: crate::FailureClass::ReplayStatementRefused,
+                message: m,
+            } => ProxyError::session_config_refused(format!(
+                "the tenant's search_path was refused: {m}"
+            )),
             e => e,
         })?;
         bc.unnamed_destroyed();
@@ -1017,7 +1023,12 @@ impl ProxyServer {
             return;
         }
         let _ = (conns, session);
-        Self::record_backend_failure(state, target, &e.to_string());
+        Self::record_backend_failure_class(
+            state,
+            target,
+            Self::classify_proxy_error(e),
+            &e.to_string(),
+        );
     }
 
     /// A request failed before delivery on a stale unprobed lease
@@ -1065,7 +1076,7 @@ impl ProxyServer {
                 .write_all(&reply)
                 .await
                 .map(|()| (None, reply.len() as u64))
-                .map_err(|e| ProxyError::Network(format!("Client write error: {}", e))),
+                .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e))),
         )
     }
 

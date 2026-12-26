@@ -112,6 +112,159 @@ fn is_backend_fault_excludes_client_and_slow_query_errors() {
 }
 
 #[test]
+fn typed_failure_classes_classify_and_demote_accurately() {
+    use crate::FailureClass;
+
+    let cases: Vec<(ProxyError, FailureClass, bool, bool, bool)> = vec![
+        // (error, expected class, is_node_fault, is_client_error, proves_not_executed)
+        (
+            ProxyError::Connection("Backend closed mid-response".into()),
+            FailureClass::NodeFault,
+            true,
+            false,
+            true,
+        ),
+        (
+            ProxyError::Network("Backend read error: connection reset".into()),
+            FailureClass::NodeFault,
+            true,
+            false,
+            true,
+        ),
+        (
+            ProxyError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            )),
+            FailureClass::NodeFault,
+            true,
+            false,
+            true,
+        ),
+        (
+            ProxyError::client_error("unexpected peer drop"),
+            FailureClass::ClientError,
+            false,
+            true,
+            false,
+        ),
+        (
+            ProxyError::timeout_wait("slow query deadline"),
+            FailureClass::TimeoutOrWait,
+            false,
+            false,
+            false,
+        ),
+        (
+            ProxyError::Timeout("legacy timeout".into()),
+            FailureClass::TimeoutOrWait,
+            false,
+            false,
+            false,
+        ),
+        (
+            ProxyError::PoolExhausted(format!(
+                "node db:5432 at cap: {}",
+                crate::node_slots::REFUSAL_MARKER
+            )),
+            FailureClass::ProxyCapRefused,
+            false,
+            false,
+            false,
+        ),
+        (
+            ProxyError::Auth("28P01: wrong password".into()),
+            FailureClass::LoginRefused,
+            false,
+            false,
+            true,
+        ),
+        (
+            ProxyError::PoolExhausted(format!(
+                "backend {} (53300): sorry",
+                super::auth::FULL_SERVER_MARKER
+            )),
+            FailureClass::ServerFull,
+            false,
+            false,
+            false,
+        ),
+        (
+            ProxyError::replay_statement_refused("rejected statement"),
+            FailureClass::ReplayStatementRefused,
+            false,
+            false,
+            false,
+        ),
+        (
+            ProxyError::session_config_refused("search_path rejected"),
+            FailureClass::SessionConfigRefused,
+            false,
+            false,
+            false,
+        ),
+        // Even if an error message contains "Client" or "timeout" text, an
+        // explicit typed NodeFault must still demote immediately.
+        (
+            ProxyError::classified(FailureClass::NodeFault, "Client hint: backend EOF"),
+            FailureClass::NodeFault,
+            true,
+            false,
+            true,
+        ),
+    ];
+
+    let all_classes = [
+        FailureClass::NodeFault,
+        FailureClass::ClientError,
+        FailureClass::TimeoutOrWait,
+        FailureClass::ProxyCapRefused,
+        FailureClass::LoginRefused,
+        FailureClass::ServerFull,
+        FailureClass::ReplayStatementRefused,
+        FailureClass::SessionConfigRefused,
+    ];
+    for class in all_classes {
+        assert!(!class.label().is_empty());
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for (err, expected, node_fault, client_err, not_exec) in cases {
+        let actual = ProxyServer::classify_proxy_error(&err);
+        assert_eq!(actual, expected, "{err:?}");
+        assert_eq!(actual.is_node_fault(), node_fault, "{actual:?}");
+        assert_eq!(actual.is_client_error(), client_err, "{actual:?}");
+        assert_eq!(actual.proves_not_executed(), not_exec, "{actual:?}");
+        seen.insert(actual.label());
+
+        let mut cfg = test_config();
+        cfg.add_node("pg-typed:5432", "primary").unwrap();
+        let server = ProxyServer::new(cfg).unwrap();
+        let mut h = (*server.state.health.load_full()).clone();
+        h.get_mut("pg-typed:5432").unwrap().healthy = true;
+        server.state.health.store(Arc::new(h));
+        ProxyServer::publish_routing(&server.state);
+
+        ProxyServer::note_backend_failure_class(
+            &server.state,
+            "pg-typed:5432",
+            actual,
+            &err.to_string(),
+        );
+        let healthy_after = server.state.health.load()["pg-typed:5432"].healthy;
+        assert_eq!(
+            healthy_after, !node_fault,
+            "class {actual:?} healthy_after={healthy_after}"
+        );
+    }
+    assert_eq!(
+        seen.len(),
+        all_classes.len(),
+        "table must cover every FailureClass variant"
+    );
+}
+
+#[test]
 fn test_hba_addr_matches() {
     use std::net::IpAddr;
     let v4 = |s: &str| s.parse::<IpAddr>().unwrap();
