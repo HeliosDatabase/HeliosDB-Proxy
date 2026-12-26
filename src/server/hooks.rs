@@ -291,50 +291,6 @@ impl ProxyServer {
         }
     }
 
-    /// The `name=value` settings of a startup `options` string, as
-    /// PostgreSQL reads it: words separated by unescaped whitespace (a
-    /// backslash escapes the next character), each `-c name=value`,
-    /// `-cname=value` or `--name=value`.
-    #[cfg(feature = "wasm-plugins")]
-    pub(super) fn options_settings(options: &str) -> Vec<(String, String)> {
-        let mut words = Vec::new();
-        let mut word = String::new();
-        let mut chars = options.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        word.push(next);
-                    }
-                }
-                c if c.is_whitespace() => {
-                    if !word.is_empty() {
-                        words.push(std::mem::take(&mut word));
-                    }
-                }
-                c => word.push(c),
-            }
-        }
-        if !word.is_empty() {
-            words.push(word);
-        }
-        let mut settings = Vec::new();
-        let mut iter = words.into_iter();
-        while let Some(w) = iter.next() {
-            let setting = if w == "-c" {
-                iter.next()
-            } else if let Some(rest) = w.strip_prefix("--") {
-                Some(rest.to_string())
-            } else {
-                w.strip_prefix("-c").map(str::to_string)
-            };
-            if let Some((name, value)) = setting.as_deref().and_then(|s| s.split_once('=')) {
-                settings.push((name.to_string(), value.to_string()));
-            }
-        }
-        settings
-    }
-
     /// Run the Authenticate plugin hook at startup. Called from
     /// `connect_and_authenticate` before any backend connection.
     ///

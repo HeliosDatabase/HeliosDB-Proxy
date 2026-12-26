@@ -26,6 +26,7 @@ mod read_offload;
 mod scripted_pg;
 mod sharded_tx;
 mod stage6_wire;
+mod startup_options;
 mod startup_terminal;
 mod startup_wait;
 mod stmt_facts;

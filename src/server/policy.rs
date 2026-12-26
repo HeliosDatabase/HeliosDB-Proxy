@@ -153,42 +153,10 @@ impl ProxyServer {
     #[cfg(feature = "rate-limiting")]
     pub(super) fn startup_setting(vars: &HashMap<String, String>, name: &str) -> Option<String> {
         let mut found = vars.get(name).cloned();
-        let Some(options) = vars.get("options") else {
-            return found;
-        };
-        let mut words = Vec::new();
-        let mut word = String::new();
-        let mut chars = options.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        word.push(next);
-                    }
-                }
-                c if c.is_whitespace() => {
-                    if !word.is_empty() {
-                        words.push(std::mem::take(&mut word));
-                    }
-                }
-                c => word.push(c),
-            }
-        }
-        if !word.is_empty() {
-            words.push(word);
-        }
-        let mut iter = words.into_iter();
-        while let Some(w) = iter.next() {
-            let setting = if w == "-c" {
-                iter.next()
-            } else if let Some(rest) = w.strip_prefix("--") {
-                Some(rest.to_string())
-            } else {
-                w.strip_prefix("-c").map(str::to_string)
-            };
-            if let Some((key, value)) = setting.as_deref().and_then(|s| s.split_once('=')) {
+        if let Some(options) = vars.get("options") {
+            for (key, value) in Self::options_settings(options) {
                 if key == name {
-                    found = Some(value.to_string());
+                    found = Some(value);
                 }
             }
         }

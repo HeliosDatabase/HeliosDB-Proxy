@@ -1870,7 +1870,7 @@ impl ProxyServer {
                 // than inside `handle_startup`. `buffer` carries any bytes read
                 // past it into the query loop.
                 let mut buffer = BytesMut::with_capacity(8192);
-                let first = match pre {
+                let mut first = match pre {
                     Some(msg) => Ok(Some(msg)),
                     None => match tokio::time::timeout_at(
                         handshake_deadline,
@@ -1887,6 +1887,9 @@ impl ProxyServer {
                         }
                     },
                 };
+                if let Ok(Some(msg)) = first.as_mut() {
+                    Self::lift_startup_packet(msg, &config);
+                }
                 match first {
                     // Client closed before sending a complete startup message.
                     Ok(None) => Ok(()),
