@@ -8343,7 +8343,7 @@ async fn recovered_journal_history_is_charged_to_its_tenant() {
     ProxyServer::journal_apply(&server.state, ops, &source, uuid::Uuid::nil(), &mut None);
     let charged = used(&server);
     assert!(charged > 0);
-    server.state.transaction_journal.flush_sink();
+    server.state.transaction_journal.release_sink();
     drop(server);
 
     let server = ProxyServer::new(config).unwrap();
