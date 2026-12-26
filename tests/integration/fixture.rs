@@ -202,6 +202,28 @@ async fn wait_for_tcp(addr: &str, timeout: Duration) -> bool {
     .is_ok()
 }
 
+/// Apply optional `HELIOS_TEST_RUNTIME_MODE` (`thread_per_core` | `work_stealing`)
+/// and `HELIOS_TEST_RUNTIME_WORKERS` (`usize`) overrides so integration tests
+/// can exercise both runtime schedulers without duplicating test binaries.
+fn apply_runtime_env_overrides(config: &mut ProxyConfig) {
+    if let Ok(mode) = std::env::var("HELIOS_TEST_RUNTIME_MODE") {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "thread_per_core" | "thread-per-core" => {
+                config.runtime.mode = heliosdb_proxy::config::RuntimeMode::ThreadPerCore;
+            }
+            "work_stealing" | "work-stealing" => {
+                config.runtime.mode = heliosdb_proxy::config::RuntimeMode::WorkStealing;
+            }
+            _ => {}
+        }
+    }
+    if let Ok(raw) = std::env::var("HELIOS_TEST_RUNTIME_WORKERS") {
+        if let Ok(workers) = raw.trim().parse::<usize>() {
+            config.runtime.workers = workers;
+        }
+    }
+}
+
 /// Spawn a proxy and wait for it to become ready.
 ///
 /// Returns `None` if `HELIOS_TEST_PG_HOST` is not set.
@@ -242,6 +264,7 @@ pub async fn start_proxy_with(customize: impl FnOnce(&mut ProxyConfig)) -> Optio
         ..Default::default()
     };
     let mut config = config;
+    apply_runtime_env_overrides(&mut config);
     customize(&mut config);
 
     let server = match ProxyServer::new(config) {
@@ -305,7 +328,7 @@ pub async fn start_proxy_ha() -> Option<HaFixture> {
     standby_node.enabled = true;
     standby_node.name = Some("test-standby".to_string());
 
-    let config = ProxyConfig {
+    let mut config = ProxyConfig {
         listen_address: format!("127.0.0.1:{}", proxy_port),
         admin_address: format!("127.0.0.1:{}", admin_port),
         tr_enabled: false,
@@ -317,6 +340,7 @@ pub async fn start_proxy_ha() -> Option<HaFixture> {
         },
         ..Default::default()
     };
+    apply_runtime_env_overrides(&mut config);
 
     let server = match ProxyServer::new(config) {
         Ok(s) => s,
