@@ -873,6 +873,7 @@ exits 0. The old primary is never demoted: use `fence_command` to stop or isolat
 | `fence_command` | `[]` | argv run before promotion; non-zero exit aborts. |
 | `fence_timeout_secs` | `30` | Bound on `fence_command`. |
 | `prefer_sync_standby` | `true` | Rank standbys marked `synchronous = true` in `[[nodes]]` before the others, then by `priority`, then by replay LSN. |
+| `state_path` | none | Path to the durable promotion vote state JSON file. When omitted, defaults to `HELIOS_AUTO_PROMOTE_STATE_PATH` or a per-cluster path under `$XDG_STATE_HOME/heliosdb-proxy`. |
 
 Probes and `pg_promote` use `[topology] user/password/database`. Status:
 `GET /api/promotion`. Nano has no fenced promote of its own; use `method = "command"`

@@ -3528,6 +3528,12 @@ pub struct AutoPromoteConfig {
     /// ranking promotion candidates. Default `true`.
     #[serde(default = "default_true")]
     pub prefer_sync_standby: bool,
+    /// Optional explicit path for the durable promotion vote state JSON file.
+    /// When `None`, defaults to `auto_promote::default_vote_state_path(..)`
+    /// (which honours `HELIOS_AUTO_PROMOTE_STATE_PATH` or derives a
+    /// deterministic per-cluster path under `$XDG_STATE_HOME/heliosdb-proxy`).
+    #[serde(default)]
+    pub state_path: Option<std::path::PathBuf>,
 }
 
 fn default_auto_promote_down_after_secs() -> u64 {
@@ -3569,6 +3575,7 @@ impl Default for AutoPromoteConfig {
             fence_command: Vec::new(),
             fence_timeout_secs: default_auto_promote_fence_timeout_secs(),
             prefer_sync_standby: true,
+            state_path: None,
         }
     }
 }
@@ -3626,6 +3633,13 @@ impl AutoPromoteConfig {
         }
         if !self.fence_command.is_empty() && self.fence_command[0].trim().is_empty() {
             return bad("fence_command[0] must not be empty");
+        }
+        if self
+            .state_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            return bad("state_path must not be empty");
         }
         Ok(())
     }
@@ -8823,6 +8837,7 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "auth.cert",
     "auth.cert.identity",
     "auto_promote.promote_url",
+    "auto_promote.state_path",
     "plugins.trust_root",
     "branch.admin_password",
     "nodes.host",
@@ -16687,6 +16702,9 @@ exclude = true
             .push("http://127.0.0.1:8080".into());
         full.auth.auth_file = Some("users.txt".into());
         full.auto_promote.promote_url = Some("http://localhost:8008/promote".into());
+        full.auto_promote.state_path = Some(std::path::PathBuf::from(
+            "/var/lib/heliosdb-proxy/promote-votes.json",
+        ));
         full.plugins.trust_root = Some("/etc/helios/keys".into());
         full.branch.admin_password = Some("bp".into());
         let mut node = NodeConfig::new("db", 5432);
@@ -16877,6 +16895,46 @@ exclude = true
         assert!(
             missing.is_empty(),
             "populated ProxyConfig fields missing from known_config_keys(): {missing:?}"
+        );
+    }
+
+    #[test]
+    fn auto_promote_state_path_parses_with_zero_ignored_keys_and_validates() {
+        assert!(AutoPromoteConfig::default().state_path.is_none());
+
+        let toml_str = r#"
+            [topology]
+            provider = "postgres"
+            [[nodes]]
+            host = "127.0.0.1"
+            port = 5432
+            role = "primary"
+            [[nodes]]
+            host = "127.0.0.1"
+            port = 5433
+            role = "standby"
+            [auto_promote]
+            enabled = true
+            state_path = "/var/lib/heliosdb-proxy/custom-votes.json"
+        "#;
+        let (cfg, ignored) = deserialize_reporting_ignored_paths(toml_str).unwrap();
+        assert!(
+            ignored.is_empty(),
+            "unexpected ignored keys for auto_promote.state_path: {ignored:?}"
+        );
+        assert_eq!(
+            cfg.auto_promote.state_path,
+            Some(std::path::PathBuf::from(
+                "/var/lib/heliosdb-proxy/custom-votes.json"
+            ))
+        );
+        cfg.auto_promote.validate(&cfg).unwrap();
+
+        let mut bad = cfg.clone();
+        bad.auto_promote.state_path = Some(std::path::PathBuf::new());
+        assert!(
+            bad.auto_promote.validate(&bad).is_err(),
+            "empty auto_promote.state_path must be rejected when enabled"
         );
     }
 
