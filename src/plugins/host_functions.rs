@@ -65,6 +65,19 @@ impl HostFunctionRegistry {
         self.register("kv", "set", HostFunction::KvSet);
         self.register("kv", "delete", HostFunction::KvDelete);
         self.register("kv", "list", HostFunction::KvList);
+
+        // ABI 1.1 runtime imports (`env` namespace)
+        self.register("env", "abi_version", HostFunction::AbiVersion);
+        self.register("env", "monotonic_nanos", HostFunction::MonotonicNanos);
+        self.register("env", "counter_get", HostFunction::CounterGet);
+        self.register("env", "counter_add", HostFunction::CounterAdd);
+        self.register("env", "counter_try_add", HostFunction::CounterTryAdd);
+        self.register(
+            "env",
+            "counter_window_try_add",
+            HostFunction::CounterWindowTryAdd,
+        );
+        self.register("env", "counter_reset", HostFunction::CounterReset);
     }
 
     /// Register a host function
@@ -178,6 +191,15 @@ pub enum HostFunction {
     KvDelete,
     KvList,
 
+    // ABI 1.1 clock and atomic counters
+    AbiVersion,
+    MonotonicNanos,
+    CounterGet,
+    CounterAdd,
+    CounterTryAdd,
+    CounterWindowTryAdd,
+    CounterReset,
+
     // Custom function
     Custom(String),
 }
@@ -192,6 +214,13 @@ impl HostFunction {
             HostFunction::Log => None,
             HostFunction::GetTime => None,
             HostFunction::GetConfig => None,
+            HostFunction::AbiVersion => None,
+            HostFunction::MonotonicNanos => None,
+            HostFunction::CounterGet
+            | HostFunction::CounterAdd
+            | HostFunction::CounterTryAdd
+            | HostFunction::CounterWindowTryAdd
+            | HostFunction::CounterReset => None,
 
             // Metrics permission
             HostFunction::MetricInc | HostFunction::MetricGauge => Some(Permission::Metrics),
@@ -267,6 +296,20 @@ impl HostFunction {
             }
             HostFunction::KvDelete => "kv_delete(key_ptr: i32, key_len: i32)",
             HostFunction::KvList => "kv_list(prefix_ptr: i32, prefix_len: i32) -> i32",
+
+            HostFunction::AbiVersion => "abi_version() -> i32",
+            HostFunction::MonotonicNanos => "monotonic_nanos() -> i64",
+            HostFunction::CounterGet => "counter_get(key_ptr: i32, key_len: i32, out_ptr: i32) -> i32",
+            HostFunction::CounterAdd => {
+                "counter_add(key_ptr: i32, key_len: i32, delta: i64, out_ptr: i32) -> i32"
+            }
+            HostFunction::CounterTryAdd => {
+                "counter_try_add(key_ptr: i32, key_len: i32, delta: i64, limit: i64, out_ptr: i32) -> i32"
+            }
+            HostFunction::CounterWindowTryAdd => {
+                "counter_window_try_add(key_ptr: i32, key_len: i32, delta: i64, limit: i64, window_ns: i64, out_ptr: i32) -> i32"
+            }
+            HostFunction::CounterReset => "counter_reset(key_ptr: i32, key_len: i32) -> i32",
 
             HostFunction::Custom(_) => "custom(...)",
         }

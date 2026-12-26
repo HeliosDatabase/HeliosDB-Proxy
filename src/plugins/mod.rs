@@ -54,7 +54,9 @@ pub use loader::{
     PluginLoadError, PluginLoader, PluginManifest, SignatureVerifier, VerifiedPlugin,
 };
 pub use metrics::{HookLatency, PluginMetrics, PluginStats};
-pub use runtime::{LoadedPlugin, PluginError, PluginState, WasmPluginRuntime};
+pub use runtime::{
+    AbiVersion, LoadedPlugin, PluginError, PluginState, WasmPluginRuntime, HOST_ABI_VERSION,
+};
 pub use sandbox::{Permission, PluginSandbox, ResourceLimits, SecurityPolicy};
 
 use arc_swap::ArcSwap;
@@ -1051,6 +1053,11 @@ impl PluginManager {
     /// same store plugins see through their `kv_get`/`kv_set` imports.
     pub fn kv(&self) -> &host_imports::KvBackend {
         self.runtime.kv()
+    }
+
+    /// Borrow the shared per-plugin atomic counter backend (ABI 1.1).
+    pub fn counters(&self) -> &host_imports::CounterBackend {
+        self.runtime.counters()
     }
 
     /// A loaded plugin by name.
