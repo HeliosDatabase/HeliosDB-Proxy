@@ -1829,7 +1829,7 @@ pub fn apply_ops_with_tenant_budget(
                 }
                 let is_unknown = tag == "UNKNOWN";
                 let unknown_detail = incomplete.clone();
-                if record_commit(journal, tx, &tag, budget) {
+                if record_commit(journal, tx, &tag, budget) && !is_unknown {
                     applied.committed += 1;
                 }
                 if is_unknown {
@@ -3463,7 +3463,8 @@ mod tests {
         ));
         let mut local = None;
         let applied = apply_ops(&journal, close_ops, sid, node, &src, &mut local);
-        assert_eq!(applied.committed, 1);
+        // UNKNOWN outcome markers are recorded as gaps, not proven commits.
+        assert_eq!(applied.committed, 0);
         let committed = journal.committed_after(0).await;
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].commit_tag.as_deref(), Some("UNKNOWN"));
