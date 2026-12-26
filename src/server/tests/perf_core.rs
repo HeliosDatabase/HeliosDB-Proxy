@@ -543,12 +543,7 @@ mod row13_mock {
         // Wait for the transaction-pool release (`DISCARD ALL`) after the
         // initial Parse cycle before clearing counters.
         super::scripted_pg::until("initial DISCARD ALL release", || {
-            mock.ctl
-                .seen_tags
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|&t| t == b'Q')
+            mock.ctl.seen_tags.lock().unwrap().contains(&b'Q')
         })
         .await;
 
@@ -594,7 +589,7 @@ mod row13_mock {
         );
         let tags = mock.ctl.seen_tags.lock().unwrap().clone();
         assert!(
-            tags.starts_with(&[b'P', b'B', b'E', b'S']),
+            tags.starts_with(b"PBES"),
             "expected pipelined [P, B, E, S] without intervening Flush, got {tags:?}"
         );
     }

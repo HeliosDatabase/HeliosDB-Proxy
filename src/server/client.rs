@@ -2701,7 +2701,7 @@ impl ProxyServer {
         let mut current_node: Option<String> = match startup_result {
             Ok(super::auth::StartupOutcome::Connected(stream_conn, node_addr)) => {
                 let slot = session.startup_slot.lock().take();
-                let mut bc = BackendConn::with_slot(stream_conn, slot);
+                let mut bc = BackendConn::with_slot(*stream_conn, slot);
                 // The BackendKeyData relayed to the client at startup is
                 // this socket's.
                 bc.backend_key = session.cancel_key.get().cloned();

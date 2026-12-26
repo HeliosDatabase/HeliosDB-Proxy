@@ -67,7 +67,7 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> BackendIo f
 /// Result of the PostgreSQL startup handshake ([`ProxyServer::handle_startup`]).
 pub(super) enum StartupOutcome {
     /// Connected and authenticated to a backend node.
-    Connected(crate::backend::Stream, String),
+    Connected(Box<crate::backend::Stream>, String),
     /// Row 18 Step 2: proxy-terminated login completed without dialing a
     /// backend socket; the first statement checks out or dials on demand.
     #[cfg(feature = "pool-modes")]
@@ -1262,7 +1262,7 @@ impl ProxyServer {
         )
         .await?;
 
-        Ok(StartupOutcome::Connected(backend, node_addr))
+        Ok(StartupOutcome::Connected(Box::new(backend), node_addr))
     }
 
     async fn finalize_session_startup_vars(
