@@ -6049,8 +6049,16 @@ impl ProxyServer {
                     // ---- COPY sub-protocol (client -> backend) ----
                     MessageType::CopyData | MessageType::CopyDone | MessageType::CopyFail => {
                         if state.sharding.is_some() && Self::has_pending_sharded_copy(session) {
-                            Self::handle_sharded_copy_msg(stream, &msg, session, state, config)
-                                .await?;
+                            Self::handle_sharded_copy_msg_in_tx(
+                                stream,
+                                conns,
+                                current_node.as_deref(),
+                                &msg,
+                                session,
+                                state,
+                                config,
+                            )
+                            .await?;
                             continue;
                         }
                         let is_copy_end =

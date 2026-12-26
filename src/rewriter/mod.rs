@@ -581,10 +581,16 @@ mod tests {
                 .transform(Transformation::AddLimit(10)),
         );
         rewriter.set_rule_enabled("disabled", false);
-        assert!(!rewriter.rewrite("SELECT * FROM users").unwrap().was_rewritten());
+        assert!(!rewriter
+            .rewrite("SELECT * FROM users")
+            .unwrap()
+            .was_rewritten());
 
         assert!(contains_ascii_ci("select  * from t limit 5", b"SELECT  *"));
-        assert!(contains_ascii_ci("select * from t order by id", b"ORDER BY"));
+        assert!(contains_ascii_ci(
+            "select * from t order by id",
+            b"ORDER BY"
+        ));
         assert!(contains_ascii_ci("select * from t limit 5", b"LIMIT"));
         assert!(!contains_ascii_ci("select * from t", b"LIMIT"));
     }

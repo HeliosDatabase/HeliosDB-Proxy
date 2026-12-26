@@ -2056,7 +2056,10 @@ mod tests {
             q.normalized = q.query.clone();
             match pm.execute_pre_query(&q) {
                 PreQueryResult::Block(reason) => {
-                    assert!(reason.contains("guard-small-buf"), "pad={pad} reason={reason}");
+                    assert!(
+                        reason.contains("guard-small-buf"),
+                        "pad={pad} reason={reason}"
+                    );
                 }
                 other => panic!("expected fail-closed Block for pad={pad}, got {other:?}"),
             }
@@ -2094,7 +2097,13 @@ mod tests {
     #[test]
     fn oversized_input_exceeding_memory_limit_fails_closed() {
         let dir = crate::test_tmp::tempdir();
-        write_wasm(dir.path(), "guard", "guard", &["pre_query"], r#"{"kind":"continue"}"#);
+        write_wasm(
+            dir.path(),
+            "guard",
+            "guard",
+            &["pre_query"],
+            r#"{"kind":"continue"}"#,
+        );
         let pm = manager(dir.path(), |c| {
             c.memory_limit = 64 * 1024;
         });

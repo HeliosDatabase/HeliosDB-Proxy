@@ -55,6 +55,7 @@ pub use metrics::{
 };
 
 mod tr;
+pub(crate) use tr::TrRefusalCounters;
 #[cfg(test)]
 use tr::{AckedStmt, CycleScan, ReplayFailure, TrAction};
 use tr::{
@@ -96,6 +97,7 @@ mod cancel;
 mod identity_auth;
 
 mod backend_conn;
+pub(crate) use backend_conn::OffloadRefusalCounters;
 use backend_conn::{ForwardCtx, OffloadRefusals, OpenCycle, ReadRoute, ReadRouting};
 
 mod ext_set;
@@ -1171,6 +1173,7 @@ impl ProxyServer {
                 ProxyError::Config(format!("journal.dir {}: writer: {}", dir.display(), e))
             })?;
             journal = journal.with_sink(sink);
+            journal.record_gaps(recovered.gaps);
             journal.set_next_commit_seq(recovered.commit_seq_high + 1);
             journal_recovered = recovered.transactions;
         }
@@ -1896,6 +1899,7 @@ impl ProxyServer {
             sharding: if config.sharding.enabled {
                 Some(Arc::new(
                     crate::sharding::ShardRuntime::new(config.sharding.clone())
+                        .map(|rt| rt.with_hash_mode(config.sharding.hash_mode))
                         .map_err(ProxyError::Config)?,
                 ))
             } else {
@@ -2020,7 +2024,7 @@ impl ProxyServer {
         let budget = Self::drain_timeout(state.live_config.load().shutdown_drain_timeout_secs);
         let flushed = tokio::time::timeout(
             budget,
-            tokio::task::spawn_blocking(move || journal.flush_sink()),
+            tokio::task::spawn_blocking(move || journal.release_sink()),
         )
         .await;
         if !matches!(flushed, Ok(Ok(()))) {
@@ -3749,6 +3753,12 @@ impl ProxyServer {
 
             // P-03: latency histograms and the query cache's counters.
             admin_state.with_latency(state.latency.clone()).await;
+            admin_state
+                .with_refusal_counters(
+                    state.offload_refusals.counters.clone(),
+                    state.tr_refusal_counters.clone(),
+                )
+                .await;
             admin_state
                 .with_session_policy(state.metrics.policy.clone())
                 .await;

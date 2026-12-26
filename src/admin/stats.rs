@@ -162,7 +162,16 @@ pub(super) async fn build(state: &Arc<AdminState>) -> ProxyStats {
         nodes: Section::on(nodes(state, &config, &metrics, max_items).await),
         pools: pools(state, &config).await,
         sessions: Section::on(sessions(state, &metrics).await),
-        traffic: Section::on(Traffic::from(&metrics)),
+        traffic: Section::on({
+            let mut t = Traffic::from(&metrics);
+            t.read_mirror_refusals = state
+                .offload_refusal_counters
+                .read()
+                .await
+                .as_ref()
+                .map(|c| c.snapshot());
+            t
+        }),
         cache: cache(state, &metrics).await,
         tenants: tenants(state, &config, max_items).await,
         rate_limit: rate_limit(state, &config, &metrics).await,
@@ -497,6 +506,9 @@ struct Traffic {
     bytes_sent_total: u64,
     reads_offloaded_total: u64,
     read_mirror_failures_total: u64,
+    /// Standby offload refusals by reason (Row 34); `None` when not attached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_mirror_refusals: Option<BTreeMap<&'static str, u64>>,
 }
 
 impl From<&ServerMetricsSnapshot> for Traffic {
@@ -507,6 +519,7 @@ impl From<&ServerMetricsSnapshot> for Traffic {
             bytes_sent_total: m.bytes_sent,
             reads_offloaded_total: m.reads_offloaded,
             read_mirror_failures_total: m.read_mirror_failures,
+            read_mirror_refusals: None,
         }
     }
 }
@@ -937,6 +950,9 @@ struct TransactionReplay {
     session_set_untracked_total: u64,
     /// By reason; `None` when the latency histograms are not attached.
     refusals_total: Option<BTreeMap<&'static str, u64>>,
+    /// Detailed TR refusal reasons (Row 34); `None` when not attached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refusal_details: Option<BTreeMap<&'static str, u64>>,
     journal: Journal,
 }
 
@@ -961,6 +977,12 @@ async fn transaction_replay(
             .map(|r| (r.label(), l.refusals(*r)))
             .collect()
     });
+    let refusal_details = state
+        .tr_refusal_counters
+        .read()
+        .await
+        .as_ref()
+        .map(|c| c.snapshot());
     let tr = &m.tr;
     Section::on(TransactionReplay {
         mode: config.effective_tr_mode(),
@@ -973,6 +995,7 @@ async fn transaction_replay(
         session_set_cap_exceeded_total: tr.session_set_cap_exceeded,
         session_set_untracked_total: tr.session_set_untracked,
         refusals_total,
+        refusal_details,
         journal: Journal {
             committed_total: m.journal_committed,
             rolled_back_total: m.journal_rolled_back,

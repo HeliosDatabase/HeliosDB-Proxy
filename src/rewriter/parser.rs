@@ -14,11 +14,14 @@ fn find_ascii_ci(haystack: &str, needle_upper: &[u8]) -> Option<usize> {
     if needle_upper.is_empty() {
         return Some(0);
     }
-    haystack.as_bytes().windows(needle_upper.len()).position(|w| {
-        w.iter()
-            .zip(needle_upper)
-            .all(|(a, b)| a.to_ascii_uppercase() == *b)
-    })
+    haystack
+        .as_bytes()
+        .windows(needle_upper.len())
+        .position(|w| {
+            w.iter()
+                .zip(needle_upper)
+                .all(|(a, b)| a.to_ascii_uppercase() == *b)
+        })
 }
 
 /// SQL parser
