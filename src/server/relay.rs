@@ -1002,6 +1002,7 @@ impl ProxyServer {
 
         // Analytics: capture the forwarded SQL + start the latency timer only
         // when the analytics engine is actually active.
+        let tenant_started = Self::tenant_latency_start(state);
         #[cfg(feature = "query-analytics")]
         let (analytics_sql, started) = if state.analytics.is_some() {
             // None for text that is not UTF-8.
@@ -1499,7 +1500,9 @@ impl ProxyServer {
                     facts.is_cacheable_read(&state.volatile_scan),
                 )
                 .await
-                {
+                .and_then(|mut ctx| {
+                    Self::apply_tenant_cache_tier(session, state, &mut ctx).then_some(ctx)
+                }) {
                     Some(ctx) => {
                         // [routing_hints] strip_hints, a rewrite or the tenant
                         // transform may have removed the client's cache hints
@@ -2003,6 +2006,7 @@ impl ProxyServer {
                 // TR-07: the capture relay has no journal handle; reconcile
                 // the transaction state from the status it recorded.
                 Self::journal_observe_status(session, state).await;
+                Self::tenant_latency_record(state, session, tenant_started);
                 #[cfg(feature = "query-analytics")]
                 if let (Some(sql), Some(started)) = (analytics_sql.as_deref(), started) {
                     Self::record_analytics(
@@ -2019,6 +2023,7 @@ impl ProxyServer {
                 Ok((Some(target), sent))
             }
             SimpleRelayOutcome::StreamOk(sent) => {
+                Self::tenant_latency_record(state, session, tenant_started);
                 #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
                 let note = if notes {
                     Self::response_note_take(session)
@@ -2067,6 +2072,7 @@ impl ProxyServer {
                 Ok((Some(target), sent))
             }
             SimpleRelayOutcome::StreamErr(e) => {
+                Self::tenant_latency_record(state, session, tenant_started);
                 #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
                 let note = if notes {
                     Self::response_note_take(session)
@@ -2334,6 +2340,7 @@ impl ProxyServer {
         // Analytics: the routable SQL (first Parse, or bound prepared/unnamed
         // statement on Parse-less cycles) + latency timer, strictly gated so
         // disabled analytics pays zero hot-path work.
+        let tenant_started = Self::tenant_latency_start(state);
         #[cfg(feature = "query-analytics")]
         let (analytics_sql, started) = if state.analytics.is_some() {
             let resolved_sql = route_sql.or_else(|| {
@@ -3373,6 +3380,9 @@ impl ProxyServer {
                 }
                 #[cfg(all(feature = "query-analytics", not(feature = "circuit-breaker")))]
                 let _ = &note;
+                if wait_ready {
+                    Self::tenant_latency_record(state, session, tenant_started);
+                }
                 #[cfg(feature = "query-analytics")]
                 if wait_ready {
                     if let (Some(sql), Some(started)) = (analytics_sql.as_deref(), started) {
@@ -3456,6 +3466,7 @@ impl ProxyServer {
                 Ok((Some(target), sent + injected))
             }
             Err(mut e) => {
+                Self::tenant_latency_record(state, session, tenant_started);
                 #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
                 let note = if notes {
                     Self::response_note_take(session)

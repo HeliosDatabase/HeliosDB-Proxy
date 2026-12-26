@@ -910,6 +910,8 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         latency_gate: Default::default(),
         node_overrides: Arc::new(crate::node_overrides::NodeOverrides::new()),
         tenant_slots: Arc::new(crate::tenant_slots::TenantSlots::default()),
+        tenant_controls: Arc::new(crate::tenant_controls::TenantRuntimeControls::default()),
+        tenant_latency: None,
         latency: Arc::new(crate::metrics_hist::ProxyLatency::new(
             &crate::metrics_hist::default_latency_buckets_ms(),
         )),

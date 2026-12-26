@@ -955,6 +955,67 @@ impl ProxyServer {
         !volatile.refuses(t)
     }
 
+    /// Start a per-tenant statement latency timer when `[multi_tenancy]
+    /// latency_histogram = true`; `None` (zero `Instant::now()` overhead) when
+    /// disabled (`SUP-115`).
+    #[inline]
+    pub(super) fn tenant_latency_start(state: &ServerState) -> Option<std::time::Instant> {
+        state
+            .tenant_latency
+            .as_ref()
+            .map(|_| std::time::Instant::now())
+    }
+
+    /// Record elapsed statement latency against the session's tenant histogram
+    /// (`SUP-115`). No-op when `started` is `None`.
+    #[inline]
+    pub(super) fn tenant_latency_record(
+        state: &ServerState,
+        session: &ClientSession,
+        started: Option<std::time::Instant>,
+    ) {
+        let (Some(hist), Some(started)) = (state.tenant_latency.as_ref(), started) else {
+            return;
+        };
+        let tenant = session
+            .tenant
+            .get()
+            .map(|plan| plan.id())
+            .unwrap_or(crate::metrics_hist::UNKNOWN_TENANT_LABEL);
+        hist.record(tenant, started.elapsed());
+    }
+
+    /// Resolve the session's live per-tenant result-cache tier (`SUP-113`).
+    #[inline]
+    #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+    pub(super) fn tenant_cache_tier(
+        session: &ClientSession,
+        state: &ServerState,
+    ) -> crate::config::TenantCacheTier {
+        let tenant = session.tenant.get().map(|plan| plan.id());
+        state.tenant_controls.effective_tier(tenant)
+    }
+
+    /// Apply the session's live per-tenant cache tier onto a query-cache
+    /// context (`SUP-113`). Returns `false` if caching is disabled for this
+    /// tenant; clears `connection_id` under `SharedOnly` so connection-local L1
+    /// is bypassed.
+    #[cfg(feature = "query-cache")]
+    pub(super) fn apply_tenant_cache_tier(
+        session: &ClientSession,
+        state: &ServerState,
+        ctx: &mut crate::cache::CacheContext,
+    ) -> bool {
+        match Self::tenant_cache_tier(session, state) {
+            crate::config::TenantCacheTier::Disabled => false,
+            crate::config::TenantCacheTier::SharedOnly => {
+                ctx.connection_id = None;
+                true
+            }
+            crate::config::TenantCacheTier::All | crate::config::TenantCacheTier::L1Only => true,
+        }
+    }
+
     /// Whether a result cache would look up a cacheable read of `session`
     /// outside an explicit transaction: the query cache runs, or the edge
     /// cache is on and the session is still eligible for it. The relay's
@@ -966,6 +1027,10 @@ impl ProxyServer {
         state: &ServerState,
         config: &ProxyConfig,
     ) -> bool {
+        let tier = Self::tenant_cache_tier(session, state);
+        if tier == crate::config::TenantCacheTier::Disabled {
+            return false;
+        }
         #[cfg(feature = "query-cache")]
         let query_cache = state.query_cache.is_some();
         #[cfg(not(feature = "query-cache"))]
@@ -974,7 +1039,8 @@ impl ProxyServer {
             false
         };
         #[cfg(feature = "edge-proxy")]
-        let edge = config.edge.enabled
+        let edge = tier != crate::config::TenantCacheTier::L1Only
+            && config.edge.enabled
             && !session
                 .edge_ineligible
                 .load(std::sync::atomic::Ordering::Relaxed);
@@ -997,6 +1063,10 @@ impl ProxyServer {
         state: &ServerState,
         config: &ProxyConfig,
     ) -> bool {
+        let tier = Self::tenant_cache_tier(session, state);
+        if tier == crate::config::TenantCacheTier::Disabled {
+            return false;
+        }
         #[cfg(feature = "query-cache")]
         let query_cache = state.query_cache.is_some()
             && !session
@@ -1008,7 +1078,8 @@ impl ProxyServer {
             false
         };
         #[cfg(feature = "edge-proxy")]
-        let edge = config.edge.enabled
+        let edge = tier != crate::config::TenantCacheTier::L1Only
+            && config.edge.enabled
             && !session
                 .edge_ineligible
                 .load(std::sync::atomic::Ordering::Relaxed);

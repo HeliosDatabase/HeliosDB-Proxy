@@ -7,8 +7,9 @@
 
 use super::{AdminState, ConfigSnapshot};
 use crate::config::{
-    ProxyConfig, RateLimitExceededAction, StandbyReads, Strategy, TenantSpec, TrMode,
+    ProxyConfig, RateLimitExceededAction, StandbyReads, Strategy, TenantCacheTier, TrMode,
 };
+use crate::tenant_controls::{persist_config_quotas, TenantQuota, TenantRateLimitQuota};
 use chrono::Utc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -29,16 +30,43 @@ pub struct TuneRequest {
     pub persist: bool,
 }
 
-/// Optional per-tenant live cap patch.
+/// Optional per-tenant live cap/quota patch (`SUP-113`, `SUP-120`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TenantCapPatch {
+    #[serde(alias = "tenant", alias = "tenant_id")]
     pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "max_clients_per_tenant"
+    )]
     pub max_clients: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "max_active_queries_per_tenant"
+    )]
     pub max_active_queries: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "max_replay_bytes_per_tenant"
+    )]
     pub max_replay_bytes: Option<usize>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "max_journal_bytes_per_tenant"
+    )]
+    pub max_journal_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "tier")]
+    pub cache_tier: Option<TenantCacheTier>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "rate_limits"
+    )]
+    pub rate_limit: Option<TenantRateLimitQuota>,
 }
 
 /// Partial patch over runtime-tunable parameters. Only `Some(...)` fields are
@@ -61,10 +89,14 @@ pub struct TunePatch {
     pub health_check_interval_secs: Option<u64>,
 
     // ── Rate Limiting & Multi-Tenancy ─────────────────────────────────────
+    #[serde(alias = "rate_limit_default_qps")]
     pub rate_limit_qps: Option<u32>,
+    #[serde(alias = "rate_limit_default_burst")]
     pub rate_limit_burst: Option<u32>,
     pub rate_limit_max_concurrent: Option<u32>,
+    #[serde(alias = "rate_limit_exceeded_action")]
     pub rate_limit_on_limit: Option<String>,
+    #[serde(alias = "tenant_quotas", alias = "tenants")]
     pub tenant_caps: Option<Vec<TenantCapPatch>>,
 
     // ── Circuit Breaker ────────────────────────────────────────────────────
@@ -86,6 +118,8 @@ pub struct TenantCapSnapshot {
     pub max_clients: usize,
     pub max_active_queries: usize,
     pub max_replay_bytes: usize,
+    pub max_journal_bytes: usize,
+    pub cache_tier: TenantCacheTier,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -453,66 +487,17 @@ pub fn apply_patch_to_config(
 
     if let Some(ref cap_patches) = patch.tenant_caps {
         for cp in cap_patches {
-            if !cfg.multi_tenancy.knows(&cp.id) {
-                return Err(format!("unknown tenant id {:?}", cp.id));
-            }
-            if let Some(spec) = cfg
-                .multi_tenancy
-                .tenant_settings
-                .iter_mut()
-                .find(|s| s.id == cp.id)
-            {
-                apply_cap_to_spec(&mut changes, spec, cp);
-            } else {
-                if let Some(mc) = cp.max_clients {
-                    let prev = cfg
-                        .multi_tenancy
-                        .tenant_max_clients
-                        .get(&cp.id)
-                        .copied()
-                        .unwrap_or(cfg.multi_tenancy.max_clients_per_tenant);
-                    if prev != mc {
-                        changes.push(format!("tenant[{}].max_clients: {prev} -> {mc}", cp.id));
-                        cfg.multi_tenancy
-                            .tenant_max_clients
-                            .insert(cp.id.clone(), mc);
-                    }
-                }
-                if let Some(maq) = cp.max_active_queries {
-                    let prev = cfg
-                        .multi_tenancy
-                        .tenant_max_active_queries
-                        .get(&cp.id)
-                        .copied()
-                        .unwrap_or(cfg.multi_tenancy.max_active_queries_per_tenant);
-                    if prev != maq {
-                        changes.push(format!(
-                            "tenant[{}].max_active_queries: {prev} -> {maq}",
-                            cp.id
-                        ));
-                        cfg.multi_tenancy
-                            .tenant_max_active_queries
-                            .insert(cp.id.clone(), maq);
-                    }
-                }
-                if let Some(mrb) = cp.max_replay_bytes {
-                    let prev = cfg
-                        .multi_tenancy
-                        .tenant_max_replay_bytes
-                        .get(&cp.id)
-                        .copied()
-                        .unwrap_or(cfg.multi_tenancy.max_replay_bytes_per_tenant);
-                    if prev != mrb {
-                        changes.push(format!(
-                            "tenant[{}].max_replay_bytes: {prev} -> {mrb}",
-                            cp.id
-                        ));
-                        cfg.multi_tenancy
-                            .tenant_max_replay_bytes
-                            .insert(cp.id.clone(), mrb);
-                    }
-                }
-            }
+            let quota = TenantQuota {
+                id: cp.id.clone(),
+                max_clients: cp.max_clients,
+                max_active_queries: cp.max_active_queries,
+                max_replay_bytes: cp.max_replay_bytes,
+                max_journal_bytes: cp.max_journal_bytes,
+                cache_tier: cp.cache_tier,
+                rate_limit: cp.rate_limit.clone(),
+            };
+            let applied = quota.apply_to_config(cfg, true)?;
+            changes.extend(applied);
         }
     }
 
@@ -597,36 +582,6 @@ pub fn apply_patch_to_config(
 
     cfg.validate().map_err(|e| e.to_string())?;
     Ok(changes)
-}
-
-fn apply_cap_to_spec(changes: &mut Vec<String>, spec: &mut TenantSpec, cp: &TenantCapPatch) {
-    if let Some(mc) = cp.max_clients {
-        let prev = spec.max_clients.unwrap_or(0);
-        if prev != mc {
-            changes.push(format!("tenant[{}].max_clients: {prev} -> {mc}", cp.id));
-            spec.max_clients = Some(mc);
-        }
-    }
-    if let Some(maq) = cp.max_active_queries {
-        let prev = spec.max_active_queries.unwrap_or(0);
-        if prev != maq {
-            changes.push(format!(
-                "tenant[{}].max_active_queries: {prev} -> {maq}",
-                cp.id
-            ));
-            spec.max_active_queries = Some(maq);
-        }
-    }
-    if let Some(mrb) = cp.max_replay_bytes {
-        let prev = spec.max_replay_bytes.unwrap_or(0);
-        if prev != mrb {
-            changes.push(format!(
-                "tenant[{}].max_replay_bytes: {prev} -> {mrb}",
-                cp.id
-            ));
-            spec.max_replay_bytes = Some(mrb);
-        }
-    }
 }
 
 /// Surgically apply ONLY the patched fields onto the parsed `toml::Value` tree so
@@ -941,6 +896,8 @@ pub fn current_snapshot(cfg: &ProxyConfig) -> TuneCurrentSnapshot {
             .and_then(|s| s.max_replay_bytes)
             .or_else(|| mt.tenant_max_replay_bytes.get(id).copied())
             .unwrap_or(mt.max_replay_bytes_per_tenant);
+        let max_journal_bytes = mt.journal_byte_cap(id);
+        let cache_tier = mt.cache_tier(id);
         tenants_map.insert(
             id.to_string(),
             TenantCapSnapshot {
@@ -948,6 +905,8 @@ pub fn current_snapshot(cfg: &ProxyConfig) -> TuneCurrentSnapshot {
                 max_clients,
                 max_active_queries,
                 max_replay_bytes,
+                max_journal_bytes,
+                cache_tier,
             },
         );
     }
@@ -984,7 +943,7 @@ pub fn current_snapshot(cfg: &ProxyConfig) -> TuneCurrentSnapshot {
     }
 }
 
-async fn commit_next_config(
+pub(super) async fn commit_next_config(
     state: &Arc<AdminState>,
     next_config: ProxyConfig,
 ) -> std::result::Result<(bool, String), String> {
@@ -999,6 +958,9 @@ async fn commit_next_config(
         if next_config.multi_tenancy != current.multi_tenancy {
             slots.reload_caps(&current.multi_tenancy, &next_config.multi_tenancy)?;
         }
+    }
+    if let Some(controls) = state.tenant_controls.read().await.clone() {
+        controls.sync_from_multi_tenancy(&next_config.multi_tenancy);
     }
     #[cfg(feature = "rate-limiting")]
     if let Some(limiter) = state.rate_limiter.read().await.clone() {
@@ -1139,6 +1101,11 @@ pub async fn handle_tune_post(
 
     match commit_next_config(state, next_cfg.clone()).await {
         Ok((_, sha)) => {
+            if req.patch.tenant_caps.is_some() {
+                if let Err(e) = persist_config_quotas(&next_cfg) {
+                    tracing::warn!(error = %e, "failed to persist tenant quota state after tune");
+                }
+            }
             let entry_id = state.tune_history.push(
                 changes.clone(),
                 req.persist,
@@ -1192,18 +1159,23 @@ pub async fn handle_tune_undo(state: &Arc<AdminState>) -> (u16, serde_json::Valu
     }
 
     match commit_next_config(state, entry.prev_config.clone()).await {
-        Ok((_, sha)) => (
-            200,
-            serde_json::json!({
-                "ok": true,
-                "undone_id": entry.id,
-                "persisted": entry.persisted,
-                "reverted_changes": entry.changes,
-                "config_sha256": sha,
-                "can_undo": state.tune_history.len() > 0,
-                "current": current_snapshot(&state.proxy_config.read().await.clone().unwrap_or(entry.prev_config)),
-            }),
-        ),
+        Ok((_, sha)) => {
+            if let Err(e) = persist_config_quotas(&entry.prev_config) {
+                tracing::warn!(error = %e, "failed to persist tenant quota state after tune undo");
+            }
+            (
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "undone_id": entry.id,
+                    "persisted": entry.persisted,
+                    "reverted_changes": entry.changes,
+                    "config_sha256": sha,
+                    "can_undo": state.tune_history.len() > 0,
+                    "current": current_snapshot(&state.proxy_config.read().await.clone().unwrap_or(entry.prev_config)),
+                }),
+            )
+        }
         Err(e) => {
             state.tune_history.restore(entry);
             (500, serde_json::json!({ "error": e }))

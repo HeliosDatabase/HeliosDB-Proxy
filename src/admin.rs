@@ -36,6 +36,8 @@ pub mod db_vitals;
 mod policies;
 /// `GET /api/stats` (schema_version 1) for external pollers.
 mod stats;
+/// Per-tenant runtime rate-limit, cache-tier, and quota endpoints (`SUP-113`/`118`/`120`).
+mod tenants;
 /// Live hot-tuning endpoints (`GET/POST /api/admin/tune`, `POST /api/admin/tune/undo`).
 pub mod tune;
 
@@ -172,6 +174,11 @@ pub struct AdminState {
     pub node_slots: RwLock<Option<Arc<crate::node_slots::NodeSlots>>>,
     /// Per-tenant client caps (H-05), for `/metrics`.
     pub tenant_slots: RwLock<Option<Arc<crate::tenant_slots::TenantSlots>>>,
+    /// Per-tenant runtime cache-tier controls (`SUP-113`).
+    pub tenant_controls: RwLock<Option<Arc<crate::tenant_controls::TenantRuntimeControls>>>,
+    /// Per-tenant statement latency histograms (`SUP-115`), for `/metrics`,
+    /// `/api/stats`, and `/metrics/prometheus`.
+    pub tenant_latency: RwLock<Option<Arc<crate::metrics_hist::TenantLatency>>>,
     /// The query-result cache, for its counters and retained bytes on
     /// `/metrics` (P-03). Attached at startup when `[cache] enabled`.
     #[cfg(feature = "query-cache")]
@@ -972,6 +979,9 @@ impl AdminServer {
                             );
                         }
                     }
+                    if let Some(tl) = state.tenant_latency.read().await.as_ref() {
+                        map.insert("tenant_latency".into(), tl.to_json());
+                    }
                     if let Some(p) = state.gateway_pools.read().await.as_ref() {
                         let pools: serde_json::Map<String, serde_json::Value> = p
                             .labelled()
@@ -1293,6 +1303,17 @@ impl AdminServer {
             ("GET", "/api/admin/tune") => Ok(tune::handle_tune_get(state).await),
             ("POST", "/api/admin/tune") => Ok(tune::handle_tune_post(body, state).await),
             ("POST", "/api/admin/tune/undo") => Ok(tune::handle_tune_undo(state).await),
+            (m, p)
+                if matches!(m, "GET" | "POST" | "PUT")
+                    && (p == "/api/tenants"
+                        || p.starts_with("/api/tenants/")
+                        || p.starts_with("/api/tenants?")
+                        || p == "/api/admin/tenants"
+                        || p.starts_with("/api/admin/tenants/")
+                        || p.starts_with("/api/admin/tenants?")) =>
+            {
+                Ok(tenants::handle_tenant_request(m, p, body, state).await)
+            }
             ("GET", p) if p == "/api/db/vitals" || p.starts_with("/api/db/vitals?") => {
                 Ok(state.db_vitals_cache.get_or_refresh(state).await)
             }
@@ -2076,6 +2097,9 @@ impl AdminServer {
             Self::push_tenant_slots_prometheus(&mut prometheus, &s.stats());
             Self::push_tenant_budgets_prometheus(&mut prometheus, &s.budget_stats());
             Self::push_tenant_pools_prometheus(&mut prometheus, &s.pool_stats());
+        }
+        if let Some(tl) = state.tenant_latency.read().await.as_ref() {
+            tl.write_prometheus(&mut prometheus);
         }
         #[cfg(feature = "pool-modes")]
         if let Some(p) = state.backend_pool.read().await.as_ref() {
@@ -6083,6 +6107,8 @@ impl AdminState {
             gateway_pools: RwLock::new(None),
             node_slots: RwLock::new(None),
             tenant_slots: RwLock::new(None),
+            tenant_controls: RwLock::new(None),
+            tenant_latency: RwLock::new(None),
             #[cfg(feature = "query-cache")]
             query_cache: RwLock::new(None),
             #[cfg(feature = "query-cache")]
@@ -6299,6 +6325,19 @@ impl AdminState {
     /// Attach the daemon's latency histograms (P-03).
     pub async fn with_latency(&self, latency: Arc<crate::metrics_hist::ProxyLatency>) {
         *self.latency.write().await = Some(latency);
+    }
+
+    /// Attach per-tenant runtime cache-tier controls (`SUP-113`).
+    pub async fn with_tenant_controls(
+        &self,
+        controls: Arc<crate::tenant_controls::TenantRuntimeControls>,
+    ) {
+        *self.tenant_controls.write().await = Some(controls);
+    }
+
+    /// Attach per-tenant statement latency histograms (`SUP-115`).
+    pub async fn with_tenant_latency(&self, latency: Arc<crate::metrics_hist::TenantLatency>) {
+        *self.tenant_latency.write().await = Some(latency);
     }
 
     /// Attach per-reason standby offload and TR refusal counters (Row 34).
