@@ -204,15 +204,17 @@ impl SqlParser {
             if trimmed.starts_with('*') {
                 return true;
             }
-            if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("DISTINCT") {
-                if trimmed[8..].trim_start().starts_with('*') {
-                    return true;
-                }
+            if trimmed.len() >= 8
+                && trimmed[..8].eq_ignore_ascii_case("DISTINCT")
+                && trimmed[8..].trim_start().starts_with('*')
+            {
+                return true;
             }
-            if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("ALL") {
-                if trimmed[3..].trim_start().starts_with('*') {
-                    return true;
-                }
+            if trimmed.len() >= 3
+                && trimmed[..3].eq_ignore_ascii_case("ALL")
+                && trimmed[3..].trim_start().starts_with('*')
+            {
+                return true;
             }
         }
 

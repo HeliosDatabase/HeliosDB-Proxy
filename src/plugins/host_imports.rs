@@ -55,6 +55,8 @@ struct CounterEntry {
     window_start_ns: Option<u64>,
 }
 
+type PluginCounterMap = HashMap<String, HashMap<Vec<u8>, CounterEntry>>;
+
 /// Thread-safe, per-plugin namespaced atomic counter backend backing ABI 1.1
 /// host imports (`counter_get`, `counter_add`, `counter_try_add`,
 /// `counter_window_try_add`, `counter_reset`).
@@ -63,7 +65,7 @@ struct CounterEntry {
 /// invocations enforce exact budgets with no lost updates or overshoots.
 #[derive(Clone, Default)]
 pub struct CounterBackend {
-    inner: Arc<RwLock<HashMap<String, HashMap<Vec<u8>, CounterEntry>>>>,
+    inner: Arc<RwLock<PluginCounterMap>>,
     max_key_bytes: usize,
     max_keys_per_plugin: usize,
     max_plugins: usize,
