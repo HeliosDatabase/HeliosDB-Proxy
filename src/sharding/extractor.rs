@@ -8,8 +8,11 @@ use crate::sql_lex::{Piece, Pieces};
 use dashmap::DashMap;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
-use super::hash::{hdb_slot_v1, parse_datum_for_family, pg_hash_slot, KeyDatum};
+use super::hash::{
+    hdb_slot_v1, parse_datum_for_family_with_mode, pg_hash_slot, KeyDatum, ShardHashMode,
+};
 use super::map::{extract_schema_name, normalize_ident, ShardMapSnapshot, TablePlacement};
 
 const PLAN_CACHE_CAP: usize = 4096;
@@ -81,29 +84,39 @@ pub enum BindValue {
 
 impl BindValue {
     pub fn to_datum(&self, family: KeyFamily) -> Result<KeyDatum, String> {
+        self.to_datum_with_mode(family, ShardHashMode::LegacyV1)
+    }
+
+    pub fn to_datum_with_mode(
+        &self,
+        family: KeyFamily,
+        mode: ShardHashMode,
+    ) -> Result<KeyDatum, String> {
         match self {
             Self::Null => Ok(KeyDatum::Null),
-            Self::Text(s) => parse_datum_for_family(family, s).map_err(|e| e.to_string()),
+            Self::Text(s) => {
+                parse_datum_for_family_with_mode(family, s, mode).map_err(|e| e.to_string())
+            }
             Self::Binary { oid, bytes } => match family {
                 KeyFamily::Auto => match *oid {
-                    Some(16) => self.to_datum(KeyFamily::Boolean),
-                    Some(20 | 21 | 23) => self.to_datum(KeyFamily::Integer),
-                    Some(700 | 701) => self.to_datum(KeyFamily::Float),
-                    Some(2950) => self.to_datum(KeyFamily::Uuid),
-                    Some(1082) => self.to_datum(KeyFamily::Date),
-                    Some(1114 | 1184) => self.to_datum(KeyFamily::Timestamp),
-                    Some(1083) => self.to_datum(KeyFamily::Time),
-                    Some(17) => self.to_datum(KeyFamily::Bytes),
-                    Some(19 | 25 | 1042 | 1043) => self.to_datum(KeyFamily::Text),
+                    Some(16) => self.to_datum_with_mode(KeyFamily::Boolean, mode),
+                    Some(20 | 21 | 23) => self.to_datum_with_mode(KeyFamily::Integer, mode),
+                    Some(700 | 701) => self.to_datum_with_mode(KeyFamily::Float, mode),
+                    Some(2950) => self.to_datum_with_mode(KeyFamily::Uuid, mode),
+                    Some(1082) => self.to_datum_with_mode(KeyFamily::Date, mode),
+                    Some(1114 | 1184) => self.to_datum_with_mode(KeyFamily::Timestamp, mode),
+                    Some(1083) => self.to_datum_with_mode(KeyFamily::Time, mode),
+                    Some(17) => self.to_datum_with_mode(KeyFamily::Bytes, mode),
+                    Some(19 | 25 | 1042 | 1043) => self.to_datum_with_mode(KeyFamily::Text, mode),
                     _ => {
                         if !bytes.contains(&0) {
                             if let Ok(s) = std::str::from_utf8(bytes) {
-                                return parse_datum_for_family(KeyFamily::Auto, s)
+                                return parse_datum_for_family_with_mode(KeyFamily::Auto, s, mode)
                                     .map_err(|e| e.to_string());
                             }
                         }
                         if matches!(bytes.len(), 2 | 4 | 8) {
-                            self.to_datum(KeyFamily::Integer)
+                            self.to_datum_with_mode(KeyFamily::Integer, mode)
                         } else {
                             Ok(KeyDatum::Bytes(bytes.clone()))
                         }
@@ -537,31 +550,44 @@ fn format_bind_literal_typed(val: &BindValue, param_oid: Option<u32>, numeric_ct
     }
 }
 
-/// Value extracted for one predicate/insert item: either a SQL literal or a `$n` placeholder.
+/// Value extracted for one predicate/insert item: either a SQL literal, a `$n` placeholder,
+/// or an expression whose value cannot be proved at routing time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtractedExpr {
     Null,
     Literal(String),
     Param(usize), // 1-based `$n`
+    Unprovable,
 }
 
 impl ExtractedExpr {
-    fn resolve(&self, family: KeyFamily, binds: &[BindValue]) -> Result<KeyDatum, String> {
+    fn resolve_with_mode(
+        &self,
+        family: KeyFamily,
+        binds: &[BindValue],
+        mode: ShardHashMode,
+    ) -> Result<KeyDatum, (&'static str, String)> {
         match self {
             Self::Null => Ok(KeyDatum::Null),
-            Self::Literal(raw) => parse_datum_for_family(family, raw).map_err(|e| e.to_string()),
+            Self::Unprovable => Err((
+                "0A000",
+                "shard key expression cannot be proved at routing time".to_string(),
+            )),
+            Self::Literal(raw) => parse_datum_for_family_with_mode(family, raw, mode)
+                .map_err(|e| ("22003", e.to_string())),
             Self::Param(idx) => {
                 let bv = binds
                     .get(idx.saturating_sub(1))
-                    .ok_or_else(|| format!("missing bind parameter ${idx}"))?;
-                bv.to_datum(family)
+                    .ok_or_else(|| ("22003", format!("missing bind parameter ${idx}")))?;
+                bv.to_datum_with_mode(family, mode)
+                    .map_err(|e| ("22003", e))
             }
         }
     }
 
     fn resolve_raw(&self, binds: &[BindValue]) -> Option<String> {
         match self {
-            Self::Null => None,
+            Self::Null | Self::Unprovable => None,
             Self::Literal(raw) => Some(raw.clone()),
             Self::Param(idx) => match binds.get(idx.saturating_sub(1))? {
                 BindValue::Null => None,
@@ -819,6 +845,18 @@ pub struct CachedShape {
     /// `COPY` header info if `CopyFrom`.
     pub copy_info: Option<(String, Vec<String>, char, bool, bool)>,
     pub is_write: bool,
+    /// Cached `has_write_in_with` flag so cache hits skip lexing entirely.
+    has_write_in_with: bool,
+    /// True when a `WITH` query contains a data-modifying `INSERT` CTE.
+    has_insert_in_with: bool,
+    /// Maps normalized alias or table name to normalized base table name.
+    table_aliases: HashMap<String, String>,
+    /// Strict top-level `AND`-conjunct equality/`IN` predicates with optional qualifier.
+    qualified_eq_predicates: Vec<(Option<String>, String, Vec<ExtractedExpr>)>,
+    /// Columns assigned in an `UPDATE ... SET ...` clause (normalized lowercase).
+    updated_columns: Vec<String>,
+    /// True when `sql` is a single transaction-control statement.
+    is_tx_control_stmt: bool,
 }
 
 /// Whether the statement is a `WITH` query that changes data: `INSERT`,
@@ -839,6 +877,144 @@ fn has_write_in_with(toks: &[Tok<'_>]) -> bool {
                     .iter()
                     .any(|kw| pair[1].is_kw(kw))
         })
+}
+
+fn has_insert_in_with(toks: &[Tok<'_>]) -> bool {
+    toks.first().is_some_and(|t| t.is_kw("WITH"))
+        && toks
+            .windows(2)
+            .any(|pair| matches!(pair[0], Tok::Sym("(")) && pair[1].is_kw("INSERT"))
+}
+
+fn extract_hint_override(sql: &str) -> Option<String> {
+    if !sql.contains("/*") {
+        return None;
+    }
+    for (_, comment) in crate::sql_lex::comments(sql, usize::MAX) {
+        if let Some(h) = parse_shard_comment_hint(comment) {
+            return Some(h);
+        }
+    }
+    None
+}
+
+fn parse_pure_expr(toks: &[Tok<'_>]) -> Option<ExtractedExpr> {
+    match toks {
+        [t] => t.as_expr(),
+        [t, Tok::Sym("::"), Tok::Word(ty)] if ty.eq_ignore_ascii_case("uuid") => t.as_expr(),
+        [t, Tok::Sym(":"), Tok::Sym(":"), Tok::Word(ty)] if ty.eq_ignore_ascii_case("uuid") => {
+            t.as_expr()
+        }
+        _ => None,
+    }
+}
+
+fn is_non_alias_keyword(tok: &Tok<'_>) -> bool {
+    const NON_ALIAS_KWS: &[&str] = &[
+        "ON",
+        "WHERE",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "OUTER",
+        "CROSS",
+        "NATURAL",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "FETCH",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "FOR",
+        "WINDOW",
+        "SET",
+        "USING",
+        "RETURNING",
+        "VALUES",
+        "INTO",
+        "FROM",
+        "LATERAL",
+    ];
+    NON_ALIAS_KWS.iter().any(|kw| tok.is_kw(kw))
+}
+
+fn read_table_alias(toks: &[Tok<'_>], after_table_idx: usize) -> (Option<String>, usize) {
+    if let Some(t) = toks.get(after_table_idx) {
+        if t.is_kw("AS") {
+            if let Some(alias) = toks.get(after_table_idx + 1).and_then(Tok::as_ident) {
+                return (Some(alias), after_table_idx + 2);
+            }
+            return (None, after_table_idx + 1);
+        }
+        if !is_non_alias_keyword(t) {
+            if let Some(alias) = t.as_ident() {
+                return (Some(alias), after_table_idx + 1);
+            }
+        }
+    }
+    (None, after_table_idx)
+}
+
+fn table_token_end(toks: &[Tok<'_>], start: usize) -> usize {
+    if matches!(toks.get(start + 1), Some(Tok::Sym("."))) && toks.get(start + 2).is_some() {
+        start + 3
+    } else {
+        start + 1
+    }
+}
+
+fn extract_update_set_columns(toks: &[Tok<'_>]) -> Vec<String> {
+    let mut cols = Vec::new();
+    let Some(set_idx) = toks.iter().position(|t| t.is_kw("SET")) else {
+        return cols;
+    };
+    let mut i = set_idx + 1;
+    let mut depth = 0usize;
+    let mut expect_col = true;
+    let mut in_lhs_tuple = false;
+    while i < toks.len() {
+        match &toks[i] {
+            Tok::Sym("(") => {
+                if depth == 0 && expect_col {
+                    in_lhs_tuple = true;
+                }
+                depth += 1;
+                expect_col = false;
+            }
+            Tok::Sym(")") => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    in_lhs_tuple = false;
+                }
+            }
+            Tok::Sym(";") if depth == 0 => break,
+            t if depth == 0 && (t.is_kw("FROM") || t.is_kw("WHERE") || t.is_kw("RETURNING")) => {
+                break;
+            }
+            Tok::Sym(",") if depth == 0 => {
+                expect_col = true;
+            }
+            t if depth == 1 && in_lhs_tuple => {
+                if let Some(col) = t.as_ident() {
+                    cols.push(col);
+                }
+            }
+            t if depth == 0 && expect_col => {
+                if let Some(col) = t.as_ident() {
+                    cols.push(col);
+                }
+                expect_col = false;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    cols
 }
 
 /// Whether `sql` is one statement of transaction control. It belongs to the
@@ -870,7 +1046,11 @@ impl CachedShape {
     }
 
     fn analyze(sql: &str, toks: &[Tok<'_>]) -> Self {
-        let first = toks.first();
+        let head_idx = toks
+            .iter()
+            .position(|t| !matches!(t, Tok::Sym("(")))
+            .unwrap_or(0);
+        let first = toks.get(head_idx);
         let kind = match first {
             Some(t) if t.is_kw("SELECT") || t.is_kw("WITH") => StmtKind::Select,
             Some(t) if t.is_kw("INSERT") => StmtKind::Insert,
@@ -888,69 +1068,233 @@ impl CachedShape {
             _ => StmtKind::Control,
         };
         let is_write = !matches!(kind, StmtKind::Select | StmtKind::Control);
+        let write_in_with = has_write_in_with(toks);
+        let insert_in_with = write_in_with && has_insert_in_with(toks);
+        let is_tx_control_stmt = kind == StmtKind::Control && is_tx_control(sql);
 
         let mut raw_tables = Vec::new();
         let mut schemas = Vec::new();
-        let mut push_table = |idx: usize| -> Option<String> {
+        let mut table_aliases: HashMap<String, String> = HashMap::new();
+
+        fn push_table(
+            toks: &[Tok<'_>],
+            idx: usize,
+            raw_tables: &mut Vec<String>,
+            schemas: &mut Vec<String>,
+            table_aliases: &mut HashMap<String, String>,
+        ) -> Option<String> {
             let (raw_t, sch) = read_qualified_table(toks, idx)?;
+            let norm_t = normalize_ident(&raw_t);
+            table_aliases.insert(norm_t.clone(), norm_t);
             if let Some(s) = sch {
                 schemas.push(s);
             }
             raw_tables.push(raw_t.clone());
             Some(raw_t)
-        };
+        }
+        fn push_table_and_alias(
+            toks: &[Tok<'_>],
+            idx: usize,
+            raw_tables: &mut Vec<String>,
+            schemas: &mut Vec<String>,
+            table_aliases: &mut HashMap<String, String>,
+        ) -> Option<(String, usize)> {
+            let raw_t = push_table(toks, idx, raw_tables, schemas, table_aliases)?;
+            let end_idx = table_token_end(toks, idx);
+            let (alias, next_idx) = read_table_alias(toks, end_idx);
+            if let Some(a) = alias {
+                table_aliases.insert(a, normalize_ident(&raw_t));
+            }
+            Some((raw_t, next_idx))
+        }
+        fn push_comma_tables(
+            toks: &[Tok<'_>],
+            mut pos: usize,
+            raw_tables: &mut Vec<String>,
+            schemas: &mut Vec<String>,
+            table_aliases: &mut HashMap<String, String>,
+        ) {
+            while matches!(toks.get(pos), Some(Tok::Sym(","))) {
+                let next_tbl = pos + 1;
+                if let Some((_, after)) =
+                    push_table_and_alias(toks, next_tbl, raw_tables, schemas, table_aliases)
+                {
+                    pos = after;
+                } else {
+                    break;
+                }
+            }
+        }
 
         let mut insert_tuples = None;
         let mut copy_info = None;
+        let mut updated_columns = Vec::new();
 
         match kind {
             StmtKind::Insert => {
                 // INSERT INTO [schema.]table [(c1, c2, ...)] VALUES (...) [, (...)]
-                let into_pos = if toks.get(1).is_some_and(|t| t.is_kw("INTO")) {
-                    2
+                let into_pos = if toks.get(head_idx + 1).is_some_and(|t| t.is_kw("INTO")) {
+                    head_idx + 2
                 } else {
-                    1
+                    head_idx + 1
                 };
-                if let Some(tbl) = push_table(into_pos) {
+                if let Some(tbl) = push_table(
+                    toks,
+                    into_pos,
+                    &mut raw_tables,
+                    &mut schemas,
+                    &mut table_aliases,
+                ) {
                     insert_tuples = parse_insert_structure(sql, toks, &tbl, into_pos);
                 }
             }
             StmtKind::Update => {
-                // UPDATE [ONLY] [schema.]table ...
-                let pos = if toks.get(1).is_some_and(|t| t.is_kw("ONLY")) {
-                    2
+                // UPDATE [ONLY] [schema.]table [alias] SET ... [FROM tbl [alias], ...]
+                let pos = if toks.get(head_idx + 1).is_some_and(|t| t.is_kw("ONLY")) {
+                    head_idx + 2
                 } else {
-                    1
+                    head_idx + 1
                 };
-                let _ = push_table(pos);
+                let _ = push_table_and_alias(
+                    toks,
+                    pos,
+                    &mut raw_tables,
+                    &mut schemas,
+                    &mut table_aliases,
+                );
+                updated_columns = extract_update_set_columns(toks);
+                let mut i = pos + 1;
+                while i + 1 < toks.len() {
+                    if toks[i].is_kw("FROM") || toks[i].is_kw("JOIN") {
+                        if let Some((_, after)) = push_table_and_alias(
+                            toks,
+                            i + 1,
+                            &mut raw_tables,
+                            &mut schemas,
+                            &mut table_aliases,
+                        ) {
+                            if toks[i].is_kw("FROM") {
+                                push_comma_tables(
+                                    toks,
+                                    after,
+                                    &mut raw_tables,
+                                    &mut schemas,
+                                    &mut table_aliases,
+                                );
+                            }
+                        }
+                    }
+                    i += 1;
+                }
             }
             StmtKind::Delete => {
-                let pos = if toks.get(1).is_some_and(|t| t.is_kw("FROM")) {
-                    if toks.get(2).is_some_and(|t| t.is_kw("ONLY")) {
-                        3
+                let pos = if toks.get(head_idx + 1).is_some_and(|t| t.is_kw("FROM")) {
+                    if toks.get(head_idx + 2).is_some_and(|t| t.is_kw("ONLY")) {
+                        head_idx + 3
                     } else {
-                        2
+                        head_idx + 2
                     }
                 } else {
-                    1
+                    head_idx + 1
                 };
-                let _ = push_table(pos);
+                let _ = push_table_and_alias(
+                    toks,
+                    pos,
+                    &mut raw_tables,
+                    &mut schemas,
+                    &mut table_aliases,
+                );
+                let mut i = pos + 1;
+                while i + 1 < toks.len() {
+                    if toks[i].is_kw("USING") || toks[i].is_kw("JOIN") {
+                        if let Some((_, after)) = push_table_and_alias(
+                            toks,
+                            i + 1,
+                            &mut raw_tables,
+                            &mut schemas,
+                            &mut table_aliases,
+                        ) {
+                            if toks[i].is_kw("USING") {
+                                push_comma_tables(
+                                    toks,
+                                    after,
+                                    &mut raw_tables,
+                                    &mut schemas,
+                                    &mut table_aliases,
+                                );
+                            }
+                        }
+                    }
+                    i += 1;
+                }
             }
             StmtKind::CopyFrom => {
-                copy_info = parse_copy_header(toks, &mut push_table);
+                copy_info = parse_copy_header(toks, |idx| {
+                    push_table(toks, idx, &mut raw_tables, &mut schemas, &mut table_aliases)
+                });
             }
             StmtKind::Select => {
                 let mut i = 0usize;
                 while i + 1 < toks.len() {
                     if toks[i].is_kw("FROM") || toks[i].is_kw("JOIN") {
-                        let _ = push_table(i + 1);
+                        if let Some((_, after)) = push_table_and_alias(
+                            toks,
+                            i + 1,
+                            &mut raw_tables,
+                            &mut schemas,
+                            &mut table_aliases,
+                        ) {
+                            if toks[i].is_kw("FROM") {
+                                push_comma_tables(
+                                    toks,
+                                    after,
+                                    &mut raw_tables,
+                                    &mut schemas,
+                                    &mut table_aliases,
+                                );
+                            }
+                        }
+                    } else if write_in_with
+                        && i > 0
+                        && matches!(toks[i - 1], Tok::Sym("("))
+                        && toks[i].is_kw("INSERT")
+                    {
+                        let into_pos = if toks.get(i + 1).is_some_and(|t| t.is_kw("INTO")) {
+                            i + 2
+                        } else {
+                            i + 1
+                        };
+                        let _ = push_table(
+                            toks,
+                            into_pos,
+                            &mut raw_tables,
+                            &mut schemas,
+                            &mut table_aliases,
+                        );
+                    } else if write_in_with
+                        && i > 0
+                        && matches!(toks[i - 1], Tok::Sym("("))
+                        && toks[i].is_kw("UPDATE")
+                    {
+                        let u_pos = if toks.get(i + 1).is_some_and(|t| t.is_kw("ONLY")) {
+                            i + 2
+                        } else {
+                            i + 1
+                        };
+                        let _ = push_table_and_alias(
+                            toks,
+                            u_pos,
+                            &mut raw_tables,
+                            &mut schemas,
+                            &mut table_aliases,
+                        );
                     }
                     i += 1;
                 }
             }
             StmtKind::Ddl => {
                 // Best-effort table extraction after TABLE / IF [NOT] EXISTS
-                let mut i = 1usize;
+                let mut i = head_idx + 1;
                 while i + 1 < toks.len() {
                     if toks[i].is_kw("TABLE") {
                         let mut p = i + 1;
@@ -963,7 +1307,8 @@ impl CachedShape {
                                 p += 1;
                             }
                         }
-                        let _ = push_table(p);
+                        let _ =
+                            push_table(toks, p, &mut raw_tables, &mut schemas, &mut table_aliases);
                         break;
                     }
                     i += 1;
@@ -972,7 +1317,18 @@ impl CachedShape {
             StmtKind::Control => {}
         }
 
-        let eq_predicates = extract_where_predicates(toks);
+        let qualified_eq_predicates = if kind == StmtKind::Insert {
+            Vec::new()
+        } else {
+            extract_where_predicates_strict(toks, insert_in_with)
+        };
+        let mut eq_predicates: HashMap<String, Vec<ExtractedExpr>> = HashMap::new();
+        for (_, col, vals) in &qualified_eq_predicates {
+            eq_predicates
+                .entry(col.clone())
+                .or_default()
+                .extend(vals.iter().cloned());
+        }
         Self {
             kind,
             raw_tables,
@@ -981,6 +1337,12 @@ impl CachedShape {
             eq_predicates,
             copy_info,
             is_write,
+            has_write_in_with: write_in_with,
+            has_insert_in_with: insert_in_with,
+            table_aliases,
+            qualified_eq_predicates,
+            updated_columns,
+            is_tx_control_stmt,
         }
     }
 }
@@ -1090,7 +1452,6 @@ fn parse_insert_structure(
     for raw_tuple in tuples {
         let (ttoks, _) = tokenize_sql(&raw_tuple);
         let mut exprs = Vec::new();
-        let mut idx = 0usize;
         // Skip outer `(` `)`
         let inner = if matches!(ttoks.first(), Some(Tok::Sym("(")))
             && matches!(ttoks.last(), Some(Tok::Sym(")")))
@@ -1099,25 +1460,22 @@ fn parse_insert_structure(
         } else {
             &ttoks[..]
         };
-        let mut expect_val = true;
+        let mut slot_start = 0usize;
         let mut depth = 0usize;
-        while idx < inner.len() {
-            match &inner[idx] {
-                Tok::Sym("(") => depth += 1,
-                Tok::Sym(")") => depth = depth.saturating_sub(1),
-                Tok::Sym(",") if depth == 0 => {
-                    if expect_val {
-                        exprs.push(ExtractedExpr::Null);
-                    }
-                    expect_val = true;
+        for idx in 0..=inner.len() {
+            let at_boundary =
+                idx == inner.len() || (depth == 0 && matches!(inner[idx], Tok::Sym(",")));
+            if at_boundary {
+                let slot = &inner[slot_start..idx];
+                exprs.push(parse_pure_expr(slot).unwrap_or(ExtractedExpr::Unprovable));
+                slot_start = idx + 1;
+            } else {
+                match &inner[idx] {
+                    Tok::Sym("(") => depth += 1,
+                    Tok::Sym(")") => depth = depth.saturating_sub(1),
+                    _ => {}
                 }
-                tok if depth == 0 && expect_val => {
-                    exprs.push(tok.as_expr().unwrap_or(ExtractedExpr::Null));
-                    expect_val = false;
-                }
-                _ => {}
             }
-            idx += 1;
         }
         parsed_tuples.push((raw_tuple, exprs));
     }
@@ -1227,77 +1585,194 @@ fn split_values_tuples(s: &str) -> Vec<String> {
     out
 }
 
-fn extract_where_predicates(toks: &[Tok<'_>]) -> HashMap<String, Vec<ExtractedExpr>> {
-    let mut map: HashMap<String, Vec<ExtractedExpr>> = HashMap::new();
-    let Some(where_idx) = toks.iter().position(|t| t.is_kw("WHERE")) else {
-        return map;
-    };
-    let mut i = where_idx + 1;
-    while i < toks.len() {
-        if toks[i].is_kw("ORDER")
-            || toks[i].is_kw("GROUP")
-            || toks[i].is_kw("LIMIT")
-            || toks[i].is_kw("HAVING")
-            || toks[i].is_kw("RETURNING")
-        {
+fn is_where_terminator(tok: &Tok<'_>) -> bool {
+    matches!(tok, Tok::Sym(";"))
+        || tok.is_kw("ORDER")
+        || tok.is_kw("GROUP")
+        || tok.is_kw("LIMIT")
+        || tok.is_kw("OFFSET")
+        || tok.is_kw("FETCH")
+        || tok.is_kw("HAVING")
+        || tok.is_kw("RETURNING")
+        || tok.is_kw("UNION")
+        || tok.is_kw("INTERSECT")
+        || tok.is_kw("EXCEPT")
+        || tok.is_kw("FOR")
+}
+
+fn find_where_slice<'a>(toks: &'a [Tok<'a>], insert_in_with: bool) -> Option<&'a [Tok<'a>]> {
+    let is_with = toks.first().is_some_and(|t| t.is_kw("WITH"));
+    let mut depth = 0usize;
+    let mut top_where = None;
+    let mut cte_where = None;
+    let mut cte_where_count = 0usize;
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            Tok::Sym("(") => depth += 1,
+            Tok::Sym(")") => depth = depth.saturating_sub(1),
+            t if t.is_kw("WHERE") && depth == 0 => {
+                top_where = Some((i + 1, 0usize));
+                break;
+            }
+            t if t.is_kw("WHERE") && depth == 1 && is_with && !insert_in_with => {
+                cte_where = Some((i + 1, 1usize));
+                cte_where_count += 1;
+            }
+            _ => {}
+        }
+    }
+    let (start, base_depth) =
+        top_where.or_else(|| (cte_where_count == 1).then_some(cte_where).flatten())?;
+    let mut end = start;
+    let mut cur_depth = base_depth;
+    while end < toks.len() {
+        match &toks[end] {
+            Tok::Sym("(") => cur_depth += 1,
+            Tok::Sym(")") => {
+                if cur_depth == base_depth {
+                    break;
+                }
+                cur_depth = cur_depth.saturating_sub(1);
+            }
+            t if cur_depth == base_depth && is_where_terminator(t) => break,
+            _ => {}
+        }
+        end += 1;
+    }
+    Some(&toks[start..end])
+}
+
+fn unwrap_outer_parens<'a>(mut slice: &'a [Tok<'a>]) -> &'a [Tok<'a>] {
+    while slice.len() >= 2
+        && matches!(slice.first(), Some(Tok::Sym("(")))
+        && matches!(slice.last(), Some(Tok::Sym(")")))
+    {
+        let mut depth = 0usize;
+        let mut wraps_all = true;
+        for (i, tok) in slice.iter().enumerate() {
+            match tok {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < slice.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            slice = &slice[1..slice.len() - 1];
+        } else {
             break;
         }
-        // Handle optional qualifier `alias.col`
-        let (col_name, op_idx) = match (toks.get(i), toks.get(i + 1), toks.get(i + 2)) {
-            (Some(t0), Some(Tok::Sym(".")), Some(t2)) => {
-                if let Some(c) = t2.as_ident() {
-                    let _ = t0;
-                    (c, i + 3)
-                } else {
-                    i += 1;
-                    continue;
-                }
-            }
-            (Some(t0), _, _) => {
-                if let Some(c) = t0.as_ident() {
-                    (c, i + 1)
-                } else {
-                    i += 1;
-                    continue;
-                }
-            }
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
+    }
+    slice
+}
 
-        if matches!(toks.get(op_idx), Some(Tok::Sym("="))) {
-            if let Some(val) = toks.get(op_idx + 1).and_then(Tok::as_expr) {
-                map.entry(col_name).or_default().push(val);
-                i = op_idx + 2;
-                continue;
-            }
-        } else if toks.get(op_idx).is_some_and(|t| t.is_kw("IN"))
-            && matches!(toks.get(op_idx + 1), Some(Tok::Sym("(")))
-        {
-            let mut p = op_idx + 2;
-            let mut vals = Vec::new();
-            while p < toks.len() && !matches!(toks[p], Tok::Sym(")")) {
-                if let Some(v) = toks[p].as_expr() {
-                    vals.push(v);
+fn has_top_level_or(slice: &[Tok<'_>]) -> bool {
+    let mut depth = 0usize;
+    for tok in slice {
+        match tok {
+            Tok::Sym("(") => depth += 1,
+            Tok::Sym(")") => depth = depth.saturating_sub(1),
+            t if depth == 0 && t.is_kw("OR") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn parse_strict_conjunct(
+    conjunct: &[Tok<'_>],
+) -> Option<(Option<String>, String, Vec<ExtractedExpr>)> {
+    let slice = unwrap_outer_parens(conjunct);
+    if slice.is_empty() || slice[0].is_kw("NOT") || has_top_level_or(slice) {
+        return None;
+    }
+    let (qual, col, op_idx) = match (slice.first(), slice.get(1), slice.get(2)) {
+        (Some(t0), Some(Tok::Sym(".")), Some(t2)) => (t0.as_ident(), t2.as_ident()?, 3),
+        (Some(t0), _, _) => (None, t0.as_ident()?, 1),
+        _ => return None,
+    };
+    if matches!(slice.get(op_idx), Some(Tok::Sym("="))) {
+        let val = parse_pure_expr(&slice[op_idx + 1..])?;
+        return Some((qual, col, vec![val]));
+    }
+    if slice.get(op_idx).is_some_and(|t| t.is_kw("IN"))
+        && matches!(slice.get(op_idx + 1), Some(Tok::Sym("(")))
+        && matches!(slice.last(), Some(Tok::Sym(")")))
+    {
+        let inner = &slice[op_idx + 2..slice.len() - 1];
+        if inner.is_empty() {
+            return None;
+        }
+        let mut vals = Vec::new();
+        let mut slot_start = 0usize;
+        let mut depth = 0usize;
+        for idx in 0..=inner.len() {
+            let at_boundary =
+                idx == inner.len() || (depth == 0 && matches!(inner[idx], Tok::Sym(",")));
+            if at_boundary {
+                let val = parse_pure_expr(&inner[slot_start..idx])?;
+                vals.push(val);
+                slot_start = idx + 1;
+            } else {
+                match &inner[idx] {
+                    Tok::Sym("(") => depth += 1,
+                    Tok::Sym(")") => depth = depth.saturating_sub(1),
+                    _ => {}
                 }
-                p += 1;
-            }
-            if !vals.is_empty() {
-                map.entry(col_name).or_default().extend(vals);
-                i = p + 1;
-                continue;
             }
         }
-        i += 1;
+        return (!vals.is_empty()).then_some((qual, col, vals));
     }
-    map
+    None
+}
+
+/// Parse only provable top-level `AND`-conjunct equality and `IN (...)` predicates.
+/// Negated (`NOT`), disjunctive (`OR`), arithmetic/function expressions, and subqueries
+/// are intentionally ignored so the router never silently narrows to the wrong shard.
+fn extract_where_predicates_strict(
+    toks: &[Tok<'_>],
+    insert_in_with: bool,
+) -> Vec<(Option<String>, String, Vec<ExtractedExpr>)> {
+    let Some(where_slice) = find_where_slice(toks, insert_in_with) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for i in 0..=where_slice.len() {
+        let at_and = i == where_slice.len() || (depth == 0 && where_slice[i].is_kw("AND"));
+        if at_and {
+            if let Some(pred) = parse_strict_conjunct(&where_slice[start..i]) {
+                out.push(pred);
+            }
+            start = i + 1;
+        } else {
+            match &where_slice[i] {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn has_internal_semicolon(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == b';') else {
+        return false;
+    };
+    bytes[first + 1..].iter().any(|b| !b.is_ascii_whitespace())
 }
 
 /// Statement plan cache keyed by SQL text shape.
 pub struct RoutingPlanCache {
-    entries: DashMap<String, CachedShape>,
+    entries: DashMap<String, Arc<CachedShape>>,
 }
 
 impl Default for RoutingPlanCache {
@@ -1322,29 +1797,209 @@ impl RoutingPlanCache {
         session_shard_override: Option<&str>,
         session_tenant: Option<&str>,
     ) -> RoutePlan {
-        // Handle `EXPLAIN SHARD <inner>` externally before calling plan, or detect here:
-        let (toks, hint_override) = tokenize_sql(sql);
+        if has_internal_semicolon(sql) {
+            let has_override =
+                session_shard_override.is_some() || extract_hint_override(sql).is_some();
+            if !has_override {
+                match crate::replay_sql::split_statements(sql) {
+                    Ok(stmts) if stmts.len() > 1 => {
+                        return self.plan_multi_statement(&stmts, snap, session_tenant);
+                    }
+                    Err(crate::replay_sql::Unsplit::Ambiguous) => {
+                        return RoutePlan::Refuse {
+                            sqlstate: "0A000",
+                            message: "ambiguous multi-statement query refused under sharding; send statements separately"
+                                .to_string(),
+                            reason: RouteReason::RefusedKeylessWrite,
+                        };
+                    }
+                    Ok(_) | Err(crate::replay_sql::Unsplit::Unlexable) => {}
+                }
+            }
+        }
+        self.plan_single(sql, binds, snap, session_shard_override, session_tenant)
+    }
+
+    /// Prove that every statement in a multi-statement Simple Query batch targets
+    /// the same single shard, or refuse explicitly so no statement is silently misrouted.
+    fn plan_multi_statement(
+        &self,
+        stmts: &[&str],
+        snap: &ShardMapSnapshot,
+        session_tenant: Option<&str>,
+    ) -> RoutePlan {
+        let mut chosen: Option<(
+            usize,
+            String,
+            String,
+            Option<u16>,
+            RouteReason,
+            Option<String>,
+            bool,
+        )> = None;
+        let mut any_write = false;
+        let mut saw_ref_read = false;
+
+        for stmt in stmts {
+            let sub_plan = self.plan_single(stmt, &[], snap, None, session_tenant);
+            match sub_plan {
+                RoutePlan::SingleShard {
+                    shard_idx,
+                    shard_id,
+                    target_addr,
+                    slot,
+                    reason,
+                    table,
+                    is_write,
+                    set_broadcaster_guc,
+                } => {
+                    if set_broadcaster_guc {
+                        return RoutePlan::Refuse {
+                            sqlstate: "0A000",
+                            message: "multi-statement query mixing reference broadcast writes cannot be proved to target a single shard; send statements separately"
+                                .to_string(),
+                            reason: RouteReason::RefusedKeylessWrite,
+                        };
+                    }
+                    if reason == RouteReason::ReferenceLocalRead && !is_write {
+                        saw_ref_read = true;
+                        continue;
+                    }
+                    any_write |= is_write;
+                    match &chosen {
+                        Some((prev_idx, _, _, _, _, _, _)) if *prev_idx != shard_idx => {
+                            return RoutePlan::Refuse {
+                                sqlstate: "0A000",
+                                message: "multi-statement query targets multiple shards; send statements separately"
+                                    .to_string(),
+                                reason: RouteReason::RefusedKeylessWrite,
+                            };
+                        }
+                        None => {
+                            chosen = Some((
+                                shard_idx,
+                                shard_id,
+                                target_addr,
+                                slot,
+                                reason,
+                                table,
+                                is_write,
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                RoutePlan::Passthrough => {
+                    if is_tx_control(stmt) {
+                        continue;
+                    } else if chosen.is_some() || saw_ref_read {
+                        return RoutePlan::Refuse {
+                            sqlstate: "0A000",
+                            message: "multi-statement query mixes sharded and unsharded statements whose target shard cannot be proved; send statements separately"
+                                .to_string(),
+                            reason: RouteReason::RefusedKeylessWrite,
+                        };
+                    } else {
+                        // Remember an unsharded data statement was seen before any sharded one.
+                        return if stmts.iter().skip(1).any(|later| {
+                            !matches!(
+                                self.plan_single(later, &[], snap, None, session_tenant),
+                                RoutePlan::Passthrough
+                            )
+                        }) {
+                            RoutePlan::Refuse {
+                                sqlstate: "0A000",
+                                message: "multi-statement query mixes unsharded and sharded statements whose target shard cannot be proved; send statements separately"
+                                    .to_string(),
+                                reason: RouteReason::RefusedKeylessWrite,
+                            }
+                        } else {
+                            RoutePlan::Passthrough
+                        };
+                    }
+                }
+                RoutePlan::Refuse {
+                    sqlstate,
+                    message,
+                    reason,
+                } => {
+                    return RoutePlan::Refuse {
+                        sqlstate,
+                        message,
+                        reason,
+                    };
+                }
+                _ => {
+                    return RoutePlan::Refuse {
+                        sqlstate: "0A000",
+                        message: "multi-statement query contains a statement that cannot be proved to target a single shard; send statements separately"
+                            .to_string(),
+                        reason: RouteReason::RefusedKeylessWrite,
+                    };
+                }
+            }
+        }
+
+        if let Some((shard_idx, shard_id, target_addr, slot, reason, table, _)) = chosen {
+            RoutePlan::SingleShard {
+                shard_idx,
+                shard_id,
+                target_addr,
+                slot,
+                reason,
+                table,
+                is_write: any_write,
+                set_broadcaster_guc: false,
+            }
+        } else if saw_ref_read && !snap.shards.is_empty() {
+            let s = &snap.shards[0];
+            RoutePlan::SingleShard {
+                shard_idx: 0,
+                shard_id: s.id.clone(),
+                target_addr: s.primary.clone(),
+                slot: None,
+                reason: RouteReason::ReferenceLocalRead,
+                table: None,
+                is_write: false,
+                set_broadcaster_guc: false,
+            }
+        } else {
+            RoutePlan::Passthrough
+        }
+    }
+
+    fn plan_single(
+        &self,
+        sql: &str,
+        binds: &[BindValue],
+        snap: &ShardMapSnapshot,
+        session_shard_override: Option<&str>,
+        session_tenant: Option<&str>,
+    ) -> RoutePlan {
+        // Fast path on cache hit: avoid lexing unless a SQL comment hint may exist,
+        // and share the analyzed shape via Arc without deep-cloning vectors/maps.
+        let (shape, hint_override): (Arc<CachedShape>, Option<String>) =
+            if let Some(hit) = self.entries.get(sql) {
+                (Arc::clone(hit.value()), extract_hint_override(sql))
+            } else {
+                let (toks, hint) = tokenize_sql(sql);
+                let analyzed = Arc::new(CachedShape::analyze(sql, &toks));
+                if !analyzed.carries_data() {
+                    // Full: what is still in use comes back at once.
+                    if self.entries.len() >= PLAN_CACHE_CAP {
+                        self.entries.clear();
+                    }
+                    self.entries.insert(sql.to_string(), Arc::clone(&analyzed));
+                }
+                (analyzed, hint)
+            };
         let explicit_override = hint_override
             .as_deref()
             .map(|h| (h, RouteReason::HintOverride))
             .or_else(|| session_shard_override.map(|g| (g, RouteReason::GucOverride)));
 
-        let shape = if let Some(hit) = self.entries.get(sql) {
-            hit.clone()
-        } else {
-            let analyzed = CachedShape::analyze(sql, &toks);
-            if !analyzed.carries_data() {
-                // Full: what is still in use comes back at once.
-                if self.entries.len() >= PLAN_CACHE_CAP {
-                    self.entries.clear();
-                }
-                self.entries.insert(sql.to_string(), analyzed.clone());
-            }
-            analyzed
-        };
-
         // On one shard, a `WITH` query that writes is a write like any other.
-        let writes = shape.is_write || has_write_in_with(&toks);
+        let writes = shape.is_write || shape.has_write_in_with;
 
         if let Some((target, reason)) = explicit_override {
             // One named shard may open the transaction; it is the first one
@@ -1353,7 +2008,7 @@ impl RoutingPlanCache {
                 && ["BEGIN", "START"]
                     .iter()
                     .any(|kw| crate::protocol::leads_with_keyword(sql.as_bytes(), kw));
-            if shape.kind == StmtKind::Control && !opens_there && is_tx_control(sql) {
+            if shape.kind == StmtKind::Control && !opens_there && shape.is_tx_control_stmt {
                 return RoutePlan::Passthrough;
             }
             return resolve_explicit_override(target, reason, &shape, writes, snap);
@@ -1368,14 +2023,12 @@ impl RoutingPlanCache {
             };
         }
 
-        let all_shards: Vec<usize> = (0..snap.shards.len()).collect();
-
         if shape.kind == StmtKind::Ddl {
-            if all_shards.is_empty() {
+            if snap.shards.is_empty() {
                 return RoutePlan::Passthrough;
             }
             return RoutePlan::DdlFanOut {
-                shard_indices: all_shards,
+                shard_indices: (0..snap.shards.len()).collect(),
                 tables: shape.raw_tables.clone(),
                 reason: RouteReason::DdlFanOut,
             };
@@ -1398,7 +2051,7 @@ impl RoutingPlanCache {
                 }
                 if policy.class == TableShardClass::Reference {
                     return RoutePlan::BroadcastWrite {
-                        shard_indices: all_shards,
+                        shard_indices: (0..snap.shards.len()).collect(),
                         reason: RouteReason::ReferenceBroadcast,
                         table: Some(tbl),
                         set_broadcaster_guc: true,
@@ -1447,7 +2100,7 @@ impl RoutingPlanCache {
             TableShardClass::Reference => {
                 if shape.is_write {
                     return RoutePlan::BroadcastWrite {
-                        shard_indices: all_shards,
+                        shard_indices: (0..snap.shards.len()).collect(),
                         reason: RouteReason::ReferenceBroadcast,
                         table: Some(policy.name.clone()),
                         set_broadcaster_guc: true,
@@ -1481,6 +2134,39 @@ impl RoutingPlanCache {
             TableShardClass::Sharded => {}
         }
 
+        // Refuse data-modifying `WITH ... (INSERT INTO <sharded> ...)` because scattering
+        // it would duplicate inserts across shards and sending it to the current shard
+        // would silently misplace rows.
+        if shape.has_insert_in_with && snap.shards.len() > 1 {
+            return RoutePlan::Refuse {
+                sqlstate: "0A000",
+                message: format!(
+                    "data-modifying WITH containing INSERT into sharded table {:?} refused; run the INSERT separately or override with /*helios:shard=<id>*/",
+                    policy.name
+                ),
+                reason: RouteReason::RefusedKeylessWrite,
+            };
+        }
+
+        // Refuse UPDATE modifying a shard key column across multiple shards (would strand rows).
+        if shape.kind == StmtKind::Update
+            && snap.shards.len() > 1
+            && !shape.updated_columns.is_empty()
+            && policy.key_columns.iter().any(|kc| {
+                let nk = normalize_ident(&kc.name);
+                shape.updated_columns.iter().any(|u| u == &nk)
+            })
+        {
+            return RoutePlan::Refuse {
+                sqlstate: "0A000",
+                message: format!(
+                    "UPDATE modifying shard key column on sharded table {:?} refused across multiple shards; DELETE and re-INSERT the row instead",
+                    policy.name
+                ),
+                reason: RouteReason::RefusedKeylessWrite,
+            };
+        }
+
         // Check residency constraint if configured on table (`residency_column`).
         let mut required_region: Option<String> = None;
         if let Some(res_col) = &policy.residency_column {
@@ -1493,8 +2179,52 @@ impl RoutingPlanCache {
 
         // Handle INSERT tuple resolution (including multi-row INSERT splitter!).
         if shape.kind == StmtKind::Insert {
-            if let Some((_, cols, tuples)) = &shape.insert_tuples {
-                if !tuples.is_empty() {
+            let Some((_, cols, tuples)) = shape
+                .insert_tuples
+                .as_ref()
+                .filter(|(_, _, t)| !t.is_empty())
+            else {
+                if policy.function == ShardFunction::Tenant && session_tenant.is_some() {
+                    if let Ok((shard_idx, slot)) =
+                        resolve_shard_for_key(policy, &[], &[None], raw_tbl, snap, session_tenant)
+                    {
+                        let s = &snap.shards[shard_idx];
+                        return RoutePlan::SingleShard {
+                            shard_idx,
+                            shard_id: s.id.clone(),
+                            target_addr: s.primary.clone(),
+                            slot,
+                            reason: RouteReason::KeyFoundSql,
+                            table: Some(policy.name.clone()),
+                            is_write: true,
+                            set_broadcaster_guc: false,
+                        };
+                    }
+                }
+                if snap.shards.len() == 1 {
+                    let s = &snap.shards[0];
+                    return RoutePlan::SingleShard {
+                        shard_idx: 0,
+                        shard_id: s.id.clone(),
+                        target_addr: s.primary.clone(),
+                        slot: None,
+                        reason: RouteReason::KeyFoundSql,
+                        table: Some(policy.name.clone()),
+                        is_write: true,
+                        set_broadcaster_guc: false,
+                    };
+                }
+                return RoutePlan::Refuse {
+                    sqlstate: "0A000",
+                    message: format!(
+                        "INSERT without provable VALUES tuples refused on sharded table {:?}; use INSERT ... VALUES (...) or override with /*helios:shard=<id>*/",
+                        policy.name
+                    ),
+                    reason: RouteReason::RefusedKeylessWrite,
+                };
+            };
+            {
+                {
                     let eff_cols: &[String] = if !cols.is_empty() {
                         cols.as_slice()
                     } else {
@@ -1577,11 +2307,11 @@ impl RoutingPlanCache {
                                         used_bind = true;
                                     }
                                     let fam = policy.key_columns[k_i].family;
-                                    match expr.resolve(fam, binds) {
+                                    match expr.resolve_with_mode(fam, binds, snap.hash_mode) {
                                         Ok(d) => datums.push(d),
-                                        Err(msg) => {
+                                        Err((sqlstate, msg)) => {
                                             return RoutePlan::Refuse {
-                                                sqlstate: "22003",
+                                                sqlstate,
                                                 message: msg,
                                                 reason: RouteReason::RefusedKeylessWrite,
                                             };
@@ -1692,10 +2422,12 @@ impl RoutingPlanCache {
             }
         }
 
-        // Extract key tuples from WHERE predicates (`k = v` or `k IN (...)`).
+        // Extract key tuples from WHERE predicates (`k = v` or `k IN (...)`),
+        // accepting only unqualified predicates or qualifiers referencing `policy.name`.
         match resolve_where_key_targets(
             policy,
-            &shape.eq_predicates,
+            &shape.qualified_eq_predicates,
+            &shape.table_aliases,
             binds,
             raw_tbl,
             snap,
@@ -1762,7 +2494,7 @@ impl RoutingPlanCache {
                             }
                         }
                         KeylessWritePolicy::FanOut => RoutePlan::BroadcastWrite {
-                            shard_indices: all_shards,
+                            shard_indices: (0..snap.shards.len()).collect(),
                             reason: RouteReason::FanOutWrite,
                             table: Some(policy.name.clone()),
                             set_broadcaster_guc: false,
@@ -1799,7 +2531,7 @@ impl RoutingPlanCache {
                     }
                 } else {
                     RoutePlan::ScatterRead {
-                        shard_indices: all_shards,
+                        shard_indices: (0..snap.shards.len()).collect(),
                         reason: RouteReason::ScatterRead,
                         table: Some(policy.name.clone()),
                     }
@@ -1917,16 +2649,37 @@ type ResolvedShardTargets =
 
 fn resolve_where_key_targets(
     policy: &TablePlacement,
-    preds: &HashMap<String, Vec<ExtractedExpr>>,
+    preds: &[(Option<String>, String, Vec<ExtractedExpr>)],
+    table_aliases: &HashMap<String, String>,
     binds: &[BindValue],
     raw_tbl: &str,
     snap: &ShardMapSnapshot,
     session_tenant: Option<&str>,
 ) -> ResolvedShardTargets {
+    let matches_policy = |qual: &Option<String>| -> bool {
+        let Some(q) = qual.as_deref() else {
+            return true;
+        };
+        if let Some(resolved_tbl) = table_aliases.get(q) {
+            return resolved_tbl == &policy.name;
+        }
+        q == policy.name
+    };
+    let collect_col = |norm_col: &str| -> Vec<&ExtractedExpr> {
+        let mut out = Vec::new();
+        for (qual, col, vals) in preds {
+            if col == norm_col && matches_policy(qual) {
+                out.extend(vals.iter());
+            }
+        }
+        out
+    };
+
     if policy.key_columns.len() == 1 {
         let kc = &policy.key_columns[0];
         let norm_col = normalize_ident(&kc.name);
-        if let Some(exprs) = preds.get(&norm_col) {
+        let exprs = collect_col(&norm_col);
+        if !exprs.is_empty() {
             let mut set = BTreeSet::new();
             let mut first_slot = None;
             let mut used_bind = false;
@@ -1934,7 +2687,7 @@ fn resolve_where_key_targets(
                 if matches!(expr, ExtractedExpr::Param(_)) {
                     used_bind = true;
                 }
-                let d = expr.resolve(kc.family, binds).map_err(|m| ("22003", m))?;
+                let d = expr.resolve_with_mode(kc.family, binds, snap.hash_mode)?;
                 let raw = expr.resolve_raw(binds);
                 let (idx, slot) =
                     resolve_shard_for_key(policy, &[d], &[raw], raw_tbl, snap, session_tenant)?;
@@ -1953,14 +2706,15 @@ fn resolve_where_key_targets(
         let mut all_present = true;
         for kc in &policy.key_columns {
             let norm_col = normalize_ident(&kc.name);
-            let Some(first) = preds.get(&norm_col).and_then(|v| v.first()) else {
+            let exprs = collect_col(&norm_col);
+            let Some(&first) = exprs.first() else {
                 all_present = false;
                 break;
             };
             if matches!(first, ExtractedExpr::Param(_)) {
                 used_bind = true;
             }
-            datums.push(first.resolve(kc.family, binds).map_err(|m| ("22003", m))?);
+            datums.push(first.resolve_with_mode(kc.family, binds, snap.hash_mode)?);
             raws.push(first.resolve_raw(binds));
         }
         if all_present {
@@ -2307,6 +3061,12 @@ pub fn parse_alter_or_drop_table(sql: &str) -> Option<String> {
 /// Return `Some(raw_table)` when `sql` is a columnless `INSERT` or `COPY` targeting a
 /// sharded table whose ordered column list has not yet been learned/configured in `snap`.
 pub fn columnless_write_needs_schema(sql: &str, snap: &ShardMapSnapshot) -> Option<String> {
+    let lead = crate::protocol::skip_leading_comments(sql).as_bytes();
+    if !crate::protocol::leads_with_keyword(lead, "INSERT")
+        && !crate::protocol::leads_with_keyword(lead, "COPY")
+    {
+        return None;
+    }
     let (toks, _) = tokenize_sql(sql);
     let first = toks.first()?;
     let (raw_t, has_col_list) = if first.is_kw("INSERT") {
@@ -3091,7 +3851,10 @@ key_columns = [{ name = "k" }]
         .unwrap();
         let (_, tenant_slot) = resolve_shard_for_key(
             tp,
-            &[parse_datum_for_family(tp.key_columns[0].family, "12345").unwrap()],
+            &[
+                super::super::hash::parse_datum_for_family(tp.key_columns[0].family, "12345")
+                    .unwrap(),
+            ],
             &[Some("12345".into())],
             "tenant_tbl",
             &snap,
@@ -3338,6 +4101,331 @@ key_columns = [{ name = "k" }]
         assert!(matches!(
             plan("UPDATE orders SET total = 0", "all"),
             RoutePlan::BroadcastWrite { .. }
+        ));
+    }
+
+    #[test]
+    fn provable_routing_refuses_unprovable_batches_and_expressions() {
+        let snap = test_snapshot();
+        let cache = RoutingPlanCache::new();
+        let k0 = 42i64; // slot 8039 -> shard-0
+        let k1 = i64::MAX; // slot 14168 -> shard-1
+
+        // Multi-statement targeting different shards must refuse (never misroute to shard-0).
+        match cache.plan(
+            &format!("INSERT INTO orders (customer_id, v) VALUES ({k0}, 1); INSERT INTO orders (customer_id, v) VALUES ({k1}, 2)"),
+            &[],
+            &snap,
+            None,
+            None,
+        ) {
+            RoutePlan::Refuse { sqlstate, .. } => assert_eq!(sqlstate, "0A000"),
+            other => panic!("expected refusal for cross-shard multi-statement: {other:?}"),
+        }
+
+        // Multi-statement mixing BEGIN + single-shard write + COMMIT proves shard-1.
+        match cache.plan(
+            &format!("BEGIN; INSERT INTO orders (customer_id, v) VALUES ({k1}, 2); COMMIT"),
+            &[],
+            &snap,
+            None,
+            None,
+        ) {
+            RoutePlan::SingleShard {
+                shard_id, is_write, ..
+            } => {
+                assert_eq!(shard_id, "shard-1");
+                assert!(is_write);
+            }
+            other => panic!("expected SingleShard shard-1 for BEGIN; INSERT k1; COMMIT: {other:?}"),
+        }
+
+        // Multi-statement mixing unsharded table + sharded table must refuse.
+        match cache.plan(
+            &format!("INSERT INTO settings (k, v) VALUES ('a', '1'); INSERT INTO orders (customer_id, v) VALUES ({k1}, 2)"),
+            &[],
+            &snap,
+            None,
+            None,
+        ) {
+            RoutePlan::Refuse { sqlstate, .. } => assert_eq!(sqlstate, "0A000"),
+            other => panic!("expected refusal for mixed unsharded/sharded batch: {other:?}"),
+        }
+
+        // Multi-statement with all statements targeting the exact same shard succeeds.
+        match cache.plan(
+            &format!("INSERT INTO orders (customer_id, v) VALUES ({k0}, 1); SELECT * FROM orders WHERE customer_id = {k0}"),
+            &[],
+            &snap,
+            None,
+            None,
+        ) {
+            RoutePlan::SingleShard {
+                shard_id, is_write, ..
+            } => {
+                assert_eq!(shard_id, "shard-0");
+                assert!(is_write);
+            }
+            other => panic!("expected SingleShard shard-0: {other:?}"),
+        }
+
+        // Ambiguous backslash/semicolon multi-statement refuses explicitly.
+        match cache.plan(
+            "INSERT INTO orders (customer_id, v) VALUES (42, 'a\\'); COMMIT; --')",
+            &[],
+            &snap,
+            None,
+            None,
+        ) {
+            RoutePlan::Refuse { sqlstate, .. } => assert_eq!(sqlstate, "0A000"),
+            other => panic!("expected refusal for ambiguous backslash quote: {other:?}"),
+        }
+
+        // OR / NOT / arithmetic / subquery predicates never silently narrow to one shard.
+        for sql in [
+            format!("SELECT * FROM orders WHERE customer_id = {k0} OR v > 0"),
+            format!("SELECT * FROM orders WHERE customer_id = {k0} + 1"),
+            format!("SELECT * FROM orders WHERE customer_id IN (SELECT customer_id FROM orders WHERE customer_id = {k0})"),
+            "(SELECT customer_id FROM orders)".to_string(),
+        ] {
+            assert!(
+                matches!(
+                    cache.plan(&sql, &[], &snap, None, None),
+                    RoutePlan::ScatterRead { .. }
+                ),
+                "expected ScatterRead for {sql}"
+            );
+        }
+        assert!(matches!(
+            cache.plan(
+                &format!("DELETE FROM orders WHERE NOT (customer_id = {k0})"),
+                &[],
+                &snap,
+                None,
+                None
+            ),
+            RoutePlan::Refuse {
+                sqlstate: "0A000",
+                ..
+            }
+        ));
+
+        // Qualifier belonging to a different table (`k.customer_id`) does not narrow `orders`.
+        assert!(matches!(
+            cache.plan(
+                &format!("SELECT o.customer_id FROM orders o JOIN countries k ON k.id = o.customer_id WHERE k.customer_id = {k0}"),
+                &[],
+                &snap,
+                None,
+                None
+            ),
+            RoutePlan::ScatterRead { .. }
+        ));
+
+        // INSERT key expression and function must refuse (`0A000`), never silently hash NULL or first operand.
+        for sql in [
+            format!("INSERT INTO orders (customer_id, v) VALUES ({k0} + 1, 1)"),
+            format!("INSERT INTO orders (customer_id, v) VALUES (abs({k1}), 1)"),
+            "INSERT INTO orders (customer_id, v) VALUES (DEFAULT, 1)".to_string(),
+            format!("INSERT INTO orders (customer_id, v) SELECT {k1}, v FROM orders WHERE customer_id = {k0}"),
+            format!("WITH n AS (INSERT INTO orders (customer_id, v) VALUES ({k1}, 1) RETURNING customer_id) SELECT customer_id FROM n"),
+            format!("UPDATE orders SET customer_id = {k1} WHERE customer_id = {k0}"),
+        ] {
+            match cache.plan(&sql, &[], &snap, None, None) {
+                RoutePlan::Refuse { sqlstate, .. } => assert_eq!(sqlstate, "0A000", "{sql}"),
+                other => panic!("expected 0A000 refusal for {sql}, got {other:?}"),
+            }
+        }
+
+        // Non-key expression in INSERT is allowed when the shard key itself is provable.
+        match cache.plan(
+            &format!("INSERT INTO orders (customer_id, v) VALUES ({k0}, 1 / 0), ({k1}, abs(-2))"),
+            &[],
+            &snap,
+            None,
+            None,
+        ) {
+            RoutePlan::MultiRowInsertSplit { per_shard_rows, .. } => {
+                assert_eq!(per_shard_rows.len(), 2);
+            }
+            other => panic!("expected MultiRowInsertSplit with non-key exprs: {other:?}"),
+        }
+
+        // Comma-join and UPDATE ... FROM enforce colocation check.
+        assert!(matches!(
+            cache.plan(
+                "SELECT * FROM orders o, users u WHERE o.customer_id = u.user_id",
+                &[],
+                &snap,
+                None,
+                None
+            ),
+            RoutePlan::Refuse {
+                reason: RouteReason::RefusedNonColocatedJoin,
+                ..
+            }
+        ));
+        assert!(matches!(
+            cache.plan(
+                &format!("UPDATE orders SET v = 1 FROM users WHERE orders.customer_id = {k0}"),
+                &[],
+                &snap,
+                None,
+                None
+            ),
+            RoutePlan::Refuse {
+                reason: RouteReason::RefusedNonColocatedJoin,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn strict_v2_plan_preserves_text_spaces_and_null_literal() {
+        let map = super::super::map::ShardMap::from_config(&ShardingConfig {
+            enabled: true,
+            shards: vec![
+                ShardGroupConfig {
+                    id: "s0".into(),
+                    primary: "127.0.0.1:5431".into(),
+                    slot_ranges: vec![(0, 8191)],
+                    ..Default::default()
+                },
+                ShardGroupConfig {
+                    id: "s1".into(),
+                    primary: "127.0.0.1:5432".into(),
+                    slot_ranges: vec![(8192, 16383)],
+                    ..Default::default()
+                },
+            ],
+            tables: vec![ShardedTableConfig {
+                name: "people".into(),
+                class: TableShardClass::Sharded,
+                key_columns: vec![ShardKeyColumn {
+                    name: "k".into(),
+                    family: KeyFamily::Text,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let cache = RoutingPlanCache::new();
+        let legacy = map.snapshot();
+        map.set_hash_mode(ShardHashMode::StrictV2);
+        let strict = map.snapshot();
+
+        let null_slot = hdb_slot_v1(&[KeyDatum::Null]).unwrap().1;
+        let lit_null_slot = hdb_slot_v1(&[KeyDatum::Text {
+            value: "null".into(),
+            char_trimmed: false,
+        }])
+        .unwrap()
+        .1;
+        let spaced_slot = hdb_slot_v1(&[KeyDatum::Text {
+            value: " s1".into(),
+            char_trimmed: false,
+        }])
+        .unwrap()
+        .1;
+        let trimmed_slot = hdb_slot_v1(&[KeyDatum::Text {
+            value: "s1".into(),
+            char_trimmed: false,
+        }])
+        .unwrap()
+        .1;
+
+        assert_eq!(
+            slot_of(&cache.plan(
+                "SELECT * FROM people WHERE k = 'null'",
+                &[],
+                &legacy,
+                None,
+                None
+            )),
+            Some(null_slot)
+        );
+        assert_eq!(
+            slot_of(&cache.plan(
+                "SELECT * FROM people WHERE k = 'null'",
+                &[],
+                &strict,
+                None,
+                None
+            )),
+            Some(lit_null_slot)
+        );
+        assert_eq!(
+            slot_of(&cache.plan(
+                "SELECT * FROM people WHERE k = ' s1'",
+                &[],
+                &legacy,
+                None,
+                None
+            )),
+            Some(trimmed_slot)
+        );
+        assert_eq!(
+            slot_of(&cache.plan(
+                "SELECT * FROM people WHERE k = ' s1'",
+                &[],
+                &strict,
+                None,
+                None
+            )),
+            Some(spaced_slot)
+        );
+        // True SQL NULL keyword still hashes as KeyDatum::Null even under StrictV2.
+        assert_eq!(
+            slot_of(&cache.plan(
+                "INSERT INTO people (k) VALUES (NULL)",
+                &[],
+                &strict,
+                None,
+                None
+            )),
+            Some(null_slot)
+        );
+        // BindValue::Text("null") stays text under StrictV2.
+        assert_eq!(
+            slot_of(&cache.plan(
+                "SELECT * FROM people WHERE k = $1",
+                &[BindValue::Text("null".into())],
+                &strict,
+                None,
+                None
+            )),
+            Some(lit_null_slot)
+        );
+        // Binary UUID cast emitted by `substitute_pg_binds_typed` stays provable.
+        let uuid_hex = "123e4567-e89b-12d3-a456-426614174000";
+        let uuid_map = ShardMapSnapshot::from_config(&ShardingConfig {
+            enabled: true,
+            shards: vec![ShardGroupConfig {
+                id: "s0".into(),
+                primary: "127.0.0.1:5431".into(),
+                slot_ranges: vec![(0, 16383)],
+                ..Default::default()
+            }],
+            tables: vec![ShardedTableConfig {
+                name: "docs".into(),
+                class: TableShardClass::Sharded,
+                key_columns: vec![ShardKeyColumn {
+                    name: "id".into(),
+                    family: KeyFamily::Uuid,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(matches!(
+            cache.plan(
+                &format!("INSERT INTO docs (id) VALUES ('{uuid_hex}'::uuid)"),
+                &[],
+                &uuid_map,
+                None,
+                None
+            ),
+            RoutePlan::SingleShard { .. }
         ));
     }
 }

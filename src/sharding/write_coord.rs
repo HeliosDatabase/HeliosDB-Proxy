@@ -21,7 +21,7 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
 use super::extractor::resolve_shard_for_key;
-use super::hash::parse_datum_for_family;
+use super::hash::{parse_datum_for_family_with_mode, KeyDatum, ShardHashMode};
 use super::map::{ShardMap, ShardMapSnapshot};
 
 /// Fault injection step for testing durable 2PC crash recovery (`S3`).
@@ -1188,14 +1188,37 @@ pub struct CopySplitTarget<'a> {
     pub session_tenant: Option<&'a str>,
 }
 
-/// Parse incoming `COPY ... FROM STDIN` text/CSV rows and route each row to its owning shard (`S3`).
+/// Parse incoming `COPY ... FROM STDIN` text/CSV rows and route each row to its owning shard (`S3`)
+/// using [`ShardHashMode::LegacyV1`] for backward compatibility.
 pub fn split_copy_rows_by_shard(
     data: &[u8],
     target: &CopySplitTarget<'_>,
 ) -> Result<ShardCopyRows, ShardingSqlError> {
+    split_copy_rows_by_shard_with_mode(data, target, target.snap.hash_mode)
+}
+
+/// Parse incoming `COPY ... FROM STDIN` text/CSV rows under an explicit [`ShardHashMode`].
+///
+/// Treats `\N` directly as [`KeyDatum::Null`] so literal `"null"` strings stay distinct
+/// under [`ShardHashMode::StrictV2`].
+pub fn split_copy_rows_by_shard_with_mode(
+    data: &[u8],
+    target: &CopySplitTarget<'_>,
+    hash_mode: ShardHashMode,
+) -> Result<ShardCopyRows, ShardingSqlError> {
     let text = std::str::from_utf8(data)
         .map_err(|e| ("22021", format!("COPY payload is not valid UTF-8: {e}")))?;
     let mut by_shard: ShardCopyRows = BTreeMap::new();
+    let policy = super::map::TablePlacement {
+        name: target.table_name.to_string(),
+        class: crate::config::TableShardClass::Sharded,
+        key_columns: target.key_columns.to_vec(),
+        columns: Vec::new(),
+        function: target.function,
+        keyless_write: crate::config::KeylessWritePolicy::Refuse,
+        colocation_group: None,
+        residency_column: None,
+    };
 
     for (line_idx, raw_line) in text.lines().enumerate() {
         if raw_line.is_empty() || raw_line == "\\." {
@@ -1216,32 +1239,22 @@ pub fn split_copy_rows_by_shard(
                     ),
                 )
             })?;
-            let clean = if field == "\\N" {
-                "NULL"
-            } else {
-                field.trim_matches('"')
-            };
-            let d = parse_datum_for_family(kc.family, clean).map_err(|e| {
+            if field == "\\N" {
+                datums.push(KeyDatum::Null);
+                raws.push(None);
+                continue;
+            }
+            let clean = field.trim_matches('"');
+            let d = parse_datum_for_family_with_mode(kc.family, clean, hash_mode).map_err(|e| {
                 (
                     e.sqlstate(),
                     format!("COPY input row {}: {e}", line_idx + 1),
                 )
             })?;
             datums.push(d);
-            raws.push((clean != "NULL").then(|| clean.to_string()));
+            raws.push(Some(clean.to_string()));
         }
 
-        // Reuse the extractor's policy lookup cleanly via a temporary TablePlacement:
-        let policy = super::map::TablePlacement {
-            name: target.table_name.to_string(),
-            class: crate::config::TableShardClass::Sharded,
-            key_columns: target.key_columns.to_vec(),
-            columns: Vec::new(),
-            function: target.function,
-            keyless_write: crate::config::KeylessWritePolicy::Refuse,
-            colocation_group: None,
-            residency_column: None,
-        };
         let (shard_idx, _slot) = resolve_shard_for_key(
             &policy,
             &datums,
