@@ -163,8 +163,10 @@ async fn a_statement_that_names_a_moment_is_parsed_each_time() {
     }
 }
 
-/// The mirror takes simple queries only. A write it did not take keeps
-/// `migration_ready` false; a read does not.
+/// Committed autocommit extended writes with text params are mirrored via
+/// `offer_extended_write`; writes the mirror cannot take (binary-format bound
+/// params or multi-statement `BEGIN; ...; COMMIT`) keep `migration_ready`
+/// false, while reads do not.
 #[tokio::test]
 async fn a_write_the_mirror_did_not_take_is_counted() {
     let target = FakeBackend::start(None).await;
@@ -181,8 +183,27 @@ async fn a_write_the_mirror_did_not_take_is_counted() {
     assert_served(&a.until_ready().await, b'I');
     assert_served(&a.query("insert into t values (1)").await, b'I');
     assert_eq!(unmirrored(), 0);
+    // Autocommit extended write without binary params is mirrored.
     a.send(&[cycle("insert into t values (2)"), sync()].concat())
         .await;
+    assert_served(&a.until_ready().await, b'I');
+    assert_eq!(unmirrored(), 0);
+    // Binary-format extended write cannot be safely mirrored as text.
+    let mut bin_bind = [cstring(""), cstring("")].concat();
+    bin_bind.extend_from_slice(&1u16.to_be_bytes()); // 1 parameter format code
+    bin_bind.extend_from_slice(&1u16.to_be_bytes()); // binary format
+    bin_bind.extend_from_slice(&1u16.to_be_bytes()); // 1 parameter value
+    bin_bind.extend_from_slice(&4u32.to_be_bytes());
+    bin_bind.extend_from_slice(&[0, 0, 0, 2]);
+    bin_bind.extend_from_slice(&0u16.to_be_bytes()); // default result formats
+    let bin_write = [
+        parse("", "insert into t values ($1)"),
+        wire(b'B', &bin_bind),
+        execute(),
+        sync(),
+    ]
+    .concat();
+    a.send(&bin_write).await;
     assert_served(&a.until_ready().await, b'I');
     assert_eq!(unmirrored(), 1);
     // The first word of a statement decides whether the mirror takes it.

@@ -926,7 +926,7 @@ impl ProxyServer {
             }
             let to = (lead + 1..words.len())
                 .find(|&i| kw(i, "TO"))
-                .and_then(|i| end_of(i));
+                .and_then(end_of);
             match (eq, to) {
                 (Some(e), Some(t)) => e.min(t),
                 (Some(e), None) => e,

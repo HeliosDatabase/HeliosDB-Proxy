@@ -5581,12 +5581,16 @@ impl ProxyServer {
                                 config,
                             );
                         }
-                        // The mirror takes simple queries only.
+                        // Autocommit Sync-terminated extended writes are offered
+                        // via `offer_extended_batch_committed` in `relay.rs`;
+                        // Flush-split or in-transaction extended writes remain
+                        // unmirrored until full tx staging is active.
                         let mirror = state.mirror.as_ref().filter(|_| {
                             delivered
                                 && runs
                                 && state.cutover.load().is_none()
                                 && !session.cycle_errored.load(Ordering::Relaxed)
+                                && (!wait_ready || session.in_transaction.load(Ordering::Relaxed))
                         });
                         if let Some(mirror) = mirror {
                             let ran = super::sql_prepared::executed_texts(

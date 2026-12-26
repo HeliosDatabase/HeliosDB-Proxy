@@ -3021,6 +3021,7 @@ impl ProxyServer {
                 }
             }
         }
+        let mirror_flip_epoch = state.mirror.as_ref().map(|m| m.flip_epoch());
         if let Err((e, phase)) = Self::tr_write_batch(
             &mut backend.stream,
             &batch[written..],
@@ -3253,6 +3254,23 @@ impl ProxyServer {
                             );
                             Self::abandon_conn(conns, &target, session, state).await;
                         }
+                    }
+                }
+                if wait_ready
+                    && !session.cycle_errored.load(Ordering::Relaxed)
+                    && !session.in_transaction.load(Ordering::Relaxed)
+                {
+                    if let Some(mirror) = state.mirror.as_ref() {
+                        crate::mirror::offer_extended_batch_committed(
+                            Some(mirror),
+                            batch,
+                            unnamed
+                                .or(reparked)
+                                .or(prior_unnamed)
+                                .map(|(parse, _)| &parse[..]),
+                            registry,
+                            mirror_flip_epoch,
+                        );
                     }
                 }
                 Ok((Some(target), sent + injected))
@@ -5331,5 +5349,284 @@ mod relay_coalesce_tests {
                 assert_eq!(got.map(|a| a.is_ok()), want.map(|a| a.is_ok()), "{text}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn extended_write_mirrors_pre_and_post_flip_while_reads_and_errors_do_not() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn wire(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        fn parse_msg(name: &str, sql: &str) -> bytes::Bytes {
+            let mut p = name.as_bytes().to_vec();
+            p.push(0);
+            p.extend_from_slice(sql.as_bytes());
+            p.push(0);
+            p.extend_from_slice(&0u16.to_be_bytes());
+            bytes::Bytes::from(wire(b'P', &p))
+        }
+
+        fn bind_exec_sync(stmt: &str, param: &str) -> bytes::Bytes {
+            let mut b = vec![0];
+            b.extend_from_slice(stmt.as_bytes());
+            b.push(0);
+            b.extend_from_slice(&0u16.to_be_bytes()); // text format
+            b.extend_from_slice(&1u16.to_be_bytes()); // 1 param
+            b.extend_from_slice(&(param.len() as i32).to_be_bytes());
+            b.extend_from_slice(param.as_bytes());
+            b.extend_from_slice(&0u16.to_be_bytes());
+            let mut e = vec![0];
+            e.extend_from_slice(&0u32.to_be_bytes());
+            bytes::Bytes::from([wire(b'B', &b), wire(b'E', &e), wire(b'S', &[])].concat())
+        }
+
+        async fn drain_until_rfq(peer: &mut TcpStream) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 256];
+            loop {
+                let n = peer.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                let mut at = 0;
+                while at + 5 <= buf.len() {
+                    let tag = buf[at];
+                    let len =
+                        u32::from_be_bytes([buf[at + 1], buf[at + 2], buf[at + 3], buf[at + 4]])
+                            as usize;
+                    if at + 1 + len > buf.len() {
+                        break;
+                    }
+                    if tag == b'Z' {
+                        return;
+                    }
+                    at += 1 + len;
+                }
+            }
+        }
+
+        let (client_sock, mut client_peer) = socket_pair().await;
+        let (backend_sock, mut backend_peer) = socket_pair().await;
+        let node = backend_sock.peer_addr().unwrap().to_string();
+
+        let mut cfg = ProxyConfig::default();
+        cfg.nodes.clear();
+        cfg.add_node(&node, "primary").unwrap();
+        cfg.mirror.enabled = true;
+        cfg.mirror.backend_host = "127.0.0.1".into();
+        cfg.mirror.backend_port = 1;
+        let server = ProxyServer::new(cfg.clone()).unwrap();
+        let mirror = server.state.mirror.as_ref().expect("mirror enabled");
+
+        let session = ClientSession::new_for_test();
+        let mut conns = ConnMap::default();
+        let mut bc = BackendConn::new(backend_sock);
+        bc.prepared.insert("w1".to_string());
+        bc.prepared.insert("r1".to_string());
+        conns.insert(node.clone(), bc);
+        let mut client = ClientStream::Plain(client_sock);
+
+        let backend_task = tokio::spawn(async move {
+            let mut scratch = [0u8; 512];
+            for reply in [
+                [
+                    wire(b'2', &[]),
+                    wire(b'C', b"INSERT 0 1\0"),
+                    wire(b'Z', b"I"),
+                ]
+                .concat(),
+                [wire(b'2', &[]), wire(b'C', b"SELECT 1\0"), wire(b'Z', b"I")].concat(),
+                [
+                    wire(b'2', &[]),
+                    wire(b'E', b"SERROR\0C23505\0Mdup\0\0"),
+                    wire(b'Z', b"I"),
+                ]
+                .concat(),
+                [
+                    wire(b'2', &[]),
+                    wire(b'C', b"INSERT 0 1\0"),
+                    wire(b'Z', b"I"),
+                ]
+                .concat(),
+            ] {
+                let n = backend_peer.read(&mut scratch).await.unwrap();
+                assert!(n > 0);
+                backend_peer.write_all(&reply).await.unwrap();
+            }
+        });
+
+        let registry = HashMap::from([
+            (
+                "w1".to_string(),
+                parse_msg("w1", "INSERT INTO items(v) VALUES ($1)"),
+            ),
+            (
+                "r1".to_string(),
+                parse_msg("r1", "SELECT v FROM items WHERE v = $1"),
+            ),
+        ]);
+
+        // 1. Pre-flip committed extended write => enqueued & retained as pre_flip.
+        let batch_w1 = bind_exec_sync("w1", "alpha");
+        let rep_w1 = vec!["w1".to_string()];
+        let mut fault = None;
+        ProxyServer::forward_extended_batch(
+            ForwardCtx {
+                client: &mut client,
+                conns: &mut conns,
+                current_node: Some(&node),
+                reads: &ReadRouting::OFF,
+                session: &session,
+                state: &server.state,
+                config: &cfg,
+                fault: &mut fault,
+                continues_cycle: None,
+            },
+            ExtBatch {
+                batch: &batch_w1,
+                route_sql: Some("INSERT INTO items(v) VALUES ($1)"),
+                wait_ready: true,
+                defines: &[],
+                unnamed: None,
+                reparked: None,
+                stmt_facts: None,
+                unnamed_facts: None,
+                prior_unnamed: None,
+            },
+            &rep_w1,
+            &registry,
+            0,
+            &RouteOverride::None,
+        )
+        .await
+        .unwrap();
+        drain_until_rfq(&mut client_peer).await;
+        assert_eq!(mirror.metrics.enqueued.load(Ordering::Relaxed), 1);
+        assert_eq!(mirror.metrics.post_flip_retained.load(Ordering::Relaxed), 0);
+
+        // 2. Extended read => untouched.
+        let batch_r1 = bind_exec_sync("r1", "alpha");
+        let rep_r1 = vec!["r1".to_string()];
+        let mut fault = None;
+        ProxyServer::forward_extended_batch(
+            ForwardCtx {
+                client: &mut client,
+                conns: &mut conns,
+                current_node: Some(&node),
+                reads: &ReadRouting::OFF,
+                session: &session,
+                state: &server.state,
+                config: &cfg,
+                fault: &mut fault,
+                continues_cycle: None,
+            },
+            ExtBatch {
+                batch: &batch_r1,
+                route_sql: Some("SELECT v FROM items WHERE v = $1"),
+                wait_ready: true,
+                defines: &[],
+                unnamed: None,
+                reparked: None,
+                stmt_facts: None,
+                unnamed_facts: None,
+                prior_unnamed: None,
+            },
+            &rep_r1,
+            &registry,
+            0,
+            &RouteOverride::None,
+        )
+        .await
+        .unwrap();
+        drain_until_rfq(&mut client_peer).await;
+        assert_eq!(mirror.metrics.enqueued.load(Ordering::Relaxed), 1);
+
+        // 3. Backend-errored extended write => not mirrored.
+        let batch_err = bind_exec_sync("w1", "dup");
+        let mut fault = None;
+        ProxyServer::forward_extended_batch(
+            ForwardCtx {
+                client: &mut client,
+                conns: &mut conns,
+                current_node: Some(&node),
+                reads: &ReadRouting::OFF,
+                session: &session,
+                state: &server.state,
+                config: &cfg,
+                fault: &mut fault,
+                continues_cycle: None,
+            },
+            ExtBatch {
+                batch: &batch_err,
+                route_sql: Some("INSERT INTO items(v) VALUES ($1)"),
+                wait_ready: true,
+                defines: &[],
+                unnamed: None,
+                reparked: None,
+                stmt_facts: None,
+                unnamed_facts: None,
+                prior_unnamed: None,
+            },
+            &rep_w1,
+            &registry,
+            0,
+            &RouteOverride::None,
+        )
+        .await
+        .unwrap();
+        drain_until_rfq(&mut client_peer).await;
+        assert_eq!(mirror.metrics.enqueued.load(Ordering::Relaxed), 1);
+
+        // 4. Post-flip extended write => retained for rollback_flip, not re-enqueued.
+        session.cycle_errored.store(false, Ordering::Relaxed);
+        mirror.mark_flipped();
+        let batch_post = bind_exec_sync("w1", "beta");
+        let mut fault = None;
+        ProxyServer::forward_extended_batch(
+            ForwardCtx {
+                client: &mut client,
+                conns: &mut conns,
+                current_node: Some(&node),
+                reads: &ReadRouting::OFF,
+                session: &session,
+                state: &server.state,
+                config: &cfg,
+                fault: &mut fault,
+                continues_cycle: None,
+            },
+            ExtBatch {
+                batch: &batch_post,
+                route_sql: Some("INSERT INTO items(v) VALUES ($1)"),
+                wait_ready: true,
+                defines: &[],
+                unnamed: None,
+                reparked: None,
+                stmt_facts: None,
+                unnamed_facts: None,
+                prior_unnamed: None,
+            },
+            &rep_w1,
+            &registry,
+            0,
+            &RouteOverride::None,
+        )
+        .await
+        .unwrap();
+        drain_until_rfq(&mut client_peer).await;
+        assert_eq!(mirror.metrics.enqueued.load(Ordering::Relaxed), 1);
+        assert_eq!(mirror.metrics.post_flip_retained.load(Ordering::Relaxed), 1);
+        let rolled = mirror.rollback_flip();
+        assert_eq!(rolled.len(), 1);
+        assert_eq!(rolled[0].tx.origin, crate::mirror::MirrorOrigin::Extended);
+        assert_eq!(
+            rolled[0].tx.statements[0].params,
+            vec![Some("beta".to_string())]
+        );
+
+        backend_task.await.unwrap();
     }
 }
