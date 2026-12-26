@@ -1730,8 +1730,11 @@ impl ProxyServer {
                 Bound::Other
             }
         };
-        if !set_like_or_tx && !crate::protocol::contains_ci_bytes(sql, "set_config") {
-            // One comment skip, a few prefix compares, one byte search.
+        if !set_like_or_tx
+            && (memchr::memchr(b'(', sql).is_none()
+                || !crate::protocol::contains_ci_bytes(sql, "set_config"))
+        {
+            // One comment skip, a few prefix compares, and a memchr for `(`.
             return plain();
         }
         // Not UTF-8 (a client_encoding such as LATIN1): read the statement's
@@ -2260,23 +2263,47 @@ impl ProxyServer {
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
     ) {
+        let sql = sql.strip_suffix(&[0]).unwrap_or(sql);
+        let core = sql.trim_ascii_end();
+        let single = memchr::memchr(b';', core).is_none_or(|i| i + 1 == core.len());
+        if single {
+            let bound = Self::tr_bound(sql);
+            // Fast path: a single idle, non-setting, non-tx statement (e.g.
+            // autocommit SELECT/INSERT/UPDATE/DELETE) leaves session settings
+            // untouched — skip `ExtSetCycle` allocation/bookkeeping entirely.
+            if matches!(bound, Bound::Other)
+                && b.before == b'I'
+                && b.after == b'I'
+                && !tr.simple_cycle.is_open()
+            {
+                if Self::tr_tx_settings_open(tr) {
+                    Self::tr_settle_tx(tr, None, session, state);
+                }
+                return;
+            }
+            let mut cycle = std::mem::take(&mut tr.simple_cycle);
+            cycle.set_limit(state.limits.tr_max_cycle_statements);
+            match bound {
+                // PostgreSQL parses the whole query first: one it rejects
+                // ran nothing.
+                Bound::Unknown if b.failed => {}
+                one => {
+                    cycle.on_bind(b"", one);
+                    cycle.on_execute(b"");
+                }
+            }
+            let outcome = cycle.at_boundary(b);
+            tr.simple_cycle = cycle;
+            Self::tr_ext_set_outcome(tr, outcome, b.after == b'I', session, state);
+            return;
+        }
         let mut cycle = std::mem::take(&mut tr.simple_cycle);
         cycle.set_limit(state.limits.tr_max_cycle_statements);
         let mut run = |bound: Bound| {
             cycle.on_bind(b"", bound);
             cycle.on_execute(b"");
         };
-        let sql = sql.strip_suffix(&[0]).unwrap_or(sql);
-        let core = sql.trim_ascii_end();
-        let single = memchr::memchr(b';', core).is_none_or(|i| i + 1 == core.len());
-        if single {
-            match Self::tr_bound(sql) {
-                // PostgreSQL parses the whole query first: one it rejects
-                // ran nothing.
-                Bound::Unknown if b.failed => {}
-                one => run(one),
-            }
-        } else {
+        {
             let text = String::from_utf8_lossy(sql);
             let lossy = matches!(text, std::borrow::Cow::Owned(_));
             match crate::replay_sql::split_statements(&text) {
@@ -3287,6 +3314,19 @@ impl ProxyServer {
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
     ) {
+        let sql = Self::simple_request_sql(msg);
+        Self::tr_after_simple_with_sql(tr, msg, sql, session, state).await;
+    }
+
+    /// Bookkeeping after a simple-query response, reusing a caller-validated
+    /// SQL slice so the hot path does not re-scan and re-validate UTF-8.
+    pub(super) async fn tr_after_simple_with_sql(
+        tr: &mut TrSession,
+        msg: &Message,
+        sql: Option<&str>,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+    ) {
         let incomplete_cycle = tr.ext_cycle.take().is_some();
         if std::mem::take(&mut tr.ext_cycle_dropped) || incomplete_cycle {
             // A simple Query can follow a Flush without Sync. The current
@@ -3294,7 +3334,6 @@ impl ProxyServer {
             // replay a transaction from this incomplete history.
             session.tr_replay_tainted.store(true, Ordering::Relaxed);
         }
-        let sql = Self::simple_request_sql(msg);
         if sql.is_none() {
             // Text that is not UTF-8 cannot be recorded, so a transaction it
             // is part of cannot be run again.

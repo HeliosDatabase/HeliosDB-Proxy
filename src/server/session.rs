@@ -979,6 +979,20 @@ pub(super) struct BackendConn {
     /// Whether `applied_guc_digest` changed `ROLE` or `SESSION AUTHORIZATION`.
     #[cfg(feature = "pool-modes")]
     pub(super) applied_guc_role: bool,
+    /// Domain-separated SHA-256 digest of the last owner identity
+    /// `(user, database, role, tenant, GUC digest, role_changed)` that ran on
+    /// this socket (Row 14). `None` on a fresh socket.
+    #[cfg(feature = "pool-modes")]
+    pub(super) owner_key_hash: Option<[u8; 32]>,
+    /// Whether the previous owner changed `ROLE` or `SESSION AUTHORIZATION`,
+    /// requiring `RESET SESSION AUTHORIZATION; RESET ROLE;` ahead of
+    /// `reset_query` when the owner changes (Row 14).
+    #[cfg(feature = "pool-modes")]
+    pub(super) owner_role_changed: bool,
+    /// Deferred owner-change reset pending ahead of the next batch on this
+    /// socket (Row 14): pipelined in the same write as the next extended batch.
+    #[cfg(feature = "pool-modes")]
+    pub(super) pending_owner_reset: bool,
     /// The server reported `in_hot_standby = on` when this socket started
     /// (PostgreSQL 14+): it was a standby then, and writes on it fail until a
     /// promotion completes. `false` when not reported (other PG-wire
@@ -1069,6 +1083,12 @@ impl BackendConn {
             applied_guc_digest: [0; 32],
             #[cfg(feature = "pool-modes")]
             applied_guc_role: false,
+            #[cfg(feature = "pool-modes")]
+            owner_key_hash: None,
+            #[cfg(feature = "pool-modes")]
+            owner_role_changed: false,
+            #[cfg(feature = "pool-modes")]
+            pending_owner_reset: false,
             hot_standby: false,
             session_locks: false,
             backend_key: None,
@@ -1124,6 +1144,93 @@ impl BackendConn {
             peer: self.peer,
             settings,
             opened_at: self.opened_at,
+        }
+    }
+
+    /// Compute the domain-separated owner identity digest for Row 14
+    /// (`[pool_mode] reset_on_owner_change`). Any change in user, database,
+    /// effective role, tenant, session GUC state, or role-change flag produces
+    /// a distinct 256-bit digest so state never leaks across identities.
+    #[cfg(feature = "pool-modes")]
+    pub(crate) fn compute_owner_identity_digest(
+        user: &str,
+        database: &str,
+        role: Option<&str>,
+        tenant: Option<&str>,
+        guc_digest: [u8; 32],
+        has_role_change: bool,
+    ) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"helios.pool.owner.v1\0");
+        for part in [user, database, role.unwrap_or(""), tenant.unwrap_or("")] {
+            hasher.update((part.len() as u32).to_be_bytes());
+            hasher.update(part.as_bytes());
+        }
+        hasher.update(guc_digest);
+        hasher.update([u8::from(has_role_change)]);
+        hasher.finalize().into()
+    }
+
+    /// Encode the wire `Query` frame that resets session state on an owner
+    /// change (`RESET SESSION AUTHORIZATION; RESET ROLE; <reset_query>` when
+    /// the prior owner altered role/authorization, else `<reset_query>`).
+    #[cfg(feature = "pool-modes")]
+    pub(crate) fn build_owner_reset_wire(reset_query: &str, role_changed: bool) -> Vec<u8> {
+        let base = if reset_query.trim().is_empty() {
+            "DISCARD ALL"
+        } else {
+            reset_query.trim()
+        };
+        let sql = if role_changed {
+            format!("RESET SESSION AUTHORIZATION; RESET ROLE; {base}")
+        } else {
+            base.to_string()
+        };
+        let len = (4 + sql.len() + 1) as u32;
+        let mut wire = Vec::with_capacity(1 + len as usize);
+        wire.push(b'Q');
+        wire.extend_from_slice(&len.to_be_bytes());
+        wire.extend_from_slice(sql.as_bytes());
+        wire.push(0);
+        wire
+    }
+
+    /// Decide whether switching this connection to `new_owner_hash` requires a
+    /// pipelined reset frame (Row 14): same owner on a clean socket skips the
+    /// reset; any owner change or dirty/pending flag emits a reset frame.
+    #[cfg(feature = "pool-modes")]
+    pub(crate) fn plan_owner_transition(
+        &mut self,
+        new_owner_hash: [u8; 32],
+        new_owner_role_changed: bool,
+        reset_query: &str,
+    ) -> Option<Vec<u8>> {
+        let same_owner = self.owner_key_hash == Some(new_owner_hash);
+        let fresh_clean = self.owner_key_hash.is_none()
+            && !self.pending_owner_reset
+            && !self.dirty
+            && !self.non_guc_dirty;
+        let needs_reset =
+            self.pending_owner_reset || (!fresh_clean && (!same_owner || self.non_guc_dirty));
+        if needs_reset {
+            let role_reset = self.owner_role_changed || self.applied_guc_role;
+            let wire = Self::build_owner_reset_wire(reset_query, role_reset);
+            self.owner_key_hash = Some(new_owner_hash);
+            self.owner_role_changed = new_owner_role_changed;
+            self.pending_owner_reset = false;
+            self.dirty = false;
+            self.non_guc_dirty = false;
+            self.prepared.clear();
+            self.stale.clear();
+            self.unnamed_sig = None;
+            self.unnamed_untracked = false;
+            self.unnamed_stale = UnnamedStale::default();
+            Some(wire)
+        } else {
+            self.owner_key_hash = Some(new_owner_hash);
+            self.owner_role_changed |= new_owner_role_changed;
+            None
         }
     }
 

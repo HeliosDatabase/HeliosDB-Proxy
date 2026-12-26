@@ -20,6 +20,7 @@ mod commit_flush;
 mod ext_set;
 mod mcp_memory;
 mod node_overrides;
+mod perf_core;
 mod pg_compat_matrix;
 mod prepared_commit_flush;
 mod read_offload;

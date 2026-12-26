@@ -147,6 +147,8 @@ mod schema_route;
 
 mod responses;
 
+pub(crate) mod vectored_io;
+
 mod hooks;
 
 mod health;

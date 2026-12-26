@@ -52,6 +52,12 @@ impl ClientStream {
         }
     }
 
+    /// Write multiple slices in order: uses `writev` on plaintext TCP and
+    /// coalesced single-record write + flush on TLS.
+    pub(crate) async fn write_all_slices(&mut self, slices: &[&[u8]]) -> std::io::Result<()> {
+        crate::server::vectored_io::write_all_slices(self, slices).await
+    }
+
     /// The peer certificate subject (DER-encoded leaf), if the client
     /// presented one during an mTLS handshake. Used for identity mapping.
     pub fn peer_cert_present(&self) -> bool {
@@ -119,6 +125,24 @@ impl AsyncWrite for ClientStream {
         match self.get_mut() {
             ClientStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             ClientStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            ClientStream::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            ClientStream::Tls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            ClientStream::Plain(s) => s.is_write_vectored(),
+            ClientStream::Tls(s) => s.is_write_vectored(),
         }
     }
 }
@@ -410,5 +434,69 @@ mod tests {
         cfg.ca_path = Some(fixture("server-ec.pkcs8.pem"));
         let e = err(&cfg);
         assert!(e.starts_with("building client verifier"), "{e}");
+    }
+
+    /// Row 21: `ClientStream::write_all_slices` over real rustls TLS transfers
+    /// a 10 MiB multi-slice payload byte-identically and flushes the tail so
+    /// rustls holds no unsent ciphertext.
+    #[tokio::test]
+    async fn tls_write_all_slices_transfers_10_mib_without_held_tail() {
+        use tokio::io::AsyncReadExt;
+
+        const TOTAL: usize = 10 * 1024 * 1024;
+        const CHUNKS: usize = 64;
+        const CHUNK_LEN: usize = TOTAL / CHUNKS;
+
+        let acceptor = build_tls_acceptor(&tls("server-ec.pem", "server-ec.pkcs8.pem")).unwrap();
+        let connector = connector();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let mut stream = ClientStream::Tls(Box::new(tls));
+            let hdr = [b'D', 0, 0, 0, 10];
+            let mut body = vec![0u8; CHUNK_LEN - hdr.len()];
+            for (i, b) in body.iter_mut().enumerate() {
+                *b = ((i * 31 + 7) & 0xff) as u8;
+            }
+            for _ in 0..CHUNKS {
+                stream.write_all_slices(&[&hdr, &body]).await.unwrap();
+            }
+            let ClientStream::Tls(ref inner) = stream else {
+                unreachable!()
+            };
+            assert!(
+                !inner.get_ref().1.wants_write(),
+                "rustls must not retain unsent tail bytes after write_all_slices"
+            );
+            // Keep open until client finishes reading.
+            let mut eof = [0u8; 1];
+            let _ = stream.read(&mut eof).await;
+        });
+
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let name = "localhost".try_into().unwrap();
+        let mut client = connector.connect(name, tcp).await.unwrap();
+        let mut received = vec![0u8; TOTAL];
+        client.read_exact(&mut received).await.unwrap();
+        drop(client);
+        server.await.unwrap();
+
+        let mut expected_chunk = Vec::with_capacity(CHUNK_LEN);
+        expected_chunk.extend_from_slice(&[b'D', 0, 0, 0, 10]);
+        for i in 0..(CHUNK_LEN - 5) {
+            expected_chunk.push(((i * 31 + 7) & 0xff) as u8);
+        }
+        for c in 0..CHUNKS {
+            let start = c * CHUNK_LEN;
+            assert_eq!(
+                &received[start..start + CHUNK_LEN],
+                expected_chunk.as_slice(),
+                "mismatch in TLS chunk {c}"
+            );
+        }
     }
 }

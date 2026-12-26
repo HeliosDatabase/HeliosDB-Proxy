@@ -64,6 +64,19 @@ pub(super) trait BackendIo:
 
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> BackendIo for T {}
 
+/// Result of the PostgreSQL startup handshake ([`ProxyServer::handle_startup`]).
+pub(super) enum StartupOutcome {
+    /// Connected and authenticated to a backend node.
+    Connected(crate::backend::Stream, String),
+    /// Row 18 Step 2: proxy-terminated login completed without dialing a
+    /// backend socket; the first statement checks out or dials on demand.
+    #[cfg(feature = "pool-modes")]
+    Deferred(String),
+    /// Startup ended cleanly without entering the query loop (SSL decline,
+    /// `CancelRequest`, refusal, or EOF).
+    Done,
+}
+
 impl ProxyServer {
     /// Read one startup-phase message (`Startup`, `SSLRequest` or
     /// `CancelRequest`) from a client stream, appending whatever it reads into
@@ -188,7 +201,7 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         config: &ProxyConfig,
         error_response_started: &mut bool,
-    ) -> Result<(Option<crate::backend::Stream>, String)> {
+    ) -> Result<StartupOutcome> {
         // Use the message already read during TLS negotiation, or read one
         // now (the TLS case, where the real startup follows the handshake).
         let mut startup_msg = match pre {
@@ -196,7 +209,7 @@ impl ProxyServer {
             None => match Self::read_startup_packet(client_stream, buffer).await? {
                 Some(msg) => Some(msg),
                 // Client closed before sending a complete startup message.
-                None => return Ok((None, String::new())),
+                None => return Ok(StartupOutcome::Done),
             },
         };
 
@@ -212,7 +225,7 @@ impl ProxyServer {
                     ));
                 }
                 Some(msg) => Some(msg),
-                None => return Ok((None, String::new())),
+                None => return Ok(StartupOutcome::Done),
             };
         }
 
@@ -235,7 +248,7 @@ impl ProxyServer {
                 // Forward the cancel to the backend that owns this key, then
                 // close (the client opened this connection only to cancel).
                 Self::forward_cancel_request(state, &key).await;
-                Ok((None, String::new()))
+                Ok(StartupOutcome::Done)
             }
             Some(StartupPacket::Startup {
                 protocol_version,
@@ -253,7 +266,7 @@ impl ProxyServer {
                     );
                     *error_response_started = true;
                     let _ = client_stream.write_all(&err).await;
-                    return Ok((None, String::new()));
+                    return Ok(StartupOutcome::Done);
                 }
                 Self::connect_and_authenticate(
                     client_stream,
@@ -473,7 +486,7 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         config: &ProxyConfig,
         error_response_started: &mut bool,
-    ) -> Result<(Option<crate::backend::Stream>, String)> {
+    ) -> Result<StartupOutcome> {
         // pg_hba-style admission: reject disallowed (user, database, client
         // pg_hba-style admission: in `passthrough` and `scram` modes, `user`
         // is already the PostgreSQL role, so reject disallowed `(user, database,
@@ -502,7 +515,7 @@ impl ProxyServer {
             );
             *error_response_started = true;
             let _ = client_stream.write_all(&err).await;
-            return Ok((None, String::new()));
+            return Ok(StartupOutcome::Done);
         }
 
         #[cfg(any(feature = "auth-proxy", feature = "oads"))]
@@ -566,7 +579,7 @@ impl ProxyServer {
                             let err = refusal.encode_pg_error("FATAL", None);
                             *error_response_started = true;
                             let _ = client_stream.write_all(&err).await;
-                            return Ok((None, String::new()));
+                            return Ok(StartupOutcome::Done);
                         }
                     }
                 }
@@ -596,7 +609,7 @@ impl ProxyServer {
                 )
                 .await
                 else {
-                    return Ok((None, String::new()));
+                    return Ok(StartupOutcome::Done);
                 };
                 base_params.insert("user".to_string(), granted.role.clone());
                 if !params.contains_key("database") && !user.is_empty() {
@@ -634,7 +647,7 @@ impl ProxyServer {
                     );
                     *error_response_started = true;
                     let _ = client_stream.write_all(&err).await;
-                    return Ok((None, String::new()));
+                    return Ok(StartupOutcome::Done);
                 }
                 Ok(Ok(())) => {}
             }
@@ -666,7 +679,7 @@ impl ProxyServer {
                     let err = Self::create_fatal_response("28000", "login refused");
                     *error_response_started = true;
                     let _ = client_stream.write_all(&err).await;
-                    return Ok((None, String::new()));
+                    return Ok(StartupOutcome::Done);
                 }
             }
             if matches!(e, ProxyError::Auth(_)) {
@@ -712,7 +725,7 @@ impl ProxyServer {
             )
             .await
             {
-                return Ok((None, String::new()));
+                return Ok(StartupOutcome::Done);
             }
         }
 
@@ -787,7 +800,7 @@ impl ProxyServer {
                     *error_response_started = true;
                     let _ = client_stream.write_all(&err).await;
                 }
-                return Ok((None, String::new()));
+                return Ok(StartupOutcome::Done);
             }
             (
                 Self::select_node_for_startup(session, state, config).await?,
@@ -804,6 +817,91 @@ impl ProxyServer {
         } else {
             BackendLogin::Relay
         };
+
+        // Row 18 Step 2: when proxy-terminated authentication already verified
+        // the client and `[pool_mode] deferred_backend_checkout = true`, reply
+        // to the client without dialing any backend socket. The first statement
+        // checks out a pooled backend connection (or dials on demand).
+        #[cfg(feature = "pool-modes")]
+        if proxy_auth
+            && config.pool_mode.pooled()
+            && config.pool_mode.deferred_backend_checkout
+            && state.backend_pool.is_some()
+        {
+            if !auth_outcome_recorded {
+                Self::record_auth_outcome(state, user, session, true);
+            }
+            if let BackendLogin::Proxy {
+                mut session_credential,
+                ..
+            } = login
+            {
+                *session.backend_credential.write().await = session_credential.take();
+            }
+            Self::finalize_session_startup_vars(
+                session,
+                state,
+                &effective_params,
+                #[cfg(feature = "wasm-plugins")]
+                client_params,
+            )
+            .await?;
+            let pid = (((session.id.as_u128() >> 64) as u32) & 0x7fff_ffff).max(1);
+            let secret = ((session.id.as_u128() as u32) & 0x7fff_ffff).max(1);
+            let cancel_key = crate::protocol::CancelKeyData {
+                pid,
+                secret: crate::protocol::CancelSecret::Legacy(secret),
+            };
+            Self::register_cancel_key(state, cancel_key.clone(), session);
+            if session.cancel_key.set(cancel_key.clone()).is_ok() {
+                state.tenant_slots.session_key_relayed_v32(&cancel_key);
+            }
+            let pq_opts: Vec<&str> = effective_params
+                .keys()
+                .filter(|k| k.starts_with("_pq_."))
+                .map(String::as_str)
+                .collect();
+            let mut to_client = Vec::with_capacity(256);
+            if client_protocol_version > crate::protocol::PG_PROTOCOL_V3_0 || !pq_opts.is_empty() {
+                to_client.extend_from_slice(
+                    &crate::protocol::build_negotiate_protocol_version_frame(
+                        crate::protocol::PG_PROTOCOL_V3_0,
+                        &pq_opts,
+                    ),
+                );
+            }
+            to_client.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+            let app_name = effective_params
+                .get("application_name")
+                .map(String::as_str)
+                .unwrap_or("");
+            for (k, v) in [
+                ("client_encoding", "UTF8"),
+                ("server_encoding", "UTF8"),
+                ("standard_conforming_strings", "on"),
+                ("DateStyle", "ISO, MDY"),
+                ("TimeZone", "UTC"),
+                ("integer_datetimes", "on"),
+                ("application_name", app_name),
+            ] {
+                let len = (4 + k.len() + 1 + v.len() + 1) as u32;
+                to_client.push(b'S');
+                to_client.extend_from_slice(&len.to_be_bytes());
+                to_client.extend_from_slice(k.as_bytes());
+                to_client.push(0);
+                to_client.extend_from_slice(v.as_bytes());
+                to_client.push(0);
+            }
+            to_client.push(b'K');
+            to_client.extend_from_slice(&12u32.to_be_bytes());
+            to_client.extend_from_slice(&pid.to_be_bytes());
+            to_client.extend_from_slice(&secret.to_be_bytes());
+            to_client.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+            client_stream.write_all(&to_client).await.map_err(|e| {
+                ProxyError::Network(format!("Client deferred auth write error: {e}"))
+            })?;
+            return Ok(StartupOutcome::Deferred(node_addr));
+        }
 
         // Connect to backend. A failure here (the node is down at the moment a
         // new client connects) demotes the node in-band too — not just failures
@@ -945,6 +1043,24 @@ impl ProxyServer {
 
         *session.startup_slot.lock() = slot;
 
+        Self::finalize_session_startup_vars(
+            session,
+            state,
+            params,
+            #[cfg(feature = "wasm-plugins")]
+            client_params,
+        )
+        .await?;
+
+        Ok(StartupOutcome::Connected(backend, node_addr))
+    }
+
+    async fn finalize_session_startup_vars(
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        params: &HashMap<String, String>,
+        #[cfg(feature = "wasm-plugins")] client_params: &HashMap<String, String>,
+    ) -> Result<()> {
         // Store session variables
         {
             let mut vars = session.variables.write().await;
@@ -1001,8 +1117,7 @@ impl ProxyServer {
                 &session.session_id_str,
             ));
         }
-
-        Ok((Some(backend), node_addr))
+        Ok(())
     }
 
     /// Feed the credential-stuffing detector (`[anomaly] auth_*`) one client

@@ -1,4 +1,5 @@
 use super::*;
+use bytes::{Buf, Bytes};
 
 /// SQLSTATE of a statement whose routing target is not a configured node
 /// (`undefined_object`).
@@ -37,6 +38,53 @@ impl Ahead<'_> {
             Self::Prepare(_) | Self::PrepareUnnamed(_) => b'1',
         }
     }
+}
+
+/// Bookkeeping for `Close`/`Parse` frames pipelined in the same write as an
+/// extended-protocol `Sync` batch (Row 13): strips each expected `b'3'`/`b'1'`
+/// answer while forwarding async frames (`N`/`S`/`A`) in arrival order and
+/// surfacing any `ErrorResponse` (`b'E'`) verbatim to the client.
+pub(super) struct PipelinedAhead<'a> {
+    expected: &'a [u8],
+    done: usize,
+    errored: bool,
+    timeout: Duration,
+}
+
+/// Optional response-streaming modifiers for
+/// [`ProxyServer::stream_until_ready_buffered_with_prefix_and_ahead`].
+pub(super) struct StreamReadOpts<'a, 'b> {
+    pub(super) hold: usize,
+    pub(super) prefix: &'a [u8],
+    pub(super) ahead: Option<&'a mut PipelinedAhead<'b>>,
+    /// Number of leading `ReadyForQuery` (`Z`) cycles to drain silently before
+    /// reading `ahead` / batch responses (Row 14 pipelined owner-change reset).
+    pub(super) skip_reset_rfqs: usize,
+}
+
+/// Pipelined extended-`Sync` cycle metadata (Row 22).
+pub(super) struct PipelinedSyncCycle {
+    pub(super) wire: Bytes,
+    pub(super) unnamed: Option<Bytes>,
+    pub(super) defines: Vec<String>,
+    pub(super) refs: Vec<String>,
+    pub(super) closes: Vec<String>,
+    pub(super) left_closed: Vec<String>,
+    pub(super) parses_unnamed: bool,
+}
+
+/// Session-scoped mutable handles passed to [`ProxyServer::relay_pipelined_sync_cycles`]
+/// (Row 22) without exceeding Clippy's argument limit.
+pub(super) struct PipelineSyncCtx<'a> {
+    pub(super) client: &'a mut ClientStream,
+    pub(super) buffer: &'a mut BytesMut,
+    pub(super) conns: &'a mut ConnMap,
+    pub(super) current_node: Option<&'a str>,
+    pub(super) stmt_registry: &'a mut HashMap<String, Bytes>,
+    pub(super) stmt_registry_bytes: &'a mut usize,
+    pub(super) stmt_facts: &'a mut HashMap<String, Arc<PreparedStmtFacts>>,
+    pub(super) unnamed_facts: &'a mut Option<Arc<PreparedStmtFacts>>,
+    pub(super) session_unnamed_parse: &'a mut Option<(Bytes, Bytes)>,
 }
 
 /// RAII guard for per-request `/*helios:min_lsn=...*/` causal watermark (`PX-S02`).
@@ -82,6 +130,38 @@ impl OadsRelayCursor {
 }
 
 impl ProxyServer {
+    /// Zero-allocation fast path when `conns` already holds a ready connection
+    /// for `target`; boxes the cold dial/pool-checkout future so `dial_backend`
+    /// and SCRAM state machines stay out of every idle client task frame
+    /// (Row 21).
+    #[inline]
+    pub(super) async fn open_conn_boxed(
+        conns: &mut ConnMap,
+        target: &str,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &Arc<ServerState>,
+        wait: bool,
+    ) -> Result<()> {
+        if let Some(bc) = conns.get(target) {
+            if bc.cancel_hold.is_none() {
+                return Ok(());
+            }
+        }
+        Box::pin(Self::open_conn(conns, target, session, config, state, wait)).await
+    }
+
+    #[inline]
+    pub(super) async fn ensure_conn_boxed(
+        conns: &mut ConnMap,
+        target: &str,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &Arc<ServerState>,
+    ) -> Result<()> {
+        Self::open_conn_boxed(conns, target, session, config, state, true).await
+    }
+
     #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
     async fn write_scope_rejection(
         client: &mut ClientStream,
@@ -200,20 +280,21 @@ impl ProxyServer {
         fwd: ForwardCtx<'_>,
         msg: &Message,
     ) -> Result<(Option<String>, u64)> {
-        Self::forward_simple_query_settled(fwd, msg, None).await
+        Self::forward_simple_query_settled(fwd, msg, None, None).await
     }
 
-    /// Forward a Query frame already structurally validated by the client
-    /// handler. Other internal callers keep using the defensive validating
-    /// entry point above.
-    pub(super) async fn forward_simple_query_prevalidated(
+    /// Forward a Query frame already structurally and UTF-8 validated by the
+    /// client handler, avoiding a duplicate NUL scan and UTF-8 check on the
+    /// hot path.
+    pub(super) async fn forward_simple_query_prevalidated_sql(
         fwd: ForwardCtx<'_>,
         msg: &Message,
         query_end: usize,
+        validated_sql: Option<&str>,
     ) -> Result<(Option<String>, u64)> {
         debug_assert_eq!(query_end + 1, msg.payload.len());
         debug_assert_eq!(msg.payload.get(query_end), Some(&0));
-        Self::forward_simple_query_settled(fwd, msg, Some(query_end)).await
+        Self::forward_simple_query_settled(fwd, msg, Some(query_end), Some(validated_sql)).await
     }
 
     /// [`Self::forward_simple_query_inner`], sent once more on a fresh
@@ -225,6 +306,7 @@ impl ProxyServer {
         fwd: ForwardCtx<'_>,
         msg: &Message,
         validated_query_end: Option<usize>,
+        validated_sql: Option<Option<&str>>,
     ) -> Result<(Option<String>, u64)> {
         let ForwardCtx {
             client,
@@ -253,6 +335,7 @@ impl ProxyServer {
                 },
                 msg,
                 validated_query_end,
+                validated_sql,
             )
             .await;
             match sent {
@@ -267,6 +350,39 @@ impl ProxyServer {
                 ok => return ok,
             }
         }
+    }
+
+    /// Cheap inline pre-check for `SHOW/SET helios.resume_token`: rejects
+    /// `SELECT` and other common queries in 2-3 byte comparisons without
+    /// trimming or polling the async handler.
+    #[inline]
+    pub(super) fn may_be_resume_token_sql(sql: &str) -> bool {
+        let bytes = sql.as_bytes();
+        // Fast path: most queries have no leading whitespace or comments.
+        if let Some(&first) = bytes.first() {
+            if first != b' '
+                && first != b'\t'
+                && first != b'\n'
+                && first != b'\r'
+                && first != b'/'
+                && first != b'-'
+            {
+                if !matches!(first, b's' | b'S') {
+                    return false;
+                }
+                return matches!(
+                    bytes.get(1..3),
+                    Some([b'h' | b'H', b'o' | b'O']) | Some([b'e' | b'E', b't' | b'T'])
+                );
+            }
+        }
+        let trimmed = crate::protocol::skip_leading_comments(sql).trim_start();
+        let tb = trimmed.as_bytes();
+        matches!(tb.first(), Some(b's' | b'S'))
+            && matches!(
+                tb.get(1..3),
+                Some([b'h' | b'H', b'o' | b'O']) | Some([b'e' | b'E', b't' | b'T'])
+            )
     }
 
     async fn maybe_handle_resume_token_sql(
@@ -410,6 +526,7 @@ impl ProxyServer {
         fwd: ForwardCtx<'_>,
         msg: &Message,
         validated_query_end: Option<usize>,
+        validated_sql: Option<Option<&str>>,
     ) -> Result<(Option<String>, u64)> {
         let ForwardCtx {
             client,
@@ -442,7 +559,10 @@ impl ProxyServer {
         // Lazily-memoized lexical classification: built once up front so the
         // rate-limit gate (`tx_end_exempt` and SQL cost estimation) reuses the
         // same `facts.sql` slice without an extra UTF-8 pass.
-        let mut facts = StmtFacts::of_query(msg);
+        let mut facts = match validated_sql {
+            Some(sql) => StmtFacts::of_validated_query(msg, sql),
+            None => StmtFacts::of_query(msg),
+        };
         if continues_cycle.is_none() {
             let raw_sql = facts.sql;
             if explain_helios::may_be_explain_helios(raw_sql) {
@@ -456,18 +576,23 @@ impl ProxyServer {
                     return Ok((None, wire.len() as u64));
                 }
             }
-            if let Some(res) = Self::maybe_handle_resume_token_sql(raw_sql, session, state).await {
-                match res {
-                    Ok(wire) => {
-                        client.write_all(&wire).await.map_err(|e| {
-                            ProxyError::client_error(format!("Client write error: {}", e))
-                        })?;
-                        return Ok((None, wire.len() as u64));
-                    }
-                    Err(reason) => {
-                        let sent = Self::write_statement_refusal(client, session, "22023", &reason)
-                            .await?;
-                        return Ok((None, sent));
+            if Self::may_be_resume_token_sql(raw_sql) {
+                if let Some(res) =
+                    Self::maybe_handle_resume_token_sql(raw_sql, session, state).await
+                {
+                    match res {
+                        Ok(wire) => {
+                            client.write_all(&wire).await.map_err(|e| {
+                                ProxyError::client_error(format!("Client write error: {}", e))
+                            })?;
+                            return Ok((None, wire.len() as u64));
+                        }
+                        Err(reason) => {
+                            let sent =
+                                Self::write_statement_refusal(client, session, "22023", &reason)
+                                    .await?;
+                            return Ok((None, sent));
+                        }
                     }
                 }
             }
@@ -744,7 +869,7 @@ impl ProxyServer {
         // Which shards run the final text: as on the extended protocol, the
         // rewrite rules and the tenant filter apply to it too.
         if sharded.is_some() {
-            if let Some(res) = Self::handle_sharded_simple(
+            if let Some(res) = Box::pin(Self::handle_sharded_simple(
                 client,
                 conns,
                 current_node,
@@ -752,7 +877,7 @@ impl ProxyServer {
                 session,
                 state,
                 config,
-            )
+            ))
             .await?
             {
                 return Ok(res);
@@ -1007,7 +1132,7 @@ impl ProxyServer {
         // run as part of one multi-row INSERT with other sessions', AFTER
         // `circuit_admit` so open circuits and half-open probe caps apply.
         if batch_eligible && is_write && !offloaded && continues_cycle.is_none() {
-            if let Some(answered) = Self::coalesce_insert(
+            if let Some(answered) = Box::pin(Self::coalesce_insert(
                 super::batch_insert::CoalesceCtx {
                     client: &mut *client,
                     conns: &mut *conns,
@@ -1019,7 +1144,7 @@ impl ProxyServer {
                     fault: &mut *fault,
                 },
                 forward_msg,
-            )
+            ))
             .await?
             {
                 return Ok(answered);
@@ -1039,7 +1164,7 @@ impl ProxyServer {
         // for an offloaded read the home serves it instead, which is not kept
         // waiting for a standby that is full.
         let wait = !offloaded || strict;
-        if let Err(e) = Self::open_conn(conns, &target, session, config, state, wait).await {
+        if let Err(e) = Self::open_conn_boxed(conns, &target, session, config, state, wait).await {
             if strict {
                 Self::record_backend_failure_class(
                     state,
@@ -1080,7 +1205,7 @@ impl ProxyServer {
             {
                 leased_here = !conns.contains_key(&target);
             }
-            if let Err(e) = Self::ensure_conn(conns, &target, session, config, state).await {
+            if let Err(e) = Self::ensure_conn_boxed(conns, &target, session, config, state).await {
                 Self::record_backend_failure_class(
                     state,
                     &target,
@@ -1103,7 +1228,10 @@ impl ProxyServer {
         // Settings were mirrored onto the connection the request runs on.
         let mut mirrored = offloaded || stale_mirror;
         if mirrored
-            && !Self::mirror_read_gucs(client, conns, &target, reads, session, state, config).await
+            && !Box::pin(Self::mirror_read_gucs(
+                client, conns, &target, reads, session, state, config,
+            ))
+            .await
         {
             if strict {
                 let why = "the session's settings could not be applied there";
@@ -1130,7 +1258,7 @@ impl ProxyServer {
             {
                 leased_here = !conns.contains_key(&target);
             }
-            if let Err(e) = Self::ensure_conn(conns, &target, session, config, state).await {
+            if let Err(e) = Self::ensure_conn_boxed(conns, &target, session, config, state).await {
                 Self::record_backend_failure_class(
                     state,
                     &target,
@@ -1172,13 +1300,13 @@ impl ProxyServer {
             && !session.in_transaction.load(Ordering::Relaxed)
             && facts.is_cacheable_read(&state.volatile_scan)
         {
-            match Self::cache_backend_namespace(
+            match Box::pin(Self::cache_backend_namespace(
                 client,
                 conns.get_mut(&target).expect("just ensured"),
                 session,
                 state,
                 &target,
-            )
+            ))
             .await
             {
                 Ok(super::cache_scope::BackendCacheScope::Verified(scope)) => Some(scope),
@@ -1382,17 +1510,16 @@ impl ProxyServer {
                             .flatten();
                         Self::cache_use_namespace(session, qc, namespace);
                         let (mut lookup, mut prep) =
-                            qc.get_scoped(sql, client_sql, &ctx, &namespace).await;
+                            Box::pin(qc.get_scoped(sql, client_sql, &ctx, &namespace)).await;
                         if let Some(wait) = prep.take_flight_wait() {
-                            (lookup, prep) = qc
-                                .follow_flight(
-                                    wait,
-                                    (sql, client_sql, None),
-                                    &ctx,
-                                    &namespace,
-                                    false,
-                                )
-                                .await;
+                            (lookup, prep) = Box::pin(qc.follow_flight(
+                                wait,
+                                (sql, client_sql, None),
+                                &ctx,
+                                &namespace,
+                                false,
+                            ))
+                            .await;
                         }
                         if let crate::cache::CacheLookup::Hit { result, level } = lookup {
                             tracing::debug!(target: "helios::cache", level = %level, "cache hit");
@@ -1450,7 +1577,7 @@ impl ProxyServer {
                 .filter(|_| ((query_fill || edge_fill) && !served_by_standby) || refuse_check)
                 .and_then(|scope| Self::cache_deps_lookup(state, facts.sql(), &scope));
             if deps.is_some() {
-                let refused = match Self::cache_deps_preflight_refuse(
+                let refused = match Box::pin(Self::cache_deps_preflight_refuse(
                     client,
                     conns.get_mut(&target).expect("just ensured"),
                     session,
@@ -1458,7 +1585,7 @@ impl ProxyServer {
                     config,
                     &target,
                     &mut deps,
-                )
+                ))
                 .await
                 {
                     Ok(refused) => refused,
@@ -1586,7 +1713,11 @@ impl ProxyServer {
             }
             let backend_err = match tokio::time::timeout(
                 state.limits.backend_write_timeout,
-                backend.stream.write_all(&forward_msg.encode()),
+                super::vectored_io::write_pg_frame(
+                    &mut backend.stream,
+                    forward_msg.msg_type.to_tag(),
+                    &forward_msg.payload,
+                ),
             )
             .await
             {
@@ -1659,7 +1790,7 @@ impl ProxyServer {
                     let max_capture = state.live_config.load().cache.max_cacheable_response_bytes;
                     #[cfg(feature = "oads")]
                     let oads_reg = state.load_oads();
-                    match Self::stream_until_ready_capture_buffered(
+                    match Box::pin(Self::stream_until_ready_capture_buffered(
                         client,
                         &mut backend.stream,
                         &mut backend.response_buf,
@@ -1676,7 +1807,7 @@ impl ProxyServer {
                         oads_reg.as_deref(),
                         #[cfg(feature = "oads")]
                         &state.latest_primary_lsn,
-                    )
+                    ))
                     .await
                     {
                         Ok((sent, captured, cacheable, rows)) => {
@@ -1810,7 +1941,13 @@ impl ProxyServer {
                 let body = Self::captured_body(captured);
                 let deps_store = match deps.as_ref() {
                     Some(lookup) if scope_stable => {
-                        Self::cache_deps_settle(state, config, lookup, resolver_reply).await
+                        Box::pin(Self::cache_deps_settle(
+                            state,
+                            config,
+                            lookup,
+                            resolver_reply,
+                        ))
+                        .await
                     }
                     _ => super::cache_deps::DepsStore::Store {
                         resolved: Vec::new(),
@@ -1848,14 +1985,14 @@ impl ProxyServer {
                     (cache_ctx.as_ref(), state.query_cache.as_ref())
                 {
                     if scope_stable && deps_store.query_may_store(qc, prep) {
-                        qc.put_prepared(
+                        Box::pin(qc.put_prepared(
                             facts.sql,
                             ctx,
                             prep,
                             body.clone(),
                             rows,
                             std::time::Duration::ZERO,
-                        )
+                        ))
                         .await;
                     }
                 }
@@ -2170,7 +2307,7 @@ impl ProxyServer {
         }
 
         let sharded_forced = if state.sharding.is_some() && starts_cycle {
-            match Self::handle_sharded_extended(
+            match Box::pin(Self::handle_sharded_extended(
                 client,
                 conns,
                 current_node,
@@ -2179,7 +2316,7 @@ impl ProxyServer {
                 session,
                 state,
                 config,
-            )
+            ))
             .await?
             {
                 super::sharding_relay::ShardedExtOutcome::Handled(res) => return Ok(res),
@@ -2570,7 +2707,7 @@ impl ProxyServer {
         };
 
         let wait = !offloaded || strict;
-        if let Err(e) = Self::open_conn(conns, &target, session, config, state, wait).await {
+        if let Err(e) = Self::open_conn_boxed(conns, &target, session, config, state, wait).await {
             if strict {
                 Self::record_backend_failure_class(
                     state,
@@ -2609,7 +2746,7 @@ impl ProxyServer {
                 .await?
                 .0
             };
-            if let Err(e) = Self::ensure_conn(conns, &target, session, config, state).await {
+            if let Err(e) = Self::ensure_conn_boxed(conns, &target, session, config, state).await {
                 Self::record_backend_failure_class(
                     state,
                     &target,
@@ -2632,7 +2769,10 @@ impl ProxyServer {
         #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
         let mut served_by_standby = false;
         if (offloaded || stale_mirror)
-            && !Self::mirror_read_gucs(client, conns, &target, reads, session, state, config).await
+            && !Box::pin(Self::mirror_read_gucs(
+                client, conns, &target, reads, session, state, config,
+            ))
+            .await
         {
             if strict {
                 let why = "the session's settings could not be applied there";
@@ -2654,7 +2794,7 @@ impl ProxyServer {
                 .await?
                 .0
             };
-            if let Err(e) = Self::ensure_conn(conns, &target, session, config, state).await {
+            if let Err(e) = Self::ensure_conn_boxed(conns, &target, session, config, state).await {
                 Self::record_backend_failure_class(
                     state,
                     &target,
@@ -2765,53 +2905,100 @@ impl ProxyServer {
                 steps.push(Ahead::PrepareUnnamed(sig));
             }
         }
+        // Row 13: for Sync-terminated extended batches that need no pre-write
+        // cache lookup or SQL-PREPARE exchange, pipeline `Close`/`Parse` frames
+        // in the same write as the batch (eliminating the extra `Flush` RTT and
+        // avoiding implicit-transaction 25001 hazards on `BEGIN ISOLATION LEVEL`).
+        let cache_may_run = {
+            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+            {
+                starts_cycle
+                    && wait_ready
+                    && backend.response_buf.is_empty()
+                    && Self::extended_cache_open(session, state, config)
+            }
+            #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+            {
+                false
+            }
+        };
+        let needs_sql_reprepare = starts_cycle
+            && !skipping
+            && session.sql_prepared_live.load(Ordering::Relaxed)
+            && (unnamed.is_some() || !super::sql_prepared::uses_prior_unnamed(batch));
+        let pipeline_ahead = !steps.is_empty()
+            && starts_cycle
+            && wait_ready
+            && !settles
+            && !cache_may_run
+            && !needs_sql_reprepare
+            && backend.response_buf.is_empty();
+
+        let ahead_limit = if starts_cycle {
+            state.limits.reprepare_timeout
+        } else {
+            state
+                .limits
+                .reprepare_timeout
+                .max(state.limits.backend_read_timeout)
+        };
+        let mut pipelined_wire = Vec::new();
+        let mut pipelined_steps: Vec<Ahead<'_>> = Vec::new();
+        let mut pipelined_expected: Vec<u8> = Vec::new();
+
         if !steps.is_empty() {
-            // In an open cycle their answers come after those of the
-            // statements it still runs.
-            let limit = if starts_cycle {
-                state.limits.reprepare_timeout
+            if pipeline_ahead {
+                pipelined_expected.extend(steps.iter().map(Ahead::answer));
+                pipelined_wire = wire;
+                pipelined_steps = steps;
             } else {
-                let waits = state.limits.reprepare_timeout;
-                waits.max(state.limits.backend_read_timeout)
-            };
-            let sent = Self::send_ahead(client, backend, wire, &steps, limit, session, state);
-            let done = match sent.await {
-                Ok(done) => done,
-                Err(e) => {
-                    // A socket-level failure is a backend fault (the batch
-                    // was never sent); anything else is propagated.
-                    if matches!(
-                        Self::classify_proxy_error(&e),
-                        crate::FailureClass::NodeFault | crate::FailureClass::TimeoutOrWait
-                    ) {
-                        Self::send_failed(conns, &target, &e, session, state);
-                        BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                let sent = Box::pin(Self::send_ahead(
+                    client,
+                    backend,
+                    wire,
+                    &steps,
+                    ahead_limit,
+                    session,
+                    state,
+                ));
+                let done = match sent.await {
+                    Ok(done) => done,
+                    Err(e) => {
+                        // A socket-level failure is a backend fault (the batch
+                        // was never sent); anything else is propagated.
+                        if matches!(
+                            Self::classify_proxy_error(&e),
+                            crate::FailureClass::NodeFault | crate::FailureClass::TimeoutOrWait
+                        ) {
+                            Self::send_failed(conns, &target, &e, session, state);
+                            BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                        }
+                        // What was sent may still run there: a Parse waits for
+                        // its table's lock like any statement.
+                        Self::abandon_conn(conns, &target, session, state).await;
+                        return Err(e);
                     }
-                    // What was sent may still run there: a Parse waits for
-                    // its table's lock like any statement.
-                    Self::abandon_conn(conns, &target, session, state).await;
-                    return Err(e);
-                }
-            };
-            skipping = done < steps.len();
-            for step in steps.into_iter().take(done) {
-                match step {
-                    Ahead::Close(name) => {
-                        backend.stale.remove(name);
-                    }
-                    Ahead::Prepare(name) => {
-                        backend.prepared.insert(name.clone());
-                    }
-                    Ahead::CloseUnnamed(b'S') => backend.unnamed_sig = None,
-                    Ahead::CloseUnnamed(_) => {}
-                    Ahead::PrepareUnnamed(sig) => {
-                        backend.unnamed_sig = Some(sig.clone());
-                        backend.unnamed_untracked = false;
+                };
+                skipping = done < steps.len();
+                for step in steps.into_iter().take(done) {
+                    match step {
+                        Ahead::Close(name) => {
+                            backend.stale.remove(name);
+                        }
+                        Ahead::Prepare(name) => {
+                            backend.prepared.insert(name.clone());
+                        }
+                        Ahead::CloseUnnamed(b'S') => backend.unnamed_sig = None,
+                        Ahead::CloseUnnamed(_) => {}
+                        Ahead::PrepareUnnamed(sig) => {
+                            backend.unnamed_sig = Some(sig.clone());
+                            backend.unnamed_untracked = false;
+                        }
                     }
                 }
             }
         }
-        if !skipping {
+        if !skipping && !pipeline_ahead {
             backend.unnamed_stale = unnamed_left;
         }
 
@@ -2834,7 +3021,7 @@ impl ProxyServer {
             use super::ext_cache::ExtendedLookup;
             let registered = (config.tr_enabled || Self::cache_needs_capture(state))
                 .then(|| (&batch[..], unnamed.map(|(msg, _)| &msg[..])));
-            let looked_up = Self::extended_cache_lookup(
+            let looked_up = Box::pin(Self::extended_cache_lookup(
                 &mut super::ext_cache::CacheConn {
                     client: &mut *client,
                     backend: &mut *backend,
@@ -2845,7 +3032,7 @@ impl ProxyServer {
                 },
                 plan,
                 registered,
-            )
+            ))
             .await;
             match looked_up {
                 Ok(ExtendedLookup::Bypass) => {}
@@ -2914,34 +3101,25 @@ impl ProxyServer {
         // overtake what the backend has yet to answer, or follow its error.
         let mut inject_parse_complete = false;
         let mut new_unnamed_sig: Option<bytes::Bytes> = None;
-        if let Some((parse_msg, sig)) = unnamed {
-            if starts_cycle && !skipping && backend.unnamed_sig.as_deref() == Some(&sig[..]) {
+        let unnamed_changed_in_ahead = pipeline_ahead
+            && pipelined_steps
+                .iter()
+                .any(|step| matches!(step, Ahead::CloseUnnamed(b'S') | Ahead::PrepareUnnamed(_)));
+        let unnamed_wire: &[u8] = if let Some((parse_msg, sig)) = unnamed {
+            if starts_cycle
+                && !skipping
+                && !unnamed_changed_in_ahead
+                && backend.unnamed_sig.as_deref() == Some(&sig[..])
+            {
                 inject_parse_complete = true;
+                &[]
             } else {
-                if let Err(e) = tokio::time::timeout(
-                    state.limits.backend_write_timeout,
-                    backend.stream.write_all(parse_msg),
-                )
-                .await
-                .map_err(|_| ProxyError::timeout_wait("Backend write timeout"))
-                .and_then(|r| {
-                    r.map_err(|e| ProxyError::Network(format!("Backend write error: {}", e)))
-                }) {
-                    Self::send_failed(conns, &target, &e, session, state);
-                    BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                    Self::drop_undelivered(
-                        conns,
-                        &target,
-                        continues_cycle.is_some(),
-                        session,
-                        state,
-                    )
-                    .await;
-                    return Err(e);
-                }
                 new_unnamed_sig = Some(sig.clone());
+                parse_msg
             }
-        }
+        } else {
+            &[]
+        };
 
         // Anything but a proven cacheable read retires the connection's
         // settings proof: the batch may change its settings.
@@ -2952,45 +3130,61 @@ impl ProxyServer {
         if !proven {
             backend.forget_cache_scope();
         }
-        // A connection leased without its liveness probe that takes none of
-        // the batch's bytes reached no backend: a socket the backend closed
-        // while it was parked (`Self::send_failed`).
-        let mut written = 0usize;
-        if backend.unprobed && !batch.is_empty() {
-            match tokio::time::timeout(
-                state.limits.backend_write_timeout,
-                backend.stream.write(batch),
+        // Row 14: when `[pool_mode] reset_on_owner_change` is enabled and this
+        // socket has a deferred owner-change reset pending, pipeline the reset
+        // `Query` frame ahead of any pipelined `Parse`/batch in a single write
+        // so an owner switch costs 1 backend RTT instead of 2-3.
+        #[cfg(feature = "pool-modes")]
+        let owner_reset_wire: Vec<u8> = if config.pool_mode.reset_on_owner_change
+            && backend.pending_owner_reset
+            && starts_cycle
+            && wait_ready
+            && !settles
+            && !cache_may_run
+            && !needs_sql_reprepare
+            && backend.response_buf.is_empty()
+        {
+            BackendConn::build_owner_reset_wire(
+                &config.pool_mode.reset_query,
+                backend.owner_role_changed,
             )
-            .await
-            {
-                Ok(Ok(n)) => written = n,
-                failed => {
-                    let e = match failed {
-                        Ok(Err(e)) => ProxyError::Network(format!("Backend write error: {}", e)),
-                        _ => ProxyError::timeout_wait("Backend write timeout"),
-                    };
-                    Self::send_failed(conns, &target, &e, session, state);
-                    BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                    Self::drop_undelivered(conns, &target, false, session, state).await;
-                    return Err(e);
-                }
-            }
-        }
-        if let Err((e, phase)) = Self::tr_write_batch(
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(feature = "pool-modes"))]
+        let owner_reset_wire: Vec<u8> = Vec::new();
+        let skip_reset_rfqs = usize::from(!owner_reset_wire.is_empty());
+
+        // Write any pipelined owner-reset prefix, pipelined `Close`/`Parse`
+        // prefix, any unpromoted unnamed `Parse`, and the extended `batch` in
+        // a single vectored write (TCP) or coalesced write (TLS). When
+        // `backend.unprobed` is true, a failure on the very first syscall
+        // (0 bytes delivered) returns `NotDelivered` so the caller redials
+        // cleanly.
+        let write_slices: [&[u8]; 4] = [&owner_reset_wire, &pipelined_wire, unnamed_wire, batch];
+        if let Err((e, phase)) = super::vectored_io::write_extended_slices(
             &mut backend.stream,
-            &batch[written..],
+            &write_slices,
+            backend.unprobed,
             state.limits.backend_write_timeout,
         )
         .await
         {
-            Self::record_backend_failure_class(
-                state,
-                &target,
-                Self::classify_proxy_error(&e),
-                &e.to_string(),
-            );
-            BackendFault::set(fault, &target, phase, &e);
-            Self::abandon_conn(conns, &target, session, state).await;
+            if phase == FaultPhase::NotDelivered {
+                Self::send_failed(conns, &target, &e, session, state);
+                BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                Self::drop_undelivered(conns, &target, continues_cycle.is_some(), session, state)
+                    .await;
+            } else {
+                Self::record_backend_failure_class(
+                    state,
+                    &target,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
+                BackendFault::set(fault, &target, phase, &e);
+                Self::abandon_conn(conns, &target, session, state).await;
+            }
             return Err(e);
         }
         backend.unprobed = false;
@@ -3062,12 +3256,18 @@ impl ProxyServer {
             Self::response_note_start(session);
         }
 
+        let mut pipelined_ahead = pipeline_ahead.then(|| PipelinedAhead {
+            expected: &pipelined_expected,
+            done: 0,
+            errored: false,
+            timeout: ahead_limit,
+        });
         let r = if capture {
             #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
             {
                 // From the live config, as the simple protocol's capture.
                 let max_capture = state.live_config.load().cache.max_cacheable_response_bytes;
-                Self::stream_until_ready_capture_buffered(
+                Box::pin(Self::stream_until_ready_capture_buffered(
                     client,
                     &mut backend.stream,
                     &mut backend.response_buf,
@@ -3084,7 +3284,7 @@ impl ProxyServer {
                     state.load_oads().as_deref(),
                     #[cfg(feature = "oads")]
                     &state.latest_primary_lsn,
-                )
+                ))
                 .await
                 .map(|(sent, body, cacheable, rows)| {
                     captured = Some((body, cacheable, rows));
@@ -3094,25 +3294,66 @@ impl ProxyServer {
             #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
             unreachable!("nothing is captured without a result cache")
         } else if wait_ready {
-            Self::stream_until_ready_buffered_with_prefix(
+            Self::stream_until_ready_buffered_with_prefix_and_ahead(
                 client,
                 &mut backend.stream,
                 &mut backend.response_buf,
                 session,
                 state,
-                hold,
-                if coalesce_parse_complete {
-                    &[b'1', 0, 0, 0, 4]
-                } else {
-                    &[]
+                StreamReadOpts {
+                    hold,
+                    prefix: if coalesce_parse_complete {
+                        &[b'1', 0, 0, 0, 4]
+                    } else {
+                        &[]
+                    },
+                    ahead: pipelined_ahead.as_mut(),
+                    skip_reset_rfqs,
                 },
             )
             .await
         } else if settles {
-            Self::stream_until_settled(client, backend, session, state).await
+            Box::pin(Self::stream_until_settled(client, backend, session, state)).await
         } else {
-            Self::stream_flush(client, backend, session, state).await
+            Box::pin(Self::stream_flush(client, backend, session, state)).await
         };
+        #[cfg(feature = "pool-modes")]
+        if skip_reset_rfqs > 0 && r.is_ok() {
+            backend.pending_owner_reset = false;
+            backend.owner_role_changed = false;
+            backend.dirty = false;
+            backend.non_guc_dirty = false;
+            backend.prepared.clear();
+            backend.stale.clear();
+            backend.unnamed_sig = None;
+            backend.unnamed_untracked = false;
+        }
+        let (ahead_done, ahead_errored) = pipelined_ahead
+            .as_ref()
+            .map_or((0, false), |a| (a.done, a.errored));
+        if pipeline_ahead {
+            for step in pipelined_steps.into_iter().take(ahead_done) {
+                match step {
+                    Ahead::Close(name) => {
+                        backend.stale.remove(name);
+                    }
+                    Ahead::Prepare(name) => {
+                        backend.prepared.insert(name.clone());
+                    }
+                    Ahead::CloseUnnamed(b'S') => backend.unnamed_sig = None,
+                    Ahead::CloseUnnamed(_) => {}
+                    Ahead::PrepareUnnamed(sig) => {
+                        backend.unnamed_sig = Some(sig.clone());
+                        backend.unnamed_untracked = false;
+                    }
+                }
+            }
+            if !ahead_errored {
+                backend.unnamed_stale = unnamed_left;
+            } else {
+                skipping = true;
+            }
+        }
         match r {
             Ok(sent) => {
                 if settles {
@@ -3153,16 +3394,18 @@ impl ProxyServer {
                         .await;
                     }
                 }
-                // The connection now holds these named statements.
-                for name in defines {
-                    backend.prepared.insert(name.clone());
-                }
-                // ...and the (re)forwarded unnamed statement. After an error
-                // it may hold another one, or none: the backend refused the
-                // Parse, or skipped it.
-                if let Some(sig) = new_unnamed_sig {
-                    backend.unnamed_sig = Some(sig);
-                    backend.unnamed_untracked = false;
+                if !skipping {
+                    // The connection now holds these named statements.
+                    for name in defines {
+                        backend.prepared.insert(name.clone());
+                    }
+                    // ...and the (re)forwarded unnamed statement. After an error
+                    // it may hold another one, or none: the backend refused the
+                    // Parse, or skipped it.
+                    if let Some(sig) = new_unnamed_sig {
+                        backend.unnamed_sig = Some(sig);
+                        backend.unnamed_untracked = false;
+                    }
                 }
                 if session.cycle_errored.load(Ordering::Relaxed)
                     && backend.unnamed_sig.take().is_some()
@@ -3182,7 +3425,7 @@ impl ProxyServer {
                         if inject_parse_complete {
                             body.splice(0..0, [b'1', 0, 0, 0, 4]);
                         }
-                        let stored = Self::extended_cache_store(
+                        let stored = Box::pin(Self::extended_cache_store(
                             &mut super::ext_cache::CacheConn {
                                 client: &mut *client,
                                 backend: &mut *backend,
@@ -3195,7 +3438,7 @@ impl ProxyServer {
                             fill,
                             Self::captured_body(body),
                             rows,
-                        )
+                        ))
                         .await;
                         // The client has its answer: a failed proof only
                         // costs this socket.
@@ -3221,10 +3464,28 @@ impl ProxyServer {
                 };
                 #[cfg(all(feature = "circuit-breaker", not(feature = "query-analytics")))]
                 let _ = note;
-                Self::record_backend_failure_class(state, &target, e.class, &e.to_string());
-                e.progress.bytes += injected;
-                BackendFault::set_response(fault, &target, &e);
-                Self::abandon_conn(conns, &target, session, state).await;
+                // A timeout or socket error before all pipelined `Close`/`Parse`
+                // frames completed means nothing of the batch itself started
+                // executing on the backend: report `NotDelivered` (matching
+                // `send_ahead`) and cancel/abandon the socket without demoting
+                // a healthy node on a Parse lock timeout.
+                let failed_in_ahead =
+                    pipeline_ahead && ahead_done < pipelined_expected.len() && !ahead_errored;
+                if failed_in_ahead {
+                    if matches!(
+                        e.class,
+                        crate::FailureClass::NodeFault | crate::FailureClass::TimeoutOrWait
+                    ) {
+                        Self::send_failed(conns, &target, &e.error, session, state);
+                        BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e.error);
+                    }
+                    Self::abandon_conn(conns, &target, session, state).await;
+                } else {
+                    Self::record_backend_failure_class(state, &target, e.class, &e.to_string());
+                    e.progress.bytes += injected;
+                    BackendFault::set_response(fault, &target, &e);
+                    Self::abandon_conn(conns, &target, session, state).await;
+                }
                 #[cfg(feature = "query-analytics")]
                 if let (Some(sql), Some(started)) = (analytics_sql.as_deref(), started) {
                     Self::record_analytics(
@@ -3590,7 +3851,7 @@ impl ProxyServer {
         // advertised body size — discard it through a fixed scratch buffer.
         let len = backend_frame_len(&header, max_frame_bytes)?.expect("5 header bytes were read");
         let mut remaining = len - 4;
-        let mut scratch = [0u8; 16 * 1024];
+        let mut scratch = vec![0u8; 4096];
         while remaining > 0 {
             let n = remaining.min(scratch.len());
             backend
@@ -3688,6 +3949,38 @@ impl ProxyServer {
         hold: usize,
         prefix: &[u8],
     ) -> std::result::Result<u64, ResponseFailure> {
+        Self::stream_until_ready_buffered_with_prefix_and_ahead(
+            client,
+            backend,
+            buf,
+            session,
+            state,
+            StreamReadOpts {
+                hold,
+                prefix,
+                ahead: None,
+                skip_reset_rfqs: 0,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn stream_until_ready_buffered_with_prefix_and_ahead<
+        B: tokio::io::AsyncRead + Unpin,
+    >(
+        client: &mut ClientStream,
+        backend: &mut B,
+        buf: &mut BytesMut,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        opts: StreamReadOpts<'_, '_>,
+    ) -> std::result::Result<u64, ResponseFailure> {
+        let StreamReadOpts {
+            hold,
+            prefix,
+            mut ahead,
+            mut skip_reset_rfqs,
+        } = opts;
         let client_write_timeout = state.limits.client_write_timeout;
         let backend_read_timeout = state.limits.backend_read_timeout;
         let response_deadline = state
@@ -3728,6 +4021,184 @@ impl ProxyServer {
 
         let response = async {
             loop {
+                // Row 14: drain any pipelined owner-change reset `Query`
+                // cycle(s) silently before reading `ahead` or batch frames.
+                // An error or non-idle ReadyForQuery from the reset aborts the
+                // socket so stale session state can never leak to the new owner.
+                if skip_reset_rfqs > 0 {
+                    let mut reset_err: Option<ProxyError> = None;
+                    loop {
+                        let len = match backend_frame_len(buf, state.limits.max_backend_frame_bytes)
+                        {
+                            Ok(Some(len)) => len,
+                            Ok(None) => break,
+                            Err(error) => {
+                                reset_err = Some(error);
+                                break;
+                            }
+                        };
+                        let frame_total = len + 1;
+                        if buf.len() < frame_total {
+                            break;
+                        }
+                        let mtype = buf[0];
+                        if mtype == b'E' {
+                            reset_err = Some(ProxyError::Protocol(
+                                "pipelined owner-change reset rejected by backend".into(),
+                            ));
+                            break;
+                        }
+                        let status = if mtype == b'Z' && frame_total >= 6 {
+                            Some(buf[5])
+                        } else {
+                            None
+                        };
+                        let _ = buf.split_to(frame_total);
+                        if let Some(st) = status {
+                            if st != b'I' {
+                                reset_err = Some(ProxyError::Protocol(format!(
+                                    "pipelined owner-change reset left non-idle status {}",
+                                    st as char
+                                )));
+                                break;
+                            }
+                            skip_reset_rfqs -= 1;
+                            if skip_reset_rfqs == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(error) = reset_err {
+                        return Err(error);
+                    }
+                    if skip_reset_rfqs > 0 {
+                        if buf.is_empty() && buf.capacity() == 0 {
+                            buf.reserve(4096);
+                        } else {
+                            buf.reserve(16384);
+                        }
+                        let n = tokio::time::timeout(
+                            read_budget(backend_read_timeout, response_deadline)?,
+                            backend.read_buf(&mut *buf),
+                        )
+                        .await
+                        .map_err(|_| {
+                            ProxyError::timeout_wait("Backend read timeout during owner reset")
+                        })?
+                        .map_err(|e| {
+                            ProxyError::Network(format!(
+                                "Backend read error during owner reset: {e}"
+                            ))
+                        })?;
+                        if n == 0 {
+                            return Err(ProxyError::Network(
+                                "Backend closed the connection during owner reset".into(),
+                            ));
+                        }
+                        continue;
+                    }
+                }
+                // Row 13: strip completions for pipelined `Close`/`Parse`
+                // frames sent ahead of this batch while forwarding async
+                // frames (`N`/`S`/`A`) in exact arrival order and surfacing
+                // any `ErrorResponse` (`E`) verbatim.
+                if let Some(a) = ahead
+                    .as_deref_mut()
+                    .filter(|a| a.done < a.expected.len() && !a.errored)
+                {
+                    let mut ahead_err = None;
+                    loop {
+                        let len = match backend_frame_len(buf, state.limits.max_backend_frame_bytes)
+                        {
+                            Ok(Some(len)) => len,
+                            Ok(None) => break,
+                            Err(error) => {
+                                ahead_err = Some(error);
+                                break;
+                            }
+                        };
+                        let frame_total = len + 1;
+                        if buf.len() < frame_total {
+                            break;
+                        }
+                        let mtype = buf[0];
+                        if mtype == b'E' {
+                            if Self::error_ends_session(&buf[5..frame_total]) {
+                                return Err(ProxyError::Network(
+                                    "Backend ended the connection ahead of a batch".into(),
+                                ));
+                            }
+                            a.errored = true;
+                            pending_prefix = &[];
+                            break;
+                        }
+                        if mtype == a.expected[a.done] {
+                            let _ = buf.split_to(frame_total);
+                            a.done += 1;
+                            if a.done == a.expected.len() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Self::tally_frame(session, mtype);
+                        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                        if mtype == b'S' {
+                            #[cfg(feature = "query-cache")]
+                            if state.query_cache.is_some() {
+                                session.cache_ineligible.store(true, Ordering::Relaxed);
+                            }
+                            #[cfg(feature = "edge-proxy")]
+                            session.edge_ineligible.store(true, Ordering::Relaxed);
+                        }
+                        let filter_hdb = mtype == b'S'
+                            && !state
+                                .metrics
+                                .policy
+                                .forward_hdb_params
+                                .load(Ordering::Relaxed)
+                            && Self::is_hdb_parameter_status(&buf[..frame_total]);
+                        let filtered =
+                            Self::filter_hdb_parameter_frames(&buf[..frame_total], !filter_hdb);
+                        let to_client = filtered.as_ref();
+                        if !to_client.is_empty() {
+                            tokio::time::timeout(client_write_timeout, client.write_all(to_client))
+                                .await
+                                .map_err(|_| ProxyError::client_error("Client write timeout"))?
+                                .map_err(|e| {
+                                    ProxyError::client_error(format!("Client write error: {e}"))
+                                })?;
+                            sent += to_client.len() as u64;
+                        }
+                        let _ = buf.split_to(frame_total);
+                    }
+                    if let Some(error) = ahead_err {
+                        return Err(error);
+                    }
+                    if a.done < a.expected.len() && !a.errored {
+                        if buf.is_empty() && buf.capacity() == 0 {
+                            buf.reserve(4096);
+                        } else {
+                            buf.reserve(16384);
+                        }
+                        let n = tokio::time::timeout(
+                            read_budget(a.timeout, response_deadline)?,
+                            backend.read_buf(&mut *buf),
+                        )
+                        .await
+                        .map_err(|_| {
+                            ProxyError::timeout_wait("Backend read timeout ahead of a batch")
+                        })?
+                        .map_err(|e| {
+                            ProxyError::Network(format!("Backend read error ahead of a batch: {e}"))
+                        })?;
+                        if n == 0 {
+                            return Err(ProxyError::Network(
+                                "Backend closed the connection ahead of a batch".into(),
+                            ));
+                        }
+                        continue;
+                    }
+                }
                 // Walk complete frames in `buf` (after any held ones), stopping
                 // at a boundary frame.
                 let mut consumed = held;
@@ -3920,33 +4391,15 @@ impl ProxyServer {
                         .map_err(|_| ProxyError::client_error("Client write timeout"))?
                         .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
                     } else {
-                        let total = pending_prefix.len() + to_client.len();
-                        if total <= 4096 {
-                            let mut stack = [0u8; 4096];
-                            stack[..pending_prefix.len()].copy_from_slice(pending_prefix);
-                            stack[pending_prefix.len()..total].copy_from_slice(to_client);
-                            tokio::time::timeout(
-                                client_write_timeout,
-                                client.write_all(&stack[..total]),
-                            )
-                            .await
-                            .map_err(|_| ProxyError::client_error("Client write timeout"))?
-                            .map_err(|e| {
-                                ProxyError::client_error(format!("Client write error: {}", e))
-                            })?;
-                        } else {
-                            let mut combined = Vec::with_capacity(total);
-                            combined.extend_from_slice(pending_prefix);
-                            combined.extend_from_slice(to_client);
-                            tokio::time::timeout(client_write_timeout, client.write_all(&combined))
-                                .await
-                                .map_err(|_| {
-                                    ProxyError::client_error("Client write timeout")
-                                })?
-                                .map_err(|e| {
-                                    ProxyError::client_error(format!("Client write error: {}", e))
-                                })?;
-                        }
+                        tokio::time::timeout(
+                            client_write_timeout,
+                            client.write_all_slices(&[pending_prefix, to_client]),
+                        )
+                        .await
+                        .map_err(|_| ProxyError::client_error("Client write timeout"))?
+                        .map_err(|e| {
+                            ProxyError::client_error(format!("Client write error: {}", e))
+                        })?;
                         sent += std::mem::take(&mut pending_prefix).len() as u64;
                     }
                     sent += to_client.len() as u64;
@@ -3983,6 +4436,11 @@ impl ProxyServer {
                     if let Some(cycle) = observed {
                         Self::journal_observe_finish(session, state, cycle).await;
                     }
+                    // Row 21: release oversized idle response buffers so
+                    // quiescent backend sockets do not pin 16 KiB+ each.
+                    if buf.is_empty() && buf.capacity() > 4096 {
+                        *buf = BytesMut::new();
+                    }
                     return Ok(sent);
                 }
                 if yield_for_copy {
@@ -3997,8 +4455,13 @@ impl ProxyServer {
                 }
 
                 // Read straight into the frame accumulator — no zeroed scratch, no
-                // copy. `read_buf` appends to `buf`'s spare capacity.
-                buf.reserve(16384);
+                // copy. Start compact (4 KiB) for point reads; grow to 16 KiB
+                // when streaming multi-chunk responses.
+                if buf.is_empty() && buf.capacity() == 0 {
+                    buf.reserve(4096);
+                } else {
+                    buf.reserve(16384);
+                }
                 let n = tokio::time::timeout(
                     read_budget(backend_read_timeout, response_deadline)?,
                     backend.read_buf(&mut *buf),
@@ -5098,6 +5561,811 @@ impl ProxyServer {
                     if bc.prepared.remove(name) {
                         bc.stale.insert(name.clone());
                     }
+                }
+            }
+        }
+    }
+
+    /// True when `sql` is a pure data-plane statement safe to pipeline across
+    /// back-to-back `Sync` cycles (no transaction control, COPY, GUC/session
+    /// mutations, DDL, or SQL `PREPARE`/`DEALLOCATE`).
+    fn sql_is_pipeline_safe(sql: &str) -> bool {
+        let core = crate::protocol::skip_leading_comments(sql).trim();
+        let bytes = core.as_bytes();
+        let pure_verb = crate::protocol::leads_with_keyword(bytes, "SELECT")
+            || crate::protocol::leads_with_keyword(bytes, "INSERT")
+            || crate::protocol::leads_with_keyword(bytes, "UPDATE")
+            || crate::protocol::leads_with_keyword(bytes, "DELETE")
+            || crate::protocol::leads_with_keyword(bytes, "VALUES")
+            || crate::protocol::leads_with_keyword(bytes, "WITH");
+        if !pure_verb {
+            return false;
+        }
+        let eff = super::session_bound::text_effect(core);
+        eff.sets == 0 && eff.clears == 0
+    }
+
+    /// Validate that every statement parsed or bound in an extended `Sync`
+    /// cycle is pipeline-safe (Row 22).
+    pub(super) fn cycle_is_pipeline_safe(
+        batch: &[u8],
+        unnamed: Option<&[u8]>,
+        stmt_facts: &HashMap<String, Arc<PreparedStmtFacts>>,
+        unnamed_facts: Option<&PreparedStmtFacts>,
+    ) -> bool {
+        let check_slice = |slice: &[u8]| -> bool {
+            let mut at = 0usize;
+            while let Some(head) = slice.get(at..at + 5) {
+                let len =
+                    (u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize).max(4);
+                let Some(payload) = slice.get(at + 5..at + 1 + len) else {
+                    return false;
+                };
+                match head[0] {
+                    b'P' => {
+                        let Some(sql_bytes) = Self::parse_payload_sql_bytes(payload) else {
+                            return false;
+                        };
+                        let Ok(sql) = std::str::from_utf8(sql_bytes) else {
+                            return false;
+                        };
+                        if !Self::sql_is_pipeline_safe(sql) {
+                            return false;
+                        }
+                    }
+                    b'B' => {
+                        let facts = match Self::bind_stmt_ref(payload) {
+                            Some(name) => stmt_facts.get(name).map(Arc::as_ref),
+                            None => unnamed_facts,
+                        };
+                        if !facts
+                            .and_then(PreparedStmtFacts::sql)
+                            .is_some_and(Self::sql_is_pipeline_safe)
+                        {
+                            return false;
+                        }
+                    }
+                    b'D' | b'E' | b'C' | b'S' => {}
+                    _ => return false,
+                }
+                at += 1 + len;
+            }
+            at == slice.len()
+        };
+        if let Some(u) = unnamed {
+            if !check_slice(u) {
+                return false;
+            }
+        }
+        check_slice(batch)
+    }
+
+    /// Peek `buffer` without consuming it to check whether at least one
+    /// complete, pipeline-safe extended `Sync` cycle is already buffered
+    /// (Row 22).
+    pub(super) fn peek_has_second_pipeline_cycle(
+        buffer: &[u8],
+        stmt_facts: &HashMap<String, Arc<PreparedStmtFacts>>,
+    ) -> bool {
+        let mut at = 0usize;
+        let mut local_unnamed_safe = false;
+        while let Some(head) = buffer.get(at..at + 5) {
+            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            if len < 4 {
+                return false;
+            }
+            let end = at.saturating_add(1).saturating_add(len);
+            if end > buffer.len() {
+                return false;
+            }
+            let payload = &buffer[at + 5..end];
+            match head[0] {
+                b'P' => {
+                    let Some(sql_bytes) = Self::parse_payload_sql_bytes(payload) else {
+                        return false;
+                    };
+                    let Ok(sql) = std::str::from_utf8(sql_bytes) else {
+                        return false;
+                    };
+                    if !Self::sql_is_pipeline_safe(sql) {
+                        return false;
+                    }
+                    if payload.first() == Some(&0) {
+                        local_unnamed_safe = true;
+                    }
+                }
+                b'B' => match Self::bind_stmt_ref(payload) {
+                    Some(name) => {
+                        if !stmt_facts
+                            .get(name)
+                            .and_then(|f| f.sql())
+                            .is_some_and(Self::sql_is_pipeline_safe)
+                        {
+                            return false;
+                        }
+                    }
+                    None => {
+                        if !local_unnamed_safe {
+                            return false;
+                        }
+                    }
+                },
+                b'D' | b'E' | b'C' => {}
+                b'S' if len == 4 => return true,
+                _ => return false,
+            }
+            at = end;
+        }
+        false
+    }
+
+    /// Extract the next complete, pipeline-safe extended `Sync` cycle from
+    /// `buffer` when available. Returns `Ok(Some(cycle))` when extracted,
+    /// `Ok(None)` when `buffer` only holds a partial cycle, or `Err(())` when
+    /// the head of `buffer` starts an ineligible message (leaving `buffer`
+    /// untouched so the main session loop handles it).
+    fn extract_next_pipeline_cycle(
+        buffer: &mut BytesMut,
+        stmt_registry: &mut HashMap<String, Bytes>,
+        stmt_registry_bytes: &mut usize,
+        stmt_facts: &mut HashMap<String, Arc<PreparedStmtFacts>>,
+        unnamed_facts: &mut Option<Arc<PreparedStmtFacts>>,
+        session_unnamed_parse: &mut Option<(Bytes, Bytes)>,
+        state: &ServerState,
+    ) -> std::result::Result<Option<PipelinedSyncCycle>, ()> {
+        let limits = &state.limits;
+        let mut at = 0usize;
+        let mut sync_end: Option<usize> = None;
+        let mut local_named_safe: HashMap<String, bool> = HashMap::new();
+        let mut local_unnamed_safe = unnamed_facts
+            .as_deref()
+            .and_then(PreparedStmtFacts::sql)
+            .is_some_and(Self::sql_is_pipeline_safe);
+        while let Some(head) = buffer.get(at..at + 5) {
+            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            if len < 4 || len > limits.max_pending_bytes {
+                return Err(());
+            }
+            let end = at.saturating_add(1).saturating_add(len);
+            if end > buffer.len() {
+                return Ok(None);
+            }
+            let payload = &buffer[at + 5..end];
+            match head[0] {
+                b'P' => {
+                    let Some(sql_bytes) = Self::parse_payload_sql_bytes(payload) else {
+                        return Err(());
+                    };
+                    let Ok(sql) = std::str::from_utf8(sql_bytes) else {
+                        return Err(());
+                    };
+                    if !Self::sql_is_pipeline_safe(sql) {
+                        return Err(());
+                    }
+                    let name = Self::parse_stmt_name(payload);
+                    if name.is_empty() {
+                        local_unnamed_safe = true;
+                    } else {
+                        if stmt_registry.len() >= limits.max_prepared_statements
+                            && !stmt_registry.contains_key(name)
+                        {
+                            return Err(());
+                        }
+                        local_named_safe.insert(name.to_string(), true);
+                    }
+                }
+                b'B' => match Self::bind_stmt_ref(payload) {
+                    Some(name) => {
+                        let safe = local_named_safe.get(name).copied().unwrap_or_else(|| {
+                            stmt_facts
+                                .get(name)
+                                .and_then(|f| f.sql())
+                                .is_some_and(Self::sql_is_pipeline_safe)
+                        });
+                        if !safe {
+                            return Err(());
+                        }
+                    }
+                    None => {
+                        if !local_unnamed_safe {
+                            return Err(());
+                        }
+                    }
+                },
+                b'D' | b'E' | b'C' => {}
+                b'S' if len == 4 => {
+                    sync_end = Some(end);
+                    break;
+                }
+                _ => return Err(()),
+            }
+            at = end;
+        }
+        let Some(end) = sync_end else {
+            return Ok(None);
+        };
+        let wire = buffer.split_to(end).freeze();
+        let mut defines = Vec::new();
+        let mut refs = Vec::new();
+        let mut closes = Vec::new();
+        let mut left_closed = Vec::new();
+        let mut parses_unnamed = false;
+        let mut pos = 0usize;
+        while pos + 5 <= wire.len() {
+            let len =
+                u32::from_be_bytes([wire[pos + 1], wire[pos + 2], wire[pos + 3], wire[pos + 4]])
+                    as usize;
+            let frame_end = pos + 1 + len;
+            let frame = wire.slice(pos..frame_end);
+            let payload = &wire[pos + 5..frame_end];
+            match wire[pos] {
+                b'P' => {
+                    let name = Self::parse_stmt_name(payload);
+                    let facts = PreparedStmtFacts::from_parse_payload(payload);
+                    if name.is_empty() {
+                        parses_unnamed = true;
+                        *unnamed_facts = Some(facts);
+                        let sig = Bytes::copy_from_slice(&payload[1..]);
+                        *session_unnamed_parse = Some((frame, sig));
+                    } else {
+                        let old_len = stmt_registry.get(name).map_or(0, Bytes::len);
+                        if stmt_registry_bytes.saturating_sub(old_len) + frame.len()
+                            <= limits.max_prepared_bytes
+                        {
+                            *stmt_registry_bytes =
+                                stmt_registry_bytes.saturating_sub(old_len) + frame.len();
+                            stmt_registry.insert(name.to_string(), frame);
+                            stmt_facts.insert(name.to_string(), facts);
+                        }
+                        Self::remember_batch_name(
+                            &mut defines,
+                            name,
+                            limits.max_prepared_statements,
+                        );
+                        left_closed.retain(|n| n != name);
+                    }
+                }
+                b'B' => {
+                    if let Some(name) = Self::bind_stmt_ref(payload) {
+                        Self::remember_batch_name(&mut refs, name, limits.max_prepared_statements);
+                    }
+                }
+                b'D' => {
+                    if let Some(name) = Self::stmt_kind_name(payload) {
+                        Self::remember_batch_name(&mut refs, name, limits.max_prepared_statements);
+                    }
+                }
+                b'C' => {
+                    if payload.starts_with(b"S\0") {
+                        *session_unnamed_parse = None;
+                        *unnamed_facts = None;
+                    } else if let Some(name) = Self::stmt_kind_name(payload) {
+                        Self::remember_batch_name(
+                            &mut closes,
+                            name,
+                            limits.max_prepared_statements,
+                        );
+                        Self::remember_batch_name(
+                            &mut left_closed,
+                            name,
+                            limits.max_prepared_statements,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            pos = frame_end;
+        }
+        Ok(Some(PipelinedSyncCycle {
+            wire,
+            unnamed: None,
+            defines,
+            refs,
+            closes,
+            left_closed,
+            parses_unnamed,
+        }))
+    }
+
+    /// Row 22: bidirectional pipelined relay for consecutive extended-protocol
+    /// `Sync` cycles. Writes queued cycles to the backend concurrently with
+    /// draining completed backend response frames to the client (and ingesting
+    /// additional eligible cycles from the client socket) so `N` pipelined
+    /// cycles complete in 1 RTT instead of `N` serialized RTTs while never
+    /// deadlocking on TCP backpressure or duplicating writes on a fault.
+    pub(super) async fn relay_pipelined_sync_cycles(
+        ctx: PipelineSyncCtx<'_>,
+        first_cycle: PipelinedSyncCycle,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+    ) -> Result<Option<String>> {
+        use std::collections::VecDeque;
+        use std::pin::Pin;
+        use std::task::Poll;
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct InFlightCycle {
+            expected_ahead: Vec<u8>,
+            ahead_steps: Vec<(bool, String)>, // (is_prepare, name)
+            ahead_done: usize,
+            ahead_errored: bool,
+            had_error: bool,
+            defines: Vec<String>,
+            closes: Vec<String>,
+            left_closed: Vec<String>,
+            parses_unnamed: bool,
+        }
+
+        let PipelineSyncCtx {
+            client,
+            buffer,
+            conns,
+            current_node,
+            stmt_registry,
+            stmt_registry_bytes,
+            stmt_facts,
+            unnamed_facts,
+            session_unnamed_parse,
+        } = ctx;
+
+        let target = Self::choose_target_node(
+            false,
+            None,
+            current_node,
+            ReadRoute::Home,
+            session,
+            state,
+            config,
+        )
+        .await?
+        .0;
+
+        // Gather the initial burst (first_cycle + all currently buffered
+        // eligible Sync cycles) before opening the backend connection so a
+        // retry on a stale unprobed pooled socket can re-enqueue cleanly.
+        let mut initial_cycles: Vec<PipelinedSyncCycle> = Vec::with_capacity(8);
+        initial_cycles.push(first_cycle);
+        let mut client_open = true;
+        while initial_cycles.len() < 64 {
+            match Self::extract_next_pipeline_cycle(
+                buffer,
+                stmt_registry,
+                stmt_registry_bytes,
+                stmt_facts,
+                unnamed_facts,
+                session_unnamed_parse,
+                state,
+            ) {
+                Ok(Some(c)) => initial_cycles.push(c),
+                Ok(None) => break,
+                Err(()) => {
+                    client_open = false;
+                    break;
+                }
+            }
+        }
+
+        let mut redial_attempt = 0u8;
+        loop {
+            if let Err(e) =
+                Self::open_conn_boxed(conns, &target, session, config, state, true).await
+            {
+                Self::record_backend_failure_class(
+                    state,
+                    &target,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
+                return Err(e);
+            }
+
+            let was_unprobed = conns.get(&target).is_some_and(|b| b.unprobed);
+            let mut planned_prepared: HashSet<String> = conns
+                .get(&target)
+                .map(|b| b.prepared.clone())
+                .unwrap_or_default();
+            let mut planned_stale: HashSet<String> = conns
+                .get(&target)
+                .map(|b| b.stale.clone())
+                .unwrap_or_default();
+            let mut outbound = BytesMut::with_capacity(4096);
+            let mut in_flight: VecDeque<InFlightCycle> =
+                VecDeque::with_capacity(initial_cycles.len());
+
+            let enqueue_one =
+                |cycle: &PipelinedSyncCycle,
+                 outbound: &mut BytesMut,
+                 in_flight: &mut VecDeque<InFlightCycle>,
+                 planned_prepared: &mut HashSet<String>,
+                 planned_stale: &mut HashSet<String>,
+                 stmt_registry: &HashMap<String, Bytes>| {
+                    let mut expected_ahead = Vec::new();
+                    let mut ahead_steps = Vec::new();
+                    if !planned_stale.is_empty() {
+                        let used = cycle.refs.iter().filter(|n| !cycle.defines.contains(n));
+                        for name in used.chain(cycle.defines.iter()) {
+                            if planned_stale.remove(name) {
+                                let mut close_wire = Vec::with_capacity(name.len() + 7);
+                                Self::push_close_statement(&mut close_wire, name);
+                                outbound.extend_from_slice(&close_wire);
+                                expected_ahead.push(b'3');
+                                ahead_steps.push((false, name.clone()));
+                            }
+                        }
+                    }
+                    for name in cycle.refs.iter().filter(|n| !cycle.defines.contains(n)) {
+                        if planned_prepared.contains(name) {
+                            continue;
+                        }
+                        if let Some(parse_bytes) = stmt_registry.get(name) {
+                            outbound.extend_from_slice(parse_bytes);
+                            expected_ahead.push(b'1');
+                            ahead_steps.push((true, name.clone()));
+                            planned_prepared.insert(name.clone());
+                        }
+                    }
+                    for name in &cycle.defines {
+                        planned_prepared.insert(name.clone());
+                    }
+                    for name in &cycle.left_closed {
+                        planned_prepared.remove(name);
+                    }
+                    if let Some(u) = cycle.unnamed.as_ref() {
+                        outbound.extend_from_slice(u);
+                    }
+                    outbound.extend_from_slice(&cycle.wire);
+                    in_flight.push_back(InFlightCycle {
+                        expected_ahead,
+                        ahead_steps,
+                        ahead_done: 0,
+                        ahead_errored: false,
+                        had_error: false,
+                        defines: cycle.defines.clone(),
+                        closes: cycle.closes.clone(),
+                        left_closed: cycle.left_closed.clone(),
+                        parses_unnamed: cycle.parses_unnamed,
+                    });
+                };
+
+            for cycle in &initial_cycles {
+                enqueue_one(
+                    cycle,
+                    &mut outbound,
+                    &mut in_flight,
+                    &mut planned_prepared,
+                    &mut planned_stale,
+                    stmt_registry,
+                );
+            }
+
+            let mut any_written = false;
+            let mut needs_flush = false;
+            let mut any_unnamed_parsed = false;
+            let mut completed_closes: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+            let mut to_client_buf = Vec::with_capacity(4096);
+            let mut read_scratch = vec![0u8; 8192];
+            let client_write_timeout = state.limits.client_write_timeout;
+            let backend_io_timeout = state
+                .limits
+                .backend_read_timeout
+                .max(state.limits.backend_write_timeout);
+            let forward_hdb = state
+                .metrics
+                .policy
+                .forward_hdb_params
+                .load(Ordering::Relaxed);
+
+            enum BackendStep {
+                Written(usize),
+                Flushed,
+                Read(usize),
+                WriteErr(std::io::Error),
+                ReadErr(std::io::Error),
+            }
+
+            let run_result: Result<()> = async {
+                while !outbound.is_empty() || needs_flush || !in_flight.is_empty() {
+                    let backend = conns.get_mut(&target).expect("just ensured");
+                    let can_write = !outbound.is_empty();
+                    let can_flush = outbound.is_empty() && needs_flush;
+                    let can_read_client =
+                        client_open && in_flight.len() < 64 && outbound.len() < 64 * 1024;
+                    let can_read_backend = !in_flight.is_empty();
+
+                    enum SelectEvent {
+                        Backend(BackendStep),
+                        Client(std::io::Result<usize>),
+                        Timeout,
+                    }
+
+                    let mut read_backend_data = false;
+                    let event = {
+                        let step_timeout = tokio::time::sleep(backend_io_timeout);
+                        tokio::pin!(step_timeout);
+
+                        let backend_io = std::future::poll_fn(|cx| {
+                            if can_write {
+                                match Pin::new(&mut backend.stream).poll_write(cx, &outbound) {
+                                    Poll::Ready(Ok(n)) => {
+                                        return Poll::Ready(BackendStep::Written(n));
+                                    }
+                                    Poll::Ready(Err(e)) => {
+                                        return Poll::Ready(BackendStep::WriteErr(e));
+                                    }
+                                    Poll::Pending => {}
+                                }
+                            } else if can_flush {
+                                match Pin::new(&mut backend.stream).poll_flush(cx) {
+                                    Poll::Ready(Ok(())) => {
+                                        return Poll::Ready(BackendStep::Flushed)
+                                    }
+                                    Poll::Ready(Err(e)) => {
+                                        return Poll::Ready(BackendStep::WriteErr(e));
+                                    }
+                                    Poll::Pending => {}
+                                }
+                            }
+                            if can_read_backend {
+                                let mut rb = ReadBuf::new(&mut read_scratch);
+                                match Pin::new(&mut backend.stream).poll_read(cx, &mut rb) {
+                                    Poll::Ready(Ok(())) => {
+                                        return Poll::Ready(BackendStep::Read(rb.filled().len()));
+                                    }
+                                    Poll::Ready(Err(e)) => {
+                                        return Poll::Ready(BackendStep::ReadErr(e));
+                                    }
+                                    Poll::Pending => {}
+                                }
+                            }
+                            Poll::Pending
+                        });
+
+                        tokio::select! {
+                            biased;
+                            step = backend_io, if can_write || can_flush || can_read_backend => {
+                                SelectEvent::Backend(step)
+                            }
+                            c = client.read_buf(buffer), if can_read_client => {
+                                SelectEvent::Client(c)
+                            }
+                            () = &mut step_timeout => SelectEvent::Timeout,
+                        }
+                    };
+
+                    match event {
+                        SelectEvent::Backend(BackendStep::Written(0)) => {
+                            return Err(ProxyError::Connection(
+                                "Backend closed during pipelined write".into(),
+                            ));
+                        }
+                        SelectEvent::Backend(BackendStep::Written(n)) => {
+                            outbound.advance(n);
+                            any_written = true;
+                            backend.unprobed = false;
+                            if outbound.is_empty() {
+                                needs_flush = true;
+                            }
+                        }
+                        SelectEvent::Backend(BackendStep::Flushed) => {
+                            needs_flush = false;
+                        }
+                        SelectEvent::Backend(BackendStep::WriteErr(e)) => {
+                            return Err(ProxyError::Network(format!(
+                                "Backend pipelined write error: {e}"
+                            )));
+                        }
+                        SelectEvent::Backend(BackendStep::Read(0)) => {
+                            return Err(ProxyError::Connection(
+                                "Backend closed mid-pipeline".into(),
+                            ));
+                        }
+                        SelectEvent::Backend(BackendStep::Read(n)) => {
+                            backend.response_buf.extend_from_slice(&read_scratch[..n]);
+                            read_backend_data = true;
+                        }
+                        SelectEvent::Backend(BackendStep::ReadErr(e)) => {
+                            return Err(ProxyError::Network(format!(
+                                "Backend pipelined read error: {e}"
+                            )));
+                        }
+                        SelectEvent::Client(Ok(0)) => {
+                            client_open = false;
+                        }
+                        SelectEvent::Client(Ok(n)) => {
+                            super::worker_local::record_bytes_received(&state.metrics, n as u64);
+                            while in_flight.len() < 64 && outbound.len() < 64 * 1024 {
+                                match Self::extract_next_pipeline_cycle(
+                                    buffer,
+                                    stmt_registry,
+                                    stmt_registry_bytes,
+                                    stmt_facts,
+                                    unnamed_facts,
+                                    session_unnamed_parse,
+                                    state,
+                                ) {
+                                    Ok(Some(extra)) => {
+                                        enqueue_one(
+                                            &extra,
+                                            &mut outbound,
+                                            &mut in_flight,
+                                            &mut planned_prepared,
+                                            &mut planned_stale,
+                                            stmt_registry,
+                                        );
+                                    }
+                                    Ok(None) => break,
+                                    Err(()) => {
+                                        client_open = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        SelectEvent::Client(Err(_)) => {
+                            client_open = false;
+                        }
+                        SelectEvent::Timeout => {
+                            return Err(ProxyError::timeout_wait(
+                                "Backend pipelined relay timeout",
+                            ));
+                        }
+                    }
+
+                    if read_backend_data {
+                        to_client_buf.clear();
+                        let buf = &mut backend.response_buf;
+                        while let Some(front) = in_flight.front_mut() {
+                            let Some(len) =
+                                backend_frame_len(buf, state.limits.max_backend_frame_bytes)?
+                            else {
+                                break;
+                            };
+                            let frame_total = len + 1;
+                            if buf.len() < frame_total {
+                                break;
+                            }
+                            let mtype = buf[0];
+                            // Strip Row 13 pipelined Close/Parse answers for this cycle.
+                            if front.ahead_done < front.expected_ahead.len() && !front.ahead_errored
+                            {
+                                if mtype == b'E' {
+                                    if Self::error_ends_session(&buf[5..frame_total]) {
+                                        return Err(ProxyError::Network(
+                                            "Backend ended connection during pipelined ahead"
+                                                .into(),
+                                        ));
+                                    }
+                                    front.ahead_errored = true;
+                                    // Leave `E` in `buf` so the normal branch below forwards it.
+                                } else if mtype == front.expected_ahead[front.ahead_done] {
+                                    let _ = buf.split_to(frame_total);
+                                    front.ahead_done += 1;
+                                    continue;
+                                } else {
+                                    let filter_hdb = mtype == b'S'
+                                        && !forward_hdb
+                                        && Self::is_hdb_parameter_status(&buf[..frame_total]);
+                                    if !filter_hdb {
+                                        to_client_buf.extend_from_slice(&buf[..frame_total]);
+                                    }
+                                    let _ = buf.split_to(frame_total);
+                                    continue;
+                                }
+                            }
+                            if mtype == b'G' || mtype == b'W' {
+                                return Err(ProxyError::Protocol(
+                                    "Unexpected CopyIn/CopyBoth inside pipelined Sync relay".into(),
+                                ));
+                            }
+                            if mtype == b'E' {
+                                front.had_error = true;
+                            }
+                            let filter_hdb = mtype == b'S'
+                                && !forward_hdb
+                                && Self::is_hdb_parameter_status(&buf[..frame_total]);
+                            if !filter_hdb {
+                                to_client_buf.extend_from_slice(&buf[..frame_total]);
+                            }
+                            let ready_status =
+                                (mtype == b'Z')
+                                    .then(|| if frame_total >= 6 { buf[5] } else { b'I' });
+                            let _ = buf.split_to(frame_total);
+                            if let Some(status) = ready_status {
+                                let finished = in_flight.pop_front().expect("front just existed");
+                                Self::note_ready_for_query(session, status, finished.had_error);
+                                for (is_prepare, name) in
+                                    finished.ahead_steps.into_iter().take(finished.ahead_done)
+                                {
+                                    if is_prepare {
+                                        backend.prepared.insert(name);
+                                    } else {
+                                        backend.stale.remove(&name);
+                                    }
+                                }
+                                if !finished.ahead_errored {
+                                    for name in &finished.defines {
+                                        backend.prepared.insert(name.clone());
+                                    }
+                                    for name in &finished.left_closed {
+                                        backend.prepared.remove(name);
+                                    }
+                                }
+                                if finished.parses_unnamed {
+                                    any_unnamed_parsed = true;
+                                }
+                                if !finished.closes.is_empty() || !finished.left_closed.is_empty() {
+                                    completed_closes.push((finished.closes, finished.left_closed));
+                                }
+                                super::worker_local::record_query_completed(&state.metrics);
+                                if status != b'I' {
+                                    client_open = false;
+                                }
+                            }
+                        }
+                        if !to_client_buf.is_empty() {
+                            tokio::time::timeout(
+                                client_write_timeout,
+                                client.write_all(&to_client_buf),
+                            )
+                            .await
+                            .map_err(|_| ProxyError::client_error("Client write timeout"))?
+                            .map_err(|e| {
+                                ProxyError::client_error(format!("Client write error: {e}"))
+                            })?;
+                            super::worker_local::record_bytes_sent(
+                                &state.metrics,
+                                to_client_buf.len() as u64,
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .await;
+
+            match run_result {
+                Ok(()) => {
+                    if let Some(backend) = conns.get_mut(&target) {
+                        if any_unnamed_parsed {
+                            backend.unnamed_sig = None;
+                            backend.unnamed_untracked = true;
+                            #[cfg(feature = "pool-modes")]
+                            {
+                                backend.dirty = true;
+                                backend.non_guc_dirty = true;
+                            }
+                        }
+                        if backend.response_buf.is_empty() && backend.response_buf.capacity() > 4096
+                        {
+                            backend.response_buf = BytesMut::new();
+                        }
+                    }
+                    for (closes, left_closed) in completed_closes {
+                        for name in &left_closed {
+                            if let Some(removed) = stmt_registry.remove(name) {
+                                *stmt_registry_bytes =
+                                    stmt_registry_bytes.saturating_sub(removed.len());
+                            }
+                            stmt_facts.remove(name);
+                        }
+                        Self::note_statement_closes(conns, Some(&target), &closes, &left_closed);
+                    }
+                    return Ok(Some(target));
+                }
+                Err(e) if !any_written && was_unprobed && redial_attempt == 0 => {
+                    // Dead pooled socket caught before any byte left the proxy:
+                    // drop and redial once cleanly.
+                    redial_attempt += 1;
+                    Self::send_failed(conns, &target, &e, session, state);
+                    conns.remove(&target);
+                    continue;
+                }
+                Err(e) => {
+                    let class = Self::classify_proxy_error(&e);
+                    Self::record_backend_failure_class(state, &target, class, &e.to_string());
+                    Self::abandon_conn(conns, &target, session, state).await;
+                    return Err(e);
                 }
             }
         }

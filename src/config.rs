@@ -179,6 +179,24 @@ pub struct PoolModeConfig {
     /// explicitly enabled.
     #[serde(default)]
     pub multiplex_session_settings: bool,
+    /// Opt-in deferred owner-change reset (Transaction/Statement pooling):
+    /// when `true`, a pooled backend connection skips its release reset if the
+    /// next borrower shares the same `(user, database, role, tenant, GUC)`
+    /// owner identity, and pipelines a single reset frame ahead of the next
+    /// extended batch whenever the owner changes (Row 14). Defaults to `false`
+    /// until validated on the live transaction-mode gate.
+    #[serde(default)]
+    pub reset_on_owner_change: bool,
+    /// Opt-in deferred backend checkout (Transaction/Statement pooling): when
+    /// `true`, newly connected clients do not pin a dedicated backend socket
+    /// until their first statement — passthrough logins park their startup
+    /// connection into the bounded pool immediately (Step 1), and
+    /// proxy-authenticated logins (`scram` / `[auth]` identity modes) defer
+    /// backend dialing entirely until the first query (Step 2), keeping idle
+    /// logins at or below `max_pool_size` backend connections (Row 18).
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub deferred_backend_checkout: bool,
 }
 
 fn default_pool_mode_max_size() -> u32 {
@@ -222,6 +240,8 @@ impl Default for PoolModeConfig {
             prepared_statement_mode: default_prepared_statement_mode(),
             skip_clean_reset: false,
             multiplex_session_settings: false,
+            reset_on_owner_change: false,
+            deferred_backend_checkout: false,
         }
     }
 }
@@ -5138,6 +5158,10 @@ pub struct CacheToml {
     /// mesh requests when `peer_mesh_enabled = true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_mesh_listen: Option<String>,
+    /// Shared HMAC secret authenticating cache peer-mesh invalidation and sync
+    /// frames. Required when `peer_mesh_listen` is bound on a non-loopback
+    /// address. Default `None`.
+    pub peer_mesh_secret: Option<String>,
     /// Peer TCP addresses (`host:port`) in the `distribcache` mesh.
     pub peer_mesh_peers: Vec<String>,
     /// Replication factor across `peer_mesh_peers` (`>= 1`, default `1`).
@@ -6074,6 +6098,7 @@ impl Default for CacheToml {
             warm_database: None,
             peer_mesh_enabled: false,
             peer_mesh_listen: None,
+            peer_mesh_secret: None,
             peer_mesh_peers: Vec::new(),
             peer_mesh_replication_factor: 1,
             semantic_enabled: false,
@@ -8870,6 +8895,7 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "cache.warm_queries",
     "cache.warm_database",
     "cache.peer_mesh_listen",
+    "cache.peer_mesh_secret",
     "cache.peer_mesh_peers",
     "cache.tables.name",
     "cache.tables.ttl_secs",
