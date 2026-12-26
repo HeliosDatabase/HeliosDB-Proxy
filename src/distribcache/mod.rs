@@ -43,6 +43,7 @@ pub mod ai;
 pub mod classifier;
 pub mod config;
 pub mod heatmap;
+pub mod invalidation_stream;
 pub mod invalidator;
 pub mod metrics;
 pub mod prefetcher;
@@ -87,6 +88,11 @@ pub use ai::{
 pub use classifier::*;
 pub use config::*;
 pub use heatmap::*;
+pub use invalidation_stream::{
+    CatchupDecision, CatchupOutcome, FrameError, FrameKind, FramePayload, InvalidationScope,
+    InvalidationStream, InvalidationStreamConfig, InvalidationStreamStats, RejectCode,
+    SequencedInvalidation, SignedFrame,
+};
 pub use invalidator::*;
 pub use metrics::{DistribCacheMetrics, ErrorType, InvalidationSource};
 pub use prefetcher::*;
@@ -367,10 +373,15 @@ impl HeliosDistribCache {
             config.l2_compression,
         ));
 
-        let l3_distributed = Arc::new(DistributedCache::new(
-            config.l3_replication_factor,
-            config.l3_peers.clone(),
-        ));
+        let l3_distributed = Arc::new(if let Some(ref secret) = config.l3_stream_secret {
+            DistributedCache::new_authenticated(
+                config.l3_peers.clone(),
+                secret.clone(),
+                config.l3_node_id.clone(),
+            )
+        } else {
+            DistributedCache::new(config.l3_replication_factor, config.l3_peers.clone())
+        });
 
         let classifier = WorkloadClassifier::new(config.clone());
         let prefetcher = Arc::new(PredictivePrefetcher::new(config.clone()));

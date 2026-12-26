@@ -451,7 +451,7 @@ pub struct QueryCache {
     /// every record below is one branch.
     heat: HeatRecorder,
 
-    /// Opt-in peer L2 mesh via `distribcache` (`[cache] peer_mesh_enabled`).
+    /// Opt-in authenticated peer invalidation stream via `distribcache`.
     #[cfg(feature = "distribcache")]
     peer_mesh: Option<Arc<crate::distribcache::DistributedCache>>,
 }
@@ -467,23 +467,9 @@ struct LookupRead<'a> {
     single_flight: bool,
 }
 
-#[cfg(feature = "distribcache")]
-type PeerLookupBox<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = (CacheLookup, QueryPrep)> + Send + 'a>>;
-
-#[cfg(feature = "distribcache")]
-fn needs_peer_mesh_probe(cache: &QueryCache, hit: &CacheLookup, prep: &QueryPrep) -> bool {
-    matches!(hit, CacheLookup::Miss)
-        && cache.peer_mesh.is_some()
-        && prep.storable()
-        && prep.hints.allows_l2()
-        && prep.extra().is_some_and(|ex| ex.follow.is_none())
-}
-
 /// Zero-overhead future for public `QueryCache::get*` entry points (`PX-P04`):
 /// synchronous lookups return immediately without an async state machine frame
-/// beyond their borrowed arguments, and peer-mesh fallback only allocates if a
-/// configured `distribcache` mesh actually experiences a storable miss.
+/// beyond their borrowed arguments.
 enum PublicLookupFuture<'a> {
     Ready {
         cache: &'a QueryCache,
@@ -491,8 +477,6 @@ enum PublicLookupFuture<'a> {
         client_sql: Option<&'a str>,
         context: &'a CacheContext,
     },
-    #[cfg(feature = "distribcache")]
-    Remote(PeerLookupBox<'a>),
     Done,
 }
 
@@ -512,23 +496,8 @@ impl std::future::Future for PublicLookupFuture<'_> {
                 context,
             } => {
                 let (hit, prep) = cache.lookup(query, client_sql, context, Instant::now);
-                #[cfg(feature = "distribcache")]
-                if needs_peer_mesh_probe(cache, &hit, &prep) {
-                    *this = Self::Remote(Box::pin(
-                        cache.finish_miss_with_peer_mesh(query, context, hit, prep),
-                    ));
-                    return self.poll(cx);
-                }
                 let _ = cx;
                 std::task::Poll::Ready((hit, prep))
-            }
-            #[cfg(feature = "distribcache")]
-            Self::Remote(mut fut) => {
-                let polled = fut.as_mut().poll(cx);
-                if polled.is_pending() {
-                    *this = Self::Remote(fut);
-                }
-                polled
             }
             Self::Done => panic!("PublicLookupFuture polled after completion"),
         }
@@ -561,8 +530,6 @@ enum ScopedLookupFuture<'a> {
         namespace: &'a [u8; 32],
         repeats: bool,
     },
-    #[cfg(feature = "distribcache")]
-    Remote(PeerLookupBox<'a>),
     Done,
 }
 
@@ -600,24 +567,8 @@ impl std::future::Future for ScopedLookupFuture<'_> {
                         Instant::now,
                     )
                 };
-                #[cfg(feature = "distribcache")]
-                if needs_peer_mesh_probe(cache, &hit, &prep) {
-                    let l1_text = l1_key.unwrap_or(query);
-                    *this = Self::Remote(Box::pin(
-                        cache.finish_miss_with_peer_mesh(l1_text, context, hit, prep),
-                    ));
-                    return self.poll(cx);
-                }
                 let _ = cx;
                 std::task::Poll::Ready((hit, prep))
-            }
-            #[cfg(feature = "distribcache")]
-            Self::Remote(mut fut) => {
-                let polled = fut.as_mut().poll(cx);
-                if polled.is_pending() {
-                    *this = Self::Remote(fut);
-                }
-                polled
             }
             Self::Done => panic!("ScopedLookupFuture polled after completion"),
         }
@@ -736,19 +687,39 @@ impl QueryCache {
         };
 
         #[cfg(feature = "distribcache")]
-        let peer_mesh = if config.enabled && config.peer_mesh_enabled {
+        let peer_mesh = if config.enabled
+            && (config.peer_mesh_enabled || config.invalidation_stream_secret.is_some())
+        {
             let addrs: Vec<std::net::SocketAddr> = config
                 .peer_mesh_peers
                 .iter()
                 .filter_map(|p| p.trim().parse().ok())
                 .collect();
-            let mesh = Arc::new(crate::distribcache::DistributedCache::new(
-                config.peer_mesh_replication_factor.max(1),
-                addrs,
+            let mut stream_cfg = crate::distribcache::InvalidationStreamConfig {
+                secret: config.invalidation_stream_secret.clone(),
+                peers: addrs,
+                max_skew_secs: config.invalidation_stream_max_skew_secs,
+                history_len: config.invalidation_stream_history_len.max(1),
+                timeout: config.invalidation_stream_ack_timeout,
+                ..Default::default()
+            };
+            if let Some(node_id) = config
+                .invalidation_stream_node_id
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                stream_cfg.node_id = node_id.clone();
+            }
+            let mesh = Arc::new(crate::distribcache::DistributedCache::from_stream_config(
+                stream_cfg,
             ));
             let gens = Arc::clone(&generations);
             mesh.set_on_invalidate_table(Arc::new(move |table| {
                 gens.mark_written(&[table.to_string()]);
+            }));
+            let gens_all = Arc::clone(&generations);
+            mesh.set_on_invalidate_all(Arc::new(move || {
+                gens_all.invalidate_all();
             }));
             Some(mesh)
         } else {
@@ -954,87 +925,17 @@ impl QueryCache {
         self.metrics.warm_stats()
     }
 
-    /// Peer cache mesh handle (`distribcache`) when `[cache] peer_mesh_enabled = true`.
+    /// Authenticated invalidation stream handle (`distribcache`) when
+    /// `[cache] peer_mesh_enabled = true` or `invalidation_stream_secret` is set.
     #[cfg(feature = "distribcache")]
     pub fn peer_mesh(&self) -> Option<&Arc<crate::distribcache::DistributedCache>> {
         self.peer_mesh.as_ref()
     }
 
+    /// Underlying authenticated [`crate::distribcache::InvalidationStream`] handle.
     #[cfg(feature = "distribcache")]
-    async fn try_peer_mesh_get(
-        &self,
-        l1_text: &str,
-        context: &CacheContext,
-        prep: &mut QueryPrep,
-    ) -> Option<CacheLookup> {
-        let mesh = self.peer_mesh.as_ref()?;
-        let normalized = prep.normalized()?.clone();
-        let cache_key = CacheKey::namespaced(&normalized, context, *prep.namespace());
-        let fp = crate::distribcache::QueryFingerprint {
-            template: normalized.fingerprint.clone(),
-            tables: normalized.tables.clone(),
-            param_hash: Some(cache_key.hash_value()),
-        };
-        let gen_before = prep
-            .generation()
-            .unwrap_or_else(|| self.generation_of(&normalized.tables));
-        let entry = mesh.get(&fp).await?;
-        let gen_after = self.generation_of(&normalized.tables);
-        if gen_after != gen_before {
-            return None;
-        }
-        let max_age = prep.hints.ttl;
-        let ttl = max_age.map_or_else(
-            || std::time::Duration::from_secs(entry.ttl_secs.max(1)),
-            |h| h.min(std::time::Duration::from_secs(entry.ttl_secs.max(1))),
-        );
-        let result = CachedResult {
-            data: Bytes::from(entry.data),
-            row_count: entry.row_count,
-            cached_at: Instant::now(),
-            ttl,
-            tables: normalized.tables.clone(),
-            execution_time: Duration::ZERO,
-            generation: gen_after,
-        };
-        if self.config.l1.enabled && prep.hints.allows_l1() {
-            if let Some(conn_id) = context.connection_id {
-                let l1 = self.get_l1_cache(conn_id);
-                self.l1_store(&l1, l1_text, result.clone());
-            }
-        }
-        if let Some(l2) = &self.l2_cache {
-            let payload = l2.encode_payload(&result.data);
-            l2.put_payload_now(cache_key, result.clone(), payload, |_| false, Err);
-        }
-        self.metrics.record_hit(CacheLevel::L2Warm, Duration::ZERO);
-        self.heat.record_hit(&result.tables, Instant::now());
-        Some(CacheLookup::Hit {
-            result,
-            level: CacheLevel::L2Warm,
-        })
-    }
-
-    #[cfg(feature = "distribcache")]
-    async fn finish_miss_with_peer_mesh(
-        &self,
-        l1_text: &str,
-        context: &CacheContext,
-        hit: CacheLookup,
-        mut prep: QueryPrep,
-    ) -> (CacheLookup, QueryPrep) {
-        if matches!(hit, CacheLookup::Miss)
-            && self.peer_mesh.is_some()
-            && prep.storable()
-            && prep.hints.allows_l2()
-            && prep.extra().is_some_and(|ex| ex.follow.is_none())
-        {
-            if let Some(remote_hit) = self.try_peer_mesh_get(l1_text, context, &mut prep).await {
-                prep.end_flight();
-                return (remote_hit, QueryPrep::hit_empty(prep.hints));
-            }
-        }
-        (hit, prep)
+    pub fn invalidation_stream(&self) -> Option<&Arc<crate::distribcache::InvalidationStream>> {
+        self.peer_mesh.as_ref().map(|m| m.invalidation_stream())
     }
 
     /// Look up a query in the cache hierarchy
@@ -1199,13 +1100,6 @@ impl QueryCache {
         );
         self.metrics
             .record_single_flight(matches!(lookup, CacheLookup::Hit { .. }), in_time);
-        #[cfg(feature = "distribcache")]
-        if self.peer_mesh.is_some() {
-            let l1_text = l1_key.unwrap_or(query);
-            return self
-                .finish_miss_with_peer_mesh(l1_text, context, lookup, prep)
-                .await;
-        }
         (lookup, prep)
     }
 
@@ -2027,26 +1921,6 @@ impl QueryCache {
             // entry, without waiting for optional L3 semantic work below!
             prep.end_flight();
 
-            #[cfg(feature = "distribcache")]
-            if let Some(mesh) = &self.peer_mesh {
-                let mesh = Arc::clone(mesh);
-                let fp = crate::distribcache::QueryFingerprint {
-                    template: normalized.fingerprint.clone(),
-                    tables: normalized.tables.clone(),
-                    param_hash: Some(cache_key.hash_value()),
-                };
-                let entry = crate::distribcache::CacheEntry::new(
-                    result.data.to_vec(),
-                    normalized.tables.clone(),
-                    result.row_count,
-                )
-                .with_ttl(result.ttl);
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    rt.spawn(async move {
-                        let _ = mesh.insert(fp, entry).await;
-                    });
-                }
-            }
             // The entry is not registered in the invalidation index: a
             // write retires it through its tables' generations, and nothing
             // read the per-table key sets, which only a write to the table
@@ -2109,16 +1983,34 @@ impl QueryCache {
         #[cfg(feature = "distribcache")]
         if let Some(mesh) = &self.peer_mesh {
             if !tables.is_empty() {
+                let stream = Arc::clone(mesh.invalidation_stream());
+                let ev = stream.record_event(crate::distribcache::InvalidationScope::Tables(
+                    tables.to_vec(),
+                ));
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    let mesh = Arc::clone(mesh);
-                    let tables = tables.to_vec();
                     rt.spawn(async move {
-                        for t in &tables {
-                            let _ = mesh.invalidate_table(t).await;
-                        }
+                        let _ = stream.sync_peers_to(ev.seq).await;
                     });
                 }
             }
+        }
+    }
+
+    /// Move write generations locally and await authenticated peer
+    /// invalidation acknowledgements for `tables`.
+    #[cfg(feature = "distribcache")]
+    pub async fn mark_written_and_sync(
+        &self,
+        tables: &[String],
+    ) -> crate::distribcache::PeerOpReport {
+        self.heat.record_invalidation(tables);
+        self.generations.mark_written(tables);
+        if tables.is_empty() {
+            return crate::distribcache::PeerOpReport::default();
+        }
+        match &self.peer_mesh {
+            Some(mesh) => mesh.invalidation_stream().broadcast_tables(tables).await,
+            None => crate::distribcache::PeerOpReport::default(),
         }
     }
 
@@ -2176,6 +2068,29 @@ impl QueryCache {
         self.generations.invalidate_all();
         self.metrics.record_invalidation(0);
         self.heat.record_invalidate_all();
+        #[cfg(feature = "distribcache")]
+        if let Some(mesh) = &self.peer_mesh {
+            let stream = Arc::clone(mesh.invalidation_stream());
+            let ev = stream.record_event(crate::distribcache::InvalidationScope::All);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = stream.sync_peers_to(ev.seq).await;
+                });
+            }
+        }
+    }
+
+    /// Bump the global cache generation locally and await authenticated peer
+    /// full-reset acknowledgements.
+    #[cfg(feature = "distribcache")]
+    pub async fn invalidate_all_and_sync(&self) -> crate::distribcache::PeerOpReport {
+        self.generations.invalidate_all();
+        self.metrics.record_invalidation(0);
+        self.heat.record_invalidate_all();
+        match &self.peer_mesh {
+            Some(mesh) => mesh.invalidation_stream().broadcast_all().await,
+            None => crate::distribcache::PeerOpReport::default(),
+        }
     }
 
     /// The tables a write statement touches, or `None` when they cannot be

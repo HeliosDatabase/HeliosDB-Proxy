@@ -31,13 +31,17 @@ pub struct DistribCacheConfig {
     /// L2 compression type
     pub l2_compression: CompressionType,
 
-    // L3 (Distributed Cache) configuration
+    // L3 (Distributed Cache / Authenticated Invalidation Stream) configuration
     /// Whether L3 is enabled
     pub l3_enabled: bool,
     /// Replication factor for distributed cache
     pub l3_replication_factor: u32,
-    /// Peer addresses for distributed cache mesh
+    /// Peer addresses for authenticated cache invalidation stream
     pub l3_peers: Vec<SocketAddr>,
+    /// Shared HMAC-SHA256 secret for the peer invalidation stream
+    pub l3_stream_secret: Option<String>,
+    /// Optional explicit node identifier carried in signed invalidation frames
+    pub l3_node_id: Option<String>,
 
     // Workload-specific TTLs
     /// OLTP query cache TTL
@@ -126,6 +130,8 @@ impl Default for DistribCacheConfig {
             l3_enabled: false,
             l3_replication_factor: 2,
             l3_peers: Vec::new(),
+            l3_stream_secret: None,
+            l3_node_id: None,
 
             // TTL defaults
             oltp_cache_ttl: Duration::from_secs(60),
@@ -265,6 +271,18 @@ impl DistribCacheConfigBuilder {
     /// Set L3 peer addresses
     pub fn l3_peers(mut self, peers: Vec<SocketAddr>) -> Self {
         self.config.l3_peers = peers;
+        self
+    }
+
+    /// Set the shared HMAC-SHA256 secret for the peer invalidation stream
+    pub fn l3_stream_secret(mut self, secret: impl Into<String>) -> Self {
+        self.config.l3_stream_secret = Some(secret.into());
+        self
+    }
+
+    /// Set an explicit node identifier for signed invalidation frames
+    pub fn l3_node_id(mut self, node_id: impl Into<String>) -> Self {
+        self.config.l3_node_id = Some(node_id.into());
         self
     }
 
