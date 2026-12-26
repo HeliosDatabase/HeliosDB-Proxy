@@ -103,15 +103,16 @@ struct V2TransactionJournalEntry {
 
 impl From<V2TransactionJournalEntry> for TransactionJournalEntry {
     fn from(v2: V2TransactionJournalEntry) -> Self {
-        let mut tx = TransactionJournalEntry::new(v2.tx_id, v2.session_id, v2.node_id, v2.start_lsn)
-            .with_source(SourceIdentity {
-                client_addr: v2.source.client_addr,
-                user: v2.source.user,
-                database: v2.source.database,
-                backend: v2.source.backend,
-                tenant: v2.source.tenant,
-                session_settings: BTreeMap::new(),
-            });
+        let mut tx =
+            TransactionJournalEntry::new(v2.tx_id, v2.session_id, v2.node_id, v2.start_lsn)
+                .with_source(SourceIdentity {
+                    client_addr: v2.source.client_addr,
+                    user: v2.source.user,
+                    database: v2.source.database,
+                    backend: v2.source.backend,
+                    tenant: v2.source.tenant,
+                    session_settings: BTreeMap::new(),
+                });
         tx.started_at = v2.started_at;
         tx.entries = v2.entries;
         tx.current_sequence = v2.current_sequence;
@@ -475,7 +476,9 @@ impl DropLog {
                 offset: None,
                 lost_bytes: None,
                 count: delta,
-                detail: format!("{delta} committed transaction(s) dropped because writer queue was full"),
+                detail: format!(
+                    "{delta} committed transaction(s) dropped because writer queue was full"
+                ),
             };
             if let Err(e) = append_gap(dir, &gap, false) {
                 tracing::debug!(error = %e, "failed to persist QueueDropped gap record");
@@ -735,9 +738,8 @@ impl SegmentStore {
                         );
                         rec.truncated_bytes += torn;
                         if repair {
-                            let seg_name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned());
+                            let seg_name =
+                                path.file_name().map(|n| n.to_string_lossy().into_owned());
                             let already_recorded = !is_tail
                                 && rec.gaps.iter().any(|g| {
                                     g.segment == seg_name

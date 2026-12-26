@@ -161,6 +161,10 @@ pub struct AdminState {
     /// data path). Attached at startup; `/metrics` and
     /// `/metrics/prometheus` then include them.
     pub latency: RwLock<Option<Arc<crate::metrics_hist::ProxyLatency>>>,
+    /// Per-reason standby offload refusal counters (Row 34).
+    pub offload_refusal_counters: RwLock<Option<Arc<crate::server::OffloadRefusalCounters>>>,
+    /// Per-reason Transaction Replay refusal detail counters (Row 34).
+    pub tr_refusal_counters: RwLock<Option<Arc<crate::server::TrRefusalCounters>>>,
     /// The gateway idle pools (H-06), for their per-gateway counters on
     /// `/metrics`. Attached at startup.
     pub gateway_pools: RwLock<Option<Arc<crate::gateway_pool::GatewayPools>>>,
@@ -927,6 +931,12 @@ impl AdminServer {
                     );
                     if let Some(l) = state.latency.read().await.as_ref() {
                         map.insert("latency".into(), l.to_json());
+                    }
+                    if let Some(c) = state.offload_refusal_counters.read().await.as_ref() {
+                        map.insert("standby_offload_refusals".into(), c.to_json());
+                    }
+                    if let Some(c) = state.tr_refusal_counters.read().await.as_ref() {
+                        map.insert("tr_refusal_details".into(), c.to_json());
                     }
                     if let Some(gate) = state.switchover.read().await.as_ref() {
                         map.insert("switchover".into(), Self::switchover_json(gate));
@@ -2028,6 +2038,12 @@ impl AdminServer {
         }
         if let Some(l) = state.latency.read().await.as_ref() {
             l.write_prometheus(&mut prometheus);
+        }
+        if let Some(c) = state.offload_refusal_counters.read().await.as_ref() {
+            c.write_prometheus(&mut prometheus);
+        }
+        if let Some(c) = state.tr_refusal_counters.read().await.as_ref() {
+            c.write_prometheus(&mut prometheus);
         }
         #[cfg(feature = "observability")]
         crate::observability::write_prometheus(&mut prometheus);
@@ -6062,6 +6078,8 @@ impl AdminState {
             switchover: RwLock::new(None),
             batch: RwLock::new(None),
             latency: RwLock::new(None),
+            offload_refusal_counters: RwLock::new(None),
+            tr_refusal_counters: RwLock::new(None),
             gateway_pools: RwLock::new(None),
             node_slots: RwLock::new(None),
             tenant_slots: RwLock::new(None),
@@ -6281,6 +6299,16 @@ impl AdminState {
     /// Attach the daemon's latency histograms (P-03).
     pub async fn with_latency(&self, latency: Arc<crate::metrics_hist::ProxyLatency>) {
         *self.latency.write().await = Some(latency);
+    }
+
+    /// Attach per-reason standby offload and TR refusal counters (Row 34).
+    pub async fn with_refusal_counters(
+        &self,
+        offload: Arc<crate::server::OffloadRefusalCounters>,
+        tr: Arc<crate::server::TrRefusalCounters>,
+    ) {
+        *self.offload_refusal_counters.write().await = Some(offload);
+        *self.tr_refusal_counters.write().await = Some(tr);
     }
 
     /// Attach the per-node connection caps so `/metrics` reports them (H-05).

@@ -2263,9 +2263,13 @@ mod tests {
         let plugin = runtime
             .instantiate(&manifest("clock", vec![HookType::PreQuery]), &bytes)
             .unwrap();
-        let a = runtime.call_hook(&plugin, HookType::PreQuery, b"{}").unwrap();
+        let a = runtime
+            .call_hook(&plugin, HookType::PreQuery, b"{}")
+            .unwrap();
         std::thread::sleep(Duration::from_millis(2));
-        let b = runtime.call_hook(&plugin, HookType::PreQuery, b"{}").unwrap();
+        let b = runtime
+            .call_hook(&plugin, HookType::PreQuery, b"{}")
+            .unwrap();
         let ver_a = i32::from_le_bytes(a[0..4].try_into().unwrap());
         let t_a = i64::from_le_bytes(a[4..12].try_into().unwrap());
         let t_b = i64::from_le_bytes(b[4..12].try_into().unwrap());
@@ -2343,7 +2347,10 @@ mod tests {
                 other => panic!("unexpected result: {other:?}"),
             }
         }
-        assert_eq!(allowed, 3, "exact budget 3 must be enforced under 64 concurrent tasks");
+        assert_eq!(
+            allowed, 3,
+            "exact budget 3 must be enforced under 64 concurrent tasks"
+        );
         assert_eq!(blocked, TASKS - 3);
         assert_eq!(runtime.counters().get("budget64", b"budget"), Some(3));
     }
@@ -2378,7 +2385,9 @@ mod tests {
             .instantiate(&manifest("winp", vec![HookType::PreQuery]), &bytes)
             .unwrap();
         let rc = || {
-            let out = runtime.call_hook(&plugin, HookType::PreQuery, b"{}").unwrap();
+            let out = runtime
+                .call_hook(&plugin, HookType::PreQuery, b"{}")
+                .unwrap();
             i32::from_le_bytes(out[0..4].try_into().unwrap())
         };
         assert_eq!(rc(), 0);

@@ -987,6 +987,10 @@ pub struct ShardingConfig {
     /// 1PC atomic-per-shard negotiation on HeliosDB-Nano) and `false` resolves to `off`.
     #[serde(default)]
     pub two_phase_commit_mode: Option<TwoPhaseCommitMode>,
+    /// Shard-key canonicalization/hash mode (`legacy_v1` default in 3.6.0;
+    /// opt-in `strict_v2` preserves text whitespace and literal `"null"`).
+    #[serde(default)]
+    pub hash_mode: crate::sharding::ShardHashMode,
     pub two_phase_journal_dir: Option<std::path::PathBuf>,
     pub max_scatter_wait_ms: u64,
     pub max_merge_memory_bytes: usize,
@@ -1013,6 +1017,7 @@ impl Default for ShardingConfig {
             keyless_write: KeylessWritePolicy::Refuse,
             two_phase_commit: false,
             two_phase_commit_mode: None,
+            hash_mode: crate::sharding::ShardHashMode::LegacyV1,
             two_phase_journal_dir: None,
             max_scatter_wait_ms: default_scatter_wait_ms(),
             max_merge_memory_bytes: default_merge_memory_bytes(),
@@ -8936,6 +8941,7 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "fleet.secret",
     "fleet.secret_file",
     "sharding.two_phase_commit_mode",
+    "sharding.hash_mode",
     "sharding.two_phase_journal_dir",
     "sharding.shards.id",
     "sharding.shards.primary",

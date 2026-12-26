@@ -124,7 +124,10 @@ impl CounterBackend {
         if !self.can_insert_new_key(&g, plugin, key) {
             return None;
         }
-        let current = g.get(plugin).and_then(|m| m.get(key)).map_or(0, |e| e.value);
+        let current = g
+            .get(plugin)
+            .and_then(|m| m.get(key))
+            .map_or(0, |e| e.value);
         let next = current.checked_add(delta)?;
         if let Some(m) = g.get_mut(plugin) {
             if let Some(entry) = m.get_mut(key) {
@@ -165,7 +168,10 @@ impl CounterBackend {
             return None;
         }
         let mut g = self.inner.write();
-        let current = g.get(plugin).and_then(|m| m.get(key)).map_or(0, |e| e.value);
+        let current = g
+            .get(plugin)
+            .and_then(|m| m.get(key))
+            .map_or(0, |e| e.value);
         let next = current.checked_add(delta)?;
         if next > limit {
             return Some(CounterOutcome::Exceeded(current));
@@ -839,8 +845,8 @@ pub fn register_abi_1_1_imports(linker: &mut Linker<StoreCtx>) -> Result<(), Plu
                 };
                 let outcome = {
                     let data = caller.data();
-                    let now_ns =
-                        u64::try_from(data.monotonic_origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let now_ns = u64::try_from(data.monotonic_origin.elapsed().as_nanos())
+                        .unwrap_or(u64::MAX);
                     match data.counters.window_try_add(
                         &data.plugin_name,
                         &key,
@@ -1110,8 +1116,14 @@ mod tests {
     fn counter_backend_enforces_isolation_caps_overflow_and_windows() {
         let c = CounterBackend::with_limits(8, 2, 2);
         assert_eq!(c.get("a", b"k"), None);
-        assert_eq!(c.try_add_within("a", b"k", 2, 3), Some(CounterOutcome::Allowed(2)));
-        assert_eq!(c.try_add_within("a", b"k", 2, 3), Some(CounterOutcome::Exceeded(2)));
+        assert_eq!(
+            c.try_add_within("a", b"k", 2, 3),
+            Some(CounterOutcome::Allowed(2))
+        );
+        assert_eq!(
+            c.try_add_within("a", b"k", 2, 3),
+            Some(CounterOutcome::Exceeded(2))
+        );
         assert_eq!(c.get("a", b"k"), Some(2));
         // Separate plugin namespace is isolated.
         assert_eq!(c.get("b", b"k"), None);
@@ -1123,7 +1135,10 @@ mod tests {
         assert_eq!(c.add("a", b"k3", 1), None);
         assert_eq!(c.add("a", b"123456789", 1), None);
         // Exceeded budget does not insert a phantom key when key is absent.
-        assert_eq!(c.try_add_within("a", b"k3", 5, 3), Some(CounterOutcome::Exceeded(0)));
+        assert_eq!(
+            c.try_add_within("a", b"k3", 5, 3),
+            Some(CounterOutcome::Exceeded(0))
+        );
         // Overflow fails closed.
         assert_eq!(c.add("a", b"k", i64::MAX), None);
         // Reset reclaims namespace slot when drained.
@@ -1132,10 +1147,22 @@ mod tests {
 
         // Monotonic window counter resets when window elapses.
         let wc = CounterBackend::new();
-        assert_eq!(wc.window_try_add("p", b"w", 1, 2, 1_000, 100), Some(CounterOutcome::Allowed(1)));
-        assert_eq!(wc.window_try_add("p", b"w", 1, 2, 1_000, 500), Some(CounterOutcome::Allowed(2)));
-        assert_eq!(wc.window_try_add("p", b"w", 1, 2, 1_000, 900), Some(CounterOutcome::Exceeded(2)));
-        assert_eq!(wc.window_try_add("p", b"w", 1, 2, 1_000, 1_100), Some(CounterOutcome::Allowed(1)));
+        assert_eq!(
+            wc.window_try_add("p", b"w", 1, 2, 1_000, 100),
+            Some(CounterOutcome::Allowed(1))
+        );
+        assert_eq!(
+            wc.window_try_add("p", b"w", 1, 2, 1_000, 500),
+            Some(CounterOutcome::Allowed(2))
+        );
+        assert_eq!(
+            wc.window_try_add("p", b"w", 1, 2, 1_000, 900),
+            Some(CounterOutcome::Exceeded(2))
+        );
+        assert_eq!(
+            wc.window_try_add("p", b"w", 1, 2, 1_000, 1_100),
+            Some(CounterOutcome::Allowed(1))
+        );
         assert_eq!(wc.window_try_add("p", b"w", 1, 2, 0, 1_200), None);
     }
 }
