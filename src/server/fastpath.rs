@@ -277,7 +277,7 @@ impl ProxyServer {
         }
         let backend_err = match tokio::time::timeout(
             state.limits.backend_write_timeout,
-            super::vectored_io::write_pg_frame(
+            super::vectored_io::write_pg_frame_small_or_vectored(
                 &mut backend.stream,
                 msg.msg_type.to_tag(),
                 &msg.payload,

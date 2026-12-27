@@ -1307,6 +1307,17 @@ impl ProxyServer {
             for (k, v) in params {
                 vars.insert(k.clone(), v.clone());
             }
+            #[cfg(feature = "pool-modes")]
+            {
+                let user = vars.get("user").map(String::as_str).unwrap_or("");
+                let database = vars.get("database").map(String::as_str).unwrap_or(user);
+                let mut suffix = format!("\0{user}\0{database}");
+                if let Some(settings) = Self::startup_settings(&vars) {
+                    use std::fmt::Write as _;
+                    let _ = write!(suffix, "\0{settings:016x}");
+                }
+                let _ = session.startup_pool_suffix.set(suffix);
+            }
         }
         if let Some(min_lsn) = startup_min_lsn {
             session

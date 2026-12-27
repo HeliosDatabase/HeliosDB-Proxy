@@ -88,6 +88,37 @@ pub(crate) async fn write_pg_frame<W: AsyncWrite + Unpin>(
     }
 }
 
+/// Write a PostgreSQL wire frame using a single stack-buffered `write_all`
+/// for small payloads (`<= 251` bytes, e.g. point `SELECT`/`UPDATE` queries)
+/// to avoid `writev(2)` setup overhead, falling back to zero-copy
+/// [`write_pg_frame`] for larger payloads.
+pub(crate) async fn write_pg_frame_small_or_vectored<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    tag: Option<u8>,
+    payload: &[u8],
+) -> io::Result<()> {
+    let hdr_len = if tag.is_some() { 5 } else { 4 };
+    if payload.len() <= 256 - hdr_len {
+        let len = (payload.len() + 4) as u32;
+        let len_bytes = len.to_be_bytes();
+        let mut stack = [0u8; 256];
+        if let Some(tag_byte) = tag {
+            stack[0] = tag_byte;
+            stack[1..5].copy_from_slice(&len_bytes);
+        } else {
+            stack[0..4].copy_from_slice(&len_bytes);
+        }
+        let total = hdr_len + payload.len();
+        stack[hdr_len..total].copy_from_slice(payload);
+        writer.write_all(&stack[..total]).await?;
+        if !writer.is_write_vectored() {
+            writer.flush().await?;
+        }
+        return Ok(());
+    }
+    write_pg_frame(writer, tag, payload).await
+}
+
 /// Write an extended-protocol batch (optionally preceded by pipelined
 /// `Close`/`Parse` frames and/or an unnamed `Parse` frame) in a single
 /// vectored write on TCP or coalesced TLS write.
@@ -491,5 +522,29 @@ mod tests {
             .unwrap();
         assert_eq!(tls_like.out.len(), 3 + big.len() + 3 + big.len() + 3);
         assert_eq!(tls_like.flush_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn small_or_vectored_uses_stack_write_for_small_and_writev_for_large() {
+        let mut small = CountingWriter::new(true, 64 * 1024);
+        write_pg_frame_small_or_vectored(&mut small, Some(b'Q'), b"SELECT 1\0")
+            .await
+            .unwrap();
+        assert_eq!(small.write_calls, 1);
+        assert_eq!(small.vectored_calls, 0);
+        let expected_len = (4 + b"SELECT 1\0".len()) as u32;
+        let mut expected = vec![b'Q'];
+        expected.extend_from_slice(&expected_len.to_be_bytes());
+        expected.extend_from_slice(b"SELECT 1\0");
+        assert_eq!(small.out, expected);
+
+        let big_payload = vec![b'a'; 300];
+        let mut large = CountingWriter::new(true, 64 * 1024);
+        write_pg_frame_small_or_vectored(&mut large, Some(b'Q'), &big_payload)
+            .await
+            .unwrap();
+        assert_eq!(large.write_calls, 0);
+        assert_eq!(large.vectored_calls, 1);
+        assert_eq!(large.out.len(), 5 + big_payload.len());
     }
 }

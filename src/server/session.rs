@@ -147,6 +147,12 @@ pub struct ClientSession {
     pub tx_state: RwLock<TransactionState>,
     /// Session variables
     pub variables: RwLock<HashMap<String, String>>,
+    /// Cached `\0<user>\0<database>[\0<settings:016x>]` suffix computed once
+    /// at startup so warm pooled checkouts and releases avoid locking
+    /// `variables` or allocating a pool-key `String`. Valid whenever
+    /// `branch_home.get().is_none()`.
+    #[cfg(feature = "pool-modes")]
+    pub(crate) startup_pool_suffix: std::sync::OnceLock<String>,
     /// Created at
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// TR mode for this session
@@ -904,6 +910,8 @@ impl ClientSession {
             journal_open: std::sync::atomic::AtomicBool::new(false),
             tx_state: RwLock::new(TransactionState::default()),
             variables: RwLock::new(HashMap::new()),
+            #[cfg(feature = "pool-modes")]
+            startup_pool_suffix: std::sync::OnceLock::new(),
             created_at: chrono::Utc::now(),
             tr_mode: TrMode::Session,
             #[cfg(feature = "lag-routing")]

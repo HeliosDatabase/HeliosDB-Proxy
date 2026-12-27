@@ -578,6 +578,8 @@ fn make_test_session_mode(tr_mode: crate::config::TrMode) -> Arc<ClientSession> 
         journal_open: std::sync::atomic::AtomicBool::new(false),
         tx_state: RwLock::new(TransactionState::default()),
         variables: RwLock::new(HashMap::new()),
+        #[cfg(feature = "pool-modes")]
+        startup_pool_suffix: std::sync::OnceLock::new(),
         created_at: chrono::Utc::now(),
         tr_mode,
         #[cfg(feature = "lag-routing")]

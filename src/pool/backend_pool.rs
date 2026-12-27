@@ -860,18 +860,32 @@ impl BackendIdlePool {
             }
             return parked;
         }
-        let mut entry = self.idle.entry(key.to_string()).or_default();
-        if entry.len() >= max_idle.max(1) {
-            // Per-key cap reached — release the global slot we reserved.
-            self.total_idle.fetch_sub(1, Ordering::Relaxed);
-            self.over_capacity.fetch_add(1, Ordering::Relaxed);
-            return false; // `conn` dropped here → socket closed.
+        if let Some(mut entry) = self.idle.get_mut(key) {
+            if entry.len() >= max_idle.max(1) {
+                // Per-key cap reached — release the global slot we reserved.
+                self.total_idle.fetch_sub(1, Ordering::Relaxed);
+                self.over_capacity.fetch_add(1, Ordering::Relaxed);
+                return false; // `conn` dropped here → socket closed.
+            }
+            entry.push(Parked {
+                conn,
+                owner_state,
+                parked_at: Instant::now(),
+            });
+        } else {
+            let mut entry = self.idle.entry(key.to_string()).or_default();
+            if entry.len() >= max_idle.max(1) {
+                // Per-key cap reached — release the global slot we reserved.
+                self.total_idle.fetch_sub(1, Ordering::Relaxed);
+                self.over_capacity.fetch_add(1, Ordering::Relaxed);
+                return false; // `conn` dropped here → socket closed.
+            }
+            entry.push(Parked {
+                conn,
+                owner_state,
+                parked_at: Instant::now(),
+            });
         }
-        entry.push(Parked {
-            conn,
-            owner_state,
-            parked_at: Instant::now(),
-        });
         if count_parked {
             self.parked.fetch_add(1, Ordering::Relaxed);
         }
@@ -955,19 +969,30 @@ impl BackendIdlePool {
         owner_state: ConnectionOwnerState,
         max_idle: usize,
     ) -> DeliveryOutcome {
-        match self.handoff.try_deliver_conn(ctx, conn, owner_state) {
-            DeliveryResult::HandedOff => {
-                self.reuses.fetch_add(1, Ordering::Relaxed);
-                self.handed_over.fetch_add(1, Ordering::Relaxed);
-                return DeliveryOutcome::HandedOff;
-            }
-            DeliveryResult::YieldedSlot => {
+        if !self.handoff.has_waiters_for_node(ctx.node) {
+            if ctx.has_direct_waiter {
+                drop(conn);
                 self.handed_over.fetch_add(1, Ordering::Relaxed);
                 return DeliveryOutcome::YieldedSlot;
             }
-            DeliveryResult::NotConsumed(conn, owner_state) => {
-                if !self.checkin_backend_with_owner(ctx.key, *conn, max_idle, *owner_state) {
-                    return DeliveryOutcome::DroppedOverCapacity;
+            if !self.checkin_backend_with_owner(ctx.key, conn, max_idle, owner_state) {
+                return DeliveryOutcome::DroppedOverCapacity;
+            }
+        } else {
+            match self.handoff.try_deliver_conn(ctx, conn, owner_state) {
+                DeliveryResult::HandedOff => {
+                    self.reuses.fetch_add(1, Ordering::Relaxed);
+                    self.handed_over.fetch_add(1, Ordering::Relaxed);
+                    return DeliveryOutcome::HandedOff;
+                }
+                DeliveryResult::YieldedSlot => {
+                    self.handed_over.fetch_add(1, Ordering::Relaxed);
+                    return DeliveryOutcome::YieldedSlot;
+                }
+                DeliveryResult::NotConsumed(conn, owner_state) => {
+                    if !self.checkin_backend_with_owner(ctx.key, *conn, max_idle, *owner_state) {
+                        return DeliveryOutcome::DroppedOverCapacity;
+                    }
                 }
             }
         }

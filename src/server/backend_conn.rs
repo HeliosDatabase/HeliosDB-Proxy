@@ -446,6 +446,66 @@ struct HandoffAcquireCtx<'a> {
     tenant_capped: bool,
 }
 
+#[cfg(feature = "pool-modes")]
+pub(super) struct PoolKeyBuf {
+    buf: [u8; 256],
+    len: usize,
+    overflow: Option<String>,
+}
+
+#[cfg(feature = "pool-modes")]
+impl PoolKeyBuf {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self {
+            buf: [0u8; 256],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_str(&mut self, s: &str) {
+        if let Some(ref mut ov) = self.overflow {
+            ov.push_str(s);
+            return;
+        }
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() <= self.buf.len() {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        } else {
+            let mut ov = String::with_capacity(self.len + bytes.len());
+            // Only valid UTF-8 `&str` chunks are ever appended.
+            ov.push_str(
+                std::str::from_utf8(&self.buf[..self.len])
+                    .expect("PoolKeyBuf contains only UTF-8 slices"),
+            );
+            ov.push_str(s);
+            self.overflow = Some(ov);
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        if let Some(ref ov) = self.overflow {
+            ov.as_str()
+        } else {
+            std::str::from_utf8(&self.buf[..self.len])
+                .expect("PoolKeyBuf contains only UTF-8 slices")
+        }
+    }
+}
+
+#[cfg(feature = "pool-modes")]
+impl std::fmt::Write for PoolKeyBuf {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+}
+
 /// Context passed into [`ProxyServer::deliver_or_park_conn`].
 #[cfg(feature = "pool-modes")]
 struct ParkDeliveryCtx<'a> {
@@ -1303,23 +1363,24 @@ impl ProxyServer {
 
         if let Some(pool) = state.backend_pool.as_ref() {
             if !fresh {
-                let key = Self::pool_key_for(target, session).await;
+                let key = Self::pool_key_buf_for(target, session).await;
+                let key_str = key.as_str();
                 loop {
                     let leased = if let Some(owner_key) = owner {
                         pool.checkout_backend_for_owner(
-                            &key,
+                            key_str,
                             lease,
                             gucs.enabled.then_some(gucs.digest),
                             owner_key,
                         )
                     } else if gucs.enabled {
-                        pool.checkout_backend_matching(&key, lease, gucs.digest)
+                        pool.checkout_backend_matching(key_str, lease, gucs.digest)
                             .map(|conn| crate::pool::OwnedBackendLease {
                                 conn,
                                 owner_state: crate::pool::ConnectionOwnerState::new(),
                             })
                     } else {
-                        pool.checkout_backend_with(&key, lease).map(|conn| {
+                        pool.checkout_backend_with(key_str, lease).map(|conn| {
                             crate::pool::OwnedBackendLease {
                                 conn,
                                 owner_state: crate::pool::ConnectionOwnerState::new(),
@@ -1343,7 +1404,7 @@ impl ProxyServer {
                         return Ok(leased.owner_state);
                     }
                 }
-                pooled_key = Some(key);
+                pooled_key = Some(key_str.to_string());
             }
         }
 
@@ -2581,7 +2642,7 @@ impl ProxyServer {
     /// PostgreSQL minor releases from before November 2024 lose a `role`
     /// given at startup at `DISCARD ALL`.
     #[cfg(feature = "pool-modes")]
-    fn startup_settings(vars: &HashMap<String, String>) -> Option<u64> {
+    pub(super) fn startup_settings(vars: &HashMap<String, String>) -> Option<u64> {
         use std::hash::Hasher;
         let mut all: Option<u64> = None;
         for (name, value) in vars {
@@ -2622,19 +2683,131 @@ impl ProxyServer {
     /// so its connections are pooled and capped apart.
     #[cfg(feature = "pool-modes")]
     pub(super) async fn pool_key_for(target: &str, session: &Arc<ClientSession>) -> String {
+        Self::pool_key_buf_for(target, session)
+            .await
+            .as_str()
+            .to_string()
+    }
+
+    /// Build the pool key into a stack buffer (`<= 256` bytes), avoiding the
+    /// `session.variables` read lock and heap allocation on the steady-state
+    /// pooled path when `startup_pool_suffix` is cached and the session has not
+    /// moved branches.
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn try_pool_key_sync(target: &str, session: &ClientSession) -> Option<PoolKeyBuf> {
+        let mut key = PoolKeyBuf::new();
+        if session.branch_home.get().is_none() {
+            if let Some(suffix) = session.startup_pool_suffix.get() {
+                key.push_str(target);
+                key.push_str(suffix);
+                if let Some(tenant_suffix) = session.tenant.get().and_then(|p| p.pool_suffix()) {
+                    key.push_str(tenant_suffix);
+                }
+                return Some(key);
+            }
+        }
+        let vars = session.variables.try_read().ok()?;
+        Self::fill_pool_key(&mut key, target, &vars, session);
+        Some(key)
+    }
+
+    #[cfg(feature = "pool-modes")]
+    pub(super) async fn pool_key_buf_for(target: &str, session: &Arc<ClientSession>) -> PoolKeyBuf {
+        if let Some(key) = Self::try_pool_key_sync(target, session) {
+            return key;
+        }
+        let mut key = PoolKeyBuf::new();
         let vars = session.variables.read().await;
+        Self::fill_pool_key(&mut key, target, &vars, session);
+        key
+    }
+
+    #[cfg(feature = "pool-modes")]
+    fn fill_pool_key(
+        key: &mut PoolKeyBuf,
+        target: &str,
+        vars: &HashMap<String, String>,
+        session: &ClientSession,
+    ) {
         let user = vars.get("user").map(|s| s.as_str()).unwrap_or("");
         // PostgreSQL defaults the database to the role name when unset.
         let database = vars.get("database").map(|s| s.as_str()).unwrap_or(user);
-        let mut key = crate::pool::pool_key(target, user, database);
-        if let Some(settings) = Self::startup_settings(&vars) {
+        key.push_str(target);
+        key.push_str("\0");
+        key.push_str(user);
+        key.push_str("\0");
+        key.push_str(database);
+        if let Some(settings) = Self::startup_settings(vars) {
             use std::fmt::Write as _;
             let _ = write!(key, "\0{settings:016x}");
         }
         if let Some(suffix) = session.tenant.get().and_then(|p| p.pool_suffix()) {
             key.push_str(suffix);
         }
-        key
+    }
+
+    /// Synchronous, zero-`.await` warm pool checkout fast path for the default
+    /// transaction/statement pooling configuration (`!reset_on_owner_change`,
+    /// `!multiplex_session_settings`, no `set_on_acquire`, no parked cache
+    /// proof). Returns `false` on miss or any precondition requiring the full
+    /// async `open_conn` path.
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn try_checkout_warm_sync(
+        conns: &mut ConnMap,
+        target: &str,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &Arc<ServerState>,
+    ) -> bool {
+        if config.pool_mode.reset_on_owner_change
+            || config.pool_mode.multiplex_session_settings
+            || session.fresh_dial.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        let Some(pool) = state.backend_pool.as_ref() else {
+            return false;
+        };
+        let plan = session.tenant.get();
+        if plan.and_then(|p| p.set_on_acquire()).is_some() {
+            return false;
+        }
+        let Some(key_buf) = Self::try_pool_key_sync(target, session) else {
+            return false;
+        };
+        let key_str = key_buf.as_str();
+        let probe = config.pool.test_on_acquire;
+        let lease = crate::pool::LeaseOptions {
+            probe,
+            max_lifetime: config.pool_max_lifetime(),
+        };
+        let Some(conn) = pool.checkout_backend_with(key_str, lease) else {
+            return false;
+        };
+        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+        let has_cache_proof =
+            conn.settings.proof.is_some() || conn.settings.immutable_proof.is_some();
+        #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+        let has_cache_proof = false;
+        if conn.settings.guc_digest != [0; 32] || has_cache_proof {
+            let _ =
+                pool.checkin_backend_capped(key_str, conn, Self::session_max_idle(session, pool));
+            return false;
+        }
+        if let Some(tenant_pool) = plan.and_then(|p| p.pool()) {
+            tenant_pool.note_checkout();
+        }
+        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+        let bc = {
+            let baseline = conn.settings.baseline;
+            let mut bc = BackendConn::leased(conn, !probe);
+            bc.settings_baseline = baseline;
+            bc
+        };
+        #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+        let bc = BackendConn::leased(conn, !probe);
+        Self::hold_conn(conns, target, bc, session);
+        true
     }
 
     /// The idle cap of the session's pool keys: its tenant's `pool_max_idle`,
@@ -2652,11 +2825,10 @@ impl ProxyServer {
     /// identity's [`crate::pool::DialSpec`] when `min_idle` / `min_connections`
     /// is enabled.
     #[cfg(feature = "pool-modes")]
-    async fn deliver_or_park_conn(
+    fn deliver_or_park_sync(
         ctx: ParkDeliveryCtx<'_>,
         bc: BackendConn,
-        session: &Arc<ClientSession>,
-        config: &ProxyConfig,
+        session: &ClientSession,
         state: &ServerState,
     ) -> crate::pool::backend_pool::DeliveryOutcome {
         let ParkDeliveryCtx {
@@ -2667,18 +2839,6 @@ impl ProxyServer {
             owner_state,
         } = ctx;
         let max_idle = Self::session_max_idle(session, pool);
-        if config.pool_mode.min_idle > 0 || config.pool.min_connections > 0 {
-            let vars = session.variables.read().await;
-            pool.note_use(key, std::time::Instant::now(), || crate::pool::DialSpec {
-                node: node.to_string(),
-                startup: Self::build_startup_message(&vars).into(),
-                user: vars.get("user").cloned().unwrap_or_default(),
-                tenant_pool: session.tenant.get().and_then(|p| p.pool().cloned()),
-                max_idle,
-                last_used: std::time::Instant::now(),
-                no_credential: false,
-            });
-        }
         let tenant_suffix = session.tenant.get().and_then(|p| p.pool_suffix());
         let has_direct_waiter = state.node_slots.has_direct_waiters(node)
             || session
@@ -2703,6 +2863,32 @@ impl ProxyServer {
             Self::hand_over_parked(state, pool, node, session);
         }
         outcome
+    }
+
+    #[cfg(feature = "pool-modes")]
+    async fn deliver_or_park_conn(
+        ctx: ParkDeliveryCtx<'_>,
+        bc: BackendConn,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &ServerState,
+    ) -> crate::pool::backend_pool::DeliveryOutcome {
+        let max_idle = Self::session_max_idle(session, ctx.pool);
+        if config.pool_mode.min_idle > 0 || config.pool.min_connections > 0 {
+            let vars = session.variables.read().await;
+            ctx.pool.note_use(ctx.key, std::time::Instant::now(), || {
+                crate::pool::DialSpec {
+                    node: ctx.node.to_string(),
+                    startup: Self::build_startup_message(&vars).into(),
+                    user: vars.get("user").cloned().unwrap_or_default(),
+                    tenant_pool: session.tenant.get().and_then(|p| p.pool().cloned()),
+                    max_idle,
+                    last_used: std::time::Instant::now(),
+                    no_credential: false,
+                }
+            });
+        }
+        Self::deliver_or_park_sync(ctx, bc, session, state)
     }
 
     /// After parking a released connection: a raw waiter (e.g., startup dial
@@ -3006,10 +3192,20 @@ impl ProxyServer {
         config: &ProxyConfig,
     ) {
         if config.pool_mode.reset_on_owner_change {
-            let mut owner_state = crate::pool::ConnectionOwnerState::new();
-            owner_state.mark_owner(Self::pool_owner_key_for(session, false).await);
-            Self::release_lease_deferred_reset(conns, node, session, state, config, owner_state)
+            Box::pin(async move {
+                let mut owner_state = crate::pool::ConnectionOwnerState::new();
+                owner_state.mark_owner(Self::pool_owner_key_for(session, false).await);
+                Self::release_lease_deferred_reset(
+                    conns,
+                    node,
+                    session,
+                    state,
+                    config,
+                    owner_state,
+                )
                 .await;
+            })
+            .await;
             return;
         }
         Self::release_lease(conns, node, session, state, config, false).await;
@@ -3079,7 +3275,8 @@ impl ProxyServer {
                 return;
             }
         }
-        let key = Self::pool_key_for(node, session).await;
+        let key_buf = Self::pool_key_buf_for(node, session).await;
+        let key = key_buf.as_str();
         let tenant_suffix = session.tenant.get().and_then(|p| p.pool_suffix());
         let has_direct_waiter = state.node_slots.has_direct_waiters(node)
             || session
@@ -3087,7 +3284,7 @@ impl ProxyServer {
                 .get()
                 .and_then(|p| p.pool())
                 .is_some_and(|p| p.has_direct_waiters());
-        match pool.plan_release(node, &key, has_direct_waiter) {
+        match pool.plan_release(node, key, has_direct_waiter) {
             crate::pool::handoff::ReleasePlan::YieldSlotToWaiter => {
                 let (node_slot, tenant_slot) = (bc._slot.take(), bc._tenant_slot.take());
                 drop(bc);
@@ -3124,7 +3321,7 @@ impl ProxyServer {
         let outcome = Self::deliver_or_park_conn(
             ParkDeliveryCtx {
                 pool,
-                key: &key,
+                key,
                 node,
                 settings,
                 owner_state,
@@ -3205,7 +3402,14 @@ impl ProxyServer {
             }
         }
 
-        let key = Self::pool_key_for(node, session).await;
+        let Some(key_buf) = Self::try_pool_key_sync(node, session) else {
+            Box::pin(Self::release_lease_slow(
+                bc, None, None, node, session, state, config, untouched,
+            ))
+            .await;
+            return;
+        };
+        let key = key_buf.as_str();
         let tenant_suffix = session.tenant.get().and_then(|p| p.pool_suffix());
         let tenant_pool = session.tenant.get().and_then(|p| p.pool());
         let has_direct_waiter = state.node_slots.has_direct_waiters(node)
@@ -3217,7 +3421,7 @@ impl ProxyServer {
         // slot for fairness or a raw (startup/Session) waiter needs the slot;
         // if a compatible session is waiting, keep the socket open, clean/reset
         // it, and hand it directly to the waiter with zero redial!
-        match pool.plan_release(node, &key, has_direct_waiter) {
+        match pool.plan_release(node, key, has_direct_waiter) {
             crate::pool::handoff::ReleasePlan::YieldSlotToWaiter => {
                 let (node_slot, tenant_slot) = (bc._slot.take(), bc._tenant_slot.take());
                 drop(bc);
@@ -3243,18 +3447,184 @@ impl ProxyServer {
         // to the backend must not stop the next session's statement (nor the
         // reset below).
         if let Some(hold) = bc.cancel_hold.take() {
+            match hold.try_leave_sync() {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::debug!(target: "helios::pool", node = %node, "closed a released backend connection: a CancelRequest sent to its backend was not confirmed in time");
+                    return;
+                }
+                Err(pending_hold) => {
+                    let key_owned = key.to_string();
+                    drop(key_buf);
+                    Box::pin(Self::release_lease_slow(
+                        bc,
+                        Some(key_owned),
+                        Some(pending_hold),
+                        node,
+                        session,
+                        state,
+                        config,
+                        untouched,
+                    ))
+                    .await;
+                    return;
+                }
+            }
+        }
+
+        // Keep the clean zero-`.await` release path free of `PoolKeyBuf` and
+        // reset/park futures inside the caller's async state machine.
+        let needs_min_idle_note = config.pool_mode.min_idle > 0 || config.pool.min_connections > 0;
+        let holds_nothing = bc.prepared.is_empty()
+            && bc.stale.is_empty()
+            && bc.unnamed_sig.is_none()
+            && !bc.unnamed_untracked
+            && !bc.unnamed_stale.any();
+        let (wanted_digest, wanted_role, gucs_valid) =
+            if !untouched && config.pool_mode.multiplex_session_settings {
+                let snap = session.guc_snapshot.lock();
+                (snap.guc_digest, snap.has_role, snap.valid)
+            } else {
+                ([0; 32], false, false)
+            };
+        if !needs_min_idle_note
+            && !untouched
+            && config.pool_mode.multiplex_session_settings
+            && gucs_valid
+            && wanted_digest != [0; 32]
+            && holds_nothing
+            && !bc.non_guc_dirty
+            && !bc.session_locks
+        {
+            bc.applied_guc_digest = wanted_digest;
+            bc.applied_guc_role = wanted_role;
+            let mut settings = Self::parked_settings(&bc, None, session);
+            settings.baseline = false;
+            settings.guc_digest = wanted_digest;
+            settings.guc_role = wanted_role;
+            let outcome = Self::deliver_or_park_sync(
+                ParkDeliveryCtx {
+                    pool,
+                    key,
+                    node,
+                    settings,
+                    owner_state: crate::pool::ConnectionOwnerState::new(),
+                },
+                bc,
+                session,
+                state,
+            );
+            if matches!(
+                outcome,
+                crate::pool::backend_pool::DeliveryOutcome::HandedOff
+                    | crate::pool::backend_pool::DeliveryOutcome::Parked
+            ) {
+                pool.note_reset_skipped();
+                tracing::debug!(
+                    target: "helios::pool",
+                    node = %node,
+                    "released backend connection with session GUC digest intact (reset skipped)"
+                );
+            }
+            return;
+        }
+        if !needs_min_idle_note
+            && holds_nothing
+            && (untouched
+                || (config.pool_mode.skip_clean_reset
+                    && !bc.dirty
+                    && bc.applied_guc_digest == [0; 32]))
+        {
+            let settings = Self::parked_settings(&bc, None, session);
+            let outcome = Self::deliver_or_park_sync(
+                ParkDeliveryCtx {
+                    pool,
+                    key,
+                    node,
+                    settings,
+                    owner_state: crate::pool::ConnectionOwnerState::new(),
+                },
+                bc,
+                session,
+                state,
+            );
+            if matches!(
+                outcome,
+                crate::pool::backend_pool::DeliveryOutcome::HandedOff
+                    | crate::pool::backend_pool::DeliveryOutcome::Parked
+            ) {
+                pool.note_reset_skipped();
+                tracing::debug!(target: "helios::pool", node = %node, "released clean backend connection (reset skipped)");
+            }
+            return;
+        }
+
+        let key_owned = key.to_string();
+        drop(key_buf);
+        Box::pin(Self::release_lease_slow(
+            bc,
+            Some(key_owned),
+            None,
+            node,
+            session,
+            state,
+            config,
+            untouched,
+        ))
+        .await;
+    }
+
+    #[cfg(feature = "pool-modes")]
+    #[allow(clippy::too_many_arguments)]
+    async fn release_lease_slow(
+        mut bc: BackendConn,
+        precomputed_key: Option<String>,
+        pending_hold: Option<super::cancel::CancelHold>,
+        node: &str,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+        untouched: bool,
+    ) {
+        let Some(pool) = state.backend_pool.as_ref() else {
+            return;
+        };
+        let key_owned = match precomputed_key {
+            Some(k) => k,
+            None => {
+                let k = Self::pool_key_for(node, session).await;
+                let tenant_suffix = session.tenant.get().and_then(|p| p.pool_suffix());
+                let tenant_pool = session.tenant.get().and_then(|p| p.pool());
+                let has_direct_waiter = state.node_slots.has_direct_waiters(node)
+                    || tenant_pool.is_some_and(|p| p.has_direct_waiters())
+                    || (tenant_pool.is_some_and(|p| p.has_waiters())
+                        && !pool.has_handoff_waiters(node));
+                match pool.plan_release(node, &k, has_direct_waiter) {
+                    crate::pool::handoff::ReleasePlan::YieldSlotToWaiter => {
+                        let (node_slot, tenant_slot) = (bc._slot.take(), bc._tenant_slot.take());
+                        drop(bc);
+                        let _ =
+                            pool.deliver_yielded_slot(node, tenant_suffix, node_slot, tenant_slot);
+                        pool.note_handed_over();
+                        return;
+                    }
+                    crate::pool::handoff::ReleasePlan::YieldToDirectWaiter => {
+                        pool.note_handed_over();
+                        return;
+                    }
+                    crate::pool::handoff::ReleasePlan::DirectHandoff
+                    | crate::pool::handoff::ReleasePlan::Park => {}
+                }
+                k
+            }
+        };
+        let key = key_owned.as_str();
+        if let Some(hold) = pending_hold.or_else(|| bc.cancel_hold.take()) {
             if !hold.leave().await {
                 tracing::debug!(target: "helios::pool", node = %node, "closed a released backend connection: a CancelRequest sent to its backend was not confirmed in time");
                 return;
             }
         }
-
-        // Conditional reset: a connection that provably touched no session
-        // state — no dirtying simple statement, no named prepared statement, no
-        // unnamed prepared statement — can be parked/handed off WITHOUT the
-        // `DISCARD ALL` round-trip, removing a backend RTT from the critical
-        // path for clean autocommit workloads. Any of these three signals
-        // forces the full reset.
         let holds_nothing = bc.prepared.is_empty()
             && bc.stale.is_empty()
             && bc.unnamed_sig.is_none()
@@ -3284,7 +3654,7 @@ impl ProxyServer {
             let outcome = Self::deliver_or_park_conn(
                 ParkDeliveryCtx {
                     pool,
-                    key: &key,
+                    key,
                     node,
                     settings,
                     owner_state: crate::pool::ConnectionOwnerState::new(),
@@ -3301,11 +3671,6 @@ impl ProxyServer {
                     | crate::pool::backend_pool::DeliveryOutcome::Parked
             ) {
                 pool.note_reset_skipped();
-                tracing::debug!(
-                    target: "helios::pool",
-                    node = %node,
-                    "released backend connection with session GUC digest intact (reset skipped)"
-                );
             }
             return;
         }
@@ -3319,7 +3684,7 @@ impl ProxyServer {
             let outcome = Self::deliver_or_park_conn(
                 ParkDeliveryCtx {
                     pool,
-                    key: &key,
+                    key,
                     node,
                     settings,
                     owner_state: crate::pool::ConnectionOwnerState::new(),
@@ -3336,7 +3701,6 @@ impl ProxyServer {
                     | crate::pool::backend_pool::DeliveryOutcome::Parked
             ) {
                 pool.note_reset_skipped();
-                tracing::debug!(target: "helios::pool", node = %node, "released clean backend connection (reset skipped)");
             }
             return;
         }
@@ -3355,7 +3719,7 @@ impl ProxyServer {
             let outcome = Self::deliver_or_park_conn(
                 ParkDeliveryCtx {
                     pool,
-                    key: &key,
+                    key,
                     node,
                     settings,
                     owner_state: crate::pool::ConnectionOwnerState::new(),

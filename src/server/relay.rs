@@ -175,7 +175,12 @@ impl ProxyServer {
         wait: bool,
     ) -> Result<()> {
         if let Some(bc) = conns.get(target) {
-            if bc.cancel_hold.is_none() {
+            if bc.cancel_hold.as_ref().is_none_or(|h| h.is_idle()) {
+                return Ok(());
+            }
+        } else {
+            #[cfg(feature = "pool-modes")]
+            if Self::try_checkout_warm_sync(conns, target, session, config, state) {
                 return Ok(());
             }
         }
@@ -386,7 +391,11 @@ impl ProxyServer {
             match sent {
                 Err(_) if !retried && Self::retry_stale_lease(session, fault) => retried = true,
                 Err(e) => {
-                    break match Self::answer_no_connection(&e, fault, client, session, true).await {
+                    break match Box::pin(Self::answer_no_connection(
+                        &e, fault, client, session, true,
+                    ))
+                    .await
+                    {
                         Some(answered) => answered,
                         None => Err(e),
                     };
@@ -631,7 +640,7 @@ impl ProxyServer {
             }
             if Self::may_be_resume_token_sql(raw_sql) {
                 if let Some(res) =
-                    Self::maybe_handle_resume_token_sql(raw_sql, session, state).await
+                    Box::pin(Self::maybe_handle_resume_token_sql(raw_sql, session, state)).await
                 {
                     match res {
                         Ok(wire) => {
@@ -655,7 +664,9 @@ impl ProxyServer {
             .as_ref()
             .filter(|_| continues_cycle.is_none());
         if let Some(sharding) = sharded {
-            let answered = Self::answer_shard_setting(client, facts.sql, sharding, session, config);
+            let answered = Box::pin(Self::answer_shard_setting(
+                client, facts.sql, sharding, session, config,
+            ));
             if let Some(sent) = answered.await? {
                 return Ok((None, sent));
             }
@@ -677,8 +688,10 @@ impl ProxyServer {
                 Some(cycle) if cycle.runs => admission::RateLimitMode::Pace,
                 Some(_) => admission::RateLimitMode::Defer,
             };
-            if let Err(refusal) =
-                admission::admit_pg_rate_limit(facts.sql, session, state, config, rl_mode).await
+            if let Err(refusal) = Box::pin(admission::admit_pg_rate_limit(
+                facts.sql, session, state, config, rl_mode,
+            ))
+            .await
             {
                 let sent = Self::write_statement_refusal(
                     client,
@@ -696,16 +709,19 @@ impl ProxyServer {
                 Some(_) => admission::RateLimitMode::Defer,
             };
             let admitted = if sharded.is_some() {
-                admission::admit_sharded_statement(facts.sql, session, state, config, rl_mode).await
+                Box::pin(admission::admit_sharded_statement(
+                    facts.sql, session, state, config, rl_mode,
+                ))
+                .await
             } else {
-                admission::admit_pg_statement(
+                Box::pin(admission::admit_pg_statement(
                     admission::AdmissionEntryPoint::PgSimple,
                     facts.sql,
                     session,
                     state,
                     config,
                     rl_mode,
-                )
+                ))
                 .await
             };
             match admitted {
@@ -838,14 +854,14 @@ impl ProxyServer {
         #[cfg(not(feature = "oads"))]
         let oads_branch: Option<String> = None;
         if let Some(branch) = hint_branch.or(oads_branch).or(plugin_branch) {
-            if let Err(refusal) = Self::switch_branch(
+            if let Err(refusal) = Box::pin(Self::switch_branch(
                 &branch,
                 continues_cycle.is_none(),
                 conns,
                 session,
                 state,
                 config,
-            )
+            ))
             .await
             {
                 let reply = Self::branch_refusal_reply(&refusal, session, true);
@@ -1064,7 +1080,7 @@ impl ProxyServer {
                 (cycle.node.to_string(), false)
             }
             None => match placement.filter(|_| !is_write && forced_target.is_none()) {
-                Some(placement) => match Self::choose_placed_target(
+                Some(placement) => match Box::pin(Self::choose_placed_target(
                     &placement,
                     || {
                         reads.route_causal(session, state, config, standby_hint, || {
@@ -1078,7 +1094,7 @@ impl ProxyServer {
                         state,
                         config,
                     },
-                )
+                ))
                 .await?
                 {
                     Placed::Target(target, offloaded) => {
@@ -1088,7 +1104,8 @@ impl ProxyServer {
                         (target, offloaded)
                     }
                     Placed::Refused(reason) => {
-                        return Self::refuse_placed_read(client, session, &reason, true).await;
+                        return Box::pin(Self::refuse_placed_read(client, session, &reason, true))
+                            .await;
                     }
                 },
                 None => {
@@ -1183,7 +1200,7 @@ impl ProxyServer {
                     &e.to_string(),
                 );
                 let reason = Self::placed_node_unusable(&target, &e.to_string());
-                return Self::refuse_placed_read(client, session, &reason, true).await;
+                return Box::pin(Self::refuse_placed_read(client, session, &reason, true)).await;
             }
             if !Self::read_goes_home(offloaded, placed, &target, &e, state, config) {
                 Self::record_backend_failure_class(
@@ -1195,7 +1212,7 @@ impl ProxyServer {
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 return Err(e);
             }
-            Self::offload_refused(state, session, &target, &e).await;
+            Box::pin(Self::offload_refused(state, session, &target, &e)).await;
             offloaded = false;
             target = Self::choose_target_node(
                 false,
@@ -1246,7 +1263,7 @@ impl ProxyServer {
             if strict {
                 let why = "the session's settings could not be applied there";
                 let reason = Self::placed_node_unusable(&target, why);
-                return Self::refuse_placed_read(client, session, &reason, true).await;
+                return Box::pin(Self::refuse_placed_read(client, session, &reason, true)).await;
             }
             served_by_standby = false;
             mirrored = false;
@@ -1330,7 +1347,7 @@ impl ProxyServer {
                     .await;
                     // Cleanup must happen even when the client cannot accept
                     // the rejection that preceded this lost backend boundary.
-                    Self::abandon_conn(conns, &target, session, state).await;
+                    Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
                     publication?;
                     // No backend fault: the client loop closes this connection
                     // without retrying a cancelled/refused business request.
@@ -1356,7 +1373,7 @@ impl ProxyServer {
                 Err(e) => {
                     Self::send_failed(conns, &target, &e, session, state);
                     BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                    Self::abandon_conn(conns, &target, session, state).await;
+                    Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
                     return Err(e);
                 }
             }
@@ -1608,7 +1625,7 @@ impl ProxyServer {
                     Err(e) => {
                         Self::send_failed(conns, &target, &e, session, state);
                         BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                        Self::abandon_conn(conns, &target, session, state).await;
+                        Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
                         return Err(e);
                     }
                 };
@@ -1663,10 +1680,13 @@ impl ProxyServer {
         {
             let backend = conns.get_mut(&target).expect("just ensured");
             let prepared = async {
-                Self::finish_pending_backend_frames(client, backend, session, state).await?;
+                Box::pin(Self::finish_pending_backend_frames(
+                    client, backend, session, state,
+                ))
+                .await?;
                 Self::reprepare_sql(backend, &[facts.sql], session, state).await
             };
-            if let Err(e) = prepared.await {
+            if let Err(e) = Box::pin(prepared).await {
                 Self::send_failed(conns, &target, &e, session, state);
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 conns.remove(&target);
@@ -1737,12 +1757,12 @@ impl ProxyServer {
                     } else {
                         config.pool_mode.reset_query.clone()
                     };
-                    match Self::reset_backend(
+                    match Box::pin(Self::reset_backend(
                         &mut backend.stream,
                         &reset_sql,
                         state.limits.backend_write_timeout,
                         state.limits.max_backend_frame_bytes,
-                    )
+                    ))
                     .await
                     {
                         Ok(_) => {
@@ -1767,7 +1787,7 @@ impl ProxyServer {
             } else {
                 match tokio::time::timeout(
                     state.limits.backend_write_timeout,
-                    super::vectored_io::write_pg_frame(
+                    super::vectored_io::write_pg_frame_small_or_vectored(
                         &mut backend.stream,
                         forward_msg.msg_type.to_tag(),
                         &forward_msg.payload,
@@ -1872,14 +1892,14 @@ impl ProxyServer {
                                 && cacheable
                                 && !captured.is_empty()
                             {
-                                match Self::cache_backend_exchange(
+                                match Box::pin(Self::cache_backend_exchange(
                                     client,
                                     backend,
                                     session,
                                     state,
                                     &target,
                                     deps.as_ref().and_then(|d| d.resolver()),
-                                )
+                                ))
                                 .await
                                 {
                                     Ok((
@@ -1969,8 +1989,14 @@ impl ProxyServer {
                 let e = ProxyError::Network(msg);
                 Self::send_failed(conns, &target, &e, session, state);
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                Self::drop_undelivered(conns, &target, continues_cycle.is_some(), session, state)
-                    .await;
+                Box::pin(Self::drop_undelivered(
+                    conns,
+                    &target,
+                    continues_cycle.is_some(),
+                    session,
+                    state,
+                ))
+                .await;
                 Err(e)
             }
             #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
@@ -2053,7 +2079,7 @@ impl ProxyServer {
                 }
                 let _ = body;
                 if scope_probe_failed {
-                    Self::abandon_conn(conns, &target, session, state).await;
+                    Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
                 }
                 // TR-07: the capture relay has no journal handle; reconcile
                 // the transaction state from the status it recorded.
@@ -2061,7 +2087,7 @@ impl ProxyServer {
                 Self::tenant_latency_record(state, session, tenant_started);
                 #[cfg(feature = "query-analytics")]
                 if let (Some(sql), Some(started)) = (analytics_sql.as_deref(), started) {
-                    Self::record_analytics(
+                    Box::pin(Self::record_analytics(
                         state,
                         session,
                         sql,
@@ -2069,7 +2095,7 @@ impl ProxyServer {
                         started.elapsed(),
                         rows as u64,
                         Self::analytics_error(&note),
-                    )
+                    ))
                     .await;
                 }
                 Ok((Some(target), sent))
@@ -2104,13 +2130,13 @@ impl ProxyServer {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner()) = Some(tables);
                         } else {
-                            Self::edge_invalidate_write(state, config, tables).await;
+                            Box::pin(Self::edge_invalidate_write(state, config, tables)).await;
                         }
                     }
                 }
                 #[cfg(feature = "query-analytics")]
                 if let (Some(sql), Some(started)) = (analytics_sql.as_deref(), started) {
-                    Self::record_analytics(
+                    Box::pin(Self::record_analytics(
                         state,
                         session,
                         sql,
@@ -2118,7 +2144,7 @@ impl ProxyServer {
                         started.elapsed(),
                         note.rows,
                         Self::analytics_error(&note),
-                    )
+                    ))
                     .await;
                 }
                 Ok((Some(target), sent))
@@ -2136,10 +2162,10 @@ impl ProxyServer {
                 // Drop the broken connection so the next use redials.
                 Self::record_backend_failure_class(state, &target, e.class, &e.to_string());
                 BackendFault::set_response(fault, &target, &e);
-                Self::abandon_conn(conns, &target, session, state).await;
+                Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
                 #[cfg(feature = "query-analytics")]
                 if let (Some(sql), Some(started)) = (analytics_sql.as_deref(), started) {
-                    Self::record_analytics(
+                    Box::pin(Self::record_analytics(
                         state,
                         session,
                         sql,
@@ -2147,7 +2173,7 @@ impl ProxyServer {
                         started.elapsed(),
                         note.rows,
                         Some(e.to_string()),
-                    )
+                    ))
                     .await;
                 }
                 Err(e.error)
@@ -2247,13 +2273,13 @@ impl ProxyServer {
             match sent {
                 Err(_) if !retried && Self::retry_stale_lease(session, fault) => retried = true,
                 Err(e) => {
-                    break match Self::answer_no_connection(
+                    break match Box::pin(Self::answer_no_connection(
                         &e,
                         fault,
                         client,
                         session,
                         ext.wait_ready,
-                    )
+                    ))
                     .await
                     {
                         Some(answered) => answered,
@@ -2575,8 +2601,15 @@ impl ProxyServer {
             None => Self::plugin_branch(plugin_route),
         };
         if let Some(branch) = branch {
-            if let Err(refusal) =
-                Self::switch_branch(&branch, starts_cycle, conns, session, state, config).await
+            if let Err(refusal) = Box::pin(Self::switch_branch(
+                &branch,
+                starts_cycle,
+                conns,
+                session,
+                state,
+                config,
+            ))
+            .await
             {
                 let reply = Self::branch_refusal_reply(&refusal, session, wait_ready);
                 client
@@ -2673,7 +2706,7 @@ impl ProxyServer {
                     } else if let Some(placement) =
                         placement.filter(|_| !is_write && forced.is_none())
                     {
-                        match Self::choose_placed_target(
+                        match Box::pin(Self::choose_placed_target(
                             &placement,
                             || match reads.route_causal(
                                 session,
@@ -2694,7 +2727,7 @@ impl ProxyServer {
                                 state,
                                 config,
                             },
-                        )
+                        ))
                         .await?
                         {
                             Placed::Target(target, offloaded) => {
@@ -2704,9 +2737,9 @@ impl ProxyServer {
                                 (target, offloaded)
                             }
                             Placed::Refused(reason) => {
-                                return Self::refuse_placed_read(
+                                return Box::pin(Self::refuse_placed_read(
                                     client, session, &reason, wait_ready,
-                                )
+                                ))
                                 .await;
                             }
                         }
@@ -2813,7 +2846,10 @@ impl ProxyServer {
                     &e.to_string(),
                 );
                 let reason = Self::placed_node_unusable(&target, &e.to_string());
-                return Self::refuse_placed_read(client, session, &reason, wait_ready).await;
+                return Box::pin(Self::refuse_placed_read(
+                    client, session, &reason, wait_ready,
+                ))
+                .await;
             }
             if !Self::read_goes_home(offloaded, placed, &target, &e, state, config) {
                 Self::record_backend_failure_class(
@@ -2826,7 +2862,7 @@ impl ProxyServer {
                 return Err(e);
             }
             // The standby cannot take this session: the home (or owning shard primary) serves the batch.
-            Self::offload_refused(state, session, &target, &e).await;
+            Box::pin(Self::offload_refused(state, session, &target, &e)).await;
             offloaded = false;
             target = if let Some(primary) = sharded_fallback_primary.take() {
                 primary
@@ -2874,7 +2910,10 @@ impl ProxyServer {
             if strict {
                 let why = "the session's settings could not be applied there";
                 let reason = Self::placed_node_unusable(&target, why);
-                return Self::refuse_placed_read(client, session, &reason, wait_ready).await;
+                return Box::pin(Self::refuse_placed_read(
+                    client, session, &reason, wait_ready,
+                ))
+                .await;
             }
             target = if let Some(primary) = sharded_fallback_primary.take() {
                 primary
@@ -3072,7 +3111,7 @@ impl ProxyServer {
                         }
                         // What was sent may still run there: a Parse waits for
                         // its table's lock like any statement.
-                        Self::abandon_conn(conns, &target, session, state).await;
+                        Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
                         return Err(e);
                     }
                 };
@@ -3163,13 +3202,13 @@ impl ProxyServer {
                         Self::send_failed(conns, &target, &e, session, state);
                         BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                     }
-                    Self::drop_undelivered(
+                    Box::pin(Self::drop_undelivered(
                         conns,
                         &target,
                         continues_cycle.is_some(),
                         session,
                         state,
-                    )
+                    ))
                     .await;
                     return Err(e);
                 }
@@ -3193,13 +3232,19 @@ impl ProxyServer {
             );
             let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
             let prepared = async {
-                Self::finish_pending_backend_frames(client, backend, session, state).await?;
+                Box::pin(Self::finish_pending_backend_frames(
+                    client, backend, session, state,
+                ))
+                .await?;
                 Self::reprepare_sql(backend, &texts, session, state).await
             };
-            if let Err(e) = prepared.await {
+            if let Err(e) = Box::pin(prepared).await {
                 Self::send_failed(conns, &target, &e, session, state);
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                Self::drop_undelivered(conns, &target, false, session, state).await;
+                Box::pin(Self::drop_undelivered(
+                    conns, &target, false, session, state,
+                ))
+                .await;
                 return Err(e);
             }
         }
@@ -3301,8 +3346,14 @@ impl ProxyServer {
             if phase == FaultPhase::NotDelivered {
                 Self::send_failed(conns, &target, &e, session, state);
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                Self::drop_undelivered(conns, &target, continues_cycle.is_some(), session, state)
-                    .await;
+                Box::pin(Self::drop_undelivered(
+                    conns,
+                    &target,
+                    continues_cycle.is_some(),
+                    session,
+                    state,
+                ))
+                .await;
             } else {
                 Self::record_backend_failure_class(
                     state,
@@ -3311,7 +3362,7 @@ impl ProxyServer {
                     &e.to_string(),
                 );
                 BackendFault::set(fault, &target, phase, &e);
-                Self::abandon_conn(conns, &target, session, state).await;
+                Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
             }
             return Err(e);
         }
@@ -3371,7 +3422,7 @@ impl ProxyServer {
                 .await
                 .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))
             {
-                Self::abandon_conn(conns, &target, session, state).await;
+                Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
                 return Err(e);
             }
             injected = 5;
@@ -3513,7 +3564,7 @@ impl ProxyServer {
                             .map_or(note.rows, |(_, _, rows)| *rows as u64);
                         #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
                         let rows = note.rows;
-                        Self::record_analytics(
+                        Box::pin(Self::record_analytics(
                             state,
                             session,
                             sql,
@@ -3521,7 +3572,7 @@ impl ProxyServer {
                             started.elapsed(),
                             rows,
                             Self::analytics_error(&note),
-                        )
+                        ))
                         .await;
                     }
                 }
@@ -3580,7 +3631,7 @@ impl ProxyServer {
                                 Self::classify_proxy_error(&e),
                                 &e.to_string(),
                             );
-                            Self::abandon_conn(conns, &target, session, state).await;
+                            Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
                         }
                     }
                 }
@@ -3628,16 +3679,16 @@ impl ProxyServer {
                         Self::send_failed(conns, &target, &e.error, session, state);
                         BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e.error);
                     }
-                    Self::abandon_conn(conns, &target, session, state).await;
+                    Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
                 } else {
                     Self::record_backend_failure_class(state, &target, e.class, &e.to_string());
                     e.progress.bytes += injected;
                     BackendFault::set_response(fault, &target, &e);
-                    Self::abandon_conn(conns, &target, session, state).await;
+                    Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
                 }
                 #[cfg(feature = "query-analytics")]
                 if let (Some(sql), Some(started)) = (analytics_sql.as_deref(), started) {
-                    Self::record_analytics(
+                    Box::pin(Self::record_analytics(
                         state,
                         session,
                         sql,
@@ -3645,7 +3696,7 @@ impl ProxyServer {
                         started.elapsed(),
                         note.rows,
                         Some(e.to_string()),
-                    )
+                    ))
                     .await;
                 }
                 Err(e.error)
@@ -3673,7 +3724,10 @@ impl ProxyServer {
     ) -> Result<usize> {
         // The answers start at a frame boundary, not in a suffix left by a
         // previous Flush or watch read.
-        Self::finish_pending_backend_frames(client, backend, session, state).await?;
+        Box::pin(Self::finish_pending_backend_frames(
+            client, backend, session, state,
+        ))
+        .await?;
         if session.cycle_errored.load(Ordering::Relaxed) {
             return Ok(0);
         }
@@ -4558,7 +4612,11 @@ impl ProxyServer {
                         sent += std::mem::take(&mut pending_prefix).len() as u64;
                     }
                     sent += to_client.len() as u64;
-                    let _ = buf.split_to(consumed);
+                    if consumed == buf.len() {
+                        buf.clear();
+                    } else {
+                        let _ = buf.split_to(consumed);
+                    }
                     prepared_consumed = 0;
                     published_terminal = had_error || command_complete;
                     held = 0;
@@ -6536,7 +6594,7 @@ impl ProxyServer {
                 Err(e) => {
                     let class = Self::classify_proxy_error(&e);
                     Self::record_backend_failure_class(state, &target, class, &e.to_string());
-                    Self::abandon_conn(conns, &target, session, state).await;
+                    Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
                     return Err(e);
                 }
             }

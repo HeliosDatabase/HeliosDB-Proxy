@@ -1271,4 +1271,66 @@ mod row13_mock {
             buf.capacity()
         );
     }
+
+    #[cfg(feature = "pool-modes")]
+    #[tokio::test]
+    async fn hot_path_owner_state_compact_and_warm_sync_checkout() {
+        use std::net::SocketAddr;
+
+        assert!(
+            std::mem::size_of::<crate::pool::ConnectionOwnerState>() <= 24,
+            "ConnectionOwnerState grew past 24 bytes: {}",
+            std::mem::size_of::<crate::pool::ConnectionOwnerState>()
+        );
+
+        let mut cfg = test_config();
+        cfg.pool_mode.mode = crate::config::PoolingMode::Transaction;
+        cfg.pool_mode.max_pool_size = 4;
+        cfg.pool_mode.reset_on_owner_change = false;
+        cfg.pool_mode.multiplex_session_settings = false;
+        cfg.pool.test_on_acquire = false;
+        let server = ProxyServer::new(cfg.clone()).expect("server");
+        let pool = server.state.backend_pool.as_ref().expect("backend pool");
+
+        let (proxy_sock, _peer_sock) = pair().await;
+        let peer: SocketAddr = proxy_sock.peer_addr().unwrap();
+        let node = peer.to_string();
+
+        let session = make_test_session();
+        {
+            let mut vars = session.variables.write().await;
+            vars.insert("user".to_string(), "bench".to_string());
+            vars.insert("database".to_string(), "benchdb".to_string());
+        }
+        let _ = session
+            .startup_pool_suffix
+            .set("\0bench\0benchdb".to_string());
+
+        let key = ProxyServer::try_pool_key_sync(&node, &session).expect("sync pool key");
+        assert_eq!(key.as_str(), format!("{node}\0bench\0benchdb"));
+        assert_eq!(
+            ProxyServer::pool_key_for(&node, &session).await,
+            key.as_str()
+        );
+
+        let hold = session.cancels.hold(
+            peer,
+            crate::protocol::CancelKeyData::from_legacy(1234, 5678),
+        );
+        assert!(hold.is_idle(), "idle CancelHold must report is_idle()=true");
+
+        let pooled =
+            crate::pool::PooledBackendConn::fresh(crate::backend::Stream::Plain(proxy_sock));
+        assert!(pool.checkin_backend_capped(key.as_str(), pooled, 4));
+
+        let mut conns = ConnMap::default();
+        assert!(ProxyServer::try_checkout_warm_sync(
+            &mut conns,
+            &node,
+            &session,
+            &cfg,
+            &server.state,
+        ));
+        assert!(conns.contains_key(&node));
+    }
 }

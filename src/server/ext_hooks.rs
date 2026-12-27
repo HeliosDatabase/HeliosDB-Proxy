@@ -1495,6 +1495,8 @@ mod ext_hooks_unit_tests {
             journal_open: std::sync::atomic::AtomicBool::new(false),
             tx_state: RwLock::new(TransactionState::default()),
             variables: RwLock::new(HashMap::new()),
+            #[cfg(feature = "pool-modes")]
+            startup_pool_suffix: std::sync::OnceLock::new(),
             created_at: chrono::Utc::now(),
             tr_mode: crate::config::TrMode::default(),
             #[cfg(feature = "lag-routing")]

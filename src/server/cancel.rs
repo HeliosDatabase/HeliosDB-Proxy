@@ -119,6 +119,44 @@ pub(super) struct CancelHold {
 }
 
 impl CancelHold {
+    /// Lock-free check that no cancel request is currently being sent for any
+    /// backend connection held by this session.
+    #[inline]
+    pub(super) fn is_idle(&self) -> bool {
+        self.cancels.sending.load(Ordering::Acquire) == 0
+    }
+
+    /// Attempt to end the held entry synchronously when no cancel is in flight.
+    /// Returns `Ok(true)` if cleanly removed, `Ok(false)` if an unconfirmed
+    /// cancel may still arrive (connection must be closed), or `Err(self)` if
+    /// a cancel is currently in flight and the caller must await
+    /// [`Self::leave`].
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn try_leave_sync(mut self) -> std::result::Result<bool, Self> {
+        let outcome = {
+            let mut held = self.cancels.held.lock();
+            let Some(at) = held.conns.iter().position(|c| c.id == self.id) else {
+                drop(held);
+                self.id = 0;
+                return Ok(true);
+            };
+            if held.conns[at].sending == 0 {
+                let ok = !held.conns[at].unconfirmed;
+                held.conns.swap_remove(at);
+                Some(ok)
+            } else {
+                held.conns[at].leaving = true;
+                None
+            }
+        };
+        if let Some(ok) = outcome {
+            self.id = 0;
+            Ok(ok)
+        } else {
+            Err(self)
+        }
+    }
+
     /// Wait until no cancel is on its way to the connection, which is bounded
     /// by `[limits] backend_cancel_timeout_ms` for each. A cancel goes to all
     /// the connections of a session: once the one that ran a statement has
@@ -162,6 +200,9 @@ impl CancelHold {
 
 impl Drop for CancelHold {
     fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
         let mut held = self.cancels.held.lock();
         if let Some(at) = held.conns.iter().position(|c| c.id == self.id) {
             held.conns.swap_remove(at);

@@ -160,7 +160,7 @@ impl PoolOwnerKey {
 /// backend connections for owner-change reset decisions (Row 14).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectionOwnerState {
-    last_owner: Option<PoolOwnerKey>,
+    last_owner: Option<Box<PoolOwnerKey>>,
     /// True when the last owner may have left session-scoped state on the
     /// backend connection that has not yet been cleared by `DISCARD ALL` /
     /// `RESET ALL`.
@@ -177,14 +177,14 @@ impl ConnectionOwnerState {
     /// freshly reset connection).
     pub fn with_owner(owner: PoolOwnerKey) -> Self {
         Self {
-            last_owner: Some(owner),
+            last_owner: Some(Box::new(owner)),
             reset_pending_on_owner_change: false,
         }
     }
 
     /// The last recorded session owner, if known.
     pub fn last_owner(&self) -> Option<&PoolOwnerKey> {
-        self.last_owner.as_ref()
+        self.last_owner.as_deref()
     }
 
     /// Fail-closed check whether `owner` differs from the connection's last
@@ -193,7 +193,7 @@ impl ConnectionOwnerState {
     /// Returns `true` when no owner has been recorded yet (`None`) OR when any
     /// field of [`PoolOwnerKey`] differs.
     pub fn owner_changed(&self, owner: &PoolOwnerKey) -> bool {
-        self.last_owner.as_ref() != Some(owner)
+        self.last_owner.as_deref() != Some(owner)
     }
 
     /// Returns `true` when the connection carries un-reset session state AND
@@ -210,7 +210,7 @@ impl ConnectionOwnerState {
 
     /// Record `owner` as the current owner of this connection.
     pub fn mark_owner(&mut self, owner: PoolOwnerKey) {
-        self.last_owner = Some(owner);
+        self.last_owner = Some(Box::new(owner));
     }
 
     /// Mark that the current owner may have modified session state that must be
@@ -224,7 +224,7 @@ impl ConnectionOwnerState {
     /// the new `owner`.
     pub fn mark_reset_complete(&mut self, owner: Option<PoolOwnerKey>) {
         self.reset_pending_on_owner_change = false;
-        self.last_owner = owner;
+        self.last_owner = owner.map(Box::new);
     }
 }
 
