@@ -5793,14 +5793,14 @@ async fn f2_stale_statement_is_closed_before_the_batch_uses_it() {
             batch: bytes::Bytes::from(bind_batch),
             reprepare: vec!["s1".to_string()],
             defines: Vec::new(),
-            // Closed and prepared in one round trip.
-            want: b"CPHBES",
+            // Closed, prepared, and executed in one round trip (Row 13 pipelined).
+            want: b"CPBES",
         },
         Case {
             batch: bytes::Bytes::from(parse_batch),
             reprepare: Vec::new(),
             defines: vec!["s1".to_string()],
-            want: b"CHPBES",
+            want: b"CPBES",
         },
     ];
     for case in cases {
