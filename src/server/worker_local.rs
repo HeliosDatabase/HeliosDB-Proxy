@@ -266,6 +266,11 @@ impl TpcRuntime {
         state: Arc<ServerState>,
         shutdown_tx: broadcast::Sender<()>,
     ) -> Result<Self> {
+        let live_cfg = state.live_config.load_full();
+        let compat = crate::runtime::validate_runtime_compatibility(&live_cfg);
+        compat.emit_logs();
+        compat.check()?;
+
         let num_workers = workers.max(1);
         #[cfg(feature = "pool-modes")]
         if let Some(pool) = state.backend_pool.as_ref() {

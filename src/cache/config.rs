@@ -60,17 +60,34 @@ pub struct CacheConfig {
     /// (`[cache] single_flight_wait_ms`). Default `250 ms`.
     pub single_flight_wait: Duration,
 
-    /// Opt-in peer L2 mesh via `distribcache` (`PX-W09`).
+    /// Opt-in peer invalidation stream via `distribcache` (`[cache] peer_mesh_enabled`).
     pub peer_mesh_enabled: bool,
 
-    /// Optional local TCP address to serve `distribcache` peer requests.
+    /// Optional local TCP address to serve authenticated invalidation stream requests.
     pub peer_mesh_listen: Option<String>,
 
-    /// Peer TCP addresses (`host:port`) for `distribcache` replication/invalidation.
+    /// Peer TCP addresses (`host:port`) for authenticated cache invalidation streaming.
     pub peer_mesh_peers: Vec<String>,
 
-    /// Replication factor across `peer_mesh_peers` (`>= 1`).
+    /// Legacy replication factor field kept for config compatibility (`>= 1`).
     pub peer_mesh_replication_factor: u32,
+
+    /// Shared HMAC-SHA256 secret for authenticating invalidation stream frames.
+    /// When `None` or empty, the invalidation listener refuses all connections
+    /// fail-closed.
+    pub invalidation_stream_secret: Option<String>,
+
+    /// Optional explicit sender node identifier carried in signed invalidation frames.
+    pub invalidation_stream_node_id: Option<String>,
+
+    /// Maximum allowed clock skew (seconds) on signed invalidation frames (default `60`).
+    pub invalidation_stream_max_skew_secs: u64,
+
+    /// Maximum recent invalidation events retained in memory for peer reconnect catch-up.
+    pub invalidation_stream_history_len: usize,
+
+    /// Per-peer RPC connect/write/ack timeout for authenticated invalidation frames.
+    pub invalidation_stream_ack_timeout: Duration,
 }
 
 impl Default for CacheConfig {
@@ -94,6 +111,11 @@ impl Default for CacheConfig {
             peer_mesh_listen: None,
             peer_mesh_peers: Vec::new(),
             peer_mesh_replication_factor: 1,
+            invalidation_stream_secret: None,
+            invalidation_stream_node_id: None,
+            invalidation_stream_max_skew_secs: 60,
+            invalidation_stream_history_len: 16_384,
+            invalidation_stream_ack_timeout: Duration::from_secs(5),
         }
     }
 }
