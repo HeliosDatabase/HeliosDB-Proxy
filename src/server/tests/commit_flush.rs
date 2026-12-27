@@ -809,3 +809,101 @@ async fn journal_source_caches_node_id_and_preserves_begin_source_without_budget
         crate::journal_capture::node_id_for_backend("node-b:5432")
     );
 }
+
+#[test]
+fn prepared_plain_read_bypasses_journal_lock_without_hiding_writes() {
+    use crate::server::stmt_facts::PreparedStmtFacts;
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.push(tag);
+        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    let bind_execute_sync = |stmt: &str| -> Vec<u8> {
+        let mut bind = vec![0]; // unnamed portal
+        bind.extend_from_slice(stmt.as_bytes());
+        bind.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+        let mut exec = vec![0];
+        exec.extend_from_slice(&0u32.to_be_bytes());
+        [frame(b'B', &bind), frame(b'E', &exec), frame(b'S', &[])].concat()
+    };
+
+    let parse_frame = |stmt: &str, sql: &str| -> Vec<u8> {
+        let mut body = stmt.as_bytes().to_vec();
+        body.push(0);
+        body.extend_from_slice(sql.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&0u16.to_be_bytes());
+        frame(b'P', &body)
+    };
+
+    let session = ClientSession::new_for_test();
+    let facts = HashMap::from([
+        (
+            "r1".to_string(),
+            PreparedStmtFacts::from_sql("SELECT abalance FROM pgbench_accounts WHERE aid = $1"),
+        ),
+        (
+            "w1".to_string(),
+            PreparedStmtFacts::from_sql("UPDATE pgbench_accounts SET abalance = $1 WHERE aid = $2"),
+        ),
+    ]);
+
+    // Hold the journal mutex externally to prove the read-only fast path never locks it.
+    let read_batch = bind_execute_sync("r1");
+    let reprepare_read = vec!["r1".to_string()];
+    {
+        let _guard = session.journal.lock().unwrap();
+        ProxyServer::journal_register_batch_fast(
+            &session,
+            &read_batch,
+            None,
+            true,
+            false,
+            &reprepare_read,
+            Some(&facts),
+        );
+    }
+    assert!(!session.journal_armed.load(Ordering::Relaxed));
+    assert!(!session.journal_cycle_dirty.load(Ordering::Relaxed));
+
+    // Register a Parse of a write statement: must NOT bypass and must arm capture on Bind+Execute.
+    let parse_write = [
+        parse_frame(
+            "w1",
+            "UPDATE pgbench_accounts SET abalance = $1 WHERE aid = $2",
+        ),
+        frame(b'S', &[]),
+    ]
+    .concat();
+    ProxyServer::journal_register_batch_fast(
+        &session,
+        &parse_write,
+        None,
+        true,
+        false,
+        &[],
+        Some(&facts),
+    );
+    assert!(!session.journal_armed.load(Ordering::Relaxed));
+    assert!(!session.journal_cycle_dirty.load(Ordering::Relaxed));
+
+    let write_batch = bind_execute_sync("w1");
+    let reprepare_write = vec!["w1".to_string()];
+    ProxyServer::journal_register_batch_fast(
+        &session,
+        &write_batch,
+        None,
+        true,
+        false,
+        &reprepare_write,
+        Some(&facts),
+    );
+    assert!(session.journal_armed.load(Ordering::Relaxed));
+    assert!(session.journal_cycle_dirty.load(Ordering::Relaxed));
+}

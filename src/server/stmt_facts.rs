@@ -260,6 +260,7 @@ pub(super) struct PreparedStmtFacts {
     releases_session_locks: std::sync::OnceLock<bool>,
     prepares: std::sync::OnceLock<bool>,
     standby_read: std::sync::OnceLock<bool>,
+    plain_untracked_read: std::sync::OnceLock<bool>,
 }
 
 impl PreparedStmtFacts {
@@ -281,6 +282,7 @@ impl PreparedStmtFacts {
                     releases_session_locks: std::sync::OnceLock::new(),
                     prepares: std::sync::OnceLock::new(),
                     standby_read: std::sync::OnceLock::new(),
+                    plain_untracked_read: std::sync::OnceLock::new(),
                 }),
             },
             None => Arc::new(Self {
@@ -295,6 +297,7 @@ impl PreparedStmtFacts {
                 releases_session_locks: std::sync::OnceLock::new(),
                 prepares: std::sync::OnceLock::new(),
                 standby_read: std::sync::OnceLock::new(),
+                plain_untracked_read: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -313,6 +316,16 @@ impl PreparedStmtFacts {
             releases_session_locks: std::sync::OnceLock::new(),
             prepares: std::sync::OnceLock::new(),
             standby_read: std::sync::OnceLock::new(),
+            plain_untracked_read: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Whether the statement is a plain single read-only `SELECT` that the
+    /// recovery journal never tracks.
+    #[inline]
+    pub(super) fn is_plain_untracked_read(&self) -> bool {
+        *self.plain_untracked_read.get_or_init(|| {
+            self.is_utf8 && crate::journal_capture::is_plain_untracked_simple_read(&self.sql)
         })
     }
 

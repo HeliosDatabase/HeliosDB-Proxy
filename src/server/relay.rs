@@ -2331,7 +2331,7 @@ impl ProxyServer {
             prior_unnamed,
         } = ext;
         #[cfg(not(feature = "query-analytics"))]
-        let _ = (stmt_facts, unnamed_facts);
+        let _ = unnamed_facts;
         #[cfg(not(any(feature = "rate-limiting", feature = "query-analytics")))]
         let _ = prior_unnamed;
         let starts_cycle = continues_cycle.is_none();
@@ -3057,20 +3057,21 @@ impl ProxyServer {
         // cache lookup or SQL-PREPARE exchange, pipeline `Close`/`Parse` frames
         // in the same write as the batch (eliminating the extra `Flush` RTT and
         // avoiding implicit-transaction 25001 hazards on `BEGIN ISOLATION LEVEL`).
-        let cache_may_run = {
-            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-            {
-                starts_cycle
-                    && wait_ready
-                    && backend.response_buf.is_empty()
-                    && Self::extended_cache_open(session, state, config)
-            }
-            #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
-            {
-                false
-            }
-        };
-        let needs_sql_reprepare = starts_cycle
+        #[cfg(feature = "pool-modes")]
+        let need_owner_reset = config.pool_mode.reset_on_owner_change;
+        #[cfg(not(feature = "pool-modes"))]
+        let need_owner_reset = false;
+        let eval_ahead_guards = !steps.is_empty() || need_owner_reset;
+        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+        let cache_may_run = eval_ahead_guards
+            && starts_cycle
+            && wait_ready
+            && backend.response_buf.is_empty()
+            && Self::extended_cache_open(session, state, config);
+        #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+        let cache_may_run = false;
+        let needs_sql_reprepare = eval_ahead_guards
+            && starts_cycle
             && !skipping
             && session.sql_prepared_live.load(Ordering::Relaxed)
             && (unnamed.is_some() || !super::sql_prepared::uses_prior_unnamed(batch));
@@ -3346,15 +3347,39 @@ impl ProxyServer {
         // `backend.unprobed` is true, a failure on the very first syscall
         // (0 bytes delivered) returns `NotDelivered` so the caller redials
         // cleanly.
-        let write_slices: [&[u8]; 4] = [&owner_reset_wire, &pipelined_wire, unnamed_wire, batch];
-        if let Err((e, phase)) = super::vectored_io::write_extended_slices(
-            &mut backend.stream,
-            &write_slices,
-            backend.unprobed,
-            state.limits.backend_write_timeout,
-        )
-        .await
+        let write_res = if owner_reset_wire.is_empty()
+            && pipelined_wire.is_empty()
+            && unnamed_wire.is_empty()
+            && !backend.unprobed
         {
+            match tokio::time::timeout(
+                state.limits.backend_write_timeout,
+                backend.stream.write_all(batch),
+            )
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err((
+                    ProxyError::Network(format!("Backend write error: {e}")),
+                    FaultPhase::OutcomeUnknown,
+                )),
+                Err(_) => Err((
+                    ProxyError::timeout_wait("Backend write timeout"),
+                    FaultPhase::OutcomeUnknown,
+                )),
+            }
+        } else {
+            let write_slices: [&[u8]; 4] =
+                [&owner_reset_wire, &pipelined_wire, unnamed_wire, batch];
+            Box::pin(super::vectored_io::write_extended_slices(
+                &mut backend.stream,
+                &write_slices,
+                backend.unprobed,
+                state.limits.backend_write_timeout,
+            ))
+            .await
+        };
+        if let Err((e, phase)) = write_res {
             if phase == FaultPhase::NotDelivered {
                 Self::send_failed(conns, &target, &e, session, state);
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
@@ -3382,12 +3407,14 @@ impl ProxyServer {
         // Register delivered extended-protocol messages before reading their
         // responses so the journal can associate Parse/Bind/Execute outcomes.
         if config.tr_enabled || Self::cache_needs_capture(state) {
-            Self::journal_register_batch(
+            Self::journal_register_batch_fast(
                 session,
                 batch,
                 unnamed.or(reparked).map(|(msg, _)| &msg[..]),
                 starts_cycle,
                 !wait_ready && !settles,
+                reprepare,
+                stmt_facts,
             );
         }
         // An unnamed Parse the promotion did not hold (it is off, or the
@@ -4180,6 +4207,195 @@ impl ProxyServer {
         .await
     }
 
+    /// Row 14 cold path: drain pipelined owner-change reset `Query` cycle(s)
+    /// silently before reading `ahead` or batch frames.
+    async fn drain_pipelined_owner_reset<B: tokio::io::AsyncRead + Unpin>(
+        backend: &mut B,
+        buf: &mut BytesMut,
+        state: &ServerState,
+        mut skip_reset_rfqs: usize,
+        backend_read_timeout: Duration,
+        response_deadline: Option<tokio::time::Instant>,
+    ) -> Result<()> {
+        while skip_reset_rfqs > 0 {
+            let mut reset_err: Option<ProxyError> = None;
+            loop {
+                let len = match backend_frame_len(buf, state.limits.max_backend_frame_bytes) {
+                    Ok(Some(len)) => len,
+                    Ok(None) => break,
+                    Err(error) => {
+                        reset_err = Some(error);
+                        break;
+                    }
+                };
+                let frame_total = len + 1;
+                if buf.len() < frame_total {
+                    break;
+                }
+                let mtype = buf[0];
+                if mtype == b'E' {
+                    reset_err = Some(ProxyError::Protocol(
+                        "pipelined owner-change reset rejected by backend".into(),
+                    ));
+                    break;
+                }
+                let status = if mtype == b'Z' && frame_total >= 6 {
+                    Some(buf[5])
+                } else {
+                    None
+                };
+                let _ = buf.split_to(frame_total);
+                if let Some(st) = status {
+                    if st != b'I' {
+                        reset_err = Some(ProxyError::Protocol(format!(
+                            "pipelined owner-change reset left non-idle status {}",
+                            st as char
+                        )));
+                        break;
+                    }
+                    skip_reset_rfqs -= 1;
+                    if skip_reset_rfqs == 0 {
+                        break;
+                    }
+                }
+            }
+            if let Some(error) = reset_err {
+                return Err(error);
+            }
+            if skip_reset_rfqs > 0 {
+                if buf.is_empty() {
+                    if buf.capacity() < 2048 {
+                        buf.reserve(4096);
+                    }
+                } else if buf.capacity().saturating_sub(buf.len()) < 4096 {
+                    buf.reserve(16384);
+                }
+                let n = tokio::time::timeout(
+                    read_budget(backend_read_timeout, response_deadline)?,
+                    backend.read_buf(&mut *buf),
+                )
+                .await
+                .map_err(|_| ProxyError::timeout_wait("Backend read timeout during owner reset"))?
+                .map_err(|e| {
+                    ProxyError::Network(format!("Backend read error during owner reset: {e}"))
+                })?;
+                if n == 0 {
+                    return Err(ProxyError::Network(
+                        "Backend closed the connection during owner reset".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Row 13 cold path: strip completions for pipelined `Close`/`Parse` frames
+    /// sent ahead of this batch while forwarding async frames (`N`/`S`/`A`).
+    /// Returns `(extra_bytes_sent, errored)`.
+    async fn drain_pipelined_ahead<B: tokio::io::AsyncRead + Unpin>(
+        client: &mut ClientStream,
+        backend: &mut B,
+        buf: &mut BytesMut,
+        session: &ClientSession,
+        state: &ServerState,
+        a: &mut PipelinedAhead<'_>,
+        response_deadline: Option<tokio::time::Instant>,
+    ) -> Result<(u64, bool)> {
+        let client_write_timeout = state.limits.client_write_timeout;
+        let mut sent = 0u64;
+        while a.done < a.expected.len() && !a.errored {
+            let mut ahead_err = None;
+            loop {
+                let len = match backend_frame_len(buf, state.limits.max_backend_frame_bytes) {
+                    Ok(Some(len)) => len,
+                    Ok(None) => break,
+                    Err(error) => {
+                        ahead_err = Some(error);
+                        break;
+                    }
+                };
+                let frame_total = len + 1;
+                if buf.len() < frame_total {
+                    break;
+                }
+                let mtype = buf[0];
+                if mtype == b'E' {
+                    if Self::error_ends_session(&buf[5..frame_total]) {
+                        return Err(ProxyError::Network(
+                            "Backend ended the connection ahead of a batch".into(),
+                        ));
+                    }
+                    a.errored = true;
+                    break;
+                }
+                if mtype == a.expected[a.done] {
+                    let _ = buf.split_to(frame_total);
+                    a.done += 1;
+                    if a.done == a.expected.len() {
+                        break;
+                    }
+                    continue;
+                }
+                Self::tally_frame(session, mtype);
+                #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                if mtype == b'S' {
+                    #[cfg(feature = "query-cache")]
+                    if state.query_cache.is_some() {
+                        session.cache_ineligible.store(true, Ordering::Relaxed);
+                    }
+                    #[cfg(feature = "edge-proxy")]
+                    session.edge_ineligible.store(true, Ordering::Relaxed);
+                }
+                let filter_hdb = mtype == b'S'
+                    && !state
+                        .metrics
+                        .policy
+                        .forward_hdb_params
+                        .load(Ordering::Relaxed)
+                    && Self::is_hdb_parameter_status(&buf[..frame_total]);
+                let filtered = Self::filter_hdb_parameter_frames(&buf[..frame_total], !filter_hdb);
+                let to_client = filtered.as_ref();
+                if !to_client.is_empty() {
+                    tokio::time::timeout(client_write_timeout, client.write_all(to_client))
+                        .await
+                        .map_err(|_| ProxyError::client_error("Client write timeout"))?
+                        .map_err(|e| {
+                            ProxyError::client_error(format!("Client write error: {e}"))
+                        })?;
+                    sent += to_client.len() as u64;
+                }
+                let _ = buf.split_to(frame_total);
+            }
+            if let Some(error) = ahead_err {
+                return Err(error);
+            }
+            if a.done < a.expected.len() && !a.errored {
+                if buf.is_empty() {
+                    if buf.capacity() < 2048 {
+                        buf.reserve(4096);
+                    }
+                } else if buf.capacity().saturating_sub(buf.len()) < 4096 {
+                    buf.reserve(16384);
+                }
+                let n = tokio::time::timeout(
+                    read_budget(a.timeout, response_deadline)?,
+                    backend.read_buf(&mut *buf),
+                )
+                .await
+                .map_err(|_| ProxyError::timeout_wait("Backend read timeout ahead of a batch"))?
+                .map_err(|e| {
+                    ProxyError::Network(format!("Backend read error ahead of a batch: {e}"))
+                })?;
+                if n == 0 {
+                    return Err(ProxyError::Network(
+                        "Backend closed the connection ahead of a batch".into(),
+                    ));
+                }
+            }
+        }
+        Ok((sent, a.errored))
+    }
+
     pub(super) async fn stream_until_ready_buffered_with_prefix_and_ahead<
         B: tokio::io::AsyncRead + Unpin,
     >(
@@ -4238,82 +4454,17 @@ impl ProxyServer {
             loop {
                 // Row 14: drain any pipelined owner-change reset `Query`
                 // cycle(s) silently before reading `ahead` or batch frames.
-                // An error or non-idle ReadyForQuery from the reset aborts the
-                // socket so stale session state can never leak to the new owner.
                 if skip_reset_rfqs > 0 {
-                    let mut reset_err: Option<ProxyError> = None;
-                    loop {
-                        let len = match backend_frame_len(buf, state.limits.max_backend_frame_bytes)
-                        {
-                            Ok(Some(len)) => len,
-                            Ok(None) => break,
-                            Err(error) => {
-                                reset_err = Some(error);
-                                break;
-                            }
-                        };
-                        let frame_total = len + 1;
-                        if buf.len() < frame_total {
-                            break;
-                        }
-                        let mtype = buf[0];
-                        if mtype == b'E' {
-                            reset_err = Some(ProxyError::Protocol(
-                                "pipelined owner-change reset rejected by backend".into(),
-                            ));
-                            break;
-                        }
-                        let status = if mtype == b'Z' && frame_total >= 6 {
-                            Some(buf[5])
-                        } else {
-                            None
-                        };
-                        let _ = buf.split_to(frame_total);
-                        if let Some(st) = status {
-                            if st != b'I' {
-                                reset_err = Some(ProxyError::Protocol(format!(
-                                    "pipelined owner-change reset left non-idle status {}",
-                                    st as char
-                                )));
-                                break;
-                            }
-                            skip_reset_rfqs -= 1;
-                            if skip_reset_rfqs == 0 {
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(error) = reset_err {
-                        return Err(error);
-                    }
-                    if skip_reset_rfqs > 0 {
-                        if buf.is_empty() {
-                            if buf.capacity() < 2048 {
-                                buf.reserve(4096);
-                            }
-                        } else if buf.capacity().saturating_sub(buf.len()) < 4096 {
-                            buf.reserve(16384);
-                        }
-                        let n = tokio::time::timeout(
-                            read_budget(backend_read_timeout, response_deadline)?,
-                            backend.read_buf(&mut *buf),
-                        )
-                        .await
-                        .map_err(|_| {
-                            ProxyError::timeout_wait("Backend read timeout during owner reset")
-                        })?
-                        .map_err(|e| {
-                            ProxyError::Network(format!(
-                                "Backend read error during owner reset: {e}"
-                            ))
-                        })?;
-                        if n == 0 {
-                            return Err(ProxyError::Network(
-                                "Backend closed the connection during owner reset".into(),
-                            ));
-                        }
-                        continue;
-                    }
+                    Box::pin(Self::drain_pipelined_owner_reset(
+                        backend,
+                        buf,
+                        state,
+                        skip_reset_rfqs,
+                        backend_read_timeout,
+                        response_deadline,
+                    ))
+                    .await?;
+                    skip_reset_rfqs = 0;
                 }
                 // Row 13: strip completions for pipelined `Close`/`Parse`
                 // frames sent ahead of this batch while forwarding async
@@ -4323,99 +4474,19 @@ impl ProxyServer {
                     .as_deref_mut()
                     .filter(|a| a.done < a.expected.len() && !a.errored)
                 {
-                    let mut ahead_err = None;
-                    loop {
-                        let len = match backend_frame_len(buf, state.limits.max_backend_frame_bytes)
-                        {
-                            Ok(Some(len)) => len,
-                            Ok(None) => break,
-                            Err(error) => {
-                                ahead_err = Some(error);
-                                break;
-                            }
-                        };
-                        let frame_total = len + 1;
-                        if buf.len() < frame_total {
-                            break;
-                        }
-                        let mtype = buf[0];
-                        if mtype == b'E' {
-                            if Self::error_ends_session(&buf[5..frame_total]) {
-                                return Err(ProxyError::Network(
-                                    "Backend ended the connection ahead of a batch".into(),
-                                ));
-                            }
-                            a.errored = true;
-                            pending_prefix = &[];
-                            break;
-                        }
-                        if mtype == a.expected[a.done] {
-                            let _ = buf.split_to(frame_total);
-                            a.done += 1;
-                            if a.done == a.expected.len() {
-                                break;
-                            }
-                            continue;
-                        }
-                        Self::tally_frame(session, mtype);
-                        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-                        if mtype == b'S' {
-                            #[cfg(feature = "query-cache")]
-                            if state.query_cache.is_some() {
-                                session.cache_ineligible.store(true, Ordering::Relaxed);
-                            }
-                            #[cfg(feature = "edge-proxy")]
-                            session.edge_ineligible.store(true, Ordering::Relaxed);
-                        }
-                        let filter_hdb = mtype == b'S'
-                            && !state
-                                .metrics
-                                .policy
-                                .forward_hdb_params
-                                .load(Ordering::Relaxed)
-                            && Self::is_hdb_parameter_status(&buf[..frame_total]);
-                        let filtered =
-                            Self::filter_hdb_parameter_frames(&buf[..frame_total], !filter_hdb);
-                        let to_client = filtered.as_ref();
-                        if !to_client.is_empty() {
-                            tokio::time::timeout(client_write_timeout, client.write_all(to_client))
-                                .await
-                                .map_err(|_| ProxyError::client_error("Client write timeout"))?
-                                .map_err(|e| {
-                                    ProxyError::client_error(format!("Client write error: {e}"))
-                                })?;
-                            sent += to_client.len() as u64;
-                        }
-                        let _ = buf.split_to(frame_total);
-                    }
-                    if let Some(error) = ahead_err {
-                        return Err(error);
-                    }
-                    if a.done < a.expected.len() && !a.errored {
-                        if buf.is_empty() {
-                            if buf.capacity() < 2048 {
-                                buf.reserve(4096);
-                            }
-                        } else if buf.capacity().saturating_sub(buf.len()) < 4096 {
-                            buf.reserve(16384);
-                        }
-                        let n = tokio::time::timeout(
-                            read_budget(a.timeout, response_deadline)?,
-                            backend.read_buf(&mut *buf),
-                        )
-                        .await
-                        .map_err(|_| {
-                            ProxyError::timeout_wait("Backend read timeout ahead of a batch")
-                        })?
-                        .map_err(|e| {
-                            ProxyError::Network(format!("Backend read error ahead of a batch: {e}"))
-                        })?;
-                        if n == 0 {
-                            return Err(ProxyError::Network(
-                                "Backend closed the connection ahead of a batch".into(),
-                            ));
-                        }
-                        continue;
+                    let (ahead_sent, errored) = Box::pin(Self::drain_pipelined_ahead(
+                        client,
+                        backend,
+                        buf,
+                        session,
+                        state,
+                        a,
+                        response_deadline,
+                    ))
+                    .await?;
+                    sent += ahead_sent;
+                    if errored {
+                        pending_prefix = &[];
                     }
                 }
                 // Walk complete frames in `buf` (after any held ones), stopping
@@ -4696,14 +4767,17 @@ impl ProxyServer {
                 }
 
                 // Read straight into the frame accumulator — no zeroed scratch, no
-                // copy. Start compact (4 KiB) for point reads; grow to 16 KiB
-                // when streaming multi-chunk responses.
-                if buf.is_empty() {
-                    if buf.capacity() < 2048 {
+                // copy. Start compact (4 KiB) for point reads; scale to 16 KiB /
+                // 64 KiB when streaming multi-chunk responses.
+                if sent == 0 && buf.is_empty() {
+                    if buf.capacity() < 4096 {
                         buf.reserve(4096);
                     }
-                } else if buf.capacity().saturating_sub(buf.len()) < 4096 {
-                    buf.reserve(16384);
+                } else {
+                    let want = if sent >= 16384 { 65536 } else { 16384 };
+                    if buf.capacity().saturating_sub(buf.len()) < want {
+                        buf.reserve(want);
+                    }
                 }
                 let n = tokio::time::timeout(
                     read_budget(backend_read_timeout, response_deadline)?,
@@ -4998,12 +5072,15 @@ impl ProxyServer {
                 }
 
                 // Read straight into the frame accumulator — no zeroed scratch.
-                if buf.is_empty() {
-                    if buf.capacity() < 2048 {
+                if sent == 0 && buf.is_empty() {
+                    if buf.capacity() < 4096 {
                         buf.reserve(4096);
                     }
-                } else if buf.capacity().saturating_sub(buf.len()) < 4096 {
-                    buf.reserve(16384);
+                } else {
+                    let want = if sent >= 16384 { 65536 } else { 16384 };
+                    if buf.capacity().saturating_sub(buf.len()) < want {
+                        buf.reserve(want);
+                    }
                 }
                 let n = tokio::time::timeout(
                     read_budget(relay.backend_read_timeout, response_deadline)?,

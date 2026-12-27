@@ -182,6 +182,79 @@ impl ProxyServer {
         }
     }
 
+    /// Zero-lock fast path around [`Self::journal_register_batch`] for clean,
+    /// `Sync`-terminated cycles that only bind named plain read-only prepared
+    /// statements (no `Parse`, no `Close`, no open transaction or portal).
+    pub(super) fn journal_register_batch_fast(
+        session: &ClientSession,
+        batch: &[u8],
+        held_unnamed: Option<&[u8]>,
+        starts_cycle: bool,
+        flush: bool,
+        reprepare: &[String],
+        stmt_facts: Option<&HashMap<String, Arc<super::stmt_facts::PreparedStmtFacts>>>,
+    ) {
+        if starts_cycle
+            && !flush
+            && held_unnamed.is_none()
+            && !reprepare.is_empty()
+            && !session.journal_armed.load(Ordering::Relaxed)
+            && !session.journal_cycle_dirty.load(Ordering::Relaxed)
+            && !session.journal_response_pending.load(Ordering::Acquire)
+        {
+            if let Some(facts_map) = stmt_facts {
+                let all_reprepare_plain = reprepare.iter().all(|name| {
+                    facts_map
+                        .get(name)
+                        .is_some_and(|f| f.is_plain_untracked_read())
+                });
+                if all_reprepare_plain {
+                    let mut i = 0usize;
+                    let mut bypass = true;
+                    while i + 5 <= batch.len() {
+                        let mtype = batch[i];
+                        let len = u32::from_be_bytes([
+                            batch[i + 1],
+                            batch[i + 2],
+                            batch[i + 3],
+                            batch[i + 4],
+                        ]) as usize;
+                        if len < 4 || i + 1 + len > batch.len() {
+                            bypass = false;
+                            break;
+                        }
+                        match mtype {
+                            b'P' | b'C' => {
+                                bypass = false;
+                                break;
+                            }
+                            b'B' => {
+                                let payload = &batch[i + 5..i + 1 + len];
+                                let Some(name) = Self::bind_stmt_ref(payload) else {
+                                    bypass = false;
+                                    break;
+                                };
+                                if !facts_map
+                                    .get(name)
+                                    .is_some_and(|f| f.is_plain_untracked_read())
+                                {
+                                    bypass = false;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1 + len;
+                    }
+                    if bypass && i == batch.len() {
+                        return;
+                    }
+                }
+            }
+        }
+        Self::journal_register_batch(session, batch, held_unnamed, starts_cycle, flush);
+    }
+
     /// Register every `Parse` / `Bind` / `Execute` / `Close` of an extended
     /// batch (raw wire bytes), preceded by the held unnamed `Parse` message
     /// when promotion kept it off the wire but the backend still holds it.
@@ -231,7 +304,7 @@ impl ProxyServer {
             }
             i += 1 + len;
         }
-        let dirty = executed || cap.armed();
+        let dirty = cap.armed() || cap.in_transaction() || cap.has_portals();
         if starts_cycle {
             session.journal_cycle_dirty.store(dirty, Ordering::Relaxed);
         } else if dirty {

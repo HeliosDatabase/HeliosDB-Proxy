@@ -835,6 +835,11 @@ impl SessionCapture {
         !self.pending.is_empty()
     }
 
+    /// Whether any bound portal is awaiting execution in this cycle.
+    pub fn has_portals(&self) -> bool {
+        !self.portals.is_empty()
+    }
+
     pub(crate) fn has_raw_prepared(&self) -> bool {
         self.raw_prepared_published > 0
     }
@@ -944,18 +949,23 @@ impl SessionCapture {
             return;
         };
         let prepared = if stmt.is_empty() {
-            self.unnamed.clone()
+            self.unnamed.as_ref()
         } else {
-            self.prepared.get(stmt).cloned()
+            self.prepared.get(stmt)
         };
         let Some(prepared) = prepared else {
-            self.portals.remove(portal);
+            if !self.portals.is_empty() {
+                self.portals.remove(portal);
+            }
             return;
         };
         if !prepared.kind.is_journaled() && !matches!(prepared.kind, StmtKind::Control(_)) {
-            self.portals.remove(portal);
+            if !self.portals.is_empty() {
+                self.portals.remove(portal);
+            }
             return;
         }
+        let prepared = Arc::clone(prepared);
         let params = bind_params(rest).unwrap_or_default();
         self.portals.insert(
             portal.to_string(),
