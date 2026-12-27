@@ -38,8 +38,11 @@ struct NodeSlot {
     /// The cap; `None` = unlimited (the semaphore then only counts).
     limit: Option<usize>,
     sem: Arc<Semaphore>,
-    /// Sessions waiting for a slot right now.
+    /// Sessions waiting for a slot right now (raw slot waits + handoff fallbacks).
     waiting: AtomicUsize,
+    /// Sessions waiting ONLY for a raw slot (e.g., startup dial or Session
+    /// mode) and NOT registered in the pool's direct-handoff queue.
+    direct_waiting: AtomicUsize,
     waits: AtomicU64,
     refusals: AtomicU64,
     /// Connections opened to the node since startup.
@@ -55,6 +58,7 @@ impl NodeSlot {
             limit,
             sem: Arc::new(Semaphore::new(limit.unwrap_or(Semaphore::MAX_PERMITS))),
             waiting: AtomicUsize::new(0),
+            direct_waiting: AtomicUsize::new(0),
             waits: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             opened: AtomicU64::new(0),
@@ -411,6 +415,49 @@ impl NodeSlots {
                 .is_some_and(|s| s.waiting.load(Ordering::Relaxed) > 0)
     }
 
+    /// A session is waiting for a *raw* slot of `node` (e.g., startup dial or
+    /// Session mode, not registered in the pool's direct-handoff queue).
+    pub fn has_direct_waiters(&self, node: &str) -> bool {
+        self.any_capped.load(Ordering::Relaxed)
+            && self
+                .nodes
+                .get(node)
+                .is_some_and(|s| s.direct_waiting.load(Ordering::Relaxed) > 0)
+    }
+
+    /// Wait on `node`'s semaphore as the fallback arm alongside the pool's
+    /// direct-handoff queue (Row 15). Increments `waiting` (visible in
+    /// `/pools`) and `waits`, but NOT `direct_waiting`, so a releasing session
+    /// prefers direct handoff over closing the socket.
+    #[cfg(feature = "pool-modes")]
+    pub async fn wait_for_handoff_fallback(&self, node: &str) -> Option<(Slot, Duration)> {
+        let slot = self.slot(node);
+        let _waiting = Waiting::new(&slot.waiting);
+        slot.waits.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let permit = slot.sem.clone().acquire_owned().await.ok()?;
+        Some((slot.take(permit), started.elapsed()))
+    }
+
+    /// Record a refusal when a Row 15 handoff wait reaches
+    /// `[limits] backend_slot_wait_ms` without obtaining a connection or slot.
+    #[cfg(feature = "pool-modes")]
+    pub fn note_slot_refusal(&self, node: &str) -> SlotTimeout {
+        let slot = self.slot(node);
+        slot.refusals.fetch_add(1, Ordering::Relaxed);
+        SlotTimeout {
+            node: node.to_string(),
+            limit: slot.limit.unwrap_or(Semaphore::MAX_PERMITS),
+        }
+    }
+
+    /// Count a new backend connection dialed using a yielded slot permit
+    /// (Row 15 cross-identity slot transfer).
+    #[cfg(feature = "pool-modes")]
+    pub fn note_opened(&self, node: &str) {
+        self.slot(node).opened.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// `node`'s slot, an uncapped one created for a node first seen now.
     fn slot(&self, node: &str) -> Arc<NodeSlot> {
         if let Some(slot) = self.nodes.get(node) {
@@ -631,6 +678,7 @@ impl NodeSlots {
         // looks, which then closes it. No gap leaves a parked connection
         // holding the slot this request waits for.
         let waiting = Waiting::new(&slot.waiting);
+        let direct_waiting = Waiting::new(&slot.direct_waiting);
         if free_idle() {
             if let Ok(p) = slot.sem.clone().try_acquire_owned() {
                 return Ok((slot.take(p), None));
@@ -639,6 +687,7 @@ impl NodeSlots {
         slot.waits.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         let acquired = tokio::time::timeout(wait, slot.sem.clone().acquire_owned()).await;
+        drop(direct_waiting);
         drop(waiting);
         match acquired {
             Ok(Ok(p)) => Ok((slot.take(p), Some(started.elapsed()))),
@@ -802,6 +851,31 @@ mod tests {
         let late = slots.try_acquire("late:5432").expect("uncapped");
         assert!(late.is_some());
         assert_eq!(slots.open("late:5432"), 1);
+    }
+
+    #[cfg(feature = "pool-modes")]
+    #[tokio::test]
+    async fn handoff_fallback_wait_tracks_waiting_without_marking_direct_waiter() {
+        let slots = Arc::new(capped(1));
+        let (held, _) = slots
+            .acquire("db:5432", Duration::from_millis(50), || false)
+            .await
+            .unwrap();
+        assert!(!slots.has_waiters("db:5432"));
+        assert!(!slots.has_direct_waiters("db:5432"));
+
+        let s_wait = Arc::clone(&slots);
+        let waiter = tokio::spawn(async move { s_wait.wait_for_handoff_fallback("db:5432").await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(slots.has_waiters("db:5432"));
+        assert!(
+            !slots.has_direct_waiters("db:5432"),
+            "handoff fallback waiters must not force socket closure"
+        );
+        drop(held);
+        let (slot, _) = waiter.await.unwrap().expect("acquired after drop");
+        assert!(slot.is_some());
+        assert!(!slots.has_waiters("db:5432"));
     }
 
     /// `[pool] max_connections` caps every node; a `[[nodes]]

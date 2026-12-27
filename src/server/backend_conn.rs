@@ -395,6 +395,67 @@ impl OffloadRefusals {
     }
 }
 
+/// Pre-acquired node and tenant pool slots for [`ProxyServer::dial_backend_with_slots`].
+#[derive(Default)]
+struct PreAcquiredSlots {
+    node_slot: Option<crate::node_slots::Slot>,
+    tenant_slot: Option<crate::node_slots::Slot>,
+}
+
+/// Session-level GUC multiplexing inputs carried through connection acquisition.
+#[cfg(feature = "pool-modes")]
+struct MultiplexGucTarget {
+    digest: [u8; 32],
+    gucs: Option<Arc<[String]>>,
+    has_role: bool,
+    enabled: bool,
+}
+
+#[cfg(feature = "pool-modes")]
+impl MultiplexGucTarget {
+    fn for_session(session: &ClientSession, config: &ProxyConfig) -> Self {
+        if config.pool_mode.multiplex_session_settings {
+            let snap = session.guc_snapshot.lock();
+            Self {
+                digest: snap.guc_digest,
+                gucs: Some(snap.gucs.clone()),
+                has_role: snap.has_role,
+                enabled: snap.valid,
+            }
+        } else {
+            Self {
+                digest: [0; 32],
+                gucs: None,
+                has_role: false,
+                enabled: false,
+            }
+        }
+    }
+}
+
+/// Context passed into [`ProxyServer::acquire_via_handoff_or_dial`].
+#[cfg(feature = "pool-modes")]
+struct HandoffAcquireCtx<'a> {
+    pool: &'a crate::pool::BackendIdlePool,
+    key: &'a str,
+    target: &'a str,
+    lease: crate::pool::LeaseOptions,
+    gucs: &'a MultiplexGucTarget,
+    owner: Option<&'a crate::pool::PoolOwnerKey>,
+    node_capped: bool,
+    tenant_capped: bool,
+}
+
+/// Context passed into [`ProxyServer::deliver_or_park_conn`].
+#[cfg(feature = "pool-modes")]
+struct ParkDeliveryCtx<'a> {
+    pool: &'a crate::pool::BackendIdlePool,
+    key: &'a str,
+    node: &'a str,
+    settings: crate::pool::ParkedSettings,
+    owner_state: crate::pool::ConnectionOwnerState,
+}
+
 impl ProxyServer {
     /// Decide which node a request should be routed to, without doing any
     /// I/O. A write goes to the write target (reusing `current_node` when it
@@ -881,154 +942,141 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         wait: bool,
     ) -> Result<()> {
+        #[cfg(feature = "pool-modes")]
+        {
+            Self::open_conn_inner(conns, target, session, config, state, wait, None)
+                .await
+                .map(|_| ())
+        }
+        #[cfg(not(feature = "pool-modes"))]
+        {
+            Self::open_conn_unpooled(conns, target, session, config, state, wait).await
+        }
+    }
+
+    /// Row 14: Checkout (or direct-handoff / dial) a backend connection for
+    /// `owner`, returning the connection's [`crate::pool::ConnectionOwnerState`]
+    /// so the caller (`relay.rs`) can skip redundant resets for same-owner
+    /// reuse or batch a reset with the next statement when the owner changed.
+    #[cfg(feature = "pool-modes")]
+    #[allow(dead_code)]
+    pub(super) async fn open_conn_with_owner(
+        conns: &mut ConnMap,
+        target: &str,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &Arc<ServerState>,
+        wait: bool,
+        owner: &crate::pool::PoolOwnerKey,
+    ) -> Result<crate::pool::ConnectionOwnerState> {
+        Self::open_conn_inner(conns, target, session, config, state, wait, Some(owner)).await
+    }
+
+    /// Row 18 (Step 2): Lazily check out a backend connection when a deferred
+    /// logical session executes a statement that requires a backend.
+    #[cfg(feature = "pool-modes")]
+    #[allow(dead_code)]
+    pub(super) async fn checkout_deferred_conn(
+        conns: &mut ConnMap,
+        target: &str,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &Arc<ServerState>,
+        guard: Option<&crate::pool::DeferredSessionGuard>,
+        wait: bool,
+    ) -> Result<()> {
+        if let Some(g) = guard {
+            let _ = g.mark_statement_checkout();
+        }
+        Self::open_conn(conns, target, session, config, state, wait).await
+    }
+
+    /// Row 18 (Step 2): Admit a client session logically without holding an
+    /// open backend socket until its first statement requires a backend.
+    #[cfg(feature = "pool-modes")]
+    #[allow(dead_code)]
+    pub(super) fn admit_deferred_session(
+        node: &str,
+        state: &ServerState,
+    ) -> Option<crate::pool::DeferredSessionGuard> {
+        state
+            .backend_pool
+            .as_ref()
+            .map(|pool| pool.admit_deferred_session(node))
+    }
+
+    /// Row 18 (Step 2): Cached backend startup `ParameterStatus` pairs for
+    /// `node`, captured automatically on the first backend startup.
+    #[cfg(feature = "pool-modes")]
+    #[allow(dead_code)]
+    pub(super) fn cached_node_startup_params(
+        state: &ServerState,
+        node: &str,
+    ) -> Option<Arc<Vec<(String, String)>>> {
+        state
+            .backend_pool
+            .as_ref()
+            .and_then(|pool| pool.cached_startup_params(node))
+    }
+
+    /// Row 14: Build the session's [`crate::pool::PoolOwnerKey`] covering user,
+    /// database, effective role, tenant, canonical startup options digest,
+    /// applied GUC digest, role-change flag, and optional logical session ID.
+    #[cfg(feature = "pool-modes")]
+    #[allow(dead_code)]
+    pub(crate) async fn pool_owner_key_for(
+        session: &ClientSession,
+        include_session_id: bool,
+    ) -> crate::pool::PoolOwnerKey {
+        let vars = session.variables.read().await;
+        let user = vars.get("user").map(String::as_str).unwrap_or("");
+        let database = vars.get("database").map(String::as_str).unwrap_or(user);
+        let tenant = session
+            .tenant
+            .get()
+            .map(|p| p.id().to_string())
+            .or_else(|| session.tenant_override.lock().clone());
+        let (guc_digest, has_role_change) = {
+            let snap = session.guc_snapshot.lock();
+            (snap.guc_digest, snap.has_role)
+        };
+        let session_id = include_session_id.then_some(session.id);
+        crate::pool::PoolOwnerKey::from_startup_vars(
+            user, database, None, tenant, &vars, session_id,
+        )
+        .with_guc_state(guc_digest, has_role_change)
+    }
+
+    /// Row 14: Return the configured reset SQL when `owner_state` indicates a
+    /// dirty connection whose owner changed to `owner`; returns `None` when
+    /// the same owner reuses the connection or no reset is pending.
+    #[cfg(feature = "pool-modes")]
+    #[allow(dead_code)]
+    pub(crate) fn owner_change_reset_sql<'a>(
+        config: &'a ProxyConfig,
+        owner_state: &crate::pool::ConnectionOwnerState,
+        owner: &crate::pool::PoolOwnerKey,
+    ) -> Option<&'a str> {
+        owner_state
+            .needs_reset_for(owner)
+            .then_some(config.pool_mode.reset_query.as_str())
+    }
+
+    #[cfg(not(feature = "pool-modes"))]
+    async fn open_conn_unpooled(
+        conns: &mut ConnMap,
+        target: &str,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &Arc<ServerState>,
+        wait: bool,
+    ) -> Result<()> {
         if let Some(bc) = conns.get(target) {
             if let Some(hold) = bc.cancel_hold.as_ref() {
                 hold.settle().await;
             }
             return Ok(());
         }
-
-        // Transaction/Statement pooling: lease a parked, identity-matched
-        // connection before paying for a fresh TCP connect + startup + auth.
-        // The parked connection was `DISCARD ALL`-reset on release, so it is
-        // clean for this (same-identity) client. A retry after a stale
-        // unprobed lease dials fresh instead (`fresh_dial`).
-        #[cfg(feature = "pool-modes")]
-        let (wanted_digest, wanted_gucs, wanted_role, multiplex_gucs): (
-            [u8; 32],
-            Option<Arc<[String]>>,
-            bool,
-            bool,
-        ) = if config.pool_mode.multiplex_session_settings {
-            let snap = session.guc_snapshot.lock();
-            (
-                snap.guc_digest,
-                Some(snap.gucs.clone()),
-                snap.has_role,
-                snap.valid,
-            )
-        } else {
-            ([0; 32], None, false, false)
-        };
-
-        #[cfg(feature = "pool-modes")]
-        if let Some(pool) = state.backend_pool.as_ref() {
-            let fresh = session.fresh_dial.load(Ordering::Relaxed)
-                && session.fresh_dial.swap(false, Ordering::Relaxed);
-            if !fresh {
-                let key = Self::pool_key_for(target, session).await;
-                let probe = config.pool.test_on_acquire;
-                let lease = crate::pool::LeaseOptions {
-                    probe,
-                    max_lifetime: config.pool_max_lifetime(),
-                };
-                loop {
-                    let checked_out = if multiplex_gucs {
-                        pool.checkout_backend_matching(&key, lease, wanted_digest)
-                    } else {
-                        pool.checkout_backend_with(&key, lease)
-                    };
-                    let Some(conn) = checked_out else {
-                        break;
-                    };
-                    tracing::debug!(
-                        target: "helios::pool",
-                        node = %target,
-                        "reused pooled backend connection"
-                    );
-                    let plan = session.tenant.get();
-                    if let Some(tenant_pool) = plan.and_then(|p| p.pool()) {
-                        tenant_pool.note_checkout();
-                    }
-                    let parked_digest = conn.settings.guc_digest;
-                    let parked_role = conn.settings.guc_role;
-                    #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-                    let settings = conn.settings;
-                    let mut bc = BackendConn::leased(conn, !probe);
-                    #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-                    Self::adopt_parked_settings(&mut bc, settings, session).await;
-
-                    let exact_guc_match = parked_digest == wanted_digest
-                        && (wanted_digest == [0; 32] || multiplex_gucs);
-                    if !exact_guc_match {
-                        let (wt, rt, mf) = (
-                            state.limits.backend_write_timeout,
-                            state.limits.backend_read_timeout,
-                            state.limits.max_backend_frame_bytes,
-                        );
-                        let was_unprobed = bc.unprobed;
-                        let guc_sync = async {
-                            if parked_digest != [0; 32] {
-                                Self::tr_reset_mirrored(&mut bc.stream, parked_role, wt, rt, mf)
-                                    .await?;
-                            }
-                            if multiplex_gucs {
-                                if let Some(gucs) = wanted_gucs.as_deref().filter(|g| !g.is_empty())
-                                {
-                                    Self::tr_restore_session_state(
-                                        &mut bc.stream,
-                                        gucs,
-                                        wt,
-                                        rt,
-                                        mf,
-                                    )
-                                    .await?;
-                                }
-                            }
-                            Ok::<(), ProxyError>(())
-                        }
-                        .await;
-                        match guc_sync {
-                            Ok(()) => {
-                                bc.unnamed_destroyed();
-                                bc.unprobed = false;
-                                if multiplex_gucs {
-                                    bc.applied_guc_digest = wanted_digest;
-                                    bc.applied_guc_role = wanted_role;
-                                    #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-                                    {
-                                        bc.settings_baseline = wanted_digest == [0; 32];
-                                    }
-                                } else {
-                                    bc.applied_guc_digest = [0; 32];
-                                    bc.applied_guc_role = false;
-                                }
-                            }
-                            Err(e)
-                                if was_unprobed
-                                    && matches!(
-                                        e,
-                                        ProxyError::Network(_) | ProxyError::Connection(_)
-                                    ) =>
-                            {
-                                pool.note_stale_evicted();
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-
-                    if let Some(set) = plan.and_then(|p| p.set_on_acquire()) {
-                        Self::apply_search_path(&mut bc, &set, state).await?;
-                        if multiplex_gucs {
-                            if let Some(gucs) = wanted_gucs.as_deref().filter(|g| !g.is_empty()) {
-                                let (wt, rt, mf) = (
-                                    state.limits.backend_write_timeout,
-                                    state.limits.backend_read_timeout,
-                                    state.limits.max_backend_frame_bytes,
-                                );
-                                Self::tr_restore_session_state(&mut bc.stream, gucs, wt, rt, mf)
-                                    .await?;
-                                bc.unnamed_destroyed();
-                            }
-                        }
-                    }
-                    Self::hold_conn(conns, target, bc, session);
-                    return Ok(());
-                }
-            }
-        }
-
         let pause = config.health.check_interval();
         if !wait && state.offload_refusals.recently_full(target, pause) {
             return Err(ProxyError::PoolExhausted(format!(
@@ -1036,9 +1084,6 @@ impl ProxyServer {
                 super::auth::FULL_SERVER_MARKER
             )));
         }
-        // `[pool_mode] acquire_timeout_secs` (transaction / statement pooling):
-        // one deadline over the whole dial (the slot waits, the connect, the
-        // authentication, the 53300 retries).
         let mut bc = match config.pool_acquire_deadline() {
             None => Self::dial_backend(target, session, config, state, wait).await?,
             Some(deadline) => {
@@ -1050,16 +1095,6 @@ impl ProxyServer {
                 {
                     Ok(dialed) => dialed?,
                     Err(_) => {
-                        #[cfg(feature = "pool-modes")]
-                        if let Some(pool) = state.backend_pool.as_ref() {
-                            pool.note_acquire_timeout();
-                        }
-                        tracing::warn!(
-                            target: "helios::pool",
-                            node = %target,
-                            timeout_secs = deadline.as_secs(),
-                            "no backend connection within [pool_mode] acquire_timeout_secs; refusing the request with 53300"
-                        );
                         return Err(ProxyError::PoolExhausted(format!(
                             "no backend connection to {target} within [pool_mode] \
                              acquire_timeout_secs ({} s): {} reached",
@@ -1073,22 +1108,598 @@ impl ProxyServer {
         if let Some(set) = session.tenant.get().and_then(|p| p.set_on_acquire()) {
             Self::apply_search_path(&mut bc, &set, state).await?;
         }
-        #[cfg(feature = "pool-modes")]
-        if state.backend_pool.is_some() && multiplex_gucs {
-            if let Some(gucs) = wanted_gucs.as_deref().filter(|g| !g.is_empty()) {
+        Self::hold_conn(conns, target, bc, session);
+        Ok(())
+    }
+
+    /// Adopt a leased or directly handed-off [`crate::pool::PooledBackendConn`]
+    /// into `conns`: applies parked cache-settings proofs, syncs multiplexed
+    /// session GUCs if needed, applies `set_on_acquire` search_path, and
+    /// registers cancel-request tracking.
+    ///
+    /// Returns `Ok(true)` once held in `conns`, or `Ok(false)` when an unprobed
+    /// lease failed on its first GUC-sync I/O (evicted as stale so the caller
+    /// can take another connection).
+    #[cfg(feature = "pool-modes")]
+    async fn adopt_leased_conn(
+        conns: &mut ConnMap,
+        target: &str,
+        conn: crate::pool::PooledBackendConn,
+        probe: bool,
+        gucs: &MultiplexGucTarget,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+    ) -> Result<bool> {
+        let pool = state
+            .backend_pool
+            .as_ref()
+            .expect("adopt_leased_conn requires backend_pool");
+        tracing::debug!(
+            target: "helios::pool",
+            node = %target,
+            "reused pooled backend connection"
+        );
+        let plan = session.tenant.get();
+        if let Some(tenant_pool) = plan.and_then(|p| p.pool()) {
+            tenant_pool.note_checkout();
+        }
+        let parked_digest = conn.settings.guc_digest;
+        let parked_role = conn.settings.guc_role;
+        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+        let settings = conn.settings;
+        let mut bc = BackendConn::leased(conn, !probe);
+        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+        Self::adopt_parked_settings(&mut bc, settings, session).await;
+
+        let exact_guc_match =
+            parked_digest == gucs.digest && (gucs.digest == [0; 32] || gucs.enabled);
+        if !exact_guc_match {
+            let (wt, rt, mf) = (
+                state.limits.backend_write_timeout,
+                state.limits.backend_read_timeout,
+                state.limits.max_backend_frame_bytes,
+            );
+            let was_unprobed = bc.unprobed;
+            let guc_sync = async {
+                if parked_digest != [0; 32] {
+                    Self::tr_reset_mirrored(&mut bc.stream, parked_role, wt, rt, mf).await?;
+                }
+                if gucs.enabled {
+                    if let Some(list) = gucs.gucs.as_deref().filter(|g| !g.is_empty()) {
+                        Self::tr_restore_session_state(&mut bc.stream, list, wt, rt, mf).await?;
+                    }
+                }
+                Ok::<(), ProxyError>(())
+            }
+            .await;
+            match guc_sync {
+                Ok(()) => {
+                    bc.unnamed_destroyed();
+                    bc.unprobed = false;
+                    if gucs.enabled {
+                        bc.applied_guc_digest = gucs.digest;
+                        bc.applied_guc_role = gucs.has_role;
+                        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                        {
+                            bc.settings_baseline = gucs.digest == [0; 32];
+                        }
+                    } else {
+                        bc.applied_guc_digest = [0; 32];
+                        bc.applied_guc_role = false;
+                    }
+                }
+                Err(e)
+                    if was_unprobed
+                        && matches!(e, ProxyError::Network(_) | ProxyError::Connection(_)) =>
+                {
+                    pool.note_stale_evicted();
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if let Some(set) = plan.and_then(|p| p.set_on_acquire()) {
+            Self::apply_search_path(&mut bc, &set, state).await?;
+            if gucs.enabled {
+                if let Some(list) = gucs.gucs.as_deref().filter(|g| !g.is_empty()) {
+                    let (wt, rt, mf) = (
+                        state.limits.backend_write_timeout,
+                        state.limits.backend_read_timeout,
+                        state.limits.max_backend_frame_bytes,
+                    );
+                    Self::tr_restore_session_state(&mut bc.stream, list, wt, rt, mf).await?;
+                    bc.unnamed_destroyed();
+                }
+            }
+        }
+        Self::hold_conn(conns, target, bc, session);
+        Ok(true)
+    }
+
+    #[cfg(feature = "pool-modes")]
+    async fn finalize_dialed_conn(
+        conns: &mut ConnMap,
+        target: &str,
+        mut bc: BackendConn,
+        gucs: &MultiplexGucTarget,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+    ) -> Result<()> {
+        if let Some(set) = session.tenant.get().and_then(|p| p.set_on_acquire()) {
+            Self::apply_search_path(&mut bc, &set, state).await?;
+        }
+        if state.backend_pool.is_some() && gucs.enabled {
+            if let Some(list) = gucs.gucs.as_deref().filter(|g| !g.is_empty()) {
                 let (wt, rt, mf) = (
                     state.limits.backend_write_timeout,
                     state.limits.backend_read_timeout,
                     state.limits.max_backend_frame_bytes,
                 );
-                Self::tr_restore_session_state(&mut bc.stream, gucs, wt, rt, mf).await?;
+                Self::tr_restore_session_state(&mut bc.stream, list, wt, rt, mf).await?;
                 bc.unnamed_destroyed();
-                bc.applied_guc_digest = wanted_digest;
-                bc.applied_guc_role = wanted_role;
+                bc.applied_guc_digest = gucs.digest;
+                bc.applied_guc_role = gucs.has_role;
             }
         }
         Self::hold_conn(conns, target, bc, session);
         Ok(())
+    }
+
+    #[cfg(feature = "pool-modes")]
+    async fn open_conn_inner(
+        conns: &mut ConnMap,
+        target: &str,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &Arc<ServerState>,
+        wait: bool,
+        owner: Option<&crate::pool::PoolOwnerKey>,
+    ) -> Result<crate::pool::ConnectionOwnerState> {
+        if let Some(bc) = conns.get(target) {
+            if let Some(hold) = bc.cancel_hold.as_ref() {
+                hold.settle().await;
+            }
+            return Ok(owner
+                .cloned()
+                .map(crate::pool::ConnectionOwnerState::with_owner)
+                .unwrap_or_default());
+        }
+
+        let gucs = MultiplexGucTarget::for_session(session, config);
+        let fresh = session.fresh_dial.load(Ordering::Relaxed)
+            && session.fresh_dial.swap(false, Ordering::Relaxed);
+
+        let mut pooled_key: Option<String> = None;
+        let probe = config.pool.test_on_acquire;
+        let lease = crate::pool::LeaseOptions {
+            probe,
+            max_lifetime: config.pool_max_lifetime(),
+        };
+
+        if let Some(pool) = state.backend_pool.as_ref() {
+            if !fresh {
+                let key = Self::pool_key_for(target, session).await;
+                loop {
+                    let leased = if let Some(owner_key) = owner {
+                        pool.checkout_backend_for_owner(
+                            &key,
+                            lease,
+                            gucs.enabled.then_some(gucs.digest),
+                            owner_key,
+                        )
+                    } else if gucs.enabled {
+                        pool.checkout_backend_matching(&key, lease, gucs.digest)
+                            .map(|conn| crate::pool::OwnedBackendLease {
+                                conn,
+                                owner_state: crate::pool::ConnectionOwnerState::new(),
+                            })
+                    } else {
+                        pool.checkout_backend_with(&key, lease).map(|conn| {
+                            crate::pool::OwnedBackendLease {
+                                conn,
+                                owner_state: crate::pool::ConnectionOwnerState::new(),
+                            }
+                        })
+                    };
+                    let Some(leased) = leased else {
+                        break;
+                    };
+                    if Self::adopt_leased_conn(
+                        conns,
+                        target,
+                        leased.conn,
+                        probe,
+                        &gucs,
+                        session,
+                        state,
+                    )
+                    .await?
+                    {
+                        return Ok(leased.owner_state);
+                    }
+                }
+                pooled_key = Some(key);
+            }
+        }
+
+        let pause = config.health.check_interval();
+        if !wait && state.offload_refusals.recently_full(target, pause) {
+            return Err(ProxyError::PoolExhausted(format!(
+                "backend {} (seen a moment ago)",
+                super::auth::FULL_SERVER_MARKER
+            )));
+        }
+
+        let node_capped = state.node_slots.limit(target).is_some();
+        let tenant_pool = session.tenant.get().and_then(|p| p.pool());
+        let tenant_capped = tenant_pool.is_some_and(|p| p.is_capped());
+        let use_handoff = wait
+            && !fresh
+            && state.backend_pool.is_some()
+            && pooled_key.is_some()
+            && (node_capped || tenant_capped);
+
+        let acquire_fut = async {
+            if use_handoff {
+                let pool = state.backend_pool.as_ref().expect("checked is_some");
+                let key = pooled_key.as_deref().expect("checked is_some");
+                let ctx = HandoffAcquireCtx {
+                    pool,
+                    key,
+                    target,
+                    lease,
+                    gucs: &gucs,
+                    owner,
+                    node_capped,
+                    tenant_capped,
+                };
+                Self::acquire_via_handoff_or_dial(conns, &ctx, session, config, state).await
+            } else {
+                let bc = Self::dial_backend(target, session, config, state, wait).await?;
+                Self::finalize_dialed_conn(conns, target, bc, &gucs, session, state).await?;
+                Ok(owner
+                    .cloned()
+                    .map(crate::pool::ConnectionOwnerState::with_owner)
+                    .unwrap_or_default())
+            }
+        };
+
+        match config.pool_acquire_deadline() {
+            None => acquire_fut.await,
+            Some(deadline) => match tokio::time::timeout(deadline, acquire_fut).await {
+                Ok(result) => result,
+                Err(_) => {
+                    if let Some(pool) = state.backend_pool.as_ref() {
+                        pool.note_acquire_timeout();
+                    }
+                    tracing::warn!(
+                        target: "helios::pool",
+                        node = %target,
+                        timeout_secs = deadline.as_secs(),
+                        "no backend connection within [pool_mode] acquire_timeout_secs; refusing the request with 53300"
+                    );
+                    Err(ProxyError::PoolExhausted(format!(
+                        "no backend connection to {target} within [pool_mode] \
+                         acquire_timeout_secs ({} s): {} reached",
+                        deadline.as_secs(),
+                        crate::node_slots::REFUSAL_MARKER
+                    )))
+                }
+            },
+        }
+    }
+
+    /// Row 15: Acquire a connection on a capped node/tenant via fast warm-up
+    /// slot acquisition, Dekker idle re-check, or fair direct-handoff wait
+    /// (with fallback to raw slot acquisition if a holder disconnects or errors).
+    #[cfg(feature = "pool-modes")]
+    async fn acquire_via_handoff_or_dial(
+        conns: &mut ConnMap,
+        ctx: &HandoffAcquireCtx<'_>,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &Arc<ServerState>,
+    ) -> Result<crate::pool::ConnectionOwnerState> {
+        let HandoffAcquireCtx {
+            pool,
+            key,
+            target,
+            lease,
+            gucs,
+            owner,
+            node_capped,
+            tenant_capped,
+        } = *ctx;
+        let plan = session.tenant.get();
+        let tenant_pool = plan.and_then(|p| p.pool());
+        let tenant_suffix = plan.and_then(|p| p.pool_suffix());
+        let max_idle = Self::session_max_idle(session, pool);
+
+        let try_nonblocking_slots =
+            || -> Option<(crate::node_slots::Slot, crate::node_slots::Slot)> {
+                let t_slot = if let Some(tp) = tenant_pool.filter(|_| tenant_capped) {
+                    match tp.try_acquire() {
+                        Ok(s) => s,
+                        Err(_) => return None,
+                    }
+                } else {
+                    None
+                };
+                let n_slot = if node_capped {
+                    match state.node_slots.try_acquire(target) {
+                        Some(s) => s,
+                        None => {
+                            drop(t_slot);
+                            return None;
+                        }
+                    }
+                } else {
+                    None
+                };
+                Some((n_slot, t_slot))
+            };
+
+        loop {
+            if !pool.has_handoff_waiters(target) {
+                if let Some((n_slot, t_slot)) = try_nonblocking_slots() {
+                    let bc = Self::dial_backend_with_slots(
+                        target,
+                        session,
+                        config,
+                        state,
+                        true,
+                        PreAcquiredSlots {
+                            node_slot: node_capped.then_some(n_slot),
+                            tenant_slot: tenant_capped.then_some(t_slot),
+                        },
+                    )
+                    .await?;
+                    Self::finalize_dialed_conn(conns, target, bc, gucs, session, state).await?;
+                    return Ok(owner
+                        .cloned()
+                        .map(crate::pool::ConnectionOwnerState::with_owner)
+                        .unwrap_or_default());
+                }
+            }
+
+            let mut ticket = pool.register_handoff_waiter(
+                target,
+                key.to_string(),
+                tenant_suffix.map(str::to_string),
+                gucs.enabled.then_some(gucs.digest),
+                owner.cloned(),
+            );
+
+            let rechecked = if let Some(owner_key) = owner {
+                pool.checkout_backend_for_owner(
+                    key,
+                    lease,
+                    gucs.enabled.then_some(gucs.digest),
+                    owner_key,
+                )
+            } else if gucs.enabled {
+                pool.checkout_backend_matching(key, lease, gucs.digest)
+                    .map(|conn| crate::pool::OwnedBackendLease {
+                        conn,
+                        owner_state: crate::pool::ConnectionOwnerState::new(),
+                    })
+            } else {
+                pool.checkout_backend_with(key, lease)
+                    .map(|conn| crate::pool::OwnedBackendLease {
+                        conn,
+                        owner_state: crate::pool::ConnectionOwnerState::new(),
+                    })
+            };
+            if let Some(leased) = rechecked {
+                ticket.cancel_into_pool(pool, max_idle, tenant_suffix);
+                if Self::adopt_leased_conn(
+                    conns,
+                    target,
+                    leased.conn,
+                    lease.probe,
+                    gucs,
+                    session,
+                    state,
+                )
+                .await?
+                {
+                    return Ok(leased.owner_state);
+                }
+                continue;
+            }
+
+            let freed = (tenant_capped && plan.is_some_and(|p| Self::free_idle_tenant(state, p)))
+                || (node_capped && Self::free_idle_backend(state, target));
+            if freed {
+                if let Some((n_slot, t_slot)) = try_nonblocking_slots() {
+                    ticket.cancel_into_pool(pool, max_idle, tenant_suffix);
+                    let bc = Self::dial_backend_with_slots(
+                        target,
+                        session,
+                        config,
+                        state,
+                        true,
+                        PreAcquiredSlots {
+                            node_slot: node_capped.then_some(n_slot),
+                            tenant_slot: tenant_capped.then_some(t_slot),
+                        },
+                    )
+                    .await?;
+                    Self::finalize_dialed_conn(conns, target, bc, gucs, session, state).await?;
+                    return Ok(owner
+                        .cloned()
+                        .map(crate::pool::ConnectionOwnerState::with_owner)
+                        .unwrap_or_default());
+                }
+            }
+
+            enum WaitHit {
+                Handoff(Option<crate::pool::HandoffOutcome>),
+                Fallback {
+                    node_slot: Option<crate::node_slots::Slot>,
+                    tenant_slot: Option<crate::node_slots::Slot>,
+                    waited: Duration,
+                },
+            }
+
+            let fallback_fut = async {
+                if tenant_capped && node_capped {
+                    let tp = tenant_pool.expect("tenant_capped implies tenant_pool");
+                    let (t_slot, w1) = tp.wait_for_handoff_fallback().await?;
+                    let (n_slot, w2) = state.node_slots.wait_for_handoff_fallback(target).await?;
+                    Some(WaitHit::Fallback {
+                        node_slot: Some(n_slot),
+                        tenant_slot: Some(t_slot),
+                        waited: w1 + w2,
+                    })
+                } else if node_capped {
+                    let (n_slot, waited) =
+                        state.node_slots.wait_for_handoff_fallback(target).await?;
+                    Some(WaitHit::Fallback {
+                        node_slot: Some(n_slot),
+                        tenant_slot: None,
+                        waited,
+                    })
+                } else {
+                    let tp = tenant_pool.expect("tenant_capped implies tenant_pool");
+                    let (t_slot, waited) = tp.wait_for_handoff_fallback().await?;
+                    Some(WaitHit::Fallback {
+                        node_slot: None,
+                        tenant_slot: Some(t_slot),
+                        waited,
+                    })
+                }
+            };
+
+            let waited_hit = tokio::time::timeout(state.limits.backend_slot_wait, async {
+                tokio::select! {
+                    biased;
+                    outcome = ticket.recv() => Some(WaitHit::Handoff(outcome)),
+                    fallback = fallback_fut => fallback,
+                }
+            })
+            .await;
+
+            match waited_hit {
+                Ok(Some(WaitHit::Handoff(Some(crate::pool::HandoffOutcome::Conn {
+                    conn,
+                    owner_state,
+                    source_worker,
+                })))) => {
+                    let mut conn = *conn;
+                    let owner_state = *owner_state;
+                    if conn.expired(lease.max_lifetime) {
+                        pool.note_lifetime_expired();
+                        drop(conn);
+                        continue;
+                    }
+                    let current_worker = crate::runtime::worker_id();
+                    if source_worker != current_worker {
+                        match conn.stream.into_current_runtime(lease.probe) {
+                            Ok(stream) => conn.stream = stream,
+                            Err(_) => {
+                                pool.note_stale_evicted();
+                                continue;
+                            }
+                        }
+                    } else if lease.probe
+                        && !crate::pool::BackendIdlePool::is_stream_alive(&mut conn.stream)
+                    {
+                        pool.note_stale_evicted();
+                        drop(conn);
+                        continue;
+                    }
+                    if Self::adopt_leased_conn(
+                        conns,
+                        target,
+                        conn,
+                        lease.probe,
+                        gucs,
+                        session,
+                        state,
+                    )
+                    .await?
+                    {
+                        return Ok(owner_state);
+                    }
+                }
+                Ok(Some(WaitHit::Handoff(Some(crate::pool::HandoffOutcome::YieldedSlot {
+                    mut node_slot,
+                    mut tenant_slot,
+                })))) => {
+                    if tenant_capped && tenant_slot.is_none() {
+                        if let Some(tp) = tenant_pool {
+                            match tp.try_acquire() {
+                                Ok(ts) => tenant_slot = ts,
+                                Err(_) => {
+                                    node_slot = None;
+                                }
+                            }
+                        }
+                    }
+                    if node_slot.is_some() {
+                        state.node_slots.note_opened(target);
+                    }
+                    let bc = Self::dial_backend_with_slots(
+                        target,
+                        session,
+                        config,
+                        state,
+                        true,
+                        PreAcquiredSlots {
+                            node_slot: node_slot.map(Some),
+                            tenant_slot: tenant_slot.map(Some),
+                        },
+                    )
+                    .await?;
+                    Self::finalize_dialed_conn(conns, target, bc, gucs, session, state).await?;
+                    return Ok(owner
+                        .cloned()
+                        .map(crate::pool::ConnectionOwnerState::with_owner)
+                        .unwrap_or_default());
+                }
+                Ok(Some(WaitHit::Handoff(None))) => {
+                    continue;
+                }
+                Ok(Some(WaitHit::Fallback {
+                    node_slot,
+                    tenant_slot,
+                    waited,
+                })) => {
+                    state.latency.backend_slot_wait.record(waited);
+                    ticket.cancel_into_pool(pool, max_idle, tenant_suffix);
+                    let bc = Self::dial_backend_with_slots(
+                        target,
+                        session,
+                        config,
+                        state,
+                        true,
+                        PreAcquiredSlots {
+                            node_slot,
+                            tenant_slot,
+                        },
+                    )
+                    .await?;
+                    Self::finalize_dialed_conn(conns, target, bc, gucs, session, state).await?;
+                    return Ok(owner
+                        .cloned()
+                        .map(crate::pool::ConnectionOwnerState::with_owner)
+                        .unwrap_or_default());
+                }
+                Ok(None) | Err(_) => {
+                    ticket.cancel_into_pool(pool, max_idle, tenant_suffix);
+                    let msg = if node_capped {
+                        state.node_slots.note_slot_refusal(target).to_string()
+                    } else if let Some(tp) = tenant_pool {
+                        tp.note_slot_refusal()
+                    } else {
+                        state.node_slots.note_slot_refusal(target).to_string()
+                    };
+                    return Err(ProxyError::PoolExhausted(msg));
+                }
+            }
+        }
     }
 
     /// `[multi_tenancy] schema_apply = "set_on_acquire"`: give a connection
@@ -1228,17 +1839,42 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         wait: bool,
     ) -> Result<BackendConn> {
+        Self::dial_backend_with_slots(
+            target,
+            session,
+            config,
+            state,
+            wait,
+            PreAcquiredSlots::default(),
+        )
+        .await
+    }
+
+    async fn dial_backend_with_slots(
+        target: &str,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &Arc<ServerState>,
+        wait: bool,
+        pre_slots: PreAcquiredSlots,
+    ) -> Result<BackendConn> {
         let params = session.variables.read().await.clone();
         let startup = Self::build_startup_message(&params);
         let user = params.get("user").map(String::as_str).unwrap_or("");
         let credential = session.backend_credential.read().await.clone();
         // W07: a slot under the session tenant's `pool_max_connections`.
-        let tenant_slot = Self::acquire_tenant_pool_slot(session, state).await?;
+        let tenant_slot = match pre_slots.tenant_slot {
+            Some(s) => s,
+            None => Self::acquire_tenant_pool_slot(session, state).await?,
+        };
         // A 53300 refusal (backend at max_connections) is retried after
         // freeing one idle pooled connection to this node, bounded by the
         // pool acquire timeout — see `connect_and_authenticate`.
         // H-05: hold a slot on the node's cap for the connection's life.
-        let slot = Self::acquire_node_slot(state, target).await?;
+        let slot = match pre_slots.node_slot {
+            Some(s) => s,
+            None => Self::acquire_node_slot(state, target).await?,
+        };
         // H-05: at most `max_concurrent_reconnects_per_node` such dials to one
         // node at a time, from TCP connect through authentication.
         let dialing = Self::acquire_reconnect_slot(state, target).await?;
@@ -1627,9 +2263,36 @@ impl ProxyServer {
     /// (as `complete_backend_auth` returns them):
     /// [`Self::note_parameter_status`].
     pub(super) fn note_backend_startup(state: &ServerState, node: &str, frames: &[u8]) {
+        #[cfg(feature = "pool-modes")]
+        let mut cached_params: Option<Vec<(String, String)>> = state
+            .backend_pool
+            .as_ref()
+            .filter(|pool| !pool.has_cached_startup_params(node))
+            .map(|_| Vec::new());
+
         Self::for_each_param_frame(frames, |frame| {
             Self::note_parameter_status(state, node, frame);
+            #[cfg(feature = "pool-modes")]
+            if let Some(params) = cached_params.as_mut() {
+                if !Self::is_hdb_parameter_status(frame) {
+                    let mut parts = frame.get(5..).unwrap_or_default().split(|&b| b == 0);
+                    if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+                        if let (Ok(k), Ok(v)) =
+                            (std::str::from_utf8(name), std::str::from_utf8(value))
+                        {
+                            params.push((k.to_string(), v.to_string()));
+                        }
+                    }
+                }
+            }
         });
+
+        #[cfg(feature = "pool-modes")]
+        if let (Some(pool), Some(params)) = (state.backend_pool.as_ref(), cached_params) {
+            if !params.is_empty() {
+                pool.record_startup_params(node, params);
+            }
+        }
     }
 
     /// Capture session-scoped engine/isolation hints from startup `ParameterStatus`
@@ -1961,19 +2624,24 @@ impl ProxyServer {
             .unwrap_or_else(|| pool.max_idle_per_key())
     }
 
-    /// Park `bc` under `key`, and, while `[pool_mode] min_idle` or `[pool]
-    /// min_connections` asks for connections ahead of use, note how to open
-    /// the identity again (the startup packet is built the first time only).
+    /// Park or directly hand off `bc` under `ctx.key` (Row 15), recording the
+    /// identity's [`crate::pool::DialSpec`] when `min_idle` / `min_connections`
+    /// is enabled.
     #[cfg(feature = "pool-modes")]
-    async fn park(
-        pool: &crate::pool::BackendIdlePool,
-        key: &str,
-        node: &str,
+    async fn deliver_or_park_conn(
+        ctx: ParkDeliveryCtx<'_>,
         bc: BackendConn,
-        settings: crate::pool::ParkedSettings,
         session: &Arc<ClientSession>,
         config: &ProxyConfig,
-    ) -> bool {
+        state: &ServerState,
+    ) -> crate::pool::backend_pool::DeliveryOutcome {
+        let ParkDeliveryCtx {
+            pool,
+            key,
+            node,
+            settings,
+            owner_state,
+        } = ctx;
         let max_idle = Self::session_max_idle(session, pool);
         if config.pool_mode.min_idle > 0 || config.pool.min_connections > 0 {
             let vars = session.variables.read().await;
@@ -1987,15 +2655,36 @@ impl ProxyServer {
                 no_credential: false,
             });
         }
-        pool.checkin_backend_capped(key, bc.into_pooled(settings), max_idle)
+        let tenant_suffix = session.tenant.get().and_then(|p| p.pool_suffix());
+        let has_direct_waiter = state.node_slots.has_direct_waiters(node)
+            || session
+                .tenant
+                .get()
+                .and_then(|p| p.pool())
+                .is_some_and(|p| p.has_direct_waiters());
+        let delivery_ctx = crate::pool::handoff::DeliveryContext {
+            node,
+            key,
+            source_worker: crate::runtime::worker_id(),
+            conn_tenant_suffix: tenant_suffix,
+            has_direct_waiter,
+        };
+        let outcome = pool.deliver_or_park(
+            &delivery_ctx,
+            bc.into_pooled(settings),
+            owner_state,
+            max_idle,
+        );
+        if outcome == crate::pool::backend_pool::DeliveryOutcome::Parked {
+            Self::hand_over_parked(state, pool, node, session);
+        }
+        outcome
     }
 
-    /// After parking a released connection: a session may have started
-    /// waiting for its node's or tenant's slot while it was being reset
-    /// (the release checked before the reset). A waiter counts itself as
-    /// waiting before it looks for an idle connection to close, so it either
-    /// closed this one already or is seen here, and one idle connection of
-    /// that node or tenant is closed for it.
+    /// After parking a released connection: a raw waiter (e.g., startup dial
+    /// or cross-node tenant waiter) may have started waiting while it was being
+    /// reset. Evict one parked connection for such a direct waiter, never
+    /// disturbing connections needed by same-node handoff waiters.
     #[cfg(feature = "pool-modes")]
     fn hand_over_parked(
         state: &ServerState,
@@ -2003,13 +2692,17 @@ impl ProxyServer {
         node: &str,
         session: &ClientSession,
     ) {
-        if state.node_slots.has_waiters(node) && pool.evict_one_idle_for_node(node) {
+        if state.node_slots.has_direct_waiters(node) && pool.evict_one_idle_for_node(node) {
             pool.note_handed_over();
             return;
         }
         if let Some(plan) = session.tenant.get() {
             if let (Some(tenant_pool), Some(suffix)) = (plan.pool(), plan.pool_suffix()) {
-                if tenant_pool.has_waiters() && pool.evict_one_idle_for_tenant(suffix) {
+                let cross_node_tenant_wait =
+                    tenant_pool.has_waiters() && !pool.has_handoff_waiters(node);
+                if (tenant_pool.has_direct_waiters() || cross_node_tenant_wait)
+                    && pool.evict_one_idle_for_tenant(suffix)
+                {
                     pool.note_handed_over();
                 }
             }
@@ -2291,6 +2984,137 @@ impl ProxyServer {
         Self::release_lease(conns, node, session, state, config, false).await;
     }
 
+    /// Row 18 (Step 1): Immediately release a freshly authenticated startup
+    /// backend connection into the shared idle pool (or hand off to a waiter,
+    /// or shed at `max_pool_size`) right after login completes in Transaction
+    /// or Statement pooling mode, returning a lightweight
+    /// [`crate::pool::DeferredSessionGuard`] so idle clients hold zero open
+    /// backend sockets.
+    #[cfg(feature = "pool-modes")]
+    #[allow(dead_code)]
+    pub(super) async fn release_startup_conn_to_pool(
+        conns: &mut ConnMap,
+        node: &str,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+    ) -> Option<crate::pool::DeferredSessionGuard> {
+        let pool = state.backend_pool.as_ref()?;
+        Self::release_lease(conns, Some(node), session, state, config, true).await;
+        pool.note_startup_release();
+        Some(pool.admit_deferred_session(node))
+    }
+
+    /// Row 14: Release a connection under owner-change deferred reset — skips
+    /// eager `DISCARD ALL` at release time, records `owner_state` (marking
+    /// dirty if session state may have been touched), and hands off directly
+    /// to a waiting session (Row 15) or parks it with `owner_state` intact.
+    #[cfg(feature = "pool-modes")]
+    #[allow(dead_code)]
+    pub(super) async fn release_lease_deferred_reset(
+        conns: &mut ConnMap,
+        node: Option<&str>,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+        mut owner_state: crate::pool::ConnectionOwnerState,
+    ) {
+        let Some(pool) = state.backend_pool.as_ref() else {
+            return;
+        };
+        let Some(node) = node else {
+            return;
+        };
+        if session
+            .in_transaction
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || session
+                .copy_in_progress
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let Some(mut bc) = conns.remove(node) else {
+            return;
+        };
+        if !bc.response_buf.is_empty()
+            || session
+                .database_switched
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        if let Some(max) = config.pool_max_lifetime() {
+            if bc.opened_at.elapsed() >= max {
+                pool.note_lifetime_expired();
+                return;
+            }
+        }
+        let key = Self::pool_key_for(node, session).await;
+        let tenant_suffix = session.tenant.get().and_then(|p| p.pool_suffix());
+        let has_direct_waiter = state.node_slots.has_direct_waiters(node)
+            || session
+                .tenant
+                .get()
+                .and_then(|p| p.pool())
+                .is_some_and(|p| p.has_direct_waiters());
+        match pool.plan_release(node, &key, has_direct_waiter) {
+            crate::pool::handoff::ReleasePlan::YieldSlotToWaiter => {
+                let (node_slot, tenant_slot) = (bc._slot.take(), bc._tenant_slot.take());
+                drop(bc);
+                let _ = pool.deliver_yielded_slot(node, tenant_suffix, node_slot, tenant_slot);
+                pool.note_handed_over();
+                return;
+            }
+            crate::pool::handoff::ReleasePlan::YieldToDirectWaiter => {
+                pool.note_handed_over();
+                return;
+            }
+            crate::pool::handoff::ReleasePlan::DirectHandoff
+            | crate::pool::handoff::ReleasePlan::Park => {}
+        }
+        if let Some(hold) = bc.cancel_hold.take() {
+            if !hold.leave().await {
+                return;
+            }
+        }
+        let holds_nothing = bc.prepared.is_empty()
+            && bc.stale.is_empty()
+            && bc.unnamed_sig.is_none()
+            && !bc.unnamed_untracked
+            && !bc.unnamed_stale.any();
+        if !holds_nothing
+            || bc.dirty
+            || bc.non_guc_dirty
+            || bc.session_locks
+            || bc.applied_guc_digest != [0; 32]
+        {
+            owner_state.mark_dirty();
+        }
+        let settings = Self::parked_settings(&bc, None, session);
+        let outcome = Self::deliver_or_park_conn(
+            ParkDeliveryCtx {
+                pool,
+                key: &key,
+                node,
+                settings,
+                owner_state,
+            },
+            bc,
+            session,
+            config,
+            state,
+        )
+        .await;
+        if matches!(
+            outcome,
+            crate::pool::backend_pool::DeliveryOutcome::HandedOff
+                | crate::pool::backend_pool::DeliveryOutcome::Parked
+        ) {
+            pool.note_reset_skipped();
+        }
+    }
+
     /// [`Self::release_to_pool_if_idle`]. `untouched`: the request that
     /// leased the connection sent it nothing but the result cache's settings
     /// proof (a cache hit), so it is parked without the reset, as it was
@@ -2352,21 +3176,38 @@ impl ProxyServer {
             }
         }
 
-        // A session is waiting for a slot of the node (`max_connections`) or
-        // of the tenant (`pool_max_connections`): close the connection
-        // instead of parking it, so its slot goes to that session now rather
-        // than once the wait times out behind an idle connection. Without a
-        // capped node or tenant this reads one flag.
-        if state.node_slots.has_waiters(node)
-            || session
-                .tenant
-                .get()
-                .and_then(|p| p.pool())
-                .is_some_and(|p| p.has_waiters())
-        {
-            pool.note_handed_over();
-            tracing::debug!(target: "helios::pool", node = %node, "closed a released backend connection: a session is waiting for its slot");
-            return;
+        let key = Self::pool_key_for(node, session).await;
+        let tenant_suffix = session.tenant.get().and_then(|p| p.pool_suffix());
+        let tenant_pool = session.tenant.get().and_then(|p| p.pool());
+        let has_direct_waiter = state.node_slots.has_direct_waiters(node)
+            || tenant_pool.is_some_and(|p| p.has_direct_waiters())
+            || (tenant_pool.is_some_and(|p| p.has_waiters()) && !pool.has_handoff_waiters(node));
+
+        // Row 15: Check the fair handoff queue BEFORE resetting. Only close the
+        // connection immediately if an incompatible waiter must receive the
+        // slot for fairness or a raw (startup/Session) waiter needs the slot;
+        // if a compatible session is waiting, keep the socket open, clean/reset
+        // it, and hand it directly to the waiter with zero redial!
+        match pool.plan_release(node, &key, has_direct_waiter) {
+            crate::pool::handoff::ReleasePlan::YieldSlotToWaiter => {
+                let (node_slot, tenant_slot) = (bc._slot.take(), bc._tenant_slot.take());
+                drop(bc);
+                let _ = pool.deliver_yielded_slot(node, tenant_suffix, node_slot, tenant_slot);
+                pool.note_handed_over();
+                tracing::debug!(
+                    target: "helios::pool",
+                    node = %node,
+                    "yielded released backend slot directly to incompatible waiting session"
+                );
+                return;
+            }
+            crate::pool::handoff::ReleasePlan::YieldToDirectWaiter => {
+                pool.note_handed_over();
+                tracing::debug!(target: "helios::pool", node = %node, "closed a released backend connection: a session is waiting for its slot");
+                return;
+            }
+            crate::pool::handoff::ReleasePlan::DirectHandoff
+            | crate::pool::handoff::ReleasePlan::Park => {}
         }
 
         // A CancelRequest of this session's client that is still on its way
@@ -2381,14 +3222,10 @@ impl ProxyServer {
 
         // Conditional reset: a connection that provably touched no session
         // state — no dirtying simple statement, no named prepared statement, no
-        // unnamed prepared statement — can be parked WITHOUT the `DISCARD ALL`
-        // round-trip, removing a backend RTT from the critical path for clean
-        // autocommit workloads. Any of these three signals forces the full
-        // reset. Extended-protocol traffic always has `prepared`/`unnamed_sig`
-        // set (or `dirty`, after a Close or an unnamed Parse the promotion did
-        // not record), so it is never clean-skipped (conservative by
-        // construction). Nor is an unnamed statement or portal the session no
-        // longer has (`unnamed_stale`).
+        // unnamed prepared statement — can be parked/handed off WITHOUT the
+        // `DISCARD ALL` round-trip, removing a backend RTT from the critical
+        // path for clean autocommit workloads. Any of these three signals
+        // forces the full reset.
         let holds_nothing = bc.prepared.is_empty()
             && bc.stale.is_empty()
             && bc.unnamed_sig.is_none()
@@ -2411,18 +3248,34 @@ impl ProxyServer {
         {
             bc.applied_guc_digest = wanted_digest;
             bc.applied_guc_role = wanted_role;
-            let key = Self::pool_key_for(node, session).await;
             let mut settings = Self::parked_settings(&bc, None, session);
             settings.baseline = false;
             settings.guc_digest = wanted_digest;
             settings.guc_role = wanted_role;
-            if Self::park(pool, &key, node, bc, settings, session, config).await {
+            let outcome = Self::deliver_or_park_conn(
+                ParkDeliveryCtx {
+                    pool,
+                    key: &key,
+                    node,
+                    settings,
+                    owner_state: crate::pool::ConnectionOwnerState::new(),
+                },
+                bc,
+                session,
+                config,
+                state,
+            )
+            .await;
+            if matches!(
+                outcome,
+                crate::pool::backend_pool::DeliveryOutcome::HandedOff
+                    | crate::pool::backend_pool::DeliveryOutcome::Parked
+            ) {
                 pool.note_reset_skipped();
-                Self::hand_over_parked(state, pool, node, session);
                 tracing::debug!(
                     target: "helios::pool",
                     node = %node,
-                    "parked backend connection with session GUC digest intact (reset skipped)"
+                    "released backend connection with session GUC digest intact (reset skipped)"
                 );
             }
             return;
@@ -2433,12 +3286,28 @@ impl ProxyServer {
                     && !bc.dirty
                     && bc.applied_guc_digest == [0; 32]))
         {
-            let key = Self::pool_key_for(node, session).await;
             let settings = Self::parked_settings(&bc, None, session);
-            if Self::park(pool, &key, node, bc, settings, session, config).await {
+            let outcome = Self::deliver_or_park_conn(
+                ParkDeliveryCtx {
+                    pool,
+                    key: &key,
+                    node,
+                    settings,
+                    owner_state: crate::pool::ConnectionOwnerState::new(),
+                },
+                bc,
+                session,
+                config,
+                state,
+            )
+            .await;
+            if matches!(
+                outcome,
+                crate::pool::backend_pool::DeliveryOutcome::HandedOff
+                    | crate::pool::backend_pool::DeliveryOutcome::Parked
+            ) {
                 pool.note_reset_skipped();
-                Self::hand_over_parked(state, pool, node, session);
-                tracing::debug!(target: "helios::pool", node = %node, "parked clean backend connection (reset skipped)");
+                tracing::debug!(target: "helios::pool", node = %node, "released clean backend connection (reset skipped)");
             }
             return;
         }
@@ -2451,13 +3320,29 @@ impl ProxyServer {
         )
         .await
         {
-            let key = Self::pool_key_for(node, session).await;
             let restores =
                 !reported && Self::reset_restores_settings(&config.pool_mode.reset_query);
             let settings = Self::parked_settings(&bc, Some(restores), session);
-            if Self::park(pool, &key, node, bc, settings, session, config).await {
-                Self::hand_over_parked(state, pool, node, session);
-                tracing::debug!(target: "helios::pool", node = %node, "parked backend connection for reuse");
+            let outcome = Self::deliver_or_park_conn(
+                ParkDeliveryCtx {
+                    pool,
+                    key: &key,
+                    node,
+                    settings,
+                    owner_state: crate::pool::ConnectionOwnerState::new(),
+                },
+                bc,
+                session,
+                config,
+                state,
+            )
+            .await;
+            if matches!(
+                outcome,
+                crate::pool::backend_pool::DeliveryOutcome::HandedOff
+                    | crate::pool::backend_pool::DeliveryOutcome::Parked
+            ) {
+                tracing::debug!(target: "helios::pool", node = %node, "released backend connection for reuse");
             }
             return;
         }
