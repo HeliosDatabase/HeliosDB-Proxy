@@ -31,7 +31,8 @@ use crate::sharding::stream_merge::{
 use crate::sharding::write_coord::{
     commit_streamed_copy_shards, connect_copy_shard, copy_to_shards, drain_until_copy_in,
     drain_until_rfq, drain_until_rfq_with_where, end_prepared_sql, join_all_futures,
-    parse_affected_rows, prepare_hint, unconfirmed_commit, CommittingTransaction,
+    parse_affected_rows, prepare_hint, unconfirmed_commit, with_stored_parts,
+    CommittingTransaction,
 };
 use crate::sharding::{
     build_per_shard_inserts, parse_shard_error_fields, split_copy_rows_by_shard_with_mode,
@@ -2095,6 +2096,8 @@ impl ProxyServer {
                                     format!("missing config for shard {shard_idx}"),
                                 ));
                             };
+                            let wrap_in_tx = sharding.config.resolved_two_phase_mode()
+                                != TwoPhaseCommitMode::Off;
                             let mut cli = connect_copy_shard(&sharding.two_phase, &cfg)
                                 .await
                                 .map_err(|e| {
@@ -2103,9 +2106,11 @@ impl ProxyServer {
                                         format!("COPY shard {sid}: connect: {e}"),
                                     )
                                 })?;
-                            cli.simple_query("BEGIN").await.map_err(|e| {
-                                ("08006".to_string(), format!("COPY shard {sid}: {e}"))
-                            })?;
+                            if wrap_in_tx {
+                                cli.simple_query("BEGIN").await.map_err(|e| {
+                                    ("08006".to_string(), format!("COPY shard {sid}: {e}"))
+                                })?;
+                            }
                             let mut q_body = BytesMut::with_capacity(copy_stmt.len() + 1);
                             q_body.extend_from_slice(copy_stmt.as_bytes());
                             q_body.put_u8(0);
@@ -2133,6 +2138,7 @@ impl ProxyServer {
                                 client: cli,
                                 buf: init_buf,
                                 row_map: ShardRowMap::default(),
+                                in_tx: wrap_in_tx,
                             })
                         }
                     };
@@ -2192,7 +2198,9 @@ impl ProxyServer {
                     let _ = s.client.stream_mut().write_all(&fail_frame).await;
                     let _ = s.client.stream_mut().flush().await;
                     let _ = drain_until_rfq(s.client.stream_mut()).await;
-                    let _ = s.client.simple_query("ROLLBACK").await;
+                    if s.in_tx {
+                        let _ = s.client.simple_query("ROLLBACK").await;
+                    }
                     s.client.close().await;
                 }
             }
@@ -2313,17 +2321,22 @@ impl ProxyServer {
                 let shards: Vec<ActiveAutoCopyShard> = std::mem::take(map).into_values().collect();
                 let mut total_rows = 0u64;
                 let mut first_err: Option<(String, String)> = None;
+                let mut stored_without_2pc: Vec<String> = Vec::new();
                 let mut ready_to_commit: Vec<(
                     String,
                     crate::backend::BackendConfig,
                     crate::backend::BackendClient,
                 )> = Vec::with_capacity(shards.len());
 
-                for mut s in shards {
+                let mut fail_body = BytesMut::from(&b"COPY aborted by proxy\0"[..]);
+                let fail_frame = Message::new(MessageType::CopyFail, fail_body.split()).encode();
+                let mut shard_iter = shards.into_iter();
+                while let Some(mut s) = shard_iter.next() {
                     if is_binary {
                         s.buf.extend_from_slice(&PG_BINARY_COPY_TRAILER);
                     }
                     let mut write_err = None;
+                    let mut sent_copy_done = false;
                     if !s.buf.is_empty() {
                         let cd =
                             Message::new(MessageType::CopyData, BytesMut::from(s.buf.as_slice()))
@@ -2334,6 +2347,7 @@ impl ProxyServer {
                         }
                     }
                     if write_err.is_none() {
+                        sent_copy_done = true;
                         if let Err(e) = s.client.stream_mut().write_all(&copy_done).await {
                             write_err = Some(e.to_string());
                         }
@@ -2345,6 +2359,21 @@ impl ProxyServer {
                     }
                     if let Some(e) = write_err {
                         s.client.close().await;
+                        if !s.in_tx {
+                            let code = if sent_copy_done { "08007" } else { "08006" }.to_string();
+                            let msg = with_stored_parts(
+                                format!("COPY shard {}: {e}", s.sid),
+                                &stored_without_2pc,
+                            );
+                            first_err = Some((code, msg));
+                            for mut rest in shard_iter {
+                                let _ = rest.client.stream_mut().write_all(&fail_frame).await;
+                                let _ = rest.client.stream_mut().flush().await;
+                                let _ = drain_until_rfq(rest.client.stream_mut()).await;
+                                rest.client.close().await;
+                            }
+                            break;
+                        }
                         if first_err.is_none() {
                             first_err =
                                 Some(("08006".to_string(), format!("COPY shard {}: {e}", s.sid)));
@@ -2354,20 +2383,42 @@ impl ProxyServer {
                     match drain_until_rfq_with_where(s.client.stream_mut()).await {
                         Ok(tag) => {
                             total_rows = total_rows.saturating_add(parse_affected_rows(&tag));
-                            ready_to_commit.push((s.sid, s.cfg, s.client));
+                            if s.in_tx {
+                                ready_to_commit.push((s.sid, s.cfg, s.client));
+                            } else {
+                                s.client.close().await;
+                                stored_without_2pc.push(s.sid);
+                            }
                         }
                         Err((code, msg, where_field)) => {
-                            let _ = s.client.simple_query("ROLLBACK").await;
+                            if s.in_tx {
+                                let _ = s.client.simple_query("ROLLBACK").await;
+                            }
                             s.client.close().await;
-                            if first_err.is_none() {
-                                let (row_num, exact) = s.row_map.resolve_client_row(
-                                    where_field.as_deref().and_then(extract_copy_error_line),
+                            let (row_num, exact) = s.row_map.resolve_client_row(
+                                where_field.as_deref().and_then(extract_copy_error_line),
+                            );
+                            let loc = if exact {
+                                format!("at input row {row_num}")
+                            } else {
+                                format!("near input row {row_num}")
+                            };
+                            if !s.in_tx {
+                                let sqlstate = code.unwrap_or_else(|| "08007".to_string());
+                                let full_msg = with_stored_parts(
+                                    format!("COPY shard {} {loc}: {msg}", s.sid),
+                                    &stored_without_2pc,
                                 );
-                                let loc = if exact {
-                                    format!("at input row {row_num}")
-                                } else {
-                                    format!("near input row {row_num}")
-                                };
+                                first_err = Some((sqlstate, full_msg));
+                                for mut rest in shard_iter {
+                                    let _ = rest.client.stream_mut().write_all(&fail_frame).await;
+                                    let _ = rest.client.stream_mut().flush().await;
+                                    let _ = drain_until_rfq(rest.client.stream_mut()).await;
+                                    rest.client.close().await;
+                                }
+                                break;
+                            }
+                            if first_err.is_none() {
                                 first_err = Some((
                                     code.unwrap_or_else(|| "08006".to_string()),
                                     format!("COPY shard {} {loc}: {msg}", s.sid),
@@ -2386,6 +2437,10 @@ impl ProxyServer {
                     let mut wire = Self::create_error_response(&code, &msg);
                     wire.extend_from_slice(&Self::create_ready_for_query(rfq));
                     return wire;
+                }
+
+                if ready_to_commit.is_empty() {
+                    return Self::encode_tag_and_rfq(&format!("COPY {total_rows}"), rfq);
                 }
 
                 let effective_2pc = match sharding.resolve_two_phase_for_shards(&indices) {
@@ -7534,6 +7589,7 @@ struct ActiveAutoCopyShard {
     client: crate::backend::BackendClient,
     buf: Vec<u8>,
     row_map: ShardRowMap,
+    in_tx: bool,
 }
 
 enum ActiveCopyTargets {
