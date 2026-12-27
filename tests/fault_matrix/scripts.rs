@@ -160,7 +160,7 @@ pub struct Script {
     pub steps: fn(&mut Ids) -> Vec<Step>,
 }
 
-pub static SCRIPTS: [Script; 22] = [
+pub static SCRIPTS: [Script; 24] = [
     Script {
         name: "auto-insert",
         steps: |ids| vec![query(ids.insert()), query(ids.insert())],
@@ -359,6 +359,42 @@ pub static SCRIPTS: [Script; 22] = [
                 messages.extend(cycle(vec![does]).messages);
             }
             vec![step(messages)]
+        },
+    },
+    // Row 22: eight pipelined Sync cycles sent in a single client burst.
+    Script {
+        name: "pipe-eight-sync",
+        steps: |ids| {
+            let mut messages = Vec::new();
+            for i in 0..8 {
+                let does = if i % 2 == 0 {
+                    ids.insert()
+                } else {
+                    Does::Select
+                };
+                messages.extend(cycle(vec![does]).messages);
+            }
+            vec![step(messages)]
+        },
+    },
+    // Row 13 + Row 22: prepare a named statement, then pipeline four
+    // Bind/Execute/Sync cycles referencing it in one write.
+    Script {
+        name: "pipe-named-sync",
+        steps: |ids| {
+            let parse = Message::Parse {
+                name: "s1",
+                does: Does::Insert(Vec::new()),
+            };
+            let mut piped = Vec::new();
+            for _ in 0..4 {
+                piped.extend(execute_s1(ids).messages);
+            }
+            vec![
+                step(vec![parse, Message::Sync]),
+                step(piped),
+                step(vec![Message::CloseStatement("s1"), Message::Sync]),
+            ]
         },
     },
     // The first insert is answered before its cycle ends, so before it is

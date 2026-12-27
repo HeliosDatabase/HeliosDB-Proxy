@@ -481,12 +481,17 @@ impl ProxyServer {
         {
             return true;
         }
-        // Same one-pass-lowercase trick as `is_cacheable_read_sql`: rather
-        // than 4 separate case-insensitive windowed scans over `core`,
-        // lowercase it once and use plain `str::contains`.
+        // All four dirty-state helpers (`set_config`, `pg_advisory*`,
+        // `nextval`, `setval`) are function calls requiring `(`. Skipping
+        // statements without `(` avoids scanning every plain SELECT/DML and
+        // avoids allocating a lowercased copy on the hot path.
+        if memchr::memchr(b'(', core.as_bytes()).is_none() {
+            return false;
+        }
         const DIRTY_TOKENS: [&str; 4] = ["set_config", "advisory", "nextval", "setval"];
-        let lower = core.to_ascii_lowercase();
-        DIRTY_TOKENS.iter().any(|tok| lower.contains(tok))
+        DIRTY_TOKENS
+            .iter()
+            .any(|tok| crate::protocol::contains_ci(core, tok))
     }
 
     /// Case-insensitive whole-word (ASCII identifier-boundary) search — a match

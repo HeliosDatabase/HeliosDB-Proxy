@@ -114,6 +114,30 @@ pub(super) enum ExtendedLookup {
     Miss(Box<ExtendedFill>),
 }
 
+/// Result of the pre-connection backend-less cache probe for a named prepared
+/// batch (`Row 17`).
+#[cfg(feature = "query-cache")]
+pub(super) enum BackendlessLookup {
+    /// Not eligible or no fresh verified scope: proceed to backend normally.
+    Skip,
+    /// Answered directly to the client with 0 backend round trips (bytes written).
+    Hit(u64),
+    /// Verified scope was fresh and both caches missed; carry the miss state
+    /// forward so `QueryCache::get_extended` is not called a second time.
+    Miss(Box<PreExtendedLookup>),
+}
+
+/// Cache miss state produced by [`ProxyServer::extended_cache_backendless_lookup`]
+/// and handed into [`ProxyServer::extended_cache_finish_pre`] once the backend
+/// connection is ready.
+#[cfg(feature = "query-cache")]
+pub(super) struct PreExtendedLookup {
+    scope: [u8; 32],
+    query: Option<(crate::cache::CacheContext, crate::cache::QueryPrep)>,
+    #[cfg(feature = "edge-proxy")]
+    edge: Option<EdgeFill>,
+}
+
 /// The client and the backend connection its batch was routed to (`node`),
 /// idle at a cycle boundary.
 pub(super) struct CacheConn<'a> {
@@ -279,6 +303,7 @@ impl ProxyServer {
     /// Refuses batches carrying an unnamed `Parse` signature (`unnamed_sig.is_some()`),
     /// since serving those without aligning the backend's unnamed statement slot
     /// would cause signature drift on a subsequent `Bind`.
+    #[cfg(any(feature = "query-cache", test))]
     pub(super) async fn write_backendless_hit<W: tokio::io::AsyncWrite + Unpin>(
         writer: &mut W,
         plan: &CacheableBatch<'_>,
@@ -296,7 +321,7 @@ impl ProxyServer {
 
     /// Answer `plan`'s named-statement batch from cache without touching a backend
     /// connection, updating session frame tallies and transaction status.
-    #[allow(dead_code)]
+    #[cfg(feature = "query-cache")]
     pub(super) async fn extended_hit_backendless(
         client: &mut ClientStream,
         session: &Arc<ClientSession>,
@@ -311,6 +336,158 @@ impl ProxyServer {
         Self::note_ready_for_query(session, b'I', false);
         Self::journal_observe_status(session, state).await;
         Ok(Some(sent))
+    }
+
+    /// Attempt to answer a named prepared batch from cache **before** checking
+    /// out or touching any backend connection (`Row 17`), gated by
+    /// [`crate::cache::LeaseCacheState::can_serve_backendless`].
+    #[cfg(feature = "query-cache")]
+    pub(super) async fn extended_cache_backendless_lookup(
+        client: &mut ClientStream,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+        node: &str,
+        batch: &[u8],
+        registry: &HashMap<String, bytes::Bytes>,
+    ) -> Result<BackendlessLookup> {
+        if !Self::extended_cache_open(session, state, config) {
+            return Ok(BackendlessLookup::Skip);
+        }
+        let Some(plan) = CacheableBatch::of(batch, None, registry)
+            .filter(|plan| Self::extended_cache_candidate(plan, session, state, config))
+        else {
+            return Ok(BackendlessLookup::Skip);
+        };
+        let (immutable, proof_ttl) = {
+            let live = state.live_config.load();
+            (
+                live.cache.backend_context_immutable,
+                Duration::from_millis(live.cache.proof_ttl_ms),
+            )
+        };
+        if !immutable && proof_ttl.is_zero() {
+            return Ok(BackendlessLookup::Skip);
+        }
+        let role = session.role_scope().await;
+        let Some(scope) =
+            session.can_serve_backendless(&role, node, proof_ttl, std::time::Instant::now())
+        else {
+            return Ok(BackendlessLookup::Skip);
+        };
+        let namespace = plan.namespace(&scope);
+
+        #[cfg(feature = "edge-proxy")]
+        let edge = match Self::extended_edge_lookup(session, state, config, &plan, &namespace).await
+        {
+            Ok(fill) => fill,
+            Err(data) => {
+                if let Some(sent) =
+                    Self::extended_hit_backendless(client, session, state, &plan, &data).await?
+                {
+                    return Ok(BackendlessLookup::Hit(sent));
+                }
+                return Ok(BackendlessLookup::Skip);
+            }
+        };
+
+        let mut query = None;
+        if let Some(cache) = state
+            .query_cache
+            .as_ref()
+            .filter(|_| !session.cache_ineligible.load(Ordering::Relaxed))
+        {
+            if let Some(mut context) = Self::cacheable_read_ctx(session, true).await {
+                Self::cache_use_namespace(session, cache, scope);
+                let l1_buf;
+                let l1_key = if cache.l1_enabled() {
+                    l1_buf = plan.l1_key_bytes(&namespace);
+                    Some(std::str::from_utf8(&l1_buf).expect("ASCII hex L1 key"))
+                } else {
+                    context.connection_id = None;
+                    None
+                };
+                let repeats = plan.repeats();
+                let (mut lookup, mut prep) = cache
+                    .get_extended(plan.sql, l1_key, &context, &namespace, repeats)
+                    .await;
+                if let Some(wait) = prep.take_flight_wait() {
+                    (lookup, prep) = cache
+                        .follow_flight(
+                            wait,
+                            (plan.sql, None, l1_key),
+                            &context,
+                            &namespace,
+                            repeats,
+                        )
+                        .await;
+                }
+                match lookup {
+                    crate::cache::CacheLookup::Hit { result, level } => {
+                        tracing::debug!(
+                            target: "helios::cache",
+                            level = %level,
+                            "cache hit (extended protocol, backend-less)"
+                        );
+                        if let Some(sent) = Self::extended_hit_backendless(
+                            client,
+                            session,
+                            state,
+                            &plan,
+                            &result.data,
+                        )
+                        .await?
+                        {
+                            return Ok(BackendlessLookup::Hit(sent));
+                        }
+                        return Ok(BackendlessLookup::Skip);
+                    }
+                    crate::cache::CacheLookup::Miss => {
+                        query = prep.storable().then_some((context, prep));
+                    }
+                }
+            }
+        }
+
+        Ok(BackendlessLookup::Miss(Box::new(PreExtendedLookup {
+            scope,
+            query,
+            #[cfg(feature = "edge-proxy")]
+            edge,
+        })))
+    }
+
+    /// Finish a backend-less cache miss once the backend connection is open
+    /// (runs `cache_deps` preflight without repeating the cache lookup).
+    #[cfg(feature = "query-cache")]
+    pub(super) async fn extended_cache_finish_pre(
+        io: &mut CacheConn<'_>,
+        plan: &CacheableBatch<'_>,
+        pre: Box<PreExtendedLookup>,
+    ) -> Result<ExtendedLookup> {
+        if plan.unnamed_sig.is_none() && io.backend.unnamed_untracked {
+            return Ok(ExtendedLookup::Bypass);
+        }
+        let keep = match plan.unnamed_sig {
+            Some(_) => None,
+            None => io.backend.unnamed_sig.clone(),
+        };
+        let PreExtendedLookup {
+            scope,
+            query,
+            #[cfg(feature = "edge-proxy")]
+            edge,
+        } = *pre;
+        Self::extended_cache_finish_miss(
+            io,
+            plan,
+            scope,
+            keep.as_ref(),
+            query,
+            #[cfg(feature = "edge-proxy")]
+            edge,
+        )
+        .await
     }
 
     /// Answer `plan`'s batch with cached response `data`, keeping unnamed
@@ -391,13 +568,16 @@ impl ProxyServer {
         let namespace = plan.namespace(&scope);
 
         #[cfg(feature = "edge-proxy")]
-        let mut edge = match Self::extended_edge_lookup(io, plan, &namespace).await {
-            Ok(fill) => fill,
-            Err(data) => {
-                let sent = Self::extended_hit(io, plan, registered, &data).await?;
-                return Ok(ExtendedLookup::Hit(sent));
-            }
-        };
+        let edge =
+            match Self::extended_edge_lookup(io.session, io.state, io.config, plan, &namespace)
+                .await
+            {
+                Ok(fill) => fill,
+                Err(data) => {
+                    let sent = Self::extended_hit(io, plan, registered, &data).await?;
+                    return Ok(ExtendedLookup::Hit(sent));
+                }
+            };
 
         #[cfg(feature = "query-cache")]
         let mut query = None;
@@ -452,6 +632,30 @@ impl ProxyServer {
             }
         }
 
+        Self::extended_cache_finish_miss(
+            io,
+            plan,
+            scope,
+            keep.as_ref(),
+            #[cfg(feature = "query-cache")]
+            query,
+            #[cfg(feature = "edge-proxy")]
+            edge,
+        )
+        .await
+    }
+
+    async fn extended_cache_finish_miss(
+        io: &mut CacheConn<'_>,
+        plan: &CacheableBatch<'_>,
+        scope: [u8; 32],
+        keep: Option<&bytes::Bytes>,
+        #[cfg(feature = "query-cache")] mut query: Option<(
+            crate::cache::CacheContext,
+            crate::cache::QueryPrep,
+        )>,
+        #[cfg(feature = "edge-proxy")] mut edge: Option<EdgeFill>,
+    ) -> Result<ExtendedLookup> {
         // Pre-flight check for `dependency_resolution_unsupported = "refuse"` even if
         // neither cache tier is storing (or before applying dependencies to prep/edge).
         let mut deps = Self::cache_deps_lookup(io.state, plan.sql, &scope);
@@ -460,7 +664,7 @@ impl ProxyServer {
                 io.client, io.backend, io.session, io.state, io.config, io.node, &mut deps,
             )
             .await?;
-            if let Some(sig) = keep.as_ref() {
+            if let Some(sig) = keep {
                 if io.backend.unnamed_sig.is_none() {
                     Self::establish_unnamed(io, sig).await?;
                 }
@@ -523,16 +727,18 @@ impl ProxyServer {
     /// `Ok(Some(fill))` is a storable miss, `Ok(None)` skips edge caching.
     #[cfg(feature = "edge-proxy")]
     async fn extended_edge_lookup(
-        io: &mut CacheConn<'_>,
+        session: &ClientSession,
+        state: &ServerState,
+        config: &ProxyConfig,
         plan: &CacheableBatch<'_>,
         namespace: &[u8; 32],
     ) -> std::result::Result<Option<EdgeFill>, bytes::Bytes> {
-        if !io.config.edge.enabled || io.session.edge_ineligible.load(Ordering::Relaxed) {
+        if !config.edge.enabled || session.edge_ineligible.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let verbatim = io.state.heliosdb_backend.load(Ordering::Acquire);
+        let verbatim = state.heliosdb_backend.load(Ordering::Acquire);
         let (database, user, mut session_vars) = {
-            let vars = io.session.variables.read().await;
+            let vars = session.variables.read().await;
             let database = vars
                 .get("database")
                 .cloned()
@@ -566,21 +772,20 @@ impl ProxyServer {
             database,
             user,
         };
-        if let Some(entry) = io.state.edge_cache.get(&key) {
+        if let Some(entry) = state.edge_cache.get(&key) {
             tracing::debug!(target: "helios::edge", "edge cache hit (extended protocol)");
             return Err(entry.response_bytes.clone());
         }
-        let (read_version, inval_epoch) = if io.config.edge.role == crate::edge::EdgeRole::Edge {
+        let (read_version, inval_epoch) = if config.edge.role == crate::edge::EdgeRole::Edge {
             (
-                io.state.edge_cache.observed_home_version(),
-                io.state.edge_cache.invalidation_epoch(),
+                state.edge_cache.observed_home_version(),
+                state.edge_cache.invalidation_epoch(),
             )
         } else {
-            (io.state.edge_cache.next_version(), 0)
+            (state.edge_cache.next_version(), 0)
         };
-        let default_ttl = io.config.edge.default_ttl();
-        let ttl = io
-            .state
+        let default_ttl = config.edge.default_ttl();
+        let ttl = state
             .edge_table_ttls
             .as_ref()
             .and_then(|t| t.min_in(plan.sql))
@@ -971,5 +1176,314 @@ mod tests {
             "unnamed batch must not bypass backend slot sync"
         );
         assert!(sink2.is_empty());
+    }
+
+    #[cfg(feature = "query-cache")]
+    #[tokio::test]
+    async fn lease_cache_eligibility_taints_per_lease_and_recovers_on_reset_or_tx_end() {
+        let session = ClientSession::new_for_test();
+        assert!(!session.cache_ineligible.load(Ordering::Relaxed));
+        assert!(session.lease_cache.lock().state.is_eligible());
+
+        // Plain read keeps eligibility clean.
+        session.note_lease_statement_before("SELECT v FROM kv WHERE id = 1");
+        assert!(!session.cache_ineligible.load(Ordering::Relaxed));
+
+        // SET taints the lease and syncs cache_ineligible.
+        session.note_lease_statement_before("SET search_path = private");
+        assert!(session.cache_ineligible.load(Ordering::Relaxed));
+        assert_eq!(
+            session.lease_cache.lock().state.ineligibility_reason(),
+            Some(crate::cache::IneligibilityReason::SessionStateMutation)
+        );
+
+        // Failed RESET ALL must NOT clear the taint.
+        session.note_lease_statement_before("RESET ALL");
+        session.finish_lease_pending_clear(false);
+        assert!(session.cache_ineligible.load(Ordering::Relaxed));
+
+        // Successful RESET ALL restores eligibility cleanly.
+        session.note_lease_statement_before("RESET ALL");
+        session.finish_lease_pending_clear(true);
+        assert!(!session.cache_ineligible.load(Ordering::Relaxed));
+        assert!(session.lease_cache.lock().state.is_eligible());
+
+        // BEGIN + SET LOCAL + COMMIT leaves the session eligible again.
+        session.note_lease_statement_before("BEGIN");
+        session.in_transaction.store(true, Ordering::Relaxed);
+        session.note_lease_statement_before("SET LOCAL work_mem = '8MB'");
+        assert!(!session.lease_cache.lock().state.is_eligible());
+        assert_eq!(
+            session.lease_cache.lock().state.ineligibility_reason(),
+            Some(crate::cache::IneligibilityReason::InTransaction)
+        );
+        session.note_lease_statement_before("COMMIT");
+        session.in_transaction.store(false, Ordering::Relaxed);
+        session.finish_lease_pending_clear(true);
+        assert!(!session.cache_ineligible.load(Ordering::Relaxed));
+        assert!(session.lease_cache.lock().state.is_eligible());
+
+        // Write taints the active lease; pool reset restores eligibility.
+        session.note_lease_statement_before("UPDATE kv SET v = 2 WHERE id = 1");
+        assert!(session.cache_ineligible.load(Ordering::Relaxed));
+        session.on_lease_pool_reset();
+        assert!(!session.cache_ineligible.load(Ordering::Relaxed));
+        assert!(session.lease_cache.lock().state.is_eligible());
+    }
+
+    #[cfg(feature = "query-cache")]
+    #[tokio::test]
+    async fn prepared_cache_hit_serves_backendless_with_zero_backend_round_trips() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn socket_pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (a, b) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            (a.unwrap(), b.unwrap().0)
+        }
+
+        async fn read_reply_until_rfq(peer: &mut TcpStream) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                let n = peer.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF waiting for ReadyForQuery");
+                out.extend_from_slice(&chunk[..n]);
+                let mut pos = 0;
+                while pos + 5 <= out.len() {
+                    let tag = out[pos];
+                    let len = u32::from_be_bytes([
+                        out[pos + 1],
+                        out[pos + 2],
+                        out[pos + 3],
+                        out[pos + 4],
+                    ]) as usize;
+                    if pos + 1 + len > out.len() {
+                        break;
+                    }
+                    if tag == b'Z' {
+                        return out;
+                    }
+                    pos += 1 + len;
+                }
+            }
+        }
+
+        fn show_all_reply() -> Vec<u8> {
+            let mut cols = 3u16.to_be_bytes().to_vec();
+            for name in ["name", "setting", "description"] {
+                cols.extend_from_slice(name.as_bytes());
+                cols.push(0);
+                cols.extend_from_slice(&0u32.to_be_bytes());
+                cols.extend_from_slice(&0u16.to_be_bytes());
+                cols.extend_from_slice(&25u32.to_be_bytes());
+                cols.extend_from_slice(&(-1i16).to_be_bytes());
+                cols.extend_from_slice(&(-1i32).to_be_bytes());
+                cols.extend_from_slice(&0u16.to_be_bytes());
+            }
+            let mut out = wire(b'T', &cols);
+            for (name, val) in [
+                ("client_encoding", "UTF8"),
+                ("DateStyle", "ISO, MDY"),
+                ("row_security", "on"),
+                ("search_path", "public"),
+                ("server_version", "18.4"),
+                ("standard_conforming_strings", "on"),
+                ("TimeZone", "UTC"),
+            ] {
+                let mut row = 3u16.to_be_bytes().to_vec();
+                for part in [name, val, ""] {
+                    row.extend_from_slice(&(part.len() as i32).to_be_bytes());
+                    row.extend_from_slice(part.as_bytes());
+                }
+                out.extend(wire(b'D', &row));
+            }
+            out.extend(wire(b'C', b"SHOW\0"));
+            out.extend(wire(b'Z', b"I"));
+            out
+        }
+
+        let expected_reply = [
+            wire(b'2', &[]),
+            wire(b'D', b"\0\x01\0\0\0\x0242"),
+            wire(b'C', b"SELECT 1\0"),
+            wire(b'Z', b"I"),
+        ]
+        .concat();
+
+        let (client_sock, mut client_peer) = socket_pair().await;
+        let (backend_sock, mut backend_peer) = socket_pair().await;
+        let node = backend_sock.peer_addr().unwrap().to_string();
+
+        let mut config = ProxyConfig::default();
+        config.nodes.clear();
+        config.add_node(&node, "primary").unwrap();
+        config.cache.enabled = true;
+        config.cache.extended_protocol = crate::config::ExtendedProtocolCache::On;
+        config.cache.trust_backend_read_effects = true;
+        config.cache.proof_ttl_ms = 60_000;
+        config.cache.dependency_resolution = Some(crate::config::DependencyResolution::Off);
+        let server = ProxyServer::new(config.clone()).unwrap();
+
+        let session = ClientSession::new_for_test();
+        {
+            let mut vars = session.variables.write().await;
+            vars.insert("user".into(), "alice".into());
+            vars.insert("database".into(), "appdb".into());
+        }
+        let mut conns = ConnMap::default();
+        let mut backend_conn = BackendConn::new(backend_sock);
+        backend_conn.prepared.insert("s1".to_string());
+        conns.insert(node.clone(), backend_conn);
+        let mut client = ClientStream::Plain(client_sock);
+
+        let backend_round_trips = Arc::new(AtomicUsize::new(0));
+        let rt_counter = Arc::clone(&backend_round_trips);
+        let reply_for_backend = expected_reply.clone();
+        let backend_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            // Expect exactly 2 backend reads during the cold miss:
+            // (1) SHOW ALL scope proof, (2) Bind+Execute+Sync.
+            // The subsequent warm hit MUST NOT touch the backend at all.
+            for expect_tag in [b'Q', b'B'] {
+                let n = backend_peer.read(&mut buf).await.unwrap();
+                assert!(n > 0 && buf[0] == expect_tag);
+                rt_counter.fetch_add(1, Ordering::SeqCst);
+                if expect_tag == b'Q' {
+                    backend_peer.write_all(&show_all_reply()).await.unwrap();
+                } else {
+                    backend_peer.write_all(&reply_for_backend).await.unwrap();
+                }
+            }
+            // Keep the socket alive and assert zero further bytes arrive.
+            let extra =
+                tokio::time::timeout(Duration::from_millis(80), backend_peer.read(&mut buf)).await;
+            if let Ok(Ok(n)) = extra {
+                assert_eq!(n, 0, "warm prepared hit must send 0 bytes to backend");
+            }
+        });
+
+        let registry = registry();
+        let batch =
+            bytes::Bytes::from([bind("", "s1", 0, b"7", 0), execute("", 0), sync()].concat());
+        let reprepare = vec!["s1".to_string()];
+
+        // 1. Cold miss: proves scope on backend, executes, populates cache + lease verified scope.
+        let mut fault = None;
+        let (used1, _) = ProxyServer::forward_extended_batch(
+            ForwardCtx {
+                client: &mut client,
+                conns: &mut conns,
+                current_node: Some(&node),
+                reads: &ReadRouting::OFF,
+                session: &session,
+                state: &server.state,
+                config: &config,
+                fault: &mut fault,
+                continues_cycle: None,
+            },
+            ExtBatch {
+                batch: &batch,
+                route_sql: Some(SQL),
+                wait_ready: true,
+                defines: &[],
+                unnamed: None,
+                reparked: None,
+                stmt_facts: None,
+                unnamed_facts: None,
+                prior_unnamed: None,
+            },
+            &reprepare,
+            &registry,
+            0,
+            &RouteOverride::None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(used1.as_deref(), Some(node.as_str()));
+        assert_eq!(read_reply_until_rfq(&mut client_peer).await, expected_reply);
+        assert_eq!(backend_round_trips.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            server
+                .state
+                .metrics
+                .cache_scope_proofs
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // 2. Warm hit: drop the backend socket from `conns` completely to prove
+        //    0 backend round trips and 0 connection checkouts!
+        conns.remove(&node);
+        let mut fault = None;
+        let (used2, sent2) = ProxyServer::forward_extended_batch(
+            ForwardCtx {
+                client: &mut client,
+                conns: &mut conns,
+                current_node: Some(&node),
+                reads: &ReadRouting::OFF,
+                session: &session,
+                state: &server.state,
+                config: &config,
+                fault: &mut fault,
+                continues_cycle: None,
+            },
+            ExtBatch {
+                batch: &batch,
+                route_sql: Some(SQL),
+                wait_ready: true,
+                defines: &[],
+                unnamed: None,
+                reparked: None,
+                stmt_facts: None,
+                unnamed_facts: None,
+                prior_unnamed: None,
+            },
+            &reprepare,
+            &registry,
+            0,
+            &RouteOverride::None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(used2, None, "backend-less hit must not touch any backend");
+        assert_eq!(sent2, expected_reply.len() as u64);
+        assert_eq!(read_reply_until_rfq(&mut client_peer).await, expected_reply);
+        assert_eq!(
+            backend_round_trips.load(Ordering::SeqCst),
+            2,
+            "zero additional backend round trips on prepared cache hit"
+        );
+        assert!(
+            conns.is_empty(),
+            "no backend connection opened for eligible backend-less hit"
+        );
+        assert_eq!(
+            server
+                .state
+                .metrics
+                .cache_scope_proofs
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // 3. Role isolation: changing effective user prevents backend-less hit.
+        {
+            let mut vars = session.variables.write().await;
+            vars.insert("user".into(), "bob".into());
+        }
+        let bob_role = session.role_scope().await;
+        assert!(session
+            .can_serve_backendless(
+                &bob_role,
+                &node,
+                Duration::from_secs(60),
+                std::time::Instant::now()
+            )
+            .is_none());
+
+        backend_task.await.unwrap();
     }
 }

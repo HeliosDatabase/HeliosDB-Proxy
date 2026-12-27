@@ -152,6 +152,7 @@ pub mod server;
 pub mod shard_cli;
 pub mod sharding;
 pub mod switchover_buffer;
+pub mod tenant_controls;
 pub mod tenant_slots;
 #[cfg(test)]
 pub(crate) mod test_tmp;
@@ -167,6 +168,7 @@ pub mod cursor_restore;
 pub mod failover_replay;
 pub mod journal_capture;
 pub mod journal_store;
+pub mod release_manifest;
 pub mod replay;
 pub mod session_migrate;
 pub mod transaction_journal;

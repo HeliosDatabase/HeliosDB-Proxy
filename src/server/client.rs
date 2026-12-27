@@ -52,7 +52,7 @@ pub(super) struct GateCtx<'a, 'g> {
 /// the permit returns after the connections close.
 pub(super) struct SessionHeld<'a> {
     pub(super) conns: ConnMap,
-    pub(super) tr: TrSession,
+    pub(super) tr: Box<TrSession>,
     pub(super) cycle_node: Option<String>,
     pub(super) hold: Option<QueryHold<'a>>,
 }
@@ -1268,6 +1268,10 @@ impl ProxyServer {
                 continue;
             }
             Self::release_to_pool_if_idle(conns, Some(node.as_str()), session, state, config).await;
+            #[cfg(feature = "query-cache")]
+            if !conns.contains_key(&node) {
+                session.on_lease_pool_reset_if_tainted();
+            }
         }
     }
 
@@ -1282,19 +1286,34 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         config: &ProxyConfig,
     ) {
+        if state.sharding.is_none() {
+            Self::release_to_pool_if_idle(conns, node, session, state, config).await;
+            #[cfg(feature = "query-cache")]
+            if node.is_none_or(|n| !conns.contains_key(n)) {
+                session.on_lease_pool_reset_if_tainted();
+            }
+            return;
+        }
         // The transaction these shards took part in ended without the proxy
         // ending it on each: closed, a connection takes its part with it.
-        let open = std::mem::take(&mut *session.sharded_tx_participants.lock());
-        if open.len() > 1 && !session.in_transaction.load(Ordering::Relaxed) {
-            for (part, _) in &open {
-                conns.remove(part);
+        let closed = {
+            let mut tx = session.sharded_tx();
+            if tx.participants.len() > 1 && !session.in_transaction.load(Ordering::Relaxed) {
+                std::mem::take(&mut tx.participants)
+            } else {
+                Vec::new()
             }
-        } else {
-            *session.sharded_tx_participants.lock() = open;
+        };
+        for (part, _) in &closed {
+            conns.remove(part);
         }
         let only_that = conns.len() < 2 && node.is_none_or(|node| conns.contains_key(node));
-        if state.sharding.is_none() || state.backend_pool.is_none() || only_that {
+        if state.backend_pool.is_none() || only_that {
             Self::release_to_pool_if_idle(conns, node, session, state, config).await;
+            #[cfg(feature = "query-cache")]
+            if node.is_none_or(|n| !conns.contains_key(n)) {
+                session.on_lease_pool_reset_if_tainted();
+            }
             return;
         }
         // Side by side: each reset is a round trip to another server.
@@ -1308,7 +1327,10 @@ impl ProxyServer {
                 one.remove(&node).map(|kept| (node, kept))
             })
         });
-        let kept = crate::sharding::write_coord::join_all_futures(releases.collect()).await;
+        let kept = Box::pin(crate::sharding::write_coord::join_all_futures(
+            releases.collect(),
+        ))
+        .await;
         for (node, conn) in kept.into_iter().flatten() {
             conns.insert(node, conn);
         }
@@ -1410,7 +1432,11 @@ impl ProxyServer {
         let Some(bc) = conns.get_mut(node) else {
             return Ok(false);
         };
-        bc.response_buf.reserve(16 * 1024);
+        if bc.response_buf.is_empty() && bc.response_buf.capacity() < 2048 {
+            bc.response_buf.reserve(2048);
+        } else if !bc.response_buf.is_empty() {
+            bc.response_buf.reserve(4096);
+        }
         let gone = match bc.stream.try_read_buf(&mut bc.response_buf) {
             Ok(0) => true,
             Ok(_) => {
@@ -1476,7 +1502,9 @@ impl ProxyServer {
             tokio::pin!(cancelled);
             let mut reading = true;
             loop {
-                buffer.reserve(16384);
+                if buffer.capacity().saturating_sub(buffer.len()) < 2048 {
+                    buffer.reserve(4096);
+                }
                 tokio::select! {
                     biased;
                     // First: a cancel that arrived before the wait (while the
@@ -1750,6 +1778,10 @@ impl ProxyServer {
             plugin_context: std::sync::OnceLock::new(),
             #[cfg(feature = "query-cache")]
             cache_ineligible: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "query-cache")]
+            lease_cache: Default::default(),
+            #[cfg(feature = "query-cache")]
+            lease_pending_clear: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
             parameter_changes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
@@ -1802,9 +1834,7 @@ impl ProxyServer {
             shard_override: parking_lot::Mutex::new(None),
             tenant_override: parking_lot::Mutex::new(None),
             pending_sharded_copy: parking_lot::Mutex::new(None),
-            sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
-            sharded_tx_ref_guc: parking_lot::Mutex::new(std::collections::HashSet::new()),
-            sharded_tx_begin: Default::default(),
+            sharded_tx: Default::default(),
             flush_settled: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
             response_error_code: std::sync::atomic::AtomicU64::new(0),
@@ -1848,7 +1878,7 @@ impl ProxyServer {
         let handshake_deadline = tokio::time::Instant::now() + state.limits.startup_timeout;
         let negotiated = match tokio::time::timeout_at(
             handshake_deadline,
-            Self::negotiate_client_tls(stream, &state),
+            Box::pin(Self::negotiate_client_tls(stream, &state)),
         )
         .await
         {
@@ -1869,8 +1899,8 @@ impl ProxyServer {
                 // it is read here (inside the same pre-auth deadline) rather
                 // than inside `handle_startup`. `buffer` carries any bytes read
                 // past it into the query loop.
-                let mut buffer = BytesMut::with_capacity(8192);
-                let first = match pre {
+                let mut buffer = BytesMut::with_capacity(2048);
+                let mut first = match pre {
                     Some(msg) => Ok(Some(msg)),
                     None => match tokio::time::timeout_at(
                         handshake_deadline,
@@ -1887,7 +1917,11 @@ impl ProxyServer {
                         }
                     },
                 };
-                match first {
+                if let Ok(Some(msg)) = first.as_mut() {
+                    Self::lift_startup_packet(msg, &config);
+                }
+                let mut admitted_msg: Option<StartupPacket> = None;
+                let admit_res: Result<()> = match first {
                     // Client closed before sending a complete startup message.
                     Ok(None) => Ok(()),
                     // Accepted just before the drain closed the listener: end
@@ -1912,18 +1946,11 @@ impl ProxyServer {
                         Ok(())
                     }
                     Ok(Some(msg)) if state.is_proxy_auth_boundary() => {
-                        match Self::admit_client_slot_packet(&state, &msg).await {
+                        match Box::pin(Self::admit_client_slot_packet(&state, &msg)).await {
                             Ok(slot) => {
                                 _session_guard._client_slot = slot;
-                                Self::client_loop(
-                                    &mut client_stream,
-                                    Some(msg),
-                                    buffer,
-                                    &session,
-                                    &state,
-                                    &config,
-                                )
-                                .await
+                                admitted_msg = Some(msg);
+                                Ok(())
                             }
                             Err(()) => {
                                 tracing::warn!(
@@ -1939,74 +1966,88 @@ impl ProxyServer {
                             }
                         }
                     }
-                    Ok(Some(msg)) => match Self::admit_tenant_slot_packet(&state, &msg).await {
-                        Err(refusal) => {
-                            tracing::warn!(
-                                client = %addr,
-                                tenant = %refusal.tenant,
-                                limit = refusal.limit,
-                                "tenant client cap reached; refusing connection"
-                            );
-                            Self::refuse_with(
-                                &mut client_stream,
-                                &Self::create_fatal_response("53300", &refusal.to_string()),
-                                state.limits.client_write_timeout,
-                            )
-                            .await;
-                            Ok(())
-                        }
-                        Ok(tenant_slot) => match Self::admit_client_slot_packet(&state, &msg).await
-                        {
-                            Ok(slot) => {
-                                _session_guard._tenant_slot = tenant_slot;
-                                _session_guard._client_slot = slot;
-                                Self::attach_tenant_budget_packet(&state, &session, &msg);
-                                // W07: the session's tenant, for its life, and
-                                // the startup connection's slot under the
-                                // tenant's `pool_max_connections`.
-                                match Self::pin_tenant_packet(&state, &session, &msg).await {
-                                    Err(refusal) => {
-                                        tracing::warn!(
-                                            client = %addr,
-                                            reason = %refusal,
-                                            "tenant pool_max_connections reached; refusing connection"
-                                        );
-                                        Self::refuse_with(
-                                            &mut client_stream,
-                                            &Self::create_fatal_response("53300", &refusal),
-                                            state.limits.client_write_timeout,
-                                        )
-                                        .await;
-                                        Ok(())
-                                    }
-                                    Ok(()) => {
-                                        Self::client_loop(
-                                            &mut client_stream,
-                                            Some(msg),
-                                            buffer,
-                                            &session,
-                                            &state,
-                                            &config,
-                                        )
-                                        .await
-                                    }
-                                }
-                            }
-                            Err(()) => {
+                    Ok(Some(msg)) => {
+                        match Box::pin(Self::admit_tenant_slot_packet(&state, &msg)).await {
+                            Err(refusal) => {
                                 tracing::warn!(
                                     client = %addr,
-                                    "client connection cap reached; refusing connection"
+                                    tenant = %refusal.tenant,
+                                    limit = refusal.limit,
+                                    "tenant client cap reached; refusing connection"
                                 );
-                                Self::refuse_over_capacity(
+                                Self::refuse_with(
                                     &mut client_stream,
+                                    &Self::create_fatal_response("53300", &refusal.to_string()),
                                     state.limits.client_write_timeout,
                                 )
                                 .await;
                                 Ok(())
                             }
-                        },
-                    },
+                            Ok(tenant_slot) => {
+                                match Box::pin(Self::admit_client_slot_packet(&state, &msg)).await {
+                                    Ok(slot) => {
+                                        _session_guard._tenant_slot = tenant_slot;
+                                        _session_guard._client_slot = slot;
+                                        Self::attach_tenant_budget_packet(&state, &session, &msg);
+                                        // W07: the session's tenant, for its life, and
+                                        // the startup connection's slot under the
+                                        // tenant's `pool_max_connections`.
+                                        match Box::pin(Self::pin_tenant_packet(
+                                            &state, &session, &msg,
+                                        ))
+                                        .await
+                                        {
+                                            Err(refusal) => {
+                                                tracing::warn!(
+                                                    client = %addr,
+                                                    reason = %refusal,
+                                                    "tenant pool_max_connections reached; refusing connection"
+                                                );
+                                                Self::refuse_with(
+                                                    &mut client_stream,
+                                                    &Self::create_fatal_response("53300", &refusal),
+                                                    state.limits.client_write_timeout,
+                                                )
+                                                .await;
+                                                Ok(())
+                                            }
+                                            Ok(()) => {
+                                                admitted_msg = Some(msg);
+                                                Ok(())
+                                            }
+                                        }
+                                    }
+                                    Err(()) => {
+                                        tracing::warn!(
+                                            client = %addr,
+                                            "client connection cap reached; refusing connection"
+                                        );
+                                        Self::refuse_over_capacity(
+                                            &mut client_stream,
+                                            state.limits.client_write_timeout,
+                                        )
+                                        .await;
+                                        Ok(())
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Err(e) => Err(e),
+                };
+                match (admit_res, admitted_msg) {
+                    (Ok(()), Some(msg)) => {
+                        Self::client_loop(
+                            &mut client_stream,
+                            Some(msg),
+                            buffer,
+                            &session,
+                            &state,
+                            &config,
+                        )
+                        .await
+                    }
+                    (r, _) => r,
                 }
             }
             Err(e) => Err(e),
@@ -2420,7 +2461,22 @@ impl ProxyServer {
                     .metrics
                     .bytes_sent
                     .fetch_add(sent as u64, Ordering::Relaxed);
-                bc.response_buf.reserve(16 * 1024);
+                // Row 21: keep idle backend watch buffers compact (`<= 2 KiB`)
+                // instead of pinning 16 KiB on every sleeping session.
+                if bc.response_buf.is_empty() {
+                    if bc.response_buf.capacity() > 4096 {
+                        bc.response_buf = BytesMut::with_capacity(2048);
+                    } else if bc.response_buf.capacity() < 2048 {
+                        bc.response_buf.reserve(2048);
+                    }
+                } else if bc
+                    .response_buf
+                    .capacity()
+                    .saturating_sub(bc.response_buf.len())
+                    < 2048
+                {
+                    bc.response_buf.reserve(4096);
+                }
                 if ended {
                     backend_gone = true;
                 } else if watch_copy
@@ -2518,7 +2574,7 @@ impl ProxyServer {
     ) -> Result<()> {
         let mut held = SessionHeld {
             conns: ConnMap::default(),
-            tr: TrSession::with_tr_config(session.tr_mode, &config.tr),
+            tr: Box::new(TrSession::with_tr_config(session.tr_mode, &config.tr)),
             cycle_node: None,
             hold: session
                 .tenant_budget()
@@ -2597,6 +2653,7 @@ impl ProxyServer {
             cycle_node,
             hold,
         } = held;
+        let tr: &mut TrSession = tr;
         let codec = ProtocolCodec::new();
 
         // Handle startup phase. The session keeps a per-node cache of
@@ -2626,7 +2683,7 @@ impl ProxyServer {
         let mut startup_error_started = false;
         let startup_result = match tokio::time::timeout(
             state.limits.startup_timeout,
-            Self::handle_startup(
+            Box::pin(Self::handle_startup(
                 stream,
                 &mut buffer,
                 pre,
@@ -2634,7 +2691,7 @@ impl ProxyServer {
                 state,
                 config,
                 &mut startup_error_started,
-            ),
+            )),
         )
         .await
         {
@@ -2642,9 +2699,9 @@ impl ProxyServer {
             Err(_) => Err(ProxyError::Connection("startup timeout".to_string())),
         };
         let mut current_node: Option<String> = match startup_result {
-            Ok((Some(stream_conn), node_addr)) => {
+            Ok(super::auth::StartupOutcome::Connected(stream_conn, node_addr)) => {
                 let slot = session.startup_slot.lock().take();
-                let mut bc = BackendConn::with_slot(stream_conn, slot);
+                let mut bc = BackendConn::with_slot(*stream_conn, slot);
                 // The BackendKeyData relayed to the client at startup is
                 // this socket's.
                 bc.backend_key = session.cancel_key.get().cloned();
@@ -2673,9 +2730,27 @@ impl ProxyServer {
                     }
                 }
                 Self::hold_conn(conns, &node_addr, bc, session);
+                // Row 18 Step 1: release the clean startup connection into the
+                // bounded idle pool immediately so idle clients do not pin
+                // dedicated backend sockets before their first statement.
+                #[cfg(feature = "pool-modes")]
+                if config.pool_mode.pooled()
+                    && config.pool_mode.deferred_backend_checkout
+                    && state.backend_pool.is_some()
+                {
+                    Self::release_to_pool_if_idle(conns, Some(&node_addr), session, state, config)
+                        .await;
+                }
                 Some(node_addr)
             }
-            Ok((None, _)) => {
+            #[cfg(feature = "pool-modes")]
+            Ok(super::auth::StartupOutcome::Deferred(node_addr)) => {
+                // Row 18 Step 2: proxy-authenticated login succeeded without
+                // opening any backend socket; `conns` stays empty until the
+                // first statement checks out or dials on demand.
+                Some(node_addr)
+            }
+            Ok(super::auth::StartupOutcome::Done) => {
                 // SSL rejected or cancel request, connection should close
                 return Ok(());
             }
@@ -2964,7 +3039,18 @@ impl ProxyServer {
             // before we return here), so any bytes it produces are out-of-band
             // and are relayed verbatim. A mid-COPY backend is excluded — it is
             // legitimately awaiting CopyData, which the client drives.
-            buffer.reserve(16384);
+            // Row 21: keep idle client read buffers compact (`<= 2 KiB`) so
+            // thousands of idle connections do not each pin a 16 KiB buffer;
+            // grow to 16 KiB automatically while accumulating a large frame.
+            if buffer.is_empty() {
+                if buffer.capacity() > 4096 {
+                    buffer = BytesMut::with_capacity(2048);
+                } else if buffer.capacity() < 2048 {
+                    buffer.reserve(2048);
+                }
+            } else if buffer.capacity().saturating_sub(buffer.len()) < 4096 {
+                buffer.reserve(16384);
+            }
             // `[rate_limit] max_concurrent`: the request this session ran is
             // over once its ReadyForQuery is relayed, so its in-flight slot
             // returns before the next message is read. A Flush-dispatched
@@ -3356,18 +3442,6 @@ impl ProxyServer {
                 // can re-prepare it.
                 let mut hook_refusal: Option<(Vec<u8>, bool)> = None;
                 let hooks_due = !std::mem::take(&mut hooks_passed_once);
-                // The anomaly detector reads every statement the client sends
-                // on the extended protocol, as the client wrote it (before a
-                // hook rewrites or refuses it), like a simple Query's.
-                #[cfg(feature = "anomaly-detection")]
-                if hooks_due && msg.msg_type == MessageType::Parse {
-                    if let Some(sql) = Self::parse_name_and_text(&msg.payload)
-                        .and_then(|(_, text)| std::str::from_utf8(text).ok())
-                        .filter(|sql| !sql.is_empty())
-                    {
-                        Self::record_anomaly_sql(sql, state, session);
-                    }
-                }
                 // Statement pooling: a `Parse` of `BEGIN` / `START TRANSACTION`
                 // refuses its cycle (0A000), as a hook refusal does.
                 let msg = if statement_pooling
@@ -3456,12 +3530,6 @@ impl ProxyServer {
                     {
                         StmtGate::Pass => msg,
                         StmtGate::Rewrite(sql) => Self::parse_with_sql(&msg, &sql),
-                        #[cfg(any(
-                            feature = "wasm-plugins",
-                            feature = "multi-tenancy",
-                            feature = "query-rewriting",
-                            feature = "oads"
-                        ))]
                         StmtGate::Refuse { sqlstate, reason } => {
                             if tr.ext_dispatched
                                 || tr.ext_copy_end.is_some()
@@ -3637,40 +3705,41 @@ impl ProxyServer {
                                     .store(true, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
-                        // A statement whose text is not UTF-8 cannot be read by
-                        // the plugins, rewrite rules or tenant row filter: while
-                        // one of them is active it is refused (22021) rather
-                        // than passed through them unread (`ext_hooks`).
+                        // Only decode UTF-8 before hooks when a pre-hook gate
+                        // (`statement_hooks_active` or `statement_pooling`)
+                        // actually needs it; on the default path, `query_sql`
+                        // below is the sole UTF-8 validation per statement.
                         #[cfg(any(
                             feature = "wasm-plugins",
                             feature = "multi-tenancy",
                             feature = "query-rewriting",
                             feature = "oads"
                         ))]
-                        let unreadable = ext_hooks_on
-                            && fcall.is_none()
-                            && std::str::from_utf8(&msg.payload[..query_end]).is_err()
-                            && Self::statement_hooks_active(state);
+                        let need_hook_utf8 =
+                            ext_hooks_on && fcall.is_none() && Self::statement_hooks_active(state);
                         #[cfg(not(any(
                             feature = "wasm-plugins",
                             feature = "multi-tenancy",
                             feature = "query-rewriting",
                             feature = "oads"
                         )))]
-                        let unreadable = false;
+                        let need_hook_utf8 = false;
+                        let need_stmt_pool_utf8 = statement_pooling && fcall.is_none();
+                        let pre_hook_sql = if need_hook_utf8 || need_stmt_pool_utf8 {
+                            std::str::from_utf8(&msg.payload[..query_end]).ok()
+                        } else {
+                            None
+                        };
+                        // A statement whose text is not UTF-8 cannot be read by
+                        // the plugins, rewrite rules or tenant row filter: while
+                        // one of them is active it is refused (22021) rather
+                        // than passed through them unread (`ext_hooks`).
+                        let unreadable = need_hook_utf8 && pre_hook_sql.is_none();
                         // Statement pooling: a lone `BEGIN` / `START
                         // TRANSACTION` is refused (0A000) and the session
                         // goes on.
-                        let opens_block = statement_pooling
-                            && fcall.is_none()
-                            && std::str::from_utf8(&msg.payload[..query_end])
-                                .is_ok_and(Self::opens_transaction_block);
-
-                        // Anomaly detector — record every Query message before
-                        // the plugin hook so a detection lands in the audit
-                        // trail even if a plugin later blocks.
-                        #[cfg(feature = "anomaly-detection")]
-                        Self::record_anomaly_observation(&msg, state, session);
+                        let opens_block = need_stmt_pool_utf8
+                            && pre_hook_sql.is_some_and(Self::opens_transaction_block);
 
                         // OADS simple-query hook seam (`oads.*` GUCs, SpecTX, TrustTags,
                         // DataLease, ContractSQL, SemCacheWire, BudgetSQL, CausalTrace, SemanticSQL).
@@ -3692,46 +3761,28 @@ impl ProxyServer {
                         #[cfg(not(feature = "oads"))]
                         let oads_answered = false;
 
-                        // Plugin pre-query hook — may rewrite the SQL, block,
-                        // or return a cached response.
-                        let (msg, action, rewritten) = if oads_answered {
-                            (msg, PreQueryAction::Forward, false)
-                        } else {
-                            Self::apply_pre_query_hook(msg, state, session)
-                        };
-                        let query_end = if rewritten {
-                            msg.payload.len() - 1
-                        } else {
-                            query_end
-                        };
-                        // Keep one borrowed view of the post-rewrite SQL for
-                        // the admission, mirror, recovery, and tracking paths
-                        // below. For an unchanged message reuse the terminator
-                        // found during structural validation; rewritten SQL
-                        // has a new payload and needs its own terminator scan.
-                        let query_sql = if fcall.is_some() {
+                        // Keep one borrowed view of the SQL for the local
+                        // refusal, admission, mirror, recovery, and tracking
+                        // paths below.
+                        let mut msg = msg;
+                        let mut query_end = query_end;
+                        let initial_query_sql = if fcall.is_some() {
                             None
-                        } else if rewritten {
-                            crate::protocol::query_text(&msg.payload)
                         } else {
                             std::str::from_utf8(&msg.payload[..query_end]).ok()
                         };
-                        // Without wasm-plugins the hook can only forward.
-                        #[cfg(not(feature = "wasm-plugins"))]
-                        let PreQueryAction::Forward = action;
 
                         // `[pool_mode] prepared_statement_mode` (transaction /
                         // statement pooling): a SQL PREPARE is refused under
                         // "disable", and under "track" when the session's
                         // registry has no room for it (never a query that
                         // continues a cycle: only its backend settles it).
-                        let prepare_refusal = query_sql
+                        let prepare_refusal = initial_query_sql
                             .filter(|_| !continues_cycle)
                             .and_then(|sql| Self::sql_prepare_refusal(sql, session, state, config));
-                        // An unreadable statement's refusal, a plugin's Block,
-                        // or its cached result, answers the query before any
-                        // backend.
-                        let answered = if oads_answered {
+                        // Local pre-dispatch refusals (OADS synthetic reply,
+                        // statement pooling, disabled PREPARE, unreadable UTF-8).
+                        let mut answered = if oads_answered {
                             true
                         } else if opens_block {
                             let sent = Self::write_statement_refusal(
@@ -3765,11 +3816,163 @@ impl ProxyServer {
                                 )
                                 .await?;
                                 super::worker_local::record_bytes_sent(&state.metrics, sent);
+                                true
                             }
-                            true
+                            #[cfg(not(any(
+                                feature = "wasm-plugins",
+                                feature = "multi-tenancy",
+                                feature = "query-rewriting",
+                                feature = "oads"
+                            )))]
+                            {
+                                unreachable!("unreadable is always false without statement hooks")
+                            }
                         } else {
-                            Self::plugin_answered(&action, continues_cycle, stream, session, state)
-                                .await?
+                            false
+                        };
+                        // Unified statement admission (Row 23) runs here ahead
+                        // of the tenant active-query gate, mirror, and idle
+                        // lost-backend check so refused or plugin-cached
+                        // queries never take a tenant permit, reach the mirror,
+                        // or close on an idle backend disconnect. Zero-cost
+                        // bypass when `any_policy_active(state)` is false.
+                        let mut pre_admitted: Option<super::relay::PreAdmittedSimple> = None;
+                        if !answered
+                            && fcall.is_none()
+                            && super::admission::any_policy_active(state)
+                        {
+                            if let Ok(raw_sql) = std::str::from_utf8(&msg.payload[..query_end]) {
+                                if !super::relay::may_be_proxy_control_sql(
+                                    raw_sql,
+                                    continues_cycle,
+                                    state,
+                                ) {
+                                    // Run Stages 1–4 (anomaly -> plugins -> rewrite -> tenant)
+                                    // ahead of `hold`, mirror, and `tr.lost_backend`, deferring
+                                    // Stage 5 (`[rate_limit]`) to `forward_simple_query_inner`
+                                    // (mirroring extended-protocol `Parse` -> `Sync`) so tenant
+                                    // active-query caps (`53300`) keep precedence over rate
+                                    // limits (`53400`) and failover replay never double-charges.
+                                    let rl_mode = super::admission::RateLimitMode::Defer;
+                                    let admitted = if state.sharding.is_some() && !continues_cycle {
+                                        Box::pin(super::admission::admit_sharded_statement(
+                                            raw_sql, session, state, config, rl_mode,
+                                        ))
+                                        .await
+                                    } else {
+                                        Box::pin(super::admission::admit_pg_statement(
+                                            super::admission::AdmissionEntryPoint::PgSimple,
+                                            raw_sql,
+                                            session,
+                                            state,
+                                            config,
+                                            rl_mode,
+                                        ))
+                                        .await
+                                    };
+                                    match admitted {
+                                        Ok(admitted) => {
+                                            #[cfg(feature = "wasm-plugins")]
+                                            if !continues_cycle {
+                                                if let Some(bytes) = admitted.cached.as_deref() {
+                                                    let status = session
+                                                        .last_rfq_status
+                                                        .load(std::sync::atomic::Ordering::Relaxed);
+                                                    match Self::synthesise_cached_response(
+                                                        bytes, status,
+                                                    ) {
+                                                        Ok(reply) => {
+                                                            stream
+                                                                .write_all(&reply)
+                                                                .await
+                                                                .map_err(|e| {
+                                                                    ProxyError::Network(format!(
+                                                                        "Write error: {}",
+                                                                        e
+                                                                    ))
+                                                                })?;
+                                                            super::worker_local::record_bytes_sent(
+                                                                &state.metrics,
+                                                                reply.len() as u64,
+                                                            );
+                                                            answered = true;
+                                                        }
+                                                        Err(e) => {
+                                                            tracing::warn!(
+                                                                error = %e,
+                                                                "failed to synthesise cached response; falling back to backend"
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !answered {
+                                                let sql_changed = admitted.sql_changed();
+                                                let route = admitted.route;
+                                                if admitted.rewritten_by_rule {
+                                                    session.cycle_counted.store(
+                                                        false,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                }
+                                                let replaced = if sql_changed {
+                                                    session.tr_replay_tainted.store(
+                                                        true,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                    let orig = raw_sql.to_string();
+                                                    let encoded = crate::protocol::QueryMessage {
+                                                        query: admitted.sql.into_owned(),
+                                                    }
+                                                    .encode();
+                                                    Some((encoded, orig))
+                                                } else {
+                                                    None
+                                                };
+                                                #[cfg(feature = "query-cache")]
+                                                let original_sql =
+                                                    if let Some((encoded, orig)) = replaced {
+                                                        msg = encoded;
+                                                        query_end = msg.payload.len() - 1;
+                                                        Some(orig)
+                                                    } else {
+                                                        None
+                                                    };
+                                                #[cfg(not(feature = "query-cache"))]
+                                                if let Some((encoded, _orig)) = replaced {
+                                                    msg = encoded;
+                                                    query_end = msg.payload.len() - 1;
+                                                }
+                                                pre_admitted =
+                                                    Some(super::relay::PreAdmittedSimple {
+                                                        route,
+                                                        #[cfg(feature = "query-cache")]
+                                                        original_sql,
+                                                    });
+                                            }
+                                        }
+                                        Err(refusal) => {
+                                            let sent = Self::write_statement_refusal(
+                                                stream,
+                                                session,
+                                                refusal.sqlstate(),
+                                                &refusal.message,
+                                            )
+                                            .await?;
+                                            super::worker_local::record_bytes_sent(
+                                                &state.metrics,
+                                                sent,
+                                            );
+                                            answered = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let query_sql = if fcall.is_some() {
+                            None
+                        } else {
+                            std::str::from_utf8(&msg.payload[..query_end]).ok()
                         };
                         if answered {
                             super::worker_local::record_query_completed(&state.metrics);
@@ -3823,7 +4026,7 @@ impl ProxyServer {
                                 let gate = h.budget();
                                 match gate.try_acquire_query() {
                                     Some(p) => h.hold(p),
-                                    None => match Self::gate_slow_path(
+                                    None => match Box::pin(Self::gate_slow_path(
                                         GateCtx {
                                             gate,
                                             client: stream,
@@ -3838,7 +4041,7 @@ impl ProxyServer {
                                             config,
                                         },
                                         query_sql,
-                                    )
+                                    ))
                                     .await?
                                     {
                                         QueryGateWait::Admitted(p, _) => h.hold(p),
@@ -3961,7 +4164,8 @@ impl ProxyServer {
                             })?;
                             // Nothing reached a backend: no setting changed.
                             tr.skip_settings = true;
-                            Self::tr_after_simple(tr, &msg, session, state).await;
+                            Self::tr_after_simple_with_sql(tr, &msg, query_sql, session, state)
+                                .await;
                             // Whatever the lost backend had open died with it.
                             tr.ext_dispatched = false;
                             tr.ext_copy_end = None;
@@ -4002,7 +4206,11 @@ impl ProxyServer {
                         }
 
                         #[cfg(feature = "wasm-plugins")]
-                        let forward_start = std::time::Instant::now();
+                        let forward_start = state
+                            .plugin_manager
+                            .as_ref()
+                            .is_some_and(|pm| pm.has_hook(HookType::PostQuery))
+                            .then(std::time::Instant::now);
                         let mut fault: Option<BackendFault> = None;
                         // Read offload: a statement that leaves connection-local
                         // state keeps the session's reads on its home node.
@@ -4097,21 +4305,29 @@ impl ProxyServer {
                                         .map(|node| OpenCycle { node, runs: true }),
                                 };
                                 if fcall.is_some() {
-                                    Self::forward_function_call(fwd, &msg).await
+                                    Box::pin(Self::forward_function_call(fwd, &msg)).await
                                 } else {
-                                    Self::forward_simple_query_prevalidated(fwd, &msg, query_end)
-                                        .await
+                                    Self::forward_simple_query_prevalidated_sql(
+                                        fwd,
+                                        &msg,
+                                        query_end,
+                                        query_sql,
+                                        pre_admitted.as_ref(),
+                                    )
+                                    .await
                                 }
                             }
                         };
                         #[cfg(feature = "wasm-plugins")]
-                        Self::fire_post_query_hook(
-                            &msg,
-                            session,
-                            state,
-                            &fr,
-                            forward_start.elapsed(),
-                        );
+                        if let Some(started) = forward_start {
+                            Self::fire_post_query_hook(
+                                &msg,
+                                session,
+                                state,
+                                &fr,
+                                started.elapsed(),
+                            );
+                        }
                         // The backend that held the session's open cycle failed
                         // (the recovery cleared `ext_dispatched`).
                         let mut faulted = false;
@@ -4120,7 +4336,7 @@ impl ProxyServer {
                             Err(e) => match fault.take() {
                                 Some(f) => {
                                     faulted = true;
-                                    match Self::tr_handle_fault(
+                                    match Box::pin(Self::tr_handle_fault(
                                         TrRecovery {
                                             client: stream,
                                             conns,
@@ -4134,7 +4350,7 @@ impl ProxyServer {
                                         },
                                         f,
                                         InFlight::Simple(&msg),
-                                    )
+                                    ))
                                     .await?
                                     {
                                         Some(v) => v,
@@ -4230,7 +4446,8 @@ impl ProxyServer {
                                     Self::observe_helios_min_lsn_sql(sql, session);
                                 }
                             }
-                            Self::tr_after_simple(tr, &msg, session, state).await;
+                            Self::tr_after_simple_with_sql(tr, &msg, query_sql, session, state)
+                                .await;
                         }
                         Self::sync_session_gucs(tr, session, &mut synced_guc_state);
                         if settled {
@@ -4388,7 +4605,7 @@ impl ProxyServer {
                                                 deferred_completion = Some((msg.encode(), step));
                                                 continue;
                                             }
-                                            match Self::gate_slow_path(
+                                            match Box::pin(Self::gate_slow_path(
                                                 GateCtx {
                                                     gate,
                                                     client: stream,
@@ -4403,7 +4620,7 @@ impl ProxyServer {
                                                     config,
                                                 },
                                                 None,
-                                            )
+                                            ))
                                             .await?
                                             {
                                                 QueryGateWait::Admitted(p, _) => h.hold(p),
@@ -4585,19 +4802,16 @@ impl ProxyServer {
                                     }
                                 }
                                 // Parse can change session context before a later
-                                // simple query; refuse future cache reuse immediately.
+                                // simple query; update per-lease cache state immediately.
                                 #[cfg(feature = "query-cache")]
-                                if state.query_cache.is_some()
-                                    && !session
-                                        .cache_ineligible
-                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                    && parsed_facts
-                                        .sql()
-                                        .is_none_or(Self::cache_context_may_change)
-                                {
-                                    session
-                                        .cache_ineligible
-                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                if state.query_cache.is_some() {
+                                    if let Some(q) = parsed_facts.sql() {
+                                        session.note_lease_statement_before(q);
+                                    } else {
+                                        session.taint_lease_cache(
+                                            crate::cache::IneligibilityReason::ContextControl,
+                                        );
+                                    }
                                 }
                                 // Edge invalidation metadata: classify every
                                 // Parse'd statement ONCE (is it DML? which
@@ -4881,6 +5095,152 @@ impl ProxyServer {
                             .load(std::sync::atomic::Ordering::Relaxed);
                         msg.encode_into(&mut pending);
                         let batch = pending.split().freeze();
+                        // Row 22: bidirectional pipelined relay for consecutive
+                        // extended-protocol `Sync` cycles already queued in
+                        // `buffer` (zero overhead when `buffer` is empty).
+                        let cache_open_for_pipe = {
+                            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                            {
+                                Self::extended_cache_open(session, state, config)
+                            }
+                            #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+                            {
+                                false
+                            }
+                        };
+                        let rate_or_obs_active = {
+                            #[cfg(feature = "rate-limiting")]
+                            let rl = state.rate_limiter.is_some();
+                            #[cfg(not(feature = "rate-limiting"))]
+                            let rl = false;
+                            #[cfg(feature = "query-analytics")]
+                            let qa = state.analytics.is_some();
+                            #[cfg(not(feature = "query-analytics"))]
+                            let qa = false;
+                            #[cfg(feature = "circuit-breaker")]
+                            let cb = state.circuit_breaker.is_some();
+                            #[cfg(not(feature = "circuit-breaker"))]
+                            let cb = false;
+                            #[cfg(feature = "oads")]
+                            let oads = state.load_oads().is_some();
+                            #[cfg(not(feature = "oads"))]
+                            let oads = false;
+                            #[cfg(feature = "edge-proxy")]
+                            let edge = config.edge.enabled;
+                            #[cfg(not(feature = "edge-proxy"))]
+                            let edge = false;
+                            #[cfg(feature = "wasm-plugins")]
+                            let wp = state.plugin_manager.is_some();
+                            #[cfg(not(feature = "wasm-plugins"))]
+                            let wp = false;
+                            #[cfg(feature = "query-rewriting")]
+                            let rw = state.rewriter.is_some();
+                            #[cfg(not(feature = "query-rewriting"))]
+                            let rw = false;
+                            #[cfg(feature = "multi-tenancy")]
+                            let mt = state.tenant_manager.is_some();
+                            #[cfg(not(feature = "multi-tenancy"))]
+                            let mt = false;
+                            rl || qa || cb || oads || edge || wp || rw || mt
+                        };
+                        let can_pipeline_sync = wait_ready
+                            && !buffer.is_empty()
+                            && !continues_cycle
+                            && !copy_in
+                            && !ends_refused
+                            && !tr.tx_aborted
+                            && !refused_open
+                            && !refused_flush
+                            && !cycle_refused
+                            && hook_refusal.is_none()
+                            && state.sharding.is_none()
+                            && state.mirror.is_none()
+                            && !statement_pooling
+                            && !offload_on
+                            && !session.in_transaction.load(Ordering::Relaxed)
+                            && status_before == b'I'
+                            && hold.is_none()
+                            && !track_session_locks
+                            && !session.sql_prepared_live.load(Ordering::Relaxed)
+                            && !cache_open_for_pipe
+                            && !rate_or_obs_active
+                            && !tr.restore_temp_tables
+                            && !tr.restore_cursors
+                            && config.journal.dir.is_empty()
+                            && !session.journal_armed.load(Ordering::Relaxed)
+                            && !Self::cache_needs_capture(state)
+                            && bound_effect.sets == 0
+                            && bound_effect.clears == 0
+                            && !prepares
+                            && !takes_locks
+                            && Self::cycle_is_pipeline_safe(
+                                &batch,
+                                held_unnamed.as_ref().map(|(m, _)| &m[..]),
+                                &stmt_facts,
+                                unnamed_facts.as_deref(),
+                            )
+                            && Self::peek_has_second_pipeline_cycle(&buffer, &stmt_facts);
+                        if can_pipeline_sync {
+                            let first_cycle = super::relay::PipelinedSyncCycle {
+                                wire: batch,
+                                unnamed: held_unnamed.take().map(|(m, _)| m),
+                                defines: std::mem::take(&mut batch_defines),
+                                refs: std::mem::take(&mut batch_refs),
+                                closes: std::mem::take(&mut batch_closes),
+                                left_closed: std::mem::take(&mut batch_left_closed),
+                                parses_unnamed: batch_parsed_unnamed,
+                            };
+                            let used_node = Box::pin(Self::relay_pipelined_sync_cycles(
+                                super::relay::PipelineSyncCtx {
+                                    client: stream,
+                                    buffer: &mut buffer,
+                                    conns,
+                                    current_node: current_node.as_deref(),
+                                    stmt_registry: &mut stmt_registry,
+                                    stmt_registry_bytes: &mut stmt_registry_bytes,
+                                    stmt_facts: &mut stmt_facts,
+                                    unnamed_facts: &mut unnamed_facts,
+                                    session_unnamed_parse: &mut session_unnamed_parse,
+                                },
+                                first_cycle,
+                                session,
+                                state,
+                                config,
+                            ))
+                            .await?;
+                            if used_node.is_some() {
+                                current_node = used_node;
+                            }
+                            #[cfg(feature = "pool-modes")]
+                            if !tr.ext_dispatched && tr.ext_copy_end.is_none() {
+                                Self::release_used_conns(
+                                    conns,
+                                    current_node.as_deref(),
+                                    session,
+                                    state,
+                                    config,
+                                )
+                                .await;
+                            }
+                            pending_route_sql = None;
+                            pending_unnamed_parse = None;
+                            batch_closed_unnamed = false;
+                            batch_parsed_unnamed = false;
+                            batch_binds_unnamed = false;
+                            batch_flushed = false;
+                            cycle_route = CycleRoute::default();
+                            ext_hooks.end_cycle();
+                            batch_reads = true;
+                            aborted_undo.clear();
+                            aborted_facts_undo.clear();
+                            aborted_unnamed_facts_undo = None;
+                            aborted_unnamed_parse_undo = None;
+                            ext_hooks.clear_aborted_undo();
+                            #[cfg(feature = "edge-proxy")]
+                            aborted_edge_undo.clear();
+                            Self::tally_reset(session);
+                            continue;
+                        }
                         // The batch opens with an unnamed Parse: the one the
                         // promotion held aside, or its first frame.
                         // ...or a statement hook refused the cycle at one.
@@ -5389,7 +5749,7 @@ impl ProxyServer {
                                 Err(e) => match fault.take() {
                                     Some(f) => {
                                         faulted = true;
-                                        match Self::tr_handle_fault(
+                                        match Box::pin(Self::tr_handle_fault(
                                             TrRecovery {
                                                 client: stream,
                                                 conns,
@@ -5431,7 +5791,7 @@ impl ProxyServer {
                                                 },
                                                 reprepare: &batch_refs,
                                             },
-                                        )
+                                        ))
                                         .await?
                                         {
                                             Some(v) => v,
@@ -5571,12 +5931,16 @@ impl ProxyServer {
                                 config,
                             );
                         }
-                        // The mirror takes simple queries only.
+                        // Autocommit Sync-terminated extended writes are offered
+                        // via `offer_extended_batch_committed` in `relay.rs`;
+                        // Flush-split or in-transaction extended writes remain
+                        // unmirrored until full tx staging is active.
                         let mirror = state.mirror.as_ref().filter(|_| {
                             delivered
                                 && runs
                                 && state.cutover.load().is_none()
                                 && !session.cycle_errored.load(Ordering::Relaxed)
+                                && (!wait_ready || session.in_transaction.load(Ordering::Relaxed))
                         });
                         if let Some(mirror) = mirror {
                             let ran = super::sql_prepared::executed_texts(
@@ -6049,7 +6413,7 @@ impl ProxyServer {
                     // ---- COPY sub-protocol (client -> backend) ----
                     MessageType::CopyData | MessageType::CopyDone | MessageType::CopyFail => {
                         if state.sharding.is_some() && Self::has_pending_sharded_copy(session) {
-                            Self::handle_sharded_copy_msg_in_tx(
+                            Box::pin(Self::handle_sharded_copy_msg_in_tx(
                                 stream,
                                 conns,
                                 current_node.as_deref(),
@@ -6057,7 +6421,7 @@ impl ProxyServer {
                                 session,
                                 state,
                                 config,
-                            )
+                            ))
                             .await?;
                             continue;
                         }

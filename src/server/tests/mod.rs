@@ -20,12 +20,14 @@ mod commit_flush;
 mod ext_set;
 mod mcp_memory;
 mod node_overrides;
+mod perf_core;
 mod pg_compat_matrix;
 mod prepared_commit_flush;
 mod read_offload;
 mod scripted_pg;
 mod sharded_tx;
 mod stage6_wire;
+mod startup_options;
 mod startup_terminal;
 mod startup_wait;
 mod stmt_facts;
@@ -539,7 +541,7 @@ async fn test_node_health_initialization() {
 }
 
 /// Build a minimal `ClientSession` for plugin-hook unit tests.
-fn make_test_session() -> Arc<ClientSession> {
+pub(super) fn make_test_session() -> Arc<ClientSession> {
     make_test_session_mode(crate::config::TrMode::default())
 }
 
@@ -588,6 +590,10 @@ fn make_test_session_mode(tr_mode: crate::config::TrMode) -> Arc<ClientSession> 
         plugin_context: std::sync::OnceLock::new(),
         #[cfg(feature = "query-cache")]
         cache_ineligible: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(feature = "query-cache")]
+        lease_cache: Default::default(),
+        #[cfg(feature = "query-cache")]
+        lease_pending_clear: std::sync::atomic::AtomicBool::new(false),
         #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
         parameter_changes: std::sync::atomic::AtomicU64::new(0),
         #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
@@ -640,9 +646,7 @@ fn make_test_session_mode(tr_mode: crate::config::TrMode) -> Arc<ClientSession> 
         shard_override: parking_lot::Mutex::new(None),
         tenant_override: parking_lot::Mutex::new(None),
         pending_sharded_copy: parking_lot::Mutex::new(None),
-        sharded_tx_participants: parking_lot::Mutex::new(Vec::new()),
-        sharded_tx_ref_guc: parking_lot::Mutex::new(std::collections::HashSet::new()),
-        sharded_tx_begin: Default::default(),
+        sharded_tx: Default::default(),
         flush_settled: std::sync::atomic::AtomicBool::new(false),
         #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
         response_error_code: std::sync::atomic::AtomicU64::new(0),
@@ -874,6 +878,11 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
     let pm = Arc::new(PluginManager::new(PluginRuntimeConfig::default()).unwrap());
     #[cfg(feature = "edge-proxy")]
     let edge_defaults = crate::edge::EdgeConfig::default();
+    let switchover = super::switchover::Switchover::from_config(
+        &crate::config::SwitchoverToml::default(),
+        &crate::metrics_hist::default_latency_buckets_ms(),
+    );
+    let upgrade_barrier = switchover.barrier.clone();
     let augmented_state = Arc::new(ServerState {
         limits: ResolvedLimits::default(),
         client_slots: None,
@@ -898,10 +907,7 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         primary_tracker: Arc::new(PrimaryTracker::new_standalone()),
         authoritative_topology: false,
         routing: Arc::new(crate::routing_snapshot::RoutingView::new(false)),
-        switchover: super::switchover::Switchover::from_config(
-            &crate::config::SwitchoverToml::default(),
-            &crate::metrics_hist::default_latency_buckets_ms(),
-        ),
+        switchover,
         batcher: None,
         latest_primary_lsn: Arc::new(AtomicU64::new(0)),
         gateway_pools: Arc::new(crate::gateway_pool::GatewayPools::new(1)),
@@ -909,16 +915,18 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         latency_gate: Default::default(),
         node_overrides: Arc::new(crate::node_overrides::NodeOverrides::new()),
         tenant_slots: Arc::new(crate::tenant_slots::TenantSlots::default()),
+        tenant_controls: Arc::new(crate::tenant_controls::TenantRuntimeControls::default()),
+        tenant_latency: None,
         latency: Arc::new(crate::metrics_hist::ProxyLatency::new(
             &crate::metrics_hist::default_latency_buckets_ms(),
         )),
         promoter: Arc::new(parking_lot::Mutex::new(Default::default())),
-        upgrade_orchestrator: Arc::new(crate::upgrade_orchestrator::UpgradeOrchestrator::new(
-            Arc::new(crate::switchover_buffer::SwitchoverBuffer::new(
-                Default::default(),
-            )),
-            super::build_replay_backend_template(&ProxyConfig::default()),
-        )),
+        upgrade_orchestrator: Arc::new(
+            crate::upgrade_orchestrator::UpgradeOrchestrator::with_barrier(
+                upgrade_barrier,
+                super::build_replay_backend_template(&ProxyConfig::default()),
+            ),
+        ),
         #[cfg(feature = "oads")]
         oads: arc_swap::ArcSwapOption::empty(),
         #[cfg(feature = "oads")]

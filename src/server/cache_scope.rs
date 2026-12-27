@@ -485,6 +485,26 @@ impl ProxyServer {
                 }
                 None => None,
             };
+            #[cfg(feature = "query-cache")]
+            {
+                let (immutable, ttl) = {
+                    let live = state.live_config.load();
+                    (
+                        live.cache.backend_context_immutable,
+                        Duration::from_millis(live.cache.proof_ttl_ms),
+                    )
+                };
+                if immutable || !ttl.is_zero() {
+                    let role = session.role_scope().await;
+                    session.record_lease_verified_scope(
+                        namespace,
+                        node,
+                        &role,
+                        immutable,
+                        std::time::Instant::now(),
+                    );
+                }
+            }
             return Ok((BackendCacheScope::Verified(namespace), resolved));
         }
         if backend.cache_scope_unsupported {
@@ -525,6 +545,17 @@ impl ProxyServer {
                 }
                 None => None,
             };
+            #[cfg(feature = "query-cache")]
+            if immutable || !ttl.is_zero() {
+                let role = session.role_scope().await;
+                session.record_lease_verified_scope(
+                    namespace,
+                    node,
+                    &role,
+                    immutable,
+                    std::time::Instant::now(),
+                );
+            }
             return Ok((BackendCacheScope::Verified(namespace), resolved));
         }
 
@@ -537,6 +568,7 @@ impl ProxyServer {
         let (scope, resolved) =
             Self::internal_exchange(client, backend, session, state, Some(node), resolve).await?;
         if let Some(BackendCacheScope::Verified(namespace)) = &scope {
+            let now = std::time::Instant::now();
             if !immutable
                 && !ttl.is_zero()
                 && session.parameter_changes.load(Ordering::Relaxed) == parameter_changes
@@ -544,9 +576,16 @@ impl ProxyServer {
                 backend.cache_scope_memo = Some(CacheScopeMemo {
                     namespace: *namespace,
                     startup,
-                    at: std::time::Instant::now(),
+                    at: now,
                     parameter_changes,
                 });
+            }
+            #[cfg(feature = "query-cache")]
+            if (immutable || !ttl.is_zero())
+                && session.parameter_changes.load(Ordering::Relaxed) == parameter_changes
+            {
+                let role = session.role_scope().await;
+                session.record_lease_verified_scope(*namespace, node, &role, immutable, now);
             }
         }
         Ok((scope.unwrap_or(BackendCacheScope::Unsupported), resolved))
@@ -740,6 +779,8 @@ impl ProxyServer {
     ) -> Result<()> {
         if frame.first() == Some(&b'S') {
             session.parameter_changes.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "query-cache")]
+            session.clear_lease_verified_scope();
         }
         client
             .write_all(frame)

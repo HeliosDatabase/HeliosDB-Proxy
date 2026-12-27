@@ -851,9 +851,41 @@ impl HttpGateway {
                 user: &effective_user,
                 database: cfg.backend_database.as_deref(),
                 tenant: tenant.as_ref(),
-                sql: Some(&items[0].sql),
+                sql: None,
             };
-            let _rate_guard = match policy.admit_request_guarded(who).await {
+            let mut admitted_items = Vec::with_capacity(items.len());
+            for item in items {
+                let admitted = match crate::server::admission::admit_gateway_statement(
+                    crate::server::admission::AdmissionEntryPoint::HttpSql,
+                    &item.sql,
+                    &policy,
+                    who,
+                    crate::server::admission::RateLimitMode::Defer,
+                )
+                .await
+                {
+                    Ok(a) => a,
+                    Err(refusal) => {
+                        let status = refusal.http_status();
+                        let sqlstate = refusal.sqlstate().to_string();
+                        let err = SqlError::new(
+                            status,
+                            refusal.message,
+                            "statement refused",
+                            Some(sqlstate),
+                        );
+                        return Self::respond(&mut writer, err.status, &err.to_neon_json()).await;
+                    }
+                };
+                admitted_items.push(BatchQueryItem {
+                    sql: admitted.sql.into_owned(),
+                    params: item.params,
+                });
+            }
+            let _rate_guard = match policy
+                .admit_request_guarded(who.with_sql(Some(&admitted_items[0].sql)))
+                .await
+            {
                 Ok(guard) => guard,
                 Err(denied) => {
                     return Self::respond(
@@ -895,9 +927,8 @@ impl HttpGateway {
                 &pool,
                 &policy,
                 &begin_sql,
-                &items,
+                &admitted_items,
                 backend_auth.as_ref(),
-                tenant.as_ref(),
                 array_mode,
             )
             .await
@@ -968,53 +999,7 @@ impl HttpGateway {
             )
             .await;
         }
-        // H-06: the PG-wire rate limit and circuit breaker apply here too.
-        let who = RequestIdentity {
-            peer: Some(peer.ip()),
-            user: &effective_user,
-            database: cfg.backend_database.as_deref(),
-            tenant: tenant.as_ref(),
-            sql: Some(sql),
-        };
         let node = format!("{}:{}", cfg.backend_host, cfg.backend_port);
-        let _rate_guard = match policy.admit_request_guarded(who).await {
-            Ok(guard) => guard,
-            Err(denied) => {
-                return Self::respond(
-                    &mut writer,
-                    denied.http_status(),
-                    &json!({"error": denied.to_string()}),
-                )
-                .await;
-            }
-        };
-        // Held for the request: a half-open circuit's probe slot.
-        let _node_admission = match policy.check_node(&node) {
-            Ok(admission) => admission,
-            Err(denied) => {
-                return Self::respond(
-                    &mut writer,
-                    denied.http_status(),
-                    &json!({"error": denied.to_string()}),
-                )
-                .await;
-            }
-        };
-
-        // `[multi_tenancy]` active-query cap: the tenant's permit is held for
-        // the request and returned on every path when it drops.
-        let _query_permit = match policy.admit_tenant_query(tenant.as_ref()).await {
-            Ok(p) => p,
-            Err(denied) => {
-                return Self::respond(
-                    &mut writer,
-                    denied.http_status(),
-                    &json!({"error": denied.to_string()}),
-                )
-                .await
-            }
-        };
-        policy.observe_sql(sql, tenant.as_ref());
 
         #[cfg(feature = "oads")]
         let mut oads_extra_headers = String::new();
@@ -1147,6 +1132,64 @@ impl HttpGateway {
         #[cfg(feature = "oads")]
         let oads_started = std::time::Instant::now();
 
+        // Single canonical admission pipeline (Row 23): anomaly observation ->
+        // WASM plugins -> `[query_rewrite]` -> `[multi_tenancy]` row filter ->
+        // `[rate_limit]` on final SQL.
+        let who = RequestIdentity {
+            peer: Some(peer.ip()),
+            user: &effective_user,
+            database: cfg.backend_database.as_deref(),
+            tenant: tenant.as_ref(),
+            sql: Some(effective_sql),
+        };
+        let admitted = match crate::server::admission::admit_gateway_statement(
+            crate::server::admission::AdmissionEntryPoint::HttpSql,
+            effective_sql,
+            &policy,
+            who,
+            crate::server::admission::RateLimitMode::Check,
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(refusal) => {
+                let status = refusal.http_status();
+                let sqlstate = refusal.sqlstate().to_string();
+                let err =
+                    SqlError::new(status, refusal.message, "statement refused", Some(sqlstate));
+                return Self::respond(&mut writer, err.status, &err.to_neon_json()).await;
+            }
+        };
+        let _rate_guard = admitted.rate_guard;
+        let effective_sql = admitted.sql;
+
+        // Held for the request: a half-open circuit's probe slot.
+        let _node_admission = match policy.check_node(&node) {
+            Ok(admission) => admission,
+            Err(denied) => {
+                return Self::respond(
+                    &mut writer,
+                    denied.http_status(),
+                    &json!({"error": denied.to_string()}),
+                )
+                .await;
+            }
+        };
+
+        // `[multi_tenancy]` active-query cap: the tenant's permit is held for
+        // the request and returned on every path when it drops.
+        let _query_permit = match policy.admit_tenant_query(tenant.as_ref()).await {
+            Ok(p) => p,
+            Err(denied) => {
+                return Self::respond(
+                    &mut writer,
+                    denied.http_status(),
+                    &json!({"error": denied.to_string()}),
+                )
+                .await;
+            }
+        };
+
         let (result, outcome) = Self::run_sql(
             &cfg,
             &pool,
@@ -1156,7 +1199,7 @@ impl HttpGateway {
                 user: &effective_user,
                 backend_auth: backend_auth.as_ref(),
                 tenant: tenant.as_ref(),
-                sql: effective_sql,
+                sql: effective_sql.as_ref(),
                 params: &params,
                 array_mode,
                 min_lsn,
@@ -1238,7 +1281,6 @@ impl HttpGateway {
         begin_sql: &str,
         items: &[BatchQueryItem],
         backend_auth: Option<&(String, String)>,
-        tenant: Option<&GatewayTenant>,
         array_mode: bool,
     ) -> std::result::Result<Vec<Value>, Box<SqlError>> {
         let node = format!("{}:{}", cfg.backend_host, cfg.backend_port);
@@ -1268,6 +1310,8 @@ impl HttpGateway {
                 None,
             ))
         })?;
+        let mirror_flip_epoch = policy.mirror_flip_epoch();
+        let mut mirror_writes: Vec<crate::mirror::MirrorStatement> = Vec::new();
         if let Err(e) = client.simple_query_bounded(begin_sql, 0, 0).await {
             let sqlstate = client.last_error_sqlstate().map(str::to_string);
             pool.discard(client);
@@ -1281,21 +1325,7 @@ impl HttpGateway {
         let mut results = Vec::with_capacity(items.len());
         let mut clean = true;
         for item in items {
-            let rewritten = policy.rewrite(&item.sql);
-            let filtered = match policy.tenant_sql(&rewritten, tenant) {
-                Ok(f) => f,
-                Err(denied) => {
-                    let _ = client.simple_query_bounded("ROLLBACK", 0, 0).await;
-                    pool.discard(client);
-                    return Err(Box::new(SqlError::new(
-                        400,
-                        denied.to_string(),
-                        "statement refused",
-                        None,
-                    )));
-                }
-            };
-            let sql = filtered.as_ref();
+            let sql = item.sql.as_str();
             let res = if item.params.is_empty() {
                 client
                     .simple_query_bounded(sql, cfg.max_result_rows, cfg.max_result_bytes)
@@ -1334,6 +1364,12 @@ impl HttpGateway {
                     if !statement_is_session_neutral(sql) {
                         clean = false;
                     }
+                    if policy.has_mirror() && crate::mirror::is_mirror_write_sql(sql) {
+                        mirror_writes.push(crate::mirror::MirrorStatement::with_params(
+                            sql,
+                            params_to_bound(&item.params),
+                        ));
+                    }
                     results.push(neon_result(&bounded.result, array_mode));
                 }
                 Err(e) => {
@@ -1358,6 +1394,9 @@ impl HttpGateway {
                 "backend error",
                 sqlstate,
             )));
+        }
+        if !mirror_writes.is_empty() {
+            policy.offer_gateway_committed_writes(mirror_writes, mirror_flip_epoch);
         }
         policy.record(&node, true, "");
         if clean {
@@ -1393,34 +1432,9 @@ impl HttpGateway {
             #[cfg(feature = "oads")]
             oads_tables,
         } = request;
-        let bypass_cache_for_consistency =
-            min_lsn.is_some() || read_consistency == Some(ReadConsistency::Strong);
+        let bypass_cache_for_consistency = read_consistency == Some(ReadConsistency::Strong);
         #[cfg(not(feature = "query-cache"))]
-        let _ = bypass_cache_for_consistency;
-        let rewritten = policy.rewrite(sql);
-        let filtered = match policy.tenant_sql(&rewritten, tenant) {
-            Ok(f) => f,
-            Err(denied) => {
-                #[cfg(feature = "query-cache")]
-                let outcome = {
-                    let backend_role = backend_auth
-                        .map(|(role, _)| role.as_str())
-                        .unwrap_or(cfg.backend_user.as_str());
-                    _sql_cache.for_role(cfg, backend_role).map(|_| {
-                        crate::gateway_cache::record(
-                            crate::gateway_policy::GatewayKind::Http,
-                            crate::gateway_cache::CacheOutcome::Bypass,
-                        );
-                        crate::gateway_cache::CacheOutcome::Bypass
-                    })
-                };
-                #[cfg(not(feature = "query-cache"))]
-                let outcome = None;
-                let refused = SqlError::new(400, denied.to_string(), "statement refused", None);
-                return (Err(refused), outcome);
-            }
-        };
-        let sql = filtered.as_ref();
+        let _ = (bypass_cache_for_consistency, tenant);
         #[cfg(feature = "query-cache")]
         let (gw_cache, mut cache_ticket, cache_outcome) = {
             let backend_role = backend_auth
@@ -1447,7 +1461,7 @@ impl HttpGateway {
                         params,
                         shape,
                     };
-                    match gw_cache.lookup(sql, &key).await {
+                    match gw_cache.lookup_with_min_lsn(sql, &key, min_lsn).await {
                         crate::gateway_cache::GatewayLookup::Hit { data, .. } => {
                             let body = serde_json::from_slice(&data).map_err(|error| {
                                 SqlError::new(
@@ -1528,7 +1542,10 @@ impl HttpGateway {
         if let (Some(gc), Some(ticket)) = (gw_cache.as_ref(), cache_ticket.as_mut()) {
             gc.resolve_miss_dependencies(&mut client, ticket).await;
         }
+        #[cfg(feature = "query-cache")]
+        let cache_observed_lsn = policy.current_primary_lsn().unwrap_or(0);
         let started = policy.has_analytics().then(std::time::Instant::now);
+        let mirror_flip_epoch = policy.mirror_flip_epoch();
         // Bounded reads: a result past `max_result_rows` / `max_result_bytes`
         // is drained (the connection stays in sync) and then refused.
         // Parameterized queries use PostgreSQL extended protocol (`Parse`/`Bind`)
@@ -1552,6 +1569,9 @@ impl HttpGateway {
         match res {
             Ok(bounded) => {
                 policy.record(&node, true, "");
+                if policy.has_mirror() && crate::mirror::is_mirror_write_sql(sql) {
+                    policy.offer_gateway_param_write(sql, params, mirror_flip_epoch);
+                }
                 if let Some(started) = started {
                     policy.record_analytics(crate::gateway_policy::GatewayAnalyticsSample {
                         sql,
@@ -1665,11 +1685,12 @@ impl HttpGateway {
                 if !oads_mutated {
                     if let (Some(gc), Some(ticket)) = (gw_cache.as_ref(), cache_ticket) {
                         if let Ok(data) = serde_json::to_vec(&body) {
-                            gc.store(
+                            gc.store_at_lsn(
                                 sql,
                                 ticket,
                                 bytes::Bytes::from(data),
                                 result_for_neon.rows.len(),
+                                cache_observed_lsn,
                             )
                             .await;
                         }
@@ -2922,5 +2943,513 @@ mod tests {
         assert!(resp.contains("\"code\":\"42P01\""), "{resp}");
         assert!(resp.contains("\"severity\":\"ERROR\""), "{resp}");
         assert!(resp.contains("\"message\":"), "{resp}");
+    }
+
+    #[cfg(feature = "query-cache")]
+    async fn exchange_with_cache(
+        cfg: HttpGatewayConfig,
+        pool: SharedBackendPool,
+        policy: SharedGatewayPolicy,
+        sql_cache: HttpSqlCache,
+        request: &str,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, peer) = listener.accept().await.unwrap();
+        let task = tokio::spawn(HttpGateway::handle(
+            server,
+            peer,
+            Arc::new(cfg),
+            pool,
+            Arc::new(tokio::sync::Semaphore::new(4)),
+            policy,
+            sql_cache,
+        ));
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        task.await.unwrap().unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[cfg(feature = "query-cache")]
+    fn header_value<'a>(resp: &'a str, name: &str) -> Option<&'a str> {
+        let head = resp.split("\r\n\r\n").next()?;
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case(name) {
+                    return Some(v.trim());
+                }
+            }
+        }
+        None
+    }
+
+    /// SDK-77: cached `/sql` results record the primary LSN at execution time and
+    /// serve hits for `X-Helios-Resume-Token`, `X-Helios-Min-LSN`, and body
+    /// `min_lsn` whenever `entry_lsn >= requested_min_lsn`; stale entries miss
+    /// and refresh; `X-Helios-Read-Consistency: strong` still bypasses.
+    #[cfg(feature = "query-cache")]
+    #[tokio::test]
+    async fn handle_cache_serves_hits_when_entry_lsn_meets_min_lsn_and_refreshes_on_advance() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        let backend_hits = Arc::new(AtomicUsize::new(0));
+        let version = Arc::new(AtomicUsize::new(1));
+        let hits_for_fn = Arc::clone(&backend_hits);
+        let ver_for_fn = Arc::clone(&version);
+        let fake = crate::gateway_fake_pg::FakePg::spawn_scripted(move |_sql, _params| {
+            hits_for_fn.fetch_add(1, Ordering::SeqCst);
+            let v = ver_for_fn.load(Ordering::SeqCst);
+            crate::gateway_fake_pg::FakeResponse::Rows {
+                columns: vec![("val", 25)],
+                rows: vec![vec![Some(format!("v{v}"))]],
+                tag: "SELECT 1",
+            }
+        })
+        .await;
+
+        let primary_lsn = Arc::new(AtomicU64::new(0x1000));
+        let policy: SharedGatewayPolicy =
+            Arc::new(GatewayPolicy::default().with_causal_lsn(Arc::clone(&primary_lsn), None));
+        let cfg = HttpGatewayConfig {
+            backend_port: fake.port(),
+            cache_enabled: true,
+            ..HttpGatewayConfig::default()
+        };
+        let pool: SharedBackendPool = Arc::new(crate::gateway_pool::BackendClientPool::new(2));
+        let qc = Arc::new(crate::cache::QueryCache::new(
+            crate::cache::CacheConfig::default(),
+        ));
+        let mut sql_cache = HttpSqlCache {
+            cache: Some(qc),
+            trust_backend_read_effects: true,
+            ..HttpSqlCache::default()
+        };
+        sql_cache.build_default(&cfg);
+
+        // 1. Cold miss at primary LSN 0x1000: backend runs once, response emits resume token.
+        let r1 = exchange_with_cache(
+            cfg.clone(),
+            pool.clone(),
+            policy.clone(),
+            sql_cache.clone(),
+            &post_sql("", "SELECT val FROM items"),
+        )
+        .await;
+        assert!(r1.starts_with("HTTP/1.1 200 "), "{r1}");
+        assert_eq!(header_value(&r1, "x-helios-cache"), Some("miss"), "{r1}");
+        assert!(r1.contains("\"v1\""), "{r1}");
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
+        let tok_1000 = header_value(&r1, "x-helios-resume-token")
+            .expect("response must carry X-Helios-Resume-Token")
+            .to_string();
+
+        // 2. Follow-up with X-Helios-Resume-Token (0x1000) HITS cache (no backend call).
+        let r2 = exchange_with_cache(
+            cfg.clone(),
+            pool.clone(),
+            policy.clone(),
+            sql_cache.clone(),
+            &post_sql(
+                &format!(
+                    "X-Helios-Resume-Token: {tok_1000}\r\nX-Helios-Read-Consistency: causal\r\n"
+                ),
+                "SELECT val FROM items",
+            ),
+        )
+        .await;
+        assert!(r2.starts_with("HTTP/1.1 200 "), "{r2}");
+        assert_eq!(header_value(&r2, "x-helios-cache"), Some("hit"), "{r2}");
+        assert_eq!(
+            header_value(&r2, "x-helios-read-consistency"),
+            Some("causal"),
+            "{r2}"
+        );
+        assert!(r2.contains("\"v1\""), "{r2}");
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Follow-up with X-Helios-Min-LSN <= 0x1000 and body `min_lsn` also HIT cache.
+        let r3 = exchange_with_cache(
+            cfg.clone(),
+            pool.clone(),
+            policy.clone(),
+            sql_cache.clone(),
+            &post_sql("X-Helios-Min-LSN: 0/0F00\r\n", "SELECT val FROM items"),
+        )
+        .await;
+        assert_eq!(header_value(&r3, "x-helios-cache"), Some("hit"), "{r3}");
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
+
+        let body_req_1000 = r#"{"query":"SELECT val FROM items","options":{"min_lsn":"0/1000"}}"#;
+        let r4 = exchange_with_cache(
+            cfg.clone(),
+            pool.clone(),
+            policy.clone(),
+            sql_cache.clone(),
+            &format!(
+                "POST /sql HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body_req_1000}",
+                body_req_1000.len()
+            ),
+        )
+        .await;
+        assert_eq!(header_value(&r4, "x-helios-cache"), Some("hit"), "{r4}");
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
+
+        // 4. Primary LSN advances to 0x2000 and backend data updates to "v2".
+        //    Request requiring min_lsn = 0/2000 MISSES (0x1000 < 0x2000) and refreshes.
+        primary_lsn.store(0x2000, Ordering::Release);
+        version.store(2, Ordering::SeqCst);
+        let r5 = exchange_with_cache(
+            cfg.clone(),
+            pool.clone(),
+            policy.clone(),
+            sql_cache.clone(),
+            &post_sql("X-Helios-Min-LSN: 0/2000\r\n", "SELECT val FROM items"),
+        )
+        .await;
+        assert!(r5.starts_with("HTTP/1.1 200 "), "{r5}");
+        assert_eq!(header_value(&r5, "x-helios-cache"), Some("miss"), "{r5}");
+        assert!(r5.contains("\"v2\""), "{r5}");
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 2);
+        let tok_2000 = header_value(&r5, "x-helios-resume-token")
+            .expect("refreshed response must carry X-Helios-Resume-Token")
+            .to_string();
+
+        // 5. Subsequent request with resume token at 0x2000 HITS the refreshed entry.
+        let r6 = exchange_with_cache(
+            cfg.clone(),
+            pool.clone(),
+            policy.clone(),
+            sql_cache.clone(),
+            &post_sql(
+                &format!("X-Helios-Resume-Token: {tok_2000}\r\n"),
+                "SELECT val FROM items",
+            ),
+        )
+        .await;
+        assert_eq!(header_value(&r6, "x-helios-cache"), Some("hit"), "{r6}");
+        assert!(r6.contains("\"v2\""), "{r6}");
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 2);
+
+        // 6. `X-Helios-Read-Consistency: strong` STILL bypasses even with a fresh cache.
+        version.store(3, Ordering::SeqCst);
+        let r7 = exchange_with_cache(
+            cfg,
+            pool,
+            policy,
+            sql_cache,
+            &post_sql(
+                "X-Helios-Read-Consistency: strong\r\n",
+                "SELECT val FROM items",
+            ),
+        )
+        .await;
+        assert!(r7.starts_with("HTTP/1.1 200 "), "{r7}");
+        assert_eq!(header_value(&r7, "x-helios-cache"), Some("bypass"), "{r7}");
+        assert_eq!(
+            header_value(&r7, "x-helios-read-consistency"),
+            Some("strong"),
+            "{r7}"
+        );
+        assert!(r7.contains("\"v3\""), "{r7}");
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 3);
+    }
+
+    /// Confirmation test: `/sql` with `params` uses the full PostgreSQL extended
+    /// protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`, never `Query`), and
+    /// `X-Helios-Read-Consistency` is validated (header, body, conflict) and honored.
+    #[tokio::test]
+    async fn handle_confirms_params_use_parse_bind_execute_and_read_consistency_validation() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let wire_tags = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let tags_for_task = Arc::clone(&wire_tags);
+        let parse_sql = Arc::new(std::sync::Mutex::new(String::new()));
+        let sql_for_task = Arc::clone(&parse_sql);
+        tokio::spawn(async move {
+            let (mut sock, _) = backend.accept().await.unwrap();
+            let len = sock.read_u32().await.unwrap() as usize;
+            sock.read_exact(&mut vec![0u8; len - 4]).await.unwrap();
+            sock.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            while let Ok(tag) = sock.read_u8().await {
+                let len = sock.read_u32().await.unwrap() as usize;
+                let mut body = vec![0u8; len - 4];
+                sock.read_exact(&mut body).await.unwrap();
+                tags_for_task.lock().unwrap().push(tag);
+                if tag == b'P' {
+                    let mut parts = body.split(|&b| b == 0);
+                    let _stmt = parts.next();
+                    if let Some(q) = parts.next() {
+                        *sql_for_task.lock().unwrap() = String::from_utf8_lossy(q).into_owned();
+                    }
+                } else if tag == b'S' {
+                    let mut reply = Vec::new();
+                    reply.extend_from_slice(b"1\0\0\0\x04");
+                    reply.extend_from_slice(b"2\0\0\0\x04");
+                    reply.extend_from_slice(b"n\0\0\0\x04");
+                    let tag_bytes = b"SELECT 0\0";
+                    reply.push(b'C');
+                    reply.extend_from_slice(&((tag_bytes.len() + 4) as u32).to_be_bytes());
+                    reply.extend_from_slice(tag_bytes);
+                    reply.extend_from_slice(b"Z\0\0\0\x05I");
+                    sock.write_all(&reply).await.unwrap();
+                    break;
+                } else if tag == b'X' {
+                    break;
+                }
+            }
+        });
+
+        let cfg = HttpGatewayConfig {
+            backend_port: port,
+            ..HttpGatewayConfig::default()
+        };
+        let pool: SharedBackendPool = Arc::new(crate::gateway_pool::BackendClientPool::new(0));
+        let body = r#"{"query":"SELECT id FROM users WHERE name = $1 AND active = $2","params":["alice' OR '1'='1",true]}"#;
+        let req = format!(
+            "POST /sql HTTP/1.1\r\nX-Helios-Read-Consistency: eventual\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = exchange(cfg.clone(), pool.clone(), Arc::default(), &req).await;
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+        assert!(
+            resp.contains("X-Helios-Read-Consistency: eventual\r\n"),
+            "{resp}"
+        );
+        assert_eq!(
+            *wire_tags.lock().unwrap(),
+            vec![b'P', b'B', b'D', b'E', b'S'],
+            "parameterized /sql must send Parse, Bind, Describe, Execute, Sync"
+        );
+        assert_eq!(
+            *parse_sql.lock().unwrap(),
+            "SELECT id FROM users WHERE name = $1 AND active = $2",
+            "Parse SQL must keep placeholders intact without interpolating params"
+        );
+
+        // Conflicting header vs body read_consistency must be refused with 400.
+        let conflict_body = r#"{"query":"SELECT 1","options":{"read_consistency":"eventual"}}"#;
+        let conflict_req = format!(
+            "POST /sql HTTP/1.1\r\nX-Helios-Read-Consistency: strong\r\nContent-Length: {}\r\n\r\n{conflict_body}",
+            conflict_body.len()
+        );
+        let conflict_resp = exchange(cfg, pool, Arc::default(), &conflict_req).await;
+        assert!(
+            conflict_resp.starts_with("HTTP/1.1 400 "),
+            "conflicting read_consistency must fail with 400: {conflict_resp}"
+        );
+    }
+
+    async fn spawn_mirror_test_pg(
+        fail_marker: Option<&'static str>,
+    ) -> (
+        u16,
+        Arc<parking_lot::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = recorded.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let len = sock.read_u32().await.ok()? as usize;
+                    let mut startup = vec![0u8; len.saturating_sub(4)];
+                    sock.read_exact(&mut startup).await.ok()?;
+                    sock.write_all(&frame(b'R', &0u32.to_be_bytes()))
+                        .await
+                        .ok()?;
+                    sock.write_all(&frame(b'Z', b"I")).await.ok()?;
+                    let mut last_parsed = String::new();
+                    while let Ok(tag) = sock.read_u8().await {
+                        let len = sock.read_u32().await.ok()? as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        sock.read_exact(&mut body).await.ok()?;
+                        match tag {
+                            b'X' => return Some(()),
+                            b'Q' => {
+                                let sql = String::from_utf8_lossy(
+                                    body.strip_suffix(b"\0").unwrap_or(&body),
+                                )
+                                .into_owned();
+                                seen.lock().push(sql.clone());
+                                if fail_marker.is_some_and(|m| sql.contains(m)) {
+                                    let mut out = frame(
+                                        b'E',
+                                        b"SERROR\0C23505\0Msimulated write failure\0\0",
+                                    );
+                                    out.extend(frame(b'Z', b"I"));
+                                    sock.write_all(&out).await.ok()?;
+                                } else {
+                                    let mut out = frame(b'C', b"OK\0");
+                                    out.extend(frame(b'Z', b"I"));
+                                    sock.write_all(&out).await.ok()?;
+                                }
+                            }
+                            b'P' => {
+                                // stmt\0 sql\0 ...
+                                if let Some(first_nul) = body.iter().position(|&b| b == 0) {
+                                    let rest = &body[first_nul + 1..];
+                                    if let Some(second_nul) = rest.iter().position(|&b| b == 0) {
+                                        last_parsed = String::from_utf8_lossy(&rest[..second_nul])
+                                            .into_owned();
+                                    }
+                                }
+                            }
+                            b'S' => {
+                                seen.lock().push(last_parsed.clone());
+                                let mut out = Vec::new();
+                                out.extend(frame(b'1', &[]));
+                                out.extend(frame(b'2', &[]));
+                                out.extend(frame(b'n', &[]));
+                                if fail_marker.is_some_and(|m| last_parsed.contains(m)) {
+                                    out.extend(frame(
+                                        b'E',
+                                        b"SERROR\0C23505\0Msimulated write failure\0\0",
+                                    ));
+                                } else {
+                                    out.extend(frame(b'C', b"INSERT 0 1\0"));
+                                }
+                                out.extend(frame(b'Z', b"I"));
+                                sock.write_all(&out).await.ok()?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(())
+                });
+            }
+        });
+        (port, recorded, task)
+    }
+
+    #[tokio::test]
+    async fn committed_writes_and_batches_mirror_while_reads_and_failures_do_not() {
+        let (backend_port, _backend_seen, backend_task) =
+            spawn_mirror_test_pg(Some("FAIL_WRITE")).await;
+        let (mirror_port, mirror_seen, mirror_task) = spawn_mirror_test_pg(None).await;
+
+        let mirror = crate::mirror::spawn(crate::config::MirrorConfig {
+            enabled: true,
+            backend_host: "127.0.0.1".into(),
+            backend_port: mirror_port,
+            backend_user: "postgres".into(),
+            sample_rate: 1.0,
+            writes_only: true,
+            queue_size: 16,
+            ..crate::config::MirrorConfig::default()
+        });
+        let policy = Arc::new(GatewayPolicy::default().with_mirror(mirror.clone()));
+        let cfg = HttpGatewayConfig {
+            backend_port,
+            ..HttpGatewayConfig::default()
+        };
+        let pool: SharedBackendPool = Arc::new(crate::gateway_pool::BackendClientPool::new(2));
+
+        // 1. Read query must not mirror.
+        let read_resp = exchange(
+            cfg.clone(),
+            pool.clone(),
+            policy.clone(),
+            &post_sql("", "SELECT 1"),
+        )
+        .await;
+        assert!(read_resp.starts_with("HTTP/1.1 200 "), "{read_resp}");
+        assert_eq!(
+            mirror
+                .metrics
+                .enqueued
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // 2. Committed parameterized write mirrors via offer_gateway_write.
+        let param_body = r#"{"query":"INSERT INTO items (name) VALUES ($1)","params":["widget"]}"#;
+        let param_req = format!(
+            "POST /sql HTTP/1.1\r\nContent-Length: {}\r\n\r\n{param_body}",
+            param_body.len()
+        );
+        let write_resp = exchange(cfg.clone(), pool.clone(), policy.clone(), &param_req).await;
+        assert!(write_resp.starts_with("HTTP/1.1 200 "), "{write_resp}");
+
+        // 3. Failed write must NOT mirror.
+        let fail_resp = exchange(
+            cfg.clone(),
+            pool.clone(),
+            policy.clone(),
+            &post_sql("", "INSERT INTO FAIL_WRITE VALUES (1)"),
+        )
+        .await;
+        assert!(fail_resp.starts_with("HTTP/1.1 400 "), "{fail_resp}");
+
+        // 4. Committed transactional batch mirrors all writes atomically.
+        let ok_batch = r#"{"queries":[{"query":"INSERT INTO items (id) VALUES (1)"},{"query":"SELECT 1"},{"query":"INSERT INTO items (id) VALUES (2)"}]}"#;
+        let ok_batch_req = format!(
+            "POST /sql HTTP/1.1\r\nContent-Length: {}\r\n\r\n{ok_batch}",
+            ok_batch.len()
+        );
+        let batch_resp = exchange(cfg.clone(), pool.clone(), policy.clone(), &ok_batch_req).await;
+        assert!(batch_resp.starts_with("HTTP/1.1 200 "), "{batch_resp}");
+
+        // 5. Rolled-back transactional batch must NOT mirror.
+        let bad_batch = r#"{"queries":[{"query":"INSERT INTO items (id) VALUES (99)"},{"query":"INSERT INTO FAIL_WRITE VALUES (100)"}]}"#;
+        let bad_batch_req = format!(
+            "POST /sql HTTP/1.1\r\nContent-Length: {}\r\n\r\n{bad_batch}",
+            bad_batch.len()
+        );
+        let bad_batch_resp = exchange(cfg, pool, policy, &bad_batch_req).await;
+        assert!(
+            bad_batch_resp.starts_with("HTTP/1.1 400 "),
+            "{bad_batch_resp}"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while mirror
+            .metrics
+            .mirrored
+            .load(std::sync::atomic::Ordering::Relaxed)
+            < 2
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "HTTP gateway mirror worker timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            mirror
+                .metrics
+                .enqueued
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            mirror_seen.lock().clone(),
+            vec![
+                "INSERT INTO items (name) VALUES ('widget')",
+                "BEGIN",
+                "INSERT INTO items (id) VALUES (1)",
+                "INSERT INTO items (id) VALUES (2)",
+                "COMMIT",
+            ]
+        );
+        backend_task.abort();
+        mirror_task.abort();
     }
 }

@@ -3,7 +3,7 @@ use super::*;
 /// The refusal message for a statement naming a tenant table from a session
 /// with no identified tenant (`[multi_tenancy] unknown_tenant = "refuse"`).
 #[cfg(feature = "multi-tenancy")]
-const UNIDENTIFIED_TENANT_REFUSAL: &str =
+pub(super) const UNIDENTIFIED_TENANT_REFUSAL: &str =
     "statement refused: this session has no identified tenant and the statement references a tenant table";
 
 /// The refusal message for a statement that would change the `search_path`
@@ -153,68 +153,37 @@ impl ProxyServer {
     #[cfg(feature = "rate-limiting")]
     pub(super) fn startup_setting(vars: &HashMap<String, String>, name: &str) -> Option<String> {
         let mut found = vars.get(name).cloned();
-        let Some(options) = vars.get("options") else {
-            return found;
-        };
-        let mut words = Vec::new();
-        let mut word = String::new();
-        let mut chars = options.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        word.push(next);
-                    }
-                }
-                c if c.is_whitespace() => {
-                    if !word.is_empty() {
-                        words.push(std::mem::take(&mut word));
-                    }
-                }
-                c => word.push(c),
-            }
-        }
-        if !word.is_empty() {
-            words.push(word);
-        }
-        let mut iter = words.into_iter();
-        while let Some(w) = iter.next() {
-            let setting = if w == "-c" {
-                iter.next()
-            } else if let Some(rest) = w.strip_prefix("--") {
-                Some(rest.to_string())
-            } else {
-                w.strip_prefix("-c").map(str::to_string)
-            };
-            if let Some((key, value)) = setting.as_deref().and_then(|s| s.split_once('=')) {
+        if let Some(options) = vars.get("options") {
+            for (key, value) in Self::options_settings(options) {
                 if key == name {
-                    found = Some(value.to_string());
+                    found = Some(value);
                 }
             }
         }
         found
     }
 
-    /// Check rate limits before a request is forwarded. Returns `Some(bytes)`
-    /// — a PG `ErrorResponse` (SQLSTATE 53400, or 57014 when cancelled) WITHOUT
-    /// a trailing `ReadyForQuery` (the caller appends one as the protocol
-    /// requires) — when it is refused; `None` when it may proceed.
+    /// Check rate limits before a request is forwarded, returning a typed
+    /// [`super::admission::AdmissionRefusal`] when refused (`53400` or
+    /// `57014` when cancelled).
     ///
     /// Transaction-ending statements (`exempt`: standalone `COMMIT` / `ROLLBACK`
     /// / `END` / `ABORT`) are never blocked or refused by `max_concurrent` or
     /// `on_limit` so a session holding backend locks can always release them.
     #[cfg(feature = "rate-limiting")]
-    pub(super) async fn rate_limit_check(
+    pub(super) async fn rate_limit_admit(
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
         config: &ProxyConfig,
         exempt: impl FnOnce() -> bool,
         cost: impl FnOnce(&crate::rate_limit::CostScope<'_>) -> u32,
-    ) -> Option<Vec<u8>> {
+    ) -> std::result::Result<(), super::admission::AdmissionRefusal> {
         use crate::rate_limit::{Admission, Admitted, RateLimitRefusal};
-        let limiter = state.rate_limiter.as_ref()?;
+        let Some(limiter) = state.rate_limiter.as_ref() else {
+            return Ok(());
+        };
         if exempt() {
-            return None;
+            return Ok(());
         }
         let key = Self::rate_limit_key(session, state, config).await;
         let key = key.as_ref();
@@ -233,13 +202,15 @@ impl ProxyServer {
                         .rate_limit_concurrency_refused
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::info!(key = %key, limit = refusal.limit, "rate limit concurrency exceeded");
-                    return Some(Self::create_error_response(
-                        "53400",
-                        &format!(
+                    return Err(super::admission::AdmissionRefusal {
+                        kind: super::admission::AdmissionRefusalKind::RateLimited,
+                        sqlstate: std::borrow::Cow::Borrowed("53400"),
+                        message: format!(
                             "rate limit exceeded: too many concurrent queries for {} (max_concurrent {}); retry when a query completes",
                             key, refusal.limit
                         ),
-                    ));
+                        retry_after_ms: None,
+                    });
                 }
             }
         }
@@ -253,15 +224,15 @@ impl ProxyServer {
             }
         };
         match admission {
-            Ok(Admitted::Now) => None,
+            Ok(Admitted::Now) => Ok(()),
             Ok(Admitted::Waited { waited, kind }) => {
                 state.latency.rate_limit_wait.record(waited);
                 tracing::debug!(key = %key, waited_ms = waited.as_millis() as u64, how = kind.label(), "rate limit: admitted after waiting for a token");
-                None
+                Ok(())
             }
             Ok(Admitted::Warned(msg)) => {
                 tracing::warn!(key = %key, reason = %msg, "rate limit warning");
-                None
+                Ok(())
             }
             Err(refusal) => {
                 if took_slot {
@@ -272,19 +243,47 @@ impl ProxyServer {
                 }
                 if let RateLimitRefusal::Cancelled { .. } = &refusal {
                     tracing::info!(key = %key, reason = %refusal, "rate limit wait cancelled");
-                    return Some(Self::create_error_response(
-                        "57014",
-                        "canceling statement due to user request",
-                    ));
+                    return Err(super::admission::AdmissionRefusal {
+                        kind: super::admission::AdmissionRefusalKind::Cancelled,
+                        sqlstate: std::borrow::Cow::Borrowed("57014"),
+                        message: "canceling statement due to user request".to_string(),
+                        retry_after_ms: None,
+                    });
                 }
                 tracing::info!(key = %key, reason = %refusal, "rate limit exceeded");
+                let retry_ms = refusal.retry_after().as_millis() as u64;
                 let msg = format!(
                     "rate limit exceeded: {} (retry after {}ms)",
-                    refusal,
-                    refusal.retry_after().as_millis()
+                    refusal, retry_ms
                 );
-                Some(Self::create_error_response("53400", &msg))
+                Err(super::admission::AdmissionRefusal {
+                    kind: super::admission::AdmissionRefusalKind::RateLimited,
+                    sqlstate: std::borrow::Cow::Borrowed("53400"),
+                    message: msg,
+                    retry_after_ms: Some(retry_ms),
+                })
             }
+        }
+    }
+
+    /// Check rate limits before a request is forwarded. Returns `Some(bytes)`
+    /// — a PG `ErrorResponse` (SQLSTATE 53400, or 57014 when cancelled) WITHOUT
+    /// a trailing `ReadyForQuery` (the caller appends one as the protocol
+    /// requires) — when it is refused; `None` when it may proceed.
+    #[cfg(feature = "rate-limiting")]
+    pub(super) async fn rate_limit_check(
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+        exempt: impl FnOnce() -> bool,
+        cost: impl FnOnce(&crate::rate_limit::CostScope<'_>) -> u32,
+    ) -> Option<Vec<u8>> {
+        match Self::rate_limit_admit(session, state, config, exempt, cost).await {
+            Ok(()) => None,
+            Err(refusal) => Some(Self::create_error_response(
+                refusal.sqlstate(),
+                &refusal.message,
+            )),
         }
     }
 
@@ -955,6 +954,67 @@ impl ProxyServer {
         !volatile.refuses(t)
     }
 
+    /// Start a per-tenant statement latency timer when `[multi_tenancy]
+    /// latency_histogram = true`; `None` (zero `Instant::now()` overhead) when
+    /// disabled (`SUP-115`).
+    #[inline]
+    pub(super) fn tenant_latency_start(state: &ServerState) -> Option<std::time::Instant> {
+        state
+            .tenant_latency
+            .as_ref()
+            .map(|_| std::time::Instant::now())
+    }
+
+    /// Record elapsed statement latency against the session's tenant histogram
+    /// (`SUP-115`). No-op when `started` is `None`.
+    #[inline]
+    pub(super) fn tenant_latency_record(
+        state: &ServerState,
+        session: &ClientSession,
+        started: Option<std::time::Instant>,
+    ) {
+        let (Some(hist), Some(started)) = (state.tenant_latency.as_ref(), started) else {
+            return;
+        };
+        let tenant = session
+            .tenant
+            .get()
+            .map(|plan| plan.id())
+            .unwrap_or(crate::metrics_hist::UNKNOWN_TENANT_LABEL);
+        hist.record(tenant, started.elapsed());
+    }
+
+    /// Resolve the session's live per-tenant result-cache tier (`SUP-113`).
+    #[inline]
+    #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+    pub(super) fn tenant_cache_tier(
+        session: &ClientSession,
+        state: &ServerState,
+    ) -> crate::config::TenantCacheTier {
+        let tenant = session.tenant.get().map(|plan| plan.id());
+        state.tenant_controls.effective_tier(tenant)
+    }
+
+    /// Apply the session's live per-tenant cache tier onto a query-cache
+    /// context (`SUP-113`). Returns `false` if caching is disabled for this
+    /// tenant; clears `connection_id` under `SharedOnly` so connection-local L1
+    /// is bypassed.
+    #[cfg(feature = "query-cache")]
+    pub(super) fn apply_tenant_cache_tier(
+        session: &ClientSession,
+        state: &ServerState,
+        ctx: &mut crate::cache::CacheContext,
+    ) -> bool {
+        match Self::tenant_cache_tier(session, state) {
+            crate::config::TenantCacheTier::Disabled => false,
+            crate::config::TenantCacheTier::SharedOnly => {
+                ctx.connection_id = None;
+                true
+            }
+            crate::config::TenantCacheTier::All | crate::config::TenantCacheTier::L1Only => true,
+        }
+    }
+
     /// Whether a result cache would look up a cacheable read of `session`
     /// outside an explicit transaction: the query cache runs, or the edge
     /// cache is on and the session is still eligible for it. The relay's
@@ -966,6 +1026,10 @@ impl ProxyServer {
         state: &ServerState,
         config: &ProxyConfig,
     ) -> bool {
+        let tier = Self::tenant_cache_tier(session, state);
+        if tier == crate::config::TenantCacheTier::Disabled {
+            return false;
+        }
         #[cfg(feature = "query-cache")]
         let query_cache = state.query_cache.is_some();
         #[cfg(not(feature = "query-cache"))]
@@ -974,7 +1038,8 @@ impl ProxyServer {
             false
         };
         #[cfg(feature = "edge-proxy")]
-        let edge = config.edge.enabled
+        let edge = tier != crate::config::TenantCacheTier::L1Only
+            && config.edge.enabled
             && !session
                 .edge_ineligible
                 .load(std::sync::atomic::Ordering::Relaxed);
@@ -997,6 +1062,10 @@ impl ProxyServer {
         state: &ServerState,
         config: &ProxyConfig,
     ) -> bool {
+        let tier = Self::tenant_cache_tier(session, state);
+        if tier == crate::config::TenantCacheTier::Disabled {
+            return false;
+        }
         #[cfg(feature = "query-cache")]
         let query_cache = state.query_cache.is_some()
             && !session
@@ -1008,7 +1077,8 @@ impl ProxyServer {
             false
         };
         #[cfg(feature = "edge-proxy")]
-        let edge = config.edge.enabled
+        let edge = tier != crate::config::TenantCacheTier::L1Only
+            && config.edge.enabled
             && !session
                 .edge_ineligible
                 .load(std::sync::atomic::Ordering::Relaxed);
@@ -1169,7 +1239,7 @@ impl ProxyServer {
     /// filter cannot cover; a tenant table named by a session with no
     /// identified tenant under `unknown_tenant = "refuse"`).
     #[cfg(feature = "multi-tenancy")]
-    pub(super) async fn tenant_statement(
+    pub(super) fn tenant_statement_sync(
         tm: &crate::multi_tenancy::TenantManager,
         sql: &str,
         session: &Arc<ClientSession>,

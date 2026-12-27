@@ -1820,31 +1820,22 @@ impl McpServer {
         policy
             .check_hba(cfg.enforce_hba, gateway.peer, effective_user, target_db)
             .map_err(|denied| denied.to_string())?;
-        policy.observe_sql(sql, gateway.tenant);
-        let guard = policy
-            .admit_request_guarded(RequestIdentity {
+        let admitted = crate::server::admission::admit_gateway_statement(
+            crate::server::admission::AdmissionEntryPoint::McpQuery,
+            sql,
+            policy,
+            RequestIdentity {
                 peer: gateway.peer,
                 user: effective_user,
                 database: target_db,
                 tenant: gateway.tenant,
                 sql: Some(sql),
-            })
-            .await
-            .map_err(|denied| denied.to_string())?;
-        let rewritten = policy.rewrite(sql);
-        let filtered = policy
-            .tenant_sql(&rewritten, gateway.tenant)
-            .map_err(|denied| denied.to_string())?;
-        // Borrowed: the tenant filter left the rewritten text as it was.
-        let filtered = match filtered {
-            Cow::Borrowed(_) => None,
-            Cow::Owned(text) => Some(text),
-        };
-        let text = match filtered {
-            Some(text) => Cow::Owned(text),
-            None => rewritten,
-        };
-        Ok((text, guard))
+            },
+            crate::server::admission::RateLimitMode::Check,
+        )
+        .await
+        .map_err(|refusal| refusal.message)?;
+        Ok((admitted.sql, admitted.rate_guard))
     }
 
     /// Run the final statement ([`Self::prepare_sql_on_db`]) on the backend: the
@@ -1922,6 +1913,10 @@ impl McpServer {
             }
         }
         let started = policy.has_analytics().then(std::time::Instant::now);
+        let on_base_db = target_db == cfg.backend_database.as_deref();
+        let mirror_flip_epoch = (!read_only && on_base_db)
+            .then(|| policy.mirror_flip_epoch())
+            .flatten();
         let (max_rows, max_bytes) = (cfg.max_result_rows, cfg.max_result_bytes);
         let res = if read_only {
             client
@@ -1939,6 +1934,13 @@ impl McpServer {
         match res {
             Ok(bounded) => {
                 policy.record(&node, true, "");
+                if !read_only
+                    && on_base_db
+                    && policy.has_mirror()
+                    && crate::mirror::is_mirror_write_sql(sql)
+                {
+                    policy.offer_gateway_write(sql, Vec::new(), mirror_flip_epoch);
+                }
                 if let Some(started) = started {
                     policy.record_analytics(crate::gateway_policy::GatewayAnalyticsSample {
                         sql,
@@ -3588,6 +3590,207 @@ mod tests {
             .unwrap();
         let (_, text) = text_of(&allowed);
         assert!(text.contains("backend connect"), "{text}");
+    }
+
+    async fn spawn_mcp_mirror_pg(
+        fail_marker: Option<&'static str>,
+    ) -> (
+        u16,
+        Arc<parking_lot::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = recorded.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let len = sock.read_u32().await.ok()? as usize;
+                    let mut startup = vec![0u8; len.saturating_sub(4)];
+                    sock.read_exact(&mut startup).await.ok()?;
+                    sock.write_all(&frame(b'R', &0u32.to_be_bytes()))
+                        .await
+                        .ok()?;
+                    sock.write_all(&frame(b'Z', b"I")).await.ok()?;
+                    while let Ok(tag) = sock.read_u8().await {
+                        let len = sock.read_u32().await.ok()? as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        sock.read_exact(&mut body).await.ok()?;
+                        match tag {
+                            b'X' => return Some(()),
+                            b'Q' => {
+                                let sql = String::from_utf8_lossy(
+                                    body.strip_suffix(b"\0").unwrap_or(&body),
+                                )
+                                .into_owned();
+                                seen.lock().push(sql.clone());
+                                if fail_marker.is_some_and(|m| sql.contains(m)) {
+                                    let mut out = frame(
+                                        b'E',
+                                        b"SERROR\0C23505\0Msimulated write failure\0\0",
+                                    );
+                                    out.extend(frame(b'Z', b"I"));
+                                    sock.write_all(&out).await.ok()?;
+                                } else {
+                                    let mut out = frame(b'C', b"OK\0");
+                                    out.extend(frame(b'Z', b"I"));
+                                    sock.write_all(&out).await.ok()?;
+                                }
+                            }
+                            b'S' => {
+                                let mut out = Vec::new();
+                                out.extend(frame(b'1', &[]));
+                                out.extend(frame(b'2', &[]));
+                                out.extend(frame(b'n', &[]));
+                                out.extend(frame(b'C', b"SELECT 0\0"));
+                                out.extend(frame(b'Z', b"I"));
+                                sock.write_all(&out).await.ok()?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(())
+                });
+            }
+        });
+        (port, recorded, task)
+    }
+
+    #[tokio::test]
+    async fn mcp_committed_writes_mirror_while_reads_readonly_and_failures_do_not() {
+        let (backend_port, _backend_seen, backend_task) =
+            spawn_mcp_mirror_pg(Some("FAIL_WRITE")).await;
+        let (mirror_port, mirror_seen, mirror_task) = spawn_mcp_mirror_pg(None).await;
+
+        let mirror = crate::mirror::spawn(crate::config::MirrorConfig {
+            enabled: true,
+            backend_host: "127.0.0.1".into(),
+            backend_port: mirror_port,
+            backend_user: "postgres".into(),
+            sample_rate: 1.0,
+            writes_only: true,
+            queue_size: 16,
+            ..crate::config::MirrorConfig::default()
+        });
+        let policy = crate::gateway_policy::GatewayPolicy::default().with_mirror(mirror.clone());
+        let pool: crate::gateway_pool::SharedBackendPool =
+            Arc::new(crate::gateway_pool::BackendClientPool::new(2));
+        let admission = tokio::sync::Semaphore::new(4);
+        let principal: Arc<str> = Arc::from(MCP_DEFAULT_PRINCIPAL);
+        let gw = Gateway {
+            pool: &pool,
+            policy: &policy,
+            peer: None,
+            tenant: None,
+            principal: &principal,
+            backend_auth: None,
+            min_lsn: None,
+            #[cfg(feature = "query-cache")]
+            cache: None,
+            memory: None,
+            #[cfg(feature = "oads")]
+            oads_ctx: None,
+            #[cfg(feature = "oads")]
+            oads_out_headers: parking_lot::Mutex::new(Vec::new()),
+        };
+
+        let call_query = |sql: &str| {
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "query", "arguments": { "sql": sql } }
+            })
+            .to_string()
+        };
+
+        // 1. Read-only mode read does not mirror.
+        let ro_cfg = McpConfig {
+            backend_port,
+            read_only: true,
+            ..McpConfig::default()
+        };
+        let ro_resp =
+            McpServer::dispatch_with(&call_query("SELECT 1"), &ro_cfg, None, &gw, &admission)
+                .await
+                .unwrap();
+        assert!(
+            !ro_resp["result"]["isError"].as_bool().unwrap_or(false),
+            "{ro_resp}"
+        );
+        assert_eq!(mirror.metrics.enqueued.load(Ordering::Relaxed), 0);
+
+        // 2. Writable mode read does not mirror.
+        let rw_cfg = McpConfig {
+            backend_port,
+            read_only: false,
+            ..McpConfig::default()
+        };
+        let rd_resp =
+            McpServer::dispatch_with(&call_query("SELECT 1"), &rw_cfg, None, &gw, &admission)
+                .await
+                .unwrap();
+        assert!(
+            !rd_resp["result"]["isError"].as_bool().unwrap_or(false),
+            "{rd_resp}"
+        );
+        assert_eq!(mirror.metrics.enqueued.load(Ordering::Relaxed), 0);
+
+        // 3. Failed write does not mirror.
+        let fail_resp = McpServer::dispatch_with(
+            &call_query("INSERT INTO FAIL_WRITE VALUES (1)"),
+            &rw_cfg,
+            None,
+            &gw,
+            &admission,
+        )
+        .await
+        .unwrap();
+        assert!(
+            fail_resp["result"]["isError"].as_bool().unwrap_or(false),
+            "{fail_resp}"
+        );
+        assert_eq!(mirror.metrics.enqueued.load(Ordering::Relaxed), 0);
+
+        // 4. Committed write mirrors via offer_gateway_write.
+        let ok_resp = McpServer::dispatch_with(
+            &call_query("INSERT INTO mcp_events (v) VALUES ('ok')"),
+            &rw_cfg,
+            None,
+            &gw,
+            &admission,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !ok_resp["result"]["isError"].as_bool().unwrap_or(false),
+            "{ok_resp}"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while mirror.metrics.mirrored.load(Ordering::Relaxed) < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "MCP mirror worker timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(mirror.metrics.enqueued.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            mirror_seen.lock().clone(),
+            vec!["INSERT INTO mcp_events (v) VALUES ('ok')"]
+        );
+        backend_task.abort();
+        mirror_task.abort();
     }
 }
 

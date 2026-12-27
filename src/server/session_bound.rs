@@ -215,12 +215,44 @@ fn whole_text_marks(sql: &str) -> u8 {
 
 /// What one statement does to the marks.
 pub(super) fn statement_effect(sql: &str) -> Effect {
+    let has_paren = memchr::memchr(b'(', sql.as_bytes()).is_some();
     let mut effect = Effect::default();
-    if ProxyServer::takes_session_lock(sql.as_bytes()) {
+    if has_paren && ProxyServer::takes_session_lock(sql.as_bytes()) {
         effect = Effect::set(ADVISORY_LOCK);
     }
     let head = crate::protocol::skip_leading_comments(sql);
     let kw = |k: &str| crate::protocol::leads_with_keyword(head.as_bytes(), k);
+    // Fast path for the dominant read/DML statements (`SELECT`, `WITH`,
+    // `INSERT`, `UPDATE`, `DELETE`): skip the 10 unrelated DDL/session
+    // keyword checks below.
+    if kw("SELECT") || kw("WITH") {
+        let mut made = 0u8;
+        if crate::protocol::contains_ci(head, "into") && selects_into_temporary(head) {
+            made |= TEMP_OBJECTS;
+        }
+        if has_paren
+            && crate::protocol::contains_ci(head, "set_config")
+            && ProxyServer::tr_sets_config(head)
+        {
+            made |= SETTINGS;
+        }
+        if made != 0 {
+            return effect.then(Effect::set(made));
+        }
+        if has_paren && ProxyServer::calls_unlock_all(head) {
+            return effect.then(Effect::clear(ADVISORY_LOCK));
+        }
+        return effect;
+    }
+    if kw("INSERT") || kw("UPDATE") || kw("DELETE") {
+        if has_paren
+            && crate::protocol::contains_ci(head, "set_config")
+            && ProxyServer::tr_sets_config(head)
+        {
+            return effect.then(Effect::set(SETTINGS));
+        }
+        return effect;
+    }
     let words = |n: usize| ProxyServer::tr_lead_words(head, n);
     let word_is =
         |w: &[(usize, usize, bool)], i: usize, k: &str| ProxyServer::tr_word_is(head, w, i, k);
@@ -235,13 +267,6 @@ pub(super) fn statement_effect(sql: &str) -> Effect {
         } else {
             0
         }
-    } else if (kw("SELECT") || kw("WITH"))
-        // SELECT ... INTO [TEMP | TEMPORARY] [TABLE] t; any other SELECT
-        // falls through to the `set_config` check below.
-        && crate::protocol::contains_ci(head, "into")
-        && selects_into_temporary(head)
-    {
-        TEMP_OBJECTS
     } else if kw("DECLARE") {
         if declares_with_hold(head) {
             HELD_CURSOR
@@ -264,7 +289,9 @@ pub(super) fn statement_effect(sql: &str) -> Effect {
             0
         }
     } else if kw("USE")
-        || (crate::protocol::contains_ci(head, "set_config") && ProxyServer::tr_sets_config(head))
+        || (has_paren
+            && crate::protocol::contains_ci(head, "set_config")
+            && ProxyServer::tr_sets_config(head))
     {
         SETTINGS
     } else {
@@ -300,7 +327,7 @@ pub(super) fn statement_effect(sql: &str) -> Effect {
         } else {
             0
         }
-    } else if ProxyServer::calls_unlock_all(head) {
+    } else if has_paren && ProxyServer::calls_unlock_all(head) {
         ADVISORY_LOCK
     } else {
         0

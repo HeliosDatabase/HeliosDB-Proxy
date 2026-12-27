@@ -124,6 +124,15 @@ impl<'a> StmtFacts<'a> {
         }
     }
 
+    /// Facts for a simple `Query` message whose UTF-8 SQL slice was already
+    /// validated by the caller (avoids repeating the NUL scan + UTF-8 check).
+    pub(super) fn of_validated_query(msg: &'a Message, sql: Option<&'a str>) -> Self {
+        match sql {
+            Some(s) => Self::new(s),
+            None => Self::unreadable(&msg.payload),
+        }
+    }
+
     /// Facts for text that is not UTF-8 (a `client_encoding` such as LATIN1).
     /// Its first word still tells a write. The facts that take the whole text
     /// get the answer that is safe for any statement: parked as clean, the

@@ -63,6 +63,8 @@ pub enum PolicyDenied {
     TenantQueryLimit { message: String },
     /// `[[hba]]` host-based admission denied the request.
     Hba { reason: String },
+    /// A WASM plugin (`pre_query`, `rewrite`, or `route`) blocked the statement.
+    PluginBlocked { reason: String },
 }
 
 impl PolicyDenied {
@@ -73,7 +75,8 @@ impl PolicyDenied {
             PolicyDenied::CircuitOpen { .. } => 503,
             PolicyDenied::Tenant { .. }
             | PolicyDenied::TenantStatement { .. }
-            | PolicyDenied::Hba { .. } => 403,
+            | PolicyDenied::Hba { .. }
+            | PolicyDenied::PluginBlocked { .. } => 403,
             PolicyDenied::TenantQueryLimit { .. } => 429,
         }
     }
@@ -99,6 +102,7 @@ impl std::fmt::Display for PolicyDenied {
             PolicyDenied::TenantStatement { reason } => write!(f, "{reason}"),
             PolicyDenied::TenantQueryLimit { message } => write!(f, "{message}"),
             PolicyDenied::Hba { reason } => write!(f, "{reason}"),
+            PolicyDenied::PluginBlocked { reason } => write!(f, "{reason}"),
         }
     }
 }
@@ -357,9 +361,127 @@ pub struct GatewayPolicy {
     /// Optional OADS hook registry (`[oads]` + `ProxyServer::with_oads_registry`).
     #[cfg(feature = "oads")]
     oads: Option<Arc<crate::oads::OadsRegistry>>,
+    /// Shared WASM plugin manager (`[plugins]`), invoked by the unified
+    /// admission pipeline (`src/server/admission.rs`) on every gateway SQL
+    /// statement.
+    #[cfg(feature = "wasm-plugins")]
+    plugin_manager: Option<Arc<crate::plugins::PluginManager>>,
+    /// Continuous traffic mirror handle (`[mirror] enabled`) for committed
+    /// gateway writes.
+    mirror: Option<crate::mirror::MirrorHandle>,
 }
 
 impl GatewayPolicy {
+    /// Attach the daemon's [`crate::plugins::PluginManager`] so gateways run
+    /// the same `pre_query`, `rewrite`, and `route` hooks as PG wire.
+    #[cfg(feature = "wasm-plugins")]
+    pub fn with_plugin_manager(mut self, pm: Arc<crate::plugins::PluginManager>) -> Self {
+        self.plugin_manager = Some(pm);
+        self
+    }
+
+    #[cfg(feature = "wasm-plugins")]
+    pub(crate) fn plugin_manager(&self) -> Option<&Arc<crate::plugins::PluginManager>> {
+        self.plugin_manager.as_ref()
+    }
+
+    #[cfg(feature = "query-rewriting")]
+    pub(crate) fn rewriter(&self) -> Option<&Arc<crate::rewriter::QueryRewriter>> {
+        self.rewriter.as_ref()
+    }
+
+    #[cfg(feature = "multi-tenancy")]
+    pub(crate) fn tenant_manager(&self) -> Option<&Arc<crate::multi_tenancy::TenantManager>> {
+        self.tenancy.as_ref().map(|(tm, _)| tm)
+    }
+
+    #[cfg(feature = "anomaly-detection")]
+    pub(crate) fn anomaly_enabled(&self) -> bool {
+        self.anomaly.as_ref().is_some_and(|a| a.is_enabled())
+    }
+
+    #[cfg(feature = "rate-limiting")]
+    pub(crate) fn rate_limiting_enabled(&self) -> bool {
+        self.rate_limiter.is_some()
+    }
+
+    /// Attach the traffic mirror handle so committed HTTP, GraphQL, and MCP
+    /// writes feed [`crate::mirror::MirrorHandle::offer_gateway_write`].
+    pub fn with_mirror(mut self, mirror: crate::mirror::MirrorHandle) -> Self {
+        self.mirror = Some(mirror);
+        self
+    }
+
+    /// Whether a traffic mirror handle is attached to this policy.
+    #[inline]
+    pub fn has_mirror(&self) -> bool {
+        self.mirror.is_some()
+    }
+
+    /// Capture the current mirror cutover flip epoch before executing a
+    /// gateway write or transaction (`None` when mirroring is disabled).
+    #[inline]
+    pub fn mirror_flip_epoch(&self) -> Option<u64> {
+        self.mirror.as_ref().map(|m| m.flip_epoch())
+    }
+
+    /// Mirror one committed gateway write statement (no-op when mirroring is
+    /// disabled). Call only after the backend confirms the write committed.
+    pub fn offer_gateway_write(
+        &self,
+        sql: &str,
+        params: Vec<Option<String>>,
+        tx_flip_epoch: Option<u64>,
+    ) -> bool {
+        let Some(mirror) = &self.mirror else {
+            return false;
+        };
+        mirror.offer_gateway_write(sql, params, tx_flip_epoch)
+    }
+
+    /// Mirror one committed gateway write statement with typed [`crate::backend::ParamValue`]
+    /// parameters (no-op when mirroring is disabled, avoiding parameter conversion).
+    pub fn offer_gateway_param_write(
+        &self,
+        sql: &str,
+        params: &[crate::backend::ParamValue],
+        tx_flip_epoch: Option<u64>,
+    ) -> bool {
+        let Some(mirror) = &self.mirror else {
+            return false;
+        };
+        let encoded = crate::mirror::param_values_to_strings(params);
+        mirror.offer_gateway_write(sql, encoded, tx_flip_epoch)
+    }
+
+    /// Mirror a committed multi-statement gateway transaction (e.g. HTTP `/sql`
+    /// transactional batch). Uses [`crate::mirror::MirrorHandle::offer_gateway_write`]
+    /// for single-write batches and [`crate::mirror::MirrorHandle::offer_committed_tx`]
+    /// to preserve transaction boundaries for multi-write batches.
+    pub fn offer_gateway_committed_writes(
+        &self,
+        mut statements: Vec<crate::mirror::MirrorStatement>,
+        tx_flip_epoch: Option<u64>,
+    ) -> bool {
+        let Some(mirror) = &self.mirror else {
+            return false;
+        };
+        match statements.len() {
+            0 => false,
+            1 => {
+                let stmt = statements.remove(0);
+                mirror.offer_gateway_write(&stmt.sql, stmt.params, tx_flip_epoch)
+            }
+            _ => mirror.offer_committed_tx(crate::mirror::CommittedTx {
+                tx_seq: 0,
+                flip_epoch: tx_flip_epoch.unwrap_or_else(|| mirror.flip_epoch()),
+                origin: crate::mirror::MirrorOrigin::Gateway,
+                statements,
+                pre_flip: true,
+                committed_at_ms: 0,
+            }),
+        }
+    }
     /// Attach an [`crate::oads::OadsRegistry`] for HTTP `/sql` and MCP gateway hooks.
     #[cfg(feature = "oads")]
     pub fn with_oads_registry(mut self, registry: Option<Arc<crate::oads::OadsRegistry>>) -> Self {
@@ -1308,6 +1430,7 @@ impl std::fmt::Debug for GatewayPolicy {
         d.field("auth_gateway", &self.auth_gateway.is_some());
         #[cfg(feature = "anomaly-detection")]
         d.field("anomaly", &self.anomaly.is_some());
+        d.field("mirror", &self.mirror.is_some());
         d.finish()
     }
 }

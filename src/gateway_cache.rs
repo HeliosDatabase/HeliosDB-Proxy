@@ -403,10 +403,16 @@ mod rules {
 
     /// Lookup result from [`GatewayResultCache`].
     pub enum GatewayLookup {
-        /// Cached JSON payload and its current age.
-        Hit { data: Bytes, age: Duration },
+        /// Cached JSON payload, its current age, and the primary LSN observed
+        /// when the entry was produced (`0` when unknown).
+        Hit {
+            data: Bytes,
+            age: Duration,
+            lsn: u64,
+        },
         /// Cache miss: execute on the backend, call [`GatewayResultCache::resolve_miss_dependencies`]
-        /// before running the statement, and pass this ticket to [`GatewayResultCache::store`].
+        /// before running the statement, and pass this ticket to [`GatewayResultCache::store`]
+        /// (or [`GatewayResultCache::store_at_lsn`]).
         Miss(Box<StoreTicket>),
         /// Bypassed without consulting or populating the cache.
         Bypass(Option<Ineligible>),
@@ -529,7 +535,20 @@ mod rules {
 
         /// Look up `sql` under `key`, recording `hit`, `miss`, or `bypass`.
         pub async fn lookup(&self, sql: &str, key: &GatewayKey<'_>) -> GatewayLookup {
-            self.lookup_hinted(sql, key, self.ttl_secs, self.ttl_hint.as_deref())
+            self.lookup_hinted(sql, key, self.ttl_secs, self.ttl_hint.as_deref(), None)
+                .await
+        }
+
+        /// Look up `sql` under `key`, serving a cached entry only when its
+        /// observed LSN is at least `min_lsn` (when `Some`); otherwise treat
+        /// the stale entry as a miss and refresh.
+        pub async fn lookup_with_min_lsn(
+            &self,
+            sql: &str,
+            key: &GatewayKey<'_>,
+            min_lsn: Option<u64>,
+        ) -> GatewayLookup {
+            self.lookup_hinted(sql, key, self.ttl_secs, self.ttl_hint.as_deref(), min_lsn)
                 .await
         }
 
@@ -540,10 +559,23 @@ mod rules {
             key: &GatewayKey<'_>,
             ttl: Duration,
         ) -> GatewayLookup {
+            self.lookup_capped_with_min_lsn(sql, key, ttl, None).await
+        }
+
+        /// Look up `sql` under `key` with an explicit per-call `ttl` cap and
+        /// optional causal `min_lsn` floor.
+        pub async fn lookup_capped_with_min_lsn(
+            &self,
+            sql: &str,
+            key: &GatewayKey<'_>,
+            ttl: Duration,
+            min_lsn: Option<u64>,
+        ) -> GatewayLookup {
             let secs = ttl.as_secs().max(1);
             let secs = self.ttl_secs.map_or(secs, |cap| cap.min(secs));
             let hint = format!("/*helios:cache_ttl={secs}*/");
-            self.lookup_hinted(sql, key, Some(secs), Some(&hint)).await
+            self.lookup_hinted(sql, key, Some(secs), Some(&hint), min_lsn)
+                .await
         }
 
         async fn lookup_hinted(
@@ -552,6 +584,7 @@ mod rules {
             key: &GatewayKey<'_>,
             ttl_secs: Option<u64>,
             hint: Option<&str>,
+            min_lsn: Option<u64>,
         ) -> GatewayLookup {
             if let Err(why) = self.rules.verdict(sql) {
                 record(self.gateway, CacheOutcome::Bypass);
@@ -608,13 +641,19 @@ mod rules {
                 if let CacheLookup::Hit { result, .. } = lookup {
                     let covers_all = known_deps.iter().all(|d| result.tables.contains(d));
                     if covers_all {
-                        record(self.gateway, CacheOutcome::Hit);
-                        return GatewayLookup::Hit {
-                            age: result.cached_at.elapsed(),
-                            data: result.data,
-                        };
+                        if let Some((entry_lsn, data)) = decode_entry_payload(result.data) {
+                            if min_lsn.is_none_or(|req| entry_lsn >= req) {
+                                record(self.gateway, CacheOutcome::Hit);
+                                return GatewayLookup::Hit {
+                                    age: result.cached_at.elapsed(),
+                                    data,
+                                    lsn: entry_lsn,
+                                };
+                            }
+                        }
                     }
-                    // Existing entry predates resolved dependencies; force a miss prep.
+                    // Existing entry predates resolved dependencies or was produced
+                    // below the caller's requested min_lsn; force a miss prep to refresh.
                     let force_hint = match ttl_secs {
                         Some(secs) => format!("/*helios:cache_ttl={secs},cache_refresh*/"),
                         None => "/*helios:cache_refresh*/".to_string(),
@@ -729,7 +768,23 @@ mod rules {
         }
 
         /// Store the fetched JSON payload `data` (`rows` rows) for `sql` using `ticket`.
+        ///
+        /// Equivalent to [`Self::store_at_lsn`] with `lsn = 0` (unknown primary LSN).
         pub async fn store(&self, sql: &str, ticket: Box<StoreTicket>, data: Bytes, rows: usize) {
+            self.store_at_lsn(sql, ticket, data, rows, 0).await;
+        }
+
+        /// Store the fetched JSON payload `data` (`rows` rows) for `sql` using
+        /// `ticket`, stamped with the primary LSN `lsn` observed before the
+        /// query executed (`0` when unknown).
+        pub async fn store_at_lsn(
+            &self,
+            sql: &str,
+            ticket: Box<StoreTicket>,
+            data: Bytes,
+            rows: usize,
+            lsn: u64,
+        ) {
             let ticket = *ticket;
             if ticket.abort_store || ticket.pending_deps.is_some() {
                 ticket.prep.end_flight();
@@ -740,7 +795,7 @@ mod rules {
                     sql,
                     &ticket.context,
                     &ticket.prep,
-                    data,
+                    encode_entry_payload(lsn, data),
                     rows,
                     Duration::ZERO,
                 )
@@ -751,6 +806,23 @@ mod rules {
         pub fn note_heliosdb_backend(&self) {
             self.cache.note_heliosdb_backend();
         }
+    }
+
+    const LSN_PREFIX_LEN: usize = std::mem::size_of::<u64>();
+
+    pub(super) fn encode_entry_payload(lsn: u64, data: Bytes) -> Bytes {
+        let mut buf = bytes::BytesMut::with_capacity(LSN_PREFIX_LEN + data.len());
+        buf.extend_from_slice(&lsn.to_be_bytes());
+        buf.extend_from_slice(&data);
+        buf.freeze()
+    }
+
+    pub(super) fn decode_entry_payload(raw: Bytes) -> Option<(u64, Bytes)> {
+        if raw.len() < LSN_PREFIX_LEN {
+            return None;
+        }
+        let lsn = u64::from_be_bytes(raw[..LSN_PREFIX_LEN].try_into().ok()?);
+        Some((lsn, raw.slice(LSN_PREFIX_LEN..)))
     }
 
     fn field(hasher: &mut sha2::Sha256, bytes: &[u8]) {
@@ -966,6 +1038,145 @@ mod tests {
                 GatewayLookup::Miss(_)
             ),
             "write to base table `orders` must invalidate cached view `orders_v`"
+        );
+    }
+
+    #[cfg(feature = "query-cache")]
+    #[tokio::test]
+    async fn lsn_stamped_entries_hit_at_or_below_lsn_and_refresh_above() {
+        use crate::cache::{CacheConfig, QueryCache};
+        use std::sync::Arc;
+
+        // Framing round-trip and malformed-payload rejection.
+        let framed = rules::encode_entry_payload(
+            0x1234_5678_9abc_def0,
+            bytes::Bytes::from_static(b"{\"ok\":true}"),
+        );
+        assert_eq!(framed.len(), 8 + 11);
+        assert_eq!(
+            rules::decode_entry_payload(framed),
+            Some((
+                0x1234_5678_9abc_def0,
+                bytes::Bytes::from_static(b"{\"ok\":true}")
+            ))
+        );
+        assert_eq!(
+            rules::decode_entry_payload(bytes::Bytes::from_static(b"short")),
+            None
+        );
+
+        let qc = Arc::new(QueryCache::new(CacheConfig::default()));
+        let rules = CacheRules::new(
+            Arc::new(crate::sql_text::VolatileScan::new(
+                std::iter::empty::<&str>(),
+            )),
+            None,
+            true,
+        );
+        let http_cache = GatewayResultCache::new(
+            GatewayKind::Http,
+            qc.clone(),
+            rules.clone(),
+            ("127.0.0.1", 5432, "postgres", Some("app")),
+        );
+        let key = GatewayKey {
+            principal: Some("alice"),
+            tenant: Some("acme"),
+            params: &[],
+            shape: b"object",
+        };
+        let sql = "SELECT id FROM items WHERE id = 1";
+
+        // 1. Cold miss -> store at LSN 0x1000.
+        let ticket = match http_cache.lookup_with_min_lsn(sql, &key, None).await {
+            GatewayLookup::Miss(t) => t,
+            _ => panic!("expected cold miss"),
+        };
+        http_cache
+            .store_at_lsn(
+                sql,
+                ticket,
+                bytes::Bytes::from_static(b"{\"v\":1}"),
+                1,
+                0x1000,
+            )
+            .await;
+
+        // 2. Lookup with None, min_lsn < 0x1000, and min_lsn == 0x1000 all HIT
+        //    and return the unprefixed JSON payload.
+        for req_lsn in [None, Some(0), Some(0x0fff), Some(0x1000)] {
+            match http_cache.lookup_with_min_lsn(sql, &key, req_lsn).await {
+                GatewayLookup::Hit { data, lsn, .. } => {
+                    assert_eq!(lsn, 0x1000, "req_lsn={req_lsn:?}");
+                    assert_eq!(&data[..], b"{\"v\":1}", "req_lsn={req_lsn:?}");
+                }
+                _ => panic!("expected hit for req_lsn={req_lsn:?}"),
+            }
+        }
+
+        // 3. Lookup with min_lsn > 0x1000 MISSES and yields a storable refresh ticket.
+        let refresh_ticket = match http_cache
+            .lookup_with_min_lsn(sql, &key, Some(0x2000))
+            .await
+        {
+            GatewayLookup::Miss(t) => t,
+            _ => panic!("expected miss when entry_lsn (0x1000) < min_lsn (0x2000)"),
+        };
+        http_cache
+            .store_at_lsn(
+                sql,
+                refresh_ticket,
+                bytes::Bytes::from_static(b"{\"v\":2}"),
+                1,
+                0x2000,
+            )
+            .await;
+
+        // 4. Lookup with min_lsn == 0x2000 now HITS with the refreshed payload.
+        match http_cache
+            .lookup_with_min_lsn(sql, &key, Some(0x2000))
+            .await
+        {
+            GatewayLookup::Hit { data, lsn, .. } => {
+                assert_eq!(lsn, 0x2000);
+                assert_eq!(&data[..], b"{\"v\":2}");
+            }
+            _ => panic!("expected hit after refresh to 0x2000"),
+        }
+
+        // 5. Transparent GraphQL `store` (LSN = 0) + `lookup` round-trips payload
+        //    cleanly and refuses `min_lsn > 0` (fail-closed when entry LSN is unknown).
+        let gql_cache = GatewayResultCache::new(
+            GatewayKind::Graphql,
+            qc,
+            rules,
+            ("127.0.0.1", 5432, "postgres", Some("app")),
+        );
+        let gql_ticket = match gql_cache.lookup(sql, &key).await {
+            GatewayLookup::Miss(t) => t,
+            _ => panic!("expected graphql cold miss"),
+        };
+        gql_cache
+            .store(
+                sql,
+                gql_ticket,
+                bytes::Bytes::from_static(b"[{\"id\":1}]"),
+                1,
+            )
+            .await;
+        match gql_cache.lookup(sql, &key).await {
+            GatewayLookup::Hit { data, lsn, .. } => {
+                assert_eq!(lsn, 0);
+                assert_eq!(&data[..], b"[{\"id\":1}]");
+            }
+            _ => panic!("expected graphql hit"),
+        }
+        assert!(
+            matches!(
+                gql_cache.lookup_with_min_lsn(sql, &key, Some(1)).await,
+                GatewayLookup::Miss(_)
+            ),
+            "unknown-LSN (0) entry must not satisfy a positive min_lsn"
         );
     }
 }

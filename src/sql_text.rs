@@ -838,7 +838,6 @@ pub(crate) fn leading_rest(sql: &str) -> bool {
 /// nothing else is left out. `None` when the lexer reaches a
 /// backend-ambiguous rest ([`Piece::Rest`]): where the backends end the
 /// statements is unknown.
-#[cfg(any(feature = "edge-proxy", all(test, feature = "query-cache")))]
 pub(crate) fn statements(sql: &str) -> Option<Vec<&str>> {
     let mut statements = Vec::new();
     let mut first = None;
@@ -866,7 +865,6 @@ pub(crate) fn statements(sql: &str) -> Option<Vec<&str>> {
 /// rest ([`Piece::Rest`]), where what is a word is unknown. No literal's,
 /// identifier's or comment's text is read as SQL: `WITH r AS (SELECT … WHERE
 /// op = 'delete') …` holds no `DELETE`.
-#[cfg(any(feature = "edge-proxy", all(test, feature = "query-cache")))]
 pub(crate) fn may_hold_keyword(sql: &str, words: &[&str]) -> bool {
     Pieces::new(sql).any(|(_, piece)| match piece {
         Piece::Rest(_) => true,

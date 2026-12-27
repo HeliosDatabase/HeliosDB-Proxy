@@ -722,7 +722,29 @@ async fn cache(_state: &Arc<AdminState>, _m: &ServerMetricsSnapshot) -> Section<
 struct Tenants {
     count: usize,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latency_overflow: Option<TenantLatencyStats>,
     items: Vec<TenantStats>,
+}
+
+#[derive(Serialize)]
+struct TenantLatencyStats {
+    count: u64,
+    sum_us: u64,
+    bounds_us: Vec<u64>,
+    cumulative: Vec<u64>,
+}
+
+impl From<crate::metrics_hist::HistogramSnapshot> for TenantLatencyStats {
+    fn from(s: crate::metrics_hist::HistogramSnapshot) -> Self {
+        let count = s.count();
+        Self {
+            count,
+            sum_us: s.sum_us,
+            bounds_us: s.bounds_us,
+            cumulative: s.cumulative,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -737,6 +759,12 @@ struct TenantStats {
     /// Its own backend-connection pool (`pool_max_idle` /
     /// `pool_max_connections`); `None` for a tenant without one.
     pool: Option<TenantPoolSection>,
+    /// Effective cache tier when overridden or restricted (`SUP-113`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_tier: Option<crate::config::TenantCacheTier>,
+    /// Per-tenant statement latency histogram (`SUP-115`); `None` when off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latency: Option<TenantLatencyStats>,
 }
 
 #[derive(Serialize)]
@@ -836,11 +864,30 @@ async fn tenants(
             }
         }
     }
+    let mut latency_overflow = None;
+    if let Some(tl) = state.tenant_latency.read().await.clone() {
+        let snap = tl.snapshot();
+        for (tenant, hist) in snap.tenants {
+            tenant_entry(&mut by_tenant, &tenant).latency = Some(TenantLatencyStats::from(hist));
+        }
+        latency_overflow = snap.overflow.map(TenantLatencyStats::from);
+    }
+    let controls = state.tenant_controls.read().await.clone();
+    for (id, entry) in &mut by_tenant {
+        let tier = controls
+            .as_ref()
+            .map(|c| c.effective_tier(Some(id)))
+            .unwrap_or_else(|| config.multi_tenancy.cache_tier(id));
+        if tier != crate::config::TenantCacheTier::All {
+            entry.cache_tier = Some(tier);
+        }
+    }
     let mut items: Vec<TenantStats> = by_tenant.into_values().collect();
     let (count, truncated) = cap(&mut items, max_items);
     Section::on(Tenants {
         count,
         truncated,
+        latency_overflow,
         items,
     })
 }
@@ -857,6 +904,8 @@ fn tenant_entry<'m>(
             queries: None,
             replay: None,
             pool: None,
+            cache_tier: None,
+            latency: None,
         })
 }
 

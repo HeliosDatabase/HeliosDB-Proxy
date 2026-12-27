@@ -38,6 +38,11 @@ impl ProxyServer {
             Some(rw) => policy.with_rewriter(rw.clone()),
             None => policy,
         };
+        #[cfg(feature = "wasm-plugins")]
+        let policy = match self.state.plugin_manager.as_ref() {
+            Some(pm) => policy.with_plugin_manager(pm.clone()),
+            None => policy,
+        };
         #[cfg(feature = "circuit-breaker")]
         let policy = match self.state.circuit_breaker.as_ref() {
             Some(cb) => policy.with_circuit_breaker(cb.clone()),
@@ -89,6 +94,10 @@ impl ProxyServer {
         let policy = policy
             .with_backend_tls(backend_tls_mode, backend_tls_cfg.clone())
             .with_route_explainer(self.state.clone());
+        let policy = match self.state.mirror.as_ref() {
+            Some(mirror) => policy.with_mirror(mirror.clone()),
+            None => policy,
+        };
         #[cfg(feature = "oads")]
         let policy = policy.with_oads_registry(self.state.oads.load_full());
         if self.config.branch.enabled {

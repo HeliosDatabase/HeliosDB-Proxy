@@ -64,7 +64,213 @@ pub(super) trait BackendIo:
 
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> BackendIo for T {}
 
+/// Result of the PostgreSQL startup handshake ([`ProxyServer::handle_startup`]).
+pub(super) enum StartupOutcome {
+    /// Connected and authenticated to a backend node.
+    Connected(Box<crate::backend::Stream>, String),
+    /// Row 18 Step 2: proxy-terminated login completed without dialing a
+    /// backend socket; the first statement checks out or dials on demand.
+    #[cfg(feature = "pool-modes")]
+    Deferred(String),
+    /// Startup ended cleanly without entering the query loop (SSL decline,
+    /// `CancelRequest`, refusal, or EOF).
+    Done,
+}
+
 impl ProxyServer {
+    /// Split a PostgreSQL startup `options` string into words: separated by
+    /// unescaped whitespace, with `\` escaping the next character.
+    fn split_options_words(options: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut chars = options.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                    }
+                }
+                c => word.push(c),
+            }
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+        words
+    }
+
+    /// Parse one `-c name=value`, `-cname=value`, or `--name=value` item from
+    /// `words[idx..]` and return `(parsed_pair, words_consumed)`.
+    fn parse_options_setting(words: &[String], idx: usize) -> (Option<(&str, &str)>, usize) {
+        let w = &words[idx];
+        if w == "-c" {
+            if let Some(next) = words.get(idx + 1) {
+                return (next.split_once('='), 2);
+            }
+            return (None, 1);
+        }
+        if let Some(rest) = w.strip_prefix("--") {
+            return (rest.split_once('='), 1);
+        }
+        if let Some(rest) = w.strip_prefix("-c") {
+            return (rest.split_once('='), 1);
+        }
+        (None, 1)
+    }
+
+    /// Re-encode one parsed `options` word, backslash-escaping whitespace and
+    /// backslashes so PostgreSQL's `pg_split_opts` recovers it verbatim.
+    fn encode_options_word(word: &str, out: &mut String) {
+        for c in word.chars() {
+            if c == '\\' || c.is_whitespace() {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+
+    /// Target top-level startup parameter name for an `options` setting that
+    /// the proxy lifts out of `options`, or `None` to leave it untouched.
+    fn lifted_option_target<'a>(name: &str, identify_by: Option<&'a str>) -> Option<&'a str> {
+        if name.eq_ignore_ascii_case("helios.tenant") || name.eq_ignore_ascii_case("tenant") {
+            return Some("helios.tenant");
+        }
+        if name.eq_ignore_ascii_case("helios.min_lsn") || name.eq_ignore_ascii_case("min_lsn") {
+            return Some("helios.min_lsn");
+        }
+        if name.eq_ignore_ascii_case("helios.resume_token")
+            || name.eq_ignore_ascii_case("resume_token")
+        {
+            return Some("helios.resume_token");
+        }
+        if let Some(id_param) = identify_by {
+            if !id_param.is_empty()
+                && !id_param.eq_ignore_ascii_case("user")
+                && !id_param.eq_ignore_ascii_case("database")
+                && !id_param.eq_ignore_ascii_case("options")
+                && !id_param.eq_ignore_ascii_case("replication")
+                && name.eq_ignore_ascii_case(id_param)
+            {
+                return Some(id_param);
+            }
+        }
+        None
+    }
+
+    /// The `name=value` settings of a startup `options` string, as
+    /// PostgreSQL reads it: words separated by unescaped whitespace (a
+    /// backslash escapes the next character), each `-c name=value`,
+    /// `-cname=value` or `--name=value`.
+    #[cfg(any(test, feature = "rate-limiting", feature = "wasm-plugins"))]
+    pub(super) fn options_settings(options: &str) -> Vec<(String, String)> {
+        let words = Self::split_options_words(options);
+        let mut settings = Vec::new();
+        let mut idx = 0;
+        while idx < words.len() {
+            let (parsed, step) = Self::parse_options_setting(&words, idx);
+            if let Some((name, value)) = parsed {
+                settings.push((name.to_string(), value.to_string()));
+            }
+            idx += step;
+        }
+        settings
+    }
+
+    /// Lift proxy-handled settings (`helios.tenant`, `helios.min_lsn`,
+    /// `helios.resume_token`, their plain aliases `tenant`, `min_lsn`,
+    /// `resume_token` normalized to `helios.<name>`, plus
+    /// `[multi_tenancy] identify_by` when it names a startup GUC) out of
+    /// `params["options"]` into top-level `params`.
+    ///
+    /// Follows PostgreSQL's last-wins precedence: settings in `options`
+    /// overwrite an earlier top-level value or an earlier `options` entry.
+    /// Remaining `options` words are re-encoded with backslash escapes, and
+    /// `options` is removed when empty. Plain aliases never remain in `options`.
+    pub(super) fn lift_startup_options(params: &mut HashMap<String, String>, config: &ProxyConfig) {
+        let Some(options) = params.get("options") else {
+            return;
+        };
+        let identify_by = config
+            .multi_tenancy
+            .enabled
+            .then_some(config.multi_tenancy.identify_by.as_str());
+        let words = Self::split_options_words(options);
+        let mut kept: Vec<&str> = Vec::with_capacity(words.len());
+        let mut lifted: Vec<(&str, String)> = Vec::new();
+        let mut idx = 0;
+        while idx < words.len() {
+            let (parsed, step) = Self::parse_options_setting(&words, idx);
+            if let Some((name, value)) = parsed {
+                if let Some(target) = Self::lifted_option_target(name, identify_by) {
+                    lifted.push((target, value.to_string()));
+                    idx += step;
+                    continue;
+                }
+            }
+            for w in &words[idx..idx + step] {
+                kept.push(w.as_str());
+            }
+            idx += step;
+        }
+        if lifted.is_empty() {
+            return;
+        }
+        for (target, value) in lifted {
+            params.insert(target.to_string(), value);
+        }
+        if kept.is_empty() {
+            params.remove("options");
+        } else {
+            let mut reencoded = String::new();
+            for (pos, word) in kept.iter().enumerate() {
+                if pos > 0 {
+                    reencoded.push(' ');
+                }
+                Self::encode_options_word(word, &mut reencoded);
+            }
+            params.insert("options".to_string(), reencoded);
+        }
+    }
+
+    /// Lift startup `options` settings on a `StartupPacket::Startup` in place.
+    pub(super) fn lift_startup_packet(packet: &mut StartupPacket, config: &ProxyConfig) {
+        if let StartupPacket::Startup { params, .. } = packet {
+            Self::lift_startup_options(params, config);
+        }
+    }
+
+    /// Parse and validate `helios.min_lsn` and `helios.resume_token` startup
+    /// parameters, returning the combined non-zero causal LSN floor (if any)
+    /// or a human-readable error message when either value is malformed or
+    /// fails signature verification.
+    pub(super) fn parse_startup_causal_lsn(
+        params: &HashMap<String, String>,
+        causal_secret: Option<&str>,
+    ) -> std::result::Result<Option<u64>, String> {
+        let mut min_lsn: Option<u64> = None;
+        if let Some(raw_lsn) = params.get("helios.min_lsn") {
+            let parsed = crate::lsn::parse_lsn(raw_lsn)
+                .ok_or_else(|| format!("invalid helios.min_lsn startup parameter: {raw_lsn:?}"))?;
+            if parsed > 0 {
+                min_lsn = Some(min_lsn.map_or(parsed, |cur| cur.max(parsed)));
+            }
+        }
+        if let Some(raw_tok) = params.get("helios.resume_token") {
+            let tok = crate::lsn::ResumeToken::decode_and_verify(raw_tok, causal_secret)
+                .map_err(|err| format!("invalid helios.resume_token startup parameter: {err}"))?;
+            if tok.min_lsn > 0 {
+                min_lsn = Some(min_lsn.map_or(tok.min_lsn, |cur| cur.max(tok.min_lsn)));
+            }
+        }
+        Ok(min_lsn)
+    }
+
     /// Read one startup-phase message (`Startup`, `SSLRequest` or
     /// `CancelRequest`) from a client stream, appending whatever it reads into
     /// `buffer` so any bytes that follow the message are preserved for the
@@ -188,7 +394,7 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         config: &ProxyConfig,
         error_response_started: &mut bool,
-    ) -> Result<(Option<crate::backend::Stream>, String)> {
+    ) -> Result<StartupOutcome> {
         // Use the message already read during TLS negotiation, or read one
         // now (the TLS case, where the real startup follows the handshake).
         let mut startup_msg = match pre {
@@ -196,7 +402,7 @@ impl ProxyServer {
             None => match Self::read_startup_packet(client_stream, buffer).await? {
                 Some(msg) => Some(msg),
                 // Client closed before sending a complete startup message.
-                None => return Ok((None, String::new())),
+                None => return Ok(StartupOutcome::Done),
             },
         };
 
@@ -212,7 +418,7 @@ impl ProxyServer {
                     ));
                 }
                 Some(msg) => Some(msg),
-                None => return Ok((None, String::new())),
+                None => return Ok(StartupOutcome::Done),
             };
         }
 
@@ -235,11 +441,11 @@ impl ProxyServer {
                 // Forward the cancel to the backend that owns this key, then
                 // close (the client opened this connection only to cancel).
                 Self::forward_cancel_request(state, &key).await;
-                Ok((None, String::new()))
+                Ok(StartupOutcome::Done)
             }
             Some(StartupPacket::Startup {
                 protocol_version,
-                params,
+                mut params,
             }) => {
                 let major = protocol_version >> 16;
                 if major != 3 {
@@ -253,8 +459,9 @@ impl ProxyServer {
                     );
                     *error_response_started = true;
                     let _ = client_stream.write_all(&err).await;
-                    return Ok((None, String::new()));
+                    return Ok(StartupOutcome::Done);
                 }
+                Self::lift_startup_options(&mut params, config);
                 Self::connect_and_authenticate(
                     client_stream,
                     protocol_version,
@@ -473,7 +680,7 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         config: &ProxyConfig,
         error_response_started: &mut bool,
-    ) -> Result<(Option<crate::backend::Stream>, String)> {
+    ) -> Result<StartupOutcome> {
         // pg_hba-style admission: reject disallowed (user, database, client
         // pg_hba-style admission: in `passthrough` and `scram` modes, `user`
         // is already the PostgreSQL role, so reject disallowed `(user, database,
@@ -502,7 +709,7 @@ impl ProxyServer {
             );
             *error_response_started = true;
             let _ = client_stream.write_all(&err).await;
-            return Ok((None, String::new()));
+            return Ok(StartupOutcome::Done);
         }
 
         #[cfg(any(feature = "auth-proxy", feature = "oads"))]
@@ -566,7 +773,7 @@ impl ProxyServer {
                             let err = refusal.encode_pg_error("FATAL", None);
                             *error_response_started = true;
                             let _ = client_stream.write_all(&err).await;
-                            return Ok((None, String::new()));
+                            return Ok(StartupOutcome::Done);
                         }
                     }
                 }
@@ -596,7 +803,7 @@ impl ProxyServer {
                 )
                 .await
                 else {
-                    return Ok((None, String::new()));
+                    return Ok(StartupOutcome::Done);
                 };
                 base_params.insert("user".to_string(), granted.role.clone());
                 if !params.contains_key("database") && !user.is_empty() {
@@ -634,7 +841,7 @@ impl ProxyServer {
                     );
                     *error_response_started = true;
                     let _ = client_stream.write_all(&err).await;
-                    return Ok((None, String::new()));
+                    return Ok(StartupOutcome::Done);
                 }
                 Ok(Ok(())) => {}
             }
@@ -666,7 +873,7 @@ impl ProxyServer {
                     let err = Self::create_fatal_response("28000", "login refused");
                     *error_response_started = true;
                     let _ = client_stream.write_all(&err).await;
-                    return Ok((None, String::new()));
+                    return Ok(StartupOutcome::Done);
                 }
             }
             if matches!(e, ProxyError::Auth(_)) {
@@ -712,9 +919,23 @@ impl ProxyServer {
             )
             .await
             {
-                return Ok((None, String::new()));
+                return Ok(StartupOutcome::Done);
             }
         }
+
+        // Validate causal startup parameters (`helios.min_lsn` and
+        // `helios.resume_token`, including values lifted from `options`)
+        // BEFORE dialing any backend or sending `ReadyForQuery`.
+        let startup_min_lsn =
+            match Self::parse_startup_causal_lsn(params, state.causal_secret().as_deref()) {
+                Ok(lsn) => lsn,
+                Err(msg) => {
+                    let err = Self::create_fatal_response("22023", &msg);
+                    *error_response_started = true;
+                    let _ = client_stream.write_all(&err).await;
+                    return Err(ProxyError::Protocol(msg));
+                }
+            };
 
         #[cfg(feature = "wasm-plugins")]
         let client_params = params;
@@ -787,7 +1008,7 @@ impl ProxyServer {
                     *error_response_started = true;
                     let _ = client_stream.write_all(&err).await;
                 }
-                return Ok((None, String::new()));
+                return Ok(StartupOutcome::Done);
             }
             (
                 Self::select_node_for_startup(session, state, config).await?,
@@ -804,6 +1025,92 @@ impl ProxyServer {
         } else {
             BackendLogin::Relay
         };
+
+        // Row 18 Step 2: when proxy-terminated authentication already verified
+        // the client and `[pool_mode] deferred_backend_checkout = true`, reply
+        // to the client without dialing any backend socket. The first statement
+        // checks out a pooled backend connection (or dials on demand).
+        #[cfg(feature = "pool-modes")]
+        if proxy_auth
+            && config.pool_mode.pooled()
+            && config.pool_mode.deferred_backend_checkout
+            && state.backend_pool.is_some()
+        {
+            if !auth_outcome_recorded {
+                Self::record_auth_outcome(state, user, session, true);
+            }
+            if let BackendLogin::Proxy {
+                mut session_credential,
+                ..
+            } = login
+            {
+                *session.backend_credential.write().await = session_credential.take();
+            }
+            Self::finalize_session_startup_vars(
+                session,
+                state,
+                &effective_params,
+                startup_min_lsn,
+                #[cfg(feature = "wasm-plugins")]
+                client_params,
+            )
+            .await?;
+            let pid = (((session.id.as_u128() >> 64) as u32) & 0x7fff_ffff).max(1);
+            let secret = ((session.id.as_u128() as u32) & 0x7fff_ffff).max(1);
+            let cancel_key = crate::protocol::CancelKeyData {
+                pid,
+                secret: crate::protocol::CancelSecret::Legacy(secret),
+            };
+            Self::register_cancel_key(state, cancel_key.clone(), session);
+            if session.cancel_key.set(cancel_key.clone()).is_ok() {
+                state.tenant_slots.session_key_relayed_v32(&cancel_key);
+            }
+            let pq_opts: Vec<&str> = effective_params
+                .keys()
+                .filter(|k| k.starts_with("_pq_."))
+                .map(String::as_str)
+                .collect();
+            let mut to_client = Vec::with_capacity(256);
+            if client_protocol_version > crate::protocol::PG_PROTOCOL_V3_0 || !pq_opts.is_empty() {
+                to_client.extend_from_slice(
+                    &crate::protocol::build_negotiate_protocol_version_frame(
+                        crate::protocol::PG_PROTOCOL_V3_0,
+                        &pq_opts,
+                    ),
+                );
+            }
+            to_client.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+            let app_name = effective_params
+                .get("application_name")
+                .map(String::as_str)
+                .unwrap_or("");
+            for (k, v) in [
+                ("client_encoding", "UTF8"),
+                ("server_encoding", "UTF8"),
+                ("standard_conforming_strings", "on"),
+                ("DateStyle", "ISO, MDY"),
+                ("TimeZone", "UTC"),
+                ("integer_datetimes", "on"),
+                ("application_name", app_name),
+            ] {
+                let len = (4 + k.len() + 1 + v.len() + 1) as u32;
+                to_client.push(b'S');
+                to_client.extend_from_slice(&len.to_be_bytes());
+                to_client.extend_from_slice(k.as_bytes());
+                to_client.push(0);
+                to_client.extend_from_slice(v.as_bytes());
+                to_client.push(0);
+            }
+            to_client.push(b'K');
+            to_client.extend_from_slice(&12u32.to_be_bytes());
+            to_client.extend_from_slice(&pid.to_be_bytes());
+            to_client.extend_from_slice(&secret.to_be_bytes());
+            to_client.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+            client_stream.write_all(&to_client).await.map_err(|e| {
+                ProxyError::Network(format!("Client deferred auth write error: {e}"))
+            })?;
+            return Ok(StartupOutcome::Deferred(node_addr));
+        }
 
         // Connect to backend. A failure here (the node is down at the moment a
         // new client connects) demotes the node in-band too — not just failures
@@ -945,6 +1252,26 @@ impl ProxyServer {
 
         *session.startup_slot.lock() = slot;
 
+        Self::finalize_session_startup_vars(
+            session,
+            state,
+            params,
+            startup_min_lsn,
+            #[cfg(feature = "wasm-plugins")]
+            client_params,
+        )
+        .await?;
+
+        Ok(StartupOutcome::Connected(Box::new(backend), node_addr))
+    }
+
+    async fn finalize_session_startup_vars(
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        params: &HashMap<String, String>,
+        startup_min_lsn: Option<u64>,
+        #[cfg(feature = "wasm-plugins")] client_params: &HashMap<String, String>,
+    ) -> Result<()> {
         // Store session variables
         {
             let mut vars = session.variables.write().await;
@@ -952,37 +1279,15 @@ impl ProxyServer {
                 vars.insert(k.clone(), v.clone());
             }
         }
-        if let Some(min_lsn) = params
-            .get("helios.min_lsn")
-            .and_then(|v| crate::lsn::parse_lsn(v))
-            .filter(|&lsn| lsn > 0)
-        {
+        if let Some(min_lsn) = startup_min_lsn {
             session
                 .required_min_lsn
                 .fetch_max(min_lsn, Ordering::AcqRel);
             session.explicit_min_lsn.store(true, Ordering::Release);
         }
-        if let Some(raw_tok) = params.get("helios.resume_token") {
-            match crate::lsn::ResumeToken::decode_and_verify(
-                raw_tok,
-                state.causal_secret().as_deref(),
-            ) {
-                Ok(tok) => {
-                    if tok.min_lsn > 0 {
-                        session
-                            .required_min_lsn
-                            .fetch_max(tok.min_lsn, Ordering::AcqRel);
-                        session.explicit_min_lsn.store(true, Ordering::Release);
-                    }
-                }
-                Err(err) => {
-                    return Err(ProxyError::Protocol(format!(
-                        "invalid helios.resume_token startup parameter: {err}"
-                    )));
-                }
-            }
-        }
         session.invalidate_journal_identity();
+        #[cfg(not(feature = "wasm-plugins"))]
+        let _ = state;
         // What plugin hook calls of this session carry (the client's own
         // startup parameters, not a cutover's substitutes).
         #[cfg(feature = "wasm-plugins")]
@@ -1001,8 +1306,7 @@ impl ProxyServer {
                 &session.session_id_str,
             ));
         }
-
-        Ok((Some(backend), node_addr))
+        Ok(())
     }
 
     /// Feed the credential-stuffing detector (`[anomaly] auth_*`) one client

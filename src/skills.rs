@@ -27,12 +27,34 @@ use std::io;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// The 25-skill bundle, embedded at compile time.
+/// The embedded operator skill bundle, embedded at compile time.
 ///
 /// Resolved relative to `CARGO_MANIFEST_DIR`. The directory must
 /// exist at build time. If you change the bundle layout, both this
 /// const and the deployer below need an audit.
 pub static EMBEDDED_SKILLS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/.claude/skills");
+
+/// Sorted list of embedded `heliosproxy-*` skill directory names.
+pub fn embedded_skill_names() -> Vec<String> {
+    let mut names: Vec<String> = EMBEDDED_SKILLS
+        .entries()
+        .iter()
+        .filter_map(|e| match e {
+            DirEntry::Dir(d) => {
+                let name = d.path().file_name()?.to_str()?;
+                name.starts_with("heliosproxy-").then(|| name.to_string())
+            }
+            DirEntry::File(_) => None,
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Number of embedded `heliosproxy-*` operator skills bundled in this binary.
+pub fn embedded_skill_count() -> usize {
+    embedded_skill_names().len()
+}
 
 /// Where to deploy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

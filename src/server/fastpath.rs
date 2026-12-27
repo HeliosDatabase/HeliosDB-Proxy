@@ -277,7 +277,11 @@ impl ProxyServer {
         }
         let backend_err = match tokio::time::timeout(
             state.limits.backend_write_timeout,
-            backend.stream.write_all(&msg.encode()),
+            super::vectored_io::write_pg_frame(
+                &mut backend.stream,
+                msg.msg_type.to_tag(),
+                &msg.payload,
+            ),
         )
         .await
         {
@@ -325,6 +329,7 @@ impl ProxyServer {
             Self::response_note_start(session);
         }
 
+        let tenant_started = Self::tenant_latency_start(state);
         match Self::stream_until_ready_buffered(
             client,
             &mut backend.stream,
@@ -336,6 +341,7 @@ impl ProxyServer {
         .await
         {
             Ok(sent) => {
+                Self::tenant_latency_record(state, session, tenant_started);
                 #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
                 let note = if notes {
                     Self::response_note_take(session)
@@ -355,6 +361,7 @@ impl ProxyServer {
                 Ok((Some(target), sent))
             }
             Err(e) => {
+                Self::tenant_latency_record(state, session, tenant_started);
                 Self::record_backend_failure(state, &target, &e.to_string());
                 BackendFault::set_response(fault, &target, &e);
                 Self::abandon_conn(conns, &target, session, state).await;

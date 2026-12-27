@@ -464,6 +464,7 @@ database                    = "postgres"
 # # promote_url        = "https://orchestrator.internal/promote"
 # # fence_command      = ["/usr/local/bin/fence-old-primary"]
 # fence_timeout_secs   = 30
+# # state_path         = "/var/lib/heliosdb-proxy/promote-votes.json"
 
 # Switchover hold gate (`GET/POST /api/switchover`, migration cutovers, `[auto_promote]`,
 # and optional leader-loss hold) plus reconnect wait backoffs.

@@ -348,6 +348,206 @@ impl ProxyLatency {
     }
 }
 
+/// Prometheus `tenant` label used when distinct tenants exceed
+/// `[multi_tenancy] latency_max_tenants` (`SUP-115`).
+pub const OVERFLOW_TENANT_LABEL: &str = "_overflow";
+
+/// Prometheus `tenant` label used when per-tenant latency recording is active
+/// for a session with no identified tenant.
+pub const UNKNOWN_TENANT_LABEL: &str = "_unknown";
+
+fn escape_prom_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+/// Bounded-cardinality per-tenant statement latency histograms (`SUP-115`).
+///
+/// Tracks up to `max_tenants` distinct tenant IDs in lock-free sharded atomic
+/// histograms; any additional tenant folds into the dedicated `_overflow`
+/// histogram so Prometheus label cardinality stays strictly bounded by
+/// `max_tenants + 1`.
+#[derive(Debug)]
+pub struct TenantLatency {
+    bounds_ms: Box<[f64]>,
+    max_tenants: usize,
+    tenants: dashmap::DashMap<String, std::sync::Arc<LatencyHistogram>>,
+    insert_guard: parking_lot::Mutex<()>,
+    overflow: LatencyHistogram,
+    overflow_observations: AtomicU64,
+}
+
+/// Point-in-time snapshot of [`TenantLatency`], sorted deterministically by
+/// tenant ID.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct TenantLatencySnapshot {
+    pub max_tenants: usize,
+    pub tracked_tenants: usize,
+    pub overflow_observations: u64,
+    pub tenants: std::collections::BTreeMap<String, HistogramSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<HistogramSnapshot>,
+}
+
+impl TenantLatency {
+    /// Create a per-tenant latency tracker with `bounds_ms` buckets and a
+    /// bounded `max_tenants` label ceiling (clamped to `>= 1`).
+    pub fn new(bounds_ms: &[f64], max_tenants: usize) -> Self {
+        Self {
+            bounds_ms: bounds_ms.to_vec().into_boxed_slice(),
+            max_tenants: max_tenants.max(1),
+            tenants: dashmap::DashMap::new(),
+            insert_guard: parking_lot::Mutex::new(()),
+            overflow: LatencyHistogram::new(bounds_ms),
+            overflow_observations: AtomicU64::new(0),
+        }
+    }
+
+    /// Pre-register configured tenant IDs up to `max_tenants` so statically
+    /// declared tenants always reserve dedicated label slots before dynamic
+    /// traffic arrives.
+    pub fn preregister<'a>(&self, tenant_ids: impl IntoIterator<Item = &'a str>) {
+        let _guard = self.insert_guard.lock();
+        for id in tenant_ids {
+            if self.tenants.len() >= self.max_tenants {
+                break;
+            }
+            if !self.tenants.contains_key(id) {
+                self.tenants.insert(
+                    id.to_string(),
+                    std::sync::Arc::new(LatencyHistogram::new(&self.bounds_ms)),
+                );
+            }
+        }
+    }
+
+    /// Configured cardinality ceiling.
+    pub fn max_tenants(&self) -> usize {
+        self.max_tenants
+    }
+
+    /// Record one statement latency observation for `tenant`.
+    ///
+    /// Hot path for already-tracked tenants: one lock-free DashMap lookup +
+    /// two relaxed atomic increments, with zero heap allocation.
+    pub fn record(&self, tenant: &str, elapsed: Duration) {
+        if let Some(hist) = self.tenants.get(tenant) {
+            hist.record(elapsed);
+            return;
+        }
+        let hist = {
+            let _guard = self.insert_guard.lock();
+            if let Some(existing) = self.tenants.get(tenant) {
+                Some(std::sync::Arc::clone(existing.value()))
+            } else if self.tenants.len() < self.max_tenants {
+                let h = std::sync::Arc::new(LatencyHistogram::new(&self.bounds_ms));
+                self.tenants
+                    .insert(tenant.to_string(), std::sync::Arc::clone(&h));
+                Some(h)
+            } else {
+                None
+            }
+        };
+        if let Some(hist) = hist {
+            hist.record(elapsed);
+        } else {
+            self.overflow.record(elapsed);
+            self.overflow_observations.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Snapshot one tenant's histogram if tracked.
+    pub fn tenant_snapshot(&self, tenant: &str) -> Option<HistogramSnapshot> {
+        self.tenants.get(tenant).map(|h| h.snapshot())
+    }
+
+    /// Snapshot all tracked tenants (sorted by tenant id) plus overflow if any.
+    pub fn snapshot(&self) -> TenantLatencySnapshot {
+        let mut tenants = std::collections::BTreeMap::new();
+        for entry in &self.tenants {
+            tenants.insert(entry.key().clone(), entry.value().snapshot());
+        }
+        let overflow_snap = self.overflow.snapshot();
+        let overflow = (overflow_snap.count() > 0).then_some(overflow_snap);
+        TenantLatencySnapshot {
+            max_tenants: self.max_tenants,
+            tracked_tenants: tenants.len(),
+            overflow_observations: self.overflow_observations.load(Ordering::Relaxed),
+            tenants,
+            overflow,
+        }
+    }
+
+    /// Render as JSON for `GET /metrics`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let snap = self.snapshot();
+        let fmt_hist = |s: &HistogramSnapshot| {
+            serde_json::json!({
+                "bounds_us": s.bounds_us,
+                "cumulative": s.cumulative,
+                "sum_us": s.sum_us,
+                "count": s.count(),
+            })
+        };
+        let mut by_tenant = serde_json::Map::new();
+        for (id, hist) in &snap.tenants {
+            by_tenant.insert(id.clone(), fmt_hist(hist));
+        }
+        serde_json::json!({
+            "max_tenants": snap.max_tenants,
+            "tracked_tenants": snap.tracked_tenants,
+            "overflow_observations": snap.overflow_observations,
+            "tenants": by_tenant,
+            "overflow": snap.overflow.as_ref().map(fmt_hist),
+        })
+    }
+
+    /// Append Prometheus `histogram` exposition labelled by `tenant`.
+    /// Absent when no tenants are tracked and overflow is empty.
+    pub fn write_prometheus(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        let snap = self.snapshot();
+        if snap.tenants.is_empty() && snap.overflow.is_none() {
+            return;
+        }
+        const NAME: &str = "heliosdb_proxy_tenant_statement_duration_seconds";
+        let _ = writeln!(
+            out,
+            "# HELP {NAME} Per-tenant statement latency distribution in seconds (bounded by [multi_tenancy] latency_max_tenants; excess tenants fold into tenant=\"_overflow\")"
+        );
+        let _ = writeln!(out, "# TYPE {NAME} histogram");
+        let write_series = |out: &mut String, raw_tenant: &str, h: &HistogramSnapshot| {
+            let t = escape_prom_label(raw_tenant);
+            for (bound, n) in h.bounds_us.iter().zip(&h.cumulative) {
+                let _ = writeln!(
+                    out,
+                    "{NAME}_bucket{{tenant=\"{t}\",le=\"{}\"}} {n}",
+                    *bound as f64 / 1_000_000.0
+                );
+            }
+            let _ = writeln!(
+                out,
+                "{NAME}_bucket{{tenant=\"{t}\",le=\"+Inf\"}} {}",
+                h.count()
+            );
+            let _ = writeln!(
+                out,
+                "{NAME}_sum{{tenant=\"{t}\"}} {}",
+                h.sum_us as f64 / 1_000_000.0
+            );
+            let _ = writeln!(out, "{NAME}_count{{tenant=\"{t}\"}} {}", h.count());
+        };
+        for (tenant, hist) in &snap.tenants {
+            write_series(out, tenant, hist);
+        }
+        if let Some(ref overflow) = snap.overflow {
+            write_series(out, OVERFLOW_TENANT_LABEL, overflow);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +637,41 @@ mod tests {
         ] {
             assert!(out.contains(&format!("# TYPE heliosdb_proxy_{name}_seconds histogram\n")));
         }
+    }
+
+    #[test]
+    fn tenant_latency_tracks_bounded_cardinality_and_prometheus_labels() {
+        let tl = TenantLatency::new(&[1.0, 10.0], 2);
+        tl.preregister(["acme"]);
+        tl.record("acme", Duration::from_micros(500));
+        tl.record("globex", Duration::from_millis(5));
+        // Third distinct tenant exceeds max_tenants=2 and must fold into _overflow.
+        tl.record("initech", Duration::from_millis(25));
+        tl.record("umbrella", Duration::from_millis(30));
+
+        let snap = tl.snapshot();
+        assert_eq!(snap.max_tenants, 2);
+        assert_eq!(snap.tracked_tenants, 2);
+        assert_eq!(snap.overflow_observations, 2);
+        assert_eq!(snap.tenants["acme"].count(), 1);
+        assert_eq!(snap.tenants["globex"].count(), 1);
+        assert!(!snap.tenants.contains_key("initech"));
+        assert_eq!(snap.overflow.as_ref().unwrap().count(), 2);
+
+        let mut prom = String::new();
+        tl.write_prometheus(&mut prom);
+        assert!(
+            prom.contains("# TYPE heliosdb_proxy_tenant_statement_duration_seconds histogram\n")
+        );
+        assert!(prom.contains(
+            "heliosdb_proxy_tenant_statement_duration_seconds_bucket{tenant=\"acme\",le=\"0.001\"} 1\n"
+        ));
+        assert!(prom.contains(
+            "heliosdb_proxy_tenant_statement_duration_seconds_count{tenant=\"globex\"} 1\n"
+        ));
+        assert!(prom.contains(
+            "heliosdb_proxy_tenant_statement_duration_seconds_count{tenant=\"_overflow\"} 2\n"
+        ));
+        assert!(!prom.contains("tenant=\"initech\""));
     }
 }

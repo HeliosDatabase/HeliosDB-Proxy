@@ -125,6 +125,23 @@ enum Command {
     Shard(Box<heliosdb_proxy::shard_cli::ShardArgs>),
     /// Live terminal topology monitor & hot control plane.
     Top(Box<heliosdb_proxy::top::TopArgs>),
+    /// Emit deterministic JSON + Markdown release manifests (config reference, compiled features, embedded skills).
+    Manifest(ManifestArgs),
+}
+
+#[derive(Args, Debug)]
+struct ManifestArgs {
+    /// Directory where release-manifest.{json,md}, config-reference.{json,md}, and capabilities.json are written.
+    #[arg(long)]
+    out: Option<std::path::PathBuf>,
+
+    /// Print the release manifest JSON to stdout instead of (or in addition to) writing `--out`.
+    #[arg(long)]
+    stdout_json: bool,
+
+    /// Print the release manifest Markdown to stdout instead of (or in addition to) writing `--out`.
+    #[arg(long)]
+    stdout_md: bool,
 }
 
 #[derive(Args, Debug)]
@@ -229,6 +246,10 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
+        Some(Command::Manifest(args)) => {
+            run_manifest_command(args)?;
+            return Ok(());
+        }
         None => {}
     }
 
@@ -293,6 +314,22 @@ async fn stop_signal() {
         () = terminate => {}
         Ok(()) = tokio::signal::ctrl_c() => {}
     }
+}
+
+fn run_manifest_command(args: ManifestArgs) -> Result<()> {
+    let manifest = heliosdb_proxy::release_manifest::build_manifest();
+    if let Some(ref out_dir) = args.out {
+        heliosdb_proxy::release_manifest::write_manifest_bundle(out_dir)?;
+    }
+    if args.stdout_json || (args.out.is_none() && !args.stdout_md) {
+        let json = heliosdb_proxy::release_manifest::render_json(&manifest)?;
+        print!("{json}");
+    }
+    if args.stdout_md {
+        let md = heliosdb_proxy::release_manifest::render_markdown(&manifest);
+        print!("{md}");
+    }
+    Ok(())
 }
 
 fn run_check_command(args: CheckArgs, top_level_config: Option<&str>) -> i32 {
@@ -786,5 +823,28 @@ mod tests {
             other => panic!("expected Top subcommand, got {other:?}"),
         }
         assert!(Cli::try_parse_from(["heliosdb-proxy", "spotlight"]).is_err());
+    }
+
+    #[test]
+    fn parses_manifest_subcommand() {
+        let cli = Cli::try_parse_from([
+            "heliosdb-proxy",
+            "manifest",
+            "--out",
+            "dist/manifests",
+            "--stdout-json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Manifest(args)) => {
+                assert_eq!(
+                    args.out.as_deref(),
+                    Some(std::path::Path::new("dist/manifests"))
+                );
+                assert!(args.stdout_json);
+                assert!(!args.stdout_md);
+            }
+            other => panic!("expected Manifest subcommand, got {other:?}"),
+        }
     }
 }

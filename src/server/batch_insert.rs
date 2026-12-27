@@ -479,7 +479,9 @@ impl ProxyServer {
                         #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
                         session.parameter_changes.fetch_add(1, Ordering::Relaxed);
                         #[cfg(feature = "query-cache")]
-                        session.cache_ineligible.store(true, Ordering::Relaxed);
+                        session.taint_lease_cache(
+                            crate::cache::IneligibilityReason::SessionStateMutation,
+                        );
                         #[cfg(feature = "edge-proxy")]
                         session.edge_ineligible.store(true, Ordering::Relaxed);
                     }

@@ -1628,6 +1628,18 @@ Inspect and hot-patch runtime configuration parameters in-memory (ephemeral by d
 
 Supported `POST /api/admin/tune` keys:
 - **Routing & HA:** `read_write_split`, `read_strategy`, `standby_reads`, `read_your_writes_ms`, `latency_threshold_ms`, `lag_routing_enabled`, `max_lag_bytes`, `ryw_window_ms`, `write_timeout_secs`, `tr_enabled`, `tr_mode`, `health_check_interval_secs`.
-- **Rate Limiting & Tenancy:** `rate_limit_qps`, `rate_limit_burst`, `rate_limit_max_concurrent`, `rate_limit_on_limit` (`reject` | `queue` | `throttle`), `tenant_caps` (`[{id, max_clients, max_active_queries, max_replay_bytes}]`).
+- **Rate Limiting & Tenancy:** `rate_limit_qps` (alias `rate_limit_default_qps`), `rate_limit_burst` (alias `rate_limit_default_burst`), `rate_limit_max_concurrent`, `rate_limit_on_limit` (alias `rate_limit_exceeded_action`; `reject` | `queue` | `throttle`), `tenant_caps` (aliases `tenant_quotas`, `tenants`: `[{id, max_clients, max_active_queries, max_replay_bytes, max_journal_bytes, cache_tier, rate_limit}]`).
 - **Circuit Breaker:** `circuit_failure_threshold`, `circuit_open_secs`, `circuit_adaptive_enabled`, `circuit_adaptive_sigma`.
 - **Cache & Analytics:** `max_cacheable_response_bytes`, `slow_query_ms`, `analytics_sample_rate`, `expose_query_text`.
+
+### Per-Tenant Runtime Controls (`/api/tenants`)
+
+All tenant control endpoints sit behind the admin Bearer token gate and use canonical JSON field names aligned with `proxy.toml` (accepting legacy aliases on input). When `[multi_tenancy] quota_state_path` is configured, runtime mutations are persisted atomically (`0600`, tmp+rename) and reloaded at startup.
+
+- `GET /api/tenants` (alias `GET /api/admin/tenants`) — list all configured/overridden tenants with effective `max_clients`, `max_active_queries`, `max_replay_bytes`, `max_journal_bytes`, `cache_tier`, `rate_limit` (`key`, `qps`, `burst`, `max_concurrent`, `on_limit`), and optional `latency` histogram snapshot.
+- `GET /api/tenants/<id>` (aliases `/api/tenants/<id>/quota`, `/api/admin/tenants/<id>`) — inspect one tenant's quotas, cache tier, rate limit, and latency histogram.
+- `POST`/`PUT /api/tenants/<id>/quota` (aliases `/api/tenants/<id>`, `/api/tenants/<id>/quotas`) — update any subset of `max_clients`, `max_active_queries`, `max_replay_bytes`, `max_journal_bytes`, `cache_tier`, and `rate_limit` live.
+- `GET`/`POST`/`PUT /api/tenants/<id>/rate_limit` (alias `/rate-limit`) — read or set the `tenant:<id>` override (`qps`, `burst`, `max_concurrent`, `on_limit`; or `{"clear": true}` to reset to defaults).
+- `GET`/`POST`/`PUT /api/tenants/<id>/cache_tier` (alias `/cache-tier`) — read or set the tenant's cache tier (`all`, `l1_only`, `shared_only`, `disabled`; or `{"clear": true}` to revert to `default_cache_tier`).
+
+When `[multi_tenancy] latency_histogram = true`, per-tenant statement latencies are exposed in `GET /api/stats` (`tenants.items[].latency` and `tenants.latency_overflow`), `GET /metrics` (`tenant_latency`), and `GET /metrics/prometheus` (`heliosdb_proxy_tenant_statement_duration_seconds{tenant="..."}`, bounded by `latency_max_tenants` with excess tenants folded into `tenant="_overflow"`).

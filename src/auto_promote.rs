@@ -361,6 +361,19 @@ impl PersistedVoteState {
     }
 }
 
+/// Resolve the durable promotion vote state path: an explicit
+/// `[auto_promote] state_path` takes precedence; when omitted (or empty),
+/// falls back to [`default_vote_state_path`].
+pub fn resolve_vote_state_path(
+    configured: Option<&std::path::Path>,
+    node_addrs: &[String],
+) -> PathBuf {
+    match configured {
+        Some(path) if !path.as_os_str().is_empty() => path.to_path_buf(),
+        _ => default_vote_state_path(node_addrs),
+    }
+}
+
 /// Derive a deterministic per-cluster default path for the durable promotion
 /// vote store (`HELIOS_AUTO_PROMOTE_STATE_PATH` overrides it).
 pub fn default_vote_state_path(node_addrs: &[String]) -> PathBuf {
@@ -1553,5 +1566,25 @@ allow_unknown_lag = true
                 default_vote_state_path(&reversed)
             );
         }
+    }
+
+    #[test]
+    fn resolve_vote_state_path_prefers_explicit_path_over_default() {
+        let dir = crate::test_tmp::tempdir();
+        let custom = dir.path().join("custom-votes.json");
+        let addrs = vec!["10.0.0.1:5432".to_string(), "10.0.0.2:5432".to_string()];
+
+        assert_eq!(
+            resolve_vote_state_path(Some(custom.as_path()), &addrs),
+            custom
+        );
+        assert_eq!(
+            resolve_vote_state_path(None, &addrs),
+            default_vote_state_path(&addrs)
+        );
+        assert_eq!(
+            resolve_vote_state_path(Some(std::path::Path::new("")), &addrs),
+            default_vote_state_path(&addrs)
+        );
     }
 }

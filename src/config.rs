@@ -179,6 +179,24 @@ pub struct PoolModeConfig {
     /// explicitly enabled.
     #[serde(default)]
     pub multiplex_session_settings: bool,
+    /// Opt-in deferred owner-change reset (Transaction/Statement pooling):
+    /// when `true`, a pooled backend connection skips its release reset if the
+    /// next borrower shares the same `(user, database, role, tenant, GUC)`
+    /// owner identity, and pipelines a single reset frame ahead of the next
+    /// extended batch whenever the owner changes (Row 14). Defaults to `false`
+    /// until validated on the live transaction-mode gate.
+    #[serde(default)]
+    pub reset_on_owner_change: bool,
+    /// Opt-in deferred backend checkout (Transaction/Statement pooling): when
+    /// `true`, newly connected clients do not pin a dedicated backend socket
+    /// until their first statement — passthrough logins park their startup
+    /// connection into the bounded pool immediately (Step 1), and
+    /// proxy-authenticated logins (`scram` / `[auth]` identity modes) defer
+    /// backend dialing entirely until the first query (Step 2), keeping idle
+    /// logins at or below `max_pool_size` backend connections (Row 18).
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub deferred_backend_checkout: bool,
 }
 
 fn default_pool_mode_max_size() -> u32 {
@@ -222,6 +240,8 @@ impl Default for PoolModeConfig {
             prepared_statement_mode: default_prepared_statement_mode(),
             skip_clean_reset: false,
             multiplex_session_settings: false,
+            reset_on_owner_change: false,
+            deferred_backend_checkout: false,
         }
     }
 }
@@ -3528,6 +3548,12 @@ pub struct AutoPromoteConfig {
     /// ranking promotion candidates. Default `true`.
     #[serde(default = "default_true")]
     pub prefer_sync_standby: bool,
+    /// Optional explicit path for the durable promotion vote state JSON file.
+    /// When `None`, defaults to `auto_promote::default_vote_state_path(..)`
+    /// (which honours `HELIOS_AUTO_PROMOTE_STATE_PATH` or derives a
+    /// deterministic per-cluster path under `$XDG_STATE_HOME/heliosdb-proxy`).
+    #[serde(default)]
+    pub state_path: Option<std::path::PathBuf>,
 }
 
 fn default_auto_promote_down_after_secs() -> u64 {
@@ -3569,6 +3595,7 @@ impl Default for AutoPromoteConfig {
             fence_command: Vec::new(),
             fence_timeout_secs: default_auto_promote_fence_timeout_secs(),
             prefer_sync_standby: true,
+            state_path: None,
         }
     }
 }
@@ -3626,6 +3653,13 @@ impl AutoPromoteConfig {
         }
         if !self.fence_command.is_empty() && self.fence_command[0].trim().is_empty() {
             return bad("fence_command[0] must not be empty");
+        }
+        if self
+            .state_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            return bad("state_path must not be empty");
         }
         Ok(())
     }
@@ -4037,6 +4071,106 @@ pub struct MultiTenancyToml {
     /// not be row-filtered. `passthrough`:
     /// it is forwarded unfiltered (the behaviour before this key existed).
     pub unknown_tenant: UnknownTenantPolicy,
+    /// Default result-cache tier policy for sessions (`SUP-113`): `"all"`
+    /// (default: L1/L2/L3 + edge), `"l1_only"`, `"shared_only"`, or `"disabled"`.
+    pub default_cache_tier: TenantCacheTier,
+    /// Per-tenant overrides of `default_cache_tier`. Every key must name a
+    /// known tenant (`tenants` or `tenant_settings`).
+    pub tenant_cache_tiers: std::collections::BTreeMap<String, TenantCacheTier>,
+    /// Optional path to persist runtime per-tenant quota, rate-limit, and
+    /// cache-tier changes (`SUP-118`, atomic `0600` tmp+rename JSON). Loaded
+    /// automatically at startup before building slots and rate limiters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_state_path: Option<String>,
+    /// Opt-in per-tenant statement latency histograms (`SUP-115`). Off by
+    /// default so the hot path pays zero timer or map overhead.
+    pub latency_histogram: bool,
+    /// Maximum distinct tenant labels tracked by the per-tenant statement
+    /// latency histogram (`SUP-115`). Excess tenants fold into `tenant="_overflow"`.
+    /// Default `128`; must be `1..=4096`.
+    pub latency_max_tenants: usize,
+}
+
+/// Default bounded cardinality cap for per-tenant latency histograms (`SUP-115`).
+pub const DEFAULT_TENANT_LATENCY_MAX_TENANTS: usize = 128;
+
+/// Upper bound on `[multi_tenancy] latency_max_tenants` to keep Prometheus
+/// label cardinality bounded.
+pub const MAX_TENANT_LATENCY_TENANTS: usize = 4096;
+
+/// Per-tenant result-cache tier policy (`[multi_tenancy]` `default_cache_tier`,
+/// `tenant_cache_tiers`, and `[[multi_tenancy.tenant_settings]] cache_tier`;
+/// `SUP-113` / `SUP-120`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TenantCacheTier {
+    /// Use all enabled cache tiers (L1, L2, L3, edge). Default.
+    #[default]
+    #[serde(alias = "standard", alias = "full")]
+    All,
+    /// Connection-local L1 cache only (skip shared L2/L3 and edge cache).
+    #[serde(alias = "l1")]
+    L1Only,
+    /// Shared cache tiers (L2/L3 and edge); bypass connection-local L1.
+    #[serde(alias = "l2", alias = "l2_only")]
+    SharedOnly,
+    /// Result caching disabled for this tenant (always queries the backend).
+    #[serde(alias = "none", alias = "off", alias = "bypass")]
+    Disabled,
+}
+
+impl TenantCacheTier {
+    /// Canonical lowercase snake_case representation matching `proxy.toml`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::L1Only => "l1_only",
+            Self::SharedOnly => "shared_only",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    /// Compact atomic representation (`0..=3`).
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::All => 0,
+            Self::L1Only => 1,
+            Self::SharedOnly => 2,
+            Self::Disabled => 3,
+        }
+    }
+
+    /// Inverse of [`Self::as_u8`].
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::L1Only,
+            2 => Self::SharedOnly,
+            3 => Self::Disabled,
+            _ => Self::All,
+        }
+    }
+}
+
+impl std::fmt::Display for TenantCacheTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TenantCacheTier {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" | "standard" | "full" => Ok(Self::All),
+            "l1_only" | "l1" => Ok(Self::L1Only),
+            "shared_only" | "l2" | "l2_only" => Ok(Self::SharedOnly),
+            "disabled" | "none" | "off" | "bypass" => Ok(Self::Disabled),
+            other => Err(format!(
+                "invalid cache_tier {other:?}: expected \"all\", \"l1_only\", \"shared_only\", or \"disabled\""
+            )),
+        }
+    }
 }
 
 /// The `[multi_tenancy] unknown_tenant` policy (see [`MultiTenancyToml`]).
@@ -4124,6 +4258,9 @@ pub struct TenantSpec {
     /// is refused with 53300. Its connections are pooled apart from other
     /// tenants'.
     pub pool_max_connections: Option<usize>,
+    /// Per-tenant result-cache tier (`SUP-113`; else `tenant_cache_tiers`,
+    /// else `default_cache_tier`).
+    pub cache_tier: Option<TenantCacheTier>,
 }
 
 /// The table form of [`TenantSpec`], as serde reads and writes it.
@@ -4150,6 +4287,8 @@ struct TenantTable {
     pool_max_idle: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pool_max_connections: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_tier: Option<TenantCacheTier>,
 }
 
 impl From<TenantTable> for TenantSpec {
@@ -4166,6 +4305,7 @@ impl From<TenantTable> for TenantSpec {
             max_journal_bytes: t.max_journal_bytes,
             pool_max_idle: t.pool_max_idle,
             pool_max_connections: t.pool_max_connections,
+            cache_tier: t.cache_tier,
         }
     }
 }
@@ -4184,6 +4324,7 @@ impl From<&TenantSpec> for TenantTable {
             max_journal_bytes: t.max_journal_bytes,
             pool_max_idle: t.pool_max_idle,
             pool_max_connections: t.pool_max_connections,
+            cache_tier: t.cache_tier,
         }
     }
 }
@@ -4284,6 +4425,7 @@ impl TenantSpec {
             max_journal_bytes: None,
             pool_max_idle: None,
             pool_max_connections: None,
+            cache_tier: None,
             ..self.clone()
         }
     }
@@ -4357,6 +4499,11 @@ impl Default for MultiTenancyToml {
             max_journal_bytes_per_tenant: 0,
             tenant_max_journal_bytes: std::collections::BTreeMap::new(),
             unknown_tenant: UnknownTenantPolicy::Refuse,
+            default_cache_tier: TenantCacheTier::All,
+            tenant_cache_tiers: std::collections::BTreeMap::new(),
+            quota_state_path: None,
+            latency_histogram: false,
+            latency_max_tenants: DEFAULT_TENANT_LATENCY_MAX_TENANTS,
         }
     }
 }
@@ -4382,6 +4529,8 @@ impl MultiTenancyToml {
             tenant_max_replay_bytes: defaults.tenant_max_replay_bytes,
             max_journal_bytes_per_tenant: defaults.max_journal_bytes_per_tenant,
             tenant_max_journal_bytes: defaults.tenant_max_journal_bytes,
+            default_cache_tier: defaults.default_cache_tier,
+            tenant_cache_tiers: defaults.tenant_cache_tiers,
             ..self.clone()
         }
     }
@@ -4492,6 +4641,16 @@ impl MultiTenancyToml {
         self.spec(tenant).and_then(|s| s.pool_max_idle).unwrap_or(0)
     }
 
+    /// The result-cache tier of a tenant (`SUP-113`): its entry's
+    /// `cache_tier`, else its `tenant_cache_tiers` override, else
+    /// `default_cache_tier`.
+    pub fn cache_tier(&self, tenant: &str) -> TenantCacheTier {
+        self.spec(tenant)
+            .and_then(|s| s.cache_tier)
+            .or_else(|| self.tenant_cache_tiers.get(tenant).copied())
+            .unwrap_or(self.default_cache_tier)
+    }
+
     /// `[multi_tenancy]` validation (W07): tenant entries, where each cap is
     /// set, isolation settings and the identity non-row isolation needs.
     fn validate(&self, config: &ProxyConfig) -> Result<()> {
@@ -4553,6 +4712,13 @@ impl MultiTenancyToml {
                         t.id
                     )));
                 }
+            }
+            if t.cache_tier.is_some() && self.tenant_cache_tiers.contains_key(&t.id) {
+                return Err(ProxyError::Config(format!(
+                    "multi_tenancy: tenant {:?} sets cache_tier in its tenant_settings entry and in \
+                     multi_tenancy.tenant_cache_tiers; keep one",
+                    t.id
+                )));
             }
             let max_permits = tokio::sync::Semaphore::MAX_PERMITS;
             for (key, value) in [
@@ -4622,6 +4788,26 @@ impl MultiTenancyToml {
                     }
                 }
             }
+        }
+        if let Some(unknown) = self.tenant_cache_tiers.keys().find(|k| !self.knows(k)) {
+            return Err(ProxyError::Config(format!(
+                "multi_tenancy.tenant_cache_tiers names {unknown:?}, which is not in multi_tenancy.tenants"
+            )));
+        }
+        if self.latency_max_tenants == 0 || self.latency_max_tenants > MAX_TENANT_LATENCY_TENANTS {
+            return Err(ProxyError::Config(format!(
+                "multi_tenancy.latency_max_tenants must be in 1..={MAX_TENANT_LATENCY_TENANTS}, got {}",
+                self.latency_max_tenants
+            )));
+        }
+        if self
+            .quota_state_path
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            return Err(ProxyError::Config(
+                "multi_tenancy.quota_state_path must not be empty".to_string(),
+            ));
         }
         if !self.enabled || !self.has_non_row_tenants() {
             return Ok(());
@@ -5138,6 +5324,10 @@ pub struct CacheToml {
     /// mesh requests when `peer_mesh_enabled = true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_mesh_listen: Option<String>,
+    /// Shared HMAC secret authenticating cache peer-mesh invalidation and sync
+    /// frames. Required when `peer_mesh_listen` is bound on a non-loopback
+    /// address. Default `None`.
+    pub peer_mesh_secret: Option<String>,
     /// Peer TCP addresses (`host:port`) in the `distribcache` mesh.
     pub peer_mesh_peers: Vec<String>,
     /// Replication factor across `peer_mesh_peers` (`>= 1`, default `1`).
@@ -6074,6 +6264,7 @@ impl Default for CacheToml {
             warm_database: None,
             peer_mesh_enabled: false,
             peer_mesh_listen: None,
+            peer_mesh_secret: None,
             peer_mesh_peers: Vec::new(),
             peer_mesh_replication_factor: 1,
             semantic_enabled: false,
@@ -8823,6 +9014,7 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "auth.cert",
     "auth.cert.identity",
     "auto_promote.promote_url",
+    "auto_promote.state_path",
     "plugins.trust_root",
     "branch.admin_password",
     "nodes.host",
@@ -8870,6 +9062,7 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "cache.warm_queries",
     "cache.warm_database",
     "cache.peer_mesh_listen",
+    "cache.peer_mesh_secret",
     "cache.peer_mesh_peers",
     "cache.tables.name",
     "cache.tables.ttl_secs",
@@ -8966,6 +9159,8 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "admin.db_vitals.user",
     "admin.db_vitals.password",
     "admin.db_vitals.database",
+    "multi_tenancy.quota_state_path",
+    "multi_tenancy.tenant_settings.cache_tier",
 ];
 
 /// Every dotted key path `ProxyConfig` knows, taken from a serialised default
@@ -9242,6 +9437,14 @@ impl ProxyConfig {
     /// Load configuration from file
     pub fn from_file(path: &str) -> Result<Self> {
         Self::from_file_with(path, |_| {})
+    }
+
+    /// Load and apply persisted per-tenant quotas, cache tiers, and rate-limit
+    /// overrides from `[multi_tenancy] quota_state_path` (`SUP-118`), if
+    /// configured and present on disk. Returns the number of restored tenant
+    /// entries.
+    pub fn apply_persisted_tenant_quotas(&mut self) -> Result<usize> {
+        crate::tenant_controls::apply_persisted_state(self)
     }
 
     /// Load configuration from file and change it by `overrides`, such as
@@ -16687,6 +16890,9 @@ exclude = true
             .push("http://127.0.0.1:8080".into());
         full.auth.auth_file = Some("users.txt".into());
         full.auto_promote.promote_url = Some("http://localhost:8008/promote".into());
+        full.auto_promote.state_path = Some(std::path::PathBuf::from(
+            "/var/lib/heliosdb-proxy/promote-votes.json",
+        ));
         full.plugins.trust_root = Some("/etc/helios/keys".into());
         full.branch.admin_password = Some("bp".into());
         let mut node = NodeConfig::new("db", 5432);
@@ -16805,6 +17011,7 @@ exclude = true
         full.mcp.memory_backend_password = Some("memp".into());
         full.lag_routing.causal_token_secret = Some("causal-secret".into());
         full.batch.tables.push("public.events".into());
+        full.multi_tenancy.quota_state_path = Some("/var/lib/helios/tenant-quotas.json".into());
         full.multi_tenancy.tenant_settings.push(TenantSpec {
             id: "acme".into(),
             isolation: TenantIsolation::Schema,
@@ -16817,6 +17024,7 @@ exclude = true
             max_journal_bytes: Some(2048),
             pool_max_idle: Some(2),
             pool_max_connections: Some(4),
+            cache_tier: Some(TenantCacheTier::L1Only),
         });
         full.rate_limit.overrides.push(RateLimitOverrideToml {
             key: "user:alice".into(),
@@ -16877,6 +17085,46 @@ exclude = true
         assert!(
             missing.is_empty(),
             "populated ProxyConfig fields missing from known_config_keys(): {missing:?}"
+        );
+    }
+
+    #[test]
+    fn auto_promote_state_path_parses_with_zero_ignored_keys_and_validates() {
+        assert!(AutoPromoteConfig::default().state_path.is_none());
+
+        let toml_str = r#"
+            [topology]
+            provider = "postgres"
+            [[nodes]]
+            host = "127.0.0.1"
+            port = 5432
+            role = "primary"
+            [[nodes]]
+            host = "127.0.0.1"
+            port = 5433
+            role = "standby"
+            [auto_promote]
+            enabled = true
+            state_path = "/var/lib/heliosdb-proxy/custom-votes.json"
+        "#;
+        let (cfg, ignored) = deserialize_reporting_ignored_paths(toml_str).unwrap();
+        assert!(
+            ignored.is_empty(),
+            "unexpected ignored keys for auto_promote.state_path: {ignored:?}"
+        );
+        assert_eq!(
+            cfg.auto_promote.state_path,
+            Some(std::path::PathBuf::from(
+                "/var/lib/heliosdb-proxy/custom-votes.json"
+            ))
+        );
+        cfg.auto_promote.validate(&cfg).unwrap();
+
+        let mut bad = cfg.clone();
+        bad.auto_promote.state_path = Some(std::path::PathBuf::new());
+        assert!(
+            bad.auto_promote.validate(&bad).is_err(),
+            "empty auto_promote.state_path must be rejected when enabled"
         );
     }
 

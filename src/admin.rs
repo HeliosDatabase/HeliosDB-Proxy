@@ -36,6 +36,8 @@ pub mod db_vitals;
 mod policies;
 /// `GET /api/stats` (schema_version 1) for external pollers.
 mod stats;
+/// Per-tenant runtime rate-limit, cache-tier, and quota endpoints (`SUP-113`/`118`/`120`).
+mod tenants;
 /// Live hot-tuning endpoints (`GET/POST /api/admin/tune`, `POST /api/admin/tune/undo`).
 pub mod tune;
 
@@ -155,6 +157,14 @@ pub struct AdminState {
     /// The switchover hold gate (`[switchover]`), for `GET`/`POST
     /// /api/switchover`, a cutover's `hold_ms`, `/metrics`, and `/api/stats`.
     pub switchover: RwLock<Option<Arc<crate::switchover_buffer::SwitchoverBuffer>>>,
+    /// Shared planned-move barrier unifying `POST /api/switchover`,
+    /// `POST /api/migration/cutover`, and `UpgradeOrchestrator` cutovers.
+    pub planned_move_barrier: RwLock<Option<crate::upgrade_orchestrator::PlannedMoveBarrier>>,
+    /// Active operator `POST /api/switchover` (`HoldReason::Manual`) ticket so
+    /// manual holds participate in [`PlannedMoveBarrier`] conflict detection
+    /// and escalation until released.
+    manual_switchover_ticket:
+        parking_lot::Mutex<Option<crate::upgrade_orchestrator::BarrierTicket>>,
     /// The INSERT coalescer (`[batch]`), for `/metrics` and `/api/stats`.
     pub batch: RwLock<Option<Arc<crate::batch::Coalescer>>>,
     /// P-03 latency histograms and replay-refusal counters (shared with the
@@ -172,6 +182,11 @@ pub struct AdminState {
     pub node_slots: RwLock<Option<Arc<crate::node_slots::NodeSlots>>>,
     /// Per-tenant client caps (H-05), for `/metrics`.
     pub tenant_slots: RwLock<Option<Arc<crate::tenant_slots::TenantSlots>>>,
+    /// Per-tenant runtime cache-tier controls (`SUP-113`).
+    pub tenant_controls: RwLock<Option<Arc<crate::tenant_controls::TenantRuntimeControls>>>,
+    /// Per-tenant statement latency histograms (`SUP-115`), for `/metrics`,
+    /// `/api/stats`, and `/metrics/prometheus`.
+    pub tenant_latency: RwLock<Option<Arc<crate::metrics_hist::TenantLatency>>>,
     /// The query-result cache, for its counters and retained bytes on
     /// `/metrics` (P-03). Attached at startup when `[cache] enabled`.
     #[cfg(feature = "query-cache")]
@@ -275,6 +290,8 @@ pub struct MigrationInfo {
     /// The proxy's cutover switch and the target to promote to.
     pub cutover: CutoverSwitch,
     pub cutover_target: crate::mirror::CutoverTarget,
+    /// Live mirror handle for cutover flip/rollback epoch and post-flip retention.
+    pub mirror: Option<crate::mirror::MirrorHandle>,
 }
 
 /// Chaos override applied to a single node. Today only the
@@ -972,6 +989,9 @@ impl AdminServer {
                             );
                         }
                     }
+                    if let Some(tl) = state.tenant_latency.read().await.as_ref() {
+                        map.insert("tenant_latency".into(), tl.to_json());
+                    }
                     if let Some(p) = state.gateway_pools.read().await.as_ref() {
                         let pools: serde_json::Map<String, serde_json::Value> = p
                             .labelled()
@@ -1293,6 +1313,17 @@ impl AdminServer {
             ("GET", "/api/admin/tune") => Ok(tune::handle_tune_get(state).await),
             ("POST", "/api/admin/tune") => Ok(tune::handle_tune_post(body, state).await),
             ("POST", "/api/admin/tune/undo") => Ok(tune::handle_tune_undo(state).await),
+            (m, p)
+                if matches!(m, "GET" | "POST" | "PUT")
+                    && (p == "/api/tenants"
+                        || p.starts_with("/api/tenants/")
+                        || p.starts_with("/api/tenants?")
+                        || p == "/api/admin/tenants"
+                        || p.starts_with("/api/admin/tenants/")
+                        || p.starts_with("/api/admin/tenants?")) =>
+            {
+                Ok(tenants::handle_tenant_request(m, p, body, state).await)
+            }
             ("GET", p) if p == "/api/db/vitals" || p.starts_with("/api/db/vitals?") => {
                 Ok(state.db_vitals_cache.get_or_refresh(state).await)
             }
@@ -1396,6 +1427,12 @@ impl AdminServer {
                         let mut v = serde_json::to_value(st)?;
                         let cut = info.cutover.load_full().is_some();
                         v["cutover_active"] = serde_json::json!(cut);
+                        if let Some(mirror) = info.mirror.as_ref() {
+                            v["flipped"] = serde_json::json!(mirror.is_flipped());
+                            v["flip_epoch"] = serde_json::json!(mirror.flip_epoch());
+                            v["post_flip_retained"] =
+                                serde_json::json!(mirror.retained_post_flip().len());
+                        }
                         Ok((200, v))
                     }
                     None => Ok((
@@ -1428,7 +1465,26 @@ impl AdminServer {
                     ));
                 };
                 info.cutover.store(Arc::new(None));
-                Ok((200, serde_json::json!({ "ok": true, "rolled_back": true })))
+                let post_flip_retained = if let Some(mirror) = info.mirror.as_ref() {
+                    let retained = mirror.rollback_flip();
+                    let count = retained.len();
+                    tracing::warn!(
+                        target = %info.cutover_target.addr,
+                        post_flip_retained = count,
+                        "migration cutover rolled back; retained post-flip transactions returned for reconciliation"
+                    );
+                    count
+                } else {
+                    0
+                };
+                Ok((
+                    200,
+                    serde_json::json!({
+                        "ok": true,
+                        "rolled_back": true,
+                        "post_flip_retained": post_flip_retained,
+                    }),
+                ))
             }
 
             // Snapshot-bootstrap named tables from the source into the mirror.
@@ -2077,6 +2133,9 @@ impl AdminServer {
             Self::push_tenant_budgets_prometheus(&mut prometheus, &s.budget_stats());
             Self::push_tenant_pools_prometheus(&mut prometheus, &s.pool_stats());
         }
+        if let Some(tl) = state.tenant_latency.read().await.as_ref() {
+            tl.write_prometheus(&mut prometheus);
+        }
         #[cfg(feature = "pool-modes")]
         if let Some(p) = state.backend_pool.read().await.as_ref() {
             Self::push_backend_pool_prometheus(&mut prometheus, p);
@@ -2676,6 +2735,12 @@ impl AdminServer {
                 serde_json::json!({ "error": "switchover gate not attached" }),
             ));
         };
+        let barrier = state
+            .planned_move_barrier
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| crate::upgrade_orchestrator::PlannedMoveBarrier::new(gate.clone()));
         let mut changed = None;
         if let Some(body) = body {
             let req: serde_json::Value = match serde_json::from_str(body.unwrap_or("{}")) {
@@ -2703,10 +2768,50 @@ impl AdminServer {
                             }
                         },
                     };
-                    gate.begin_hold_scoped(crate::switchover_buffer::HoldReason::Manual, scope)
-                        .is_some()
+                    let mut slot = state.manual_switchover_ticket.lock();
+                    if barrier.active_move()
+                        != Some(crate::upgrade_orchestrator::PlannedMoveKind::Switchover)
+                    {
+                        *slot = None;
+                    }
+                    match barrier.try_begin(
+                        crate::upgrade_orchestrator::PlannedMoveKind::Switchover,
+                        scope.clone(),
+                    ) {
+                        Ok(ticket) => {
+                            let started = ticket.generation().is_some();
+                            *slot = Some(ticket);
+                            started
+                        }
+                        Err(conflict)
+                            if conflict.active
+                                == crate::upgrade_orchestrator::PlannedMoveKind::Switchover =>
+                        {
+                            gate.begin_hold_scoped(
+                                crate::switchover_buffer::HoldReason::Manual,
+                                scope,
+                            )
+                            .is_some()
+                        }
+                        Err(conflict) => {
+                            return Ok((
+                                409,
+                                serde_json::json!({
+                                    "error": conflict.to_string(),
+                                    "active_move": conflict.active.as_str(),
+                                }),
+                            ));
+                        }
+                    }
                 }
-                Some("release") => gate.release(),
+                Some("release") => {
+                    let released_ticket = state
+                        .manual_switchover_ticket
+                        .lock()
+                        .take()
+                        .is_some_and(|mut t| t.release());
+                    released_ticket || gate.release()
+                }
                 _ => {
                     return Ok((
                         400,
@@ -2786,20 +2891,66 @@ impl AdminServer {
                 },
             },
         };
-        let gate = state.switchover.read().await.clone();
-        let hold = match gate {
-            Some(gate) if hold_ms > 0 => {
-                let wait =
-                    std::time::Duration::from_millis(hold_ms).min(gate.config().buffer_timeout);
-                let generation = gate.begin_hold(crate::switchover_buffer::HoldReason::Cutover);
-                Some((gate, generation, wait))
+        let barrier = match state.planned_move_barrier.read().await.clone() {
+            Some(b) => Some(b),
+            None => state
+                .switchover
+                .read()
+                .await
+                .clone()
+                .map(crate::upgrade_orchestrator::PlannedMoveBarrier::new),
+        };
+        let hold = match barrier {
+            Some(barrier) if hold_ms > 0 => {
+                let wait = std::time::Duration::from_millis(hold_ms)
+                    .min(barrier.gate().config().buffer_timeout);
+                let ticket = match barrier.try_begin(
+                    crate::upgrade_orchestrator::PlannedMoveKind::Cutover,
+                    crate::switchover_buffer::HoldScope::Global,
+                ) {
+                    Ok(ticket) => ticket,
+                    Err(conflict) => {
+                        return Ok((
+                            409,
+                            serde_json::json!({
+                                "ok": false,
+                                "error": conflict.to_string(),
+                                "active_move": conflict.active.as_str(),
+                            }),
+                        ));
+                    }
+                };
+                Some((ticket, wait))
             }
-            _ => None,
+            Some(barrier) => {
+                if let Some(active) = barrier.active_move() {
+                    if matches!(
+                        active,
+                        crate::upgrade_orchestrator::PlannedMoveKind::Cutover
+                            | crate::upgrade_orchestrator::PlannedMoveKind::Upgrade
+                    ) {
+                        let conflict = crate::upgrade_orchestrator::BarrierConflict {
+                            active,
+                            requested: crate::upgrade_orchestrator::PlannedMoveKind::Cutover,
+                        };
+                        return Ok((
+                            409,
+                            serde_json::json!({
+                                "ok": false,
+                                "error": conflict.to_string(),
+                                "active_move": conflict.active.as_str(),
+                            }),
+                        ));
+                    }
+                }
+                None
+            }
+            None => None,
         };
         let started = tokio::time::Instant::now();
         let ready =
             || crate::mirror::status(&info.target, info.writes_only, &info.metrics).migration_ready;
-        if let Some((_, _, wait)) = hold.as_ref() {
+        if let Some((_, wait)) = hold.as_ref() {
             let deadline = started + *wait;
             loop {
                 let progress = info.metrics.progress.notified();
@@ -2816,17 +2967,28 @@ impl AdminServer {
         }
         let st = crate::mirror::status(&info.target, info.writes_only, &info.metrics);
         let flip = st.migration_ready || force;
+        let mut flip_epoch = None;
         if flip {
             info.cutover
                 .store(Arc::new(Some(Arc::new(info.cutover_target.clone()))));
-            tracing::warn!(
-                target = %info.cutover_target.addr,
-                "migration cutover: new connections now route to the promoted target"
-            );
+            if let Some(mirror) = info.mirror.as_ref() {
+                let epoch = mirror.mark_flipped();
+                flip_epoch = Some(epoch);
+                tracing::warn!(
+                    target = %info.cutover_target.addr,
+                    flip_epoch = epoch,
+                    "migration cutover: new connections now route to the promoted target"
+                );
+            } else {
+                tracing::warn!(
+                    target = %info.cutover_target.addr,
+                    "migration cutover: new connections now route to the promoted target"
+                );
+            }
         }
         let held_ms = hold.as_ref().map(|_| started.elapsed().as_millis() as u64);
-        if let Some((gate, Some(generation), _)) = hold {
-            gate.release_generation(generation, crate::switchover_buffer::ReleaseCause::Cutover);
+        if let Some((mut ticket, _)) = hold {
+            let _ = ticket.release();
         }
         if !flip {
             return Ok((
@@ -2839,14 +3001,15 @@ impl AdminServer {
                 }),
             ));
         }
-        Ok((
-            200,
-            serde_json::json!({
-                "ok": true,
-                "promoted_to": info.cutover_target.addr,
-                "held_ms": held_ms,
-            }),
-        ))
+        let mut resp = serde_json::json!({
+            "ok": true,
+            "promoted_to": info.cutover_target.addr,
+            "held_ms": held_ms,
+        });
+        if let Some(epoch) = flip_epoch {
+            resp["flip_epoch"] = serde_json::json!(epoch);
+        }
+        Ok((200, resp))
     }
 
     /// `GET /api/promotion/candidates`: ranked promotion candidates for `[auto_promote]`.
@@ -2995,6 +3158,7 @@ impl AdminServer {
             return Ok((404, serde_json::json!({ "error": "upgrade job not found" })));
         };
         let retiring = pre_job.state == crate::upgrade_orchestrator::UpgradeState::Draining;
+        let mut flipped_mirror = false;
         if retiring {
             let tmpl = orch.backend_template();
             if let Some(cutover) = state.cutover.read().await.as_ref() {
@@ -3004,6 +3168,22 @@ impl AdminServer {
                     password: tmpl.password.clone(),
                     database: tmpl.database.clone(),
                 }))));
+            }
+            if let Some(mirror) = state
+                .migration
+                .read()
+                .await
+                .as_ref()
+                .and_then(|info| info.mirror.as_ref())
+            {
+                let flip_epoch = mirror.mark_flipped();
+                flipped_mirror = true;
+                tracing::info!(
+                    job = %id,
+                    target = %pre_job.to_address,
+                    flip_epoch,
+                    "upgrade cutover: mirror marked flipped"
+                );
             }
             if let Some(nc) = state.node_control.read().await.as_ref() {
                 if let Err(e) = nc.promote_primary(&pre_job.to_address) {
@@ -3018,6 +3198,22 @@ impl AdminServer {
                     if let Some(cutover) = state.cutover.read().await.as_ref() {
                         cutover.store(Arc::new(None));
                     }
+                    if flipped_mirror {
+                        if let Some(mirror) = state
+                            .migration
+                            .read()
+                            .await
+                            .as_ref()
+                            .and_then(|info| info.mirror.as_ref())
+                        {
+                            let retained = mirror.rollback_flip();
+                            tracing::warn!(
+                                job = %id,
+                                post_flip_retained = retained.len(),
+                                "upgrade cutover rolled back; retained post-flip transactions returned for reconciliation"
+                            );
+                        }
+                    }
                     if let Some(nc) = state.node_control.read().await.as_ref() {
                         let _ = nc.promote_primary(&pre_job.from_address);
                     }
@@ -3028,6 +3224,22 @@ impl AdminServer {
         if retiring && job.state != crate::upgrade_orchestrator::UpgradeState::Complete {
             if let Some(cutover) = state.cutover.read().await.as_ref() {
                 cutover.store(Arc::new(None));
+            }
+            if flipped_mirror {
+                if let Some(mirror) = state
+                    .migration
+                    .read()
+                    .await
+                    .as_ref()
+                    .and_then(|info| info.mirror.as_ref())
+                {
+                    let retained = mirror.rollback_flip();
+                    tracing::warn!(
+                        job = %id,
+                        post_flip_retained = retained.len(),
+                        "upgrade cutover did not complete; mirror flip rolled back"
+                    );
+                }
             }
             if let Some(nc) = state.node_control.read().await.as_ref() {
                 let _ = nc.promote_primary(&pre_job.from_address);
@@ -3042,6 +3254,21 @@ impl AdminServer {
                     password: tmpl.password.clone(),
                     database: tmpl.database.clone(),
                 }))));
+            }
+            if let Some(mirror) = state
+                .migration
+                .read()
+                .await
+                .as_ref()
+                .and_then(|info| info.mirror.as_ref())
+            {
+                let flip_epoch = mirror.mark_flipped();
+                tracing::info!(
+                    job = %id,
+                    target = %job.to_address,
+                    flip_epoch,
+                    "upgrade completed: mirror marked flipped"
+                );
             }
             if let Some(nc) = state.node_control.read().await.as_ref() {
                 if let Err(e) = nc.promote_primary(&job.to_address) {
@@ -6076,6 +6303,8 @@ impl AdminState {
             primary_tracker: RwLock::new(None),
             routing: RwLock::new(None),
             switchover: RwLock::new(None),
+            planned_move_barrier: RwLock::new(None),
+            manual_switchover_ticket: parking_lot::Mutex::new(None),
             batch: RwLock::new(None),
             latency: RwLock::new(None),
             offload_refusal_counters: RwLock::new(None),
@@ -6083,6 +6312,8 @@ impl AdminState {
             gateway_pools: RwLock::new(None),
             node_slots: RwLock::new(None),
             tenant_slots: RwLock::new(None),
+            tenant_controls: RwLock::new(None),
+            tenant_latency: RwLock::new(None),
             #[cfg(feature = "query-cache")]
             query_cache: RwLock::new(None),
             #[cfg(feature = "query-cache")]
@@ -6256,7 +6487,13 @@ impl AdminState {
         &self,
         orchestrator: Arc<crate::upgrade_orchestrator::UpgradeOrchestrator>,
     ) {
+        let orch_barrier = orchestrator.barrier().clone();
         *self.upgrade_orchestrator.write().await = Some(orchestrator);
+        let mut barrier = self.planned_move_barrier.write().await;
+        if barrier.is_none() {
+            *self.switchover.write().await = Some(orch_barrier.gate().clone());
+            *barrier = Some(orch_barrier);
+        }
     }
 
     /// Attach the proxy's live `cutover` switch so completed upgrades promote routing.
@@ -6272,7 +6509,24 @@ impl AdminState {
 
     /// Attach the switchover hold gate (`PX-W05`).
     pub async fn with_switchover(&self, gate: Arc<crate::switchover_buffer::SwitchoverBuffer>) {
-        *self.switchover.write().await = Some(gate);
+        *self.switchover.write().await = Some(gate.clone());
+        let mut barrier = self.planned_move_barrier.write().await;
+        if barrier
+            .as_ref()
+            .is_none_or(|b| !Arc::ptr_eq(b.gate(), &gate))
+        {
+            *barrier = Some(crate::upgrade_orchestrator::PlannedMoveBarrier::new(gate));
+        }
+    }
+
+    /// Attach the shared planned primary-move barrier unifying switchover,
+    /// migration cutover, and upgrade cutover holds.
+    pub async fn with_planned_move_barrier(
+        &self,
+        barrier: crate::upgrade_orchestrator::PlannedMoveBarrier,
+    ) {
+        *self.switchover.write().await = Some(barrier.gate().clone());
+        *self.planned_move_barrier.write().await = Some(barrier);
     }
 
     /// Attach the INSERT coalescer (`PX-W05`).
@@ -6299,6 +6553,19 @@ impl AdminState {
     /// Attach the daemon's latency histograms (P-03).
     pub async fn with_latency(&self, latency: Arc<crate::metrics_hist::ProxyLatency>) {
         *self.latency.write().await = Some(latency);
+    }
+
+    /// Attach per-tenant runtime cache-tier controls (`SUP-113`).
+    pub async fn with_tenant_controls(
+        &self,
+        controls: Arc<crate::tenant_controls::TenantRuntimeControls>,
+    ) {
+        *self.tenant_controls.write().await = Some(controls);
+    }
+
+    /// Attach per-tenant statement latency histograms (`SUP-115`).
+    pub async fn with_tenant_latency(&self, latency: Arc<crate::metrics_hist::TenantLatency>) {
+        *self.tenant_latency.write().await = Some(latency);
     }
 
     /// Attach per-reason standby offload and TR refusal counters (Row 34).
@@ -10541,5 +10808,148 @@ mod session_policy_counter_tests {
         assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_resp}");
         assert!(ok_resp.contains("\"accepted\":true"), "{ok_resp}");
         assert!(migrator.received_session(&sid).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn upgrade_tick_flips_and_rolls_back_mirror_on_draining_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let gate = Arc::new(crate::switchover_buffer::SwitchoverBuffer::new(
+            crate::switchover_buffer::BufferConfig::default(),
+        ));
+        let barrier = crate::upgrade_orchestrator::PlannedMoveBarrier::new(gate);
+        let tmpl = crate::backend::BackendConfig {
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+            user: "postgres".to_string(),
+            password: None,
+            database: None,
+            application_name: None,
+            tls_mode: crate::backend::TlsMode::Disable,
+            connect_timeout: std::time::Duration::from_millis(200),
+            query_timeout: std::time::Duration::from_secs(2),
+            tls_config: crate::backend::tls::default_client_config(),
+        };
+        let orch = Arc::new(
+            crate::upgrade_orchestrator::UpgradeOrchestrator::with_barrier(barrier.clone(), tmpl),
+        );
+        let cutover = Arc::new(arc_swap::ArcSwap::from_pointee(None));
+        let mirror = crate::mirror::spawn(crate::config::MirrorConfig {
+            enabled: true,
+            backend_host: "127.0.0.1".into(),
+            backend_port: 1,
+            backend_user: "postgres".into(),
+            sample_rate: 1.0,
+            writes_only: true,
+            queue_size: 16,
+            ..crate::config::MirrorConfig::default()
+        });
+
+        let state = Arc::new(AdminState::new());
+        state.with_planned_move_barrier(barrier).await;
+        state.with_upgrade_orchestrator(orch.clone()).await;
+        state.with_cutover(cutover.clone()).await;
+        state
+            .with_migration(MigrationInfo {
+                target: mirror.target().to_string(),
+                writes_only: mirror.writes_only(),
+                metrics: mirror.metrics.clone(),
+                config: crate::config::MirrorConfig::default(),
+                cutover: cutover.clone(),
+                cutover_target: crate::mirror::CutoverTarget {
+                    addr: "127.0.0.1:1".into(),
+                    user: "postgres".into(),
+                    password: None,
+                    database: None,
+                },
+                mirror: Some(mirror.clone()),
+            })
+            .await;
+
+        // 1. Draining tick whose target is unreachable flips then rolls back cleanly.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        let fail_id = orch
+            .start(crate::upgrade_orchestrator::PlanRequest {
+                from_version: 17,
+                to_version: 18,
+                from_address: "127.0.0.1:15432".into(),
+                to_address: closed_addr,
+            })
+            .unwrap();
+        orch.set_state_for_test(fail_id, crate::upgrade_orchestrator::UpgradeState::Draining);
+
+        let (status, fail_body) =
+            AdminServer::handle_upgrade_tick(&format!("/api/upgrade/{fail_id}/tick"), &state)
+                .await
+                .unwrap();
+        assert_eq!(status, 200, "{fail_body}");
+        assert_eq!(fail_body["state"], "failed", "{fail_body}");
+        assert!(
+            !mirror.is_flipped(),
+            "failed upgrade retire must call mirror.rollback_flip()"
+        );
+        assert_eq!(mirror.flip_epoch(), 1);
+        assert!(cutover.load().is_none());
+
+        // 2. Draining tick whose target answers succeeds and keeps mirror flipped.
+        let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap().to_string();
+        let ok_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = ok_listener.accept().await {
+                tokio::spawn(async move {
+                    let len = sock.read_u32().await.ok()? as usize;
+                    let mut startup = vec![0u8; len.saturating_sub(4)];
+                    sock.read_exact(&mut startup).await.ok()?;
+                    sock.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                        .await
+                        .ok()?;
+                    while let Ok(tag) = sock.read_u8().await {
+                        let len = sock.read_u32().await.ok()? as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        sock.read_exact(&mut body).await.ok()?;
+                        match tag {
+                            b'X' => return Some(()),
+                            b'Q' => {
+                                let mut out = vec![b'C', 0, 0, 0, 7];
+                                out.extend_from_slice(b"OK\0");
+                                out.extend_from_slice(b"Z\0\0\0\x05I");
+                                sock.write_all(&out).await.ok()?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(())
+                });
+            }
+        });
+        let ok_id = orch
+            .start(crate::upgrade_orchestrator::PlanRequest {
+                from_version: 17,
+                to_version: 18,
+                from_address: ok_addr.clone(),
+                to_address: ok_addr.clone(),
+            })
+            .unwrap();
+        orch.set_state_for_test(ok_id, crate::upgrade_orchestrator::UpgradeState::Draining);
+
+        let (status, body) =
+            AdminServer::handle_upgrade_tick(&format!("/api/upgrade/{ok_id}/tick"), &state)
+                .await
+                .unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["state"], "complete");
+        assert!(mirror.is_flipped());
+        assert_eq!(mirror.flip_epoch(), 2);
+        assert_eq!(
+            cutover
+                .load_full()
+                .as_ref()
+                .as_deref()
+                .map(|t| t.addr.as_str()),
+            Some(ok_addr.as_str())
+        );
+        ok_task.abort();
     }
 }

@@ -12,6 +12,7 @@ impl ProxyServer {
     ///
     /// Only simple-query (`MessageType::Query`) messages are inspected:
     /// `ext_hooks` runs the hooks of the extended protocol.
+    #[cfg(test)]
     pub(super) fn apply_pre_query_hook(
         msg: Message,
         state: &Arc<ServerState>,
@@ -60,8 +61,8 @@ impl ProxyServer {
                         ctx.query = new_sql;
                         did_rewrite = true;
                     }
-                    PreQueryResult::Cached(bytes) => {
-                        return (msg, PreQueryAction::Cached(bytes), false);
+                    PreQueryResult::Cached(_) => {
+                        return (msg, PreQueryAction::Cached, false);
                     }
                 }
             }
@@ -81,8 +82,8 @@ impl ProxyServer {
                         ctx.query = new_sql;
                         did_rewrite = true;
                     }
-                    PreQueryResult::Cached(bytes) => {
-                        return (msg, PreQueryAction::Cached(bytes), false);
+                    PreQueryResult::Cached(_) => {
+                        return (msg, PreQueryAction::Cached, false);
                     }
                 }
             }
@@ -101,30 +102,9 @@ impl ProxyServer {
         }
     }
 
-    /// Feed the anomaly detector a per-query observation. Cheap —
-    /// only the SQL-injection scan and the novel-fingerprint check
-    /// are non-trivial, both well under a microsecond on
-    /// representative queries. Returns nothing; detections land in
-    /// the detector's ring buffer and are surfaced via /api/anomalies.
-    #[cfg(feature = "anomaly-detection")]
-    pub(super) fn record_anomaly_observation(
-        msg: &Message,
-        state: &Arc<ServerState>,
-        session: &Arc<ClientSession>,
-    ) {
-        if msg.msg_type != MessageType::Query || !state.anomaly_detector.is_enabled() {
-            return;
-        }
-        // Borrow the SQL straight out of the payload — the message is
-        // forwarded verbatim, so no deep copy of the frame is needed.
-        if let Some(query) = crate::protocol::query_text(&msg.payload) {
-            Self::record_anomaly_sql(query, state, session);
-        }
-    }
-
     /// Feed one SQL statement to the anomaly detector. Shared by the
-    /// simple-query path and the extended-protocol `Parse` path so
-    /// prepared-statement traffic is observed too.
+    /// unified admission pipeline for simple-query, extended-protocol `Parse`,
+    /// and sharded statements.
     #[cfg(feature = "anomaly-detection")]
     pub(super) fn record_anomaly_sql(
         query: &str,
@@ -165,86 +145,6 @@ impl ProxyServer {
         for ev in events {
             tracing::warn!(anomaly = ?ev.without_sql(), "anomaly detected");
         }
-    }
-
-    /// Answer a simple query from the pre-query plugin's decision: its Block
-    /// (an error, then ReadyForQuery) or its cached result (never for a query
-    /// that continues a cycle the backend holds open). `Ok(true)`: answered,
-    /// it must not reach a backend.
-    pub(super) async fn plugin_answered(
-        action: &PreQueryAction,
-        continues_cycle: bool,
-        stream: &mut ClientStream,
-        session: &Arc<ClientSession>,
-        state: &Arc<ServerState>,
-    ) -> Result<bool> {
-        let status = session
-            .last_rfq_status
-            .load(std::sync::atomic::Ordering::Relaxed);
-        match action {
-            PreQueryAction::Forward => {
-                let _ = (continues_cycle, stream, state, status);
-                Ok(false)
-            }
-            #[cfg(feature = "wasm-plugins")]
-            PreQueryAction::Block(reason) => {
-                tracing::info!(reason = %reason, "pre-query plugin blocked query");
-                Self::send_block_response(stream, reason, status, state).await?;
-                Ok(true)
-            }
-            #[cfg(feature = "wasm-plugins")]
-            PreQueryAction::Cached(_) if continues_cycle => Ok(false),
-            #[cfg(feature = "wasm-plugins")]
-            PreQueryAction::Cached(bytes) => {
-                match Self::synthesise_cached_response(bytes, status) {
-                    Ok(reply) => {
-                        stream
-                            .write_all(&reply)
-                            .await
-                            .map_err(|e| ProxyError::Network(format!("Write error: {}", e)))?;
-                        state
-                            .metrics
-                            .bytes_sent
-                            .fetch_add(reply.len() as u64, Ordering::Relaxed);
-                        Ok(true)
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to synthesise cached response; falling back to backend");
-                        Ok(false)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Send the client a `Block`-outcome response: an error frame plus
-    /// `ReadyForQuery` so the client's state machine is ready for its next
-    /// query. `status` is the backend's real transaction status (the last
-    /// one relayed): the block never reached the backend, so a transaction
-    /// open there stays open, and the client must not be told 'I'.
-    #[cfg(feature = "wasm-plugins")]
-    pub(super) async fn send_block_response(
-        stream: &mut ClientStream,
-        reason: &str,
-        status: u8,
-        state: &Arc<ServerState>,
-    ) -> Result<()> {
-        let err =
-            Self::create_error_response("42000", &format!("Query blocked by plugin: {}", reason));
-        stream
-            .write_all(&err)
-            .await
-            .map_err(|e| ProxyError::Network(format!("Write error: {}", e)))?;
-        let rfq = Self::create_ready_for_query(status);
-        stream
-            .write_all(&rfq)
-            .await
-            .map_err(|e| ProxyError::Network(format!("Write error: {}", e)))?;
-        state
-            .metrics
-            .bytes_sent
-            .fetch_add((err.len() + rfq.len()) as u64, Ordering::Relaxed);
-        Ok(())
     }
 
     /// Build a `QueryContext` for a plugin hook call: `query` (verbatim),
@@ -391,50 +291,6 @@ impl ProxyServer {
         }
     }
 
-    /// The `name=value` settings of a startup `options` string, as
-    /// PostgreSQL reads it: words separated by unescaped whitespace (a
-    /// backslash escapes the next character), each `-c name=value`,
-    /// `-cname=value` or `--name=value`.
-    #[cfg(feature = "wasm-plugins")]
-    pub(super) fn options_settings(options: &str) -> Vec<(String, String)> {
-        let mut words = Vec::new();
-        let mut word = String::new();
-        let mut chars = options.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        word.push(next);
-                    }
-                }
-                c if c.is_whitespace() => {
-                    if !word.is_empty() {
-                        words.push(std::mem::take(&mut word));
-                    }
-                }
-                c => word.push(c),
-            }
-        }
-        if !word.is_empty() {
-            words.push(word);
-        }
-        let mut settings = Vec::new();
-        let mut iter = words.into_iter();
-        while let Some(w) = iter.next() {
-            let setting = if w == "-c" {
-                iter.next()
-            } else if let Some(rest) = w.strip_prefix("--") {
-                Some(rest.to_string())
-            } else {
-                w.strip_prefix("-c").map(str::to_string)
-            };
-            if let Some((name, value)) = setting.as_deref().and_then(|s| s.split_once('=')) {
-                settings.push((name.to_string(), value.to_string()));
-            }
-        }
-        settings
-    }
-
     /// Run the Authenticate plugin hook at startup. Called from
     /// `connect_and_authenticate` before any backend connection.
     ///
@@ -512,6 +368,7 @@ impl ProxyServer {
 
     /// Run the Route plugin hook on a message. Only simple-query messages
     /// are inspected; other message types always return `None`.
+    #[cfg(any(feature = "wasm-plugins", test))]
     pub(super) fn apply_route_hook(
         msg: &Message,
         state: &Arc<ServerState>,
