@@ -155,7 +155,7 @@ fn outcome_unknown(shard: &str, problem: impl std::fmt::Display) -> String {
 
 /// Add to `message` which shards have stored their part of a statement that
 /// failed on another one.
-fn with_stored_parts(message: String, committed: &[String]) -> String {
+pub(crate) fn with_stored_parts(message: String, committed: &[String]) -> String {
     if committed.is_empty() {
         return message;
     }
@@ -1816,15 +1816,20 @@ pub(crate) async fn commit_streamed_copy_shards(
         let mut stored = Vec::new();
         for (sid, _, mut cli) in participants {
             let res = cli.simple_query("COMMIT").await;
+            let sqlstate = res
+                .as_ref()
+                .err()
+                .and_then(|_| cli.last_error_sqlstate().map(str::to_string));
             cli.close().await;
             if let Err(e) = res {
-                return Err((
-                    Some("08007".to_string()),
-                    with_stored_parts(
+                let (code, msg) = match sqlstate {
+                    Some(c) => (Some(c), format!("COPY shard {sid}: {e}")),
+                    None => (
+                        Some("08007".to_string()),
                         format!("COPY: {}", outcome_unknown(&sid, e.to_string())),
-                        &stored,
                     ),
-                ));
+                };
+                return Err((code, with_stored_parts(msg, &stored)));
             }
             stored.push(sid);
         }
