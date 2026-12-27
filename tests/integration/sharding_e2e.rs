@@ -402,6 +402,7 @@ async fn spawn_mock_shard_with_version(
                                 || trim.starts_with("show ")
                                 || trim.starts_with("set local ")
                                 || trim.contains("pg_is_in_recovery")
+                                || trim.contains("pg_control_checkpoint")
                                 || trim.contains("pg_current_wal_lsn")
                                 || trim.contains("pg_last_wal_replay_lsn")
                                 || trim.contains("pg_last_xact_replay_timestamp");
@@ -416,6 +417,33 @@ async fn spawn_mock_shard_with_version(
                                 if drop_it {
                                     break;
                                 }
+                            }
+
+                            if trim.contains("pg_is_in_recovery") {
+                                let in_rec = if shard_label.ends_with("-ro") {
+                                    "t"
+                                } else {
+                                    "f"
+                                };
+                                let _ = sock
+                                    .write_all(&encode_typed_rows(
+                                        &[("pg_is_in_recovery", 16)],
+                                        &[&[in_rec]],
+                                        "SELECT 1",
+                                    ))
+                                    .await;
+                                continue;
+                            }
+
+                            if trim.contains("pg_control_checkpoint") {
+                                let _ = sock
+                                    .write_all(&encode_typed_rows(
+                                        &[("timeline_id", 20)],
+                                        &[&["1"]],
+                                        "SELECT 1",
+                                    ))
+                                    .await;
+                                continue;
                             }
 
                             if trim.contains("pg_current_wal_lsn") {
