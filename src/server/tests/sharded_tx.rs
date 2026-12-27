@@ -607,16 +607,21 @@ async fn a_commit_asks_every_shard_before_it_is_final() {
     assert_eq!(tag_of(&end).as_deref(), Some("COMMIT"), "{end:?}");
     assert_eq!(ready_status(&end), b'I');
     let mut control = tx.cluster.control();
-    control[6..].sort_by_key(|(shard, _)| *shard != a); // side by side
+    assert_eq!(control.len(), 9, "{control:?}");
+    let mut shards = [home, a, b];
+    shards.sort_unstable();
+    control[3..6].sort_by_key(|(shard, _)| *shard); // side by side prepare
+    control[6..9].sort_by_key(|(shard, _)| *shard); // side by side commit prepared
     let want = [
         (home, "BEGIN"),
         (a, "BEGIN"),
         (b, "BEGIN"),
-        (a, "PREPARE TRANSACTION"),
-        (b, "PREPARE TRANSACTION"),
-        (home, "COMMIT"),
-        (a, "COMMIT PREPARED"),
-        (b, "COMMIT PREPARED"),
+        (shards[0], "PREPARE TRANSACTION"),
+        (shards[1], "PREPARE TRANSACTION"),
+        (shards[2], "PREPARE TRANSACTION"),
+        (shards[0], "COMMIT PREPARED"),
+        (shards[1], "COMMIT PREPARED"),
+        (shards[2], "COMMIT PREPARED"),
     ];
     assert_eq!(control, want.map(|(shard, sql)| (shard, sql.to_string())));
     let mut everywhere = vec![home, a, b];
@@ -921,12 +926,36 @@ async fn a_read_of_every_shard_is_binary_where_asked_or_refused() {
         assert_eq!(row[7..], value);
     }
 
+    // Row 19: binary `numeric` (OID 1700) is encoded in exact PostgreSQL wire format.
     *cluster.value.lock().unwrap() = Some((1700, "12.5"));
+    client.send_raw(&batch).await;
+    let reply = client.reply().await;
+    let tags: Vec<u8> = reply.iter().map(|f| f[0]).collect();
+    assert_eq!(tags, b"12TDDC3Z", "{reply:?}");
+    let numeric_12_5 = [
+        12u32.to_be_bytes().as_slice(),
+        &2u16.to_be_bytes(),      // ndigits = 2
+        &0i16.to_be_bytes(),      // weight = 0
+        &0x0000u16.to_be_bytes(), // sign = positive
+        &1u16.to_be_bytes(),      // dscale = 1
+        &12u16.to_be_bytes(),     // integer digit 12
+        &5000u16.to_be_bytes(),   // fractional digit .5000
+    ]
+    .concat();
+    for row in reply.iter().filter(|f| f[0] == b'D') {
+        assert_eq!(row[7..], numeric_12_5);
+    }
+
+    // Unsupported binary OID (`point`, OID 600) still fails closed with 0A000.
+    *cluster.value.lock().unwrap() = Some((600, "(1,2)"));
     client.send_raw(&batch).await;
     let reply = client.reply().await;
     let tags: Vec<u8> = reply.iter().map(|f| f[0]).collect();
     assert_eq!(tags, b"12TEZ", "{reply:?}");
     assert_eq!(sqlstate_of(&reply).as_deref(), Some("0A000"));
+
+    // Restore a text-representable value and confirm text scatter still works.
+    *cluster.value.lock().unwrap() = Some((1700, "12.5"));
 
     let text = client.query("SELECT v FROM accounts").await;
     assert_eq!(sqlstate_of(&text), None, "{text:?}");
