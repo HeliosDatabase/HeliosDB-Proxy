@@ -969,6 +969,7 @@ fn build_sharding_cfg(
                     residency_column: None,
                 },
             ],
+            ..Default::default()
         },
         ..Default::default()
     };
