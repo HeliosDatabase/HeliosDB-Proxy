@@ -111,7 +111,7 @@ impl From<V2TransactionJournalEntry> for TransactionJournalEntry {
                     database: v2.source.database,
                     backend: v2.source.backend,
                     tenant: v2.source.tenant,
-                    session_settings: BTreeMap::new(),
+                    session_settings: Default::default(),
                 });
         tx.started_at = v2.started_at;
         tx.entries = v2.entries;
@@ -2222,7 +2222,7 @@ mod tests {
                 database: "d".into(),
                 backend: "b:5432".into(),
                 tenant: Some("t".into()),
-                session_settings: BTreeMap::new(),
+                session_settings: Default::default(),
             });
         t.add_entry(
             NewEntry {

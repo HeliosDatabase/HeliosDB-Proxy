@@ -2780,6 +2780,92 @@ async fn reset_backend_rejects_error_and_nonidle() {
     );
 }
 
+/// `drain_reset_reply` handles both small `<256B` stack-buffered replies and
+/// `>256B` replies that spill into heap storage, preserving `'S'` detection and
+/// `'E'` SQLSTATE extraction across the spill boundary.
+#[cfg(feature = "pool-modes")]
+#[tokio::test]
+async fn drain_reset_reply_handles_stack_and_spill_paths() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        v.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+
+    // Small reply (< 256B) with no ParameterStatus.
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    let mut small = frame(b'C', b"DISCARD ALL\0");
+    small.extend_from_slice(&frame(b'Z', b"I"));
+    assert!(small.len() < 256);
+    server.write_all(&small).await.unwrap();
+    let reported = ProxyServer::reset_backend(
+        &mut client,
+        "DISCARD ALL",
+        Duration::from_secs(30),
+        usize::MAX,
+    )
+    .await
+    .expect("small stack-buffered reset must succeed");
+    assert!(!reported);
+    let mut req = [0u8; 32];
+    let n = server.read(&mut req).await.unwrap();
+    assert_eq!(&req[..n], b"Q\0\0\0\x10DISCARD ALL\0");
+
+    // Large NoticeResponse (> 256B) followed by ParameterStatus + CommandComplete + RFQ.
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    let notice_body = format!("SNOTICE\0M{}\0\0", "x".repeat(320));
+    let mut large_ok = frame(b'N', notice_body.as_bytes());
+    large_ok.extend_from_slice(&frame(b'S', b"TimeZone\0UTC\0"));
+    large_ok.extend_from_slice(&frame(b'C', b"DISCARD ALL\0"));
+    large_ok.extend_from_slice(&frame(b'Z', b"I"));
+    assert!(large_ok.len() > 256);
+    let writer = tokio::spawn(async move {
+        let mut req = [0u8; 64];
+        let _ = server.read(&mut req).await.unwrap();
+        server.write_all(&large_ok).await.unwrap();
+    });
+    let reported = ProxyServer::reset_backend(
+        &mut client,
+        "DISCARD ALL",
+        Duration::from_secs(30),
+        usize::MAX,
+    )
+    .await
+    .expect("spilled reset reply with ParameterStatus must succeed");
+    writer.await.unwrap();
+    assert!(reported, "ParameterStatus after spill must be reported");
+
+    // Large ErrorResponse (> 256B) triggers DISCARD ALL fallback on SQLSTATE 0A000.
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    let err_body = format!("SERROR\0C0A000\0M{}\0\0", "y".repeat(320));
+    let mut large_err = frame(b'E', err_body.as_bytes());
+    large_err.extend_from_slice(&frame(b'Z', b"I"));
+    assert!(large_err.len() > 256);
+    let writer = tokio::spawn(async move {
+        let mut req = [0u8; 64];
+        let _ = server.read(&mut req).await.unwrap();
+        server.write_all(&large_err).await.unwrap();
+        let n = server.read(&mut req).await.unwrap();
+        assert_eq!(&req[..n], b"Q\0\0\0\x1eRESET ALL; DEALLOCATE ALL\0");
+        let mut fb = frame(b'C', b"RESET\0");
+        fb.extend_from_slice(&frame(b'Z', b"I"));
+        server.write_all(&fb).await.unwrap();
+    });
+    let reported = ProxyServer::reset_backend(
+        &mut client,
+        "DISCARD ALL",
+        Duration::from_secs(30),
+        usize::MAX,
+    )
+    .await
+    .expect("spilled 0A000 error should trigger RESET ALL fallback");
+    writer.await.unwrap();
+    assert!(reported, "fallback reset must conservatively report true");
+}
+
 /// The pool identity key stays the bare `(node,user,db)` triple when no
 /// routing-relevant startup GUC is set (backward-compatible with existing
 /// pooling), but diverges when a client sets a different `client_encoding` /

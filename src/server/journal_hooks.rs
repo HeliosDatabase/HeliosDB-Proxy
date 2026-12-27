@@ -380,7 +380,7 @@ impl ProxyServer {
             identity.source.user = user;
             identity.source.database = database;
             identity.source.tenant = tenant;
-            identity.source.session_settings = settings;
+            identity.source.session_settings = settings.into();
             // The generation read before the variables: a change that raced
             // this resolution leaves the identity stale for the next call.
             session.journal_identity_resolved.store(generation, Release);

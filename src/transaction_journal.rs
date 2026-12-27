@@ -114,6 +114,102 @@ pub enum WireProtocol {
     Extended,
 }
 
+/// Empty map backing default / empty [`SessionSettings`] without allocating.
+static EMPTY_SESSION_SETTINGS: BTreeMap<String, String> = BTreeMap::new();
+
+/// Shared session-settings map attached to [`SourceIdentity`].
+///
+/// Backed by `Option<Arc<BTreeMap<String, String>>>` so cloning a session's
+/// source identity on every `BEGIN` or auto-commit transaction increments a
+/// reference count instead of deep-cloning the map and strings into every
+/// retained commit record. Serializes identically to `BTreeMap<String, String>`.
+#[derive(Clone, Default)]
+pub struct SessionSettings(Option<Arc<BTreeMap<String, String>>>);
+
+impl SessionSettings {
+    /// Create an empty session-settings map without allocating.
+    pub fn new() -> Self {
+        Self(None)
+    }
+
+    /// Borrow the underlying map.
+    #[inline]
+    pub fn as_map(&self) -> &BTreeMap<String, String> {
+        self.0.as_deref().unwrap_or(&EMPTY_SESSION_SETTINGS)
+    }
+}
+
+impl std::fmt::Debug for SessionSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_map(), f)
+    }
+}
+
+impl std::ops::Deref for SessionSettings {
+    type Target = BTreeMap<String, String>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_map()
+    }
+}
+
+impl PartialEq for SessionSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_map() == other.as_map()
+    }
+}
+
+impl Eq for SessionSettings {}
+
+impl PartialEq<BTreeMap<String, String>> for SessionSettings {
+    fn eq(&self, other: &BTreeMap<String, String>) -> bool {
+        self.as_map() == other
+    }
+}
+
+impl PartialEq<SessionSettings> for BTreeMap<String, String> {
+    fn eq(&self, other: &SessionSettings) -> bool {
+        self == other.as_map()
+    }
+}
+
+impl From<BTreeMap<String, String>> for SessionSettings {
+    fn from(map: BTreeMap<String, String>) -> Self {
+        if map.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(map)))
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a SessionSettings {
+    type Item = (&'a String, &'a String);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_map().iter()
+    }
+}
+
+impl Serialize for SessionSettings {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.as_map().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        BTreeMap::<String, String>::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// Where a journaled transaction came from (TR-07 source identity).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceIdentity {
@@ -131,13 +227,13 @@ pub struct SourceIdentity {
     /// `standard_conforming_strings`) active when the transaction ran.
     /// Persisted in `HJ03` segment records (`HJ02` decodes with an empty map).
     #[serde(default)]
-    pub session_settings: BTreeMap<String, String>,
+    pub session_settings: SessionSettings,
 }
 
 impl SourceIdentity {
     /// Attach session settings metadata to this source identity.
-    pub fn with_session_settings(mut self, settings: BTreeMap<String, String>) -> Self {
-        self.session_settings = settings;
+    pub fn with_session_settings(mut self, settings: impl Into<SessionSettings>) -> Self {
+        self.session_settings = settings.into();
         self
     }
 }
@@ -2056,7 +2152,7 @@ mod tests {
             database: "db".into(),
             backend: "node".into(),
             tenant: Some("tenant".into()),
-            session_settings: BTreeMap::from([("search_path".into(), "public".into())]),
+            session_settings: BTreeMap::from([("search_path".into(), "public".into())]).into(),
         };
         tx.add_entry(JournalEntry {
             sequence: 1,
@@ -2881,5 +2977,34 @@ mod tests {
         let all = j.entries_in_window(t0, t3).await;
         let seqs: Vec<u64> = all.into_iter().map(|(_, e)| e.sequence).collect();
         assert_eq!(seqs, vec![1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn session_settings_shares_arc_and_matches_btree_json() {
+        let empty = SessionSettings::new();
+        let from_empty = SessionSettings::from(BTreeMap::new());
+        assert_eq!(empty, from_empty);
+        assert!(empty.0.is_none());
+        assert!(from_empty.0.is_none());
+        assert_eq!(empty, BTreeMap::new());
+
+        let map = BTreeMap::from([
+            ("application_name".to_string(), "pgbench".to_string()),
+            ("search_path".to_string(), "public".to_string()),
+        ]);
+        let s1 = SessionSettings::from(map.clone());
+        let s2 = s1.clone();
+        assert!(std::ptr::eq(
+            Arc::as_ptr(s1.0.as_ref().unwrap()),
+            Arc::as_ptr(s2.0.as_ref().unwrap()),
+        ));
+        assert_eq!(s1, map);
+        assert_eq!(map, s1);
+
+        let json_settings = serde_json::to_string(&s1).unwrap();
+        let json_map = serde_json::to_string(&map).unwrap();
+        assert_eq!(json_settings, json_map);
+        let decoded: SessionSettings = serde_json::from_str(&json_settings).unwrap();
+        assert_eq!(decoded, s1);
     }
 }

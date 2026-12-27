@@ -3026,12 +3026,15 @@ impl ProxyServer {
     /// connection proves them again.
     #[cfg(feature = "pool-modes")]
     pub(super) fn reset_restores_settings(reset_sql: &str) -> bool {
-        let words: Vec<&str> = reset_sql
+        let mut words = reset_sql
             .trim()
             .trim_end_matches(|c: char| c == ';' || c.is_whitespace())
-            .split_whitespace()
-            .collect();
-        matches!(words.as_slice(), [a, b] if a.eq_ignore_ascii_case("discard") && b.eq_ignore_ascii_case("all"))
+            .split_whitespace();
+        matches!(
+            (words.next(), words.next(), words.next()),
+            (Some(a), Some(b), None)
+                if a.eq_ignore_ascii_case("discard") && b.eq_ignore_ascii_case("all")
+        )
     }
 
     /// Reset a backend connection to a clean session state before parking it
@@ -3058,44 +3061,57 @@ impl ProxyServer {
         stream: &mut S,
         max_frame_bytes: usize,
     ) -> Result<(Option<[u8; 5]>, u8, bool)> {
-        let mut buf = BytesMut::with_capacity(1024);
+        let mut stack = [0u8; 256];
+        let mut used = 0usize;
+        let mut heap: Option<BytesMut> = None;
         let mut error_sqlstate: Option<[u8; 5]> = None;
         let mut had_error = false;
         let mut reported = false;
         loop {
             let mut consumed = 0usize;
             let mut ready_status: Option<u8> = None;
-            loop {
-                let rem = &buf[consumed..];
-                let Some(len) = backend_frame_len(rem, max_frame_bytes)? else {
-                    break;
+            {
+                let data = match heap.as_deref() {
+                    Some(h) => h,
+                    None => &stack[..used],
                 };
-                if rem.len() < len + 1 {
-                    break;
-                }
-                let mtype = rem[0];
-                let frame_total = len + 1;
-                if mtype == b'E' {
-                    had_error = true;
-                    if error_sqlstate.is_none() {
-                        if let Some(code) = rem
-                            .get(5..frame_total)
-                            .and_then(crate::catalog::error_sqlstate)
-                        {
-                            if let Ok(arr) = <[u8; 5]>::try_from(code) {
-                                error_sqlstate = Some(arr);
+                loop {
+                    let rem = &data[consumed..];
+                    let Some(len) = backend_frame_len(rem, max_frame_bytes)? else {
+                        break;
+                    };
+                    if rem.len() < len + 1 {
+                        break;
+                    }
+                    let mtype = rem[0];
+                    let frame_total = len + 1;
+                    if mtype == b'E' {
+                        had_error = true;
+                        if error_sqlstate.is_none() {
+                            if let Some(code) = rem
+                                .get(5..frame_total)
+                                .and_then(crate::catalog::error_sqlstate)
+                            {
+                                if let Ok(arr) = <[u8; 5]>::try_from(code) {
+                                    error_sqlstate = Some(arr);
+                                }
                             }
                         }
                     }
-                }
-                reported |= mtype == b'S';
-                consumed += frame_total;
-                if mtype == b'Z' {
-                    ready_status = Some(if frame_total >= 6 { rem[5] } else { b'I' });
-                    break;
+                    reported |= mtype == b'S';
+                    consumed += frame_total;
+                    if mtype == b'Z' {
+                        ready_status = Some(if frame_total >= 6 { rem[5] } else { b'I' });
+                        break;
+                    }
                 }
             }
-            let _ = buf.split_to(consumed);
+            if let Some(h) = heap.as_mut() {
+                let _ = h.split_to(consumed);
+            } else if consumed > 0 {
+                stack.copy_within(consumed..used, 0);
+                used -= consumed;
+            }
 
             if let Some(status) = ready_status {
                 if had_error && error_sqlstate.is_none() {
@@ -3104,11 +3120,30 @@ impl ProxyServer {
                 return Ok((error_sqlstate, status, reported));
             }
 
-            buf.reserve(1024);
-            let n = tokio::time::timeout(Duration::from_secs(5), stream.read_buf(&mut buf))
-                .await
-                .map_err(|_| ProxyError::Network("reset drain timeout".to_string()))?
-                .map_err(|e| ProxyError::Network(format!("reset drain read error: {}", e)))?;
+            if heap.is_none() && used == stack.len() {
+                let mut b = BytesMut::with_capacity(1024);
+                b.extend_from_slice(&stack[..used]);
+                used = 0;
+                heap = Some(b);
+            }
+
+            let n = if let Some(h) = heap.as_mut() {
+                h.reserve(1024);
+                tokio::time::timeout(Duration::from_secs(5), stream.read_buf(h))
+                    .await
+                    .map_err(|_| ProxyError::Network("reset drain timeout".to_string()))?
+                    .map_err(|e| ProxyError::Network(format!("reset drain read error: {}", e)))?
+            } else {
+                let n =
+                    tokio::time::timeout(Duration::from_secs(5), stream.read(&mut stack[used..]))
+                        .await
+                        .map_err(|_| ProxyError::Network("reset drain timeout".to_string()))?
+                        .map_err(|e| {
+                            ProxyError::Network(format!("reset drain read error: {}", e))
+                        })?;
+                used += n;
+                n
+            };
             if n == 0 {
                 return Err(ProxyError::Connection(
                     "backend closed during reset".to_string(),
@@ -3118,24 +3153,51 @@ impl ProxyServer {
     }
 
     #[cfg(feature = "pool-modes")]
+    async fn write_reset_query<S: AsyncWriteExt + Unpin>(
+        stream: &mut S,
+        sql: &str,
+        backend_write_timeout: Duration,
+        timeout_msg: &'static str,
+        err_prefix: &'static str,
+    ) -> Result<()> {
+        let mut stack = [0u8; 128];
+        let owned;
+        let encoded: &[u8] =
+            if let Some(len) = sql.len().checked_add(5).filter(|&l| l < stack.len()) {
+                stack[0] = b'Q';
+                stack[1..5].copy_from_slice(&(len as u32).to_be_bytes());
+                stack[5..5 + sql.len()].copy_from_slice(sql.as_bytes());
+                stack[5 + sql.len()] = 0;
+                &stack[..6 + sql.len()]
+            } else {
+                owned = crate::protocol::QueryMessage {
+                    query: sql.to_string(),
+                }
+                .encode()
+                .encode();
+                &owned
+            };
+        tokio::time::timeout(backend_write_timeout, stream.write_all(encoded))
+            .await
+            .map_err(|_| ProxyError::Network(timeout_msg.to_string()))?
+            .map_err(|e| ProxyError::Network(format!("{err_prefix}: {e}")))
+    }
+
+    #[cfg(feature = "pool-modes")]
     pub(super) async fn reset_backend<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         stream: &mut S,
         reset_sql: &str,
         backend_write_timeout: Duration,
         max_frame_bytes: usize,
     ) -> Result<bool> {
-        let send_reset = |sql: &str| {
-            crate::protocol::QueryMessage {
-                query: sql.to_string(),
-            }
-            .encode()
-            .encode()
-        };
-        let encoded = send_reset(reset_sql);
-        tokio::time::timeout(backend_write_timeout, stream.write_all(&encoded))
-            .await
-            .map_err(|_| ProxyError::Network("reset write timeout".to_string()))?
-            .map_err(|e| ProxyError::Network(format!("reset write error: {}", e)))?;
+        Self::write_reset_query(
+            stream,
+            reset_sql,
+            backend_write_timeout,
+            "reset write timeout",
+            "reset write error",
+        )
+        .await?;
 
         let (error_sqlstate, status, reported) =
             Self::drain_reset_reply(stream, max_frame_bytes).await?;
@@ -3153,11 +3215,14 @@ impl ProxyServer {
                 target: "helios::pool",
                 "DISCARD ALL unsupported on backend; falling back to RESET ALL; DEALLOCATE ALL"
             );
-            let fallback = send_reset("RESET ALL; DEALLOCATE ALL");
-            tokio::time::timeout(backend_write_timeout, stream.write_all(&fallback))
-                .await
-                .map_err(|_| ProxyError::Network("reset fallback write timeout".to_string()))?
-                .map_err(|e| ProxyError::Network(format!("reset fallback write error: {}", e)))?;
+            Self::write_reset_query(
+                stream,
+                "RESET ALL; DEALLOCATE ALL",
+                backend_write_timeout,
+                "reset fallback write timeout",
+                "reset fallback write error",
+            )
+            .await?;
             let (fb_err, fb_status, _fb_reported) =
                 Self::drain_reset_reply(stream, max_frame_bytes).await?;
             if fb_err.is_none() && fb_status == b'I' {
@@ -3556,6 +3621,49 @@ impl ProxyServer {
                 pool.note_reset_skipped();
                 tracing::debug!(target: "helios::pool", node = %node, "released clean backend connection (reset skipped)");
             }
+            return;
+        }
+
+        if !needs_min_idle_note {
+            drop(key_buf);
+            if let Ok(reported) = Self::reset_backend(
+                &mut bc.stream,
+                &config.pool_mode.reset_query,
+                state.limits.backend_write_timeout,
+                state.limits.max_backend_frame_bytes,
+            )
+            .await
+            {
+                let key_buf = match Self::try_pool_key_sync(node, session) {
+                    Some(k) => k,
+                    None => Self::pool_key_buf_for(node, session).await,
+                };
+                let key = key_buf.as_str();
+                let restores =
+                    !reported && Self::reset_restores_settings(&config.pool_mode.reset_query);
+                let settings = Self::parked_settings(&bc, Some(restores), session);
+                let outcome = Self::deliver_or_park_sync(
+                    ParkDeliveryCtx {
+                        pool,
+                        key,
+                        node,
+                        settings,
+                        owner_state: crate::pool::ConnectionOwnerState::new(),
+                    },
+                    bc,
+                    session,
+                    state,
+                );
+                if matches!(
+                    outcome,
+                    crate::pool::backend_pool::DeliveryOutcome::HandedOff
+                        | crate::pool::backend_pool::DeliveryOutcome::Parked
+                ) {
+                    tracing::debug!(target: "helios::pool", node = %node, "released backend connection for reuse");
+                }
+                return;
+            }
+            Box::pin(Self::cancel_abandoned(bc, node, session, state)).await;
             return;
         }
 
