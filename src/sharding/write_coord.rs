@@ -21,6 +21,9 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
 use super::extractor::resolve_shard_for_key;
+use super::handover::{
+    FinalizeRequest, HandoverError, HandoverManager, HandoverPhase, RangeHandover, SlotRange,
+};
 use super::hash::{parse_datum_for_family_with_mode, KeyDatum, ShardHashMode};
 use super::map::{ShardMap, ShardMapSnapshot};
 
@@ -1379,7 +1382,8 @@ pub fn split_copy_rows_by_shard_with_mode(
                 raws.push(None);
                 continue;
             }
-            let clean = field.trim_matches('"');
+            let unescaped = crate::sharding::copy_split::unescape_copy_text_field(field);
+            let clean = unescaped.as_str();
             let d = parse_datum_for_family_with_mode(kc.family, clean, hash_mode).map_err(|e| {
                 (
                     e.sqlstate(),
@@ -1565,15 +1569,25 @@ async fn send_single_shard_copy(
         .map_err(|e| unanswered(e.to_string()))?;
 
     let first_row = rows.first().map(|r| r.0).unwrap_or(1);
-    let tag = drain_until_rfq(cli.stream_mut())
-        .await
-        .map_err(|(code, e)| match code {
-            None => unanswered(e),
-            Some(code) => NotPrepared::refused(
-                Some(&code),
-                format!("COPY shard {sid} near input row {first_row}: {e}"),
-            ),
-        })?;
+    let tag =
+        drain_until_rfq_with_where(cli.stream_mut())
+            .await
+            .map_err(|(code, e, where_field)| match code {
+                None => unanswered(e),
+                Some(code) => {
+                    let mapped = where_field
+                        .as_deref()
+                        .and_then(crate::sharding::copy_split::extract_copy_error_line)
+                        .and_then(|line| {
+                            line.checked_sub(1).and_then(|i| rows.get(i).map(|r| r.0))
+                        });
+                    let loc = match mapped {
+                        Some(exact) => format!("at input row {exact}"),
+                        None => format!("near input row {first_row}"),
+                    };
+                    NotPrepared::refused(Some(&code), format!("COPY shard {sid} {loc}: {e}"))
+                }
+            })?;
     let cnt = parse_affected_rows(&tag);
 
     if let Some(gid) = prepare_gid {
@@ -1585,6 +1599,268 @@ async fn send_single_shard_copy(
     }
     cli.close().await;
     Ok((cnt, None))
+}
+
+/// Stream pre-split binary `COPY ... FROM STDIN WITH (FORMAT binary)` payloads
+/// directly over freshly dialed `BackendClient` connections (with optional 2PC).
+pub async fn execute_binary_copy_split(
+    table: &str,
+    columns: &[String],
+    by_shard: BTreeMap<usize, crate::sharding::copy_split::BinaryShardCopyStream>,
+    shard_cfgs: &HashMap<usize, (String, BackendConfig)>,
+    two_phase: bool,
+    coord: &TwoPhaseCoordinator,
+) -> Result<u64, (Option<&'static str>, String)> {
+    copy_binary_to_shards(table, columns, by_shard, shard_cfgs, two_phase, coord)
+        .await
+        .map_err(with_static_sqlstate)
+}
+
+pub(crate) async fn copy_binary_to_shards(
+    table: &str,
+    columns: &[String],
+    by_shard: BTreeMap<usize, crate::sharding::copy_split::BinaryShardCopyStream>,
+    shard_cfgs: &HashMap<usize, (String, BackendConfig)>,
+    two_phase: bool,
+    coord: &TwoPhaseCoordinator,
+) -> Result<u64, ShardFailure> {
+    let copy_stmt = crate::sharding::copy_split::build_shard_copy_sql(
+        table,
+        columns,
+        '\t',
+        crate::sharding::copy_split::CopyFormat::Binary,
+    );
+    if by_shard.len() <= 1 || !two_phase {
+        let mut total = 0u64;
+        let mut stored = Vec::new();
+        for (shard_idx, stream) in by_shard {
+            let (sid, cfg) = shard_cfgs.get(&shard_idx).ok_or_else(|| {
+                let message = format!("missing config for shard {shard_idx}");
+                (
+                    Some("08006".to_string()),
+                    with_stored_parts(message, &stored),
+                )
+            })?;
+            let (count, _) = send_single_shard_binary_copy(
+                coord,
+                sid,
+                cfg,
+                &copy_stmt,
+                &stream.payload,
+                &stream.row_numbers,
+                None,
+            )
+            .await
+            .map_err(|e| (e.sqlstate, with_stored_parts(e.message, &stored)))?;
+            total = total.saturating_add(count);
+            stored.push(sid.clone());
+        }
+        return Ok(total);
+    }
+
+    let mut participants = Vec::with_capacity(by_shard.len());
+    for shard_idx in by_shard.keys() {
+        let (sid, cfg) = shard_cfgs.get(shard_idx).ok_or_else(|| {
+            (
+                Some("08006".to_string()),
+                format!("missing config for shard {shard_idx}"),
+            )
+        })?;
+        participants.push((sid.clone(), cfg.clone()));
+    }
+    let mut tx = coord.begin(participants.clone()).map_err(log_write_error)?;
+    let mut total = 0u64;
+    let mut prepared_conns: Vec<Option<BackendClient>> = Vec::with_capacity(participants.len());
+    for (i, ((sid, cfg), stream)) in participants.iter().zip(by_shard.values()).enumerate() {
+        match send_single_shard_binary_copy(
+            coord,
+            sid,
+            cfg,
+            &copy_stmt,
+            &stream.payload,
+            &stream.row_numbers,
+            Some(tx.gid(i)),
+        )
+        .await
+        {
+            Ok((cnt, cli)) => {
+                total = total.saturating_add(cnt);
+                prepared_conns.push(cli);
+            }
+            Err(e) => return Err(tx.undo_with_conns(i, e, prepared_conns).await),
+        }
+    }
+    if let Err(e) = tx.decide_commit() {
+        let (code, message) = log_write_error(e);
+        let why = NotPrepared::refused(code.as_deref(), message);
+        return Err(tx
+            .undo_with_conns(participants.len(), why, prepared_conns)
+            .await);
+    }
+    tx.commit_with_conns(participants.len(), prepared_conns)
+        .await?;
+    Ok(total)
+}
+
+async fn send_single_shard_binary_copy(
+    coord: &TwoPhaseCoordinator,
+    sid: &str,
+    cfg: &BackendConfig,
+    copy_stmt: &str,
+    payload: &[u8],
+    row_numbers: &[usize],
+    prepare_gid: Option<&str>,
+) -> Result<(u64, Option<BackendClient>), NotPrepared> {
+    let lost = |e: String| NotPrepared::refused(Some("08006"), format!("COPY shard {sid}: {e}"));
+    let mut cli = coord
+        .connect(cfg)
+        .await
+        .map_err(|e| lost(format!("connect: {e}")))?;
+    if prepare_gid.is_some() {
+        cli.simple_query("BEGIN")
+            .await
+            .map_err(|e| lost(e.to_string()))?;
+    }
+
+    let mut q_body = BytesMut::new();
+    q_body.extend_from_slice(copy_stmt.as_bytes());
+    q_body.put_u8(0);
+    let q_frame = Message::new(MessageType::Query, q_body).encode();
+    cli.stream_mut()
+        .write_all(&q_frame)
+        .await
+        .map_err(|e| lost(e.to_string()))?;
+
+    drain_until_copy_in(cli.stream_mut())
+        .await
+        .map_err(|(code, msg)| {
+            let code = code.as_deref().or(Some("08006"));
+            NotPrepared::refused(code, format!("COPY shard {sid}: {msg}"))
+        })?;
+
+    // Stream binary COPY in bounded 64 KiB CopyData chunks.
+    for chunk in payload.chunks(crate::sharding::copy_split::COPY_STREAM_FLUSH_BYTES) {
+        let cd = Message::new(MessageType::CopyData, BytesMut::from(chunk)).encode();
+        cli.stream_mut()
+            .write_all(&cd)
+            .await
+            .map_err(|e| lost(e.to_string()))?;
+    }
+    let ce = Message::new(MessageType::CopyDone, BytesMut::new()).encode();
+    let unanswered = |e: String| match prepare_gid {
+        Some(_) => lost(e),
+        None => NotPrepared::refused(Some("08007"), format!("COPY: {}", outcome_unknown(sid, e))),
+    };
+    cli.stream_mut()
+        .write_all(&ce)
+        .await
+        .map_err(|e| unanswered(e.to_string()))?;
+    cli.stream_mut()
+        .flush()
+        .await
+        .map_err(|e| unanswered(e.to_string()))?;
+
+    let first_row = row_numbers.first().copied().unwrap_or(1);
+    let tag =
+        drain_until_rfq_with_where(cli.stream_mut())
+            .await
+            .map_err(|(code, e, where_field)| match code {
+                None => unanswered(e),
+                Some(code) => {
+                    let mapped = where_field
+                        .as_deref()
+                        .and_then(crate::sharding::copy_split::extract_copy_error_line)
+                        .and_then(|line| {
+                            line.checked_sub(1)
+                                .and_then(|i| row_numbers.get(i).copied())
+                        });
+                    let loc = match mapped {
+                        Some(exact) => format!("at input row {exact}"),
+                        None => format!("near input row {first_row}"),
+                    };
+                    NotPrepared::refused(Some(&code), format!("COPY shard {sid} {loc}: {e}"))
+                }
+            })?;
+    let cnt = parse_affected_rows(&tag);
+
+    if let Some(gid) = prepare_gid {
+        if let Err(e) = prepare_transaction(&mut cli, sid, gid).await {
+            cli.close().await;
+            return Err(e);
+        }
+        return Ok((cnt, Some(cli)));
+    }
+    cli.close().await;
+    Ok((cnt, None))
+}
+
+/// Dial a shard backend connection for streaming `COPY` honoring coordinator TLS SNI names.
+pub(crate) async fn connect_copy_shard(
+    coord: &TwoPhaseCoordinator,
+    cfg: &BackendConfig,
+) -> crate::backend::BackendResult<BackendClient> {
+    coord.connect(cfg).await
+}
+
+/// Commit a set of already-open streaming `COPY` shard transactions (each inside `BEGIN`
+/// with `CopyDone` already acknowledged) atomically via 2PC or sequential 1PC `COMMIT`.
+pub(crate) async fn commit_streamed_copy_shards(
+    coord: &TwoPhaseCoordinator,
+    mut participants: Vec<(String, BackendConfig, BackendClient)>,
+    two_phase: bool,
+) -> Result<(), ShardFailure> {
+    if participants.is_empty() {
+        return Ok(());
+    }
+    if participants.len() == 1 || !two_phase {
+        let mut stored = Vec::new();
+        for (sid, _, mut cli) in participants {
+            let res = cli.simple_query("COMMIT").await;
+            cli.close().await;
+            if let Err(e) = res {
+                return Err((
+                    Some("08007".to_string()),
+                    with_stored_parts(
+                        format!("COPY: {}", outcome_unknown(&sid, e.to_string())),
+                        &stored,
+                    ),
+                ));
+            }
+            stored.push(sid);
+        }
+        return Ok(());
+    }
+
+    let meta: Vec<(String, BackendConfig)> = participants
+        .iter()
+        .map(|(sid, cfg, _)| (sid.clone(), cfg.clone()))
+        .collect();
+    let mut tx = coord.begin(meta).map_err(log_write_error)?;
+    let mut prepared_conns: Vec<Option<BackendClient>> = Vec::with_capacity(participants.len());
+    let total = participants.len();
+
+    for i in 0..total {
+        let (sid, _, mut cli) = participants.remove(0);
+        match prepare_transaction(&mut cli, &sid, tx.gid(i)).await {
+            Ok(()) => prepared_conns.push(Some(cli)),
+            Err(e) => {
+                cli.close().await;
+                for (_, _, mut rest) in participants {
+                    let _ = rest.simple_query("ROLLBACK").await;
+                    rest.close().await;
+                }
+                return Err(tx.undo_with_conns(i, e, prepared_conns).await);
+            }
+        }
+    }
+
+    if let Err(e) = tx.decide_commit() {
+        let (code, message) = log_write_error(e);
+        let why = NotPrepared::refused(code.as_deref(), message);
+        return Err(tx.undo_with_conns(total, why, prepared_conns).await);
+    }
+    tx.commit_with_conns(total, prepared_conns).await?;
+    Ok(())
 }
 
 /// The type and body of the next message from a shard.
@@ -1622,6 +1898,17 @@ pub(crate) async fn drain_until_copy_in(
 pub(crate) async fn drain_until_rfq(
     stream: &mut crate::backend::Stream,
 ) -> Result<String, ShardFailure> {
+    drain_until_rfq_with_where(stream)
+        .await
+        .map_err(|(code, msg, _)| (code, msg))
+}
+
+/// Like [`drain_until_rfq`], also returning the PostgreSQL `'W'` (Where/Context)
+/// field from `ErrorResponse` so callers can map shard line numbers back to
+/// client input row numbers.
+pub(crate) async fn drain_until_rfq_with_where(
+    stream: &mut crate::backend::Stream,
+) -> Result<String, (Option<String>, String, Option<String>)> {
     let mut cmd_tag = String::new();
     let mut refused = None;
     loop {
@@ -1631,25 +1918,34 @@ pub(crate) async fn drain_until_rfq(
                     .trim_end_matches('\0')
                     .to_string()
             }
-            Ok((b'E', body)) => refused = Some(shard_error(&body)),
+            Ok((b'E', body)) => refused = Some(shard_error_with_where(&body)),
             Ok((b'Z', _)) => return refused.map_or(Ok(cmd_tag), Err),
             Ok(_) => {}
             // A shard that shuts down sends its error and no more.
-            Err(e) => return Err(refused.unwrap_or_else(|| (None, e.to_string()))),
+            Err(e) => return Err(refused.unwrap_or_else(|| (None, e.to_string(), None))),
         }
     }
 }
 
 /// SQLSTATE and message of an `ErrorResponse`; XX000 when it names no code.
 fn shard_error(body: &[u8]) -> ShardFailure {
+    let (code, msg, _) = shard_error_with_where(body);
+    (code, msg)
+}
+
+fn shard_error_with_where(body: &[u8]) -> (Option<String>, String, Option<String>) {
     let code = crate::catalog::error_sqlstate(body).unwrap_or(b"XX000");
+    let (msg, where_field) = extract_error_msg_and_where(body);
     (
         Some(String::from_utf8_lossy(code).into_owned()),
-        extract_error_msg(body),
+        msg,
+        where_field,
     )
 }
 
-fn extract_error_msg(body: &[u8]) -> String {
+fn extract_error_msg_and_where(body: &[u8]) -> (String, Option<String>) {
+    let mut msg: Option<String> = None;
+    let mut where_field: Option<String> = None;
     let mut pos = 0usize;
     while pos < body.len() && body[pos] != 0 {
         let ftype = body[pos];
@@ -1659,19 +1955,37 @@ fn extract_error_msg(body: &[u8]) -> String {
             .position(|&b| b == 0)
             .map(|i| pos + i)
             .unwrap_or(body.len());
-        if ftype == b'M' {
-            return String::from_utf8_lossy(&body[pos..end]).to_string();
+        match ftype {
+            b'M' => msg = Some(String::from_utf8_lossy(&body[pos..end]).to_string()),
+            b'W' => where_field = Some(String::from_utf8_lossy(&body[pos..end]).to_string()),
+            _ => {}
         }
         pos = (end + 1).min(body.len());
     }
-    "backend error".to_string()
+    (
+        msg.unwrap_or_else(|| "backend error".to_string()),
+        where_field,
+    )
 }
 
-/// S4 Live Range-Move follower: uses `HoldScope::ShardRange` on `SwitchoverGate` so moving a
-/// slot range pauses only writes touching those slots while other slots continue unblocked.
+/// Parameters for finalizing a range handover (`Cutover -> Finalized`).
+#[derive(Debug, Clone, Copy)]
+pub struct FinalizeMove<'a> {
+    pub to_shard: &'a str,
+    pub range: SlotRange,
+    pub expected_generation: Option<u64>,
+    pub confirmed_map_version: Option<u64>,
+    pub confirmed_authority_epoch: Option<u64>,
+}
+
+/// S4 Live Range-Move follower: coordinates the durable [`HandoverManager`] state
+/// machine, `HoldScope::ShardRange` on [`SwitchoverGate`], and atomic [`ShardMap`]
+/// ownership transitions so moving a slot range pauses only writes touching those
+/// slots and never falls back to the old owner on gate timer expiry.
 pub struct RangeMoveFollower;
 
 impl RangeMoveFollower {
+    /// Legacy two-step hold start (prefer [`Self::prepare`] + [`Self::enter_holding`]).
     pub fn begin_handover(
         gate: &SwitchoverGate,
         map: &ShardMap,
@@ -1682,7 +1996,7 @@ impl RangeMoveFollower {
         let snap = map.snapshot();
         let mut handover = snap.handover_ranges.clone();
         handover.push((shard_id.to_string(), start_slot, end_slot));
-        let _ = map.apply_update(Some(snap.version), None, handover, None);
+        map.set_handover_ranges(handover);
         gate.begin_hold_scoped(
             HoldReason::Manual,
             HoldScope::ShardRange {
@@ -1693,6 +2007,7 @@ impl RangeMoveFollower {
         )
     }
 
+    /// Legacy two-step move completion (prefer [`Self::enter_cutover`] + [`Self::finalize`]).
     pub fn complete_move(
         gate: &SwitchoverGate,
         map: &ShardMap,
@@ -1709,6 +2024,245 @@ impl RangeMoveFollower {
             gate.release_for(ReleaseCause::Cutover);
         }
         Ok(new_ver)
+    }
+
+    /// Transition `Idle -> Preparing` for `range` and synchronize `ShardMap::handover_ranges`.
+    pub fn prepare(
+        handover: &HandoverManager,
+        map: &ShardMap,
+        from_shard: &str,
+        to_shard: Option<&str>,
+        range: SlotRange,
+        reason: Option<&str>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let snap = map.snapshot();
+        let Some(&from_idx) = snap.by_id.get(from_shard) else {
+            return Err(HandoverError::InvalidShard {
+                message: format!("unknown source shard {from_shard:?}"),
+            });
+        };
+        if let Some(dest) = to_shard {
+            if !snap.by_id.contains_key(dest) {
+                return Err(HandoverError::InvalidShard {
+                    message: format!("unknown target shard {dest:?}"),
+                });
+            }
+        }
+        let from_epoch = snap.shards[from_idx].authority_epoch;
+        let rec = handover.prepare(
+            range,
+            from_shard,
+            to_shard,
+            snap.version,
+            from_epoch,
+            reason,
+        )?;
+        map.set_handover_ranges(handover.active_handover_tuples());
+        Ok(rec)
+    }
+
+    /// Transition `Preparing -> Holding`, arming the slot-scoped `SwitchoverGate`
+    /// once the durable state transition succeeds.
+    pub fn enter_holding(
+        gate: &SwitchoverGate,
+        handover: &HandoverManager,
+        map: &ShardMap,
+        range: SlotRange,
+        expected_generation: Option<u64>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let rec = handover.enter_holding_with(range, expected_generation, |r| {
+            gate.begin_hold_scoped(
+                HoldReason::Manual,
+                HoldScope::ShardRange {
+                    shard_id: r.from_shard.clone(),
+                    start_slot: range.start,
+                    end_slot: range.end,
+                },
+            )
+        })?;
+        map.set_handover_ranges(handover.active_handover_tuples());
+        Ok(rec)
+    }
+
+    /// Transition `Holding -> Cutover`, pinning the destination shard and current
+    /// monotonic map version / authority epoch.
+    pub fn enter_cutover(
+        handover: &HandoverManager,
+        map: &ShardMap,
+        to_shard: &str,
+        range: SlotRange,
+        expected_generation: Option<u64>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let snap = map.snapshot();
+        let Some(&to_idx) = snap.by_id.get(to_shard) else {
+            return Err(HandoverError::InvalidShard {
+                message: format!("unknown target shard {to_shard:?}"),
+            });
+        };
+        let cur_epoch = handover
+            .get(range)
+            .and_then(|r| snap.by_id.get(&r.from_shard).copied())
+            .map(|from_idx| {
+                snap.shards[from_idx]
+                    .authority_epoch
+                    .max(snap.shards[to_idx].authority_epoch)
+            })
+            .unwrap_or(snap.shards[to_idx].authority_epoch);
+        let rec = handover.enter_cutover(
+            range,
+            to_shard,
+            expected_generation,
+            snap.version,
+            cur_epoch,
+        )?;
+        map.set_handover_ranges(handover.active_handover_tuples());
+        Ok(rec)
+    }
+
+    /// Transition `Cutover -> Finalized`, persisting the confirmed map ownership
+    /// atomically before switching `ShardMap`, waking held writers, and releasing
+    /// the gate (re-arming it if other ranges remain active).
+    pub fn finalize(
+        gate: &SwitchoverGate,
+        handover: &HandoverManager,
+        map: &ShardMap,
+        req: FinalizeMove<'_>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let existing = handover
+            .get(req.range)
+            .ok_or(HandoverError::IllegalTransition {
+                range: req.range,
+                from: HandoverPhase::Idle,
+                to: HandoverPhase::Finalized,
+            })?;
+        HandoverManager::validate_transition(req.range, existing.phase, HandoverPhase::Finalized)?;
+
+        let snap = map.snapshot();
+        if !snap.by_id.contains_key(req.to_shard) {
+            return Err(HandoverError::InvalidShard {
+                message: format!("unknown target shard {:?}", req.to_shard),
+            });
+        }
+        let min_map_ver = snap
+            .version
+            .max(existing.start_map_version.saturating_add(1))
+            .max(handover.confirmed_map_version());
+        if let Some(v) = req.confirmed_map_version {
+            if v < min_map_ver {
+                return Err(HandoverError::StaleMapVersion {
+                    provided: v,
+                    minimum: min_map_ver,
+                });
+            }
+        }
+        let target_ver = req
+            .confirmed_map_version
+            .unwrap_or(min_map_ver.max(snap.version + 1));
+
+        let from_epoch = snap
+            .by_id
+            .get(&existing.from_shard)
+            .map(|&idx| snap.shards[idx].authority_epoch)
+            .unwrap_or(0);
+        let to_epoch = snap.shards[snap.by_id[req.to_shard]].authority_epoch;
+        let cur_max_epoch = from_epoch.max(to_epoch).max(existing.authority_epoch);
+        if let Some(ep) = req.confirmed_authority_epoch {
+            if ep < cur_max_epoch {
+                return Err(HandoverError::StaleAuthorityEpoch {
+                    provided: ep,
+                    minimum: cur_max_epoch,
+                });
+            }
+        }
+        let target_epoch = req
+            .confirmed_authority_epoch
+            .unwrap_or_else(|| cur_max_epoch.saturating_add(1));
+
+        let planned = map
+            .plan_slot_range_move(
+                &existing.from_shard,
+                req.to_shard,
+                req.range.start,
+                req.range.end,
+                Some(target_ver),
+                Some(target_epoch),
+            )
+            .map_err(|msg| HandoverError::InvalidShard { message: msg })?;
+
+        let remaining_tuples: Vec<(String, u16, u16)> = handover
+            .active_ranges()
+            .into_iter()
+            .filter(|r| r.range != req.range)
+            .map(|r| (r.from_shard, r.range.start, r.range.end))
+            .collect();
+
+        let rec = handover.finalize_with(
+            FinalizeRequest {
+                range: req.range,
+                to_shard: req.to_shard,
+                expected_generation: req.expected_generation,
+                confirmed_map_version: planned.next_version,
+                confirmed_authority_epoch: planned.next_epoch,
+                confirmed_shard_slots: Some(planned.shard_slots.clone()),
+                confirmed_shard_epochs: Some(planned.shard_epochs.clone()),
+            },
+            || {
+                map.apply_confirmed_slot_move(&planned, remaining_tuples);
+            },
+        )?;
+
+        Self::release_or_rearm_gate(gate, handover, rec.gate_generation, ReleaseCause::Cutover);
+        Ok(rec)
+    }
+
+    /// Transition `Preparing | Holding | Cutover -> Aborted`, preserving the old
+    /// shard owner and releasing held writes back to `from_shard`.
+    pub fn abort(
+        gate: &SwitchoverGate,
+        handover: &HandoverManager,
+        map: &ShardMap,
+        range: SlotRange,
+        expected_generation: Option<u64>,
+        reason: Option<&str>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let rec = handover.abort(range, expected_generation, reason)?;
+        map.set_handover_ranges(handover.active_handover_tuples());
+        Self::release_or_rearm_gate(gate, handover, rec.gate_generation, ReleaseCause::Manual);
+        Ok(rec)
+    }
+
+    /// Re-arm `SwitchoverGate` for any active `Holding` or `Cutover` ranges (e.g.
+    /// after a proxy restart reloads persisted state from disk).
+    pub fn rearm_gate(gate: &SwitchoverGate, handover: &HandoverManager) {
+        for rec in handover.active_ranges() {
+            if matches!(rec.phase, HandoverPhase::Holding | HandoverPhase::Cutover) {
+                let gate_gen = gate.begin_hold_scoped(
+                    HoldReason::Manual,
+                    HoldScope::ShardRange {
+                        shard_id: rec.from_shard,
+                        start_slot: rec.range.start,
+                        end_slot: rec.range.end,
+                    },
+                );
+                if gate_gen.is_some() {
+                    handover.set_gate_generation(rec.range, gate_gen);
+                }
+            }
+        }
+    }
+
+    fn release_or_rearm_gate(
+        gate: &SwitchoverGate,
+        handover: &HandoverManager,
+        gate_gen: Option<u64>,
+        cause: ReleaseCause,
+    ) {
+        if let Some(g) = gate_gen {
+            gate.release_generation(g, cause);
+        } else {
+            gate.release_for(cause);
+        }
+        Self::rearm_gate(gate, handover);
     }
 }
 

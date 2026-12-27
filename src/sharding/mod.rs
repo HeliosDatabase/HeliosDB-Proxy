@@ -6,23 +6,53 @@
 //! = 0 on unsharded traffic.
 
 pub mod advisor;
+pub mod copy_split;
 pub mod extractor;
+pub mod handover;
 pub mod hash;
 pub mod map;
 pub mod merge;
+pub mod pg_binary;
+pub mod replication;
+pub mod stream_merge;
 pub mod write_coord;
 
 pub use advisor::ShardAdvisor;
+pub use copy_split::{
+    build_shard_copy_sql, encode_binary_copy_tuple, extract_copy_error_line,
+    make_binary_copy_header, parse_copy_format, split_binary_copy_by_shard, BinaryShardCopyStream,
+    CopyFormat, RoutedCopyRow, ShardRowMap, StreamingCopyConfig, StreamingCopySplitter,
+    COPY_STREAM_FLUSH_BYTES, PG_BINARY_COPY_SIGNATURE, PG_BINARY_COPY_TRAILER,
+};
 pub use extractor::{BindValue, RoutePlan, RouteReason, RoutingPlanCache};
+pub use handover::{
+    FinalizeRequest, HandoverError, HandoverManager, HandoverPhase, HandoverWaitOutcome,
+    RangeHandover, RestoredOwnership, SlotRange,
+};
 pub use hash::{hdb_slot_v1, pg_hash_slot, KeyDatum, ShardHashMode};
 pub use map::{
-    parse_hd001_redirect, parse_shard_error_fields, ShardBackendError, ShardMap, ShardMapSnapshot,
+    parse_hd001_epoch, parse_hd001_redirect, parse_shard_error_fields, pick_home_shard,
+    Hd001Reason, PlannedSlotMove, ShardBackendError, ShardMap, ShardMapSnapshot,
 };
 pub use merge::{execute_scatter_gather, merge_shard_results, MergedQueryResult, ScatterPlan};
+pub use pg_binary::{
+    array_elem_oid, cmp_pg_text, decode_binary_array_payload, decode_binary_to_text,
+    encode_binary_array_payload, parse_pg_array_text, parse_pg_date_days,
+    parse_pg_timestamp_micros, put_binary_cell, supports_binary_oid, NumericSign, PgArray,
+    PgInterval, PgNumeric, PgTimeTz,
+};
+pub use replication::{
+    ShardGroupReplicationStatus, ShardMemberProbe, ShardMemberRole, ShardMemberState,
+    ShardPollOutcome, ShardReplicationConfig, ShardReplicationGroup, ShardReplicationManager,
+};
+pub use stream_merge::{
+    stream_merge_shards, MergeMemoryTracker, MergeRowSink, PgWireRowSink, PgWireShardStream,
+    ShardRowSource, ShardStreamError, StreamMergeError, StreamMergeStats, VecRowSink, VecRowSource,
+};
 pub use write_coord::{
-    build_per_shard_inserts, execute_copy_split, split_copy_rows_by_shard,
-    split_copy_rows_by_shard_with_mode, CopySplitTarget, RangeMoveFollower, ShardCopyRows,
-    ShardingSqlError, TwoPhaseCoordinator, TwoPhaseFaultPoint,
+    build_per_shard_inserts, execute_binary_copy_split, execute_copy_split,
+    split_copy_rows_by_shard, split_copy_rows_by_shard_with_mode, CopySplitTarget, FinalizeMove,
+    RangeMoveFollower, ShardCopyRows, ShardingSqlError, TwoPhaseCoordinator, TwoPhaseFaultPoint,
 };
 
 use crate::backend::{BackendConfig, TlsMode};
@@ -30,6 +60,7 @@ use crate::config::{ShardingConfig, TwoPhaseCommitMode};
 use crate::switchover_buffer::SwitchoverGate;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,6 +75,9 @@ pub struct ShardMetrics {
     pub hd002_retries_total: AtomicU64,
     pub hd003_broadcast_retries_total: AtomicU64,
     pub handover_holds_total: AtomicU64,
+    pub handover_finalized_total: AtomicU64,
+    pub handover_aborts_total: AtomicU64,
+    pub handover_timeouts_total: AtomicU64,
 }
 
 /// Top-level sharding coordinator held behind `Option<Arc<ShardRuntime>>` on `ServerState`.
@@ -53,8 +87,9 @@ pub struct ShardRuntime {
     pub plans: RoutingPlanCache,
     pub two_phase: Arc<TwoPhaseCoordinator>,
     pub advisor: Arc<ShardAdvisor>,
+    pub replication: Arc<ShardReplicationManager>,
+    pub handover: Arc<HandoverManager>,
     pub metrics: ShardMetrics,
-    handover_gen: Mutex<Option<(String, u16, u16, u64)>>,
     invalidate_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     logged_nano_1pc_negotiation: AtomicBool,
 }
@@ -64,17 +99,66 @@ impl ShardRuntime {
         let two_phase = TwoPhaseCoordinator::new(config.two_phase_journal_dir.as_deref())
             .map_err(|e| format!("failed to initialize 2PC journal: {e}"))?;
         let map = Arc::new(ShardMap::from_config(&config));
+        let replication = Arc::new(ShardReplicationManager::from_snapshot(&map.snapshot()));
+        let handover = Arc::new(HandoverManager::in_memory(map.version()));
         Ok(Self {
             config,
             map,
             plans: RoutingPlanCache::new(),
             two_phase: Arc::new(two_phase),
             advisor: Arc::new(ShardAdvisor::new()),
+            replication,
+            handover,
             metrics: ShardMetrics::default(),
-            handover_gen: Mutex::new(None),
             invalidate_cb: Mutex::new(None),
             logged_nano_1pc_negotiation: AtomicBool::new(false),
         })
+    }
+
+    /// Builder selecting the fixed home shard for unlisted tables, sequences, and
+    /// advisory locks (`None` selects the shard with the lowest ID).
+    pub fn with_home_shard(self, home_shard: Option<&str>) -> Result<Self, String> {
+        self.map.set_home_shard(home_shard)?;
+        Ok(self)
+    }
+
+    /// Update the fixed home shard preference on the live shard map.
+    pub fn set_home_shard(&self, home_shard: Option<&str>) -> Result<(), String> {
+        self.map.set_home_shard(home_shard)
+    }
+
+    /// Effective home shard ID (`None` only when no shards are configured).
+    pub fn home_shard_id(&self) -> Option<String> {
+        self.map.snapshot().home().map(|s| s.id.clone())
+    }
+
+    /// Builder configuring per-shard replication group polling and conflict policy.
+    pub fn with_replication_config(self, cfg: ShardReplicationConfig) -> Self {
+        self.replication.set_config(cfg);
+        self
+    }
+
+    /// Attach a durable state file to the handover state machine, reloading any
+    /// persisted confirmed slot ownership and in-flight handovers from disk.
+    pub fn with_handover_state_path(mut self, path: impl Into<PathBuf>) -> Result<Self, String> {
+        let (mgr, restored) = HandoverManager::with_state_path(path, self.map.version())
+            .map_err(|e| format!("failed to load handover state: {e}"))?;
+        if let Some(restored) = restored {
+            self.map.restore_confirmed_ownership(
+                &restored.shard_slots,
+                &restored.shard_epochs,
+                restored.confirmed_map_version,
+                restored.active_handover_ranges,
+            );
+        }
+        self.handover = Arc::new(mgr);
+        Ok(self)
+    }
+
+    /// Re-arm `SwitchoverGate` from any persisted in-flight (`Holding` / `Cutover`)
+    /// handovers after a process restart.
+    pub fn rearm_handover_gate(&self, gate: &SwitchoverGate) {
+        RangeMoveFollower::rearm_gate(gate, &self.handover);
     }
 
     /// Builder selecting the shard key canonicalization mode (`LegacyV1` default in 3.6.0;
@@ -188,6 +272,169 @@ impl ShardRuntime {
         }
     }
 
+    /// Explicit `Idle -> Preparing` handover transition.
+    pub fn prepare_handover(
+        &self,
+        from_shard: &str,
+        to_shard: Option<&str>,
+        start_slot: u16,
+        end_slot: u16,
+        reason: Option<&str>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let range = SlotRange::new(start_slot, end_slot)?;
+        RangeMoveFollower::prepare(
+            &self.handover,
+            &self.map,
+            from_shard,
+            to_shard,
+            range,
+            reason,
+        )
+    }
+
+    /// Explicit `Preparing -> Holding` handover transition, engaging the slot-scoped
+    /// switchover hold gate.
+    pub fn begin_holding(
+        &self,
+        gate: &SwitchoverGate,
+        start_slot: u16,
+        end_slot: u16,
+        expected_generation: Option<u64>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let range = SlotRange::new(start_slot, end_slot)?;
+        let rec = RangeMoveFollower::enter_holding(
+            gate,
+            &self.handover,
+            &self.map,
+            range,
+            expected_generation,
+        )?;
+        self.metrics
+            .handover_holds_total
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(rec)
+    }
+
+    /// Explicit `Holding -> Cutover` handover transition.
+    pub fn begin_cutover(
+        &self,
+        to_shard: &str,
+        start_slot: u16,
+        end_slot: u16,
+        expected_generation: Option<u64>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let range = SlotRange::new(start_slot, end_slot)?;
+        RangeMoveFollower::enter_cutover(
+            &self.handover,
+            &self.map,
+            to_shard,
+            range,
+            expected_generation,
+        )
+    }
+
+    /// Explicit `Cutover -> Finalized` handover confirmation: persists the new
+    /// ownership atomically, switches `ShardMap`, wakes held writers onto the new
+    /// owner, releases the gate, and invalidates caches.
+    pub fn finalize_handover(
+        &self,
+        gate: &SwitchoverGate,
+        req: FinalizeMove<'_>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let rec = RangeMoveFollower::finalize(gate, &self.handover, &self.map, req)?;
+        self.metrics
+            .handover_finalized_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.invalidate_caches();
+        Ok(rec)
+    }
+
+    /// Explicit `Preparing | Holding | Cutover -> Aborted` transition: preserves the
+    /// old shard owner, wakes held writers back onto `from_shard`, releases the gate,
+    /// and invalidates caches.
+    pub fn abort_handover(
+        &self,
+        gate: &SwitchoverGate,
+        start_slot: u16,
+        end_slot: u16,
+        expected_generation: Option<u64>,
+        reason: Option<&str>,
+    ) -> Result<RangeHandover, HandoverError> {
+        let range = SlotRange::new(start_slot, end_slot)?;
+        let rec = RangeMoveFollower::abort(
+            gate,
+            &self.handover,
+            &self.map,
+            range,
+            expected_generation,
+            reason,
+        )?;
+        self.metrics
+            .handover_aborts_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.invalidate_caches();
+        Ok(rec)
+    }
+
+    /// Feed a backend `HD001` error into the handover state machine: fences map
+    /// version/epoch monotonically and advances `Preparing -> Holding` if an active
+    /// prepared move reports `handover` / `importing` / `exporting`.
+    pub fn observe_hd001_signal(
+        &self,
+        gate: &SwitchoverGate,
+        shard_id: &str,
+        slot: Option<u16>,
+        reason: Hd001Reason,
+        map_version: Option<u64>,
+        authority_epoch: Option<u64>,
+    ) {
+        if let Some(v) = map_version {
+            self.handover.fence_map_version(v);
+        }
+        if let Some(ep) = authority_epoch {
+            self.handover.fence_shard_epoch(shard_id, ep);
+        }
+        if let Some(s) = slot {
+            if reason.is_transient_handover() {
+                if let Some(active) = self.handover.active_for_slot(s) {
+                    if active.phase == HandoverPhase::Preparing
+                        && RangeMoveFollower::enter_holding(
+                            gate,
+                            &self.handover,
+                            &self.map,
+                            active.range,
+                            Some(active.generation),
+                        )
+                        .is_ok()
+                    {
+                        self.metrics
+                            .handover_holds_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Feed a backend `HD002` pin-mismatch error into the handover state machine to
+    /// fence older map versions and shard epochs monotonically.
+    pub fn observe_hd002_signal(
+        &self,
+        shard_id: &str,
+        map_version: Option<u64>,
+        authority_epoch: Option<u64>,
+    ) {
+        if let Some(v) = map_version {
+            self.handover.fence_map_version(v);
+        }
+        if let Some(ep) = authority_epoch {
+            self.handover.fence_shard_epoch(shard_id, ep);
+        }
+    }
+
+    /// Two-step handover hold entry used by `POST /api/sharding/map` (`action = "begin_handover"`).
+    /// Drives `Idle -> Preparing -> Holding` (or `Preparing -> Holding` if already prepared)
+    /// through the durable handover state machine and returns the monotonic generation.
     pub fn begin_handover(
         &self,
         gate: &SwitchoverGate,
@@ -195,17 +442,44 @@ impl ShardRuntime {
         start_slot: u16,
         end_slot: u16,
     ) -> Option<u64> {
+        let range = SlotRange::new(start_slot, end_slot).ok()?;
+        let needs_prepare = match self.handover.get(range) {
+            Some(existing) if existing.phase == HandoverPhase::Preparing => {
+                if existing.from_shard != shard_id {
+                    return None;
+                }
+                false
+            }
+            Some(existing) if existing.phase.is_in_flight() => return None,
+            _ => true,
+        };
+        let expected_gen = if needs_prepare {
+            let prep = RangeMoveFollower::prepare(
+                &self.handover,
+                &self.map,
+                shard_id,
+                None,
+                range,
+                Some("begin_handover"),
+            )
+            .ok()?;
+            Some(prep.generation)
+        } else {
+            self.handover.get(range).map(|r| r.generation)
+        };
+        let held =
+            RangeMoveFollower::enter_holding(gate, &self.handover, &self.map, range, expected_gen)
+                .ok()?;
         self.metrics
             .handover_holds_total
             .fetch_add(1, Ordering::Relaxed);
-        let gen_id =
-            RangeMoveFollower::begin_handover(gate, &self.map, shard_id, start_slot, end_slot);
-        if let Some(g) = gen_id {
-            *self.handover_gen.lock() = Some((shard_id.to_string(), start_slot, end_slot, g));
-        }
-        gen_id
+        Some(held.generation)
     }
 
+    /// Two-step handover completion used by `POST /api/sharding/map` (`action = "complete_move"`).
+    /// Steps the range legally through any remaining intermediate phases up to
+    /// `Cutover -> Finalized`, persists atomically, updates `ShardMap`, releases held
+    /// writes onto `to_shard`, and invalidates caches.
     pub fn complete_move(
         &self,
         gate: &SwitchoverGate,
@@ -214,22 +488,80 @@ impl ShardRuntime {
         start_slot: u16,
         end_slot: u16,
     ) -> Result<u64, String> {
-        let gen_id = {
-            let mut guard = self.handover_gen.lock();
-            let g = guard
-                .as_ref()
-                .filter(|(id, a, b, _)| id == from_shard && *a == start_slot && *b == end_slot)
-                .map(|(_, _, _, g)| *g);
-            if g.is_some() {
-                *guard = None;
+        let range = SlotRange::new(start_slot, end_slot).map_err(|e| e.to_string())?;
+        let existing = self.handover.get(range);
+        let cur_phase = match &existing {
+            Some(rec) if rec.phase.is_in_flight() => {
+                if rec.from_shard != from_shard {
+                    return Err(HandoverError::SourceShardMismatch {
+                        range,
+                        expected: rec.from_shard.clone(),
+                        actual: from_shard.to_string(),
+                    }
+                    .to_string());
+                }
+                rec.phase
             }
-            g
+            _ => HandoverPhase::Idle,
         };
-        let new_ver = RangeMoveFollower::complete_move(
-            gate, &self.map, from_shard, to_shard, start_slot, end_slot, gen_id,
-        )?;
+
+        let mut last_gen = existing
+            .as_ref()
+            .filter(|r| r.phase.is_in_flight())
+            .map(|r| r.generation);
+
+        if cur_phase == HandoverPhase::Idle {
+            let prep = RangeMoveFollower::prepare(
+                &self.handover,
+                &self.map,
+                from_shard,
+                Some(to_shard),
+                range,
+                Some("complete_move"),
+            )
+            .map_err(|e| e.to_string())?;
+            last_gen = Some(prep.generation);
+        }
+        if matches!(cur_phase, HandoverPhase::Idle | HandoverPhase::Preparing) {
+            let held =
+                RangeMoveFollower::enter_holding(gate, &self.handover, &self.map, range, last_gen)
+                    .map_err(|e| e.to_string())?;
+            last_gen = Some(held.generation);
+        }
+        if matches!(
+            cur_phase,
+            HandoverPhase::Idle | HandoverPhase::Preparing | HandoverPhase::Holding
+        ) {
+            let cut = RangeMoveFollower::enter_cutover(
+                &self.handover,
+                &self.map,
+                to_shard,
+                range,
+                last_gen,
+            )
+            .map_err(|e| e.to_string())?;
+            last_gen = Some(cut.generation);
+        }
+
+        let finalized = RangeMoveFollower::finalize(
+            gate,
+            &self.handover,
+            &self.map,
+            FinalizeMove {
+                to_shard,
+                range,
+                expected_generation: last_gen,
+                confirmed_map_version: None,
+                confirmed_authority_epoch: None,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+        self.metrics
+            .handover_finalized_total
+            .fetch_add(1, Ordering::Relaxed);
         self.invalidate_caches();
-        Ok(new_ver)
+        Ok(finalized.map_version)
     }
 
     /// Build [`BackendConfig`] descriptors for target shard indices using the session's credentials.
@@ -368,6 +700,49 @@ impl ShardRuntime {
             self.metrics
                 .hd003_broadcast_retries_total
                 .load(Ordering::Relaxed)
+        );
+        self.replication.format_prometheus(out);
+        let _ = writeln!(
+            out,
+            "# HELP helios_shard_handover_active_ranges Active in-flight slot range handovers"
+        );
+        let _ = writeln!(out, "# TYPE helios_shard_handover_active_ranges gauge");
+        let _ = writeln!(
+            out,
+            "helios_shard_handover_active_ranges {}",
+            self.handover.active_ranges().len()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP helios_shard_handover_generation Monotonic slot handover state-machine generation"
+        );
+        let _ = writeln!(out, "# TYPE helios_shard_handover_generation gauge");
+        let _ = writeln!(
+            out,
+            "helios_shard_handover_generation {}",
+            self.handover.monotonic_generation()
+        );
+        let _ = writeln!(
+            out,
+            "helios_shard_handover_holds_total {}",
+            self.metrics.handover_holds_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "helios_shard_handover_finalized_total {}",
+            self.metrics
+                .handover_finalized_total
+                .load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "helios_shard_handover_aborts_total {}",
+            self.metrics.handover_aborts_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "helios_shard_handover_timeouts_total {}",
+            self.metrics.handover_timeouts_total.load(Ordering::Relaxed)
         );
     }
 }

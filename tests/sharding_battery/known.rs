@@ -336,7 +336,7 @@ pub static KNOWN: &[Known] = &[
             check_that(read(d.a)),
         ]
     }),
-    known("unlisted-table", Fails(Kind::Rows), |d| {
+    known("unlisted-table", Fixed, |d| {
         vec![
             setup(read(d.a)),
             setup("INSERT INTO settings (k, v) VALUES ('x', '1')"),
@@ -345,7 +345,7 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("advisory-lock", Fails(Kind::Rows), |d| {
+    known("advisory-lock", Fixed, |d| {
         let lock = "SELECT pg_try_advisory_xact_lock(7)";
         vec![
             setup("BEGIN"),
@@ -357,7 +357,7 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("sequence", Fails(Kind::Rows), |d| {
+    known("sequence", Fixed, |d| {
         vec![
             setup(read(d.a)),
             setup("SELECT nextval('ids')"),
@@ -462,8 +462,7 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    // The quotes are stored as part of the value.
-    known("copy-csv", Fails(Kind::Rows), |d| {
+    known("copy-csv", Fixed, |d| {
         let rows = format!("{},\"one\"\n{},\"two\"\n", d.x, d.y);
         vec![
             Act::new(
@@ -496,8 +495,7 @@ pub static KNOWN: &[Known] = &[
         )
         .failing()]
     }),
-    // The key is hashed with its escapes still in it.
-    known("copy-escaped-key", Fails(Kind::Rows), |d| {
+    known("copy-escaped-key", Fixed, |d| {
         let key = first_key(|n| {
             let escaped = d.keys.shard_of_text(Some(&format!("k{n}\\tz")));
             escaped != d.keys.shard_of_text(Some(&format!("k{n}\tz")))
@@ -622,38 +620,37 @@ pub static KNOWN: &[Known] = &[
     })
     .without_two_phase(),
     // ---- Results merged from several shards ----
-    known("group-by-position", Fails(Kind::Rows), |_| {
+    known("group-by-position", Fixed, |_| {
         vec![check_that(
             "SELECT grp, count(*) FROM items GROUP BY 1 ORDER BY 1",
         )]
     })
     .documented(),
-    known("group-by-hidden", Fails(Kind::Rows), |_| {
+    known("group-by-hidden", Fixed, |_| {
         vec![check_that("SELECT count(*) FROM items GROUP BY grp")]
     })
     .documented(),
-    known("group-by-without-aggregate", Fails(Kind::Rows), |_| {
+    known("group-by-without-aggregate", Fixed, |_| {
         vec![check_that("SELECT grp FROM items GROUP BY grp")]
     }),
-    known("having-alias", Fails(Kind::Rows), |_| {
+    known("having-alias", Fixed, |_| {
         vec![check_that(
             "SELECT grp, count(*) AS n FROM items GROUP BY grp HAVING count(*) > 1",
         )]
     })
     .documented(),
-    known("having-two-conditions", Fails(Kind::Rows), |_| {
+    known("having-two-conditions", Fixed, |_| {
         vec![check_that(
             "SELECT grp, count(*), sum(amt) FROM items GROUP BY grp \
              HAVING count(*) > 0 AND sum(amt) > 35",
         )]
     })
     .documented(),
-    known("offset-without-limit", Fails(Kind::Rows), |_| {
+    known("offset-without-limit", Fixed, |_| {
         vec![check_that("SELECT id FROM items ORDER BY id OFFSET 1")]
     })
     .documented(),
-    // The largest group of the first shard is not the largest of all.
-    known("top-groups", Fails(Kind::Rows), |_| {
+    known("top-groups", Fixed, |_| {
         vec![check_that(
             "SELECT grp, sum(amt) FROM items GROUP BY grp ORDER BY sum DESC LIMIT 1",
         )]
@@ -669,19 +666,19 @@ pub static KNOWN: &[Known] = &[
         )]
     })
     .documented(),
-    known("numeric-sum", Fails(Kind::Rows), |_| {
+    known("numeric-sum", Fixed, |_| {
         vec![check_that("SELECT sum(price) FROM items")]
     })
     .documented(),
-    known("average", Fails(Kind::Rows), |_| {
+    known("average", Fixed, |_| {
         vec![check_that("SELECT avg(amt) FROM items")]
     })
     .documented(),
-    known("bigint-sum", Fails(Kind::Rows), |_| {
+    known("bigint-sum", Fixed, |_| {
         vec![check_that("SELECT sum(big) FROM items")]
     })
     .documented(),
-    known("order-by-hidden-column", Fails(Kind::Order), |_| {
+    known("order-by-hidden-column", Fixed, |_| {
         vec![check_that("SELECT note FROM items ORDER BY id").ordered()]
     })
     .documented(),
@@ -734,7 +731,7 @@ pub static KNOWN: &[Known] = &[
             "SELECT k.label, i.note FROM kinds k LEFT JOIN items i ON i.grp = k.id",
         )]
     }),
-    known("scatter-error-code", Fails(Kind::Error), |_| {
+    known("scatter-error-code", Fixed, |_| {
         vec![check_that("SELECT 100 / (amt - 20) FROM items").failing()]
     }),
     // ---- Repaired ----

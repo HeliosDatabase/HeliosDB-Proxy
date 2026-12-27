@@ -28,6 +28,7 @@ pub enum RouteReason {
     ReferenceLocalRead,
     ReferenceBroadcast,
     LocalTable,
+    FixedHomeShard,
     ScatterRead,
     FanOutWrite,
     DdlFanOut,
@@ -49,6 +50,7 @@ impl RouteReason {
             Self::ReferenceLocalRead => "reference_local_read",
             Self::ReferenceBroadcast => "reference_broadcast",
             Self::LocalTable => "local_table",
+            Self::FixedHomeShard => "fixed_home_shard",
             Self::ScatterRead => "scatter_read",
             Self::FanOutWrite => "fan_out_write",
             Self::DdlFanOut => "ddl_fan_out",
@@ -857,6 +859,145 @@ pub struct CachedShape {
     updated_columns: Vec<String>,
     /// True when `sql` is a single transaction-control statement.
     is_tx_control_stmt: bool,
+    /// True when `sql` invokes a sequence (`nextval`/`currval`/`setval`/`lastval`)
+    /// or PostgreSQL advisory-lock function (`pg_advisory_*`/`pg_try_advisory_*`).
+    has_home_pinned_fn: bool,
+    /// True when a `SELECT` carries a row-locking clause (`FOR UPDATE` / `FOR SHARE`).
+    has_row_lock: bool,
+    /// Normalized CTE names declared in a leading `WITH [RECURSIVE]` clause.
+    cte_names: Vec<String>,
+}
+
+fn is_home_pinned_fn_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "nextval" | "currval" | "setval" | "lastval"
+    ) || name.to_ascii_lowercase().starts_with("pg_advisory_")
+        || name.to_ascii_lowercase().starts_with("pg_try_advisory_")
+}
+
+fn has_home_pinned_fn(toks: &[Tok<'_>]) -> bool {
+    toks.windows(2).any(|pair| {
+        matches!(pair[1], Tok::Sym("("))
+            && pair[0]
+                .as_ident()
+                .is_some_and(|name| is_home_pinned_fn_name(&name))
+    })
+}
+
+fn has_row_lock(toks: &[Tok<'_>]) -> bool {
+    toks.windows(2).any(|pair| {
+        pair[0].is_kw("FOR")
+            && (pair[1].is_kw("UPDATE")
+                || pair[1].is_kw("SHARE")
+                || pair[1].is_kw("NO")
+                || pair[1].is_kw("KEY"))
+    })
+}
+
+fn is_system_catalog_table(raw_table: &str) -> bool {
+    if let Some(schema) = extract_schema_name(raw_table) {
+        if matches!(
+            schema.as_str(),
+            "pg_catalog" | "information_schema" | "pg_toast"
+        ) {
+            return true;
+        }
+    }
+    normalize_ident(raw_table).starts_with("pg_")
+}
+
+fn extract_cte_names(toks: &[Tok<'_>], head_idx: usize) -> Vec<String> {
+    if !toks.get(head_idx).is_some_and(|t| t.is_kw("WITH")) {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    let mut p = head_idx + 1;
+    if toks.get(p).is_some_and(|t| t.is_kw("RECURSIVE")) {
+        p += 1;
+    }
+    while p < toks.len() {
+        let Some(name) = toks[p].as_ident() else {
+            break;
+        };
+        names.push(name);
+        p += 1;
+        // Optional column list `(c1, c2)`
+        if matches!(toks.get(p), Some(Tok::Sym("("))) {
+            let mut d = 0usize;
+            while p < toks.len() {
+                match toks[p] {
+                    Tok::Sym("(") => d += 1,
+                    Tok::Sym(")") => {
+                        d = d.saturating_sub(1);
+                        if d == 0 {
+                            p += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                p += 1;
+            }
+        }
+        if toks.get(p).is_some_and(|t| t.is_kw("AS")) {
+            p += 1;
+        } else {
+            break;
+        }
+        if toks.get(p).is_some_and(|t| t.is_kw("NOT")) {
+            p += 1;
+        }
+        if toks.get(p).is_some_and(|t| t.is_kw("MATERIALIZED")) {
+            p += 1;
+        }
+        if !matches!(toks.get(p), Some(Tok::Sym("("))) {
+            break;
+        }
+        let mut d = 0usize;
+        while p < toks.len() {
+            match toks[p] {
+                Tok::Sym("(") => d += 1,
+                Tok::Sym(")") => {
+                    d = d.saturating_sub(1);
+                    if d == 0 {
+                        p += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            p += 1;
+        }
+        if matches!(toks.get(p), Some(Tok::Sym(","))) {
+            p += 1;
+        } else {
+            break;
+        }
+    }
+    names
+}
+
+fn inside_keyword_from_expr(toks: &[Tok<'_>], from_idx: usize) -> bool {
+    let mut depth = 0usize;
+    let mut j = from_idx;
+    while j > 0 {
+        j -= 1;
+        match toks[j] {
+            Tok::Sym(")") => depth += 1,
+            Tok::Sym("(") => {
+                if depth == 0 {
+                    return j > 0
+                        && toks[j - 1].as_ident().is_some_and(|f| {
+                            matches!(f.as_str(), "extract" | "trim" | "substring" | "overlay")
+                        });
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether the statement is a `WITH` query that changes data: `INSERT`,
@@ -1236,22 +1377,35 @@ impl CachedShape {
             StmtKind::Select => {
                 let mut i = 0usize;
                 while i + 1 < toks.len() {
-                    if toks[i].is_kw("FROM") || toks[i].is_kw("JOIN") {
-                        if let Some((_, after)) = push_table_and_alias(
-                            toks,
-                            i + 1,
-                            &mut raw_tables,
-                            &mut schemas,
-                            &mut table_aliases,
-                        ) {
-                            if toks[i].is_kw("FROM") {
-                                push_comma_tables(
-                                    toks,
-                                    after,
-                                    &mut raw_tables,
-                                    &mut schemas,
-                                    &mut table_aliases,
-                                );
+                    if (toks[i].is_kw("FROM") && !inside_keyword_from_expr(toks, i))
+                        || toks[i].is_kw("JOIN")
+                    {
+                        let tbl_pos = if toks.get(i + 1).is_some_and(|t| t.is_kw("ONLY")) {
+                            i + 2
+                        } else {
+                            i + 1
+                        };
+                        let is_table_fn = matches!(
+                            toks.get(table_token_end(toks, tbl_pos)),
+                            Some(Tok::Sym("("))
+                        );
+                        if !is_table_fn {
+                            if let Some((_, after)) = push_table_and_alias(
+                                toks,
+                                tbl_pos,
+                                &mut raw_tables,
+                                &mut schemas,
+                                &mut table_aliases,
+                            ) {
+                                if toks[i].is_kw("FROM") {
+                                    push_comma_tables(
+                                        toks,
+                                        after,
+                                        &mut raw_tables,
+                                        &mut schemas,
+                                        &mut table_aliases,
+                                    );
+                                }
                             }
                         }
                     } else if write_in_with
@@ -1329,6 +1483,9 @@ impl CachedShape {
                 .or_default()
                 .extend(vals.iter().cloned());
         }
+        let has_home_pinned_fn = kind != StmtKind::Control && has_home_pinned_fn(toks);
+        let has_row_lock = kind == StmtKind::Select && has_row_lock(toks);
+        let cte_names = extract_cte_names(toks, head_idx);
         Self {
             kind,
             raw_tables,
@@ -1343,6 +1500,9 @@ impl CachedShape {
             qualified_eq_predicates,
             updated_columns,
             is_tx_control_stmt,
+            has_home_pinned_fn,
+            has_row_lock,
+            cte_names,
         }
     }
 }
@@ -1959,9 +2119,10 @@ impl RoutingPlanCache {
                 set_broadcaster_guc: false,
             }
         } else if saw_ref_read && !snap.shards.is_empty() {
-            let s = &snap.shards[0];
+            let home_idx = snap.home_shard.unwrap_or(0);
+            let s = &snap.shards[home_idx];
             RoutePlan::SingleShard {
-                shard_idx: 0,
+                shard_idx: home_idx,
                 shard_id: s.id.clone(),
                 target_addr: s.primary.clone(),
                 slot: None,
@@ -2100,6 +2261,46 @@ impl RoutingPlanCache {
                     }
                 }
             }
+            // Route unlisted user tables, sequences (`nextval`/`currval`/`setval`/`lastval`),
+            // and advisory locks (`pg_advisory_*`/`pg_try_advisory_*`) deterministically to the
+            // fixed home shard instead of drifting with the session's last-used shard.
+            if let Some(home_idx) = snap.home_shard {
+                let first_unlisted_user_table = shape
+                    .raw_tables
+                    .iter()
+                    .find(|raw_t| {
+                        let norm = normalize_ident(raw_t);
+                        !is_system_catalog_table(raw_t)
+                            && !shape.cte_names.iter().any(|c| c == &norm)
+                    })
+                    .cloned();
+                if shape.has_home_pinned_fn {
+                    let s = &snap.shards[home_idx];
+                    return RoutePlan::SingleShard {
+                        shard_idx: home_idx,
+                        shard_id: s.id.clone(),
+                        target_addr: s.primary.clone(),
+                        slot: None,
+                        reason: RouteReason::FixedHomeShard,
+                        table: first_unlisted_user_table,
+                        is_write: true,
+                        set_broadcaster_guc: false,
+                    };
+                }
+                if let Some(unlisted_tbl) = first_unlisted_user_table {
+                    let s = &snap.shards[home_idx];
+                    return RoutePlan::SingleShard {
+                        shard_idx: home_idx,
+                        shard_id: s.id.clone(),
+                        target_addr: s.primary.clone(),
+                        slot: None,
+                        reason: RouteReason::FixedHomeShard,
+                        table: Some(unlisted_tbl),
+                        is_write: writes || shape.has_row_lock,
+                        set_broadcaster_guc: false,
+                    };
+                }
+            }
             return RoutePlan::Passthrough;
         };
 
@@ -2113,9 +2314,10 @@ impl RoutingPlanCache {
                         set_broadcaster_guc: true,
                     };
                 }
-                let s = &snap.shards[0];
+                let home_idx = snap.home_shard.unwrap_or(0);
+                let s = &snap.shards[home_idx];
                 return RoutePlan::SingleShard {
-                    shard_idx: 0,
+                    shard_idx: home_idx,
                     shard_id: s.id.clone(),
                     target_addr: s.primary.clone(),
                     slot: None,
@@ -2126,9 +2328,10 @@ impl RoutingPlanCache {
                 };
             }
             TableShardClass::Local => {
-                let s = &snap.shards[0];
+                let home_idx = snap.home_shard.unwrap_or(0);
+                let s = &snap.shards[home_idx];
                 return RoutePlan::SingleShard {
-                    shard_idx: 0,
+                    shard_idx: home_idx,
                     shard_id: s.id.clone(),
                     target_addr: s.primary.clone(),
                     slot: None,
@@ -4434,5 +4637,138 @@ key_columns = [{ name = "k" }]
             ),
             RoutePlan::SingleShard { .. }
         ));
+    }
+
+    #[test]
+    fn unlisted_tables_sequences_and_advisory_locks_pin_to_fixed_home_shard() {
+        let cfg = ShardingConfig {
+            enabled: true,
+            shards: vec![
+                ShardGroupConfig {
+                    id: "s10".into(),
+                    primary: "127.0.0.1:5410".into(),
+                    slot_ranges: vec![(0, 8191)],
+                    ..Default::default()
+                },
+                ShardGroupConfig {
+                    id: "s2".into(),
+                    primary: "127.0.0.1:5402".into(),
+                    slot_ranges: vec![(8192, 16383)],
+                    ..Default::default()
+                },
+            ],
+            tables: vec![ShardedTableConfig {
+                name: "items".into(),
+                class: TableShardClass::Sharded,
+                key_columns: vec![ShardKeyColumn {
+                    name: "id".into(),
+                    family: KeyFamily::Integer,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // Default home shard uses natural lowest ID: `s2` < `s10` (index 1).
+        let snap = ShardMapSnapshot::from_config(&cfg);
+        assert_eq!(snap.home_shard, Some(1));
+        assert_eq!(snap.home().unwrap().id, "s2");
+
+        let cache = RoutingPlanCache::new();
+        for (sql, expect_write) in [
+            ("SELECT v FROM settings WHERE k = 'x'", false),
+            ("SELECT v FROM settings WHERE k = 'x' FOR UPDATE", true),
+            ("INSERT INTO settings (k, v) VALUES ('x', '1')", true),
+            ("UPDATE settings SET v = '2' WHERE k = 'x'", true),
+            ("DELETE FROM settings WHERE k = 'x'", true),
+            ("COPY settings FROM STDIN", true),
+            (
+                "WITH cte AS (SELECT * FROM settings) SELECT * FROM cte",
+                false,
+            ),
+            ("SELECT nextval('ids')", true),
+            ("SELECT currval('ids')", true),
+            ("SELECT setval('ids', 100)", true),
+            ("SELECT lastval()", true),
+            ("SELECT pg_catalog.nextval('public.ids')", true),
+            ("SELECT pg_try_advisory_xact_lock(7)", true),
+            ("SELECT pg_advisory_lock(42, 9)", true),
+            ("SELECT pg_advisory_unlock_all()", true),
+        ] {
+            match cache.plan(sql, &[], &snap, None, None) {
+                RoutePlan::SingleShard {
+                    shard_idx,
+                    shard_id,
+                    target_addr,
+                    reason,
+                    is_write,
+                    ..
+                } => {
+                    assert_eq!(shard_idx, 1, "sql={sql}");
+                    assert_eq!(shard_id, "s2", "sql={sql}");
+                    assert_eq!(target_addr, "127.0.0.1:5402", "sql={sql}");
+                    assert_eq!(reason, RouteReason::FixedHomeShard, "sql={sql}");
+                    assert_eq!(is_write, expect_write, "sql={sql}");
+                }
+                other => panic!("expected FixedHomeShard SingleShard for {sql:?}, got {other:?}"),
+            }
+        }
+
+        // Control, pure scalar, CTE-only, table-valued function, and system catalog queries stay Passthrough.
+        for sql in [
+            "BEGIN",
+            "COMMIT",
+            "SET application_name = 'app'",
+            "SHOW search_path",
+            "SELECT 1",
+            "SELECT current_setting('app.x', true)",
+            "SELECT * FROM pg_catalog.pg_tables",
+            "SELECT * FROM pg_class",
+            "SELECT * FROM information_schema.tables",
+            "SELECT * FROM generate_series(1, 5)",
+            "WITH c AS (SELECT 1 AS x) SELECT x FROM c",
+            "SELECT EXTRACT(EPOCH FROM now())",
+        ] {
+            assert!(
+                matches!(
+                    cache.plan(sql, &[], &snap, None, None),
+                    RoutePlan::Passthrough
+                ),
+                "expected Passthrough for {sql:?}"
+            );
+        }
+
+        // Explicit home shard preference moves all unlisted objects deterministically to `s10`.
+        let custom_home = snap.clone().with_home_preference(Some("s10"));
+        assert_eq!(custom_home.home_shard, Some(0));
+        match cache.plan("SELECT nextval('ids')", &[], &custom_home, None, None) {
+            RoutePlan::SingleShard {
+                shard_idx,
+                shard_id,
+                reason,
+                ..
+            } => {
+                assert_eq!(shard_idx, 0);
+                assert_eq!(shard_id, "s10");
+                assert_eq!(reason, RouteReason::FixedHomeShard);
+            }
+            other => panic!("expected custom home shard s10, got {other:?}"),
+        }
+
+        // Explicit operator hint overrides the fixed home shard when inspecting non-home shards.
+        match cache.plan(
+            "/*helios:shard=s10*/ SELECT * FROM settings",
+            &[],
+            &snap,
+            None,
+            None,
+        ) {
+            RoutePlan::SingleShard {
+                shard_id, reason, ..
+            } => {
+                assert_eq!(shard_id, "s10");
+                assert_eq!(reason, RouteReason::HintOverride);
+            }
+            other => panic!("expected hint override to s10, got {other:?}"),
+        }
     }
 }

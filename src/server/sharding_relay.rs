@@ -5,10 +5,14 @@
 //! unsharded throughput and latency benchmarks.
 
 use super::*;
-use crate::backend::{decode_wire_simple_query_result, QueryResult};
+use crate::backend::decode_wire_simple_query_result;
 use crate::catalog::unsupported::error_sqlstate;
 use crate::config::TwoPhaseCommitMode;
 use crate::server::relay::OutOfBand;
+use crate::sharding::copy_split::{
+    build_shard_copy_sql, extract_copy_error_line, parse_copy_format, CopyFormat, ShardRowMap,
+    StreamingCopyConfig, StreamingCopySplitter, COPY_STREAM_FLUSH_BYTES, PG_BINARY_COPY_TRAILER,
+};
 use crate::sharding::extractor::{
     columnless_write_needs_schema, format_explain_shard_lines, is_reset_or_discard_all,
     is_show_helios_tenant, parse_alter_or_drop_table, parse_create_table_columns,
@@ -16,16 +20,23 @@ use crate::sharding::extractor::{
     parse_pg_parse_payload, parse_set_helios_shard, parse_set_helios_tenant,
     substitute_pg_binds_typed, writes_in_with,
 };
-use crate::sharding::map::{parse_hd001_redirect, ShardGroupState};
-use crate::sharding::merge::{merge_shard_results, MergedQueryResult};
+use crate::sharding::map::{parse_hd001_epoch, parse_hd001_redirect, ShardGroupState};
+use crate::sharding::merge::{
+    encode_row_description_frame, validate_result_formats, MergedQueryResult,
+};
+use crate::sharding::stream_merge::{
+    stream_merge_shards, PgWireRowSink, PgWireShardStream, PrimedWireState, ShardRowSource,
+    ShardStreamError, StreamMergeStats, VecRowSource,
+};
 use crate::sharding::write_coord::{
-    copy_to_shards, drain_until_copy_in, drain_until_rfq, end_prepared_sql, join_all_futures,
+    commit_streamed_copy_shards, connect_copy_shard, copy_to_shards, drain_until_copy_in,
+    drain_until_rfq, drain_until_rfq_with_where, end_prepared_sql, join_all_futures,
     parse_affected_rows, prepare_hint, unconfirmed_commit, CommittingTransaction,
 };
 use crate::sharding::{
     build_per_shard_inserts, parse_shard_error_fields, split_copy_rows_by_shard_with_mode,
-    BindValue, CopySplitTarget, RoutePlan, RouteReason, ScatterPlan, ShardBackendError,
-    ShardRuntime, TwoPhaseFaultPoint,
+    BindValue, CopySplitTarget, HandoverWaitOutcome, Hd001Reason, RoutePlan, RouteReason,
+    ScatterPlan, ShardBackendError, ShardRuntime, TwoPhaseFaultPoint,
 };
 
 /// Result of inspecting an Extended-protocol cycle under `[sharding]`.
@@ -307,18 +318,28 @@ impl<'a> ShardedTx<'a> {
                 continue;
             }
             let first_row = rows.first().map(|r| r.0).unwrap_or(1);
-            match drain_until_rfq(&mut bc.stream).await {
+            match drain_until_rfq_with_where(&mut bc.stream).await {
                 Ok(tag) => {
                     total_rows = total_rows.saturating_add(parse_affected_rows(&tag));
                 }
-                Err((code, msg)) => {
+                Err((code, msg, where_field)) => {
                     if code.is_none() {
                         lost_addrs.push(addr.to_string());
                     }
                     if first_err.is_none() {
+                        let mapped = where_field
+                            .as_deref()
+                            .and_then(extract_copy_error_line)
+                            .and_then(|line| {
+                                line.checked_sub(1).and_then(|i| rows.get(i).map(|r| r.0))
+                            });
+                        let loc = match mapped {
+                            Some(exact) => format!("at input row {exact}"),
+                            None => format!("near input row {first_row}"),
+                        };
                         first_err = Some((
                             code.unwrap_or_else(|| "40001".to_string()),
-                            format!("COPY shard {sid} near input row {first_row}: {msg}"),
+                            format!("COPY shard {sid} {loc}: {msg}"),
                         ));
                     }
                 }
@@ -337,6 +358,11 @@ impl<'a> ShardedTx<'a> {
 }
 
 impl ProxyServer {
+    /// Active sharding runtime handle when `[sharding] enabled = true`, or `None`.
+    pub fn sharding_runtime(&self) -> Option<Arc<ShardRuntime>> {
+        self.state.sharding.clone()
+    }
+
     #[inline]
     pub(super) fn has_pending_sharded_copy(session: &ClientSession) -> bool {
         session.pending_sharded_copy.lock().is_some()
@@ -751,43 +777,68 @@ impl ProxyServer {
                 Ok(Some((None, sent)))
             }
             RoutePlan::SingleShard { .. } => {
-                // Retry loop handles S4 slot-range handover holds + HD001/HD002 auto-retry once.
-                for attempt in 0..2u8 {
-                    let (shard_idx, shard_id, primary_addr, slot, is_write, set_broadcaster_guc) =
-                        match &plan {
-                            RoutePlan::SingleShard {
-                                shard_idx,
-                                shard_id,
-                                target_addr,
-                                slot,
-                                is_write,
-                                set_broadcaster_guc,
-                                ..
-                            } => (
-                                *shard_idx,
-                                shard_id.clone(),
-                                target_addr.clone(),
-                                *slot,
-                                *is_write,
-                                *set_broadcaster_guc,
-                            ),
-                            RoutePlan::Refuse {
-                                sqlstate, message, ..
-                            } => {
-                                let sent = Self::write_statement_refusal(
-                                    client, session, sqlstate, message,
-                                )
-                                .await?;
-                                return Ok(Some((None, sent)));
-                            }
-                            _ => break,
-                        };
+                // Hold + retry loop coordinates the durable handover state machine
+                // (no silent fallback to the old owner on gate timer expiry) and
+                // HD001 / HD002 / HD003 recovery outside explicit transactions.
+                const MAX_HOLD_REPLAN_ROUNDS: u8 = 8;
+                const MAX_TRANSIENT_HD001_RETRIES: u8 = 3;
+                let hold_deadline = tokio::time::Instant::now() + config.write_timeout();
+                let mut hold_replan_rounds: u8 = 0;
+                let mut transient_hd001_retries: u8 = 0;
+                let mut non_transient_retried = false;
+                let mut forced_redirect_addr: Option<String> = None;
 
-                    // S4: hold ONLY if target (shard_id, slot) is inside an active ShardRange hold.
-                    match Self::switchover_gate_for_slot(
-                        is_write || state.switchover.hold_reads,
-                        Some(&shard_id),
+                loop {
+                    let (
+                        shard_idx,
+                        shard_id,
+                        mut primary_addr,
                         slot,
+                        is_write,
+                        set_broadcaster_guc,
+                    ) = match &plan {
+                        RoutePlan::SingleShard {
+                            shard_idx,
+                            shard_id,
+                            target_addr,
+                            slot,
+                            is_write,
+                            set_broadcaster_guc,
+                            ..
+                        } => (
+                            *shard_idx,
+                            shard_id.clone(),
+                            target_addr.clone(),
+                            *slot,
+                            *is_write,
+                            *set_broadcaster_guc,
+                        ),
+                        RoutePlan::Refuse {
+                            sqlstate, message, ..
+                        } => {
+                            let sent =
+                                Self::write_statement_refusal(client, session, sqlstate, message)
+                                    .await?;
+                            return Ok(Some((None, sent)));
+                        }
+                        _ => break,
+                    };
+                    if let Some(addr) = forced_redirect_addr.take() {
+                        primary_addr = addr;
+                    }
+
+                    // S4: hold ONLY if target (shard_id, slot) is inside an active
+                    // SwitchoverGate ShardRange hold OR an in-flight HandoverManager phase
+                    // (`Preparing` / `Holding` / `Cutover`). Writes NEVER fall back to the
+                    // old owner when `[switchover] max_hold_ms` expires.
+                    match Self::hold_for_slot_handover(
+                        SlotHoldCtx {
+                            may_hold: is_write || state.switchover.hold_reads,
+                            shard_id: &shard_id,
+                            slot,
+                            deadline: hold_deadline,
+                        },
+                        sharding,
                         session,
                         state,
                         config,
@@ -800,6 +851,17 @@ impl ProxyServer {
                             return Ok(Some((None, sent)));
                         }
                         Ok(true) => {
+                            if hold_replan_rounds >= MAX_HOLD_REPLAN_ROUNDS {
+                                let sent = Self::write_statement_refusal(
+                                    client,
+                                    session,
+                                    super::switchover::HOLD_TIMEOUT_SQLSTATE,
+                                    "shard slot range handover re-planning exceeded limit; retry",
+                                )
+                                .await?;
+                                return Ok(Some((None, sent)));
+                            }
+                            hold_replan_rounds += 1;
                             snap = sharding.map.snapshot();
                             plan = sharding.plans.plan(
                                 raw_sql,
@@ -813,9 +875,16 @@ impl ProxyServer {
                         Ok(false) => {}
                     }
 
-                    // Also briefly pause if database-driven handover_ranges covers this slot.
+                    // Legacy fallback: brief pause ONLY when raw `handover_ranges` was pushed
+                    // via direct map update without an explicit state-machine entry.
                     if let Some(s) = slot {
-                        if snap.slot_in_handover(s).is_some() && attempt == 0 {
+                        if !in_tx
+                            && (is_write || state.switchover.hold_reads)
+                            && sharding.handover.active_for_slot(s).is_none()
+                            && snap.slot_in_handover(s).is_some()
+                            && hold_replan_rounds == 0
+                        {
+                            hold_replan_rounds += 1;
                             tokio::time::sleep(Duration::from_millis(25)).await;
                             snap = sharding.map.snapshot();
                             plan = sharding.plans.plan(
@@ -839,6 +908,12 @@ impl ProxyServer {
                             (primary_addr.clone(), false)
                         }
                     } else {
+                        if let Some(reason) = sharding.replication.fenced_reason(&shard_id) {
+                            let sent =
+                                Self::write_statement_refusal(client, session, "57P03", &reason)
+                                    .await?;
+                            return Ok(Some((None, sent)));
+                        }
                         (primary_addr.clone(), false)
                     };
                     #[cfg(feature = "lag-routing")]
@@ -869,19 +944,27 @@ impl ProxyServer {
                         }
                     }
 
-                    let exec_res = Self::exec_single_shard_simple(
-                        client,
-                        conns,
-                        &exec_addr,
+                    #[cfg(feature = "observability")]
+                    let mut shard_span = crate::observability::pg_client_span(
+                        "pg.query",
                         raw_sql,
-                        ref_guc,
+                        &exec_addr,
+                        Some(shard_id.as_str()),
+                    );
+
+                    let call = SingleShardCall {
+                        target_addr: &exec_addr,
+                        raw_sql,
+                        set_broadcaster_guc: ref_guc,
                         in_tx,
-                        attempt == 0,
-                        &shard_id,
-                        sharding,
-                        session,
-                        state,
-                        config,
+                        routed_slot: slot,
+                        shard_id: &shard_id,
+                        can_retry_non_transient: !non_transient_retried,
+                        can_retry_transient: transient_hd001_retries < MAX_TRANSIENT_HD001_RETRIES,
+                        can_retry_broadcaster: true,
+                    };
+                    let exec_res = Self::exec_single_shard_simple(
+                        client, conns, call, sharding, session, state, config,
                     )
                     .await;
                     let exec_outcome = match exec_res {
@@ -895,26 +978,65 @@ impl ProxyServer {
                             );
                             offloaded = false;
                             exec_addr = primary_addr.clone();
-                            Self::exec_single_shard_simple(
+                            #[cfg(feature = "observability")]
+                            if let Some(ref mut span) = shard_span {
+                                span.set_node(&exec_addr);
+                            }
+                            let fallback_call = SingleShardCall {
+                                target_addr: &exec_addr,
+                                raw_sql,
+                                set_broadcaster_guc: ref_guc,
+                                in_tx,
+                                routed_slot: slot,
+                                shard_id: &shard_id,
+                                can_retry_non_transient: !non_transient_retried,
+                                can_retry_transient: transient_hd001_retries
+                                    < MAX_TRANSIENT_HD001_RETRIES,
+                                can_retry_broadcaster: true,
+                            };
+                            match Self::exec_single_shard_simple(
                                 client,
                                 conns,
-                                &exec_addr,
-                                raw_sql,
-                                ref_guc,
-                                in_tx,
-                                attempt == 0,
-                                &shard_id,
+                                fallback_call,
                                 sharding,
                                 session,
                                 state,
                                 config,
                             )
-                            .await?
+                            .await
+                            {
+                                Ok(out) => out,
+                                Err(err) => {
+                                    #[cfg(feature = "observability")]
+                                    if let Some(ref mut span) = shard_span {
+                                        span.fail("shard error");
+                                    }
+                                    return Err(err);
+                                }
+                            }
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            #[cfg(feature = "observability")]
+                            if let Some(ref mut span) = shard_span {
+                                span.fail("shard error");
+                            }
+                            return Err(e);
+                        }
                     };
                     match exec_outcome {
-                        SingleShardExec::Done { bytes_sent } => {
+                        SingleShardExec::Done {
+                            bytes_sent,
+                            had_error,
+                        } => {
+                            #[cfg(feature = "observability")]
+                            if let Some(ref mut span) = shard_span {
+                                if had_error {
+                                    span.fail("shard error");
+                                } else {
+                                    span.ok();
+                                }
+                            }
+                            let _ = had_error;
                             if offloaded {
                                 state
                                     .metrics
@@ -938,7 +1060,28 @@ impl ProxyServer {
                             .await;
                             return Ok(Some((Some(exec_addr), bytes_sent)));
                         }
-                        SingleShardExec::RetryWithRedirect(explicit_target) => {
+                        SingleShardExec::RetryWithRedirect {
+                            explicit_target,
+                            transient_handover,
+                            wait_backoff,
+                        } => {
+                            #[cfg(feature = "observability")]
+                            if let Some(ref mut span) = shard_span {
+                                span.fail("shard routing retry");
+                            }
+                            if transient_handover {
+                                transient_hd001_retries += 1;
+                                if wait_backoff {
+                                    let backoff = Duration::from_millis(
+                                        25u64.saturating_mul(1u64 << (transient_hd001_retries - 1)),
+                                    );
+                                    let wake_at =
+                                        (tokio::time::Instant::now() + backoff).min(hold_deadline);
+                                    tokio::time::sleep_until(wake_at).await;
+                                }
+                            } else {
+                                non_transient_retried = true;
+                            }
                             snap = sharding.map.snapshot();
                             plan = sharding.plans.plan(
                                 raw_sql,
@@ -947,20 +1090,76 @@ impl ProxyServer {
                                 override_val.as_deref(),
                                 tenant.as_deref(),
                             );
-                            if let Some(addr) = explicit_target {
-                                if let RoutePlan::SingleShard {
-                                    target_addr: ref mut cur,
-                                    ..
-                                } = plan
-                                {
-                                    *cur = addr;
-                                }
-                            }
+                            forced_redirect_addr = explicit_target;
                             continue;
+                        }
+                        SingleShardExec::RetryAsBroadcaster => {
+                            #[cfg(feature = "observability")]
+                            if let Some(ref mut span) = shard_span {
+                                span.fail("shard broadcast retry");
+                            }
+                            sharding.invalidate_caches();
+                            let all_indices: Vec<usize> = (0..snap.shards.len()).collect();
+                            let effective_2pc = match sharding
+                                .resolve_two_phase_for_shards(&all_indices)
+                            {
+                                Ok(v) => v,
+                                Err((code, msg)) => {
+                                    let sent =
+                                        Self::write_statement_refusal(client, session, code, &msg)
+                                            .await?;
+                                    return Ok(Some((None, sent)));
+                                }
+                            };
+                            if !effective_2pc {
+                                return Box::pin(Self::exec_pooled_broadcast_simple(
+                                    client,
+                                    conns,
+                                    current_node,
+                                    &all_indices,
+                                    raw_sql,
+                                    true,
+                                    true,
+                                    false,
+                                    sharding,
+                                    session,
+                                    state,
+                                    config,
+                                ))
+                                .await;
+                            }
+                            let (user, pass, db, _) =
+                                Self::sharded_session_creds(session, config).await;
+                            return Self::exec_fanout_writes(
+                                client,
+                                &all_indices,
+                                raw_sql,
+                                true,
+                                true,
+                                effective_2pc,
+                                &user,
+                                pass.as_deref(),
+                                db.as_deref(),
+                                sharding,
+                                session,
+                                state,
+                                config,
+                            )
+                            .await;
+                        }
+                        SingleShardExec::Refuse { code, message } => {
+                            #[cfg(feature = "observability")]
+                            if let Some(ref mut span) = shard_span {
+                                span.fail("shard refusal");
+                            }
+                            let sent =
+                                Self::write_statement_refusal(client, session, code, &message)
+                                    .await?;
+                            return Ok(Some((None, sent)));
                         }
                     }
                 }
-                // Re-routed to non-SingleShard after handover completion: recurse cleanly.
+                // Re-routed to non-SingleShard after handover completion: refuse cleanly.
                 let sent = Self::write_statement_refusal(
                     client,
                     session,
@@ -979,69 +1178,47 @@ impl ProxyServer {
                     .fetch_add(1, Ordering::Relaxed);
                 let scatter_plan = ScatterPlan::compile(raw_sql);
                 let rfq = session.last_rfq_status.load(Ordering::Relaxed);
-                let (merged_res, offloaded_count) = Box::pin(Self::exec_pooled_scatter(
+                let out = Box::pin(Self::exec_streaming_scatter(StreamingScatterArgs {
+                    client,
                     conns,
                     current_node,
                     shard_indices,
-                    &scatter_plan,
-                    &snap,
+                    scatter_plan: &scatter_plan,
+                    snap: &snap,
                     in_tx,
+                    result_formats: &[],
+                    emit_row_description: true,
+                    ext_frames: &[],
+                    parsed_oids: &[],
+                    rfq_status: rfq,
                     sharding,
                     session,
                     state,
                     config,
-                ))
-                .await;
-                match merged_res {
-                    Ok(merged) => {
-                        if offloaded_count > 0 {
-                            state
-                                .metrics
-                                .reads_offloaded
-                                .fetch_add(1, Ordering::Relaxed);
-                            sharding
-                                .metrics
-                                .replica_reads_total
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        #[cfg(feature = "query-analytics")]
-                        Self::record_analytics(
-                            state,
-                            session,
-                            raw_sql,
-                            "scatter",
-                            exec_started.elapsed(),
-                            merged.rows.len() as u64,
-                            None,
-                        )
-                        .await;
-                        let wire = merged.encode_pg_wire(&[], true, rfq);
-                        client
-                            .write_all(&wire)
-                            .await
-                            .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
-                        Ok(Some((None, wire.len() as u64)))
-                    }
-                    Err((code, msg)) => {
-                        #[cfg(feature = "query-analytics")]
-                        Self::record_analytics(
-                            state,
-                            session,
-                            raw_sql,
-                            "scatter",
-                            exec_started.elapsed(),
-                            0,
-                            Some(code.to_string()),
-                        )
-                        .await;
-                        if in_tx {
-                            Self::note_ready_for_query(session, b'E', true);
-                        }
-                        let sent =
-                            Self::write_statement_refusal(client, session, code, &msg).await?;
-                        Ok(Some((None, sent)))
-                    }
+                }))
+                .await?;
+                if out.offloaded_count > 0 {
+                    state
+                        .metrics
+                        .reads_offloaded
+                        .fetch_add(1, Ordering::Relaxed);
+                    sharding
+                        .metrics
+                        .replica_reads_total
+                        .fetch_add(1, Ordering::Relaxed);
                 }
+                #[cfg(feature = "query-analytics")]
+                Self::record_analytics(
+                    state,
+                    session,
+                    raw_sql,
+                    "scatter",
+                    exec_started.elapsed(),
+                    out.rows_emitted,
+                    out.error_sqlstate,
+                )
+                .await;
+                Ok(Some((None, out.bytes_written)))
             }
             RoutePlan::MultiRowInsertSplit {
                 insert_prefix,
@@ -1263,20 +1440,99 @@ impl ProxyServer {
                 has_header,
                 ..
             } => {
+                let format = parse_copy_format(raw_sql);
+                let Some(policy) = snap.table(&table).cloned() else {
+                    let sent = Self::write_statement_refusal(
+                        client,
+                        session,
+                        "0A000",
+                        &format!("COPY split failed: table {table:?} is not in shard map"),
+                    )
+                    .await?;
+                    return Ok(Some((None, sent)));
+                };
+                let eff_cols: &[String] = if !columns.is_empty() {
+                    &columns
+                } else {
+                    &policy.columns
+                };
+                let mut key_col_indices = Vec::with_capacity(policy.key_columns.len());
+                if !policy.key_columns.is_empty() {
+                    if eff_cols.is_empty() {
+                        let keys: Vec<String> =
+                            policy.key_columns.iter().map(|c| c.name.clone()).collect();
+                        let sent = Self::write_statement_refusal(
+                            client,
+                            session,
+                            "0A000",
+                            &format!(
+                                "COPY without an explicit column list refused on sharded table {:?}: \
+                                 specify columns (`COPY {} (col, ...) FROM STDIN`) or configure `columns` \
+                                 on [[sharding.tables]] so shard key {:?} can be resolved",
+                                policy.name, policy.name, keys
+                            ),
+                        )
+                        .await?;
+                        return Ok(Some((None, sent)));
+                    }
+                    for kc in &policy.key_columns {
+                        let Some(idx) = eff_cols
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(&kc.name))
+                        else {
+                            let sent = Self::write_statement_refusal(
+                                client,
+                                session,
+                                "0A000",
+                                &format!(
+                                    "COPY column list on sharded table {:?} is missing shard key column {:?}",
+                                    policy.name, kc.name
+                                ),
+                            )
+                            .await?;
+                            return Ok(Some((None, sent)));
+                        };
+                        key_col_indices.push(idx);
+                    }
+                }
                 let ncols = if !columns.is_empty() {
                     columns.len().max(1)
+                } else if !policy.columns.is_empty() {
+                    policy.columns.len().max(1)
                 } else {
-                    snap.table(&table)
-                        .map(|t| {
-                            if !t.columns.is_empty() {
-                                t.columns.len()
-                            } else {
-                                t.key_columns.len()
-                            }
-                            .max(1)
-                        })
-                        .unwrap_or(1)
+                    policy.key_columns.len().max(1)
                 };
+                let copy_stmt = build_shard_copy_sql(&table, &columns, delimiter, format);
+                let splitter = StreamingCopySplitter::new(StreamingCopyConfig {
+                    format,
+                    delimiter,
+                    has_header,
+                    table_name: table.clone(),
+                    key_columns: policy.key_columns.clone(),
+                    key_col_indices,
+                    function: policy.function,
+                    session_tenant: tenant.clone(),
+                    hash_mode: snap.hash_mode,
+                    max_pending_bytes: sharding.config.max_merge_memory_bytes,
+                });
+                let targets = if in_tx {
+                    ActiveCopyTargets::InTx(std::collections::BTreeMap::new())
+                } else {
+                    ActiveCopyTargets::Autocommit(std::collections::BTreeMap::new())
+                };
+                register_active_sharded_copy(
+                    session,
+                    ActiveShardedCopy {
+                        owner: Arc::downgrade(session),
+                        format,
+                        copy_stmt,
+                        snap: Arc::clone(&snap),
+                        splitter,
+                        targets,
+                        deferred_error: None,
+                        aborted_shards: false,
+                    },
+                );
                 *session.pending_sharded_copy.lock() =
                     Some(crate::server::session::PendingShardedCopy {
                         table,
@@ -1286,11 +1542,12 @@ impl ProxyServer {
                         buf: Vec::new(),
                     });
                 session.copy_in_progress.store(true, Ordering::Relaxed);
+                let fmt_code: i16 = i16::from(format == CopyFormat::Binary);
                 let mut payload = BytesMut::with_capacity(3 + ncols * 2);
-                payload.put_u8(0); // overall text format
+                payload.put_u8(u8::from(format == CopyFormat::Binary));
                 payload.put_u16(ncols as u16);
                 for _ in 0..ncols {
-                    payload.put_i16(0);
+                    payload.put_i16(fmt_code);
                 }
                 let mut frame = Vec::with_capacity(payload.len() + 5);
                 frame.push(b'G');
@@ -1306,7 +1563,7 @@ impl ProxyServer {
     }
 
     /// Handles split `COPY` messages, streaming rows directly on the client's
-    /// open transaction connections.
+    /// open transaction connections (or streaming 2PC connections outside a tx).
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -1334,26 +1591,77 @@ impl ProxyServer {
     #[allow(clippy::too_many_arguments)]
     async fn handle_sharded_copy_msg_inner(
         client: &mut ClientStream,
-        conns: Option<&mut ConnMap>,
+        mut conns: Option<&mut ConnMap>,
         current_node: Option<&str>,
         msg: &Message,
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
         config: &ProxyConfig,
     ) -> Result<()> {
+        let Some(sharding) = state.sharding.as_ref() else {
+            return Ok(());
+        };
+        let active_handle = active_sharded_copies()
+            .get(&session.id)
+            .map(|entry| Arc::clone(entry.value()));
+
         match msg.msg_type {
             MessageType::CopyData => {
-                if let Some(pending) = session.pending_sharded_copy.lock().as_mut() {
-                    pending.buf.extend_from_slice(&msg.payload);
+                let Some(handle) = active_handle else {
+                    if let Some(pending) = session.pending_sharded_copy.lock().as_mut() {
+                        pending.buf.extend_from_slice(&msg.payload);
+                    }
+                    return Ok(());
+                };
+                let mut active = handle.lock().await;
+                if active.deferred_error.is_some() {
+                    return Ok(());
+                }
+                let mut routed_batch: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+                let snap = Arc::clone(&active.snap);
+                let feed_res = active.splitter.feed_chunk(&msg.payload, &snap, |row| {
+                    routed_batch.push((row.shard_idx, row.client_row_num, row.raw_bytes.to_vec()));
+                    Ok(())
+                });
+                if let Err((code, err)) = feed_res {
+                    Self::abort_active_copy_shards(&mut active, conns.as_deref_mut()).await;
+                    active.deferred_error = Some((code.to_string(), err));
+                    return Ok(());
+                }
+                if !routed_batch.is_empty() {
+                    if let Err((code, err)) = Self::dispatch_routed_copy_rows(
+                        &mut active,
+                        routed_batch,
+                        CopyDispatchCtx {
+                            conns: conns.as_deref_mut(),
+                            current_node,
+                            sharding,
+                            session,
+                            state,
+                            config,
+                        },
+                    )
+                    .await
+                    {
+                        Self::abort_active_copy_shards(&mut active, conns.as_deref_mut()).await;
+                        active.deferred_error = Some((code, err));
+                    }
                 }
                 Ok(())
             }
             MessageType::CopyFail => {
                 *session.pending_sharded_copy.lock() = None;
                 session.copy_in_progress.store(false, Ordering::Relaxed);
+                if let Some((_, handle)) = active_sharded_copies().remove(&session.id) {
+                    let mut active = handle.lock().await;
+                    Self::abort_active_copy_shards(&mut active, conns.as_deref_mut()).await;
+                }
                 let err_msg = std::str::from_utf8(&msg.payload)
                     .unwrap_or("COPY failed by client")
                     .trim_end_matches('\0');
+                if session.in_transaction.load(Ordering::Relaxed) {
+                    Self::note_ready_for_query(session, b'E', true);
+                }
                 let sent = Self::write_statement_refusal(client, session, "57014", err_msg).await?;
                 state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
                 Ok(())
@@ -1361,10 +1669,80 @@ impl ProxyServer {
             MessageType::CopyDone => {
                 let pending = session.pending_sharded_copy.lock().take();
                 session.copy_in_progress.store(false, Ordering::Relaxed);
-                let Some(pending) = pending else {
+                let active_entry = active_sharded_copies().remove(&session.id).map(|(_, h)| h);
+
+                if let Some(handle) = active_entry {
+                    let mut active = handle.lock().await;
+                    let in_tx = matches!(active.targets, ActiveCopyTargets::InTx(_));
+                    if active.deferred_error.is_none() {
+                        let mut tail_rows: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+                        let snap = Arc::clone(&active.snap);
+                        let fin_res = active.splitter.finish(&snap, |row| {
+                            tail_rows.push((
+                                row.shard_idx,
+                                row.client_row_num,
+                                row.raw_bytes.to_vec(),
+                            ));
+                            Ok(())
+                        });
+                        if let Err((code, err)) = fin_res {
+                            Self::abort_active_copy_shards(&mut active, conns.as_deref_mut()).await;
+                            active.deferred_error = Some((code.to_string(), err));
+                        } else if !tail_rows.is_empty() {
+                            if let Err((code, err)) = Self::dispatch_routed_copy_rows(
+                                &mut active,
+                                tail_rows,
+                                CopyDispatchCtx {
+                                    conns: conns.as_deref_mut(),
+                                    current_node,
+                                    sharding,
+                                    session,
+                                    state,
+                                    config,
+                                },
+                            )
+                            .await
+                            {
+                                Self::abort_active_copy_shards(&mut active, conns.as_deref_mut())
+                                    .await;
+                                active.deferred_error = Some((code, err));
+                            }
+                        }
+                    }
+
+                    if let Some((code, err)) = active.deferred_error.take() {
+                        if !active.aborted_shards {
+                            Self::abort_active_copy_shards(&mut active, conns.as_deref_mut()).await;
+                        }
+                        if in_tx {
+                            Self::note_ready_for_query(session, b'E', true);
+                        }
+                        let sent =
+                            Self::write_statement_refusal(client, session, &code, &err).await?;
+                        state.metrics.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+                        return Ok(());
+                    }
+
+                    let wire = Self::finish_active_copy_shards(
+                        &mut active,
+                        conns.as_deref_mut(),
+                        sharding,
+                        session,
+                    )
+                    .await;
+                    client
+                        .write_all(&wire)
+                        .await
+                        .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+                    state
+                        .metrics
+                        .bytes_sent
+                        .fetch_add(wire.len() as u64, Ordering::Relaxed);
                     return Ok(());
-                };
-                let Some(sharding) = state.sharding.as_ref() else {
+                }
+
+                // Legacy fallback path when `pending_sharded_copy` was populated directly in tests.
+                let Some(pending) = pending else {
                     return Ok(());
                 };
                 let snap = sharding.map.snapshot();
@@ -1560,6 +1938,478 @@ impl ProxyServer {
                 Ok(())
             }
             _ => Ok(()),
+        }
+    }
+
+    async fn dispatch_routed_copy_rows(
+        active: &mut ActiveShardedCopy,
+        rows: Vec<(usize, usize, Vec<u8>)>,
+        ctx: CopyDispatchCtx<'_>,
+    ) -> std::result::Result<(), (String, String)> {
+        let CopyDispatchCtx {
+            conns,
+            current_node,
+            sharding,
+            session,
+            state,
+            config,
+        } = ctx;
+        let copy_stmt = active.copy_stmt.clone();
+        let format = active.format;
+        let bin_hdr = active.splitter.binary_header().map(ToOwned::to_owned);
+        let snap = Arc::clone(&active.snap);
+
+        match &mut active.targets {
+            ActiveCopyTargets::InTx(map) => {
+                let Some(session_conns) = conns else {
+                    return Err((
+                        "0A000".to_string(),
+                        "COPY FROM STDIN inside an explicit transaction requires session connection wiring".to_string(),
+                    ));
+                };
+                for (shard_idx, client_row_num, raw_bytes) in rows {
+                    let entry = match map.entry(shard_idx) {
+                        std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(v) => {
+                            let Some(shard) = snap.shards.get(shard_idx) else {
+                                return Err((
+                                    "08006".to_string(),
+                                    format!("missing shard metadata for index {shard_idx}"),
+                                ));
+                            };
+                            Self::join_sharded_tx(
+                                &shard.primary,
+                                ShardUse::Wrote,
+                                current_node,
+                                false,
+                                sharding,
+                                session_conns,
+                                session,
+                                state,
+                                config,
+                            )
+                            .await
+                            .map_err(|(c, m)| (c.to_string(), m))?;
+                            let Some(bc) = session_conns.get_mut(&shard.primary) else {
+                                return Err((
+                                    "40001".to_string(),
+                                    format!(
+                                        "missing connection for shard {} during COPY",
+                                        shard.id
+                                    ),
+                                ));
+                            };
+                            bc.unnamed_destroyed();
+                            bc.ran_sharded();
+                            let mut q_body = BytesMut::with_capacity(copy_stmt.len() + 1);
+                            q_body.extend_from_slice(copy_stmt.as_bytes());
+                            q_body.put_u8(0);
+                            let q_frame = Message::new(MessageType::Query, q_body).encode();
+                            bc.stream.write_all(&q_frame).await.map_err(|e| {
+                                ("40001".to_string(), format!("COPY shard {}: {e}", shard.id))
+                            })?;
+                            if let Err((code, msg)) = drain_until_copy_in(&mut bc.stream).await {
+                                let desynced = code.is_none()
+                                    || code.as_deref() == Some("08P01")
+                                    || drain_until_rfq(&mut bc.stream).await.is_err();
+                                if desynced {
+                                    session_conns.remove(&shard.primary);
+                                }
+                                return Err((
+                                    code.unwrap_or_else(|| "40001".to_string()),
+                                    format!("COPY shard {}: {msg}", shard.id),
+                                ));
+                            }
+                            let mut init_buf =
+                                Vec::with_capacity(COPY_STREAM_FLUSH_BYTES.min(8192));
+                            if format == CopyFormat::Binary {
+                                if let Some(ref hdr) = bin_hdr {
+                                    init_buf.extend_from_slice(hdr);
+                                }
+                            }
+                            v.insert(ActiveTxCopyShard {
+                                sid: shard.id.clone(),
+                                addr: shard.primary.clone(),
+                                buf: init_buf,
+                                row_map: ShardRowMap::default(),
+                            })
+                        }
+                    };
+                    entry.row_map.record(client_row_num);
+                    entry.buf.extend_from_slice(&raw_bytes);
+                    if entry.buf.len() >= COPY_STREAM_FLUSH_BYTES {
+                        let Some(bc) = session_conns.get_mut(&entry.addr) else {
+                            return Err((
+                                "40001".to_string(),
+                                format!("missing connection for shard {} during COPY", entry.sid),
+                            ));
+                        };
+                        let cd = Message::new(
+                            MessageType::CopyData,
+                            BytesMut::from(entry.buf.as_slice()),
+                        )
+                        .encode();
+                        entry.buf.clear();
+                        if let Err(e) = bc.stream.write_all(&cd).await {
+                            session_conns.remove(&entry.addr);
+                            return Err((
+                                "40001".to_string(),
+                                format!("COPY shard {}: {e}", entry.sid),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ActiveCopyTargets::Autocommit(map) => {
+                let mut creds_cache: Option<(String, Option<String>, Option<String>)> = None;
+                for (shard_idx, client_row_num, raw_bytes) in rows {
+                    let entry = match map.entry(shard_idx) {
+                        std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(v) => {
+                            if creds_cache.is_none() {
+                                let (u, p, d, _) =
+                                    Self::sharded_session_creds(session, config).await;
+                                creds_cache = Some((u, p, d));
+                            }
+                            let (user, pass, db) = creds_cache.as_ref().unwrap();
+                            let mut cfgs = Self::shard_logins(
+                                &[shard_idx],
+                                user,
+                                pass.as_deref(),
+                                db.as_deref(),
+                                sharding,
+                                state,
+                                config,
+                            );
+                            let Some((sid, cfg)) = cfgs.remove(&shard_idx) else {
+                                return Err((
+                                    "08006".to_string(),
+                                    format!("missing config for shard {shard_idx}"),
+                                ));
+                            };
+                            let mut cli = connect_copy_shard(&sharding.two_phase, &cfg)
+                                .await
+                                .map_err(|e| {
+                                    (
+                                        "08006".to_string(),
+                                        format!("COPY shard {sid}: connect: {e}"),
+                                    )
+                                })?;
+                            cli.simple_query("BEGIN").await.map_err(|e| {
+                                ("08006".to_string(), format!("COPY shard {sid}: {e}"))
+                            })?;
+                            let mut q_body = BytesMut::with_capacity(copy_stmt.len() + 1);
+                            q_body.extend_from_slice(copy_stmt.as_bytes());
+                            q_body.put_u8(0);
+                            let q_frame = Message::new(MessageType::Query, q_body).encode();
+                            cli.stream_mut().write_all(&q_frame).await.map_err(|e| {
+                                ("08006".to_string(), format!("COPY shard {sid}: {e}"))
+                            })?;
+                            if let Err((code, msg)) = drain_until_copy_in(cli.stream_mut()).await {
+                                cli.close().await;
+                                return Err((
+                                    code.unwrap_or_else(|| "08006".to_string()),
+                                    format!("COPY shard {sid}: {msg}"),
+                                ));
+                            }
+                            let mut init_buf =
+                                Vec::with_capacity(COPY_STREAM_FLUSH_BYTES.min(8192));
+                            if format == CopyFormat::Binary {
+                                if let Some(ref hdr) = bin_hdr {
+                                    init_buf.extend_from_slice(hdr);
+                                }
+                            }
+                            v.insert(ActiveAutoCopyShard {
+                                sid,
+                                cfg,
+                                client: cli,
+                                buf: init_buf,
+                                row_map: ShardRowMap::default(),
+                            })
+                        }
+                    };
+                    entry.row_map.record(client_row_num);
+                    entry.buf.extend_from_slice(&raw_bytes);
+                    if entry.buf.len() >= COPY_STREAM_FLUSH_BYTES {
+                        let cd = Message::new(
+                            MessageType::CopyData,
+                            BytesMut::from(entry.buf.as_slice()),
+                        )
+                        .encode();
+                        entry.buf.clear();
+                        if let Err(e) = entry.client.stream_mut().write_all(&cd).await {
+                            return Err((
+                                "08006".to_string(),
+                                format!("COPY shard {}: {e}", entry.sid),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn abort_active_copy_shards(active: &mut ActiveShardedCopy, conns: Option<&mut ConnMap>) {
+        if active.aborted_shards {
+            return;
+        }
+        active.aborted_shards = true;
+        let mut fail_body = BytesMut::from(&b"COPY aborted by proxy\0"[..]);
+        let fail_frame = Message::new(MessageType::CopyFail, fail_body.split()).encode();
+        match &mut active.targets {
+            ActiveCopyTargets::InTx(map) => {
+                if let Some(session_conns) = conns {
+                    let mut lost = Vec::new();
+                    for entry in map.values_mut() {
+                        entry.buf.clear();
+                        if let Some(bc) = session_conns.get_mut(&entry.addr) {
+                            if bc.stream.write_all(&fail_frame).await.is_err()
+                                || bc.stream.flush().await.is_err()
+                                || drain_until_rfq(&mut bc.stream).await.is_err()
+                            {
+                                lost.push(entry.addr.clone());
+                            }
+                        }
+                    }
+                    for addr in lost {
+                        session_conns.remove(&addr);
+                    }
+                }
+                map.clear();
+            }
+            ActiveCopyTargets::Autocommit(map) => {
+                let shards: Vec<ActiveAutoCopyShard> = std::mem::take(map).into_values().collect();
+                for mut s in shards {
+                    let _ = s.client.stream_mut().write_all(&fail_frame).await;
+                    let _ = s.client.stream_mut().flush().await;
+                    let _ = drain_until_rfq(s.client.stream_mut()).await;
+                    let _ = s.client.simple_query("ROLLBACK").await;
+                    s.client.close().await;
+                }
+            }
+        }
+    }
+
+    async fn finish_active_copy_shards(
+        active: &mut ActiveShardedCopy,
+        conns: Option<&mut ConnMap>,
+        sharding: &Arc<ShardRuntime>,
+        session: &Arc<ClientSession>,
+    ) -> Vec<u8> {
+        let is_binary = active.format == CopyFormat::Binary;
+        let copy_done = Message::new(MessageType::CopyDone, BytesMut::new()).encode();
+
+        match &mut active.targets {
+            ActiveCopyTargets::InTx(map) => {
+                let mut total_rows = 0u64;
+                let mut first_err: Option<(String, String)> = None;
+                let mut lost_addrs: Vec<String> = Vec::new();
+                if let Some(session_conns) = conns {
+                    for entry in map.values_mut() {
+                        if is_binary {
+                            entry.buf.extend_from_slice(&PG_BINARY_COPY_TRAILER);
+                        }
+                        let Some(bc) = session_conns.get_mut(&entry.addr) else {
+                            lost_addrs.push(entry.addr.clone());
+                            if first_err.is_none() {
+                                first_err = Some((
+                                    "40001".to_string(),
+                                    format!(
+                                        "missing connection for shard {} during COPY",
+                                        entry.sid
+                                    ),
+                                ));
+                            }
+                            continue;
+                        };
+                        if !entry.buf.is_empty() {
+                            let cd = Message::new(
+                                MessageType::CopyData,
+                                BytesMut::from(entry.buf.as_slice()),
+                            )
+                            .encode();
+                            entry.buf.clear();
+                            if let Err(e) = bc.stream.write_all(&cd).await {
+                                lost_addrs.push(entry.addr.clone());
+                                if first_err.is_none() {
+                                    first_err = Some((
+                                        "40001".to_string(),
+                                        format!("COPY shard {}: {e}", entry.sid),
+                                    ));
+                                }
+                                continue;
+                            }
+                        }
+                        if let Err(e) = bc.stream.write_all(&copy_done).await {
+                            lost_addrs.push(entry.addr.clone());
+                            if first_err.is_none() {
+                                first_err = Some((
+                                    "40001".to_string(),
+                                    format!("COPY shard {}: {e}", entry.sid),
+                                ));
+                            }
+                            continue;
+                        }
+                        if let Err(e) = bc.stream.flush().await {
+                            lost_addrs.push(entry.addr.clone());
+                            if first_err.is_none() {
+                                first_err = Some((
+                                    "40001".to_string(),
+                                    format!("COPY shard {}: {e}", entry.sid),
+                                ));
+                            }
+                            continue;
+                        }
+                        match drain_until_rfq_with_where(&mut bc.stream).await {
+                            Ok(tag) => {
+                                total_rows = total_rows.saturating_add(parse_affected_rows(&tag));
+                            }
+                            Err((code, msg, where_field)) => {
+                                if code.is_none() {
+                                    lost_addrs.push(entry.addr.clone());
+                                }
+                                if first_err.is_none() {
+                                    let (row_num, exact) = entry.row_map.resolve_client_row(
+                                        where_field.as_deref().and_then(extract_copy_error_line),
+                                    );
+                                    let loc = if exact {
+                                        format!("at input row {row_num}")
+                                    } else {
+                                        format!("near input row {row_num}")
+                                    };
+                                    first_err = Some((
+                                        code.unwrap_or_else(|| "40001".to_string()),
+                                        format!("COPY shard {} {loc}: {msg}", entry.sid),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    for addr in lost_addrs {
+                        session_conns.remove(&addr);
+                    }
+                }
+                map.clear();
+                if let Some((code, msg)) = first_err {
+                    Self::note_ready_for_query(session, b'E', true);
+                    let mut wire = Self::create_error_response(&code, &msg);
+                    wire.extend_from_slice(&Self::create_ready_for_query(b'E'));
+                    return wire;
+                }
+                Self::note_ready_for_query(session, b'T', false);
+                Self::encode_tag_and_rfq(&format!("COPY {total_rows}"), b'T')
+            }
+            ActiveCopyTargets::Autocommit(map) => {
+                let indices: Vec<usize> = map.keys().copied().collect();
+                let shards: Vec<ActiveAutoCopyShard> = std::mem::take(map).into_values().collect();
+                let mut total_rows = 0u64;
+                let mut first_err: Option<(String, String)> = None;
+                let mut ready_to_commit: Vec<(
+                    String,
+                    crate::backend::BackendConfig,
+                    crate::backend::BackendClient,
+                )> = Vec::with_capacity(shards.len());
+
+                for mut s in shards {
+                    if is_binary {
+                        s.buf.extend_from_slice(&PG_BINARY_COPY_TRAILER);
+                    }
+                    let mut write_err = None;
+                    if !s.buf.is_empty() {
+                        let cd =
+                            Message::new(MessageType::CopyData, BytesMut::from(s.buf.as_slice()))
+                                .encode();
+                        s.buf.clear();
+                        if let Err(e) = s.client.stream_mut().write_all(&cd).await {
+                            write_err = Some(e.to_string());
+                        }
+                    }
+                    if write_err.is_none() {
+                        if let Err(e) = s.client.stream_mut().write_all(&copy_done).await {
+                            write_err = Some(e.to_string());
+                        }
+                    }
+                    if write_err.is_none() {
+                        if let Err(e) = s.client.stream_mut().flush().await {
+                            write_err = Some(e.to_string());
+                        }
+                    }
+                    if let Some(e) = write_err {
+                        s.client.close().await;
+                        if first_err.is_none() {
+                            first_err =
+                                Some(("08006".to_string(), format!("COPY shard {}: {e}", s.sid)));
+                        }
+                        continue;
+                    }
+                    match drain_until_rfq_with_where(s.client.stream_mut()).await {
+                        Ok(tag) => {
+                            total_rows = total_rows.saturating_add(parse_affected_rows(&tag));
+                            ready_to_commit.push((s.sid, s.cfg, s.client));
+                        }
+                        Err((code, msg, where_field)) => {
+                            let _ = s.client.simple_query("ROLLBACK").await;
+                            s.client.close().await;
+                            if first_err.is_none() {
+                                let (row_num, exact) = s.row_map.resolve_client_row(
+                                    where_field.as_deref().and_then(extract_copy_error_line),
+                                );
+                                let loc = if exact {
+                                    format!("at input row {row_num}")
+                                } else {
+                                    format!("near input row {row_num}")
+                                };
+                                first_err = Some((
+                                    code.unwrap_or_else(|| "08006".to_string()),
+                                    format!("COPY shard {} {loc}: {msg}", s.sid),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let rfq = session.last_rfq_status.load(Ordering::Relaxed);
+                if let Some((code, msg)) = first_err {
+                    for (_, _, mut cli) in ready_to_commit {
+                        let _ = cli.simple_query("ROLLBACK").await;
+                        cli.close().await;
+                    }
+                    let mut wire = Self::create_error_response(&code, &msg);
+                    wire.extend_from_slice(&Self::create_ready_for_query(rfq));
+                    return wire;
+                }
+
+                let effective_2pc = match sharding.resolve_two_phase_for_shards(&indices) {
+                    Ok(v) => v,
+                    Err((code, err)) => {
+                        for (_, _, mut cli) in ready_to_commit {
+                            let _ = cli.simple_query("ROLLBACK").await;
+                            cli.close().await;
+                        }
+                        let mut wire = Self::create_error_response(code, &err);
+                        wire.extend_from_slice(&Self::create_ready_for_query(rfq));
+                        return wire;
+                    }
+                };
+
+                match commit_streamed_copy_shards(
+                    &sharding.two_phase,
+                    ready_to_commit,
+                    effective_2pc,
+                )
+                .await
+                {
+                    Ok(()) => Self::encode_tag_and_rfq(&format!("COPY {total_rows}"), rfq),
+                    Err((code, err)) => {
+                        let mut wire =
+                            Self::create_error_response(code.as_deref().unwrap_or("0A000"), &err);
+                        wire.extend_from_slice(&Self::create_ready_for_query(rfq));
+                        wire
+                    }
+                }
+            }
         }
     }
 
@@ -1919,7 +2769,7 @@ impl ProxyServer {
                 return Self::answer_batch(client, session, &wire, ext.wait_ready, None).await;
             }
             BatchProof::SingleShard {
-                shard_idx,
+                mut shard_idx,
                 mut shard_id,
                 mut target_addr,
                 slot,
@@ -1931,10 +2781,15 @@ impl ProxyServer {
                         Self::note_sharded_tx_statement(session, &bsql, false);
                     }
                 }
-                match Self::switchover_gate_for_slot(
-                    is_write || state.switchover.hold_reads,
-                    Some(&shard_id),
-                    slot,
+                let hold_deadline = tokio::time::Instant::now() + config.write_timeout();
+                match Self::hold_for_slot_handover(
+                    SlotHoldCtx {
+                        may_hold: is_write || state.switchover.hold_reads,
+                        shard_id: &shard_id,
+                        slot,
+                        deadline: hold_deadline,
+                    },
+                    sharding,
                     session,
                     state,
                     config,
@@ -1955,6 +2810,11 @@ impl ProxyServer {
                     }
                     Ok(true) => {
                         snap = sharding.map.snapshot();
+                        if let Some(s) = slot {
+                            if let Some(new_idx) = snap.shard_for_slot(s) {
+                                shard_idx = new_idx;
+                            }
+                        }
                         if let Some(s) = snap.shards.get(shard_idx) {
                             shard_id = s.id.clone();
                             target_addr = s.primary.clone();
@@ -1973,6 +2833,20 @@ impl ProxyServer {
                         (target_addr.clone(), false)
                     }
                 } else {
+                    if is_write {
+                        if let Some(reason) = sharding.replication.fenced_reason(&shard_id) {
+                            let mut wire = Self::create_error_response("57P03", &reason);
+                            if ext.wait_ready {
+                                wire.extend_from_slice(&Self::create_ready_for_query(
+                                    session.last_rfq_status.load(Ordering::Relaxed),
+                                ));
+                            }
+                            client.write_all(&wire).await.map_err(|e| {
+                                ProxyError::Network(format!("Client write error: {e}"))
+                            })?;
+                            return Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)));
+                        }
+                    }
                     (target_addr.clone(), false)
                 };
                 if in_tx && (has_execute || has_bind) {
@@ -2113,10 +2987,15 @@ impl ProxyServer {
                 set_broadcaster_guc,
                 ..
             } => {
-                match Self::switchover_gate_for_slot(
-                    is_write || state.switchover.hold_reads,
-                    Some(&shard_id),
-                    slot,
+                let hold_deadline = tokio::time::Instant::now() + config.write_timeout();
+                match Self::hold_for_slot_handover(
+                    SlotHoldCtx {
+                        may_hold: is_write || state.switchover.hold_reads,
+                        shard_id: &shard_id,
+                        slot,
+                        deadline: hold_deadline,
+                    },
+                    sharding,
                     session,
                     state,
                     config,
@@ -2144,16 +3023,32 @@ impl ProxyServer {
                             override_val.as_deref(),
                             tenant.as_deref(),
                         );
-                        if let RoutePlan::SingleShard {
-                            shard_idx: new_idx,
-                            shard_id: new_id,
-                            target_addr: new_a,
-                            ..
-                        } = plan
-                        {
-                            shard_idx = new_idx;
-                            shard_id = new_id;
-                            target_addr = new_a;
+                        match plan {
+                            RoutePlan::SingleShard {
+                                shard_idx: new_idx,
+                                shard_id: new_id,
+                                target_addr: new_a,
+                                ..
+                            } => {
+                                shard_idx = new_idx;
+                                shard_id = new_id;
+                                target_addr = new_a;
+                            }
+                            RoutePlan::Refuse {
+                                sqlstate, message, ..
+                            } => {
+                                let mut wire = Self::create_error_response(sqlstate, &message);
+                                if ext.wait_ready {
+                                    wire.extend_from_slice(&Self::create_ready_for_query(
+                                        session.last_rfq_status.load(Ordering::Relaxed),
+                                    ));
+                                }
+                                client.write_all(&wire).await.map_err(|e| {
+                                    ProxyError::Network(format!("Client write error: {e}"))
+                                })?;
+                                return Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)));
+                            }
+                            _ => {}
                         }
                     }
                     Ok(false) => {}
@@ -2193,6 +3088,20 @@ impl ProxyServer {
                         (target_addr.clone(), false)
                     }
                 } else {
+                    if is_write {
+                        if let Some(reason) = sharding.replication.fenced_reason(&shard_id) {
+                            let mut wire = Self::create_error_response("57P03", &reason);
+                            if ext.wait_ready {
+                                wire.extend_from_slice(&Self::create_ready_for_query(
+                                    session.last_rfq_status.load(Ordering::Relaxed),
+                                ));
+                            }
+                            client.write_all(&wire).await.map_err(|e| {
+                                ProxyError::Network(format!("Client write error: {e}"))
+                            })?;
+                            return Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)));
+                        }
+                    }
                     (target_addr.clone(), false)
                 };
 
@@ -2251,127 +3160,50 @@ impl ProxyServer {
                     .fetch_add(1, Ordering::Relaxed);
                 let inlined = substitute_pg_binds_typed(&sql, &binds, &parsed_oids);
                 let scatter_plan = ScatterPlan::compile(&inlined);
-                let mut rfq = session.last_rfq_status.load(Ordering::Relaxed);
+                let rfq = session.last_rfq_status.load(Ordering::Relaxed);
                 #[cfg(feature = "query-analytics")]
                 let exec_started = std::time::Instant::now();
-                let (merged_res, offloaded_count) = Box::pin(Self::exec_pooled_scatter(
+                let out = Box::pin(Self::exec_streaming_scatter(StreamingScatterArgs {
+                    client,
                     conns,
                     current_node,
                     shard_indices,
-                    &scatter_plan,
-                    &snap,
+                    scatter_plan: &scatter_plan,
+                    snap: &snap,
                     in_tx,
+                    result_formats: &result_formats,
+                    emit_row_description: false,
+                    ext_frames: &frames,
+                    parsed_oids: &parsed_oids,
+                    rfq_status: rfq,
                     sharding,
                     session,
                     state,
                     config,
-                ))
-                .await;
-                match merged_res {
-                    Ok(merged) => {
-                        if offloaded_count > 0 {
-                            state
-                                .metrics
-                                .reads_offloaded
-                                .fetch_add(1, Ordering::Relaxed);
-                            sharding
-                                .metrics
-                                .replica_reads_total
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        #[cfg(feature = "query-analytics")]
-                        Self::record_analytics(
-                            state,
-                            session,
-                            &sql,
-                            "scatter",
-                            exec_started.elapsed(),
-                            merged.rows.len() as u64,
-                            None,
-                        )
-                        .await;
-                        let mut reply = Vec::with_capacity(256 + merged.rows.len() * 64);
-                        for (tag, body) in &frames {
-                            match *tag {
-                                b'P' => reply.extend_from_slice(
-                                    &Message::new(MessageType::ParseComplete, BytesMut::new())
-                                        .encode(),
-                                ),
-                                b'B' => reply.extend_from_slice(
-                                    &Message::new(MessageType::BindComplete, BytesMut::new())
-                                        .encode(),
-                                ),
-                                b'C' => reply.extend_from_slice(
-                                    &Message::new(MessageType::CloseComplete, BytesMut::new())
-                                        .encode(),
-                                ),
-                                b'D' => {
-                                    let kind = body.first().copied().unwrap_or(b'P');
-                                    if kind == b'S' {
-                                        let mut pd =
-                                            BytesMut::with_capacity(2 + parsed_oids.len() * 4);
-                                        pd.put_u16(parsed_oids.len() as u16);
-                                        for &oid in &parsed_oids {
-                                            pd.put_u32(oid);
-                                        }
-                                        reply.extend_from_slice(
-                                            &Message::new(MessageType::ParameterDescription, pd)
-                                                .encode(),
-                                        );
-                                    }
-                                    reply.extend_from_slice(
-                                        &merged.encode_row_description(&result_formats),
-                                    );
-                                }
-                                b'E' => match merged.execute_frames(&result_formats) {
-                                    Ok(rows) => reply.extend_from_slice(&rows),
-                                    Err(message) => {
-                                        reply.extend_from_slice(&Self::create_error_response(
-                                            "0A000", &message,
-                                        ));
-                                        if in_tx {
-                                            rfq = b'E';
-                                            Self::note_ready_for_query(session, rfq, true);
-                                        }
-                                        // The rest up to the Sync is skipped.
-                                        break;
-                                    }
-                                },
-                                _ => {}
-                            }
-                        }
-                        reply.extend_from_slice(&Self::create_ready_for_query(rfq));
-                        client
-                            .write_all(&reply)
-                            .await
-                            .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
-                        Ok(ShardedExtOutcome::Handled((None, reply.len() as u64)))
-                    }
-                    Err((code, msg)) => {
-                        #[cfg(feature = "query-analytics")]
-                        Self::record_analytics(
-                            state,
-                            session,
-                            &sql,
-                            "scatter",
-                            exec_started.elapsed(),
-                            0,
-                            Some(code.to_string()),
-                        )
-                        .await;
-                        if in_tx {
-                            rfq = b'E';
-                            Self::note_ready_for_query(session, rfq, true);
-                        }
-                        let mut wire = Self::create_error_response(code, &msg);
-                        wire.extend_from_slice(&Self::create_ready_for_query(rfq));
-                        client
-                            .write_all(&wire)
-                            .await
-                            .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
-                        Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)))
-                    }
+                }))
+                .await?;
+                if out.offloaded_count > 0 {
+                    state
+                        .metrics
+                        .reads_offloaded
+                        .fetch_add(1, Ordering::Relaxed);
+                    sharding
+                        .metrics
+                        .replica_reads_total
+                        .fetch_add(1, Ordering::Relaxed);
                 }
+                #[cfg(feature = "query-analytics")]
+                Self::record_analytics(
+                    state,
+                    session,
+                    &sql,
+                    "scatter",
+                    exec_started.elapsed(),
+                    out.rows_emitted,
+                    out.error_sqlstate,
+                )
+                .await;
+                Ok(ShardedExtOutcome::Handled((None, out.bytes_written)))
             }
             RoutePlan::BroadcastWrite {
                 ref shard_indices, ..
@@ -2839,6 +3671,7 @@ impl ProxyServer {
             return;
         };
         Self::note_shard_tls_names(&state, &self.config);
+        self.spawn_shard_replication_monitor();
         if sharding.config.resolved_two_phase_mode() == TwoPhaseCommitMode::Off
             && sharding.config.two_phase_journal_dir.is_none()
         {
@@ -2884,6 +3717,170 @@ impl ProxyServer {
                     }
                 }
                 let pause = Duration::from_secs(config.health.check_interval_secs.max(1));
+                tokio::select! {
+                    () = tokio::time::sleep(pause) => {}
+                    _ = shutdown.recv() => return,
+                }
+            }
+        });
+    }
+
+    /// Background per-shard replication monitor: polls each shard's primary and
+    /// standbys in isolation (`ShardReplicationManager`) so primary promotions
+    /// and split-brain conflicts follow monotonic timeline fencing per shard
+    /// without cross-shard bleed.
+    pub(super) fn spawn_shard_replication_monitor(&self) {
+        let state = self.state.clone();
+        let Some(sharding) = state.sharding.clone() else {
+            return;
+        };
+        if !sharding.replication.any_has_replicas() {
+            return;
+        }
+        let mut shutdown = self.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let config = state.live_config.load_full();
+                let rep_cfg = sharding.replication.config();
+                sharding
+                    .replication
+                    .sync_from_snapshot(&sharding.map.snapshot());
+                let user = config
+                    .health
+                    .user
+                    .as_deref()
+                    .unwrap_or(&config.topology.user)
+                    .to_string();
+                let pass = config
+                    .health
+                    .password
+                    .clone()
+                    .or_else(|| config.topology.password.clone());
+                let db = config
+                    .health
+                    .database
+                    .as_deref()
+                    .unwrap_or(&config.topology.database)
+                    .to_string();
+                let tls_mode = config.backend_tls_mode();
+                let tls_config = state.backend_tls_config.load_full();
+                let timeout = Duration::from_millis(rep_cfg.probe_timeout_ms.max(100));
+
+                let outcomes = sharding
+                    .replication
+                    .poll_all_shards(
+                        false,
+                        |addr| {
+                            let (host, port_s) = addr.rsplit_once(':')?;
+                            let port: u16 = port_s.parse().ok()?;
+                            let cfg = crate::backend::BackendConfig {
+                                host: host.to_string(),
+                                port,
+                                user: user.clone(),
+                                password: pass.clone(),
+                                database: Some(db.clone()),
+                                application_name: Some("heliosdb-proxy-shard-repl".into()),
+                                tls_mode,
+                                connect_timeout: timeout,
+                                query_timeout: timeout,
+                                tls_config: tls_config.clone(),
+                            };
+                            let sni = config.node_tls_sni(addr).map(str::to_string);
+                            Some((cfg, sni))
+                        },
+                        &sharding.map,
+                    )
+                    .await;
+
+                let mut changed = false;
+                for (shard_id, outcome) in outcomes {
+                    match outcome {
+                        crate::sharding::ShardPollOutcome::Promoted {
+                            old_primary,
+                            new_primary,
+                            timeline,
+                            epoch,
+                            map_version,
+                        } => {
+                            changed = true;
+                            tracing::info!(
+                                shard = %shard_id,
+                                old_primary = ?old_primary,
+                                new_primary = %new_primary,
+                                timeline = ?timeline,
+                                epoch,
+                                map_version,
+                                "shard replication group followed primary promotion"
+                            );
+                        }
+                        crate::sharding::ShardPollOutcome::FencedConflict { timeline_floor } => {
+                            changed = true;
+                            tracing::warn!(
+                                shard = %shard_id,
+                                timeline_floor = ?timeline_floor,
+                                "shard replication group fenced writes on authority conflict"
+                            );
+                        }
+                        crate::sharding::ShardPollOutcome::RejectedStale {
+                            candidate,
+                            timeline,
+                            fenced_floor,
+                        } => {
+                            tracing::warn!(
+                                shard = %shard_id,
+                                candidate = %candidate,
+                                timeline = ?timeline,
+                                fenced_floor = ?fenced_floor,
+                                "shard replication group rejected stale primary report"
+                            );
+                        }
+                        crate::sharding::ShardPollOutcome::Unchanged { .. }
+                        | crate::sharding::ShardPollOutcome::NoWritablePrimary => {}
+                    }
+                }
+                if changed {
+                    sharding.invalidate_caches();
+                }
+
+                // Sync probed shard-member health into `state.health` so new
+                // client logins stop dialing a dead primary immediately after
+                // a shard group detects failure/promotion.
+                let mut observed_health: Vec<(String, bool)> = Vec::new();
+                for sid in sharding.replication.shard_ids() {
+                    if let Some(grp) = sharding.replication.group(&sid) {
+                        let st = grp.snapshot_status();
+                        for m in st.members {
+                            observed_health.push((m.addr, m.healthy));
+                        }
+                    }
+                }
+                if !observed_health.is_empty() {
+                    let cur_health = state.health.load();
+                    let needs_sync = observed_health.iter().any(|(addr, healthy)| {
+                        cur_health
+                            .get(addr.as_str())
+                            .is_some_and(|h| h.healthy != *healthy)
+                    });
+                    if needs_sync {
+                        let now = chrono::Utc::now();
+                        let mut next = (**cur_health).clone();
+                        for (addr, healthy) in observed_health {
+                            if let Some(entry) = next.get_mut(&addr) {
+                                entry.healthy = healthy;
+                                entry.last_check = now;
+                                if healthy {
+                                    entry.failure_count = 0;
+                                    entry.last_error = None;
+                                } else {
+                                    entry.failure_count = entry.failure_count.saturating_add(1);
+                                }
+                            }
+                        }
+                        state.health.store(Arc::new(next));
+                    }
+                }
+
+                let pause = Duration::from_millis(rep_cfg.poll_interval_ms.max(25));
                 tokio::select! {
                     () = tokio::time::sleep(pause) => {}
                     _ = shutdown.recv() => return,
@@ -3265,21 +4262,108 @@ impl ProxyServer {
         replies
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Enforce both `SwitchoverGate` (`HoldScope::ShardRange`) and the durable
+    /// `HandoverManager` state machine (`Preparing` / `Holding` / `Cutover`).
+    ///
+    /// When `[switchover] max_hold_ms` expires while the state machine still marks
+    /// the slot range in flight, this keeps holding on `HandoverManager::wait_if_in_flight`
+    /// up to `ctx.deadline` (`write_timeout_secs`) and then refuses with retryable
+    /// SQLSTATE `57P03` instead of falling back to the old owner.
+    async fn hold_for_slot_handover(
+        ctx: SlotHoldCtx<'_>,
+        sharding: &Arc<ShardRuntime>,
+        session: &ClientSession,
+        state: &ServerState,
+        config: &ProxyConfig,
+    ) -> std::result::Result<bool, Vec<u8>> {
+        if !ctx.may_hold || session.in_transaction.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if tokio::time::Instant::now() >= ctx.deadline {
+            sharding
+                .metrics
+                .handover_timeouts_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(Self::create_error_response(
+                super::switchover::HOLD_TIMEOUT_SQLSTATE,
+                "shard slot range handover hold exceeded write_timeout_secs; the statement was not run",
+            ));
+        }
+
+        let gate_res = tokio::time::timeout_at(
+            ctx.deadline,
+            Self::switchover_gate_for_slot(
+                true,
+                Some(ctx.shard_id),
+                ctx.slot,
+                session,
+                state,
+                config,
+            ),
+        )
+        .await;
+        let gate_held = match gate_res {
+            Ok(Ok(held)) => held,
+            Ok(Err(resp)) => return Err(resp),
+            Err(_elapsed) => {
+                sharding
+                    .metrics
+                    .handover_timeouts_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(Self::create_error_response(
+                    super::switchover::HOLD_TIMEOUT_SQLSTATE,
+                    "shard slot range handover hold exceeded write_timeout_secs; the statement was not run",
+                ));
+            }
+        };
+
+        let Some(slot) = ctx.slot else {
+            return Ok(gate_held);
+        };
+        match sharding
+            .handover
+            .wait_if_in_flight(slot, ctx.deadline)
+            .await
+        {
+            HandoverWaitOutcome::Clear => Ok(gate_held),
+            HandoverWaitOutcome::Finalized { .. } | HandoverWaitOutcome::Aborted { .. } => Ok(true),
+            HandoverWaitOutcome::TimedOut { phase, range, .. } => {
+                sharding
+                    .metrics
+                    .handover_timeouts_total
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(Self::create_error_response(
+                    super::switchover::HOLD_TIMEOUT_SQLSTATE,
+                    &format!(
+                        "shard slot range {range} handover (phase={}) did not finalize or abort \
+                         within write_timeout_secs; the statement was not run",
+                        phase.as_str()
+                    ),
+                ))
+            }
+        }
+    }
+
     async fn exec_single_shard_simple(
         client: &mut ClientStream,
         conns: &mut ConnMap,
-        target_addr: &str,
-        raw_sql: &str,
-        set_broadcaster_guc: bool,
-        in_tx: bool,
-        can_retry_shard_err: bool,
-        shard_id: &str,
+        call: SingleShardCall<'_>,
         sharding: &Arc<ShardRuntime>,
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
         config: &ProxyConfig,
     ) -> Result<SingleShardExec> {
+        let SingleShardCall {
+            target_addr,
+            raw_sql,
+            set_broadcaster_guc,
+            in_tx,
+            routed_slot,
+            shard_id,
+            can_retry_non_transient,
+            can_retry_transient,
+            can_retry_broadcaster,
+        } = call;
         Self::ensure_conn(conns, target_addr, session, config, state).await?;
         let backend = conns.get_mut(target_addr).ok_or_else(|| {
             ProxyError::Connection(format!("missing connection for shard {target_addr}"))
@@ -3367,9 +4451,8 @@ impl ProxyServer {
             }
         }
 
-        // Observe ParameterStatus and check for HD001/HD002 shard routing errors.
-        let mut redirect_owner: Option<String> = None;
-        let mut should_retry = false;
+        // Observe ParameterStatus and handle HD001 / HD002 / HD003 shard errors.
+        let mut action: Option<SingleShardExec> = None;
         let mut has_hdb_param = false;
         let forward_hdb = config.pool.forward_hdb_params;
 
@@ -3393,41 +4476,151 @@ impl ProxyServer {
                 b'E' => {
                     Self::note_shard_routing_error(&state.metrics.policy, frame);
                     if let Some(err) = parse_shard_error_fields(&frame[5..]) {
-                        let (_ver, is_handover) = sharding.map.record_backend_error(&err);
+                        let _ = sharding
+                            .map
+                            .record_backend_error_for_node(target_addr, &err);
                         match &err {
-                            ShardBackendError::SlotRefused { slot, detail, .. } => {
+                            ShardBackendError::SlotRefused {
+                                slot,
+                                shard_map_version,
+                                reason,
+                                detail,
+                                ..
+                            } => {
                                 sharding
                                     .metrics
                                     .hd001_retries_total
                                     .fetch_add(1, Ordering::Relaxed);
+                                let effective_slot = slot.or(routed_slot);
+                                sharding.observe_hd001_signal(
+                                    &state.switchover.gate,
+                                    shard_id,
+                                    effective_slot,
+                                    *reason,
+                                    *shard_map_version,
+                                    parse_hd001_epoch(detail),
+                                );
                                 let (new_shard, owner) = parse_hd001_redirect(detail);
-                                if let (Some(ns), Some(s)) = (new_shard.as_deref(), *slot) {
-                                    let _ = sharding.map.move_slot_range(shard_id, ns, s, s);
-                                }
-                                redirect_owner = owner;
-                                sharding.invalidate_caches();
-                                if !in_tx && can_retry_shard_err && !resp.yield_for_copy {
-                                    if is_handover {
-                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                let handover_active = effective_slot.is_some_and(|s| {
+                                    sharding.handover.active_for_slot(s).is_some()
+                                });
+                                let mut moved_owner = false;
+                                if let (Some(ns), Some(s)) = (new_shard.as_deref(), effective_slot)
+                                {
+                                    if !handover_active
+                                        && ns != shard_id
+                                        && sharding.map.move_slot_range(shard_id, ns, s, s).is_ok()
+                                    {
+                                        moved_owner = true;
                                     }
-                                    should_retry = true;
+                                }
+                                sharding.invalidate_caches();
+                                if !in_tx && !resp.yield_for_copy {
+                                    if reason.is_transient_handover() {
+                                        if handover_active {
+                                            // State machine holds this slot: loop back into
+                                            // `hold_for_slot_handover` without arbitrary sleep.
+                                            action = Some(SingleShardExec::RetryWithRedirect {
+                                                explicit_target: None,
+                                                transient_handover: true,
+                                                wait_backoff: false,
+                                            });
+                                        } else if moved_owner || owner.is_some() {
+                                            if can_retry_transient || can_retry_non_transient {
+                                                action = Some(SingleShardExec::RetryWithRedirect {
+                                                    explicit_target: owner,
+                                                    transient_handover: true,
+                                                    wait_backoff: false,
+                                                });
+                                            }
+                                        } else if can_retry_transient {
+                                            action = Some(SingleShardExec::RetryWithRedirect {
+                                                explicit_target: None,
+                                                transient_handover: true,
+                                                wait_backoff: true,
+                                            });
+                                        }
+                                    } else if *reason == Hd001Reason::Retained {
+                                        // Retained old owner: only retry if handover holds the
+                                        // slot or ownership actually shifted to a different target.
+                                        if handover_active {
+                                            action = Some(SingleShardExec::RetryWithRedirect {
+                                                explicit_target: None,
+                                                transient_handover: true,
+                                                wait_backoff: false,
+                                            });
+                                        } else if can_retry_non_transient
+                                            && (moved_owner
+                                                || owner
+                                                    .as_deref()
+                                                    .is_some_and(|a| a != target_addr))
+                                        {
+                                            action = Some(SingleShardExec::RetryWithRedirect {
+                                                explicit_target: owner,
+                                                transient_handover: false,
+                                                wait_backoff: false,
+                                            });
+                                        }
+                                    } else if can_retry_non_transient {
+                                        // NotOwned / MapUnset / MapUnconfirmed: refresh map & retry once.
+                                        action = Some(SingleShardExec::RetryWithRedirect {
+                                            explicit_target: owner,
+                                            transient_handover: false,
+                                            wait_backoff: false,
+                                        });
+                                    }
                                 }
                             }
-                            ShardBackendError::PinMismatch { .. } => {
+                            ShardBackendError::PinMismatch {
+                                shard_map_version,
+                                authority_epoch,
+                                ..
+                            } => {
                                 sharding
                                     .metrics
                                     .hd002_retries_total
                                     .fetch_add(1, Ordering::Relaxed);
+                                sharding.observe_hd002_signal(
+                                    shard_id,
+                                    *shard_map_version,
+                                    *authority_epoch,
+                                );
                                 sharding.invalidate_caches();
-                                if !in_tx && can_retry_shard_err && !resp.yield_for_copy {
-                                    should_retry = true;
+                                if !in_tx && can_retry_non_transient && !resp.yield_for_copy {
+                                    action = Some(SingleShardExec::RetryWithRedirect {
+                                        explicit_target: None,
+                                        transient_handover: false,
+                                        wait_backoff: false,
+                                    });
                                 }
                             }
-                            ShardBackendError::ReferenceBroadcastRequired { .. } => {
+                            ShardBackendError::ReferenceBroadcastRequired { detail, .. } => {
                                 sharding
                                     .metrics
                                     .hd003_broadcast_retries_total
                                     .fetch_add(1, Ordering::Relaxed);
+                                if !in_tx
+                                    && !resp.yield_for_copy
+                                    && !set_broadcaster_guc
+                                    && can_retry_broadcaster
+                                {
+                                    if sharding.config.reference_broadcast_guc {
+                                        action = Some(SingleShardExec::RetryAsBroadcaster);
+                                    } else {
+                                        let suffix = if detail.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" ({detail})")
+                                        };
+                                        action = Some(SingleShardExec::Refuse {
+                                            code: "HD003",
+                                            message: format!(
+                                                "reference table write requires broadcaster mode \
+                                                 ([sharding] reference_broadcast_guc = true is disabled){suffix}"
+                                            ),
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -3437,8 +4630,8 @@ impl ProxyServer {
             pos += total;
         }
 
-        if should_retry {
-            return Ok(SingleShardExec::RetryWithRedirect(redirect_owner));
+        if let Some(next_action) = action {
+            return Ok(next_action);
         }
 
         if resp.yield_for_copy {
@@ -3457,6 +4650,7 @@ impl ProxyServer {
             .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
         Ok(SingleShardExec::Done {
             bytes_sent: to_client.len() as u64,
+            had_error: resp.had_error,
         })
     }
 
@@ -3546,13 +4740,14 @@ impl ProxyServer {
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
         config: &ProxyConfig,
-        _sharding: &Arc<ShardRuntime>,
+        sharding: &Arc<ShardRuntime>,
     ) -> (String, bool) {
         if is_write || in_tx || !config.load_balancer.read_write_split || shard.replicas.is_empty()
         {
             return (shard.primary.clone(), false);
         }
 
+        let verified_standbys = sharding.replication.eligible_standbys(&shard.id);
         let health_snap = state.health.load();
         #[cfg(feature = "lag-routing")]
         let (min_lsn, explicit_lsn) = Self::effective_session_min_lsn(session, config);
@@ -3581,6 +4776,16 @@ impl ProxyServer {
         let sync_only = config.load_balancer.standby_reads == crate::config::StandbyReads::Sync;
         let mut eligible: Vec<(&str, u32, f64)> = Vec::with_capacity(shard.replicas.len());
         for rep in &shard.replicas {
+            // Never route a standby read to this shard's active primary or to a
+            // node that does not belong to this shard's replication group.
+            if rep == &shard.primary || !sharding.replication.is_member_of_shard(&shard.id, rep) {
+                continue;
+            }
+            if let Some(ref allowed) = verified_standbys {
+                if !allowed.iter().any(|a| a == rep) {
+                    continue;
+                }
+            }
             if state.node_overrides.is_overridden(rep) {
                 continue;
             }
@@ -3686,34 +4891,53 @@ impl ProxyServer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn exec_pooled_scatter(
-        conns: &mut ConnMap,
-        current_node: Option<&str>,
-        shard_indices: &[usize],
-        scatter_plan: &ScatterPlan,
-        snap: &crate::sharding::map::ShardMapSnapshot,
-        in_tx: bool,
-        sharding: &Arc<ShardRuntime>,
-        session: &Arc<ClientSession>,
-        state: &Arc<ServerState>,
-        config: &ProxyConfig,
-    ) -> (
-        std::result::Result<MergedQueryResult, (&'static str, String)>,
-        usize,
-    ) {
+    /// Stream-merge a cross-shard `SELECT` directly to `client` with bounded memory,
+    /// preserving exact SQLSTATEs, `partial_results` semantics, replica read offload,
+    /// and (when compiled with `observability`) parent `pg.scatter` + per-shard child spans.
+    async fn exec_streaming_scatter<W>(
+        args: StreamingScatterArgs<'_, W>,
+    ) -> Result<StreamingScatterOutcome>
+    where
+        W: tokio::io::AsyncWrite + Unpin + Send,
+    {
+        let StreamingScatterArgs {
+            client,
+            conns,
+            current_node,
+            shard_indices,
+            scatter_plan,
+            snap,
+            in_tx,
+            result_formats,
+            emit_row_description,
+            ext_frames,
+            parsed_oids,
+            mut rfq_status,
+            sharding,
+            session,
+            state,
+            config,
+        } = args;
+
+        #[cfg(feature = "observability")]
+        let mut scatter_span = crate::observability::pg_client_span(
+            "pg.scatter",
+            &scatter_plan.original_sql,
+            current_node.unwrap_or(""),
+            None,
+        );
+
         let scatter_timeout = Duration::from_millis(sharding.config.max_scatter_wait_ms.max(50));
         let max_b = state.limits.max_backend_frame_bytes;
         let max_mem = sharding.config.max_merge_memory_bytes;
         let forward_hdb = config.pool.forward_hdb_params;
+        let partial_policy = sharding.config.partial_results;
         let query_frame = crate::protocol::QueryMessage {
             query: scatter_plan.shard_sql.clone(),
         }
         .encode()
         .encode();
         let query_bytes: &[u8] = query_frame.as_ref();
-        // A `WITH` query that writes runs here for its rows; for the shards it
-        // is a write on all of them, like the statements of a broadcast.
         let writes = writes_in_with(&scatter_plan.shard_sql);
 
         #[derive(Clone)]
@@ -3724,11 +4948,13 @@ impl ProxyServer {
             offloaded: bool,
         }
 
-        let mut outcomes: Vec<(String, std::result::Result<QueryResult, String>)> =
-            Vec::with_capacity(shard_indices.len());
+        let mut startup_failures: Vec<ShardStreamError> = Vec::new();
         let mut parallel_targets: Vec<ScatterTarget> = Vec::with_capacity(shard_indices.len());
         let mut overflow_targets: Vec<ScatterTarget> = Vec::new();
         let mut seen_exec_addrs = std::collections::HashSet::with_capacity(shard_indices.len());
+        #[cfg(feature = "observability")]
+        let mut leg_spans: HashMap<String, crate::observability::layer::ClientSpan> =
+            HashMap::with_capacity(shard_indices.len());
 
         for &idx in shard_indices {
             let Some(s) = snap.shards.get(idx) else {
@@ -3737,9 +4963,13 @@ impl ProxyServer {
             let (mut exec_addr, mut offloaded) =
                 Self::select_shard_read_target(s, writes, in_tx, session, state, config, sharding)
                     .await;
-            // Before a connection is opened: none may replace a lost one.
+            #[cfg(feature = "observability")]
+            let mut leg_span = scatter_span
+                .as_ref()
+                .map(|parent| parent.child_shard(&s.id, &exec_addr));
+
             if in_tx {
-                if let Err((_, message)) = Self::join_sharded_tx(
+                if let Err((code, message)) = Self::join_sharded_tx(
                     &exec_addr,
                     ShardUse::of(writes),
                     current_node,
@@ -3752,7 +4982,15 @@ impl ProxyServer {
                 )
                 .await
                 {
-                    outcomes.push((s.id.clone(), Err(message)));
+                    #[cfg(feature = "observability")]
+                    if let Some(span) = leg_span.as_mut() {
+                        span.fail("shard error");
+                    }
+                    startup_failures.push(ShardStreamError {
+                        shard_id: s.id.clone(),
+                        sqlstate: code.to_string(),
+                        message,
+                    });
                     continue;
                 }
             }
@@ -3762,16 +5000,40 @@ impl ProxyServer {
                 if offloaded && exec_addr != s.primary {
                     offloaded = false;
                     exec_addr = s.primary.clone();
+                    #[cfg(feature = "observability")]
+                    if let Some(span) = leg_span.as_mut() {
+                        span.set_node(&exec_addr);
+                    }
                     if let Err(e2) =
                         Self::ensure_conn(conns, &exec_addr, session, config, state).await
                     {
-                        outcomes.push((s.id.clone(), Err(e2.to_string())));
+                        #[cfg(feature = "observability")]
+                        if let Some(span) = leg_span.as_mut() {
+                            span.fail("shard error");
+                        }
+                        startup_failures.push(ShardStreamError {
+                            shard_id: s.id.clone(),
+                            sqlstate: "08006".to_string(),
+                            message: e2.to_string(),
+                        });
                         continue;
                     }
                 } else {
-                    outcomes.push((s.id.clone(), Err(e.to_string())));
+                    #[cfg(feature = "observability")]
+                    if let Some(span) = leg_span.as_mut() {
+                        span.fail("shard error");
+                    }
+                    startup_failures.push(ShardStreamError {
+                        shard_id: s.id.clone(),
+                        sqlstate: "08006".to_string(),
+                        message: e.to_string(),
+                    });
                     continue;
                 }
+            }
+            #[cfg(feature = "observability")]
+            if let Some(span) = leg_span {
+                leg_spans.insert(s.id.clone(), span);
             }
             let item = ScatterTarget {
                 shard_id: s.id.clone(),
@@ -3786,8 +5048,10 @@ impl ProxyServer {
             }
         }
 
-        let mut raw_results: Vec<(ScatterTarget, Result<SimpleResponseBuf>)> =
-            Vec::with_capacity(parallel_targets.len() + overflow_targets.len());
+        // Phase 1: send query and read RowDescription + first DataRow concurrently across all shards.
+        let mut primed_wire: Vec<(ScatterTarget, PrimedWireState)> =
+            Vec::with_capacity(parallel_targets.len());
+        let mut failed_wire: Vec<(ScatterTarget, ShardStreamError, Vec<u8>, bool)> = Vec::new();
         if !parallel_targets.is_empty() {
             let mut refs: Vec<(ScatterTarget, &mut BackendConn)> =
                 Vec::with_capacity(parallel_targets.len());
@@ -3807,26 +5071,158 @@ impl ProxyServer {
                 .into_iter()
                 .map(|(target, bc)| async move {
                     bc.ran_sharded();
-                    let io_res = match bc.stream.write_all(query_bytes).await {
-                        Ok(()) => {
-                            Self::read_complete_simple_response(
-                                &mut bc.stream,
-                                &mut bc.response_buf,
-                                max_b,
-                                Some(scatter_timeout),
-                            )
-                            .await
+                    if let Err(e) = bc.stream.write_all(query_bytes).await {
+                        return (
+                            target,
+                            Err((
+                                ShardStreamError {
+                                    shard_id: String::new(),
+                                    sqlstate: "08006".to_string(),
+                                    message: format!("scatter shard write error: {e}"),
+                                },
+                                Vec::new(),
+                                false,
+                            )),
+                        );
+                    }
+                    let mut stream = PgWireShardStream::new(
+                        target.shard_id.clone(),
+                        &mut bc.stream,
+                        &mut bc.response_buf,
+                        max_b,
+                        scatter_timeout,
+                    );
+                    match stream.read_header_and_first_row().await {
+                        Ok(()) => (target, Ok(stream.into_primed())),
+                        Err(err) => {
+                            let obs = stream.observed_control_frames().to_vec();
+                            let rfq_ok = stream.reached_rfq();
+                            (target, Err((err, obs, rfq_ok)))
                         }
-                        Err(e) => Err(ProxyError::Network(format!(
-                            "scatter shard write error: {e}"
-                        ))),
-                    };
-                    (target, io_res)
+                    }
                 })
                 .collect();
-            raw_results.extend(join_all_futures(futs).await);
+
+            for (target, res) in join_all_futures(futs).await {
+                match res {
+                    Ok(primed) => {
+                        if !primed.observed_control_frames.is_empty() {
+                            Self::observe_shard_wire_frames(
+                                &primed.observed_control_frames,
+                                &target.exec_addr,
+                                state,
+                                sharding,
+                                forward_hdb,
+                            );
+                        }
+                        primed_wire.push((target, primed));
+                    }
+                    Err((mut err, obs, rfq_ok)) => {
+                        if err.shard_id.is_empty() {
+                            err.shard_id = target.shard_id.clone();
+                        }
+                        if !obs.is_empty() {
+                            Self::observe_shard_wire_frames(
+                                &obs,
+                                &target.exec_addr,
+                                state,
+                                sharding,
+                                forward_hdb,
+                            );
+                        }
+                        failed_wire.push((target, err, obs, rfq_ok));
+                    }
+                }
+            }
         }
 
+        // Remove unsynchronized connections from Phase 1 failures and apply replica -> primary fallback.
+        let mut buffered_sources: Vec<(ScatterTarget, VecRowSource)> = Vec::new();
+        for (target, err, _, rfq_ok) in failed_wire {
+            if !rfq_ok {
+                conns.remove(&target.exec_addr);
+            }
+            if target.offloaded && target.exec_addr != target.primary_addr {
+                #[cfg(feature = "observability")]
+                if let Some(span) = leg_spans.get_mut(&target.shard_id) {
+                    span.set_node(&target.primary_addr);
+                }
+                let fb = Self::send_single_pooled_scatter(
+                    conns,
+                    &target.primary_addr,
+                    current_node,
+                    in_tx,
+                    writes,
+                    query_bytes,
+                    scatter_timeout,
+                    sharding,
+                    session,
+                    state,
+                    config,
+                )
+                .await;
+                match fb {
+                    Ok(resp) => {
+                        Self::observe_shard_wire_frames(
+                            &resp.raw,
+                            &target.primary_addr,
+                            state,
+                            sharding,
+                            forward_hdb,
+                        );
+                        match decode_wire_simple_query_result(&resp.raw, max_mem) {
+                            Ok(qr) => {
+                                let fb_target = ScatterTarget {
+                                    shard_id: target.shard_id.clone(),
+                                    primary_addr: target.primary_addr.clone(),
+                                    exec_addr: target.primary_addr,
+                                    offloaded: false,
+                                };
+                                buffered_sources.push((
+                                    fb_target,
+                                    VecRowSource::new(target.shard_id, qr.columns, qr.rows),
+                                ));
+                            }
+                            Err(msg) => {
+                                #[cfg(feature = "observability")]
+                                if let Some(span) = leg_spans.get_mut(&target.shard_id) {
+                                    span.fail("shard error");
+                                }
+                                let sqlstate = if msg.starts_with("53200:") {
+                                    "53200"
+                                } else {
+                                    "08006"
+                                };
+                                startup_failures.push(ShardStreamError {
+                                    shard_id: target.shard_id,
+                                    sqlstate: sqlstate.to_string(),
+                                    message: msg,
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        #[cfg(feature = "observability")]
+                        if let Some(span) = leg_spans.get_mut(&target.shard_id) {
+                            span.fail("shard error");
+                        }
+                        startup_failures.push(ShardStreamError {
+                            shard_id: target.shard_id,
+                            sqlstate: "08006".to_string(),
+                            message: e.to_string(),
+                        });
+                    }
+                }
+            } else {
+                #[cfg(feature = "observability")]
+                if let Some(span) = leg_spans.get_mut(&target.shard_id) {
+                    span.fail("shard error");
+                }
+                startup_failures.push(err);
+            }
+        }
+
+        // Handle rare duplicate-address overflow targets sequentially via bounded buffer.
         for target in overflow_targets {
             let io_res = Self::send_single_pooled_scatter(
                 conns,
@@ -3842,78 +5238,348 @@ impl ProxyServer {
                 config,
             )
             .await;
-            raw_results.push((target, io_res));
-        }
-
-        // First of all: such a connection still owes the rest of its answer.
-        for (target, _) in raw_results.iter().filter(|(_, res)| res.is_err()) {
-            conns.remove(&target.exec_addr);
-        }
-        let mut offloaded_count = 0usize;
-        for (target, io_res) in raw_results {
-            let shard_id = target.shard_id;
-            let primary_addr = target.primary_addr;
-            let exec_addr = target.exec_addr;
-            let offloaded = target.offloaded;
-            let (final_addr, final_offloaded, final_res) = match io_res {
-                Ok(resp) => (exec_addr, offloaded, Ok(resp)),
-                Err(err) => {
-                    if offloaded && exec_addr != primary_addr {
-                        let fb = Self::send_single_pooled_scatter(
-                            conns,
-                            &primary_addr,
-                            current_node,
-                            in_tx,
-                            writes,
-                            query_bytes,
-                            scatter_timeout,
-                            sharding,
-                            session,
-                            state,
-                            config,
-                        )
-                        .await;
-                        (primary_addr, false, fb)
-                    } else {
-                        (exec_addr, offloaded, Err(err))
-                    }
-                }
-            };
-            match final_res {
+            match io_res {
                 Ok(resp) => {
                     Self::observe_shard_wire_frames(
                         &resp.raw,
-                        &final_addr,
+                        &target.exec_addr,
                         state,
                         sharding,
                         forward_hdb,
                     );
-                    let decoded = decode_wire_simple_query_result(&resp.raw, max_mem);
-                    if let Err(ref msg) = decoded {
-                        if msg.starts_with("53200:") {
-                            return (Err(("53200", msg.clone())), offloaded_count);
+                    match decode_wire_simple_query_result(&resp.raw, max_mem) {
+                        Ok(qr) => {
+                            buffered_sources.push((
+                                target.clone(),
+                                VecRowSource::new(target.shard_id, qr.columns, qr.rows),
+                            ));
+                        }
+                        Err(msg) => {
+                            #[cfg(feature = "observability")]
+                            if let Some(span) = leg_spans.get_mut(&target.shard_id) {
+                                span.fail("shard error");
+                            }
+                            let sqlstate = if msg.starts_with("53200:") {
+                                "53200"
+                            } else {
+                                "08006"
+                            };
+                            startup_failures.push(ShardStreamError {
+                                shard_id: target.shard_id,
+                                sqlstate: sqlstate.to_string(),
+                                message: msg,
+                            });
                         }
                     }
-                    if final_offloaded && decoded.is_ok() {
-                        offloaded_count += 1;
-                    }
-                    outcomes.push((shard_id, decoded));
                 }
                 Err(e) => {
-                    outcomes.push((shard_id, Err(e.to_string())));
+                    #[cfg(feature = "observability")]
+                    if let Some(span) = leg_spans.get_mut(&target.shard_id) {
+                        span.fail("shard error");
+                    }
+                    startup_failures.push(ShardStreamError {
+                        shard_id: target.shard_id,
+                        sqlstate: "08006".to_string(),
+                        message: e.to_string(),
+                    });
                 }
             }
         }
 
-        (
-            merge_shard_results(
+        // If Phase 1 already failed under PartialResultPolicy::Fail, drain/drop active wire streams
+        // and send a clean ErrorResponse + ReadyForQuery before any rows hit the client.
+        if !startup_failures.is_empty()
+            && partial_policy == crate::config::PartialResultPolicy::Fail
+        {
+            let unmerged: Vec<(String, PrimedWireState)> = primed_wire
+                .into_iter()
+                .map(|(t, p)| (t.exec_addr, p))
+                .collect();
+            Self::cleanup_unmerged_primed_streams(unmerged, conns, in_tx, max_b, scatter_timeout)
+                .await;
+            #[cfg(feature = "observability")]
+            {
+                for (_, mut span) in leg_spans {
+                    span.ok();
+                }
+                if let Some(span) = scatter_span.as_mut() {
+                    span.fail("scatter error");
+                }
+            }
+            let first = startup_failures
+                .iter()
+                .find(|f| f.sqlstate != "08006")
+                .unwrap_or(&startup_failures[0]);
+            let code = first.sqlstate.clone();
+            let msg = if startup_failures.len() == 1 {
+                format!(
+                    "scatter-gather shard failure ({}): {}",
+                    first.shard_id, first.message
+                )
+            } else {
+                let details = startup_failures
+                    .iter()
+                    .map(|f| format!("{}: {}", f.shard_id, f.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!("scatter-gather shard failure: {details}")
+            };
+            if in_tx {
+                rfq_status = b'E';
+                Self::note_ready_for_query(session, rfq_status, true);
+            }
+            let mut wire = Self::create_error_response(&code, &msg);
+            wire.extend_from_slice(&Self::create_ready_for_query(rfq_status));
+            client
+                .write_all(&wire)
+                .await
+                .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+            return Ok(StreamingScatterOutcome {
+                #[cfg(any(feature = "query-analytics", all(test, feature = "observability")))]
+                rows_emitted: 0,
+                bytes_written: wire.len() as u64,
+                offloaded_count: 0,
+                #[cfg(any(feature = "query-analytics", all(test, feature = "observability")))]
+                error_sqlstate: Some(code),
+            });
+        }
+
+        let offloaded_count = primed_wire.iter().filter(|(t, _)| t.offloaded).count()
+            + buffered_sources.iter().filter(|(t, _)| t.offloaded).count();
+
+        // Build Extended-protocol prefix (up to Execute) and trailing frames (after Execute)
+        // using the first shard's columns transformed by the scatter plan.
+        let (ext_prefix, ext_trailing) = if !ext_frames.is_empty() {
+            let raw_cols = primed_wire
+                .first()
+                .map(|(_, p)| p.columns.as_slice())
+                .or_else(|| buffered_sources.first().map(|(_, s)| s.columns()))
+                .unwrap_or(&[]);
+            let out_cols = compute_scatter_output_columns(scatter_plan, raw_cols);
+            build_extended_scatter_envelopes(ext_frames, parsed_oids, &out_cols, result_formats)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        // Pre-validate Extended-protocol binary result formats before streaming rows so
+        // `ParseComplete`/`BindComplete`/`RowDescription` are sent cleanly ahead of `0A000`.
+        if !ext_frames.is_empty() {
+            let raw_cols = primed_wire
+                .first()
+                .map(|(_, p)| p.columns.as_slice())
+                .or_else(|| buffered_sources.first().map(|(_, s)| s.columns()))
+                .unwrap_or(&[]);
+            let out_cols = compute_scatter_output_columns(scatter_plan, raw_cols);
+            if let Err(refusal_msg) = validate_result_formats(&out_cols, result_formats) {
+                let unmerged: Vec<(String, PrimedWireState)> = primed_wire
+                    .into_iter()
+                    .map(|(t, p)| (t.exec_addr, p))
+                    .collect();
+                Self::cleanup_unmerged_primed_streams(
+                    unmerged,
+                    conns,
+                    in_tx,
+                    max_b,
+                    scatter_timeout,
+                )
+                .await;
+                #[cfg(feature = "observability")]
+                {
+                    for (_, mut span) in leg_spans {
+                        span.ok();
+                    }
+                    if let Some(span) = scatter_span.as_mut() {
+                        span.fail("scatter error");
+                    }
+                }
+                let mut wire = ext_prefix;
+                wire.extend_from_slice(&Self::create_error_response("0A000", &refusal_msg));
+                if in_tx {
+                    rfq_status = b'E';
+                    Self::note_ready_for_query(session, rfq_status, true);
+                }
+                wire.extend_from_slice(&Self::create_ready_for_query(rfq_status));
+                client
+                    .write_all(&wire)
+                    .await
+                    .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+                return Ok(StreamingScatterOutcome {
+                    #[cfg(any(feature = "query-analytics", all(test, feature = "observability")))]
+                    rows_emitted: 0,
+                    bytes_written: wire.len() as u64,
+                    offloaded_count,
+                    #[cfg(any(feature = "query-analytics", all(test, feature = "observability")))]
+                    error_sqlstate: Some("0A000".to_string()),
+                });
+            }
+        }
+
+        // Phase 2: Re-attach primed wire streams to `&mut BackendConn` and stream-merge directly to client!
+        let mut drop_addrs: Vec<String> = Vec::new();
+        let mut observed_after: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut sink = PgWireRowSink::new(client, result_formats, emit_row_description);
+        if !ext_prefix.is_empty() {
+            sink.push_raw_prefix(&ext_prefix);
+        }
+
+        let merge_result: std::result::Result<
+            StreamMergeStats,
+            crate::sharding::stream_merge::StreamMergeError,
+        > = {
+            let mut by_addr: HashMap<String, &mut BackendConn> = conns
+                .iter_mut()
+                .filter(|(a, _)| primed_wire.iter().any(|(t, _)| t.exec_addr == **a))
+                .map(|(a, bc)| (a.clone(), bc))
+                .collect();
+
+            let mut leg_streams: Vec<ScatterLegStream<'_>> =
+                Vec::with_capacity(primed_wire.len() + buffered_sources.len());
+            let mut leg_addrs: Vec<Option<String>> =
+                Vec::with_capacity(primed_wire.len() + buffered_sources.len());
+
+            for (target, primed) in primed_wire {
+                if let Some(bc) = by_addr.remove(&target.exec_addr) {
+                    let ws = PgWireShardStream::from_primed(
+                        primed,
+                        &mut bc.stream,
+                        &mut bc.response_buf,
+                        max_b,
+                        scatter_timeout,
+                    );
+                    leg_streams.push(ScatterLegStream::Wire(ws));
+                    leg_addrs.push(Some(target.exec_addr));
+                }
+            }
+            for (_, vsrc) in buffered_sources {
+                leg_streams.push(ScatterLegStream::Buffered(vsrc));
+                leg_addrs.push(None);
+            }
+
+            let res = stream_merge_shards(
                 scatter_plan,
-                outcomes,
-                sharding.config.partial_results,
+                &mut leg_streams,
+                startup_failures,
+                partial_policy,
                 max_mem,
-            ),
-            offloaded_count,
-        )
+                &mut sink,
+            )
+            .await;
+
+            // Phase 3: Clean up each shard stream so connections stay synchronized or are closed cleanly.
+            for (stream, addr_opt) in leg_streams.iter_mut().zip(leg_addrs) {
+                if let ScatterLegStream::Wire(ws) = stream {
+                    let addr = addr_opt.unwrap_or_default();
+                    if !ws.reached_rfq() {
+                        if in_tx {
+                            if ws.drain_to_rfq().await.is_err() {
+                                drop_addrs.push(addr.clone());
+                            }
+                        } else {
+                            drop_addrs.push(addr.clone());
+                        }
+                    }
+                    let obs = ws.observed_control_frames();
+                    if !obs.is_empty() {
+                        observed_after.push((addr, obs.to_vec()));
+                    }
+                }
+            }
+            res
+        };
+
+        for (addr, obs) in observed_after {
+            Self::observe_shard_wire_frames(&obs, &addr, state, sharding, forward_hdb);
+        }
+        for addr in drop_addrs {
+            conns.remove(&addr);
+        }
+
+        match merge_result {
+            Ok(_stats) => {
+                #[cfg(feature = "observability")]
+                {
+                    for (_, mut span) in leg_spans {
+                        span.ok();
+                    }
+                    if let Some(span) = scatter_span.as_mut() {
+                        span.ok();
+                    }
+                }
+                let bytes_written = sink
+                    .finish_ok(&ext_trailing, true, rfq_status)
+                    .await
+                    .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+                Ok(StreamingScatterOutcome {
+                    #[cfg(any(feature = "query-analytics", all(test, feature = "observability")))]
+                    rows_emitted: _stats.rows_emitted,
+                    bytes_written,
+                    offloaded_count,
+                    #[cfg(any(feature = "query-analytics", all(test, feature = "observability")))]
+                    error_sqlstate: None,
+                })
+            }
+            Err(err) => {
+                #[cfg(feature = "observability")]
+                {
+                    for (_, mut span) in leg_spans {
+                        span.fail("shard error");
+                    }
+                    if let Some(span) = scatter_span.as_mut() {
+                        span.fail("scatter error");
+                    }
+                }
+                if in_tx {
+                    rfq_status = b'E';
+                    Self::note_ready_for_query(session, rfq_status, true);
+                }
+                let bytes_written = sink
+                    .finish_error(&err.sqlstate, &err.message, true, rfq_status)
+                    .await
+                    .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+                Ok(StreamingScatterOutcome {
+                    #[cfg(any(feature = "query-analytics", all(test, feature = "observability")))]
+                    rows_emitted: sink.rows_written(),
+                    bytes_written,
+                    offloaded_count,
+                    #[cfg(any(feature = "query-analytics", all(test, feature = "observability")))]
+                    error_sqlstate: Some(err.sqlstate),
+                })
+            }
+        }
+    }
+
+    async fn cleanup_unmerged_primed_streams(
+        primed_wire: Vec<(String, PrimedWireState)>,
+        conns: &mut ConnMap,
+        in_tx: bool,
+        max_b: usize,
+        scatter_timeout: Duration,
+    ) {
+        let mut drop_addrs = Vec::new();
+        for (addr, primed) in primed_wire {
+            if primed.reached_rfq {
+                continue;
+            }
+            if in_tx {
+                if let Some(bc) = conns.get_mut(&addr) {
+                    let mut ws = PgWireShardStream::from_primed(
+                        primed,
+                        &mut bc.stream,
+                        &mut bc.response_buf,
+                        max_b,
+                        scatter_timeout,
+                    );
+                    if ws.drain_to_rfq().await.is_err() {
+                        drop_addrs.push(addr);
+                    }
+                }
+            } else {
+                drop_addrs.push(addr);
+            }
+        }
+        for addr in drop_addrs {
+            conns.remove(&addr);
+        }
     }
 
     fn collect_shard_primary_addrs(
@@ -4624,20 +6290,58 @@ impl ProxyServer {
                 b'E' => {
                     Self::note_shard_routing_error(&state.metrics.policy, frame);
                     if let Some(err) = parse_shard_error_fields(&frame[5..]) {
-                        let _ = sharding.map.record_backend_error(&err);
+                        let _ = sharding
+                            .map
+                            .record_backend_error_for_node(target_addr, &err);
+                        let snap = sharding.map.snapshot();
+                        let shard_id = snap
+                            .addr_to_shard
+                            .get(target_addr)
+                            .and_then(|&idx| snap.shards.get(idx).map(|s| s.id.clone()));
                         match &err {
-                            ShardBackendError::SlotRefused { .. } => {
+                            ShardBackendError::SlotRefused {
+                                slot,
+                                shard_map_version,
+                                reason,
+                                detail,
+                                ..
+                            } => {
                                 sharding
                                     .metrics
                                     .hd001_retries_total
                                     .fetch_add(1, Ordering::Relaxed);
+                                if let Some(sid) = shard_id.as_deref() {
+                                    sharding.observe_hd001_signal(
+                                        &state.switchover.gate,
+                                        sid,
+                                        *slot,
+                                        *reason,
+                                        *shard_map_version,
+                                        parse_hd001_epoch(detail),
+                                    );
+                                } else if let Some(v) = shard_map_version {
+                                    sharding.handover.fence_map_version(*v);
+                                }
                                 sharding.invalidate_caches();
                             }
-                            ShardBackendError::PinMismatch { .. } => {
+                            ShardBackendError::PinMismatch {
+                                shard_map_version,
+                                authority_epoch,
+                                ..
+                            } => {
                                 sharding
                                     .metrics
                                     .hd002_retries_total
                                     .fetch_add(1, Ordering::Relaxed);
+                                if let Some(sid) = shard_id.as_deref() {
+                                    sharding.observe_hd002_signal(
+                                        sid,
+                                        *shard_map_version,
+                                        *authority_epoch,
+                                    );
+                                } else if let Some(v) = shard_map_version {
+                                    sharding.handover.fence_map_version(*v);
+                                }
                                 sharding.invalidate_caches();
                             }
                             ShardBackendError::ReferenceBroadcastRequired { .. } => {
@@ -5463,9 +7167,40 @@ enum BatchProof {
     },
 }
 
+struct SlotHoldCtx<'a> {
+    may_hold: bool,
+    shard_id: &'a str,
+    slot: Option<u16>,
+    deadline: tokio::time::Instant,
+}
+
+struct SingleShardCall<'a> {
+    target_addr: &'a str,
+    raw_sql: &'a str,
+    set_broadcaster_guc: bool,
+    in_tx: bool,
+    routed_slot: Option<u16>,
+    shard_id: &'a str,
+    can_retry_non_transient: bool,
+    can_retry_transient: bool,
+    can_retry_broadcaster: bool,
+}
+
 enum SingleShardExec {
-    Done { bytes_sent: u64 },
-    RetryWithRedirect(Option<String>),
+    Done {
+        bytes_sent: u64,
+        had_error: bool,
+    },
+    RetryWithRedirect {
+        explicit_target: Option<String>,
+        transient_handover: bool,
+        wait_backoff: bool,
+    },
+    RetryAsBroadcaster,
+    Refuse {
+        code: &'static str,
+        message: String,
+    },
 }
 
 /// What a session's open transaction has done on one shard.
@@ -5609,6 +7344,224 @@ struct SimpleResponseBuf {
     had_error: bool,
     yield_for_copy: bool,
     ready_status: u8,
+}
+
+struct StreamingScatterArgs<'a, W> {
+    client: &'a mut W,
+    conns: &'a mut ConnMap,
+    current_node: Option<&'a str>,
+    shard_indices: &'a [usize],
+    scatter_plan: &'a ScatterPlan,
+    snap: &'a crate::sharding::map::ShardMapSnapshot,
+    in_tx: bool,
+    result_formats: &'a [i16],
+    emit_row_description: bool,
+    ext_frames: &'a [(u8, &'a [u8])],
+    parsed_oids: &'a [u32],
+    rfq_status: u8,
+    sharding: &'a Arc<ShardRuntime>,
+    session: &'a Arc<ClientSession>,
+    state: &'a Arc<ServerState>,
+    config: &'a ProxyConfig,
+}
+
+struct StreamingScatterOutcome {
+    #[cfg(any(feature = "query-analytics", all(test, feature = "observability")))]
+    rows_emitted: u64,
+    bytes_written: u64,
+    offloaded_count: usize,
+    #[cfg(any(feature = "query-analytics", all(test, feature = "observability")))]
+    error_sqlstate: Option<String>,
+}
+
+enum ScatterLegStream<'a> {
+    Wire(PgWireShardStream<'a, crate::backend::Stream>),
+    Buffered(VecRowSource),
+}
+
+impl ShardRowSource for ScatterLegStream<'_> {
+    fn shard_id(&self) -> &str {
+        match self {
+            Self::Wire(ws) => ws.shard_id(),
+            Self::Buffered(vs) => vs.shard_id(),
+        }
+    }
+
+    fn columns(&self) -> &[crate::backend::ColumnMeta] {
+        match self {
+            Self::Wire(ws) => ws.columns(),
+            Self::Buffered(vs) => vs.columns(),
+        }
+    }
+
+    async fn next_row(
+        &mut self,
+    ) -> std::result::Result<Option<Vec<crate::backend::TextValue>>, ShardStreamError> {
+        match self {
+            Self::Wire(ws) => ws.next_row().await,
+            Self::Buffered(vs) => vs.next_row().await,
+        }
+    }
+}
+
+fn compute_scatter_output_columns(
+    plan: &ScatterPlan,
+    shard_cols: &[crate::backend::ColumnMeta],
+) -> Vec<crate::backend::ColumnMeta> {
+    let hidden: std::collections::HashSet<usize> = plan.hidden_shard_cols.iter().copied().collect();
+    let has_grouping = !plan.aggregates.is_empty() || !plan.group_by_keys.is_empty();
+    if !has_grouping {
+        return shard_cols
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !hidden.contains(i))
+            .map(|(_, c)| c.clone())
+            .collect();
+    }
+    let mut is_avg_cnt_skip = std::collections::HashSet::new();
+    let agg_by_sum_idx: HashMap<usize, &crate::sharding::merge::ProjectedAgg> = plan
+        .aggregates
+        .iter()
+        .map(|a| (a.shard_sum_idx, a))
+        .collect();
+    for a in &plan.aggregates {
+        if let Some(cidx) = a.shard_cnt_idx {
+            is_avg_cnt_skip.insert(cidx);
+        }
+    }
+    let mut out = Vec::with_capacity(shard_cols.len());
+    for (idx, meta) in shard_cols.iter().enumerate() {
+        if is_avg_cnt_skip.contains(&idx) || hidden.contains(&idx) {
+            continue;
+        }
+        if let Some(&agg) = agg_by_sum_idx.get(&idx) {
+            let oid = if agg.op == crate::sharding::merge::AggOp::Avg {
+                if matches!(meta.type_oid, 700 | 701) {
+                    701
+                } else {
+                    1700
+                }
+            } else {
+                meta.type_oid
+            };
+            out.push(crate::backend::ColumnMeta {
+                name: agg.output_name.clone(),
+                type_oid: oid,
+            });
+        } else {
+            out.push(meta.clone());
+        }
+    }
+    out
+}
+
+fn build_extended_scatter_envelopes(
+    frames: &[(u8, &[u8])],
+    parsed_oids: &[u32],
+    out_cols: &[crate::backend::ColumnMeta],
+    result_formats: &[i16],
+) -> (Vec<u8>, Vec<u8>) {
+    let mut prefix = Vec::with_capacity(128);
+    let mut trailing = Vec::new();
+    let mut seen_execute = false;
+
+    for &(tag, body) in frames {
+        if tag == b'E' {
+            seen_execute = true;
+            continue;
+        }
+        let target = if seen_execute {
+            &mut trailing
+        } else {
+            &mut prefix
+        };
+        match tag {
+            b'P' => target.extend_from_slice(
+                &Message::new(MessageType::ParseComplete, BytesMut::new()).encode(),
+            ),
+            b'B' => target.extend_from_slice(
+                &Message::new(MessageType::BindComplete, BytesMut::new()).encode(),
+            ),
+            b'C' => target.extend_from_slice(
+                &Message::new(MessageType::CloseComplete, BytesMut::new()).encode(),
+            ),
+            b'D' => {
+                let kind = body.first().copied().unwrap_or(b'P');
+                if kind == b'S' {
+                    let mut pd = BytesMut::with_capacity(2 + parsed_oids.len() * 4);
+                    pd.put_u16(parsed_oids.len() as u16);
+                    for &oid in parsed_oids {
+                        pd.put_u32(oid);
+                    }
+                    target.extend_from_slice(
+                        &Message::new(MessageType::ParameterDescription, pd).encode(),
+                    );
+                }
+                target.extend_from_slice(&encode_row_description_frame(out_cols, result_formats));
+            }
+            _ => {}
+        }
+    }
+    (prefix, trailing)
+}
+
+struct CopyDispatchCtx<'a> {
+    conns: Option<&'a mut ConnMap>,
+    current_node: Option<&'a str>,
+    sharding: &'a Arc<ShardRuntime>,
+    session: &'a Arc<ClientSession>,
+    state: &'a Arc<ServerState>,
+    config: &'a ProxyConfig,
+}
+
+struct ActiveTxCopyShard {
+    sid: String,
+    addr: String,
+    buf: Vec<u8>,
+    row_map: ShardRowMap,
+}
+
+struct ActiveAutoCopyShard {
+    sid: String,
+    cfg: crate::backend::BackendConfig,
+    client: crate::backend::BackendClient,
+    buf: Vec<u8>,
+    row_map: ShardRowMap,
+}
+
+enum ActiveCopyTargets {
+    InTx(std::collections::BTreeMap<usize, ActiveTxCopyShard>),
+    Autocommit(std::collections::BTreeMap<usize, ActiveAutoCopyShard>),
+}
+
+struct ActiveShardedCopy {
+    owner: std::sync::Weak<ClientSession>,
+    format: CopyFormat,
+    copy_stmt: String,
+    snap: Arc<crate::sharding::map::ShardMapSnapshot>,
+    splitter: StreamingCopySplitter,
+    targets: ActiveCopyTargets,
+    deferred_error: Option<(String, String)>,
+    aborted_shards: bool,
+}
+
+fn active_sharded_copies(
+) -> &'static dashmap::DashMap<uuid::Uuid, Arc<tokio::sync::Mutex<ActiveShardedCopy>>> {
+    static MAP: std::sync::OnceLock<
+        dashmap::DashMap<uuid::Uuid, Arc<tokio::sync::Mutex<ActiveShardedCopy>>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(dashmap::DashMap::new)
+}
+
+fn register_active_sharded_copy(session: &Arc<ClientSession>, active: ActiveShardedCopy) {
+    let map = active_sharded_copies();
+    map.retain(|_, handle| {
+        handle
+            .try_lock()
+            .map(|guard| guard.owner.upgrade().is_some())
+            .unwrap_or(true)
+    });
+    map.insert(session.id, Arc::new(tokio::sync::Mutex::new(active)));
 }
 
 #[cfg(test)]
@@ -6188,6 +8141,289 @@ mod tests {
         assert!(log1.lock().iter().any(|s| s == "ROLLBACK"));
 
         drop(conns);
+        h0.abort();
+        h1.abort();
+    }
+
+    #[cfg(feature = "observability")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn scatter_select_emits_parent_and_two_child_spans() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_select_mock_shard(
+            row_id: &'static str,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        // Startup handshake (with optional SSLRequest).
+                        loop {
+                            let mut len_buf = [0u8; 4];
+                            if sock.read_exact(&mut len_buf).await.is_err() {
+                                return;
+                            }
+                            let len = u32::from_be_bytes(len_buf) as usize;
+                            let mut body = vec![0u8; len.saturating_sub(4)];
+                            if sock.read_exact(&mut body).await.is_err() {
+                                return;
+                            }
+                            if len == 8 && body == 80877103u32.to_be_bytes() {
+                                if sock.write_all(b"N").await.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                        if sock
+                            .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        loop {
+                            let mut hdr = [0u8; 5];
+                            if sock.read_exact(&mut hdr).await.is_err() {
+                                break;
+                            }
+                            let mlen = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+                            let mut mbuf = vec![0u8; mlen.saturating_sub(4)];
+                            if !mbuf.is_empty() && sock.read_exact(&mut mbuf).await.is_err() {
+                                break;
+                            }
+                            if hdr[0] == b'X' {
+                                break;
+                            }
+                            if hdr[0] == b'Q' {
+                                let cols = vec![crate::backend::ColumnMeta {
+                                    name: "id".to_string(),
+                                    type_oid: 23,
+                                }];
+                                let mut wire = encode_row_description_frame(&cols, &[]);
+                                let row = vec![crate::backend::TextValue::Text(row_id.to_string())];
+                                crate::sharding::merge::append_data_row_frame(
+                                    &cols,
+                                    &row,
+                                    &[],
+                                    &mut wire,
+                                )
+                                .unwrap();
+                                wire.extend_from_slice(
+                                    &crate::sharding::merge::encode_command_complete_frame(
+                                        "SELECT 1",
+                                    ),
+                                );
+                                wire.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                                if sock.write_all(&wire).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (addr, handle)
+        }
+
+        let (addr0, h0) = spawn_select_mock_shard("10").await;
+        let (addr1, h1) = spawn_select_mock_shard("20").await;
+        let (cfg, server) = mk_tx_test_server(&addr0, &addr1);
+        let state = server.state.clone();
+        let sharding = state.sharding.clone().unwrap();
+        let snap = sharding.map.snapshot();
+        let session = ClientSession::new_for_test();
+        {
+            let mut vars = session.variables.write().await;
+            vars.insert("user".into(), "test".into());
+            vars.insert("database".into(), "test".into());
+        }
+        let mut conns = ConnMap::default();
+        let mut client_wire: Vec<u8> = Vec::new();
+        let plan = ScatterPlan::compile("SELECT id FROM orders ORDER BY id");
+
+        let tracing = crate::observability::TestTracing::start(1.0, false);
+        let out = ProxyServer::exec_streaming_scatter(StreamingScatterArgs {
+            client: &mut client_wire,
+            conns: &mut conns,
+            current_node: Some(&addr0),
+            shard_indices: &[0, 1],
+            scatter_plan: &plan,
+            snap: &snap,
+            in_tx: false,
+            result_formats: &[],
+            emit_row_description: true,
+            ext_frames: &[],
+            parsed_oids: &[],
+            rfq_status: b'I',
+            sharding: &sharding,
+            session: &session,
+            state: &state,
+            config: &cfg,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(out.rows_emitted, 2);
+        assert!(out.error_sqlstate.is_none());
+
+        let spans = tracing.spans();
+        assert_eq!(
+            spans.len(),
+            3,
+            "expected 1 parent + 2 child spans: {spans:?}"
+        );
+        let parents: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "pg.scatter" && s.parent_span_id.is_none())
+            .collect();
+        let children: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "pg.shard.query")
+            .collect();
+        assert_eq!(
+            parents.len(),
+            1,
+            "expected 1 parent pg.scatter span: {spans:?}"
+        );
+        assert_eq!(
+            children.len(),
+            2,
+            "expected 2 child pg.shard.query spans: {spans:?}"
+        );
+        let parent = parents[0];
+        for child in &children {
+            assert_eq!(child.trace_id, parent.trace_id);
+            assert_eq!(child.parent_span_id, Some(parent.span_id));
+        }
+
+        drop(conns);
+        h0.abort();
+        h1.abort();
+    }
+
+    #[tokio::test]
+    async fn hold_for_slot_handover_honors_abort_hold_reads_and_hd001_preparing_advance() {
+        let (addr0, _c0, _log0, h0) = spawn_mock_pg_shard(false).await;
+        let (addr1, _c1, _log1, h1) = spawn_mock_pg_shard(false).await;
+
+        let mut cfg = ProxyConfig {
+            listen_address: "127.0.0.1:0".to_string(),
+            write_timeout_secs: 2,
+            sharding: ShardingConfig {
+                enabled: true,
+                shards: vec![
+                    ShardGroupConfig {
+                        id: "s0".into(),
+                        primary: addr0.clone(),
+                        slot_ranges: vec![(0, 8191)],
+                        ..Default::default()
+                    },
+                    ShardGroupConfig {
+                        id: "s1".into(),
+                        primary: addr1.clone(),
+                        slot_ranges: vec![(8192, 16383)],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.switchover.max_hold_ms = 40;
+        cfg.switchover.release_jitter_ms = 0;
+        cfg.switchover.hold_reads = false;
+        cfg.add_node(&addr0, "primary").unwrap();
+        cfg.add_node(&addr1, "primary").unwrap();
+
+        let server = ProxyServer::new(cfg.clone()).unwrap();
+        let state = server.state.clone();
+        let sharding = state.sharding.as_ref().unwrap().clone();
+        let session = ClientSession::new_for_test();
+
+        // 1. Prepare -> HD001(handover) automatically advances Preparing -> Holding!
+        let prep = sharding
+            .prepare_handover("s0", Some("s1"), 100, 199, Some("test"))
+            .unwrap();
+        assert_eq!(prep.phase, crate::sharding::HandoverPhase::Preparing);
+        sharding.observe_hd001_signal(
+            &state.switchover.gate,
+            "s0",
+            Some(150),
+            Hd001Reason::Handover,
+            Some(2),
+            Some(1),
+        );
+        let held = sharding
+            .handover
+            .active_for_slot(150)
+            .expect("slot 150 active");
+        assert_eq!(held.phase, crate::sharding::HandoverPhase::Holding);
+        assert!(held.generation > prep.generation);
+
+        // 2. Reads (`is_write = false`) pass immediately when hold_reads = false!
+        let dl_read = tokio::time::Instant::now() + Duration::from_millis(500);
+        let read_held = ProxyServer::hold_for_slot_handover(
+            SlotHoldCtx {
+                may_hold: state.switchover.hold_reads,
+                shard_id: "s0",
+                slot: Some(150),
+                deadline: dl_read,
+            },
+            &sharding,
+            &session,
+            &state,
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert!(!read_held);
+
+        // 3. Writes remain held past max_hold_ms (40ms) and release ONLY on explicit Abort!
+        let sh_bg = sharding.clone();
+        let sess_bg = session.clone();
+        let st_bg = state.clone();
+        let cfg_bg = cfg.clone();
+        let waiter = tokio::spawn(async move {
+            let dl = tokio::time::Instant::now() + cfg_bg.write_timeout();
+            ProxyServer::hold_for_slot_handover(
+                SlotHoldCtx {
+                    may_hold: true,
+                    shard_id: "s0",
+                    slot: Some(150),
+                    deadline: dl,
+                },
+                &sh_bg,
+                &sess_bg,
+                &st_bg,
+                &cfg_bg,
+            )
+            .await
+        });
+
+        // Wait well past max_hold_ms=40ms -> must still be holding!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !waiter.is_finished(),
+            "write must remain held after gate timer expires until finalized or aborted"
+        );
+
+        let ab = sharding
+            .abort_handover(
+                &state.switchover.gate,
+                100,
+                199,
+                Some(held.generation),
+                Some("rollback"),
+            )
+            .unwrap();
+        assert_eq!(ab.phase, crate::sharding::HandoverPhase::Aborted);
+        assert_eq!(waiter.await.unwrap(), Ok(true));
+        // Ownership stays on s0 after Abort.
+        assert_eq!(sharding.map.snapshot().shard_for_slot(150), Some(0));
+
         h0.abort();
         h1.abort();
     }

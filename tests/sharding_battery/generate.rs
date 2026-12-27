@@ -178,7 +178,7 @@ static SHAPES: &[Shape] = &[
     // Refused, as documented.
     shape("write-without-key", 2, write_without_key).expects(Outlook::Refused),
     shape("foreign-join", 2, foreign_join).expects(Outlook::Refused),
-    shape("binary-numeric", 2, binary_numeric).expects(Outlook::Refused),
+    shape("binary-numeric", 2, binary_numeric),
     shape("end-with-others", 1, end_with_others)
         .at(Place::Inside)
         .expects(Outlook::Refused),
