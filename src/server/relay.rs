@@ -4221,9 +4221,11 @@ impl ProxyServer {
                         return Err(error);
                     }
                     if skip_reset_rfqs > 0 {
-                        if buf.is_empty() && buf.capacity() == 0 {
-                            buf.reserve(4096);
-                        } else {
+                        if buf.is_empty() {
+                            if buf.capacity() < 2048 {
+                                buf.reserve(4096);
+                            }
+                        } else if buf.capacity().saturating_sub(buf.len()) < 4096 {
                             buf.reserve(16384);
                         }
                         let n = tokio::time::timeout(
@@ -4324,9 +4326,11 @@ impl ProxyServer {
                         return Err(error);
                     }
                     if a.done < a.expected.len() && !a.errored {
-                        if buf.is_empty() && buf.capacity() == 0 {
-                            buf.reserve(4096);
-                        } else {
+                        if buf.is_empty() {
+                            if buf.capacity() < 2048 {
+                                buf.reserve(4096);
+                            }
+                        } else if buf.capacity().saturating_sub(buf.len()) < 4096 {
                             buf.reserve(16384);
                         }
                         let n = tokio::time::timeout(
@@ -4608,9 +4612,11 @@ impl ProxyServer {
                 // Read straight into the frame accumulator — no zeroed scratch, no
                 // copy. Start compact (4 KiB) for point reads; grow to 16 KiB
                 // when streaming multi-chunk responses.
-                if buf.is_empty() && buf.capacity() == 0 {
-                    buf.reserve(4096);
-                } else {
+                if buf.is_empty() {
+                    if buf.capacity() < 2048 {
+                        buf.reserve(4096);
+                    }
+                } else if buf.capacity().saturating_sub(buf.len()) < 4096 {
                     buf.reserve(16384);
                 }
                 let n = tokio::time::timeout(
@@ -4906,7 +4912,13 @@ impl ProxyServer {
                 }
 
                 // Read straight into the frame accumulator — no zeroed scratch.
-                buf.reserve(16384);
+                if buf.is_empty() {
+                    if buf.capacity() < 2048 {
+                        buf.reserve(4096);
+                    }
+                } else if buf.capacity().saturating_sub(buf.len()) < 4096 {
+                    buf.reserve(16384);
+                }
                 let n = tokio::time::timeout(
                     read_budget(relay.backend_read_timeout, response_deadline)?,
                     backend.read_buf(&mut *buf),

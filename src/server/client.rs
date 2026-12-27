@@ -2473,7 +2473,7 @@ impl ProxyServer {
                     .response_buf
                     .capacity()
                     .saturating_sub(bc.response_buf.len())
-                    < 2048
+                    < 1024
                 {
                     bc.response_buf.reserve(4096);
                 }
@@ -3053,7 +3053,7 @@ impl ProxyServer {
                 } else if buffer.capacity() < 2048 {
                     buffer.reserve(2048);
                 }
-            } else if buffer.capacity().saturating_sub(buffer.len()) < 4096 {
+            } else if buffer.capacity().saturating_sub(buffer.len()) < 1024 {
                 buffer.reserve(16384);
             }
             // `[rate_limit] max_concurrent`: the request this session ran is

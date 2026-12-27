@@ -285,6 +285,28 @@ async fn wait_runtime_json(admin_addr: &str) -> serde_json::Value {
     panic!("timed out waiting for {url}");
 }
 
+async fn wait_idle_pool_at_least(admin_addr: &str, min_idle: u64) {
+    let url = format!("http://{admin_addr}/metrics");
+    let client = reqwest::Client::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(resp) = client.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if v["backend_pool"]["idle"].as_u64().unwrap_or(0) >= min_idle {
+                        return;
+                    }
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for backend_pool.idle >= {min_idle} at {url}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[test]
 fn runtime_config_defaults_to_work_stealing_and_rejects_io_uring() {
     let cfg = ProxyConfig::default();
@@ -521,6 +543,7 @@ async fn clients_share_the_idle_connections(mode: RuntimeMode, tr_enabled: bool)
         client.simple_query("SELECT 42").await.unwrap();
         clients.push(client);
     }
+    wait_idle_pool_at_least(&admin_addr, 2).await;
     let active = &wait_runtime_json(&admin_addr).await["worker_active_connections"];
     let workers = active.as_array().unwrap().len();
     assert_eq!(
@@ -532,12 +555,14 @@ async fn clients_share_the_idle_connections(mode: RuntimeMode, tr_enabled: bool)
     for holder in 0..2 {
         clients[holder].simple_query("BEGIN").await.unwrap();
         for _ in 0..3 {
+            wait_idle_pool_at_least(&admin_addr, 1).await;
             clients[2]
                 .simple_query("SELECT 42")
                 .await
                 .unwrap_or_else(|e| panic!("while client {holder} holds a connection: {e:?}"));
         }
         clients[holder].simple_query("COMMIT").await.unwrap();
+        wait_idle_pool_at_least(&admin_addr, 2).await;
     }
     assert_eq!(logins.load(Ordering::Relaxed), 3, "no further logins");
 

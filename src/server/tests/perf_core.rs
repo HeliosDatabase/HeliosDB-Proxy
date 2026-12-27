@@ -1195,4 +1195,80 @@ mod row13_mock {
             "pipelined 8-cycle relay ({pipe_elapsed:?}) was not >2x faster than sequential ({seq_elapsed:?})"
         );
     }
+
+    #[tokio::test]
+    async fn row21_point_reads_avoid_16k_response_buf_churn() {
+        let (c_proxy, mut c_peer) = pair().await;
+        let (mut b_proxy, mut b_peer) = pair().await;
+        let mut client = ClientStream::Plain(c_proxy);
+        let session = make_test_session();
+        let server = ProxyServer::new(test_config()).expect("server");
+
+        let mut buf = BytesMut::with_capacity(2048);
+        let small_reply = [wire(b'C', b"SELECT 1\0"), wire(b'Z', b"I")].concat();
+        for _ in 0..5 {
+            b_peer.write_all(&small_reply).await.unwrap();
+            let sent = ProxyServer::stream_until_ready_buffered_with_prefix(
+                &mut client,
+                &mut b_proxy,
+                &mut buf,
+                &session,
+                &server.state,
+                0,
+                &[],
+            )
+            .await
+            .expect("small reply relay");
+            assert_eq!(sent as usize, small_reply.len());
+            assert!(
+                buf.capacity() <= 4096,
+                "point query response_buf grew unnecessarily to {} bytes",
+                buf.capacity()
+            );
+            let mut drain = vec![0u8; small_reply.len()];
+            c_peer.read_exact(&mut drain).await.unwrap();
+        }
+
+        // A large multi-chunk reply still grows to drain cleanly, then compacts.
+        let large_body = vec![b'x'; 24 * 1024];
+        let mut large_payload = Vec::with_capacity(2 + 4 + large_body.len());
+        large_payload.extend_from_slice(&1u16.to_be_bytes());
+        large_payload.extend_from_slice(&(large_body.len() as u32).to_be_bytes());
+        large_payload.extend_from_slice(&large_body);
+        let large_reply = [
+            wire(b'D', &large_payload),
+            wire(b'C', b"SELECT 1\0"),
+            wire(b'Z', b"I"),
+        ]
+        .concat();
+        let large_reply_bg = large_reply.clone();
+        let writer = tokio::spawn(async move {
+            b_peer.write_all(&large_reply_bg).await.unwrap();
+        });
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; large_reply.len()];
+            c_peer.read_exact(&mut got).await.unwrap();
+            got
+        });
+        let sent = ProxyServer::stream_until_ready_buffered_with_prefix(
+            &mut client,
+            &mut b_proxy,
+            &mut buf,
+            &session,
+            &server.state,
+            0,
+            &[],
+        )
+        .await
+        .expect("large reply relay");
+        writer.await.unwrap();
+        let got = reader.await.unwrap();
+        assert_eq!(sent as usize, got.len());
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() <= 4096,
+            "oversized response_buf failed to compact after idle: {} bytes",
+            buf.capacity()
+        );
+    }
 }
