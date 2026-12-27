@@ -2698,6 +2698,8 @@ impl ProxyServer {
             Ok(r) => r,
             Err(_) => Err(ProxyError::Connection("startup timeout".to_string())),
         };
+        #[cfg(feature = "pool-modes")]
+        let mut _deferred_session_guard: Option<crate::pool::DeferredSessionGuard> = None;
         let mut current_node: Option<String> = match startup_result {
             Ok(super::auth::StartupOutcome::Connected(stream_conn, node_addr)) => {
                 let slot = session.startup_slot.lock().take();
@@ -2738,8 +2740,10 @@ impl ProxyServer {
                     && config.pool_mode.deferred_backend_checkout
                     && state.backend_pool.is_some()
                 {
-                    Self::release_to_pool_if_idle(conns, Some(&node_addr), session, state, config)
-                        .await;
+                    _deferred_session_guard = Self::release_startup_conn_to_pool(
+                        conns, &node_addr, session, state, config,
+                    )
+                    .await;
                 }
                 Some(node_addr)
             }
@@ -2748,6 +2752,7 @@ impl ProxyServer {
                 // Row 18 Step 2: proxy-authenticated login succeeded without
                 // opening any backend socket; `conns` stays empty until the
                 // first statement checks out or dials on demand.
+                _deferred_session_guard = Self::admit_deferred_session(&node_addr, state);
                 Some(node_addr)
             }
             Ok(super::auth::StartupOutcome::Done) => {

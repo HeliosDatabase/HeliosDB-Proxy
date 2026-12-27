@@ -1727,19 +1727,58 @@ impl ProxyServer {
             } else {
                 backend.unnamed_destroyed();
             }
-            let backend_err = match tokio::time::timeout(
-                state.limits.backend_write_timeout,
-                super::vectored_io::write_pg_frame(
-                    &mut backend.stream,
-                    forward_msg.msg_type.to_tag(),
-                    &forward_msg.payload,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(format!("Backend write error: {}", e)),
-                Err(_) => Some("Backend write timeout".to_string()),
+            #[cfg(feature = "pool-modes")]
+            let owner_reset_err =
+                if config.pool_mode.reset_on_owner_change && backend.pending_owner_reset {
+                    let reset_sql = if backend.owner_role_changed || backend.applied_guc_role {
+                        let base = config.pool_mode.reset_query.trim();
+                        let base = if base.is_empty() { "DISCARD ALL" } else { base };
+                        format!("RESET SESSION AUTHORIZATION; RESET ROLE; {base}")
+                    } else {
+                        config.pool_mode.reset_query.clone()
+                    };
+                    match Self::reset_backend(
+                        &mut backend.stream,
+                        &reset_sql,
+                        state.limits.backend_write_timeout,
+                        state.limits.max_backend_frame_bytes,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            backend.pending_owner_reset = false;
+                            backend.owner_role_changed = false;
+                            backend.dirty = false;
+                            backend.non_guc_dirty = false;
+                            backend.prepared.clear();
+                            backend.stale.clear();
+                            None
+                        }
+                        Err(e) => Some(format!("Backend owner-change reset error: {e}")),
+                    }
+                } else {
+                    None
+                };
+            #[cfg(not(feature = "pool-modes"))]
+            let owner_reset_err: Option<String> = None;
+
+            let backend_err = if let Some(msg) = owner_reset_err {
+                Some(msg)
+            } else {
+                match tokio::time::timeout(
+                    state.limits.backend_write_timeout,
+                    super::vectored_io::write_pg_frame(
+                        &mut backend.stream,
+                        forward_msg.msg_type.to_tag(),
+                        &forward_msg.payload,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(format!("Backend write error: {}", e)),
+                    Err(_) => Some("Backend write timeout".to_string()),
+                }
             };
             if let Some(msg) = backend_err {
                 SimpleRelayOutcome::WriteErr(msg)

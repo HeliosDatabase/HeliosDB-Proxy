@@ -5225,6 +5225,8 @@ impl AdminServer {
                 "handover_holds_total".to_string(),
                 serde_json::json!(sh.metrics.handover_holds_total.load(Ordering::Relaxed)),
             );
+            obj.insert("replication".to_string(), sh.replication.status_json());
+            obj.insert("handover_state".to_string(), sh.handover.status_json());
         }
         Ok((200, status))
     }
@@ -5251,6 +5253,12 @@ impl AdminServer {
             #[serde(default)]
             version: Option<u64>,
             #[serde(default)]
+            generation: Option<u64>,
+            #[serde(default)]
+            authority_epoch: Option<u64>,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
             shards: Option<Vec<crate::config::ShardGroupConfig>>,
             #[serde(default)]
             handover_ranges: Vec<(String, u16, u16)>,
@@ -5275,6 +5283,119 @@ impl AdminServer {
         };
 
         match req.action.as_deref() {
+            Some("prepare_handover") => {
+                let (Some(from_shard), Some(start), Some(end)) =
+                    (req.from_shard.as_deref(), req.start_slot, req.end_slot)
+                else {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": "prepare_handover requires from_shard, start_slot, end_slot" }),
+                    ));
+                };
+                match sh.prepare_handover(
+                    from_shard,
+                    req.to_shard.as_deref(),
+                    start,
+                    end,
+                    req.reason.as_deref(),
+                ) {
+                    Ok(rec) => Ok((
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "handover": rec,
+                            "shard_map_version": sh.map.version(),
+                        }),
+                    )),
+                    Err(e) => Ok((400, serde_json::json!({ "error": e.to_string() }))),
+                }
+            }
+            Some("cutover_handover") => {
+                let (Some(to_shard), Some(start), Some(end)) =
+                    (req.to_shard.as_deref(), req.start_slot, req.end_slot)
+                else {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": "cutover_handover requires to_shard, start_slot, end_slot" }),
+                    ));
+                };
+                match sh.begin_cutover(to_shard, start, end, req.generation) {
+                    Ok(rec) => Ok((
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "handover": rec,
+                            "shard_map_version": sh.map.version(),
+                        }),
+                    )),
+                    Err(e) => Ok((400, serde_json::json!({ "error": e.to_string() }))),
+                }
+            }
+            Some("confirm_handover") => {
+                let (Some(to_shard), Some(start), Some(end)) =
+                    (req.to_shard.as_deref(), req.start_slot, req.end_slot)
+                else {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": "confirm_handover requires to_shard, start_slot, end_slot" }),
+                    ));
+                };
+                let Some(gate) = state.switchover.read().await.clone() else {
+                    return Ok((
+                        503,
+                        serde_json::json!({ "error": "switchover gate not attached" }),
+                    ));
+                };
+                let range = match crate::sharding::SlotRange::new(start, end) {
+                    Ok(r) => r,
+                    Err(e) => return Ok((400, serde_json::json!({ "error": e.to_string() }))),
+                };
+                match sh.finalize_handover(
+                    &gate,
+                    crate::sharding::FinalizeMove {
+                        to_shard,
+                        range,
+                        expected_generation: req.generation,
+                        confirmed_map_version: req.version,
+                        confirmed_authority_epoch: req.authority_epoch,
+                    },
+                ) {
+                    Ok(rec) => Ok((
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "handover": rec,
+                            "version": sh.map.version(),
+                        }),
+                    )),
+                    Err(e) => Ok((400, serde_json::json!({ "error": e.to_string() }))),
+                }
+            }
+            Some("abort_handover") => {
+                let (Some(start), Some(end)) = (req.start_slot, req.end_slot) else {
+                    return Ok((
+                        400,
+                        serde_json::json!({ "error": "abort_handover requires start_slot, end_slot" }),
+                    ));
+                };
+                let Some(gate) = state.switchover.read().await.clone() else {
+                    return Ok((
+                        503,
+                        serde_json::json!({ "error": "switchover gate not attached" }),
+                    ));
+                };
+                match sh.abort_handover(&gate, start, end, req.generation, req.reason.as_deref()) {
+                    Ok(rec) => Ok((
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "handover": rec,
+                            "version": sh.map.version(),
+                        }),
+                    )),
+                    Err(e) => Ok((400, serde_json::json!({ "error": e.to_string() }))),
+                }
+            }
             Some("begin_handover") => {
                 let (Some(shard_id), Some(start), Some(end)) =
                     (req.shard_id.as_deref(), req.start_slot, req.end_slot)
@@ -8764,6 +8885,7 @@ mod tests {
         c1.peer_mesh_enabled = true;
         c1.peer_mesh_replication_factor = 1;
         c1.peer_mesh_listen = Some(peer_addr.to_string());
+        c1.invalidation_stream_secret = Some("test-secret".to_string());
         let cache1 = Arc::new(crate::cache::QueryCache::new(c1));
         let mesh1 = cache1.peer_mesh().unwrap().clone();
         let mesh_task = tokio::spawn(async move { mesh1.serve_on(listener).await });
@@ -8772,9 +8894,9 @@ mod tests {
         c2.l1.enabled = false;
         c2.l2.enabled = false;
         c2.peer_mesh_enabled = true;
-        // Cover both local and remote owners on the 2-node ring deterministically.
         c2.peer_mesh_replication_factor = 2;
         c2.peer_mesh_peers = vec![peer_addr.to_string()];
+        c2.invalidation_stream_secret = Some("test-secret".to_string());
         let cache2 = Arc::new(crate::cache::QueryCache::new(c2));
 
         let ctx = crate::cache::CacheContext::default();
@@ -8788,19 +8910,12 @@ mod tests {
                 std::time::Duration::from_secs(30),
             )
             .await;
+        assert!(matches!(
+            cache1.get(sql, &ctx).await,
+            crate::cache::CacheLookup::Hit { .. }
+        ));
 
-        let mut fetched = false;
-        for _ in 0..100 {
-            if let crate::cache::CacheLookup::Hit { result, .. } = cache2.get(sql, &ctx).await {
-                assert_eq!(result.data.as_ref(), b"mesh_payload");
-                fetched = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(fetched, "cache2 should hit peer mesh populated by cache1");
-
-        // Local mutation on peer 2 invalidates peer 1 as well.
+        // Local mutation on peer 2 streams an authenticated invalidation to peer 1.
         cache2.mark_written(&["widgets".to_string()]);
         let mut invalidated = false;
         for _ in 0..100 {

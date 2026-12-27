@@ -1011,6 +1011,16 @@ pub struct ShardingConfig {
     /// opt-in `strict_v2` preserves text whitespace and literal `"null"`).
     #[serde(default)]
     pub hash_mode: crate::sharding::ShardHashMode,
+    /// Fixed home shard ID for unlisted tables, sequences, and advisory locks
+    /// (`None` selects the shard with the lowest ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_shard: Option<String>,
+    /// Per-shard primary/standby replication group polling and conflict policy.
+    #[serde(default)]
+    pub replication: crate::sharding::ShardReplicationConfig,
+    /// Durable state file for the monotonic slot-range handover state machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_state_path: Option<std::path::PathBuf>,
     pub two_phase_journal_dir: Option<std::path::PathBuf>,
     pub max_scatter_wait_ms: u64,
     pub max_merge_memory_bytes: usize,
@@ -1038,6 +1048,9 @@ impl Default for ShardingConfig {
             two_phase_commit: false,
             two_phase_commit_mode: None,
             hash_mode: crate::sharding::ShardHashMode::LegacyV1,
+            home_shard: None,
+            replication: crate::sharding::ShardReplicationConfig::default(),
+            handover_state_path: None,
             two_phase_journal_dir: None,
             max_scatter_wait_ms: default_scatter_wait_ms(),
             max_merge_memory_bytes: default_merge_memory_bytes(),
@@ -5327,6 +5340,7 @@ pub struct CacheToml {
     /// Shared HMAC secret authenticating cache peer-mesh invalidation and sync
     /// frames. Required when `peer_mesh_listen` is bound on a non-loopback
     /// address. Default `None`.
+    #[serde(default, skip_serializing)]
     pub peer_mesh_secret: Option<String>,
     /// Peer TCP addresses (`host:port`) in the `distribcache` mesh.
     pub peer_mesh_peers: Vec<String>,
@@ -6214,6 +6228,7 @@ impl CacheToml {
             peer_mesh_listen: self.peer_mesh_listen.clone(),
             peer_mesh_peers: self.peer_mesh_peers.clone(),
             peer_mesh_replication_factor: self.peer_mesh_replication_factor,
+            invalidation_stream_secret: self.peer_mesh_secret.clone(),
             ..Default::default()
         }
     }
@@ -9135,6 +9150,8 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "fleet.secret_file",
     "sharding.two_phase_commit_mode",
     "sharding.hash_mode",
+    "sharding.home_shard",
+    "sharding.handover_state_path",
     "sharding.two_phase_journal_dir",
     "sharding.shards.id",
     "sharding.shards.primary",
@@ -9847,6 +9864,9 @@ impl ProxyConfig {
             self.sharding.validate()?;
         }
         self.runtime.validate()?;
+        let runtime_compat = crate::runtime::validate_runtime_compatibility(self);
+        runtime_compat.emit_logs();
+        runtime_compat.check()?;
         self.oads.warn_unapplied_keys();
         if let Some(warning) = self.sharding.two_phase_without_log() {
             tracing::warn!("{warning}");
@@ -16944,6 +16964,8 @@ exclude = true
         full.fleet.secret = Some("s".into());
         full.fleet.secret_file = Some("/etc/helios/fleet.key".into());
         full.sharding.two_phase_commit_mode = Some(TwoPhaseCommitMode::Auto);
+        full.sharding.home_shard = Some("s0".into());
+        full.sharding.handover_state_path = Some("/var/lib/helios/handover-state.json".into());
         full.sharding.two_phase_journal_dir = Some("/var/lib/helios/2pc".into());
         full.sharding.shards.push(ShardGroupConfig {
             id: "s0".into(),

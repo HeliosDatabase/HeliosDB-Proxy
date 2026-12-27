@@ -459,6 +459,7 @@ fn fallback_type_for_unserialized_key(key: &str) -> Option<&'static str> {
         | "mcp.principals.token"
         | "mcp.memory_backend_password"
         | "lag_routing.causal_token_secret"
+        | "cache.peer_mesh_secret"
         | "fleet.secret"
         | "admin.db_vitals.password" => Some("secret"),
         // Map of secret/custom headers (`#[serde(skip_serializing)]`)
@@ -631,6 +632,8 @@ fn sample_populated_config() -> ProxyConfig {
     full.fleet.secret_file = Some("/etc/helios/fleet.key".into());
     full.sharding.two_phase_commit_mode = Some(TwoPhaseCommitMode::Auto);
     full.sharding.two_phase_journal_dir = Some("/var/lib/helios/2pc".into());
+    full.sharding.home_shard = Some("s0".into());
+    full.sharding.handover_state_path = Some("/var/lib/helios/handover-state.json".into());
     full.sharding.shards.push(ShardGroupConfig {
         id: "s0".into(),
         primary: "127.0.0.1:5432".into(),

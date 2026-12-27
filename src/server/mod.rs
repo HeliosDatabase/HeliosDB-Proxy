@@ -1497,9 +1497,19 @@ impl ProxyServer {
                     "cache heatmap on: GET /api/cache/heatmap"
                 );
             }
+            let mut cache_cfg = c.to_cache_config();
+            if cache_cfg
+                .invalidation_stream_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                cache_cfg.invalidation_stream_secret = config.fleet.resolved_secret();
+            }
             Some(Arc::new(
                 crate::cache::QueryCache::with_latency_buckets(
-                    c.to_cache_config(),
+                    cache_cfg,
                     generations.clone(),
                     &config.limits.latency_buckets_ms,
                 )
@@ -1932,15 +1942,26 @@ impl ProxyServer {
                 },
             ),
             sharding: if config.sharding.enabled {
-                Some(Arc::new(
-                    crate::sharding::ShardRuntime::new(config.sharding.clone())
-                        .map(|rt| rt.with_hash_mode(config.sharding.hash_mode))
-                        .map_err(ProxyError::Config)?,
-                ))
+                let mut rt = crate::sharding::ShardRuntime::new(config.sharding.clone())
+                    .map(|rt| rt.with_hash_mode(config.sharding.hash_mode))
+                    .map_err(ProxyError::Config)?;
+                if config.sharding.home_shard.is_some() {
+                    rt = rt
+                        .with_home_shard(config.sharding.home_shard.as_deref())
+                        .map_err(ProxyError::Config)?;
+                }
+                rt = rt.with_replication_config(config.sharding.replication.clone());
+                if let Some(p) = config.sharding.handover_state_path.as_deref() {
+                    rt = rt.with_handover_state_path(p).map_err(ProxyError::Config)?;
+                }
+                Some(Arc::new(rt))
             } else {
                 None
             },
         });
+        if let Some(sh) = state.sharding.as_ref() {
+            sh.rearm_handover_gate(&state.switchover.gate);
+        }
         Self::publish_routing(&state);
         let admin_state = Arc::new(AdminState::from_initial_config_with_policy(
             &config,
@@ -3136,6 +3157,25 @@ impl ProxyServer {
         let _semantic_probe = self.spawn_semantic_probe();
         #[cfg(all(feature = "distribcache", feature = "query-cache"))]
         let peer_mesh_task = if self.config.cache.peer_mesh_enabled {
+            let resolved_secret = self
+                .config
+                .cache
+                .peer_mesh_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| self.config.fleet.resolved_secret());
+            if (self.config.cache.peer_mesh_listen.is_some()
+                || !self.config.cache.peer_mesh_peers.is_empty())
+                && resolved_secret.is_none()
+            {
+                return Err(ProxyError::Config(
+                    "[cache] peer_mesh_enabled = true with peer_mesh_listen or peer_mesh_peers \
+                     requires a non-empty cache.peer_mesh_secret or fleet.secret/fleet.secret_file"
+                        .to_string(),
+                ));
+            }
             if let (Some(addr_str), Some(mesh)) = (
                 self.config.cache.peer_mesh_listen.as_deref(),
                 self.state
@@ -3150,10 +3190,10 @@ impl ProxyServer {
                 })?;
                 let mesh_listener = TcpListener::bind(addr).await.map_err(|e| {
                     ProxyError::Network(format!(
-                        "failed to bind distribcache peer_mesh listener on {addr}: {e}"
+                        "failed to bind distribcache invalidation stream listener on {addr}: {e}"
                     ))
                 })?;
-                tracing::info!(%addr, "distribcache peer mesh listening");
+                tracing::info!(%addr, "authenticated cache invalidation stream listening");
                 Some(tokio::spawn(
                     async move { mesh.serve_on(mesh_listener).await },
                 ))

@@ -206,8 +206,7 @@ impl From<SkillTargetCli> for InstallTarget {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -226,21 +225,24 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Some(Command::Cluster(args)) => {
-            let exit_code = heliosdb_proxy::cluster_cli::run_cli(args).await;
+            let rt = build_cli_runtime()?;
+            let exit_code = rt.block_on(heliosdb_proxy::cluster_cli::run_cli(args));
             if exit_code != 0 {
                 std::process::exit(exit_code);
             }
             return Ok(());
         }
         Some(Command::Shard(args)) => {
-            let exit_code = heliosdb_proxy::shard_cli::run_cli(*args).await;
+            let rt = build_cli_runtime()?;
+            let exit_code = rt.block_on(heliosdb_proxy::shard_cli::run_cli(*args));
             if exit_code != 0 {
                 std::process::exit(exit_code);
             }
             return Ok(());
         }
         Some(Command::Top(args)) => {
-            let exit_code = heliosdb_proxy::top::run_cli(*args).await;
+            let rt = build_cli_runtime()?;
+            let exit_code = rt.block_on(heliosdb_proxy::top::run_cli(*args));
             if exit_code != 0 {
                 std::process::exit(exit_code);
             }
@@ -253,23 +255,48 @@ async fn main() -> Result<()> {
         None => {}
     }
 
-    // Daemon mode (existing behaviour).
+    // Daemon mode (honoring `[runtime] workers` / `--runtime-workers` in both
+    // `work_stealing` and `thread_per_core` modes).
     init_logging(&cli.log_level, cli.json_logs);
 
     tracing::info!("HeliosDB Proxy v{} starting...", VERSION);
 
     let config = load_config(&cli)?;
-    #[cfg(feature = "observability")]
-    heliosdb_proxy::observability::install_config(&config.observability)?;
-    tracing::info!("Starting proxy server on {}", config.listen_address);
-    // Retain the config path so SIGHUP can re-read it for a live reload.
-    let server = ProxyServer::new(config)?
-        .with_config_path(cli.config.clone())
-        .with_config_overrides(move |config| apply_runtime_flags(&cli, config));
-    serve(server.run()).await?;
+    let (rt, plan) =
+        heliosdb_proxy::runtime::build_tokio_runtime(&config.runtime).map_err(|e| {
+            heliosdb_proxy::ProxyError::Config(format!("failed to build tokio runtime: {e}"))
+        })?;
+    tracing::info!(
+        mode = config.runtime.mode.as_str(),
+        configured_workers = plan.configured_workers,
+        effective_workers = plan.effective_workers,
+        worker_source = plan.source.as_str(),
+        pin_cores = plan.pin_cores,
+        "Configured daemon runtime"
+    );
 
-    tracing::info!("Proxy server stopped");
-    Ok(())
+    rt.block_on(async move {
+        #[cfg(feature = "observability")]
+        heliosdb_proxy::observability::install_config(&config.observability)?;
+        tracing::info!("Starting proxy server on {}", config.listen_address);
+        // Retain the config path so SIGHUP can re-read it for a live reload.
+        let server = ProxyServer::new(config)?
+            .with_config_path(cli.config.clone())
+            .with_config_overrides(move |config| apply_runtime_flags(&cli, config));
+        serve(server.run()).await?;
+
+        tracing::info!("Proxy server stopped");
+        Ok(())
+    })
+}
+
+fn build_cli_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            heliosdb_proxy::ProxyError::Config(format!("failed to build CLI runtime: {e}"))
+        })
 }
 
 /// Run the daemon, then send the trace spans it still holds, also when it

@@ -1084,22 +1084,51 @@ impl ProxyServer {
                 .get("application_name")
                 .map(String::as_str)
                 .unwrap_or("");
-            for (k, v) in [
-                ("client_encoding", "UTF8"),
-                ("server_encoding", "UTF8"),
-                ("standard_conforming_strings", "on"),
-                ("DateStyle", "ISO, MDY"),
-                ("TimeZone", "UTC"),
-                ("integer_datetimes", "on"),
-                ("application_name", app_name),
-            ] {
-                let len = (4 + k.len() + 1 + v.len() + 1) as u32;
-                to_client.push(b'S');
-                to_client.extend_from_slice(&len.to_be_bytes());
-                to_client.extend_from_slice(k.as_bytes());
-                to_client.push(0);
-                to_client.extend_from_slice(v.as_bytes());
-                to_client.push(0);
+            if let Some(cached) = Self::cached_node_startup_params(state, &node_addr) {
+                let mut sent_app = false;
+                for (k, v) in cached.iter() {
+                    let val = if k == "application_name" {
+                        sent_app = true;
+                        app_name
+                    } else {
+                        v.as_str()
+                    };
+                    let len = (4 + k.len() + 1 + val.len() + 1) as u32;
+                    to_client.push(b'S');
+                    to_client.extend_from_slice(&len.to_be_bytes());
+                    to_client.extend_from_slice(k.as_bytes());
+                    to_client.push(0);
+                    to_client.extend_from_slice(val.as_bytes());
+                    to_client.push(0);
+                }
+                if !sent_app {
+                    let k = "application_name";
+                    let len = (4 + k.len() + 1 + app_name.len() + 1) as u32;
+                    to_client.push(b'S');
+                    to_client.extend_from_slice(&len.to_be_bytes());
+                    to_client.extend_from_slice(k.as_bytes());
+                    to_client.push(0);
+                    to_client.extend_from_slice(app_name.as_bytes());
+                    to_client.push(0);
+                }
+            } else {
+                for (k, v) in [
+                    ("client_encoding", "UTF8"),
+                    ("server_encoding", "UTF8"),
+                    ("standard_conforming_strings", "on"),
+                    ("DateStyle", "ISO, MDY"),
+                    ("TimeZone", "UTC"),
+                    ("integer_datetimes", "on"),
+                    ("application_name", app_name),
+                ] {
+                    let len = (4 + k.len() + 1 + v.len() + 1) as u32;
+                    to_client.push(b'S');
+                    to_client.extend_from_slice(&len.to_be_bytes());
+                    to_client.extend_from_slice(k.as_bytes());
+                    to_client.push(0);
+                    to_client.extend_from_slice(v.as_bytes());
+                    to_client.push(0);
+                }
             }
             to_client.push(b'K');
             to_client.extend_from_slice(&12u32.to_be_bytes());

@@ -944,6 +944,34 @@ impl ProxyServer {
     ) -> Result<()> {
         #[cfg(feature = "pool-modes")]
         {
+            if config.pool_mode.reset_on_owner_change {
+                let already_held = conns.contains_key(target);
+                let owner = Self::pool_owner_key_for(session, false).await;
+                let owner_state =
+                    Self::open_conn_with_owner(conns, target, session, config, state, wait, &owner)
+                        .await?;
+                if !already_held {
+                    if let Some(bc) = conns.get_mut(target) {
+                        bc.pending_owner_reset = owner_state.needs_reset_for(&owner);
+                        bc.owner_role_changed =
+                            owner_state.last_owner().is_some_and(|o| o.has_role_change);
+                        if !bc.pending_owner_reset
+                            && owner_state.last_owner().is_some()
+                            && !owner_state.owner_changed(&owner)
+                        {
+                            bc.owner_key_hash = Some(BackendConn::compute_owner_identity_digest(
+                                &owner.user,
+                                &owner.database,
+                                owner.role.as_deref(),
+                                owner.tenant.as_deref(),
+                                owner.guc_digest,
+                                owner.has_role_change,
+                            ));
+                        }
+                    }
+                }
+                return Ok(());
+            }
             Self::open_conn_inner(conns, target, session, config, state, wait, None)
                 .await
                 .map(|_| ())
@@ -959,7 +987,6 @@ impl ProxyServer {
     /// so the caller (`relay.rs`) can skip redundant resets for same-owner
     /// reuse or batch a reset with the next statement when the owner changed.
     #[cfg(feature = "pool-modes")]
-    #[allow(dead_code)]
     pub(super) async fn open_conn_with_owner(
         conns: &mut ConnMap,
         target: &str,
@@ -994,7 +1021,6 @@ impl ProxyServer {
     /// Row 18 (Step 2): Admit a client session logically without holding an
     /// open backend socket until its first statement requires a backend.
     #[cfg(feature = "pool-modes")]
-    #[allow(dead_code)]
     pub(super) fn admit_deferred_session(
         node: &str,
         state: &ServerState,
@@ -1008,7 +1034,6 @@ impl ProxyServer {
     /// Row 18 (Step 2): Cached backend startup `ParameterStatus` pairs for
     /// `node`, captured automatically on the first backend startup.
     #[cfg(feature = "pool-modes")]
-    #[allow(dead_code)]
     pub(super) fn cached_node_startup_params(
         state: &ServerState,
         node: &str,
@@ -1023,7 +1048,6 @@ impl ProxyServer {
     /// database, effective role, tenant, canonical startup options digest,
     /// applied GUC digest, role-change flag, and optional logical session ID.
     #[cfg(feature = "pool-modes")]
-    #[allow(dead_code)]
     pub(crate) async fn pool_owner_key_for(
         session: &ClientSession,
         include_session_id: bool,
@@ -2981,6 +3005,13 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         config: &ProxyConfig,
     ) {
+        if config.pool_mode.reset_on_owner_change {
+            let mut owner_state = crate::pool::ConnectionOwnerState::new();
+            owner_state.mark_owner(Self::pool_owner_key_for(session, false).await);
+            Self::release_lease_deferred_reset(conns, node, session, state, config, owner_state)
+                .await;
+            return;
+        }
         Self::release_lease(conns, node, session, state, config, false).await;
     }
 
@@ -2991,7 +3022,6 @@ impl ProxyServer {
     /// [`crate::pool::DeferredSessionGuard`] so idle clients hold zero open
     /// backend sockets.
     #[cfg(feature = "pool-modes")]
-    #[allow(dead_code)]
     pub(super) async fn release_startup_conn_to_pool(
         conns: &mut ConnMap,
         node: &str,
@@ -3010,7 +3040,6 @@ impl ProxyServer {
     /// dirty if session state may have been touched), and hands off directly
     /// to a waiting session (Row 15) or parks it with `owner_state` intact.
     #[cfg(feature = "pool-modes")]
-    #[allow(dead_code)]
     pub(super) async fn release_lease_deferred_reset(
         conns: &mut ConnMap,
         node: Option<&str>,
