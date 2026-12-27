@@ -841,6 +841,27 @@ async fn http_request(
 // ── Port & daemon harness ────────────────────────────────────────────────────
 
 fn reserve_port() -> SocketAddr {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+    static CLAIMED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let claimed = CLAIMED.get_or_init(|| Mutex::new(HashSet::new()));
+
+    // Stay below Linux's default ephemeral range (32768..60999) and never hand
+    // out a port twice in one test binary (ProxyServer binds SO_REUSEPORT).
+    for _ in 0..6000 {
+        let port = 25500 + (NEXT_OFFSET.fetch_add(1, Ordering::Relaxed) % 6000);
+        let mut guard = claimed.lock().expect("port registry lock");
+        if !guard.contains(&port) {
+            if let Ok(listener) = StdTcpListener::bind(("127.0.0.1", port)) {
+                let addr = listener.local_addr().expect("bound addr");
+                guard.insert(port);
+                return addr;
+            }
+        }
+    }
     let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     listener.local_addr().expect("ephemeral port addr")
 }
