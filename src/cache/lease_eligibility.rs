@@ -32,7 +32,7 @@ pub enum IneligibilityReason {
     SessionStateMutation,
     /// Role or authorization change (`SET ROLE`, `SET SESSION AUTHORIZATION`).
     RoleChange,
-    /// Unverified function call or `EXPLAIN` whose resolution depends on session context.
+    /// Unverified function call or `EXPLAIN ANALYZE` that executes under session context.
     UnverifiedFunction,
     /// Temporary relation creation or reference (`CREATE TEMP ...`, `pg_temp`).
     TempObject,
@@ -309,6 +309,17 @@ pub fn classify_lease_statement(sql: &str) -> LeaseEffect {
     // Multi-statement simple query batches are conservatively tainted.
     if trimmed.contains(';') {
         return LeaseEffect::Taint(IneligibilityReason::ContextControl);
+    }
+
+    // Plain `EXPLAIN` only plans and does not execute or mutate session state;
+    // `EXPLAIN ANALYZE` / `EXPLAIN (... ANALYZE ...)` executes its statement
+    // (unless explicitly disabled via `ANALYZE false|off|0`) and taints.
+    match crate::sql_lex::explain(sql) {
+        crate::sql_lex::Explain::NoPrefix => {}
+        crate::sql_lex::Explain::Plan => return LeaseEffect::MetadataRead,
+        crate::sql_lex::Explain::Analyze(_) | crate::sql_lex::Explain::Unknown => {
+            return LeaseEffect::Taint(IneligibilityReason::UnverifiedFunction);
+        }
     }
 
     let mut words = trimmed.split_whitespace();
@@ -588,6 +599,65 @@ mod tests {
                 now + Duration::from_secs(1)
             ),
             None
+        );
+    }
+
+    #[test]
+    fn explain_without_analyze_is_metadata_read_while_analyze_taints() {
+        for plan_only in [
+            "EXPLAIN UPDATE kv SET v = 2 WHERE id = 1",
+            "EXPLAIN SELECT * FROM kv",
+            "EXPLAIN VERBOSE DELETE FROM kv WHERE id = 1",
+            "EXPLAIN (COSTS OFF) UPDATE kv SET v = 2 WHERE id = 1",
+            "EXPLAIN(COSTS OFF, FORMAT JSON) UPDATE kv SET v = 2 WHERE id = 1",
+            "EXPLAIN (ANALYZE false) UPDATE kv SET v = 2 WHERE id = 1",
+            "EXPLAIN (ANALYZE off, COSTS OFF) UPDATE kv SET v = 2 WHERE id = 1",
+            "EXPLAIN (ANALYSE 0) UPDATE kv SET v = 2 WHERE id = 1",
+            "/* comment */ explain update kv set v = 2 where id = 1;",
+        ] {
+            assert_eq!(
+                classify_lease_statement(plan_only),
+                LeaseEffect::MetadataRead,
+                "plan-only EXPLAIN must not taint lease: {plan_only}"
+            );
+            let mut lease = LeaseCacheState::new();
+            lease.record_statement(plan_only);
+            assert!(
+                lease.is_eligible(),
+                "lease must stay eligible after plan-only EXPLAIN: {plan_only}"
+            );
+        }
+
+        for executing in [
+            "EXPLAIN ANALYZE UPDATE kv SET v = 2 WHERE id = 1",
+            "explain analyse update kv set v = 2 where id = 1",
+            "EXPLAIN VERBOSE ANALYZE SELECT * FROM kv",
+            "EXPLAIN (ANALYZE, COSTS OFF) UPDATE kv SET v = 2 WHERE id = 1",
+            "EXPLAIN(ANALYZE) SELECT 1",
+            "EXPLAIN (ANALYZE true) UPDATE kv SET v = 2 WHERE id = 1",
+            "EXPLAIN (ANALYZE on) UPDATE kv SET v = 2 WHERE id = 1",
+            "EXPLAIN (ANALYZE 1) UPDATE kv SET v = 2 WHERE id = 1",
+            "EXPLAIN (ANALYZE false, ANALYZE true) UPDATE kv SET v = 2 WHERE id = 1",
+            "EXPLAIN (ANALYZE",
+            "EXPLAIN ANALYZE",
+        ] {
+            assert_eq!(
+                classify_lease_statement(executing),
+                LeaseEffect::Taint(IneligibilityReason::UnverifiedFunction),
+                "executing or malformed EXPLAIN must taint lease: {executing}"
+            );
+            let mut lease = LeaseCacheState::new();
+            lease.record_statement(executing);
+            assert!(
+                !lease.is_eligible(),
+                "lease must be tainted after EXPLAIN ANALYZE: {executing}"
+            );
+        }
+
+        assert_eq!(
+            classify_lease_statement("EXPLAIN SELECT 1; UPDATE kv SET v = 2"),
+            LeaseEffect::Taint(IneligibilityReason::ContextControl),
+            "multi-statement EXPLAIN batch must stay tainted"
         );
     }
 }
