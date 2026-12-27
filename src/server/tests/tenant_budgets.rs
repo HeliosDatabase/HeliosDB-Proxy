@@ -2190,7 +2190,7 @@ async fn a_cycle_refused_at_an_unnamed_parse_leaves_no_unnamed_statement() {
             // The refused cycle never reached the backend; the Bind found the
             // older statement closed.
             let seen = h.backend.frames_of(a.key.0);
-            assert_eq!(tags_of(&seen), b"PBESCHBES".to_vec(), "{shape}: {seen:?}");
+            assert_eq!(tags_of(&seen), b"PBESCBES".to_vec(), "{shape}: {seen:?}");
             assert_eq!(seen[4].text, "S", "{shape}: the unnamed statement");
         }
     }
@@ -2223,7 +2223,7 @@ async fn a_query_refused_at_the_cap_leaves_no_unnamed_statement() {
     assert_eq!(tags(&a.until_ready().await), b"2CZ");
     assert_eq!(
         tags_of(&h.backend.frames_of(a.key.0)),
-        b"PBESCHBESPBESBES".to_vec()
+        b"PBESCBESPBESBES".to_vec()
     );
     assert!(!h.backend.saw_query("select 'a'"));
 }
@@ -2307,7 +2307,7 @@ async fn requests_an_open_circuit_refuses_leave_no_unnamed_statement() {
         assert_eq!(sqlstate(&reply[0]), "26000", "query {by_query}");
         assert_eq!(
             tags_of(&h.backend.frames_of(a.key.0)),
-            b"PBESCHBES".to_vec(),
+            b"PBESCBES".to_vec(),
             "query {by_query}"
         );
     }
@@ -2339,7 +2339,7 @@ async fn a_query_refused_in_a_transaction_leaves_no_unnamed_portal() {
     assert_eq!(sqlstate(&reply[0]), "34000");
     assert_served(&a.query("ROLLBACK").await, b'I');
     let seen = h.backend.frames_of(a.key.0);
-    assert_eq!(tags_of(&seen), b"QPBSCCHESQ".to_vec(), "{seen:?}");
+    assert_eq!(tags_of(&seen), b"QPBSCCESQ".to_vec(), "{seen:?}");
     assert_eq!((seen[4].text.as_str(), seen[5].text.as_str()), ("S", "P"));
 }
 

@@ -5278,25 +5278,30 @@ mod tr_stage1b_tests {
                 .await
                 .unwrap();
 
-            // Expect `Parse("", "SELECT 7")` + `Flush` ahead of the batch
+            // Expect `Parse("", "SELECT 7")` pipelined ahead of the batch (Row 13:
+            // no separate Flush between ahead-of-batch Parse and Sync-terminated batch).
             let mut head = [0u8; 5];
             s.read_exact(&mut head).await.unwrap();
             assert_eq!(head[0], b'P');
             let plen = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
             let mut pbody = vec![0u8; plen - 4];
             s.read_exact(&mut pbody).await.unwrap();
-            let mut flush = [0u8; 5];
-            s.read_exact(&mut flush).await.unwrap();
-            assert_eq!(flush, [b'H', 0, 0, 0, 4]);
-            s.write_all(&wire(b'1', &[])).await.unwrap();
 
             // Expect re-executed `Bind("", "") + Execute("", 0) + Sync`
             let mut batch_buf = [0u8; 13 + 10 + 5];
             s.read_exact(&mut batch_buf).await.unwrap();
             assert_eq!(batch_buf[0], b'B');
-            s.write_all(&[wire(b'2', &[]), wire(b'C', b"SELECT 1\0"), wire(b'Z', b"I")].concat())
-                .await
-                .unwrap();
+            s.write_all(
+                &[
+                    wire(b'1', &[]),
+                    wire(b'2', &[]),
+                    wire(b'C', b"SELECT 1\0"),
+                    wire(b'Z', b"I"),
+                ]
+                .concat(),
+            )
+            .await
+            .unwrap();
         });
 
         let mut cfg = ProxyConfig::default();

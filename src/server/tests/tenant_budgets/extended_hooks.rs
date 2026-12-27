@@ -153,7 +153,7 @@ async fn a_cycle_a_hook_refuses_at_an_unnamed_parse_leaves_no_unnamed_statement(
         assert_eq!(tags(&reply), b"EZ", "{shape}: {reply:?}");
         assert_eq!(sqlstate(&reply[0]), "26000", "{shape}");
         let seen = h.backend.frames_of(n.key.0);
-        assert_eq!(tags_of(&seen), b"PBESCHBES".to_vec(), "{shape}: {seen:?}");
+        assert_eq!(tags_of(&seen), b"PBESCBES".to_vec(), "{shape}: {seen:?}");
         assert_eq!(seen[4].text, "S", "{shape}: the unnamed statement");
     }
 }
