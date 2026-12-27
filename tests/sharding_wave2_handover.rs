@@ -1740,11 +1740,16 @@ async fn live_nano_hd001_hd002_hd003_staged_drill() {
     // Stage 1: Baseline DDL + reference table write (exercises HD003 broadcaster path on Nano).
     client
         .batch_execute(&format!(
-            "CREATE TABLE IF NOT EXISTS {table} (tenant_id TEXT NOT NULL, seq BIGINT NOT NULL); \
-             CREATE TABLE IF NOT EXISTS {ref_table} (code TEXT PRIMARY KEY);"
+            "CREATE TABLE IF NOT EXISTS {table} (tenant_id TEXT NOT NULL, seq BIGINT NOT NULL)"
         ))
         .await
-        .expect("create drill tables");
+        .expect("create drill table");
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE IF NOT EXISTS {ref_table} (code TEXT PRIMARY KEY)"
+        ))
+        .await
+        .expect("create drill reference table");
     client
         .simple_query(&format!(
             "INSERT INTO {ref_table} (code) VALUES ('DRILL') ON CONFLICT DO NOTHING"

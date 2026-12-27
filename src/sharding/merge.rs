@@ -408,7 +408,7 @@ fn scan_tokens(sql: &str) -> Vec<SqlTok> {
     for (start, piece) in Pieces::new(sql) {
         match piece {
             Piece::Space(_) | Piece::Comment(_) => {}
-            Piece::Rest(t) => {
+            Piece::Rest(t) | Piece::Text(t) | Piece::Number(t) => {
                 if t == "(" {
                     out.push(SqlTok {
                         text: t.to_string(),
@@ -439,16 +439,6 @@ fn scan_tokens(sql: &str) -> Vec<SqlTok> {
                         is_str: false,
                     });
                 }
-            }
-            Piece::Text(t) | Piece::Number(t) => {
-                out.push(SqlTok {
-                    text: t.to_string(),
-                    raw: t.to_string(),
-                    start,
-                    depth,
-                    is_ident: false,
-                    is_str: false,
-                });
             }
             Piece::Ident(id) => {
                 out.push(SqlTok {
@@ -523,6 +513,7 @@ fn locate_top_level_clauses(toks: &[SqlTok], sql_len: usize) -> TopClauses {
         OrderBy,
         Limit,
         Offset,
+        Fetch,
         For,
     }
     let mut markers: Vec<(Kind, usize, usize)> = Vec::new(); // (kind, tok_idx_of_kw, tok_idx_of_body)
@@ -560,6 +551,17 @@ fn locate_top_level_clauses(toks: &[SqlTok], sql_len: usize) -> TopClauses {
             }
             if t.eq_ignore_ascii_case("OFFSET") {
                 markers.push((Kind::Offset, i, i + 1));
+                i += 1;
+                continue;
+            }
+            if t.eq_ignore_ascii_case("FETCH")
+                && toks.get(i + 1).is_some_and(|n| {
+                    n.depth == 0
+                        && (n.text.eq_ignore_ascii_case("FIRST")
+                            || n.text.eq_ignore_ascii_case("NEXT"))
+                })
+            {
+                markers.push((Kind::Fetch, i, i + 1));
                 i += 1;
                 continue;
             }
@@ -610,7 +612,7 @@ fn locate_top_level_clauses(toks: &[SqlTok], sql_len: usize) -> TopClauses {
                 lo_start_byte = Some(lo_start_byte.map_or(start_b, |p| p.min(start_b)));
                 lo_end_byte = Some(lo_end_byte.map_or(end_b, |p| p.max(end_b)));
             }
-            Kind::For => {
+            Kind::Fetch | Kind::For => {
                 if out.for_clause_byte.is_none() {
                     out.for_clause_byte = Some(start_b);
                 }
@@ -2494,5 +2496,47 @@ mod tests {
         .unwrap();
         assert_eq!(warn_merged.notices.len(), 1);
         assert!(warn_merged.notices[0].contains("s1"));
+    }
+
+    #[test]
+    fn scatter_plan_ignores_nested_clauses_and_stops_order_by_at_fetch() {
+        let string_agg =
+            ScatterPlan::compile("SELECT string_agg(note, '-' ORDER BY id) FROM items");
+        assert!(string_agg.order_by.is_empty());
+        assert_eq!(
+            string_agg.shard_sql,
+            "SELECT string_agg(note, '-' ORDER BY id) FROM items"
+        );
+
+        let cte_agg = ScatterPlan::compile(
+            "WITH g AS (SELECT grp, count(*) AS n FROM items GROUP BY grp) SELECT max(n) FROM g",
+        );
+        assert!(cte_agg.group_by_keys.is_empty());
+        assert_eq!(
+            cte_agg.shard_sql,
+            "WITH g AS (SELECT grp, count(*) AS n FROM items GROUP BY grp) SELECT max(n) FROM g"
+        );
+
+        let window = ScatterPlan::compile("SELECT id, row_number() OVER (ORDER BY id) FROM items");
+        assert!(window.order_by.is_empty());
+        assert_eq!(
+            window.shard_sql,
+            "SELECT id, row_number() OVER (ORDER BY id) FROM items"
+        );
+
+        let fetch = ScatterPlan::compile("SELECT id FROM items ORDER BY id FETCH FIRST 1 ROW ONLY");
+        assert_eq!(fetch.order_by.len(), 1);
+        assert_eq!(fetch.order_by[0].col_name, "id");
+        assert_eq!(
+            fetch.shard_sql,
+            "SELECT id FROM items ORDER BY id FETCH FIRST 1 ROW ONLY"
+        );
+
+        let fetch_hidden =
+            ScatterPlan::compile("SELECT note FROM items ORDER BY id FETCH FIRST 1 ROW ONLY");
+        assert!(fetch_hidden.shard_sql.contains("id AS __hdb_ord_0"));
+        assert!(fetch_hidden
+            .shard_sql
+            .ends_with("ORDER BY id FETCH FIRST 1 ROW ONLY"));
     }
 }
