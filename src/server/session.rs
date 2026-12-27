@@ -471,6 +471,7 @@ impl ClientSession {
 
     /// The whole sharded-transaction state, under its one lock. The guard
     /// must not be held across an await.
+    #[cfg(any(feature = "pool-modes", test))]
     #[inline]
     pub(crate) fn sharded_tx(&self) -> parking_lot::MutexGuard<'_, ShardedTxState> {
         self.sharded_tx.lock()

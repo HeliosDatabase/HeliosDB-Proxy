@@ -1347,7 +1347,7 @@ mod tests {
             // Expect exactly 2 backend reads during the cold miss:
             // (1) SHOW ALL scope proof, (2) Bind+Execute+Sync.
             // The subsequent warm hit MUST NOT touch the backend at all.
-            for expect_tag in [b'Q', b'B'] {
+            for expect_tag in *b"QB" {
                 let n = backend_peer.read(&mut buf).await.unwrap();
                 assert!(n > 0 && buf[0] == expect_tag);
                 rt_counter.fetch_add(1, Ordering::SeqCst);

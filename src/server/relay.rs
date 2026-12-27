@@ -5843,7 +5843,7 @@ impl ProxyServer {
                         }
                     }
                 },
-                b'D' | b'E' | b'C' => {}
+                b'C'..=b'E' => {}
                 b'S' if len == 4 => return true,
                 _ => return false,
             }
@@ -5928,7 +5928,7 @@ impl ProxyServer {
                         }
                     }
                 },
-                b'D' | b'E' | b'C' => {}
+                b'C'..=b'E' => {}
                 b'S' if len == 4 => {
                     sync_end = Some(end);
                     break;
