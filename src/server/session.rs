@@ -1,5 +1,21 @@
 use super::*;
 
+/// Cached journal source identity and backend [`crate::NodeId`], refreshed
+/// only when startup identity inputs are invalidated or the current node changes.
+pub(super) struct CachedJournalIdentity {
+    pub(super) source: crate::transaction_journal::SourceIdentity,
+    pub(super) node_id: crate::NodeId,
+}
+
+impl Default for CachedJournalIdentity {
+    fn default() -> Self {
+        Self {
+            source: crate::transaction_journal::SourceIdentity::default(),
+            node_id: crate::journal_capture::node_id_for_backend(""),
+        }
+    }
+}
+
 /// Client session
 pub struct ClientSession {
     /// Session ID
@@ -136,6 +152,9 @@ pub struct ClientSession {
     /// whose outcome the relay must collect (writes / COPY / control). Reads
     /// never arm it, so an autocommit read pays no capture work in the relay.
     pub journal_armed: std::sync::atomic::AtomicBool,
+    /// Whether `journal` may hold per-cycle state (`pending`, `execs`, or
+    /// raw-prepared tracking) requiring `begin_cycle()` before the next cycle.
+    pub(super) journal_cycle_dirty: std::sync::atomic::AtomicBool,
     /// Mirror of "the capture is inside an explicit transaction": with it
     /// clear and the response idle, the relay skips the capture mutex.
     pub journal_open: std::sync::atomic::AtomicBool,
@@ -215,8 +234,9 @@ pub struct ClientSession {
     /// The journal's source identity of this session, resolved once and
     /// reused by every journaled cycle. User, database, tenant and client
     /// address are fixed after startup; only `backend` follows the session's
-    /// current node, and `ProxyServer::journal_source` refreshes it in place.
-    pub(super) journal_identity: parking_lot::Mutex<crate::transaction_journal::SourceIdentity>,
+    /// current node, and `ProxyServer::journal_source_with_node` refreshes it
+    /// (and the cached `NodeId`) in place.
+    pub(super) journal_identity: parking_lot::Mutex<CachedJournalIdentity>,
     /// Bumped whenever an input of `journal_identity` other than the current
     /// node changes ([`ClientSession::invalidate_journal_identity`]).
     pub(super) journal_identity_generation: std::sync::atomic::AtomicU64,
@@ -907,6 +927,7 @@ impl ClientSession {
             journal_response_pending: std::sync::atomic::AtomicBool::new(false),
             journal: std::sync::Mutex::new(crate::journal_capture::SessionCapture::new(65536)),
             journal_armed: std::sync::atomic::AtomicBool::new(false),
+            journal_cycle_dirty: std::sync::atomic::AtomicBool::new(false),
             journal_open: std::sync::atomic::AtomicBool::new(false),
             tx_state: RwLock::new(TransactionState::default()),
             variables: RwLock::new(HashMap::new()),

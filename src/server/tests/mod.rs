@@ -575,6 +575,7 @@ fn make_test_session_mode(tr_mode: crate::config::TrMode) -> Arc<ClientSession> 
         journal_response_pending: std::sync::atomic::AtomicBool::new(false),
         journal: std::sync::Mutex::new(crate::journal_capture::SessionCapture::default()),
         journal_armed: std::sync::atomic::AtomicBool::new(false),
+        journal_cycle_dirty: std::sync::atomic::AtomicBool::new(false),
         journal_open: std::sync::atomic::AtomicBool::new(false),
         tx_state: RwLock::new(TransactionState::default()),
         variables: RwLock::new(HashMap::new()),

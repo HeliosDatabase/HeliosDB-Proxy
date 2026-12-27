@@ -1286,6 +1286,9 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         config: &ProxyConfig,
     ) {
+        if state.backend_pool.is_none() && state.sharding.is_none() {
+            return;
+        }
         if state.sharding.is_none() {
             Self::release_to_pool_if_idle(conns, node, session, state, config).await;
             #[cfg(feature = "query-cache")]
@@ -1763,6 +1766,7 @@ impl ProxyServer {
                 config.journal.max_statement_bytes,
             )),
             journal_armed: std::sync::atomic::AtomicBool::new(false),
+            journal_cycle_dirty: std::sync::atomic::AtomicBool::new(false),
             journal_open: std::sync::atomic::AtomicBool::new(false),
             tx_state: RwLock::new(TransactionState::default()),
             variables: RwLock::new(HashMap::new()),
@@ -2257,24 +2261,27 @@ impl ProxyServer {
     /// open on the old home (or an extended COPY's end) may still be running
     /// there, so its connection is cancelled before it is dropped
     /// (`abandon_conn`).
-    async fn rehome_if_moved(
+    fn check_home_moved(
+        conns: &ConnMap,
+        home_node: Option<&str>,
+        current_node: Option<&str>,
+        offload_on: bool,
+        state: &ServerState,
+        config: &ProxyConfig,
+    ) -> Option<String> {
+        let watched = if offload_on { home_node } else { current_node };
+        Self::home_moved(conns, watched, state, config)
+    }
+
+    async fn apply_rehome(
+        moved: String,
         conns: &mut ConnMap,
         nodes: [&mut Option<String>; 2],
-        offload_on: bool,
         tr: &mut TrSession,
         session: &ClientSession,
         state: &ServerState,
-        config: &ProxyConfig,
     ) {
         let [home_node, current_node] = nodes;
-        let watched = if offload_on {
-            home_node.as_deref()
-        } else {
-            current_node.as_deref()
-        };
-        let Some(moved) = Self::home_moved(conns, watched, state, config) else {
-            return;
-        };
         if tr.ext_dispatched || tr.ext_copy_end.is_some() {
             Self::abandon_conn(conns, &moved, session, state).await;
         } else {
@@ -2456,13 +2463,15 @@ impl ProxyServer {
             // Every relay of this socket shares its unpublished frame tail.
             {
                 let bc = conns.get_mut(node).expect("watch_node is in conns");
-                let (sent, ended) =
+                let (sent, ended) = if bc.response_buf.is_empty() {
+                    (0, false)
+                } else {
                     Self::forward_idle_backend_frames(stream, &mut bc.response_buf, state, watch)
-                        .await?;
-                state
-                    .metrics
-                    .bytes_sent
-                    .fetch_add(sent as u64, Ordering::Relaxed);
+                        .await?
+                };
+                if sent > 0 {
+                    super::worker_local::record_bytes_sent(&state.metrics, sent as u64);
+                }
                 // Row 21: keep idle backend watch buffers compact (`<= 2 KiB`)
                 // instead of pinning 16 KiB on every sleeping session.
                 if bc.response_buf.is_empty() {
@@ -4247,16 +4256,24 @@ impl ProxyServer {
                                 .reads_pinned
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        Box::pin(Self::rehome_if_moved(
+                        if let Some(moved) = Self::check_home_moved(
                             conns,
-                            [&mut home_node, &mut current_node],
+                            home_node.as_deref(),
+                            current_node.as_deref(),
                             offload_on,
-                            tr,
-                            session,
                             state,
                             config,
-                        ))
-                        .await;
+                        ) {
+                            Box::pin(Self::apply_rehome(
+                                moved,
+                                conns,
+                                [&mut home_node, &mut current_node],
+                                tr,
+                                session,
+                                state,
+                            ))
+                            .await;
+                        }
                         let status_before_request = session
                             .last_rfq_status
                             .load(std::sync::atomic::Ordering::Relaxed);
@@ -4566,7 +4583,10 @@ impl ProxyServer {
                         // back to the shared pool once the session is idle
                         // (never with a cycle still open on it).
                         #[cfg(feature = "pool-modes")]
-                        if !tr.ext_dispatched && tr.ext_copy_end.is_none() {
+                        if (!session_pooling || state.sharding.is_some())
+                            && !tr.ext_dispatched
+                            && tr.ext_copy_end.is_none()
+                        {
                             Self::release_used_conns(
                                 conns,
                                 current_node.as_deref(),
@@ -5125,89 +5145,89 @@ impl ProxyServer {
                         let batch = pending.split().freeze();
                         // Row 22: bidirectional pipelined relay for consecutive
                         // extended-protocol `Sync` cycles already queued in
-                        // `buffer` (zero overhead when `buffer` is empty).
-                        let cache_open_for_pipe = {
-                            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-                            {
-                                Self::extended_cache_open(session, state, config)
-                            }
-                            #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
-                            {
-                                false
-                            }
+                        // `buffer` (short-circuit before cache/policy probes when empty).
+                        let can_pipeline_sync = wait_ready && !buffer.is_empty() && {
+                            let cache_open_for_pipe = {
+                                #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                                {
+                                    Self::extended_cache_open(session, state, config)
+                                }
+                                #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+                                {
+                                    false
+                                }
+                            };
+                            let rate_or_obs_active = {
+                                #[cfg(feature = "rate-limiting")]
+                                let rl = state.rate_limiter.is_some();
+                                #[cfg(not(feature = "rate-limiting"))]
+                                let rl = false;
+                                #[cfg(feature = "query-analytics")]
+                                let qa = state.analytics.is_some();
+                                #[cfg(not(feature = "query-analytics"))]
+                                let qa = false;
+                                #[cfg(feature = "circuit-breaker")]
+                                let cb = state.circuit_breaker.is_some();
+                                #[cfg(not(feature = "circuit-breaker"))]
+                                let cb = false;
+                                #[cfg(feature = "oads")]
+                                let oads = state.load_oads().is_some();
+                                #[cfg(not(feature = "oads"))]
+                                let oads = false;
+                                #[cfg(feature = "edge-proxy")]
+                                let edge = config.edge.enabled;
+                                #[cfg(not(feature = "edge-proxy"))]
+                                let edge = false;
+                                #[cfg(feature = "wasm-plugins")]
+                                let wp = state.plugin_manager.is_some();
+                                #[cfg(not(feature = "wasm-plugins"))]
+                                let wp = false;
+                                #[cfg(feature = "query-rewriting")]
+                                let rw = state.rewriter.is_some();
+                                #[cfg(not(feature = "query-rewriting"))]
+                                let rw = false;
+                                #[cfg(feature = "multi-tenancy")]
+                                let mt = state.tenant_manager.is_some();
+                                #[cfg(not(feature = "multi-tenancy"))]
+                                let mt = false;
+                                rl || qa || cb || oads || edge || wp || rw || mt
+                            };
+                            !continues_cycle
+                                && !copy_in
+                                && !ends_refused
+                                && !tr.tx_aborted
+                                && !refused_open
+                                && !refused_flush
+                                && !cycle_refused
+                                && hook_refusal.is_none()
+                                && state.sharding.is_none()
+                                && state.mirror.is_none()
+                                && !statement_pooling
+                                && !offload_on
+                                && !session.in_transaction.load(Ordering::Relaxed)
+                                && status_before == b'I'
+                                && hold.is_none()
+                                && !track_session_locks
+                                && !session.sql_prepared_live.load(Ordering::Relaxed)
+                                && !cache_open_for_pipe
+                                && !rate_or_obs_active
+                                && !tr.restore_temp_tables
+                                && !tr.restore_cursors
+                                && config.journal.dir.is_empty()
+                                && !session.journal_armed.load(Ordering::Relaxed)
+                                && !Self::cache_needs_capture(state)
+                                && bound_effect.sets == 0
+                                && bound_effect.clears == 0
+                                && !prepares
+                                && !takes_locks
+                                && Self::cycle_is_pipeline_safe(
+                                    &batch,
+                                    held_unnamed.as_ref().map(|(m, _)| &m[..]),
+                                    &stmt_facts,
+                                    unnamed_facts.as_deref(),
+                                )
+                                && Self::peek_has_second_pipeline_cycle(&buffer, &stmt_facts)
                         };
-                        let rate_or_obs_active = {
-                            #[cfg(feature = "rate-limiting")]
-                            let rl = state.rate_limiter.is_some();
-                            #[cfg(not(feature = "rate-limiting"))]
-                            let rl = false;
-                            #[cfg(feature = "query-analytics")]
-                            let qa = state.analytics.is_some();
-                            #[cfg(not(feature = "query-analytics"))]
-                            let qa = false;
-                            #[cfg(feature = "circuit-breaker")]
-                            let cb = state.circuit_breaker.is_some();
-                            #[cfg(not(feature = "circuit-breaker"))]
-                            let cb = false;
-                            #[cfg(feature = "oads")]
-                            let oads = state.load_oads().is_some();
-                            #[cfg(not(feature = "oads"))]
-                            let oads = false;
-                            #[cfg(feature = "edge-proxy")]
-                            let edge = config.edge.enabled;
-                            #[cfg(not(feature = "edge-proxy"))]
-                            let edge = false;
-                            #[cfg(feature = "wasm-plugins")]
-                            let wp = state.plugin_manager.is_some();
-                            #[cfg(not(feature = "wasm-plugins"))]
-                            let wp = false;
-                            #[cfg(feature = "query-rewriting")]
-                            let rw = state.rewriter.is_some();
-                            #[cfg(not(feature = "query-rewriting"))]
-                            let rw = false;
-                            #[cfg(feature = "multi-tenancy")]
-                            let mt = state.tenant_manager.is_some();
-                            #[cfg(not(feature = "multi-tenancy"))]
-                            let mt = false;
-                            rl || qa || cb || oads || edge || wp || rw || mt
-                        };
-                        let can_pipeline_sync = wait_ready
-                            && !buffer.is_empty()
-                            && !continues_cycle
-                            && !copy_in
-                            && !ends_refused
-                            && !tr.tx_aborted
-                            && !refused_open
-                            && !refused_flush
-                            && !cycle_refused
-                            && hook_refusal.is_none()
-                            && state.sharding.is_none()
-                            && state.mirror.is_none()
-                            && !statement_pooling
-                            && !offload_on
-                            && !session.in_transaction.load(Ordering::Relaxed)
-                            && status_before == b'I'
-                            && hold.is_none()
-                            && !track_session_locks
-                            && !session.sql_prepared_live.load(Ordering::Relaxed)
-                            && !cache_open_for_pipe
-                            && !rate_or_obs_active
-                            && !tr.restore_temp_tables
-                            && !tr.restore_cursors
-                            && config.journal.dir.is_empty()
-                            && !session.journal_armed.load(Ordering::Relaxed)
-                            && !Self::cache_needs_capture(state)
-                            && bound_effect.sets == 0
-                            && bound_effect.clears == 0
-                            && !prepares
-                            && !takes_locks
-                            && Self::cycle_is_pipeline_safe(
-                                &batch,
-                                held_unnamed.as_ref().map(|(m, _)| &m[..]),
-                                &stmt_facts,
-                                unnamed_facts.as_deref(),
-                            )
-                            && Self::peek_has_second_pipeline_cycle(&buffer, &stmt_facts);
                         if can_pipeline_sync {
                             let first_cycle = super::relay::PipelinedSyncCycle {
                                 wire: batch,
@@ -5240,7 +5260,10 @@ impl ProxyServer {
                                 current_node = used_node;
                             }
                             #[cfg(feature = "pool-modes")]
-                            if !tr.ext_dispatched && tr.ext_copy_end.is_none() {
+                            if (!session_pooling || state.sharding.is_some())
+                                && !tr.ext_dispatched
+                                && tr.ext_copy_end.is_none()
+                            {
                                 Self::release_used_conns(
                                     conns,
                                     current_node.as_deref(),
@@ -5597,16 +5620,24 @@ impl ProxyServer {
                             (None, reply.len() as u64)
                         } else {
                             let mut fault: Option<BackendFault> = None;
-                            Box::pin(Self::rehome_if_moved(
+                            if let Some(moved) = Self::check_home_moved(
                                 conns,
-                                [&mut home_node, &mut current_node],
+                                home_node.as_deref(),
+                                current_node.as_deref(),
                                 offload_on,
-                                tr,
-                                session,
                                 state,
                                 config,
-                            ))
-                            .await;
+                            ) {
+                                Box::pin(Self::apply_rehome(
+                                    moved,
+                                    conns,
+                                    [&mut home_node, &mut current_node],
+                                    tr,
+                                    session,
+                                    state,
+                                ))
+                                .await;
+                            }
                             let fr = match tr.lost_backend.take() {
                                 Some(lost) => {
                                     fault = Some(BackendFault {
@@ -5767,7 +5798,11 @@ impl ProxyServer {
                                         &stmt_registry,
                                         hold,
                                         &ext_hooks.route,
-                                        cycle_route.clone(),
+                                        if wait_ready {
+                                            std::mem::take(&mut cycle_route)
+                                        } else {
+                                            cycle_route.clone()
+                                        },
                                     )
                                     .await
                                 }
@@ -6306,7 +6341,11 @@ impl ProxyServer {
                         // only a Sync triggers a pool release, and never while
                         // the backend still holds a cycle open.
                         #[cfg(feature = "pool-modes")]
-                        if wait_ready && !tr.ext_dispatched && tr.ext_copy_end.is_none() {
+                        if (!session_pooling || state.sharding.is_some())
+                            && wait_ready
+                            && !tr.ext_dispatched
+                            && tr.ext_copy_end.is_none()
+                        {
                             Self::release_used_conns(
                                 conns,
                                 current_node.as_deref(),

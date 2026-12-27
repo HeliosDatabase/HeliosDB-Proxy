@@ -2815,7 +2815,19 @@ impl ProxyServer {
         // named prepared read, serve hits directly with 0 backend round trips
         // before checking out or touching a backend connection.
         #[cfg(feature = "query-cache")]
-        let pre_cache_lookup = if starts_cycle
+        let ext_cache_configured = state.query_cache.is_some() || {
+            #[cfg(feature = "edge-proxy")]
+            {
+                config.edge.enabled
+            }
+            #[cfg(not(feature = "edge-proxy"))]
+            {
+                false
+            }
+        };
+        #[cfg(feature = "query-cache")]
+        let pre_cache_lookup = if ext_cache_configured
+            && starts_cycle
             && wait_ready
             && unnamed.is_none()
             && conns.get(&target).is_none_or(|b| {
@@ -4514,7 +4526,6 @@ impl ProxyServer {
                 // yields this same outcome, so hand it over directly (under
                 // the same bound) and keep the stash off every write's path.
                 let direct = ready_status.is_some()
-                    && proven == 0
                     && frame_error.is_none()
                     && !session.journal_response_pending.load(Ordering::Acquire);
                 if capture_armed && direct {
@@ -4591,24 +4602,41 @@ impl ProxyServer {
                         filtered
                     };
                     let to_client = filtered.as_ref();
-                    if pending_prefix.is_empty() {
+                    let write_res: Result<()> = if pending_prefix.is_empty() {
                         tokio::time::timeout(
                             client_write_timeout,
                             client.write_all(to_client),
                         )
                         .await
-                        .map_err(|_| ProxyError::client_error("Client write timeout"))?
-                        .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
+                        .map_err(|_| ProxyError::client_error("Client write timeout"))
+                        .and_then(|r| {
+                            r.map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))
+                        })
                     } else {
                         tokio::time::timeout(
                             client_write_timeout,
                             client.write_all_slices(&[pending_prefix, to_client]),
                         )
                         .await
-                        .map_err(|_| ProxyError::client_error("Client write timeout"))?
-                        .map_err(|e| {
-                            ProxyError::client_error(format!("Client write error: {}", e))
-                        })?;
+                        .map_err(|_| ProxyError::client_error("Client write timeout"))
+                        .and_then(|r| {
+                            r.map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))
+                        })
+                    };
+                    if let Err(err) = write_res {
+                        if capture_armed {
+                            let observed = early.or_else(|| {
+                                outcome
+                                    .take()
+                                    .and_then(|o| Self::journal_observe_sync(session, state, o))
+                            });
+                            if let Some(cycle) = observed {
+                                Box::pin(Self::journal_observe_finish(session, state, cycle)).await;
+                            }
+                        }
+                        return Err(err);
+                    }
+                    if !pending_prefix.is_empty() {
                         sent += std::mem::take(&mut pending_prefix).len() as u64;
                     }
                     sent += to_client.len() as u64;
@@ -5229,31 +5257,43 @@ impl ProxyServer {
     fn observe_prepared_commit_frames_skipping(
         frames: &[u8],
         state: &ServerState,
-        mut consumed: usize,
+        consumed: usize,
     ) -> usize {
-        let mut applied = 0usize;
-        let mut rest = frames;
-        while rest.len() >= 5 {
-            let len = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
-            if len < 4 {
-                return applied;
+        #[cfg(feature = "query-cache")]
+        {
+            if state.table_generations.is_none() {
+                return 0;
             }
-            let Some(frame) = rest.get(..len.saturating_add(1)) else {
-                return applied;
-            };
-            if frame[0] == b'E' {
-                return applied;
-            }
-            if frame[0] == b'C' && frame.get(5..) == Some(b"COMMIT PREPARED\0".as_slice()) {
-                if consumed > 0 {
-                    consumed -= 1;
-                } else if Self::journal_apply_raw_prepared(state) {
-                    applied = applied.saturating_add(1);
+            let mut consumed = consumed;
+            let mut applied = 0usize;
+            let mut rest = frames;
+            while rest.len() >= 5 {
+                let len = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
+                if len < 4 {
+                    return applied;
                 }
+                let Some(frame) = rest.get(..len.saturating_add(1)) else {
+                    return applied;
+                };
+                if frame[0] == b'E' {
+                    return applied;
+                }
+                if frame[0] == b'C' && frame.get(5..) == Some(b"COMMIT PREPARED\0".as_slice()) {
+                    if consumed > 0 {
+                        consumed -= 1;
+                    } else if Self::journal_apply_raw_prepared(state) {
+                        applied = applied.saturating_add(1);
+                    }
+                }
+                rest = &rest[frame.len()..];
             }
-            rest = &rest[frame.len()..];
+            applied
         }
-        applied
+        #[cfg(not(feature = "query-cache"))]
+        {
+            let _ = (frames, state, consumed);
+            0
+        }
     }
 
     /// Publish only whole validated frames, keeping the remainder on its socket.

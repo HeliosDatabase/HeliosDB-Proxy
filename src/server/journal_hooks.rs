@@ -88,9 +88,10 @@ impl ProxyServer {
         session: &ClientSession,
         outcome: &mut crate::journal_capture::ResponseOutcome,
     ) {
-        if !session
-            .journal_response_pending
-            .swap(false, Ordering::AcqRel)
+        if !session.journal_response_pending.load(Ordering::Acquire)
+            || !session
+                .journal_response_pending
+                .swap(false, Ordering::AcqRel)
         {
             return;
         }
@@ -109,9 +110,10 @@ impl ProxyServer {
     }
 
     fn journal_clear_response(session: &ClientSession) {
-        if session
-            .journal_response_pending
-            .swap(false, Ordering::AcqRel)
+        if session.journal_response_pending.load(Ordering::Acquire)
+            && session
+                .journal_response_pending
+                .swap(false, Ordering::AcqRel)
         {
             drop(
                 session
@@ -135,6 +137,14 @@ impl ProxyServer {
         sql: &str,
         starts_cycle: bool,
     ) {
+        if starts_cycle
+            && !session.journal_armed.load(Ordering::Relaxed)
+            && !session.journal_cycle_dirty.load(Ordering::Relaxed)
+            && !session.journal_response_pending.load(Ordering::Acquire)
+            && crate::journal_capture::is_plain_untracked_simple_read(sql)
+        {
+            return;
+        }
         Self::journal_register_string(session, starts_cycle, |cap| cap.register_simple(sql));
     }
 
@@ -162,6 +172,11 @@ impl ProxyServer {
             cap.begin_cycle();
         }
         let armed = register(&mut cap);
+        if starts_cycle {
+            session.journal_cycle_dirty.store(armed, Ordering::Relaxed);
+        } else if armed {
+            session.journal_cycle_dirty.store(true, Ordering::Relaxed);
+        }
         if armed {
             session.journal_armed.store(true, Ordering::Relaxed);
         }
@@ -215,6 +230,12 @@ impl ProxyServer {
                 _ => {}
             }
             i += 1 + len;
+        }
+        let dirty = executed || cap.armed();
+        if starts_cycle {
+            session.journal_cycle_dirty.store(dirty, Ordering::Relaxed);
+        } else if dirty {
+            session.journal_cycle_dirty.store(true, Ordering::Relaxed);
         }
         if cap.armed() || (flush && executed) {
             session.journal_armed.store(true, Ordering::Relaxed);
@@ -318,7 +339,15 @@ impl ProxyServer {
     /// The returned guard must not be held across an await.
     pub(super) async fn journal_source(
         session: &ClientSession,
-    ) -> parking_lot::MutexGuard<'_, crate::transaction_journal::SourceIdentity> {
+    ) -> parking_lot::MappedMutexGuard<'_, crate::transaction_journal::SourceIdentity> {
+        parking_lot::MutexGuard::map(Self::journal_source_with_node(session).await, |c| {
+            &mut c.source
+        })
+    }
+
+    async fn journal_source_with_node(
+        session: &ClientSession,
+    ) -> parking_lot::MutexGuard<'_, super::session::CachedJournalIdentity> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let generation = session.journal_identity_generation.load(Acquire);
         if session.journal_identity_resolved.load(Acquire) != generation {
@@ -347,11 +376,11 @@ impl ProxyServer {
                 .or_else(|| session.tenant.get().map(|plan| plan.id().to_owned()))
                 .or(configured_tenant);
             let mut identity = session.journal_identity.lock();
-            identity.client_addr = session.client_addr.to_string();
-            identity.user = user;
-            identity.database = database;
-            identity.tenant = tenant;
-            identity.session_settings = settings;
+            identity.source.client_addr = session.client_addr.to_string();
+            identity.source.user = user;
+            identity.source.database = database;
+            identity.source.tenant = tenant;
+            identity.source.session_settings = settings;
             // The generation read before the variables: a change that raced
             // this resolution leaves the identity stale for the next call.
             session.journal_identity_resolved.store(generation, Release);
@@ -359,9 +388,10 @@ impl ProxyServer {
         let node = session.current_node.read().await;
         let backend = node.as_deref().unwrap_or_default();
         let mut identity = session.journal_identity.lock();
-        if identity.backend != backend {
-            identity.backend.clear();
-            identity.backend.push_str(backend);
+        if identity.source.backend != backend {
+            identity.source.backend.clear();
+            identity.source.backend.push_str(backend);
+            identity.node_id = crate::journal_capture::node_id_for_backend(backend);
         }
         identity
     }
@@ -381,12 +411,31 @@ impl ProxyServer {
             return;
         }
         let node_id = crate::journal_capture::node_id_for_backend(&source.backend);
-        let tenant_journal_budget = source
-            .tenant
-            .as_deref()
-            .and_then(|tenant| state.tenant_slots.budget(tenant))
-            .and_then(|budget| budget.journal_budget())
-            .cloned();
+        Self::journal_apply_with_node(state, ops, source, node_id, session_id, local, true);
+    }
+
+    fn journal_apply_with_node(
+        state: &ServerState,
+        ops: Vec<crate::journal_capture::JournalOp>,
+        source: &crate::transaction_journal::SourceIdentity,
+        node_id: crate::NodeId,
+        session_id: Uuid,
+        local: &mut Option<crate::transaction_journal::TransactionJournalEntry>,
+        check_tenant_budget: bool,
+    ) {
+        if ops.is_empty() {
+            return;
+        }
+        let tenant_journal_budget = check_tenant_budget
+            .then(|| {
+                source
+                    .tenant
+                    .as_deref()
+                    .and_then(|tenant| state.tenant_slots.budget(tenant))
+                    .and_then(|budget| budget.journal_budget())
+                    .cloned()
+            })
+            .flatten();
         let applying = std::time::Instant::now();
         let applied = crate::journal_capture::apply_ops_with_tenant_budget(
             &state.transaction_journal,
@@ -526,12 +575,13 @@ impl ProxyServer {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .note_raw_prepared_published(applied, retained);
+            session.journal_cycle_dirty.store(true, Ordering::Relaxed);
         }
     }
 
+    #[cfg(feature = "query-cache")]
     pub(super) fn journal_apply_raw_prepared(state: &ServerState) -> bool {
-        #[cfg(feature = "query-cache")]
-        let query = if let Some(g) = state.table_generations.as_ref() {
+        if let Some(g) = state.table_generations.as_ref() {
             match state.query_cache.as_ref() {
                 Some(q) => q.invalidate_all(),
                 None => g.invalidate_all(),
@@ -539,13 +589,7 @@ impl ProxyServer {
             true
         } else {
             false
-        };
-        #[cfg(not(feature = "query-cache"))]
-        let query = {
-            let _ = state;
-            false
-        };
-        query
+        }
     }
 
     /// Phase 1 of observing a completed cycle, synchronous and run before
@@ -558,7 +602,8 @@ impl ProxyServer {
         mut outcome: crate::journal_capture::ResponseOutcome,
     ) -> Option<ObservedCycle> {
         Self::journal_merge_response(session, &mut outcome);
-        let armed = session.journal_armed.swap(false, Ordering::Relaxed);
+        let armed = session.journal_armed.load(Ordering::Relaxed)
+            && session.journal_armed.swap(false, Ordering::Relaxed);
         // A statement the capture cannot see may have written anything
         // (`cache_unseen_write`): every cached result is retired before the
         // client has the answer, and a transaction it leaves open retires
@@ -592,6 +637,9 @@ impl ProxyServer {
             session
                 .journal_open
                 .store(cap.in_transaction(), Ordering::Relaxed);
+            session
+                .journal_cycle_dirty
+                .store(cap.has_raw_prepared(), Ordering::Relaxed);
             ops
         };
         Self::journal_process_ops(session, state, ops)
@@ -657,21 +705,30 @@ impl ProxyServer {
         state: &ServerState,
         cycle: ObservedCycle,
     ) {
-        #[cfg(feature = "edge-proxy")]
-        if cycle.ops.iter().any(|op| {
-            matches!(
-                op,
-                crate::journal_capture::JournalOp::Commit { .. }
-                    | crate::journal_capture::JournalOp::AutoCommit { .. }
-                    | crate::journal_capture::JournalOp::PreparedCommitted
-            )
-        }) {
-            let config = state.live_config.load();
-            if config.edge.enabled {
-                // The journal's commit boundary is the first point where a
-                // transaction's writes are durable. Unknown scope flushes all.
-                Self::edge_invalidate_write(state, &config, Vec::new()).await;
+        if cycle.ops.is_empty() {
+            #[cfg(feature = "query-cache")]
+            if !cycle.purge.is_empty() {
+                if let Some(qc) = state.query_cache.as_ref() {
+                    qc.purge_tables(&cycle.purge).await;
+                }
             }
+            return;
+        }
+        let live_cfg = state.live_config.load();
+        #[cfg(feature = "edge-proxy")]
+        if live_cfg.edge.enabled
+            && cycle.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    crate::journal_capture::JournalOp::Commit { .. }
+                        | crate::journal_capture::JournalOp::AutoCommit { .. }
+                        | crate::journal_capture::JournalOp::PreparedCommitted
+                )
+            })
+        {
+            // The journal's commit boundary is the first point where a
+            // transaction's writes are durable. Unknown scope flushes all.
+            Self::edge_invalidate_write(state, &live_cfg, Vec::new()).await;
         }
         #[cfg(feature = "query-cache")]
         if !cycle.purge.is_empty() {
@@ -679,14 +736,48 @@ impl ProxyServer {
                 qc.purge_tables(&cycle.purge).await;
             }
         }
-        if cycle.ops.is_empty() || !state.live_config.load().tr_enabled {
+        if !live_cfg.tr_enabled {
+            return;
+        }
+        let has_tenant_budgets = state.tenant_slots.has_budgets();
+        let identity_stale = session.journal_identity_resolved.load(Ordering::Acquire)
+            != session.journal_identity_generation.load(Ordering::Acquire);
+        let needs_source = has_tenant_budgets
+            || identity_stale
+            || cycle.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    crate::journal_capture::JournalOp::Begin { .. }
+                        | crate::journal_capture::JournalOp::AutoCommit { .. }
+                )
+            });
+        if !needs_source {
+            let empty_source = crate::transaction_journal::SourceIdentity::default();
+            let mut cap = session.journal.lock().unwrap_or_else(|e| e.into_inner());
+            Self::journal_apply_with_node(
+                state,
+                cycle.ops,
+                &empty_source,
+                crate::NodeId(Uuid::nil()),
+                session.id,
+                cap.active_mut(),
+                false,
+            );
             return;
         }
         // The source identity is the only thing that awaits; it is read
         // before the capture lock so nothing is held across an await.
-        let source = Self::journal_source(session).await;
+        let identity = Self::journal_source_with_node(session).await;
         let mut cap = session.journal.lock().unwrap_or_else(|e| e.into_inner());
-        Self::journal_apply(state, cycle.ops, &source, session.id, cap.active_mut());
+        Self::journal_apply_with_node(
+            state,
+            cycle.ops,
+            &identity.source,
+            identity.node_id,
+            session.id,
+            cap.active_mut(),
+            has_tenant_budgets,
+        );
     }
 
     /// Whether the journal capture must run for the caches even when TR is
@@ -796,6 +887,7 @@ impl ProxyServer {
     pub(super) fn journal_discard(session: &ClientSession, status: u8) {
         Self::journal_clear_response(session);
         session.journal_armed.store(false, Ordering::Relaxed);
+        session.journal_cycle_dirty.store(false, Ordering::Relaxed);
         #[cfg(feature = "query-cache")]
         session.cache_unseen_write.store(false, Ordering::Relaxed);
         let mut cap = session.journal.lock().unwrap_or_else(|e| e.into_inner());

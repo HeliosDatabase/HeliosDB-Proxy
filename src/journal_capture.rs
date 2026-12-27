@@ -573,6 +573,13 @@ fn classify_string(sql: &str) -> (StmtKind, bool, StringControl) {
     (kind, true, control)
 }
 
+/// Whether a simple-query string is a plain read that neither touches
+/// savepoints nor ends a transaction (so a clean, idle capture can skip it).
+pub(crate) fn is_plain_untracked_simple_read(sql: &str) -> bool {
+    let (kind, _multi, control) = classify_string(sql);
+    kind == StmtKind::Read && !control.savepoint && !control.ends
+}
+
 /// One `CommandComplete`-class completion the backend produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completion {
@@ -826,6 +833,10 @@ impl SessionCapture {
     /// Whether anything registered in this cycle needs its outcome.
     pub fn armed(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    pub(crate) fn has_raw_prepared(&self) -> bool {
+        self.raw_prepared_published > 0
     }
 
     /// Start a request/response cycle (a simple query, or an extended batch

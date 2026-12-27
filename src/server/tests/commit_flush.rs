@@ -686,3 +686,126 @@ async fn commit_flush_future_bound_portal_survives_commit_observation() {
         "INSERT INTO ledger VALUES(2)"
     );
 }
+
+#[tokio::test]
+async fn single_chunk_commit_and_rfq_survives_client_write_failure() {
+    let server = server();
+    let session = make_test_session();
+    open_write(&server, &session, false).await;
+    ProxyServer::journal_register_simple_cycle(&session, "COMMIT", true);
+    let (mut backend, mut source) = pair().await;
+    let (socket, _recipient) = pair().await;
+    let mut client = ClientStream::Plain(socket);
+    client.shutdown().await.unwrap();
+    let wire = [done("COMMIT"), frame(b'Z', b"I")].concat();
+    source.write_all(&wire).await.unwrap();
+    let failure = tokio::time::timeout(
+        Duration::from_secs(2),
+        ProxyServer::stream_until_ready_buffered(
+            &mut client,
+            &mut backend,
+            &mut BytesMut::new(),
+            &session,
+            &server.state,
+            0,
+        ),
+    )
+    .await
+    .unwrap()
+    .expect_err("closed client write half");
+    assert!(failure.error.to_string().contains("Client write"));
+    assert_eq!(
+        committed(&server),
+        1,
+        "direct single-chunk COMMIT+RFQ must still settle before returning client write error"
+    );
+    ProxyServer::journal_close(&session, &server.state).await;
+    assert_eq!(committed(&server), 1);
+}
+
+#[tokio::test]
+async fn plain_simple_read_bypasses_journal_lock_without_hiding_writes() {
+    use crate::journal_capture::is_plain_untracked_simple_read;
+
+    assert!(is_plain_untracked_simple_read("SELECT 1"));
+    assert!(is_plain_untracked_simple_read(
+        "SELECT abalance FROM pgbench_accounts WHERE aid = 1"
+    ));
+    assert!(!is_plain_untracked_simple_read("BEGIN"));
+    assert!(!is_plain_untracked_simple_read(
+        "UPDATE pgbench_accounts SET abalance = 1 WHERE aid = 1"
+    ));
+    assert!(!is_plain_untracked_simple_read("INSERT INTO t VALUES (1)"));
+    assert!(!is_plain_untracked_simple_read("COMMIT"));
+    assert!(!is_plain_untracked_simple_read("SAVEPOINT s1"));
+    assert!(!is_plain_untracked_simple_read("SELECT fn()"));
+
+    let server = server();
+    let session = make_test_session();
+    ProxyServer::journal_register_simple_cycle(&session, "SELECT 1", true);
+    assert!(!session.journal_armed.load(Ordering::Relaxed));
+    assert!(!session.journal_cycle_dirty.load(Ordering::Relaxed));
+
+    settled(&server, &session, "BEGIN", "BEGIN", b'T').await;
+    ProxyServer::journal_register_simple_cycle(&session, "SELECT 1", true);
+    assert!(!session.journal_armed.load(Ordering::Relaxed));
+    assert!(!session.journal_cycle_dirty.load(Ordering::Relaxed));
+    settled(
+        &server,
+        &session,
+        "UPDATE ledger SET value = 42",
+        "UPDATE 1",
+        b'T',
+    )
+    .await;
+    settled(&server, &session, "COMMIT", "COMMIT", b'I').await;
+    assert_eq!(committed(&server), 1);
+}
+
+#[tokio::test]
+async fn journal_source_caches_node_id_and_preserves_begin_source_without_budgets() {
+    let server = server();
+    assert!(!server.state.tenant_slots.has_budgets());
+    let session = make_test_session();
+    {
+        let mut vars = session.variables.write().await;
+        vars.insert("user".into(), "alice".into());
+        vars.insert("database".into(), "appdb".into());
+    }
+    *session.current_node.write().await = Some("node-a:5432".into());
+    {
+        let source = ProxyServer::journal_source(&session).await;
+        assert_eq!(source.backend, "node-a:5432");
+    }
+    let node_a_id = crate::journal_capture::node_id_for_backend("node-a:5432");
+    assert_eq!(session.journal_identity.lock().node_id, node_a_id);
+
+    settled(&server, &session, "BEGIN", "BEGIN", b'T').await;
+    // Changing node mid-transaction without tenant budgets does not clobber BEGIN's source.
+    *session.current_node.write().await = Some("node-b:5432".into());
+    settled(
+        &server,
+        &session,
+        "UPDATE ledger SET value = 7",
+        "UPDATE 1",
+        b'T',
+    )
+    .await;
+    settled(&server, &session, "COMMIT", "COMMIT", b'I').await;
+
+    let history = server.state.transaction_journal.committed_after(0).await;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].node_id, node_a_id);
+    assert_eq!(history[0].source.user, "alice");
+    assert_eq!(history[0].source.database, "appdb");
+    assert_eq!(history[0].source.backend, "node-a:5432");
+
+    {
+        let source = ProxyServer::journal_source(&session).await;
+        assert_eq!(source.backend, "node-b:5432");
+    }
+    assert_eq!(
+        session.journal_identity.lock().node_id,
+        crate::journal_capture::node_id_for_backend("node-b:5432")
+    );
+}
