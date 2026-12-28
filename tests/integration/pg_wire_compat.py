@@ -299,7 +299,7 @@ def main():
     parser.add_argument("--nano-pass", default="")
     parser.add_argument("--nano-db", default="postgres")
     parser.add_argument("--start-nano-docker", action="store_true")
-    parser.add_argument("--nano-image", default="ghcr.io/heliosdatabase/heliosdb-nano:4.42.1")
+    parser.add_argument("--nano-image", default="ghcr.io/heliosdatabase/heliosdb-nano:5.5.0")
     args = parser.parse_args()
 
     nano_container = None
