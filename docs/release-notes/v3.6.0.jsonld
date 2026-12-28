@@ -1,0 +1,143 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy#software",
+      "name": "HeliosProxy",
+      "alternateName": [
+        "heliosdb-proxy",
+        "HeliosDB-Proxy"
+      ],
+      "applicationCategory": "DeveloperApplication",
+      "applicationSubCategory": "Database Proxy",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (x86_64, aarch64)",
+      "softwareVersion": "3.6.0",
+      "datePublished": "2026-12-28",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com/heliosproxy.html",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Proxy",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/releases/3.6.0.md",
+      "programmingLanguage": "Rust",
+      "description": "Apache-2.0 single-binary Rust PostgreSQL wire-protocol (v3.0 and PG 18 v3.2) proxy enforcing #![forbid(unsafe_code)], defaulting to thread_per_core runtime (pin_cores = false; work_stealing opt-out), combining connection pooling with fair direct handoff, RLS GUC multiplexing, failover-safe Verified Transaction Replay, exact WAL LSN causal read-your-writes, coordinator-free 1-hop 16,384-slot sharding (preview), pg_depend-verified L1/L2/L3 caching with HMAC-SHA256 invalidation streams, crash-safe hash-chained audit trail, zero-trust auth, WASM plugins (ABI 1.1), opt-in Open Agent-Data Standards hooks, and HTTP /sql, GraphQL, and 13-tool governed MCP gateways with opt-in OTLP request tracing."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/releases/3.6.0.md",
+      "headline": "HeliosProxy 3.6.0 release notes: default thread_per_core runtime, unified admission, streaming sharding, HMAC invalidation stream, durable audit trail, and Nano 5.5.0 CI",
+      "datePublished": "2026-12-28",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/top-arena-durability-parity-2026-12.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/ha-lab-results.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/compatibility.md"
+      ]
+    },
+    {
+      "@type": "Dataset",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.json",
+      "name": "HeliosProxy 3.6.0 Paired User-Path Gates & 128-Cell thread_per_core Matrix",
+      "description": "Machine-readable benchmark results for HeliosProxy 3.6.0 on PostgreSQL 18.4 and HeliosDB-Nano 5.5.0: 40/40 paired user-path cells passing with 0 regressions > 3.0% (v3.5.1 to v3.6.0 prepared mean TPS +16.27% PG / +17.36% Nano; c=64 RSS 93.0 MB) and the 128-cell Row 16 thread_per_core matrix passing PROMOTE_DEFAULT (0/128 regressions; pin_cores = true +36.25% mean TPS, pin_cores = false +35.18%).",
+      "datePublished": "2026-12-28",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "creator": {
+        "@type": "Organization",
+        "name": "HeliosDB"
+      },
+      "distribution": {
+        "@type": "DataDownload",
+        "encodingFormat": "application/json",
+        "contentUrl": "https://github.com/HeliosDatabase/HeliosDB-Proxy/raw/main/docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.json"
+      },
+      "measurementTechnique": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.md",
+      "variableMeasured": [
+        "pgbench transactions per second (tps)",
+        "pgbench p99 latency (ms)",
+        "proxy RSS memory (MB)",
+        "thread_per_core vs work_stealing delta (pct)"
+      ]
+    },
+    {
+      "@type": "Dataset",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/summary.json",
+      "name": "HeliosProxy Durability-Parity Arena, Sharded OLTP, HA Failover & 3.6.0 Summary",
+      "description": "Machine-readable summary of HeliosProxy benchmarks including 27 pgbench durability-parity arena runs across HeliosDB-Nano v5.0.0, PostgreSQL 18.4 HA, and Citus 13.0.1 (0 failed transactions) with HeliosProxy 3.3.1, October 2026 HA chaos lab failover runs (0 lost, 0 phantom, 0 unknown), Criterion cache/journal microbenchmarks, and HeliosProxy 3.6.0 user-path and thread_per_core matrix summaries.",
+      "datePublished": "2026-12-28",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "creator": {
+        "@type": "Organization",
+        "name": "HeliosDB"
+      },
+      "distribution": {
+        "@type": "DataDownload",
+        "encodingFormat": "application/json",
+        "contentUrl": "https://github.com/HeliosDatabase/HeliosDB-Proxy/raw/main/docs/benchmarks/summary.json"
+      },
+      "measurementTechnique": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/README.md",
+      "variableMeasured": [
+        "pgbench transactions per second (tps)",
+        "proxy queries per second (qps)",
+        "standby read offload rate (pct)",
+        "failover write gap and lost/phantom transaction counts",
+        "criterion cache/journal lookup latency (ns)"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What is HeliosProxy (heliosdb-proxy) v3.6.0?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosProxy v3.6.0 is an Apache-2.0 single-binary Rust PostgreSQL wire-protocol (v3.0 and PG 18 v3.2) proxy enforcing #![forbid(unsafe_code)]. It defaults to the thread_per_core runtime (pin_cores = false; work_stealing opt-out) and combines pooling with fair direct handoff, RLS GUC multiplexing, failover-safe Verified Transaction Replay, causal WAL LSN routing, coordinator-free 16,384-slot sharding (preview), catalog-verified caching with HMAC-SHA256 invalidation streams, a crash-safe hash-chained audit trail, zero-trust auth, WASM plugins (ABI 1.1), opt-in OADS hooks (--features oads), and HTTP /sql, GraphQL, and 13-tool governed MCP gateways with opt-in OTLP tracing (--features observability)."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "What runtime defaults changed in HeliosProxy v3.6.0?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Starting in v3.6.0, [runtime] mode = \"thread_per_core\" with pin_cores = false and driver = \"auto\" is the default. Dedicated Linux PostgreSQL hosts should set pin_cores = true (+39.59% mean TPS vs. work_stealing in the 128-cell matrix); co-located HeliosDB-Nano and container hosts keep pin_cores = false (+36.77% mean TPS). mode = \"work_stealing\" remains available as an opt-out."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How does failover-safe Transaction Replay (tr_mode) prevent silent corruption or duplicate commits?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Transaction Replay is bounded and fail-closed: ambiguous COMMIT outcomes whose network ACK was lost never retry and return SQLSTATE 08007, replayed statements compare response row digests and issue ROLLBACK plus SQLSTATE 40001 on divergence, SERIALIZABLE/REPEATABLE READ transactions never replay, and by default sessions holding cursors, temporary tables, LISTEN registrations, or advisory locks fail closed with 08006. In PostgreSQL 18.4 HA chaos lab runs of 13 October 2026 (a pre-release build of 2.1.0), promote-under-load (2,452/2,454 committed) and stop-old-primary (2,367/2,371 committed) recorded 0 lost, 0 phantom, and 0 unknown transactions."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can HeliosProxy horizontally shard PostgreSQL 14-18 or Amazon RDS without Citus extensions?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes (currently marked preview). Enabling [sharding] adds 16,384-slot hdb_slot_v1, pg_hash, list, range, schema, and tenant routing in the wire proxy with zero C extensions required, including Extended Protocol (-M prepared) SHARD REFERENCE fan-out, streaming k-way merge and binary COPY splitting, per-shard replication groups, fsync-logged SQL 2PC or auto_1pc_nano, durable HD001-HD003 slot handover recovery, and per-shard physical standby read offload. Live v3.6.0 gates passed 89/89 on 4-PG 18.4 sharding_battery (0 differ across 2,018 statements, 30/30 2PC crashes clean) and 1/1 on 2-shard HeliosDB-Nano 5.5.0 handover (1.25 s). 29 Expect::Fails cases remain tracked in tests/sharding_battery/known.rs."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Which tests and benchmarks were verified for HeliosProxy v3.6.0?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosProxy v3.6.0 passed 4,021 Rust tests on default thread_per_core (3,792 in src/, 21 in binaries, 207 in tests/ including 30/30 fault_matrix, 13/13 wasm_plugin_e2e, turmoil DST, and proptest fuzz, plus 1 doc test), live 4-PG 18.4 sharding_battery (89/89), live 2-shard Nano 5.5.0 handover (1/1), CI integration suites on PG 18 and Nano 5.5.0 (12/12 steps success), 40/40 paired user-path cells (0 regressions > 3.0%), and the 128-cell Row 16 thread_per_core matrix (PROMOTE_DEFAULT, 0/128 regressions). The crate enforces #![forbid(unsafe_code)]."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How do I install HeliosProxy v3.6.0?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Download prebuilt SHA-256-verified Linux (glibc 2.28 or newer) and macOS binaries plus CycloneDX SBOM from GitHub Releases (Linux x86_64/aarch64 and macOS x86_64/aarch64 with all-features,postgres-topology,oads,observability), run scripts/install.sh, pull multi-arch ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.6.0 (linux/amd64 and linux/arm64), install via Homebrew tap HeliosDatabase/homebrew-tap, or install from crates.io via cargo install heliosdb-proxy --locked --features \"all-features,postgres-topology,oads,observability\" for the same feature set."
+          }
+        }
+      ]
+    }
+  ]
+}

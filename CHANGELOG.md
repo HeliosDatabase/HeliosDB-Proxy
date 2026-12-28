@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.0] - 2026-12-28
+
+Major correctness, performance, observability, and runtime release. Promotes `[runtime] mode = "thread_per_core"` (`pin_cores = false`, `driver = "auto"`) to default with subsystem tuning configs/docs, unifies statement admission and sharded transactions, adds streaming k-way merge and binary `COPY` sharding, replaces the unauthenticated peer cache mesh with an HMAC-SHA256 invalidation stream, adds a crash-safe hash-chained audit trail, upgrades CI integration tests to HeliosDB-Nano `5.5.0`, and commits full `3.6.0` paired user-path and 128-cell matrix benchmark evidence. `[sharding]` remains marked **`preview`**, and `[pool_mode] reset_on_owner_change` defaults to `false`. Notes: [docs/releases/3.6.0.md](docs/releases/3.6.0.md).
+
+### Changed
+
+- **Default runtime promoted to `thread_per_core`:** `[runtime] mode = "thread_per_core"`, `pin_cores = false`, and `driver = "auto"` are now the defaults (`work_stealing` remains available as config/CLI opt-out for CPU-heavy WASM hooks, gateway-dominated workloads, or skewed long-lived session pools). Shipped configs and docs recommend `pin_cores = true` on dedicated Linux PostgreSQL hosts (`+39.59%` mean TPS vs. `work_stealing`) and `pin_cores = false` on co-located HeliosDB-Nano/container hosts (`+36.77%` mean TPS vs. `work_stealing`).
+- **CI integration upgraded to HeliosDB-Nano `5.5.0`:** bumps `.github/workflows/ci.yml` (`integrate-nano`, non-blocking), `tests/integration/engine_compat_matrix.py`, and `tests/integration/pg_wire_compat.py` from `4.42.1` to `5.5.0` (with `HELIOSDB_TLS=off` on plaintext test containers).
+- **CI & hygiene cleanup:** drops unused dependencies (`config`, `anyhow`, `tokio-util`), deduplicates `ha-tr` CI entries, eliminates Rust `1.86` warnings, and stabilizes timing-sensitive tests (`unique_free_port()`).
+- **Benchmarks & evidence committed:** adds `docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.{md,json}` and updates `docs/benchmarks/summary.json` (`40/40` paired user-path cells `0` regressions; 128-cell Row 16 matrix `PROMOTE_DEFAULT`, `0/128` regressions, up to `+94.4%` stacked over `3.5.1` on PG `18.4` and `+88.9%` on Nano `5.5.0`).
+
+### Added
+
+- **Single admission pipeline across all entry points:** unifies simple, extended, sharded, HTTP `/sql`, GraphQL, and MCP admission order (tenant filter, rewrite rules, plugins, limits), adds HTTP `/sql` extended-protocol binding, honors `X-Helios-Read-Consistency`, and parses startup `options` (`tenant`, `min_lsn`, `resume_token`).
+- **Provable shard routing & opt-in `hash_mode = "strict_v2"`:** router proves the target shard for every statement in a batch or refuses (`0A000`); `hash_mode = "strict_v2"` fixes whitespace-trimming and `"null"` key coercion opt-in ahead of `4.0`.
+- **Per-shard replication groups & fixed home shard:** unlisted tables, sequences, and advisory locks route to one fixed home shard; each shard follows its own replication promotion.
+- **Exact binary codec, streaming k-way merge & binary `COPY` split:** lifts multi-shard binary `numeric`/date/array `0A000` refusals and streams sorted multi-shard results under bounded memory.
+- **Durable slot handover state machine (`HD001`–`HD003`):** monotonic handover recovery verified against live 2-shard HeliosDB-Nano `5.5.0` (`1/1` drill).
+- **Direct fair connection handoff & deferred session admission:** hands released pooled connections directly to waiting sessions instead of closing them under contention; opt-in `reset_on_owner_change` tracks connection owners (kept default `false`).
+- **Authenticated cache invalidation stream:** replaces the unauthenticated peer cache mesh with an HMAC-SHA256 invalidation stream and per-lease cache eligibility with L1 simple-query isolation and backend-less hits.
+- **Crash-safe hash-chained audit trail & `AuditPolicy`:** durable `fsync` audit trail preserving chained records across `kill -9`.
+- **Plugin ABI `1.1` & fail-closed guard hooks:** adds monotonic clock, atomic counters, version check, and fail-closed refusal on unchecked guard inputs with constant hook cost.
+- **Behavioral `capability_gate` (`23/23`), deterministic release manifests & per-tenant admin controls:** adds `heliosdb-proxy manifest --out <dir>` (`scripts/release/emit-manifests.sh`), per-tenant rate/cache admin endpoints, `TenantQuota` persistence, latency histograms, atomic refusal counters, per-node/shard timing and PG client spans, and `thread_per_core` CI + compatibility diagnostics.
+
+### Fixed
+
+- **Simple-protocol `transaction/16/read` regression & hot-path trims:** recovers the `3.5.0` simple-read regression and eliminates hot-path journal-lock contention, per-query boxing, `open_conn`/handoff allocations, and `2K`/`16K` buffer churn (`v3.5.1` → `v3.6.0` prepared mean TPS `+16.27%` PG / `+17.36%` Nano; `c=64` RSS `130.1 → 93.0 MB`).
+- **Unified cross-shard transactions & locked 2PC journal reads:** brings split `INSERT` and `COPY` inside the client transaction, enforces exclusive journal ownership (`owner.lock` + `HJ03` gap visibility), preserves non-2PC `COPY` SQLSTATE and `08007` unknown outcomes.
+- **Typed backend failures, monotonic timeline fencing & persistent promotion votes:** classifies backend failures without string scanning, rejects stale timelines in `primary_tracker`, persists `[auto_promote]` votes for one successor per outage, adds configurable `auto_promote.state_path`, and unifies `PlannedMoveBarrier` / `TxMirrorBuffer` across extended and gateway writes.
+- **Test listening-log parsers under default `thread_per_core`:** updates `tests/fault_matrix/daemon.rs` and `scripts/regress/cache-semantic-drill.py` to accept both `work_stealing` and `thread_per_core` startup log lines.
+
+### Known Notes
+
+- **`[sharding]` remains `preview`:** `29` `Expect::Fails` entries remain in `tests/sharding_battery/known.rs` (down from `66` in `3.5.0`; `34` `Fixed`, `11` `Expect::Refused`).
+- **`reset_on_owner_change` defaults to `false`:** opt-in `true` hit `ERROR: prepared statement "P_0" already exists` on same-owner `transaction` pool reuse under `pgbench -M prepared` (targeted for `3.6.1`).
+- **Idle session footprint (`--release`):** measured `28.6 KiB` vs. the `20 KiB` target (debug CI `<= 32 KiB` passes; targeted for `3.6.1`).
+
 ## [3.5.1] - 2026-12-26
 
 Patch release fixing a static-failover Transaction Replay race where a session stayed bound to an unhealthy home node, plus test, performance-gate, and CI toolchain hardening. No configuration or protocol changes from `3.5.0`. Notes: [docs/releases/3.5.1.md](docs/releases/3.5.1.md).

@@ -41,17 +41,28 @@
 //!
 //! # Tests & Measurements
 //!
-//! - **Tests of `3.5.0`:** `3,761` Rust tests passed (`3,639`
-//!   in `src/`, `20` in the binaries, `101` in `tests/`,
-//!   `1` documentation test), among them `turmoil` deterministic
-//!   simulation and `proptest` differential fuzz suites. The crate enforces
+//! - **Tests of `3.6.0`:** `4,021` Rust tests passed (`3,792`
+//!   in `src/`, `21` in the binaries, `207` in `tests/`,
+//!   `1` documentation test) on default `thread_per_core`, including
+//!   `turmoil` deterministic simulation, `proptest` differential fuzz suites,
+//!   and the 30-case real-daemon `fault_matrix`. Live server gates also
+//!   passed: 4-PG 18.4 `sharding_battery` (`89/89`, `0` differ across `2,018`
+//!   statements, `30/30` 2PC crashes clean) and 2-shard HeliosDB-Nano `5.5.0`
+//!   `HD001`–`HD003` handover (`1/1`, `1.25s`). The crate enforces
 //!   `#![forbid(unsafe_code)]`.
-//! - **Runs with earlier versions, not repeated for `3.5.0`:** `124/124` live
+//! - **Runs with earlier versions, not repeated for `3.6.0`:** `124/124` live
 //!   multi-engine matrix checks across 13 PG-wire targets, recorded for `3.3.2`.
 //! - **HA chaos lab (`docs/ha-lab-results.md`), 13 October 2026, pre-release
 //!   build of `2.1.0`:** `2,452 / 2,454` transfers committed under `SIGKILL`
 //!   primary promotion and `2,367 / 2,371` under unfenced old-primary return —
 //!   `0` lost, `0` phantom, `0` unknown, and `0` split-brain writes acknowledged.
+//! - **3.6.0 paired user-path & `thread_per_core` matrix
+//!   (`docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.md`):** `40/40`
+//!   user-path cells passed with `0` regressions (`v3.5.1` → `v3.6.0` prepared
+//!   mean TPS `+16.27%` PG / `+17.36%` Nano); 128-cell `thread_per_core`
+//!   matrix passed `PROMOTE_DEFAULT` (`0/128` regressions; `pin_cores = true`
+//!   `+36.25%` mean TPS, `pin_cores = false` `+35.18%`, up to `+94.4%` stacked
+//!   over `3.5.1`).
 //! - **Durability-parity & sharded drills with `3.3.1` and HeliosDB-Nano `5.0.0`
 //!   (`docs/benchmarks/summary.json`):**
 //!   `9,240.15 TPS` 1-hop `-M prepared` on 3 Nano shards (`0` failed),
@@ -70,7 +81,7 @@
 //! heliosdb-proxy check --strict -c proxy.toml
 //! ```
 //!
-//! # Valid `proxy.toml` Example (`v3.5.0` — Top-Level Keys, No `[proxy]` Table)
+//! # Valid `proxy.toml` Example (`v3.6.0` — Top-Level Keys, No `[proxy]` Table)
 //!
 //! ```toml
 //! listen_address = "127.0.0.1:6432"

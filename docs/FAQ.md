@@ -1,6 +1,6 @@
-# HeliosProxy Frequently Asked Questions (`v3.5.0`)
+# HeliosProxy Frequently Asked Questions (`v3.6.0`)
 
-Direct, technical answers grounded in the `heliosdb-proxy` `v3.5.0` codebase, HA chaos lab runs, and `2026-12` benchmark archives. Every measurement names the version it was made with.
+Direct, technical answers grounded in the `heliosdb-proxy` `v3.6.0` codebase, HA chaos lab runs, and `2026-12` benchmark archives. Every measurement names the version it was made with.
 
 ---
 
@@ -42,15 +42,16 @@ Yes: enabling `[sharding]` runs coordinator-free 1-hop routing across `16,384` s
 - On 3 HeliosDB-Nano `v5.0.0` primaries in [2026-12 benchmarks](benchmarks/top-arena-durability-parity-2026-12.md), HeliosProxy `3.3.1` reached **`9,240.15 TPS`** on 1-hop `-M prepared` OLTP (`c=64`), **`3,919.78 TPS`** on multi-shard `tpcb-like -M prepared`, and **`100.0%` (`35,295 / 35,295`)** physical standby read offload with `0` failed transactions.
 - See [Sharding Guide](sharding.md) and [Shard Postgres Without Citus Recipe](recipes/shard-postgres-without-citus.md).
 
-## 7. Which tests, failover runs, and benchmarks exist for `v3.5.0`?
+## 7. Which tests, failover runs, and benchmarks exist for `v3.6.0`?
 
-`v3.5.0` enforces crate-wide `#![forbid(unsafe_code)]`. Its test suite passed with `3,761` Rust tests: `3,639` in `src/`, `20` in the binaries, `101` in `tests/` (integration, configuration, deterministic simulation, and fuzz tests), and `1` documentation test. `13 of 13` plugin end-to-end tests and `11 / 11` live `oads-tck 0.2.0` checks (`--features oads`) passed. The following runs were made with earlier versions and not repeated for `v3.5.0`:
+`v3.6.0` enforces crate-wide `#![forbid(unsafe_code)]`. Its test suite passed with `4,021` Rust tests on default `thread_per_core`: `3,792` in `src/`, `21` in the binaries, `207` in `tests/` (integration, capability gate, admission matrix, pool handoff, sharding wave 2, invalidation stream, durable audit, temp hygiene, deployment config, differential fuzz, `turmoil` deterministic simulation, 30-case real-daemon `fault_matrix`, OADS E2E, offline `sharding_battery`, and `wasm_plugin_e2e` `13/13`), and `1` documentation test. Live server gates also passed: 4-PG `18.4` `sharding_battery` (`89/89`, `0` differ across `2,018` statements, `30/30` 2PC crashes clean), 2-shard HeliosDB-Nano `5.5.0` `HD001`–`HD003` handover (`1/1`, `1.25 s`), and CI integration suites against PostgreSQL `18` and HeliosDB-Nano `5.5.0` (`12/12` steps `success`). `3.6.0` paired user-path and 128-cell `thread_per_core` matrix benchmarks are archived in [`docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.md`](benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.md) (`40/40` cells `0` regressions; `pin_cores = true` `+36.25%` mean TPS, `pin_cores = false` `+35.18%`, `0/128` regressions). The following runs were made with earlier versions and not repeated for `v3.6.0`:
 
 - `124 / 124` live container checks across `13` PostgreSQL-wire engines, recorded for `3.3.2`.
+- `11 / 11` live `oads-tck 0.2.0` checks (`--features oads`), recorded for `3.5.0`.
 - The `27` runs of the `2026-12` durability-parity arena with `3.3.1`: `0` failed transactions.
 - The PostgreSQL 18.4 HA chaos lab in October 2026, with builds before `2.2.0`: `0` lost and `0` phantom transactions.
 - Key Criterion hot-path medians ([`benches/BASELINE.md`](../benches/BASELINE.md) & `3.2.0`): `293.4 ns` extended cache namespace planning, `904.6–1,026.9 ns` extended L2/L1 hits, `327.1 ns` uncompressed 64 KiB L2 hit, `136.7 ns` transaction journal append, and `~395 ns` `McpToolCache` hit.
-- Machine-readable JSON dataset (`3.3.x` results): [`docs/benchmarks/summary.json`](benchmarks/summary.json).
+- Machine-readable JSON datasets: [`docs/benchmarks/summary.json`](benchmarks/summary.json) (`3.3.x` + `3.6.0` summary) and [`docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.json`](benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.json).
 
 ## 8. Why are TLS, authentication, query caching, and agent contracts opt-in by default?
 
@@ -86,7 +87,7 @@ HeliosProxy's live container compatibility harness (`tests/integration/engine_co
 
 ## 13. How do I install, validate, and upgrade HeliosProxy without refused connections?
 
-Install prebuilt SHA-256-verified tarballs from [GitHub Releases](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases) (`linux/macos` `x86_64`/`aarch64`) or via `scripts/install.sh` / Homebrew (`brew tap heliosdatabase/tap && brew install heliosdb-proxy`), run multi-arch `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.5.0` (`linux/amd64`, `linux/arm64`), or run `cargo install heliosdb-proxy --locked` (`--features "all-features,postgres-topology,oads,observability"` for the full gateway/sharding/plugin/OADS/observability stack). Before reloading or deploying, validate configs offline with `heliosdb-proxy check --strict -c proxy.toml`, and apply live config reloads via `SIGHUP` (including new TLS certificate files).
+Install prebuilt SHA-256-verified tarballs from [GitHub Releases](https://github.com/HeliosDatabase/HeliosDB-Proxy/releases) (`linux/macos` `x86_64`/`aarch64`) or via `scripts/install.sh` / Homebrew (`brew tap heliosdatabase/tap && brew install heliosdb-proxy`), run multi-arch `ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.6.0` (`linux/amd64`, `linux/arm64`), or run `cargo install heliosdb-proxy --locked` (`--features "all-features,postgres-topology,oads,observability"` for the full gateway/sharding/plugin/OADS/observability stack). Before reloading or deploying, validate configs offline with `heliosdb-proxy check --strict -c proxy.toml`, and apply live config reloads via `SIGHUP` (including new TLS certificate files).
 
 To upgrade, start the new process on the same addresses, then send `SIGUSR2` to the old one. Both can listen at the same time (`SO_REUSEPORT`), so the address stays open and new connections go to the new process. A connection attempt at the moment the old process closes its listener can be reset; retry it, or set `net.ipv4.tcp_migrate_req=1` (Linux 5.14 or later). The old process finishes what is in flight, within `shutdown_drain_timeout_secs` (default `60`), and ends each session with FATAL `57P01`. Client connections are closed, so clients have to reconnect.
 
