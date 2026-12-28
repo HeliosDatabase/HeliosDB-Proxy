@@ -302,7 +302,7 @@ def main():
         for chunk in iter(lambda: binary_file.read(1024 * 1024), b""):
             digest.update(chunk)
     runtimes = {
-        "work_stealing": [],
+        "work_stealing": ["--runtime-mode", "work_stealing"],
         "thread_per_core": ["--runtime-mode", "thread_per_core", "--runtime-workers", "2",
                             "--runtime-pin-cores", "true"],
     }

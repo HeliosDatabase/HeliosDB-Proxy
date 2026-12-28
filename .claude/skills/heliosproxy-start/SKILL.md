@@ -141,20 +141,24 @@ heliosdb-proxy --config proxy.toml   # proxy.toml: admin_token = "${ADMIN_TOKEN}
 `RUST_LOG=heliosdb_proxy=...` alone hides the messages about failover, pools
 and tenants: their targets begin with `helios::`.
 
-### Recipe 7: One worker thread per CPU (opt-in, since 3.5.0)
+### Recipe 7: Thread-per-core worker tuning (`thread_per_core` default since `3.6.0`)
 
 ```toml
 [runtime]
-mode      = "thread_per_core"   # default: work_stealing
+mode      = "thread_per_core"   # default since 3.6.0 (opt-out: work_stealing)
 workers   = 0                   # as many as the process may run at once
-pin_cores = true                # Linux only
+pin_cores = false               # default; set true on dedicated Linux PostgreSQL hosts
+driver    = "auto"              # auto (epoll on Linux, kqueue on macOS/BSD) | epoll
 ```
 
 Each worker thread has its own event loop. A new connection goes to the
-worker with the fewest connections and stays there. The flags
+worker with the fewest connections and stays there. Use `pin_cores = true` on
+dedicated Linux PostgreSQL hosts (`+39.59%` mean TPS vs `work_stealing`),
+`pin_cores = false` on co-located HeliosDB-Nano / containers (`+36.77%` mean
+TPS vs `work_stealing`), and `mode = "work_stealing"` for WASM CPU-heavy hooks,
+gateway-dominated workloads, or skewed long-lived `session` pooling. The flags
 `--runtime-mode`, `--runtime-workers`, `--runtime-driver` and
-`--runtime-pin-cores` do the same, with and without `--config`. Measure it
-with your own workload before you use it.
+`--runtime-pin-cores` override these keys with and without `--config`.
 
 ```bash
 curl -s http://127.0.0.1:9090/runtime | jq '{mode, workers, pinned_cores}'

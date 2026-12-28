@@ -3102,8 +3102,9 @@ impl ProxyServer {
                     .local_addr()
                     .map(|a| a.to_string())
                     .map_err(|e| ProxyError::Network(format!("listener local_addr(): {e}")))?;
-                let (workers, cpus) =
-                    crate::runtime::plan_workers(rt_cfg.workers, rt_cfg.pin_cores);
+                let plan = crate::runtime::plan_runtime(rt_cfg);
+                let workers = plan.effective_workers;
+                let cpus = plan.pinned_cores;
                 let tpc = worker_local::TpcRuntime::spawn(
                     std_listener,
                     workers,
@@ -4499,7 +4500,8 @@ mod sighup_sync_tests {
     async fn a_reload_keeps_what_the_command_line_set() {
         let dir = crate::test_tmp::tempdir();
         let path = dir.path().join("proxy.toml");
-        let nodes = b"nodes = [{ host = \"127.0.0.1\", role = \"primary\" }]";
+        let nodes =
+            b"nodes = [{ host = \"127.0.0.1\", role = \"primary\" }]\n[pool_mode]\nmode = \"transaction\"\n";
         crate::test_tmp::write_private(&path, nodes).unwrap();
         let path = path.to_str().unwrap();
         let flags = |config: &mut ProxyConfig| config.runtime.workers = 3;
@@ -4572,7 +4574,7 @@ max_connections = 10
 dir = "/var/lib/heliosproxy/journal-new"
 
 [runtime]
-mode = "thread_per_core"
+mode = "work_stealing"
 
 [observability]
 enabled = true

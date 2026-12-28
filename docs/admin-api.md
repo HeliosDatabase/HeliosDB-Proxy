@@ -662,7 +662,7 @@ same. Since 3.5.0.
 curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9090/runtime
 ```
 
-With the default `mode = "work_stealing"`:
+With `mode = "work_stealing"` (opt-out):
 
 ```json
 {
@@ -679,7 +679,7 @@ With the default `mode = "work_stealing"`:
 }
 ```
 
-With `mode = "thread_per_core"` and four workers:
+With `mode = "thread_per_core"` (default since `3.6.0`) and four workers:
 
 ```json
 {
@@ -698,12 +698,12 @@ With `mode = "thread_per_core"` and four workers:
 
 | Field | Meaning |
 |-------|---------|
-| `mode` | The mode the proxy runs in: `work_stealing` or `thread_per_core`. A SIGHUP does not change it. |
+| `mode` | The mode the proxy runs in: `thread_per_core` (default since `3.6.0`) or `work_stealing`. A SIGHUP does not change it. |
 | `configured_driver` | `[runtime] driver` or `--runtime-driver`: `auto` or `epoll`. |
-| `active_driver` | The I/O driver of the workers: `epoll` on Linux, `kqueue` elsewhere; `tokio_work_stealing` in the default mode. |
+| `active_driver` | The I/O driver of the workers: `epoll` on Linux, `kqueue` elsewhere; `tokio_work_stealing` in `work_stealing` mode. |
 | `dispatch_policy` | How a new connection finds its thread: `least_loaded` (the worker with the fewest connections) or `work_stealing` (no fixed thread). |
 | `listen_address` | The address the client listener is bound to. |
-| `workers` | Number of worker threads. In `work_stealing` mode, the threads of the default runtime. |
+| `workers` | Number of worker threads. In `work_stealing` mode, the threads of the Tokio work-stealing runtime. |
 | `pin_cores` | Whether pinning was asked for (`[runtime] pin_cores`); always `false` in `work_stealing` mode. |
 | `pinned_cores` | The CPU of each worker that is pinned, in worker order. Shorter than `workers` when a worker could not be pinned, empty without pinning. With `workers = 0` and a container CPU limit below the number of CPUs, no worker is pinned. |
 | `worker_active_connections` | Client connections each worker serves now, in worker order. Empty in `work_stealing` mode. |

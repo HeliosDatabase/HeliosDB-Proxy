@@ -6,6 +6,15 @@ tr_enabled = true
 tr_mode = "session"
 write_timeout_secs = 15
 
+# Co-located / shared-host HeliosDB-Nano default: unpinned thread_per_core
+# avoids CPU-affinity contention with Nano workers (+36.77% mean TPS vs
+# work_stealing, up to +88.9% vs 3.5.1; see docs/benchmarks/).
+[runtime]
+mode = "thread_per_core"
+workers = 0
+pin_cores = false
+driver = "auto"
+
 [fleet]
 enabled = true
 node_id = "nano-proxy"

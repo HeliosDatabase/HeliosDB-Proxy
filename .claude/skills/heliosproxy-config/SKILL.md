@@ -40,7 +40,7 @@ Logging is `--log-level` / `--json-logs` / `RUST_LOG`, not TOML.
 | `[lag_routing]` | Replica lag ceiling + causal LSN read-your-writes (`causal_lsn = true`, `causal_token_secret`) | `lag-routing` |
 | `[routing_hints]` | SQL-comment hints (`/*helios:route=primary\|standby\|vector*/`, `vector_fallback`) | `routing-hints` |
 | `[tr]` | Temporary tables and `WITH HOLD` cursors after a failover (`restore_temp_tables`, `restore_cursors`, both off) | core |
-| `[runtime]` | Threads for client connections: `mode = "work_stealing"` (default) or `"thread_per_core"` (opt-in, since 3.5.0), `workers`, `pin_cores`. Startup only | core |
+| `[runtime]` | Threads for client connections: `mode = "thread_per_core"` (default since `3.6.0`, `pin_cores = false`, `driver = "auto"`) or `"work_stealing"` (opt-out), `workers`, `pin_cores` (`true` recommended on dedicated Linux PG hosts). Startup only | core |
 | `[topology]`, `[auto_promote]` | `static` (default), `postgres`, `patroni`, `heliosdb`; opt-in standby promotion, in one proxy only | `postgres-topology` / `heliosdb-topology` |
 | `[fleet]`, `[sharding]` | Signed requests between proxies, promotion votes (not a fence); `hdb_slot_v1`/`pg_hash` sharding, scatter-gather, 2PC, slot-range handovers | core |
 | `[switchover]`, `[batch]` | Switchover hold gate (`/api/switchover`) + reconnect backoffs; opt-in autocommit `INSERT` coalescing | core |

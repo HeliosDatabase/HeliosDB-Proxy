@@ -264,6 +264,7 @@ pub async fn start_proxy_with(customize: impl FnOnce(&mut ProxyConfig)) -> Optio
         ..Default::default()
     };
     let mut config = config;
+    config.runtime.workers = 2;
     apply_runtime_env_overrides(&mut config);
     customize(&mut config);
 

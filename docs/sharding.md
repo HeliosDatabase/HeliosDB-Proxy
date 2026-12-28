@@ -52,6 +52,8 @@ name = "currencies"
 class = "reference"
 ```
 
+> **Runtime tip:** `[runtime] mode = "thread_per_core"` is the default since `3.6.0` with `pin_cores = false` (optimal for co-located HeliosDB-Nano shards and containers; `+36.77%` mean TPS vs `work_stealing`, up to `+88.9%` vs `3.5.1`). On dedicated Linux hosts fronting external PostgreSQL shards, set `pin_cores = true` (`+39.59%` mean TPS vs `work_stealing`, up to `+94.4%` vs `3.5.1`). Note that `[sharding]` remains marked **`preview`**; see [configuration.md](configuration.md#subsystem-runtime-defaults) and [proxy-3.6.0-userpath-and-tpc-2026-12.md](benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.md).
+
 ## SQL Diagnostics, Overrides & Extended Protocol
 
 - **Overrides & Tenant Pinning**: `/*helios:shard=<id|all>*/` comments and `SET helios.shard = '<id|all>'` / `RESET helios.shard` explicitly target a shard or fan out across all shards. On `function = "tenant"` tables, `SET helios.tenant = '<tenant>'` / `SHOW helios.tenant` / `RESET helios.tenant` (cleared on `RESET ALL` / `DISCARD ALL`) pin both writes and `SELECT` reads—with or without non-key `WHERE` filters—to the configured tenant shard or its `hdb_slot_v1` hash fallback, while explicit `WHERE <key_col> = ...` predicates override the session tenant.

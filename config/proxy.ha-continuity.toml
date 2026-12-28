@@ -32,6 +32,17 @@ tr_enabled         = true
 tr_mode            = "transaction"   # none | session | select | transaction
 write_timeout_secs = 20
 
+# ── Runtime (Dedicated Linux PostgreSQL default: pin_cores = true) ──────────
+# thread_per_core is default since 3.6.0. On dedicated Linux PostgreSQL hosts,
+# pin_cores = true yields +39.59% mean TPS vs work_stealing (up to +94.4% vs
+# 3.5.1; see docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.md).
+# Set pin_cores = false on macOS/BSD, shared containers, or co-located Nano.
+[runtime]
+mode      = "thread_per_core"
+workers   = 0
+pin_cores = true
+driver    = "auto"
+
 # ── Replay Bounds ([limits]) ─────────────────────────────────────────────────
 [limits]
 tr_max_replay_statements      = 1000

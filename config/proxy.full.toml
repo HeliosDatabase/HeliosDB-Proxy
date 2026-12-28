@@ -150,17 +150,21 @@ write_timeout_secs = 30
 # =============================================================================
 # RUNTIME — Threads that serve the PostgreSQL-wire client connections
 # =============================================================================
-# Read at startup only (a SIGHUP keeps the running values). work_stealing is the
-# default. thread_per_core is opt-in since 3.5.0: a fixed number of worker
-# threads, each with its own event loop and, on Linux, pinned to one CPU. A new
-# connection goes to the worker with the fewest connections and stays there.
-# Measure it with your own workload before you use it. GET /runtime shows the
-# state. The flags --runtime-mode, --runtime-workers, --runtime-driver and
-# --runtime-pin-cores override these keys.
+# Read at startup only (a SIGHUP keeps the running values). thread_per_core is
+# the default since 3.6.0: a fixed number of worker threads, each with its own
+# event loop. A new connection goes to the worker with the fewest connections
+# and stays there. Built-in pin_cores = false is safe everywhere and optimal
+# for co-located HeliosDB-Nano / containers (+36.77% mean TPS vs
+# work_stealing). Set pin_cores = true on dedicated Linux PostgreSQL hosts
+# (+39.59% mean TPS vs work_stealing). Set mode = "work_stealing" to opt out
+# for WASM CPU-heavy hooks, gateway-dominated workloads, or skewed long-lived
+# session pooling. See docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.md.
+# GET /runtime shows the state. The flags --runtime-mode, --runtime-workers,
+# --runtime-driver and --runtime-pin-cores override these keys.
 # [runtime]
-# mode                      = "work_stealing"   # work_stealing | thread_per_core
+# mode                      = "thread_per_core" # thread_per_core | work_stealing
 # workers                   = 0       # 0 = as many as the process may run at once; at most 1024
-# pin_cores                 = true    # Linux only; not under a CPU limit with workers = 0
+# pin_cores                 = false   # Linux only; true recommended on dedicated Linux PG hosts
 # driver                    = "auto"  # auto | epoll
 # metrics_flush_interval_ms = 100     # how often workers publish their query and byte counts (>= 1)
 

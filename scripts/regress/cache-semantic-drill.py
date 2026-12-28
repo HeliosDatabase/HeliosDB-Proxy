@@ -757,17 +757,23 @@ class Drill:
         )
         # Ready when this process logged both listeners and answers a query while it is
         # still running: a SELECT 1 alone may be answered by another process on the port.
-        listening = (
-            f"Proxy listening on 127.0.0.1:{PROXY_PORT}",
-            f"Admin API listening on 127.0.0.1:{ADMIN}",
-        )
+        proxy_addr = f"127.0.0.1:{PROXY_PORT}"
+        admin_listening = f"Admin API listening on 127.0.0.1:{ADMIN}"
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if self.proxy.poll() is not None:
                 raise RuntimeError(f"proxy exited on startup (see {log.name})")
             try:
                 text = pathlib.Path(log.name).read_text(errors="replace")
-                if all(line in text for line in listening):
+                proxy_ready = any(
+                    f"Proxy listening on {proxy_addr} " in line
+                    or (
+                        "Proxy listening with SO_REUSEPORT (mode=thread_per_core)" in line
+                        and f"address={proxy_addr}" in line.split()
+                    )
+                    for line in text.splitlines()
+                )
+                if proxy_ready and admin_listening in text:
                     self.query("SELECT 1")
                     self.metrics()
                     if self.proxy.poll() is None:

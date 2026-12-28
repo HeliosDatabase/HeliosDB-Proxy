@@ -475,28 +475,40 @@ stats_max_items = 1000
 
 ## Runtime (`[runtime]`)
 
-Which threads serve the PostgreSQL-wire client connections. The default is Tokio's
-multi-threaded scheduler, where any thread can run any session (`work_stealing`). Since
-3.5.0 there is an opt-in alternative, `thread_per_core`: a fixed number of worker threads,
-each with its own event loop and, on Linux, pinned to one CPU. The section is read at
-startup only: **every key needs a restart** (or a SIGUSR2 handoff).
+Which threads serve the PostgreSQL-wire client connections. Since `3.6.0`, the default is
+`thread_per_core` (`pin_cores = false`, `driver = "auto"`): a fixed number of worker
+threads, each with its own event loop and least-loaded dispatch. `work_stealing` (Tokio's
+multi-threaded scheduler, where any thread can run any session) remains available via
+config or `--runtime-mode work_stealing`. The section is read at startup only: **every
+key needs a restart** (or a `SIGUSR2` handoff).
 
 ```toml
 [runtime]
-mode = "work_stealing"           # work_stealing | thread_per_core
+mode = "thread_per_core"         # thread_per_core (default) | work_stealing
 workers = 0                      # 0 = as many as the process may run at once
-pin_cores = true
+pin_cores = false                # true recommended on dedicated Linux PostgreSQL hosts
 driver = "auto"                  # auto | epoll
 metrics_flush_interval_ms = 100
 ```
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `mode` | string | `"work_stealing"` | `work_stealing` or `thread_per_core`. The other keys matter only with `thread_per_core`. |
-| `workers` | usize | `0` | Number of worker threads, at most `1024`. `0` = as many as the process may run at once: the CPUs of its affinity mask, or fewer under a container CPU limit. |
-| `pin_cores` | bool | `true` | Pin each worker to one CPU of the process's affinity mask, one per physical core first. Linux only. With `workers = 0`, workers are not pinned when a container CPU limit allows fewer of them than the mask has CPUs; set `workers` to pin them. A worker that cannot be pinned still runs; startup logs a warning. With more workers than CPUs, workers share CPUs. |
-| `driver` | string | `"auto"` | I/O driver of the workers: `auto` (the platform's own) or `epoll`. Both use `epoll` on Linux today. |
+| `mode` | string | `"thread_per_core"` | `thread_per_core` (default since `3.6.0`) or `work_stealing`. The other keys except `workers` apply only with `thread_per_core`. |
+| `workers` | usize | `0` | Number of worker threads, at most `1024`. `0` = honors `TOKIO_WORKER_THREADS`, else as many as the process may run at once (its CPU affinity mask or container CPU limit). |
+| `pin_cores` | bool | `false` | Pin each worker to one CPU of the process's affinity mask, one per physical core first. Linux only. Defaults to `false` to avoid contention on containers, macOS/BSD, and co-located HeliosDB-Nano hosts; set `true` on dedicated Linux PostgreSQL hosts. With `workers = 0`, workers are not pinned when a container CPU limit allows fewer of them than the mask has CPUs; set `workers` to pin them. A worker that cannot be pinned still runs; startup logs a warning. With more workers than CPUs, workers share CPUs. |
+| `driver` | string | `"auto"` | I/O driver of the workers: `auto` (the platform's own: `epoll` on Linux, `kqueue` on macOS/BSD) or `epoll` (Linux-only). |
 | `metrics_flush_interval_ms` | u64 | `100` | How often a worker adds its own counts of queries and bytes to the counters on `/metrics` (≥ 1). It also does so after 64 queries or 64 KiB, so these counters can lag by this long. |
+
+### Subsystem Runtime Defaults
+
+Measured in the [`v3.6.0` paired benchmark matrix](benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.md) (`128/128` cells across PostgreSQL `18.4` and HeliosDB-Nano `5.5.0`, `workers = 4`, `0` regressions):
+
+| Subsystem / Deployment | Recommended `[runtime]` | Measured Gain vs `work_stealing` (and vs `v3.5.1`) | Notes |
+|---|---|---|---|
+| **Dedicated Linux PostgreSQL `14–18` (`transaction` pooling)** | `mode = "thread_per_core"`, `pin_cores = true`, `driver = "auto"` | **`+39.59%`** mean TPS (up to **`+94.4%`** vs `v3.5.1` on `tx/64/write`) | 1:1 physical-core pinning maximizes locality when proxy does not contend with co-located DB threads. |
+| **HeliosDB-Nano (co-located / shared host / containers)** | `mode = "thread_per_core"`, `pin_cores = false`, `driver = "auto"` | **`+36.77%`** mean TPS (up to **`+88.9%`** vs `v3.5.1` on `tx/64/read`) | Unpinned avoids core-0..3 contention with Nano workers (`+36.77%` unpinned vs `+32.91%` pinned). |
+| **macOS / BSD** | `mode = "thread_per_core"`, `pin_cores = false`, `driver = "auto"` | Uses `kqueue` | Zero startup warnings; `driver = "epoll"` is rejected on non-Linux hosts. |
+| **WASM CPU-heavy hooks / Gateway-dominated (HTTP, GraphQL, MCP) / Skewed long-lived `session` pooling** | `mode = "work_stealing"` (opt-out) | Hot-path transaction-pooling wins (`+30.4%..+35.1%` vs `v3.5.1`) still apply | Prevents synchronous plugin hooks or skewed long-lived sessions from stalling one single-threaded worker core. |
 
 With `mode = "thread_per_core"`:
 
@@ -506,11 +518,11 @@ With `mode = "thread_per_core"`:
 - `[pool]`, `[pool_mode]`, `[limits]` and tenant limits hold for all workers together. Idle
   backend connections are shared: a worker that has none takes one another worker parked.
 - Only client connections run on the workers. The accept loop, the admin API, the gateways,
-  the health checks and other background work stay on the default threads.
+  the health checks and other background work stay on the coordinator runtime threads.
 - With `[sharding] two_phase_journal_dir`, a commit over several PostgreSQL shards writes to that
   directory with `fsync` on its worker, and the other sessions of the worker wait for it. Use a
   fast disk.
-- Startup fails if a worker cannot start its event loop.
+- Startup fails if a worker cannot start its event loop or if `driver = "epoll"` is requested on a non-Linux OS.
 
 `GET /runtime` (also `GET /api/runtime`) on the admin API shows the mode, the number of
 workers, the CPUs they are pinned to and the connections of each worker: see
@@ -518,8 +530,7 @@ workers, the CPUs they are pinned to and the connections of each worker: see
 `--runtime-driver` and `--runtime-pin-cores` override the section, with and without
 `--config`.
 
-Which mode is faster depends on the workload and on the host. Measure both with your own
-traffic before you change the default.
+Measure with your own traffic when tuning `pin_cores` or comparing against `work_stealing`.
 
 ---
 

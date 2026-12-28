@@ -12,10 +12,12 @@ This directory archives reproducible benchmark results, JSON summaries, and auto
 
 | File | Purpose |
 | :--- | :--- |
+| [proxy-3.6.0-userpath-and-tpc-2026-12.md](proxy-3.6.0-userpath-and-tpc-2026-12.md) | HeliosProxy `3.6.0` paired user-path gates (`3.4.0` / `3.5.1` → `3.6.0`, PG `18.4` & Nano `5.5.0`, `0` regressions) and 128-cell `thread_per_core` matrix (`PROMOTE_DEFAULT`, `+36.25%` pinned / `+35.18%` unpinned mean TPS, `+70%..+94%` stacked over `3.5.1`), plus live sharding/handover proofs and honest methodology notes |
+| [proxy-3.6.0-userpath-and-tpc-2026-12.json](proxy-3.6.0-userpath-and-tpc-2026-12.json) | Machine-readable dataset for the `3.6.0` user-path gates, 8-leg `thread_per_core` matrix, RSS, Row 14/21 findings, and live correctness gates |
 | [top-arena-durability-parity-2026-12.md](top-arena-durability-parity-2026-12.md) | Complete methodology, live durability parameters, Simultaneous + Isolated tables, `HeliosProxy v3.3.1` sharded `-M prepared` + standby offload drills, and Before-vs-After `nano-lgwr` comparison |
 | [top-arena-durability-parity-2026-12.json](top-arena-durability-parity-2026-12.json) | Machine-readable dataset across all 9 parity suites (`27` `pgbench` runs including Option A `c=64`, `0` failed transactions), `HeliosProxy v3.3.1` sharded/standby drills, and baseline deltas |
 | [proxy-3.2.0-baseline-2026-12.md](proxy-3.2.0-baseline-2026-12.md) | HeliosProxy `3.2.0` single-node PG 18.4 regression baseline (`r1` / passing `r3`, `synchronous_commit = off`), PgBouncer `2–3.5×` read comparison, sub-millisecond average proxy latency (`+0.10 to +0.83 ms`), and durable OLTP pool note |
-| [summary.json](summary.json) | Machine-readable summary of `3.3.x` and earlier results: arena, sharded and standby runs with HeliosProxy `3.3.1`, HA laboratory runs of October 2026, Criterion medians, and the test and compatibility counts recorded for `3.3.2`. It holds no `3.5.0` results |
+| [summary.json](summary.json) | Machine-readable rollup linking historical `3.3.x` arena/HA/Criterion results and the `3.6.0` user-path and `thread_per_core` matrix summary |
 | [../repo-stats.json](../repo-stats.json) | Small repo-maintained metadata manifest (`operator_skills_count`, verified PG-wire engine count) consumed lazily by the website |
 | [scripts/setup-environment.sh](scripts/setup-environment.sh) | Helper to boot, tear down, switch between `stock` / `option-a` / `option-b` / `custom` cluster settings, and verify live Nano/PG/Citus durability configs |
 | [scripts/reproduce-durability-parity.sh](scripts/reproduce-durability-parity.sh) | Turnkey runner reproducing all 9 simultaneous + isolated suites (or any filtered subset of cluster/option/mode) |

@@ -561,8 +561,11 @@ pub struct ProxyConfig {
     /// when compiled with `--features observability` and `enabled = true`.
     #[serde(default)]
     pub observability: ObservabilityConfig,
-    /// Worker runtime execution model (`[runtime]`). Default keeps
-    /// work-stealing multi-threaded Tokio (`mode = "work_stealing"`).
+    /// Worker runtime execution model (`[runtime]`). Defaults to
+    /// `mode = "thread_per_core"` with `pin_cores = false` and
+    /// `driver = "auto"` since 3.6.0 (`pin_cores = true` is recommended on
+    /// dedicated Linux PostgreSQL hosts; `mode = "work_stealing"` remains
+    /// available via config/CLI opt-out).
     #[serde(default)]
     pub runtime: RuntimeConfig,
 }
@@ -705,10 +708,10 @@ impl ObservabilityConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeMode {
-    /// Standard Tokio multi-threaded work-stealing runtime (default).
-    #[default]
+    /// Standard Tokio multi-threaded work-stealing runtime (opt-out).
     WorkStealing,
-    /// One `epoll` worker for each core, with least-loaded dispatch.
+    /// One event-loop worker per core with least-loaded dispatch (default since 3.6.0).
+    #[default]
     ThreadPerCore,
 }
 
@@ -747,14 +750,16 @@ impl IoDriver {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeConfig {
-    /// Scheduler mode (`work_stealing` default, or `thread_per_core`).
+    /// Scheduler mode (`thread_per_core` default since 3.6.0, or `work_stealing`).
     pub mode: RuntimeMode,
-    /// Worker thread count for `thread_per_core`, at most
+    /// Worker thread count for `thread_per_core` (and `work_stealing`), at most
     /// [`RuntimeConfig::MAX_WORKERS`]. `0`: as many as the process may run at
     /// once (its CPU affinity and container CPU limit).
     pub workers: usize,
     /// Pin each worker thread 1:1 to a physical-first CPU core
-    /// (`sched_setaffinity`, Linux only).
+    /// (`sched_setaffinity`, Linux only). Defaults to `false` so containers,
+    /// macOS/BSD, and co-located HeliosDB-Nano hosts avoid core contention;
+    /// set `pin_cores = true` on dedicated Linux PostgreSQL hosts.
     pub pin_cores: bool,
     /// I/O event loop driver (`auto` or `epoll`).
     pub driver: IoDriver,
@@ -765,9 +770,9 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            mode: RuntimeMode::WorkStealing,
+            mode: RuntimeMode::ThreadPerCore,
             workers: 0,
-            pin_cores: true,
+            pin_cores: false,
             driver: IoDriver::Auto,
             metrics_flush_interval_ms: 100,
         }

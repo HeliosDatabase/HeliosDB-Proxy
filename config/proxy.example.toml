@@ -76,6 +76,21 @@ write_timeout_secs = 30
 # function_call = "large-objects"
 
 # -----------------------------------------------------------------------------
+# Worker runtime ([runtime]) — startup only
+# -----------------------------------------------------------------------------
+# thread_per_core is the default since 3.6.0 (pin_cores = false, driver = "auto").
+# Subsystem defaults:
+#   - Dedicated Linux PostgreSQL: pin_cores = true  (+39.59% mean TPS vs work_stealing)
+#   - Co-located HeliosDB-Nano / containers / macOS: pin_cores = false (+36.77% on Nano)
+#   - WASM CPU-heavy hooks / gateway-dominated / skewed session pooling: mode = "work_stealing"
+# See docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.md.
+[runtime]
+mode = "thread_per_core"
+workers = 0
+pin_cores = false
+driver = "auto"
+
+# -----------------------------------------------------------------------------
 # Authoritative topology
 # -----------------------------------------------------------------------------
 # `static` (default) = the daemon picks the first enabled node with

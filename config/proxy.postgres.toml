@@ -35,6 +35,20 @@ tr_mode    = "none"
 write_timeout_secs = 30
 
 # =============================================================================
+# RUNTIME — Dedicated Linux PostgreSQL default (pin_cores = true)
+# =============================================================================
+# thread_per_core is the default since 3.6.0. On dedicated Linux PostgreSQL
+# hosts, pin_cores = true maximizes throughput (+39.59% mean TPS vs
+# work_stealing; up to +94.4% vs 3.5.1 in 128-cell matrix; see
+# docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.md).
+# Set pin_cores = false on macOS/BSD, containers, or co-located DB hosts.
+[runtime]
+mode      = "thread_per_core"
+workers   = 0
+pin_cores = true
+driver    = "auto"
+
+# =============================================================================
 # POOL — Backend connection pool
 # =============================================================================
 

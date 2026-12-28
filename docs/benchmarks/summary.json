@@ -197,5 +197,29 @@
     "journal/append_entry/after/1024": 220.1,
     "tenant_budget/query_permit/acquire_release": 38.72,
     "tenant_budget/replay_charge/reserve_settle": 21.99
+  },
+  "userpath_and_tpc_2026_12": {
+    "source": "docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.json",
+    "candidate_commit": "ec2ee7d",
+    "gate_3a_all_pass": true,
+    "gate_3a_cells_passed": 40,
+    "gate_3a_regressions": 0,
+    "pg_simple_vs_v3_4_0_mean_tps_delta_pct": 1.82,
+    "pg_simple_vs_v3_5_1_mean_tps_delta_pct": 3.43,
+    "pg_prepared_vs_v3_5_1_mean_tps_delta_pct": 16.27,
+    "nano_simple_vs_v3_5_1_mean_tps_delta_pct": 2.92,
+    "nano_prepared_vs_v3_5_1_mean_tps_delta_pct": 17.36,
+    "row16_tpc_verdict": "PROMOTE_DEFAULT",
+    "row16_tpc_pinned_mean_tps_delta_pct": 36.25,
+    "row16_tpc_pinned_pg_mean_tps_delta_pct": 39.59,
+    "row16_tpc_pinned_nano_mean_tps_delta_pct": 32.91,
+    "row16_tpc_unpinned_mean_tps_delta_pct": 35.18,
+    "row16_tpc_unpinned_pg_mean_tps_delta_pct": 33.59,
+    "row16_tpc_unpinned_nano_mean_tps_delta_pct": 36.77,
+    "row16_total_cells": 128,
+    "row16_regressions": 0,
+    "live_sharding_battery_4pg_passed": 89,
+    "live_nano_handover_passed": 1,
+    "sharding_status": "preview"
   }
 }

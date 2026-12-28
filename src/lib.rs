@@ -25,11 +25,13 @@
 //! - **Serverless HTTP, GraphQL & Governed MCP (`[http_gateway]`, `[mcp]`)**:
 //!   `@neondatabase/serverless`-compatible `POST /sql`, introspected GraphQL, and a
 //!   13-tool contract-governed MCP server with ephemeral PG/Nano branch sandboxes.
-//! - **Opt-In Runtime & Gateway Tracing (`[runtime]`, `[observability]`)**: one
-//!   worker thread per CPU with `[runtime] mode = "thread_per_core"` (the default
-//!   stays `work_stealing`) and, with the `observability` feature, one OTLP/HTTP
-//!   span per request to the HTTP `/sql`, GraphQL and MCP gateways.
-//!   PostgreSQL-wire statements are not traced.
+//! - **Thread-Per-Core Runtime & Gateway Tracing (`[runtime]`, `[observability]`)**:
+//!   `[runtime] mode = "thread_per_core"` (`pin_cores = false`, `driver = "auto"`)
+//!   is the default since `3.6.0` (set `pin_cores = true` on dedicated Linux
+//!   PostgreSQL hosts; `work_stealing` remains available as opt-out). With the
+//!   opt-in `observability` feature, emits one OTLP/HTTP span per request to the
+//!   HTTP `/sql`, GraphQL and MCP gateways (PostgreSQL-wire statements are not
+//!   traced).
 //!
 //! # Library Modules
 //!

@@ -2,6 +2,15 @@ listen_address = "${HELIOS_LISTEN_ADDR:-127.0.0.1:6432}"
 admin_address = "${HELIOS_ADMIN_ADDR:-127.0.0.1:9090}"
 admin_token = "${HELIOS_ADMIN_TOKEN:-dev-admin-token}"
 
+# HeliosDB-Nano / co-located default: unpinned thread_per_core avoids core
+# contention with shard workers (+36.77% mean TPS vs work_stealing, up to
+# +88.9% vs 3.5.1). Set pin_cores = true on dedicated Linux PostgreSQL hosts.
+[runtime]
+mode = "thread_per_core"
+workers = 0
+pin_cores = false
+driver = "auto"
+
 [pool_mode]
 mode = "transaction"
 max_pool_size = 64

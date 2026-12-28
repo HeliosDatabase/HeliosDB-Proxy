@@ -139,18 +139,31 @@ impl Log {
         self.written.send_modify(|count| *count += 1);
     }
 
-    fn find(&self, text: &str) -> Option<String> {
+    fn find_map<T>(&self, mut f: impl FnMut(&str) -> Option<T>) -> Option<(String, T)> {
         let lines = self.lock();
-        lines.iter().find(|line| line.contains(text)).cloned()
+        lines
+            .iter()
+            .find_map(|line| f(line).map(|val| (line.clone(), val)))
     }
 
     /// The first line that contains `text`, now or within `limit`.
     async fn wait(&self, text: &str, limit: Duration) -> Option<String> {
+        self.wait_map(|line| line.contains(text).then_some(()), limit)
+            .await
+            .map(|(line, ())| line)
+    }
+
+    /// The first line for which `f` returns `Some`, now or within `limit`.
+    async fn wait_map<T>(
+        &self,
+        mut f: impl FnMut(&str) -> Option<T>,
+        limit: Duration,
+    ) -> Option<(String, T)> {
         let mut written = self.written.subscribe();
         let line = async {
             loop {
-                if let Some(line) = self.find(text) {
-                    return Some(line);
+                if let Some(hit) = self.find_map(&mut f) {
+                    return Some(hit);
                 }
                 if written.changed().await.is_err() {
                     return None;
@@ -159,6 +172,18 @@ impl Log {
         };
         timeout(limit, line).await.ok().flatten()
     }
+}
+
+fn listening_port(line: &str) -> Option<u16> {
+    let address = if let Some((_, rest)) = line.split_once("Proxy listening on ") {
+        rest.split_whitespace().next()?
+    } else if line.contains("Proxy listening with SO_REUSEPORT (mode=thread_per_core)") {
+        let (_, rest) = line.split_once("address=")?;
+        rest.split_whitespace().next()?
+    } else {
+        return None;
+    };
+    address.rsplit_once(':')?.1.parse().ok()
 }
 
 /// Copies one output of the proxy into the log until it is closed.
@@ -246,17 +271,10 @@ impl Daemon {
             tokio::spawn(follow(output, Arc::clone(&log)));
         }
         let pid = process.id().ok_or("the proxy ended at once")?;
-        let listening = "Proxy listening on ";
-        let Some(line) = log.wait(listening, START_LIMIT).await else {
+        let Some((_, port)) = log.wait_map(listening_port, START_LIMIT).await else {
             let lines = log.lock().make_contiguous().join("\n");
             return Err(format!("the proxy did not start:\n{lines}"));
         };
-        let port = line
-            .split_once(listening)
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .and_then(|address| address.rsplit_once(':'))
-            .and_then(|(_, port)| port.parse().ok())
-            .ok_or_else(|| format!("no port in {line:?}"))?;
         Ok(Daemon {
             process,
             pid,

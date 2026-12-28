@@ -146,8 +146,8 @@ thread_local! {
     static WORKER_CTX: Cell<Option<WorkerCtx>> = const { Cell::new(None) };
 }
 
-/// Global fast-path flag: `false` in default `work_stealing` mode so hot paths
-/// skip TLS access and worker-shard lookups with a single relaxed load.
+/// Global fast-path flag: `false` when running in `work_stealing` mode so hot
+/// paths skip TLS access and worker-shard lookups with a single relaxed load.
 #[inline(always)]
 pub fn tpc_active() -> bool {
     TPC_WORKERS_ACTIVE.load(Ordering::Relaxed) != 0

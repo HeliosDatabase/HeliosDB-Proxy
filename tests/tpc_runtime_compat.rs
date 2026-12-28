@@ -40,11 +40,28 @@ const MACOS_8_CPU: RuntimePlatform = RuntimePlatform {
 };
 
 #[test]
-fn work_stealing_default_and_well_tuned_linux_tpc_report_zero_diagnostics() {
-    let ws = ProxyConfig::default();
+fn work_stealing_and_default_tpc_report_zero_diagnostics() {
+    let mut ws = ProxyConfig::default();
+    ws.runtime.mode = RuntimeMode::WorkStealing;
     let ws_report = validate_runtime_compatibility(&ws);
     assert!(ws_report.is_clean(), "{ws_report:?}");
     assert!(ws_report.check().is_ok());
+
+    let mut default_tpc = ProxyConfig::default();
+    default_tpc.add_node("127.0.0.1:5432", "primary").unwrap();
+    default_tpc.pool_mode.mode = PoolingMode::Transaction;
+    default_tpc.pool_mode.max_pool_size = 16;
+    assert_eq!(default_tpc.runtime.mode, RuntimeMode::ThreadPerCore);
+    assert!(!default_tpc.runtime.pin_cores);
+    assert_eq!(default_tpc.runtime.driver, IoDriver::Auto);
+    assert!(
+        validate_runtime_compatibility_for_platform(&default_tpc, LINUX_8_CPU).is_clean(),
+        "default thread_per_core (pin_cores=false, driver=auto) must be clean on Linux"
+    );
+    assert!(
+        validate_runtime_compatibility_for_platform(&default_tpc, MACOS_8_CPU).is_clean(),
+        "default thread_per_core (pin_cores=false, driver=auto) must be clean on macOS"
+    );
 
     let tpc = clean_tpc_config();
     let tpc_report = validate_runtime_compatibility_for_platform(&tpc, LINUX_8_CPU);

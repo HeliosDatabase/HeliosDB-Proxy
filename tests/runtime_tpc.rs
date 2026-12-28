@@ -308,11 +308,25 @@ async fn wait_idle_pool_at_least(admin_addr: &str, min_idle: u64) {
 }
 
 #[test]
-fn runtime_config_defaults_to_work_stealing_and_rejects_io_uring() {
+fn runtime_config_defaults_to_thread_per_core_and_rejects_io_uring() {
     let cfg = ProxyConfig::default();
-    assert_eq!(cfg.runtime.mode, RuntimeMode::WorkStealing);
+    assert_eq!(cfg.runtime.mode, RuntimeMode::ThreadPerCore);
+    assert!(!cfg.runtime.pin_cores);
     assert_eq!(cfg.runtime.driver, IoDriver::Auto);
     assert_eq!(cfg.runtime.metrics_flush_interval_ms, 100);
+
+    let ws: ProxyConfig = toml::from_str(
+        r#"
+[[nodes]]
+host = "127.0.0.1:5432"
+role = "primary"
+
+[runtime]
+mode = "work_stealing"
+"#,
+    )
+    .expect("explicit work_stealing opt-out must deserialize");
+    assert_eq!(ws.runtime.mode, RuntimeMode::WorkStealing);
 
     let mut invalid = ProxyConfig::default();
     invalid.add_node("127.0.0.1:5432", "primary").unwrap();
