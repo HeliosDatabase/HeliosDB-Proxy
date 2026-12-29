@@ -354,18 +354,16 @@ async fn execute_param_stmt_wire(
     stream
         .write_all(&out)
         .await
-        .map_err(|e| (Some("08006".to_string()), format!("write failed: {e}")))?;
+        .map_err(|e| (None, format!("write failed: {e}")))?;
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
         let mut hdr = [0u8; 5];
-        stream.read_exact(&mut hdr).await.map_err(|e| {
-            (
-                Some("08006".to_string()),
-                format!("read header failed: {e}"),
-            )
-        })?;
+        stream
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|e| (None, format!("read header failed: {e}")))?;
         let tag = hdr[0];
         let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
         if len < 4 {
@@ -382,7 +380,7 @@ async fn execute_param_stmt_wire(
                 stream
                     .read_exact(&mut buf[..take])
                     .await
-                    .map_err(|e| (Some("08006".to_string()), format!("drain failed: {e}")))?;
+                    .map_err(|e| (None, format!("drain failed: {e}")))?;
                 left -= take;
             }
             continue;
@@ -394,7 +392,7 @@ async fn execute_param_stmt_wire(
             stream
                 .read_exact(&mut raw[start + 5..])
                 .await
-                .map_err(|e| (Some("08006".to_string()), format!("read body failed: {e}")))?;
+                .map_err(|e| (None, format!("read body failed: {e}")))?;
         }
         if tag == b'Z' {
             break;
@@ -420,7 +418,7 @@ async fn run_shard_param_stmt(
             "RETURNING response exceeded max_merge_memory_bytes".to_string(),
         )),
         Err(e) => {
-            let code = answered_or(cli, "08006");
+            let code = cli.last_error_sqlstate().map(str::to_string);
             Err((code, e.to_string()))
         }
     }

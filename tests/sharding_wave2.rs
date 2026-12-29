@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "common_tmp.rs"]
+mod common_tmp;
+
 use heliosdb_proxy::config::{
     KeyFamily, PoolingMode, ProxyConfig, ShardGroupConfig, ShardKeyColumn, ShardedTableConfig,
     ShardingConfig, TableShardClass,
@@ -1078,7 +1081,7 @@ async fn scatter_read_during_2pc_consistency_drill() {
     let (s0_addr, h0) = spawn_2pc_mock(s0_st.clone(), Some(s0_committed.clone()), None).await;
     let (s1_addr, h1) = spawn_2pc_mock(s1_st.clone(), None, Some(release_s1.clone())).await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common_tmp::tempdir();
     let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_port = probe.local_addr().unwrap().port();
     drop(probe);
