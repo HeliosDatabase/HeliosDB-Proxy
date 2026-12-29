@@ -847,6 +847,31 @@ impl ProxyServer {
         }
         let savepoint = Self::note_sharded_tx_statement(session, raw_sql, in_tx);
         tx.clear_if_idle(in_tx);
+        if !in_tx && crate::protocol::contains_ci(raw_sql, "helios.") {
+            if let Ok(stmts) = crate::replay_sql::split_statements(raw_sql) {
+                if stmts.len() == 2 && Self::is_bare_begin_sql(stmts[0]) {
+                    if let Some((node, wire)) = Self::exec_begin_and_helios_setting(
+                        stmts[0],
+                        stmts[1],
+                        None,
+                        conns,
+                        current_node,
+                        sharding,
+                        session,
+                        state,
+                        config,
+                    )
+                    .await?
+                    {
+                        client
+                            .write_all(&wire)
+                            .await
+                            .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+                        return Ok(Some((node, wire.len() as u64)));
+                    }
+                }
+            }
+        }
         if in_tx {
             if let Some(is_commit) = Self::classify_tx_end(raw_sql) {
                 let participants = tx.participants();
@@ -1589,7 +1614,7 @@ impl ProxyServer {
                         &shard_indices,
                         raw_sql,
                         set_guc,
-                        true,
+                        set_broadcaster_guc,
                         in_tx,
                         sharding,
                         session,
@@ -1604,7 +1629,7 @@ impl ProxyServer {
                         &shard_indices,
                         raw_sql,
                         set_guc,
-                        true,
+                        set_broadcaster_guc,
                         effective_2pc,
                         &user,
                         pass.as_deref(),
@@ -2772,6 +2797,9 @@ impl ProxyServer {
         };
         let tx = ShardedTx::new(session);
         let in_tx = session.in_transaction.load(Ordering::Relaxed);
+        if !in_tx {
+            Self::restore_local_shard_overrides(session, sharding, false);
+        }
         tx.clear_if_idle(in_tx);
         // The unnamed Parse held ahead of the batch belongs to it: the answers
         // built here count it, and every shard needs it.
@@ -2946,6 +2974,7 @@ impl ProxyServer {
                     )
                     .await;
                     tx.clear();
+                    Self::restore_local_shard_overrides(session, sharding, true);
                     let failed = session.last_response_error.load(Ordering::Relaxed);
                     let wire =
                         Self::build_ext_tx_reply(&frames, &simple_wire, ext.wait_ready, b'I');
@@ -2969,6 +2998,31 @@ impl ProxyServer {
 
         // Session tenant/shard control GUCs executed over Extended protocol (`PQexecParams` / asyncpg / pgx).
         if has_execute && ext.wait_ready {
+            if !in_tx {
+                let earlier = ext.prior_unnamed.map(|(parse, _)| &parse[..]);
+                let ran = super::sql_prepared::executed_texts(ext.batch, earlier, registry);
+                if ran.len() == 2 && Self::is_bare_begin_sql(&ran[0]) {
+                    if let Some((node, wire)) = Self::exec_begin_and_helios_setting(
+                        &ran[0],
+                        &ran[1],
+                        Some(&frames),
+                        conns,
+                        current_node,
+                        sharding,
+                        session,
+                        state,
+                        config,
+                    )
+                    .await?
+                    {
+                        client
+                            .write_all(&wire)
+                            .await
+                            .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+                        return Ok(ShardedExtOutcome::Handled((node, wire.len() as u64)));
+                    }
+                }
+            }
             let rfq = session.last_rfq_status.load(Ordering::Relaxed);
             if is_show_helios_tenant(&sql) {
                 let tenant = Self::sharded_session_tenant(session).await;
@@ -3595,7 +3649,7 @@ impl ProxyServer {
                         ..
                     } => (
                         sharding.config.reference_broadcast_guc && *set_broadcaster_guc,
-                        true,
+                        *set_broadcaster_guc,
                     ),
                     _ => (false, false),
                 };
@@ -3636,7 +3690,8 @@ impl ProxyServer {
                     ))
                     .await;
                 }
-                let param_stmt = renumber_shard_insert_params(&sql, &binds, &parsed_oids);
+                let mut param_stmt = renumber_shard_insert_params(&sql, &binds, &parsed_oids);
+                param_stmt.result_formats = result_formats.clone();
                 let (user, pass, db, _) = Self::sharded_session_creds(session, config).await;
                 let cfgs = Self::shard_logins(
                     shard_indices,
@@ -3718,10 +3773,9 @@ impl ProxyServer {
                 let param_built: Vec<(usize, ShardParamStmt)> = built
                     .into_iter()
                     .map(|(idx, sql_stmt, _)| {
-                        (
-                            idx,
-                            renumber_shard_insert_params(&sql_stmt, &binds, &parsed_oids),
-                        )
+                        let mut ps = renumber_shard_insert_params(&sql_stmt, &binds, &parsed_oids);
+                        ps.result_formats = result_formats.clone();
+                        (idx, ps)
                     })
                     .collect();
                 if in_tx {
@@ -7726,7 +7780,10 @@ impl ProxyServer {
                 }
             }
         }
-        bind_body.extend_from_slice(&0i16.to_be_bytes());
+        bind_body.extend_from_slice(&(stmt.result_formats.len() as i16).to_be_bytes());
+        for fmt in &stmt.result_formats {
+            bind_body.extend_from_slice(&fmt.to_be_bytes());
+        }
         push(b'B', &bind_body);
         push(b'D', &[b'P', 0]);
         push(b'E', &[0, 0, 0, 0, 0]);
@@ -7746,6 +7803,182 @@ impl ProxyServer {
         Message::new(MessageType::NoticeResponse, body)
             .encode()
             .to_vec()
+    }
+
+    fn is_bare_begin_sql(sql: &str) -> bool {
+        let lead = crate::protocol::skip_leading_comments(sql)
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        lead.eq_ignore_ascii_case("BEGIN")
+            || lead.eq_ignore_ascii_case("BEGIN TRANSACTION")
+            || lead.eq_ignore_ascii_case("BEGIN WORK")
+            || lead.eq_ignore_ascii_case("START TRANSACTION")
+    }
+
+    /// Handle `BEGIN` + `SET [LOCAL] helios.{shard,tenant}` sent in a single simple or extended
+    /// batch (e.g., `pgjdbc` with `autoCommit=false` after `commit()`). Opens `BEGIN` on the
+    /// target shard first so `SET LOCAL` applies inside a real transaction block.
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_begin_and_helios_setting(
+        begin_sql: &str,
+        set_sql: &str,
+        frames: Option<&[(u8, &[u8])]>,
+        conns: &mut ConnMap,
+        current_node: Option<&str>,
+        sharding: &Arc<ShardRuntime>,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+    ) -> Result<Option<(Option<String>, Vec<u8>)>> {
+        let snap = sharding.map.snapshot();
+        let shard_setting = parse_set_helios_shard_scoped(set_sql);
+        let tenant_setting = if shard_setting.is_none() {
+            parse_set_helios_tenant_scoped(set_sql)
+        } else {
+            None
+        };
+        if shard_setting.is_none() && tenant_setting.is_none() {
+            return Ok(None);
+        }
+        let is_reset = crate::protocol::skip_leading_comments(set_sql)
+            .trim_start()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("RESET"));
+        let set_tag = if is_reset { "RESET" } else { "SET" };
+
+        // Validate helios.shard before opening a backend transaction.
+        let mut preferred_addr: Option<String> = None;
+        if let Some((_, ref res)) = shard_setting {
+            match res {
+                Ok(Some(val)) if val != "all" => {
+                    let Some(&idx) = snap.by_id.get(val) else {
+                        let mut wire = Self::create_error_response(
+                            "22023",
+                            &format!("unknown shard id {val:?} in helios.shard"),
+                        );
+                        wire.extend_from_slice(&Self::create_ready_for_query(b'I'));
+                        return Ok(Some((None, wire)));
+                    };
+                    preferred_addr = snap.shards.get(idx).map(|s| s.primary.clone());
+                }
+                Err(msg) => {
+                    let mut wire = Self::create_error_response("22023", msg);
+                    wire.extend_from_slice(&Self::create_ready_for_query(b'I'));
+                    return Ok(Some((None, wire)));
+                }
+                _ => {}
+            }
+        }
+
+        let target = preferred_addr
+            .or_else(|| current_node.map(str::to_string))
+            .or_else(|| {
+                let home = snap.home_shard.unwrap_or(0);
+                snap.shards.get(home).map(|s| s.primary.clone())
+            });
+        let Some(target_addr) = target else {
+            return Ok(None);
+        };
+        Self::ensure_conn(conns, &target_addr, session, config, state).await?;
+        let replies =
+            Self::run_on_shards([(&*target_addr, begin_sql.to_string())], conns, state).await;
+        match replies.into_iter().next().map(|(_, r)| r) {
+            Some(ShardReply::Done(_)) => {}
+            Some(ShardReply::Refused(err_frame)) => {
+                let mut wire = err_frame;
+                wire.extend_from_slice(&Self::create_ready_for_query(b'I'));
+                return Ok(Some((Some(target_addr), wire)));
+            }
+            Some(ShardReply::Lost(msg)) => {
+                conns.remove(&target_addr);
+                let mut wire = Self::create_error_response("08006", &msg);
+                wire.extend_from_slice(&Self::create_ready_for_query(b'I'));
+                return Ok(Some((None, wire)));
+            }
+            Some(ShardReply::NotOpen) | None => {
+                let mut wire =
+                    Self::create_error_response("08006", "failed to open transaction on shard");
+                wire.extend_from_slice(&Self::create_ready_for_query(b'I'));
+                return Ok(Some((None, wire)));
+            }
+        }
+
+        session.in_transaction.store(true, Ordering::Relaxed);
+        Self::note_ready_for_query(session, b'T', false);
+        Self::note_sharded_tx_statement(session, begin_sql, false);
+
+        if let Some((is_local, Ok(val_opt))) = shard_setting {
+            if is_local {
+                let prev = session.shard_override.lock().clone();
+                sharding.with_session_extras_mut(session, |extras| {
+                    if extras.saved_shard_override.is_none() {
+                        extras.saved_shard_override = Some(prev);
+                    }
+                });
+            }
+            *session.shard_override.lock() = val_opt;
+        } else if let Some((is_local, new_tenant)) = tenant_setting {
+            if is_local {
+                let prev = session.tenant_override.lock().clone();
+                sharding.with_session_extras_mut(session, |extras| {
+                    if extras.saved_tenant_override.is_none() {
+                        extras.saved_tenant_override = Some(prev);
+                    }
+                });
+            }
+            *session.tenant_override.lock() = new_tenant;
+        }
+
+        let mut wire = Vec::with_capacity(96);
+        if let Some(frames) = frames {
+            let mut exec_idx = 0usize;
+            for (tag, body) in frames {
+                match *tag {
+                    b'P' => wire.extend_from_slice(
+                        &Message::new(MessageType::ParseComplete, BytesMut::new()).encode(),
+                    ),
+                    b'B' => wire.extend_from_slice(
+                        &Message::new(MessageType::BindComplete, BytesMut::new()).encode(),
+                    ),
+                    b'C' => wire.extend_from_slice(
+                        &Message::new(MessageType::CloseComplete, BytesMut::new()).encode(),
+                    ),
+                    b'D' => {
+                        if body.first() == Some(&b'S') {
+                            let mut pd = BytesMut::new();
+                            pd.put_u16(0);
+                            wire.extend_from_slice(
+                                &Message::new(MessageType::ParameterDescription, pd).encode(),
+                            );
+                        }
+                        wire.extend_from_slice(
+                            &Message::new(MessageType::NoData, BytesMut::new()).encode(),
+                        );
+                    }
+                    b'E' => {
+                        let cmd = if exec_idx == 0 { "BEGIN" } else { set_tag };
+                        exec_idx += 1;
+                        let mut cc = BytesMut::from(cmd.as_bytes());
+                        cc.put_u8(0);
+                        wire.extend_from_slice(
+                            &Message::new(MessageType::CommandComplete, cc).encode(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            let mut cc0 = BytesMut::from(&b"BEGIN\0"[..]);
+            wire.extend_from_slice(
+                &Message::new(MessageType::CommandComplete, cc0.split()).encode(),
+            );
+            let mut cc1 = BytesMut::from(set_tag.as_bytes());
+            cc1.put_u8(0);
+            wire.extend_from_slice(&Message::new(MessageType::CommandComplete, cc1).encode());
+        }
+        wire.extend_from_slice(&Self::create_ready_for_query(b'T'));
+        Ok(Some((Some(target_addr), wire)))
     }
 
     fn restore_local_shard_overrides(

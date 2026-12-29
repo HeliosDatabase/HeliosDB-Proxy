@@ -1227,3 +1227,981 @@ async fn scatter_read_during_2pc_consistency_drill() {
     h0.abort();
     h1.abort();
 }
+
+/// Regression test for multi-shard `UPDATE`/`DELETE ... WHERE id IN (...)`:
+/// verifies counts are summed and `RETURNING` rows are concatenated across
+/// shards for both simple and extended protocols under 1PC and 2PC, while
+/// reference-table writes still report the single-shard count.
+#[tokio::test]
+async fn fanout_in_update_and_delete_sum_counts_and_merge_returning() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn slot_of(id: i64) -> u16 {
+        heliosdb_proxy::sharding::hdb_slot_v1(&[heliosdb_proxy::sharding::KeyDatum::Int8(id)])
+            .unwrap()
+            .1
+    }
+    let k0_a = (1i32..1000)
+        .find(|&k| slot_of(i64::from(k)) <= 8191)
+        .unwrap();
+    let k0_b = (k0_a + 1..1000)
+        .find(|&k| slot_of(i64::from(k)) <= 8191)
+        .unwrap();
+    let k0_missing = (k0_b + 1..1000)
+        .find(|&k| slot_of(i64::from(k)) <= 8191)
+        .unwrap();
+    let k1_a = (1i32..1000)
+        .find(|&k| slot_of(i64::from(k)) >= 8192)
+        .unwrap();
+
+    fn pg_frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.push(tag);
+        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn row_desc_id() -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&1i16.to_be_bytes());
+        b.extend_from_slice(b"id\0");
+        b.extend_from_slice(&0i32.to_be_bytes()); // table oid
+        b.extend_from_slice(&0i16.to_be_bytes()); // attnum
+        b.extend_from_slice(&23i32.to_be_bytes()); // INT4OID
+        b.extend_from_slice(&4i16.to_be_bytes()); // typlen
+        b.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
+        b.extend_from_slice(&0i16.to_be_bytes()); // text format
+        pg_frame(b'T', &b)
+    }
+
+    fn data_row_text(val: i32) -> Vec<u8> {
+        let s = val.to_string();
+        let mut b = Vec::new();
+        b.extend_from_slice(&1i16.to_be_bytes());
+        b.extend_from_slice(&(s.len() as i32).to_be_bytes());
+        b.extend_from_slice(s.as_bytes());
+        pg_frame(b'D', &b)
+    }
+
+    fn extract_in_ids(sql: &str, params: &[i32]) -> Vec<i32> {
+        let up = sql.to_ascii_uppercase();
+        let Some(pos) = up.find("IN (") else {
+            return Vec::new();
+        };
+        let rest = &sql[pos + 4..];
+        let Some(end) = rest.find(')') else {
+            return Vec::new();
+        };
+        rest[..end]
+            .split(',')
+            .filter_map(|tok| {
+                let t = tok.trim();
+                if let Some(idx_s) = t.strip_prefix('$') {
+                    let idx: usize = idx_s.parse().ok()?;
+                    params.get(idx - 1).copied()
+                } else {
+                    t.parse::<i32>().ok()
+                }
+            })
+            .collect()
+    }
+
+    async fn spawn_fanout_mock(
+        owned: Vec<i32>,
+        missing: i32,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let owned = owned.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut lb = [0u8; 4];
+                        if sock.read_exact(&mut lb).await.is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(lb) as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        if sock.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        if len == 8 && body == 80877103u32.to_be_bytes() {
+                            if sock.write_all(b"N").await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    if sock
+                        .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut stmts: HashMap<String, String> = HashMap::new();
+                    let mut portal_sql = String::new();
+                    let mut portal_params: Vec<i32> = Vec::new();
+                    let mut in_tx = false;
+                    let build_dml = |sql: &str, params: &[i32], cur_tx: bool| -> (Vec<u8>, bool) {
+                        let up = sql.trim().to_ascii_uppercase();
+                        if up.starts_with("BEGIN") {
+                            return (pg_frame(b'C', b"BEGIN\0"), true);
+                        }
+                        if up.starts_with("SET ") {
+                            return (pg_frame(b'C', b"SET\0"), cur_tx);
+                        }
+                        if up.starts_with("PREPARE TRANSACTION") {
+                            return (pg_frame(b'C', b"PREPARE TRANSACTION\0"), false);
+                        }
+                        if up.starts_with("COMMIT PREPARED") {
+                            return (pg_frame(b'C', b"COMMIT PREPARED\0"), false);
+                        }
+                        if up.starts_with("ROLLBACK PREPARED") {
+                            return (pg_frame(b'C', b"ROLLBACK PREPARED\0"), false);
+                        }
+                        if up.starts_with("COMMIT") {
+                            return (pg_frame(b'C', b"COMMIT\0"), false);
+                        }
+                        if up.starts_with("ROLLBACK") {
+                            return (pg_frame(b'C', b"ROLLBACK\0"), false);
+                        }
+                        if up.starts_with("INSERT INTO CURRENCIES") {
+                            return (pg_frame(b'C', b"INSERT 0 1\0"), cur_tx);
+                        }
+                        let matched: Vec<i32> = extract_in_ids(sql, params)
+                            .into_iter()
+                            .filter(|id| *id != missing && owned.contains(id))
+                            .collect();
+                        let verb = if up.starts_with("DELETE") {
+                            "DELETE"
+                        } else {
+                            "UPDATE"
+                        };
+                        let mut out = Vec::new();
+                        if up.contains("RETURNING") {
+                            for id in &matched {
+                                out.extend_from_slice(&data_row_text(*id));
+                            }
+                        }
+                        out.extend_from_slice(&pg_frame(
+                            b'C',
+                            format!("{verb} {}\0", matched.len()).as_bytes(),
+                        ));
+                        (out, cur_tx)
+                    };
+                    loop {
+                        let mut hdr = [0u8; 5];
+                        if sock.read_exact(&mut hdr).await.is_err() {
+                            break;
+                        }
+                        let mlen = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+                        let mut buf = vec![0u8; mlen.saturating_sub(4)];
+                        if !buf.is_empty() && sock.read_exact(&mut buf).await.is_err() {
+                            break;
+                        }
+                        match hdr[0] {
+                            b'X' => break,
+                            b'Q' => {
+                                let sql =
+                                    String::from_utf8_lossy(buf.strip_suffix(&[0]).unwrap_or(&buf))
+                                        .into_owned();
+                                let mut out = Vec::new();
+                                if sql.to_ascii_uppercase().contains("RETURNING") {
+                                    out.extend_from_slice(&row_desc_id());
+                                }
+                                let (body, next_tx) = build_dml(&sql, &[], in_tx);
+                                in_tx = next_tx;
+                                out.extend_from_slice(&body);
+                                out.extend_from_slice(&pg_frame(
+                                    b'Z',
+                                    &[if in_tx { b'T' } else { b'I' }],
+                                ));
+                                if sock.write_all(&out).await.is_err() {
+                                    break;
+                                }
+                            }
+                            b'P' => {
+                                let z1 = buf.iter().position(|&b| b == 0).unwrap_or(0);
+                                let name = String::from_utf8_lossy(&buf[..z1]).into_owned();
+                                let rest = &buf[z1 + 1..];
+                                let z2 = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                                let sql = String::from_utf8_lossy(&rest[..z2]).into_owned();
+                                stmts.insert(name, sql);
+                                let _ = sock.write_all(&pg_frame(b'1', &[])).await;
+                            }
+                            b'B' => {
+                                let z1 = buf.iter().position(|&b| b == 0).unwrap_or(0);
+                                let rest = &buf[z1 + 1..];
+                                let z2 = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                                let sname = String::from_utf8_lossy(&rest[..z2]).into_owned();
+                                portal_sql = stmts.get(&sname).cloned().unwrap_or_default();
+                                portal_params.clear();
+                                let mut at = z2 + 1;
+                                if at + 2 <= rest.len() {
+                                    let nfmt =
+                                        i16::from_be_bytes([rest[at], rest[at + 1]]) as usize;
+                                    at += 2;
+                                    let mut fmts = Vec::with_capacity(nfmt);
+                                    for _ in 0..nfmt {
+                                        fmts.push(i16::from_be_bytes([rest[at], rest[at + 1]]));
+                                        at += 2;
+                                    }
+                                    if at + 2 <= rest.len() {
+                                        let npar =
+                                            i16::from_be_bytes([rest[at], rest[at + 1]]) as usize;
+                                        at += 2;
+                                        for i in 0..npar {
+                                            let plen = i32::from_be_bytes(
+                                                rest[at..at + 4].try_into().unwrap(),
+                                            );
+                                            at += 4;
+                                            if plen > 0 {
+                                                let bytes = &rest[at..at + plen as usize];
+                                                at += plen as usize;
+                                                let fmt = fmts
+                                                    .get(i)
+                                                    .or_else(|| fmts.first())
+                                                    .copied()
+                                                    .unwrap_or(0);
+                                                let val = if fmt == 1 && bytes.len() == 4 {
+                                                    i32::from_be_bytes(bytes.try_into().unwrap())
+                                                } else {
+                                                    String::from_utf8_lossy(bytes)
+                                                        .parse::<i32>()
+                                                        .unwrap_or(0)
+                                                };
+                                                portal_params.push(val);
+                                            }
+                                        }
+                                    }
+                                }
+                                let _ = sock.write_all(&pg_frame(b'2', &[])).await;
+                            }
+                            b'D' => {
+                                let frame = if portal_sql.to_ascii_uppercase().contains("RETURNING")
+                                {
+                                    row_desc_id()
+                                } else {
+                                    pg_frame(b'n', &[])
+                                };
+                                let _ = sock.write_all(&frame).await;
+                            }
+                            b'E' => {
+                                let (body, next_tx) = build_dml(&portal_sql, &portal_params, in_tx);
+                                in_tx = next_tx;
+                                let _ = sock.write_all(&body).await;
+                            }
+                            b'C' => {
+                                let _ = sock.write_all(&pg_frame(b'3', &[])).await;
+                            }
+                            b'S' => {
+                                let _ = sock
+                                    .write_all(&pg_frame(b'Z', &[if in_tx { b'T' } else { b'I' }]))
+                                    .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        (addr, h)
+    }
+
+    async fn read_simple_reply(sock: &mut tokio::net::TcpStream) -> (Vec<String>, String) {
+        let mut rows = Vec::new();
+        let mut tag = String::new();
+        loop {
+            let mut hdr = [0u8; 5];
+            sock.read_exact(&mut hdr).await.unwrap();
+            let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len - 4];
+            if !body.is_empty() {
+                sock.read_exact(&mut body).await.unwrap();
+            }
+            match hdr[0] {
+                b'D' => {
+                    let vlen = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                    rows.push(String::from_utf8_lossy(&body[6..6 + vlen]).into_owned());
+                }
+                b'C' => {
+                    tag = String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body))
+                        .into_owned();
+                }
+                b'E' => panic!(
+                    "unexpected ErrorResponse: {:?}",
+                    String::from_utf8_lossy(&body)
+                ),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        (rows, tag)
+    }
+
+    async fn send_simple(sock: &mut tokio::net::TcpStream, sql: &str) -> (Vec<String>, String) {
+        let mut p = sql.as_bytes().to_vec();
+        p.push(0);
+        sock.write_all(&pg_frame(b'Q', &p)).await.unwrap();
+        read_simple_reply(sock).await
+    }
+
+    async fn send_ext(
+        sock: &mut tokio::net::TcpStream,
+        sql: &str,
+        params: &[i32],
+    ) -> (Vec<String>, String) {
+        let mut pbody = vec![0u8];
+        pbody.extend_from_slice(sql.as_bytes());
+        pbody.push(0);
+        pbody.extend_from_slice(&0i16.to_be_bytes());
+        let mut bbody = vec![0u8, 0u8];
+        bbody.extend_from_slice(&0i16.to_be_bytes()); // text format
+        bbody.extend_from_slice(&(params.len() as i16).to_be_bytes());
+        for v in params {
+            let s = v.to_string();
+            bbody.extend_from_slice(&(s.len() as i32).to_be_bytes());
+            bbody.extend_from_slice(s.as_bytes());
+        }
+        bbody.extend_from_slice(&0i16.to_be_bytes());
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&pg_frame(b'P', &pbody));
+        wire.extend_from_slice(&pg_frame(b'B', &bbody));
+        wire.extend_from_slice(&pg_frame(b'D', &[b'P', 0]));
+        wire.extend_from_slice(&pg_frame(b'E', &[0, 0, 0, 0, 0]));
+        wire.extend_from_slice(&pg_frame(b'S', &[]));
+        sock.write_all(&wire).await.unwrap();
+        read_simple_reply(sock).await
+    }
+
+    for two_pc in [false, true] {
+        let (s0_addr, h0) = spawn_fanout_mock(vec![k0_a, k0_b], k0_missing).await;
+        let (s1_addr, h1) = spawn_fanout_mock(vec![k1_a], -1).await;
+        let tmp = common_tmp::tempdir();
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut cfg = ProxyConfig {
+            listen_address: format!("127.0.0.1:{proxy_port}"),
+            admin_address: "127.0.0.1:0".into(),
+            tr_enabled: false,
+            sharding: ShardingConfig {
+                enabled: true,
+                two_phase_commit: two_pc,
+                two_phase_journal_dir: two_pc.then(|| tmp.path().join("2pc")),
+                shards: vec![
+                    ShardGroupConfig {
+                        id: "s0".into(),
+                        primary: s0_addr.clone(),
+                        slot_ranges: vec![(0, 8191)],
+                        ..Default::default()
+                    },
+                    ShardGroupConfig {
+                        id: "s1".into(),
+                        primary: s1_addr.clone(),
+                        slot_ranges: vec![(8192, 16383)],
+                        ..Default::default()
+                    },
+                ],
+                tables: vec![
+                    ShardedTableConfig {
+                        name: "items".into(),
+                        class: TableShardClass::Sharded,
+                        key_columns: vec![ShardKeyColumn {
+                            name: "id".into(),
+                            family: KeyFamily::Integer,
+                        }],
+                        ..Default::default()
+                    },
+                    ShardedTableConfig {
+                        name: "currencies".into(),
+                        class: TableShardClass::Reference,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.add_node(&s0_addr, "primary").unwrap();
+        cfg.add_node(&s1_addr, "primary").unwrap();
+
+        let server = Arc::new(ProxyServer::new(cfg).unwrap());
+        let srv_bg = server.clone();
+        let srv_task = tokio::spawn(async move { srv_bg.run().await });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut sock = tokio::net::TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
+            .await
+            .unwrap();
+        let mut startup = Vec::new();
+        startup.extend_from_slice(&196608u32.to_be_bytes());
+        startup.extend_from_slice(b"user\0postgres\0database\0postgres\0\0");
+        let mut pkt = ((startup.len() + 4) as u32).to_be_bytes().to_vec();
+        pkt.extend_from_slice(&startup);
+        sock.write_all(&pkt).await.unwrap();
+        loop {
+            let mut hdr = [0u8; 5];
+            sock.read_exact(&mut hdr).await.unwrap();
+            let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len - 4];
+            if !body.is_empty() {
+                sock.read_exact(&mut body).await.unwrap();
+            }
+            if hdr[0] == b'Z' {
+                break;
+            }
+        }
+
+        // Simple UPDATE ... WHERE id IN (k0_a, k1_a) RETURNING id -> UPDATE 2 + both rows.
+        let (mut rows, tag) = send_simple(
+            &mut sock,
+            &format!("UPDATE items SET amt = 1 WHERE id IN ({k0_a}, {k1_a}) RETURNING id"),
+        )
+        .await;
+        rows.sort();
+        let mut exp = vec![k0_a.to_string(), k1_a.to_string()];
+        exp.sort();
+        assert_eq!(tag, "UPDATE 2", "two_pc={two_pc}");
+        assert_eq!(rows, exp, "two_pc={two_pc}");
+
+        // Simple UPDATE where shard 0 matches 0 rows and shard 1 matches 1 row -> UPDATE 1.
+        let (_, tag) = send_simple(
+            &mut sock,
+            &format!("UPDATE items SET amt = 2 WHERE id IN ({k0_missing}, {k1_a})"),
+        )
+        .await;
+        assert_eq!(tag, "UPDATE 1", "two_pc={two_pc}");
+
+        // Extended UPDATE ... WHERE id IN ($2, $3) -> UPDATE 2.
+        let (_, tag) = send_ext(
+            &mut sock,
+            "UPDATE items SET amt = $1 WHERE id IN ($2, $3)",
+            &[9, k0_a, k1_a],
+        )
+        .await;
+        assert_eq!(tag, "UPDATE 2", "two_pc={two_pc}");
+
+        // Extended UPDATE ... RETURNING id -> UPDATE 2 + both rows.
+        let (mut rows, tag) = send_ext(
+            &mut sock,
+            "UPDATE items SET amt = $1 WHERE id IN ($2, $3) RETURNING id",
+            &[9, k0_a, k1_a],
+        )
+        .await;
+        rows.sort();
+        assert_eq!(tag, "UPDATE 2", "two_pc={two_pc}");
+        assert_eq!(rows, exp, "two_pc={two_pc}");
+
+        // Extended DELETE ... WHERE id IN ($1, $2, $3) (s0=2, s1=1) -> DELETE 3.
+        let (_, tag) = send_ext(
+            &mut sock,
+            "DELETE FROM items WHERE id IN ($1, $2, $3)",
+            &[k0_a, k0_b, k1_a],
+        )
+        .await;
+        assert_eq!(tag, "DELETE 3", "two_pc={two_pc}");
+
+        // Reference broadcast write still reports single-shard count (INSERT 0 1, not 2).
+        let (_, tag) = send_simple(&mut sock, "INSERT INTO currencies (code) VALUES ('EUR')").await;
+        assert_eq!(tag, "INSERT 0 1", "two_pc={two_pc}");
+
+        drop(sock);
+        server.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), srv_task)
+            .await
+            .expect("server shutdown timeout")
+            .unwrap()
+            .unwrap();
+        h0.abort();
+        h1.abort();
+    }
+}
+
+/// Regression tests for real-driver findings:
+/// 1. Extended split `INSERT ... RETURNING` with zero params and binary result format (`[1]`)
+///    forwards binary result format to shards instead of downgrading to text `simple_query_wire`.
+/// 2. Extended `BEGIN` + `SET LOCAL helios.shard = 's0'` batch (as `pgjdbc` sends after `commit()`
+///    with `autoCommit=false`) opens a real tx on `s0`, scopes subsequent `SELECT` to `s0`, and
+///    restores the override on `ROLLBACK`.
+#[tokio::test]
+async fn extended_binary_returning_and_begin_set_local_shard() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn slot_of(id: i64) -> u16 {
+        heliosdb_proxy::sharding::hdb_slot_v1(&[heliosdb_proxy::sharding::KeyDatum::Int8(id)])
+            .unwrap()
+            .1
+    }
+    let k0 = (1i32..1000)
+        .find(|&k| slot_of(i64::from(k)) <= 8191)
+        .unwrap();
+    let k1 = (1i32..1000)
+        .find(|&k| slot_of(i64::from(k)) >= 8192)
+        .unwrap();
+
+    fn pg_frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.push(tag);
+        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    async fn spawn_driver_mock(
+        owned_id: i32,
+        shard_label: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    loop {
+                        let mut lb = [0u8; 4];
+                        if sock.read_exact(&mut lb).await.is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(lb) as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        if sock.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        if len == 8 && body == 80877103u32.to_be_bytes() {
+                            if sock.write_all(b"N").await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    if sock
+                        .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut in_tx = false;
+                    let mut portal_sql = String::new();
+                    let mut portal_rfmt: i16 = 0;
+                    let mut stmts: HashMap<String, String> = HashMap::new();
+                    loop {
+                        let mut hdr = [0u8; 5];
+                        if sock.read_exact(&mut hdr).await.is_err() {
+                            break;
+                        }
+                        let mlen = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+                        let mut buf = vec![0u8; mlen.saturating_sub(4)];
+                        if !buf.is_empty() && sock.read_exact(&mut buf).await.is_err() {
+                            break;
+                        }
+                        match hdr[0] {
+                            b'X' => break,
+                            b'Q' => {
+                                let sql =
+                                    String::from_utf8_lossy(buf.strip_suffix(&[0]).unwrap_or(&buf))
+                                        .trim()
+                                        .to_ascii_uppercase();
+                                let tag = if sql.starts_with("BEGIN") {
+                                    in_tx = true;
+                                    "BEGIN\0"
+                                } else if sql.starts_with("COMMIT") {
+                                    in_tx = false;
+                                    "COMMIT\0"
+                                } else if sql.starts_with("ROLLBACK") {
+                                    in_tx = false;
+                                    "ROLLBACK\0"
+                                } else if sql.starts_with("PREPARE TRANSACTION") {
+                                    in_tx = false;
+                                    "PREPARE TRANSACTION\0"
+                                } else if sql.starts_with("SELECT COUNT") {
+                                    let mut rd = Vec::new();
+                                    rd.extend_from_slice(&1i16.to_be_bytes());
+                                    rd.extend_from_slice(b"count\0");
+                                    rd.extend_from_slice(&0i32.to_be_bytes());
+                                    rd.extend_from_slice(&0i16.to_be_bytes());
+                                    rd.extend_from_slice(&20i32.to_be_bytes()); // INT8OID
+                                    rd.extend_from_slice(&8i16.to_be_bytes());
+                                    rd.extend_from_slice(&(-1i32).to_be_bytes());
+                                    rd.extend_from_slice(&0i16.to_be_bytes());
+                                    let val = if shard_label == "s0" { b"2" } else { b"3" };
+                                    let mut dr = Vec::new();
+                                    dr.extend_from_slice(&1i16.to_be_bytes());
+                                    dr.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                                    dr.extend_from_slice(val);
+                                    let mut out = pg_frame(b'T', &rd);
+                                    out.extend_from_slice(&pg_frame(b'D', &dr));
+                                    out.extend_from_slice(&pg_frame(b'C', b"SELECT 1\0"));
+                                    out.extend_from_slice(&pg_frame(
+                                        b'Z',
+                                        &[if in_tx { b'T' } else { b'I' }],
+                                    ));
+                                    let _ = sock.write_all(&out).await;
+                                    continue;
+                                } else {
+                                    // Plain simple INSERT must never be used when client asked for binary.
+                                    "INSERT 0 1\0"
+                                };
+                                let mut out = pg_frame(b'C', tag.as_bytes());
+                                out.extend_from_slice(&pg_frame(
+                                    b'Z',
+                                    &[if in_tx { b'T' } else { b'I' }],
+                                ));
+                                let _ = sock.write_all(&out).await;
+                            }
+                            b'P' => {
+                                let z1 = buf.iter().position(|&b| b == 0).unwrap_or(0);
+                                let name = String::from_utf8_lossy(&buf[..z1]).into_owned();
+                                let rest = &buf[z1 + 1..];
+                                let z2 = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                                let sql = String::from_utf8_lossy(&rest[..z2]).into_owned();
+                                stmts.insert(name, sql);
+                                let _ = sock.write_all(&pg_frame(b'1', &[])).await;
+                            }
+                            b'B' => {
+                                let z1 = buf.iter().position(|&b| b == 0).unwrap_or(0);
+                                let rest = &buf[z1 + 1..];
+                                let z2 = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                                let sname = String::from_utf8_lossy(&rest[..z2]).into_owned();
+                                portal_sql = stmts.get(&sname).cloned().unwrap_or_default();
+                                portal_rfmt = 0;
+                                let mut at = z2 + 1;
+                                if at + 2 <= rest.len() {
+                                    let nf = i16::from_be_bytes([rest[at], rest[at + 1]]) as usize;
+                                    at += 2 + nf * 2;
+                                    if at + 2 <= rest.len() {
+                                        let np =
+                                            i16::from_be_bytes([rest[at], rest[at + 1]]) as usize;
+                                        at += 2;
+                                        for _ in 0..np {
+                                            let pl = i32::from_be_bytes(
+                                                rest[at..at + 4].try_into().unwrap(),
+                                            );
+                                            at += 4;
+                                            if pl > 0 {
+                                                at += pl as usize;
+                                            }
+                                        }
+                                        if at + 2 <= rest.len() {
+                                            let nrf = i16::from_be_bytes([rest[at], rest[at + 1]])
+                                                as usize;
+                                            at += 2;
+                                            if nrf > 0 && at + 2 <= rest.len() {
+                                                portal_rfmt =
+                                                    i16::from_be_bytes([rest[at], rest[at + 1]]);
+                                            }
+                                        }
+                                    }
+                                }
+                                let _ = sock.write_all(&pg_frame(b'2', &[])).await;
+                            }
+                            b'D' => {
+                                if portal_sql.to_ascii_uppercase().contains("RETURNING") {
+                                    let mut rd = Vec::new();
+                                    rd.extend_from_slice(&1i16.to_be_bytes());
+                                    rd.extend_from_slice(b"id\0");
+                                    rd.extend_from_slice(&0i32.to_be_bytes());
+                                    rd.extend_from_slice(&0i16.to_be_bytes());
+                                    rd.extend_from_slice(&23i32.to_be_bytes());
+                                    rd.extend_from_slice(&4i16.to_be_bytes());
+                                    rd.extend_from_slice(&(-1i32).to_be_bytes());
+                                    rd.extend_from_slice(&portal_rfmt.to_be_bytes());
+                                    let _ = sock.write_all(&pg_frame(b'T', &rd)).await;
+                                } else {
+                                    let _ = sock.write_all(&pg_frame(b'n', &[])).await;
+                                }
+                            }
+                            b'E' => {
+                                let up = portal_sql.to_ascii_uppercase();
+                                if up.contains("RETURNING") {
+                                    let mut dr = Vec::new();
+                                    dr.extend_from_slice(&1i16.to_be_bytes());
+                                    if portal_rfmt == 1 {
+                                        dr.extend_from_slice(&4i32.to_be_bytes());
+                                        dr.extend_from_slice(&owned_id.to_be_bytes());
+                                    } else {
+                                        let s = owned_id.to_string();
+                                        dr.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                                        dr.extend_from_slice(s.as_bytes());
+                                    }
+                                    let mut out = pg_frame(b'D', &dr);
+                                    out.extend_from_slice(&pg_frame(b'C', b"INSERT 0 1\0"));
+                                    let _ = sock.write_all(&out).await;
+                                } else if up.starts_with("ROLLBACK") {
+                                    in_tx = false;
+                                    let _ = sock.write_all(&pg_frame(b'C', b"ROLLBACK\0")).await;
+                                } else {
+                                    let _ = sock.write_all(&pg_frame(b'C', b"OK\0")).await;
+                                }
+                            }
+                            b'S' => {
+                                let _ = sock
+                                    .write_all(&pg_frame(b'Z', &[if in_tx { b'T' } else { b'I' }]))
+                                    .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        (addr, h)
+    }
+
+    let (s0_addr, h0) = spawn_driver_mock(k0, "s0").await;
+    let (s1_addr, h1) = spawn_driver_mock(k1, "s1").await;
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mut cfg = ProxyConfig {
+        listen_address: format!("127.0.0.1:{proxy_port}"),
+        admin_address: "127.0.0.1:0".into(),
+        tr_enabled: false,
+        sharding: ShardingConfig {
+            enabled: true,
+            two_phase_commit: false,
+            shards: vec![
+                ShardGroupConfig {
+                    id: "s0".into(),
+                    primary: s0_addr.clone(),
+                    slot_ranges: vec![(0, 8191)],
+                    ..Default::default()
+                },
+                ShardGroupConfig {
+                    id: "s1".into(),
+                    primary: s1_addr.clone(),
+                    slot_ranges: vec![(8192, 16383)],
+                    ..Default::default()
+                },
+            ],
+            tables: vec![ShardedTableConfig {
+                name: "items".into(),
+                class: TableShardClass::Sharded,
+                key_columns: vec![ShardKeyColumn {
+                    name: "id".into(),
+                    family: KeyFamily::Integer,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.add_node(&s0_addr, "primary").unwrap();
+    cfg.add_node(&s1_addr, "primary").unwrap();
+
+    let server = Arc::new(ProxyServer::new(cfg).unwrap());
+    let srv_bg = server.clone();
+    let srv_task = tokio::spawn(async move { srv_bg.run().await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut sock = tokio::net::TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
+        .await
+        .unwrap();
+    let mut startup = Vec::new();
+    startup.extend_from_slice(&196608u32.to_be_bytes());
+    startup.extend_from_slice(b"user\0postgres\0database\0postgres\0\0");
+    let mut pkt = ((startup.len() + 4) as u32).to_be_bytes().to_vec();
+    pkt.extend_from_slice(&startup);
+    sock.write_all(&pkt).await.unwrap();
+    loop {
+        let mut hdr = [0u8; 5];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        if !body.is_empty() {
+            sock.read_exact(&mut body).await.unwrap();
+        }
+        if hdr[0] == b'Z' {
+            break;
+        }
+    }
+
+    // 1. asyncpg-style parameterless split INSERT ... RETURNING with binary result format [1].
+    let sql = format!("INSERT INTO items (id, amt) VALUES ({k0}, 1), ({k1}, 2) RETURNING id");
+    let mut pbody = vec![0u8];
+    pbody.extend_from_slice(sql.as_bytes());
+    pbody.push(0);
+    pbody.extend_from_slice(&0i16.to_be_bytes());
+    let mut bbody = vec![0u8, 0u8];
+    bbody.extend_from_slice(&0i16.to_be_bytes()); // 0 param formats
+    bbody.extend_from_slice(&0i16.to_be_bytes()); // 0 params
+    bbody.extend_from_slice(&1i16.to_be_bytes()); // 1 result format
+    bbody.extend_from_slice(&1i16.to_be_bytes()); // binary!
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&pg_frame(b'P', &pbody));
+    wire.extend_from_slice(&pg_frame(b'B', &bbody));
+    wire.extend_from_slice(&pg_frame(b'D', &[b'P', 0]));
+    wire.extend_from_slice(&pg_frame(b'E', &[0, 0, 0, 0, 0]));
+    wire.extend_from_slice(&pg_frame(b'S', &[]));
+    sock.write_all(&wire).await.unwrap();
+
+    let mut ids = Vec::new();
+    let mut saw_binary_rd = false;
+    loop {
+        let mut hdr = [0u8; 5];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        if !body.is_empty() {
+            sock.read_exact(&mut body).await.unwrap();
+        }
+        match hdr[0] {
+            b'T' => {
+                let fmt = i16::from_be_bytes(body[body.len() - 2..].try_into().unwrap());
+                assert_eq!(fmt, 1, "RowDescription must preserve binary format");
+                saw_binary_rd = true;
+            }
+            b'D' => {
+                let vlen = i32::from_be_bytes(body[2..6].try_into().unwrap());
+                assert_eq!(vlen, 4, "binary int4 payload must be 4 bytes");
+                ids.push(i32::from_be_bytes(body[6..10].try_into().unwrap()));
+            }
+            b'E' => panic!(
+                "unexpected ErrorResponse: {:?}",
+                String::from_utf8_lossy(&body)
+            ),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    ids.sort();
+    let mut exp_ids = vec![k0, k1];
+    exp_ids.sort();
+    assert!(saw_binary_rd);
+    assert_eq!(ids, exp_ids);
+
+    // 2. pgjdbc-style extended batch: BEGIN + SET LOCAL helios.shard = 's0' -> SELECT -> ROLLBACK.
+    let mut batch = Vec::new();
+    for stmt in [
+        b"BEGIN\0".as_slice(),
+        b"SET LOCAL helios.shard = 's0'\0".as_slice(),
+    ] {
+        let mut pb = vec![0u8];
+        pb.extend_from_slice(stmt);
+        pb.extend_from_slice(&0i16.to_be_bytes());
+        batch.extend_from_slice(&pg_frame(b'P', &pb));
+        batch.extend_from_slice(&pg_frame(b'B', &[0, 0, 0, 0, 0, 0, 0, 0]));
+        batch.extend_from_slice(&pg_frame(b'E', &[0, 0, 0, 0, 0]));
+    }
+    batch.extend_from_slice(&pg_frame(b'S', &[]));
+    sock.write_all(&batch).await.unwrap();
+    let mut tags = Vec::new();
+    loop {
+        let mut hdr = [0u8; 5];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        if !body.is_empty() {
+            sock.read_exact(&mut body).await.unwrap();
+        }
+        match hdr[0] {
+            b'C' => tags.push(
+                String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body)).into_owned(),
+            ),
+            b'E' => panic!(
+                "unexpected ErrorResponse: {:?}",
+                String::from_utf8_lossy(&body)
+            ),
+            b'Z' => {
+                assert_eq!(body, b"T", "BEGIN + SET LOCAL must leave session in tx");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(tags, vec!["BEGIN", "SET"]);
+
+    // SELECT count(*) FROM items must hit ONLY s0 (returns "2", not "5"!).
+    let q = b"SELECT count(*) FROM items\0";
+    sock.write_all(&pg_frame(b'Q', q)).await.unwrap();
+    let mut count_val = String::new();
+    loop {
+        let mut hdr = [0u8; 5];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        if !body.is_empty() {
+            sock.read_exact(&mut body).await.unwrap();
+        }
+        match hdr[0] {
+            b'D' => {
+                let vlen = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                count_val = String::from_utf8_lossy(&body[6..6 + vlen]).into_owned();
+            }
+            b'E' => panic!(
+                "unexpected ErrorResponse: {:?}",
+                String::from_utf8_lossy(&body)
+            ),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert_eq!(count_val, "2");
+
+    // ROLLBACK ends tx and clears SET LOCAL helios.shard override.
+    sock.write_all(&pg_frame(b'Q', b"ROLLBACK\0"))
+        .await
+        .unwrap();
+    loop {
+        let mut hdr = [0u8; 5];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        if !body.is_empty() {
+            sock.read_exact(&mut body).await.unwrap();
+        }
+        if hdr[0] == b'Z' {
+            assert_eq!(body, b"I");
+            break;
+        }
+    }
+    // After ROLLBACK, SELECT count(*) FROM items scatters again (2 + 3 = 5).
+    sock.write_all(&pg_frame(b'Q', q)).await.unwrap();
+    let mut after_count = String::new();
+    loop {
+        let mut hdr = [0u8; 5];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        if !body.is_empty() {
+            sock.read_exact(&mut body).await.unwrap();
+        }
+        match hdr[0] {
+            b'D' => {
+                let vlen = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                after_count = String::from_utf8_lossy(&body[6..6 + vlen]).into_owned();
+            }
+            b'E' => panic!(
+                "unexpected ErrorResponse: {:?}",
+                String::from_utf8_lossy(&body)
+            ),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        after_count, "5",
+        "ROLLBACK must clear SET LOCAL helios.shard"
+    );
+    drop(sock);
+    server.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), srv_task)
+        .await
+        .expect("server shutdown timeout")
+        .unwrap()
+        .unwrap();
+    h0.abort();
+    h1.abort();
+}

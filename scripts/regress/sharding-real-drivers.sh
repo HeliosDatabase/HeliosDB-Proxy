@@ -177,7 +177,7 @@ else
     -e "POSTGRES_HOST_AUTH_METHOD=trust" \
     -e "POSTGRES_INITDB_ARGS=--auth-host=trust --auth-local=trust" \
     "$PG_IMAGE" \
-    -p "$S0_PORT" -c listen_addresses=127.0.0.1 -c unix_socket_directories= \
+    -p "$S0_PORT" -c listen_addresses=127.0.0.1 \
     -c max_prepared_transactions=64 -c max_connections=100 \
     -c fsync=off -c full_page_writes=off >"$OUT_DIR/pg-s0.cid"
 
@@ -187,7 +187,7 @@ else
     -e "POSTGRES_HOST_AUTH_METHOD=trust" \
     -e "POSTGRES_INITDB_ARGS=--auth-host=trust --auth-local=trust" \
     "$PG_IMAGE" \
-    -p "$S1_PORT" -c listen_addresses=127.0.0.1 -c unix_socket_directories= \
+    -p "$S1_PORT" -c listen_addresses=127.0.0.1 \
     -c max_prepared_transactions=64 -c max_connections=100 \
     -c fsync=off -c full_page_writes=off >"$OUT_DIR/pg-s1.cid"
 fi
@@ -1704,7 +1704,7 @@ for raw_drv in "${DRIVER_LIST[@]}"; do
         -e "S1_ID=$S1_ID" -e "S1_ID_2=$S1_ID_2" \
         -e "S0_TEXT=$S0_TEXT" -e "S1_TEXT=$S1_TEXT" \
         "$GO_IMAGE" \
-        sh -ec "go get github.com/jackc/pgx/v5@latest && go run ." \
+        sh -ec "go get github.com/jackc/pgx/v5@v5.7.2 && go run ." \
         >"$LOG_FILE" 2>&1; then
         echo "  PASS go"
         record_driver "go" "PASS" "$LOG_FILE"

@@ -262,6 +262,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Optional
 import urllib.error
 import urllib.request
 
@@ -478,7 +479,7 @@ class PgClient:
     def query(self, sql: str) -> dict:
         payload = sql.encode("utf-8") + b"\0"
         self.sock.sendall(b"Q" + struct.pack("!I", len(payload) + 4) + payload)
-        rows: list[list[str | None]] = []
+        rows: list[list[Optional[str]]] = []
         errors: list[dict[str, str]] = []
         tags: list[str] = []
         while True:
@@ -486,7 +487,7 @@ class PgClient:
             if tag == b"D":
                 ncols = struct.unpack("!H", body[:2])[0]
                 at = 2
-                row: list[str | None] = []
+                row: list[Optional[str]] = []
                 for _ in range(ncols):
                     size = struct.unpack("!i", body[at:at + 4])[0]
                     at += 4
@@ -611,7 +612,7 @@ def fetch_prometheus() -> str:
     return raw
 
 
-def parse_prom_metric(text: str, name: str) -> float | None:
+def parse_prom_metric(text: str, name: str) -> Optional[float]:
     for line in text.splitlines():
         if line.startswith(name + " "):
             return float(line.split()[1])
