@@ -497,7 +497,10 @@ impl StreamingCopySplitter {
                 if self.binary_header.is_none() && self.pending.is_empty() {
                     return Ok(());
                 }
-                if !self.binary_trailer_seen || !self.pending.is_empty() {
+                // PostgreSQL accepts binary COPY EOF on CopyDone either after the
+                // `-1` trailer or cleanly at a complete tuple boundary (e.g. pgx/v5).
+                // Partial tuples/headers or trailing bytes after the trailer still fail.
+                if !self.pending.is_empty() {
                     return Err((
                         "22P04",
                         format!(
@@ -1051,5 +1054,90 @@ mod tests {
         .unwrap();
         let total: usize = nsplit.values().map(|s| s.row_numbers.len()).sum();
         assert_eq!(total, 3);
+
+        // pgx/v5-style binary COPY ending cleanly at a tuple boundary without `-1` trailer.
+        let mut no_trailer = make_binary_copy_header();
+        encode_binary_copy_tuple(&[Some(&42i32.to_be_bytes())], &mut no_trailer);
+        encode_binary_copy_tuple(&[Some(&43i32.to_be_bytes())], &mut no_trailer);
+        let mut nt_splitter = StreamingCopySplitter::new(StreamingCopyConfig {
+            format: CopyFormat::Binary,
+            delimiter: '\t',
+            has_header: false,
+            table_name: "items".into(),
+            key_columns: vec![ShardKeyColumn {
+                name: "id".into(),
+                family: KeyFamily::Integer,
+            }],
+            key_col_indices: vec![0],
+            function: ShardFunction::HdbSlotV1,
+            session_tenant: None,
+            hash_mode: ShardHashMode::LegacyV1,
+            max_pending_bytes: 1024 * 1024,
+        });
+        let mut seen_nt = 0usize;
+        nt_splitter
+            .feed_chunk(&no_trailer, &snap, |_| {
+                seen_nt += 1;
+                Ok(())
+            })
+            .unwrap();
+        nt_splitter
+            .finish(&snap, |_| {
+                seen_nt += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen_nt, 2);
+
+        // Truncated trailing byte must still fail closed with 22P04.
+        let mut trunc = no_trailer.clone();
+        trunc.push(0xff);
+        let mut tr_splitter = StreamingCopySplitter::new(StreamingCopyConfig {
+            format: CopyFormat::Binary,
+            delimiter: '\t',
+            has_header: false,
+            table_name: "items".into(),
+            key_columns: vec![ShardKeyColumn {
+                name: "id".into(),
+                family: KeyFamily::Integer,
+            }],
+            key_col_indices: vec![0],
+            function: ShardFunction::HdbSlotV1,
+            session_tenant: None,
+            hash_mode: ShardHashMode::LegacyV1,
+            max_pending_bytes: 1024 * 1024,
+        });
+        tr_splitter.feed_chunk(&trunc, &snap, |_| Ok(())).unwrap();
+        assert_eq!(
+            tr_splitter.finish(&snap, |_| Ok(())).unwrap_err().0,
+            "22P04"
+        );
+
+        // Bytes arriving after the `-1` EOF trailer must still fail closed with 22P04.
+        let mut after_eof = no_trailer;
+        after_eof.extend_from_slice(&PG_BINARY_COPY_TRAILER);
+        after_eof.extend_from_slice(&[0, 0]);
+        let mut ae_splitter = StreamingCopySplitter::new(StreamingCopyConfig {
+            format: CopyFormat::Binary,
+            delimiter: '\t',
+            has_header: false,
+            table_name: "items".into(),
+            key_columns: vec![ShardKeyColumn {
+                name: "id".into(),
+                family: KeyFamily::Integer,
+            }],
+            key_col_indices: vec![0],
+            function: ShardFunction::HdbSlotV1,
+            session_tenant: None,
+            hash_mode: ShardHashMode::LegacyV1,
+            max_pending_bytes: 1024 * 1024,
+        });
+        ae_splitter
+            .feed_chunk(&after_eof, &snap, |_| Ok(()))
+            .unwrap();
+        assert_eq!(
+            ae_splitter.finish(&snap, |_| Ok(())).unwrap_err().0,
+            "22P04"
+        );
     }
 }

@@ -2205,3 +2205,392 @@ async fn extended_binary_returning_and_begin_set_local_shard() {
     h0.abort();
     h1.abort();
 }
+
+/// Regression tests for real-driver binary `COPY` findings:
+/// 1. Reference binary `COPY` (`asyncpg` style) already carries the `-1` EOF trailer; the proxy
+///    must forward it verbatim without appending a second `\xff\xff` trailer (both autocommit and
+///    inside an explicit transaction).
+/// 2. Sharded binary `COPY` (`pgx/v5` style) ending cleanly at a tuple boundary without `\xff\xff`
+///    must succeed and emit a valid header + tuple + single `\xff\xff` trailer per shard.
+#[tokio::test]
+async fn binary_copy_reference_no_dup_trailer_and_sharded_without_trailer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SIG: &[u8] = b"PGCOPY\n\xff\r\n\0";
+
+    fn slot_of(id: i64) -> u16 {
+        heliosdb_proxy::sharding::hdb_slot_v1(&[heliosdb_proxy::sharding::KeyDatum::Int8(id)])
+            .unwrap()
+            .1
+    }
+    let k0 = (1i32..1000)
+        .find(|&k| slot_of(i64::from(k)) <= 8191)
+        .unwrap();
+    let k1 = (1i32..1000)
+        .find(|&k| slot_of(i64::from(k)) >= 8192)
+        .unwrap();
+
+    fn pg_frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.push(tag);
+        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn validate_binary_copy(stream: &[u8]) -> Result<usize, &'static str> {
+        if stream.len() < 19 || &stream[..11] != SIG {
+            return Err("invalid binary COPY signature");
+        }
+        let ext = u32::from_be_bytes(stream[15..19].try_into().unwrap()) as usize;
+        let mut pos = 19 + ext;
+        let mut rows = 0usize;
+        let mut saw_eof = false;
+        while pos < stream.len() {
+            if saw_eof {
+                return Err("received copy data after EOF marker");
+            }
+            if pos + 2 > stream.len() {
+                return Err("truncated tuple header");
+            }
+            let nf = i16::from_be_bytes([stream[pos], stream[pos + 1]]);
+            pos += 2;
+            if nf == -1 {
+                saw_eof = true;
+                continue;
+            }
+            for _ in 0..nf {
+                let fl = i32::from_be_bytes(stream[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+                if fl > 0 {
+                    pos += fl as usize;
+                }
+            }
+            rows += 1;
+        }
+        if !saw_eof {
+            return Err("missing EOF trailer");
+        }
+        Ok(rows)
+    }
+
+    async fn spawn_copy_mock() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    loop {
+                        let mut lb = [0u8; 4];
+                        if sock.read_exact(&mut lb).await.is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(lb) as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        if sock.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        if len == 8 && body == 80877103u32.to_be_bytes() {
+                            if sock.write_all(b"N").await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    if sock
+                        .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut in_tx = false;
+                    let mut in_copy = false;
+                    let mut copy_bytes: Vec<u8> = Vec::new();
+                    loop {
+                        let mut hdr = [0u8; 5];
+                        if sock.read_exact(&mut hdr).await.is_err() {
+                            break;
+                        }
+                        let mlen = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+                        let mut buf = vec![0u8; mlen.saturating_sub(4)];
+                        if !buf.is_empty() && sock.read_exact(&mut buf).await.is_err() {
+                            break;
+                        }
+                        match hdr[0] {
+                            b'X' => break,
+                            b'd' if in_copy => copy_bytes.extend_from_slice(&buf),
+                            b'c' if in_copy => {
+                                in_copy = false;
+                                let resp = match validate_binary_copy(&copy_bytes) {
+                                    Ok(n) => pg_frame(b'C', format!("COPY {n}\0").as_bytes()),
+                                    Err(msg) => {
+                                        let mut e = Vec::new();
+                                        e.extend_from_slice(b"SERROR\0VERROR\0C22P04\0M");
+                                        e.extend_from_slice(msg.as_bytes());
+                                        e.extend_from_slice(b"\0\0");
+                                        pg_frame(b'E', &e)
+                                    }
+                                };
+                                copy_bytes.clear();
+                                let mut out = resp;
+                                out.extend_from_slice(&pg_frame(
+                                    b'Z',
+                                    &[if in_tx { b'T' } else { b'I' }],
+                                ));
+                                if sock.write_all(&out).await.is_err() {
+                                    break;
+                                }
+                            }
+                            b'f' if in_copy => {
+                                in_copy = false;
+                                copy_bytes.clear();
+                                let mut out =
+                                    pg_frame(b'E', b"SERROR\0VERROR\0C57014\0Maborted\0\0");
+                                out.extend_from_slice(&pg_frame(
+                                    b'Z',
+                                    &[if in_tx { b'T' } else { b'I' }],
+                                ));
+                                let _ = sock.write_all(&out).await;
+                            }
+                            b'Q' => {
+                                let sql =
+                                    String::from_utf8_lossy(buf.strip_suffix(&[0]).unwrap_or(&buf))
+                                        .trim()
+                                        .to_ascii_uppercase();
+                                if sql.starts_with("COPY ") {
+                                    in_copy = true;
+                                    copy_bytes.clear();
+                                    let mut g = vec![1u8]; // binary copy format
+                                    g.extend_from_slice(&1i16.to_be_bytes());
+                                    g.extend_from_slice(&1i16.to_be_bytes());
+                                    let _ = sock.write_all(&pg_frame(b'G', &g)).await;
+                                    continue;
+                                }
+                                let tag = if sql.starts_with("BEGIN") {
+                                    in_tx = true;
+                                    "BEGIN\0"
+                                } else if sql.starts_with("COMMIT") {
+                                    in_tx = false;
+                                    "COMMIT\0"
+                                } else if sql.starts_with("ROLLBACK") {
+                                    in_tx = false;
+                                    "ROLLBACK\0"
+                                } else if sql.starts_with("SET ") {
+                                    "SET\0"
+                                } else {
+                                    "OK\0"
+                                };
+                                let mut out = pg_frame(b'C', tag.as_bytes());
+                                out.extend_from_slice(&pg_frame(
+                                    b'Z',
+                                    &[if in_tx { b'T' } else { b'I' }],
+                                ));
+                                let _ = sock.write_all(&out).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        (addr, h)
+    }
+
+    fn make_bin_stream(ids: &[i32], with_trailer: bool) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(SIG);
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&0u32.to_be_bytes());
+        for id in ids {
+            p.extend_from_slice(&1i16.to_be_bytes());
+            p.extend_from_slice(&4i32.to_be_bytes());
+            p.extend_from_slice(&id.to_be_bytes());
+        }
+        if with_trailer {
+            p.extend_from_slice(&(-1i16).to_be_bytes());
+        }
+        p
+    }
+
+    async fn run_copy(sock: &mut tokio::net::TcpStream, sql: &str, payload: &[u8]) -> String {
+        let mut q = sql.as_bytes().to_vec();
+        q.push(0);
+        sock.write_all(&pg_frame(b'Q', &q)).await.unwrap();
+        let mut hdr = [0u8; 5];
+        sock.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], b'G', "expected CopyInResponse");
+        let glen = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut gbody = vec![0u8; glen - 4];
+        sock.read_exact(&mut gbody).await.unwrap();
+        sock.write_all(&pg_frame(b'd', payload)).await.unwrap();
+        sock.write_all(&pg_frame(b'c', &[])).await.unwrap();
+        let mut tag = String::new();
+        loop {
+            sock.read_exact(&mut hdr).await.unwrap();
+            let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len - 4];
+            if !body.is_empty() {
+                sock.read_exact(&mut body).await.unwrap();
+            }
+            match hdr[0] {
+                b'C' => {
+                    tag = String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body))
+                        .into_owned();
+                }
+                b'E' => panic!(
+                    "unexpected ErrorResponse: {:?}",
+                    String::from_utf8_lossy(&body)
+                ),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        tag
+    }
+
+    let (s0_addr, h0) = spawn_copy_mock().await;
+    let (s1_addr, h1) = spawn_copy_mock().await;
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mut cfg = ProxyConfig {
+        listen_address: format!("127.0.0.1:{proxy_port}"),
+        admin_address: "127.0.0.1:0".into(),
+        tr_enabled: false,
+        sharding: ShardingConfig {
+            enabled: true,
+            two_phase_commit: false,
+            shards: vec![
+                ShardGroupConfig {
+                    id: "s0".into(),
+                    primary: s0_addr.clone(),
+                    slot_ranges: vec![(0, 8191)],
+                    ..Default::default()
+                },
+                ShardGroupConfig {
+                    id: "s1".into(),
+                    primary: s1_addr.clone(),
+                    slot_ranges: vec![(8192, 16383)],
+                    ..Default::default()
+                },
+            ],
+            tables: vec![
+                ShardedTableConfig {
+                    name: "items".into(),
+                    class: TableShardClass::Sharded,
+                    key_columns: vec![ShardKeyColumn {
+                        name: "id".into(),
+                        family: KeyFamily::Integer,
+                    }],
+                    ..Default::default()
+                },
+                ShardedTableConfig {
+                    name: "kinds".into(),
+                    class: TableShardClass::Reference,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.add_node(&s0_addr, "primary").unwrap();
+    cfg.add_node(&s1_addr, "primary").unwrap();
+
+    let server = Arc::new(ProxyServer::new(cfg).unwrap());
+    let srv_bg = server.clone();
+    let srv_task = tokio::spawn(async move { srv_bg.run().await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut sock = tokio::net::TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
+        .await
+        .unwrap();
+    let mut startup = Vec::new();
+    startup.extend_from_slice(&196608u32.to_be_bytes());
+    startup.extend_from_slice(b"user\0postgres\0database\0postgres\0\0");
+    let mut pkt = ((startup.len() + 4) as u32).to_be_bytes().to_vec();
+    pkt.extend_from_slice(&startup);
+    sock.write_all(&pkt).await.unwrap();
+    loop {
+        let mut hdr = [0u8; 5];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        if !body.is_empty() {
+            sock.read_exact(&mut body).await.unwrap();
+        }
+        if hdr[0] == b'Z' {
+            break;
+        }
+    }
+
+    // 1. Autocommit sharded binary COPY without `-1` trailer (`pgx/v5` style).
+    let sharded_tag = run_copy(
+        &mut sock,
+        "COPY items (id) FROM STDIN WITH (FORMAT binary)",
+        &make_bin_stream(&[k0, k1], false),
+    )
+    .await;
+    assert_eq!(sharded_tag, "COPY 2");
+
+    // 2. Autocommit reference binary COPY WITH `-1` trailer (`asyncpg` style).
+    let ref_auto_tag = run_copy(
+        &mut sock,
+        "COPY kinds (id) FROM STDIN WITH (FORMAT binary)",
+        &make_bin_stream(&[2], true),
+    )
+    .await;
+    assert_eq!(ref_auto_tag, "COPY 1");
+
+    // 3. Explicit-tx reference binary COPY WITH `-1` trailer (covers InTx path too).
+    sock.write_all(&pg_frame(b'Q', b"BEGIN\0")).await.unwrap();
+    loop {
+        let mut hdr = [0u8; 5];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        if !body.is_empty() {
+            sock.read_exact(&mut body).await.unwrap();
+        }
+        if hdr[0] == b'Z' {
+            break;
+        }
+    }
+    let ref_tx_tag = run_copy(
+        &mut sock,
+        "COPY kinds (id) FROM STDIN WITH (FORMAT binary)",
+        &make_bin_stream(&[3], true),
+    )
+    .await;
+    assert_eq!(ref_tx_tag, "COPY 1");
+    sock.write_all(&pg_frame(b'Q', b"ROLLBACK\0"))
+        .await
+        .unwrap();
+    loop {
+        let mut hdr = [0u8; 5];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        if !body.is_empty() {
+            sock.read_exact(&mut body).await.unwrap();
+        }
+        if hdr[0] == b'Z' {
+            break;
+        }
+    }
+
+    drop(sock);
+    server.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), srv_task)
+        .await
+        .expect("server shutdown timeout")
+        .unwrap()
+        .unwrap();
+    h0.abort();
+    h1.abort();
+}
