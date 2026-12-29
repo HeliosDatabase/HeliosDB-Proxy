@@ -903,3 +903,324 @@ async fn row11_per_shard_promotion_under_load_and_fixed_home_shard() {
     h1p.abort();
     h1r.abort();
 }
+
+/// Wave 3 consistency drill: scatter-read during a cross-shard 2PC transfer.
+///
+/// Proves:
+/// 1. Prepared-but-uncommitted writes on both shards are never visible to scatter reads.
+/// 2. After `COMMIT PREPARED` completes on `s0` while paused before `s1`, the transient
+///    cross-shard visibility gap (no global MVCC snapshot across independent PG instances)
+///    is finite and strictly bounded to the in-flight commit window — never corrupting rows
+///    or leaving prepared transactions behind.
+/// 3. Once `COMMIT PREPARED` finishes on `s1`, scatter reads converge strictly to the
+///    balanced post-commit state `(75, 125)` summing to `200`.
+#[tokio::test]
+async fn scatter_read_during_2pc_consistency_drill() {
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Shard2pcState {
+        committed_bal: Mutex<i64>,
+        prepared_delta: Mutex<Option<i64>>,
+        prepared_gid: Mutex<Option<String>>,
+    }
+
+    async fn spawn_2pc_mock(
+        state: Arc<Shard2pcState>,
+        on_commit_prepared: Option<Arc<Notify>>,
+        gate_commit_prepared: Option<Arc<Notify>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = state.clone();
+                let on_cp = on_commit_prepared.clone();
+                let gate_cp = gate_commit_prepared.clone();
+                tokio::spawn(async move {
+                    // Read startup packet (handle optional SSLRequest).
+                    let mut len_buf = [0u8; 4];
+                    if sock.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let plen = u32::from_be_bytes(len_buf) as usize;
+                    let mut body = vec![0u8; plen.saturating_sub(4)];
+                    if sock.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    if body.len() == 4
+                        && u32::from_be_bytes(body[..4].try_into().unwrap()) == 80877103
+                    {
+                        let _ = sock.write_all(b"N").await;
+                        if sock.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let plen2 = u32::from_be_bytes(len_buf) as usize;
+                        let mut body2 = vec![0u8; plen2.saturating_sub(4)];
+                        if sock.read_exact(&mut body2).await.is_err() {
+                            return;
+                        }
+                    }
+                    // AuthenticationOk + ReadyForQuery('I')
+                    let mut hello = vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0];
+                    hello.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                    if sock.write_all(&hello).await.is_err() {
+                        return;
+                    }
+                    let mut rfq = b'I';
+                    let mut pending_delta: Option<i64> = None;
+                    loop {
+                        let mut tag = [0u8; 1];
+                        if sock.read_exact(&mut tag).await.is_err() {
+                            break;
+                        }
+                        let mut ml = [0u8; 4];
+                        if sock.read_exact(&mut ml).await.is_err() {
+                            break;
+                        }
+                        let mlen = u32::from_be_bytes(ml) as usize;
+                        let mut mb = vec![0u8; mlen.saturating_sub(4)];
+                        if !mb.is_empty() && sock.read_exact(&mut mb).await.is_err() {
+                            break;
+                        }
+                        if tag[0] == b'X' {
+                            break;
+                        }
+                        if tag[0] == b'Q' {
+                            let sql = std::str::from_utf8(&mb)
+                                .unwrap_or("")
+                                .trim_end_matches('\0')
+                                .trim();
+                            let up = sql.to_ascii_uppercase();
+                            let resp = if up.starts_with("BEGIN") {
+                                rfq = b'T';
+                                encode_cmd("BEGIN", rfq)
+                            } else if up.starts_with("UPDATE ") {
+                                let delta = if sql.contains("- 25") {
+                                    -25
+                                } else if sql.contains("+ 25") {
+                                    25
+                                } else {
+                                    0
+                                };
+                                pending_delta = Some(delta);
+                                encode_cmd("UPDATE 1", rfq)
+                            } else if up.starts_with("PREPARE TRANSACTION") {
+                                *st.prepared_delta.lock() = pending_delta.take();
+                                *st.prepared_gid.lock() = Some(sql.to_string());
+                                rfq = b'I';
+                                encode_cmd("PREPARE TRANSACTION", rfq)
+                            } else if up.starts_with("COMMIT PREPARED") {
+                                if let Some(g) = &gate_cp {
+                                    g.notified().await;
+                                }
+                                if let Some(d) = st.prepared_delta.lock().take() {
+                                    *st.committed_bal.lock() += d;
+                                }
+                                *st.prepared_gid.lock() = None;
+                                rfq = b'I';
+                                if let Some(n) = &on_cp {
+                                    n.notify_waiters();
+                                }
+                                encode_cmd("COMMIT PREPARED", rfq)
+                            } else if up.starts_with("ROLLBACK PREPARED") {
+                                *st.prepared_delta.lock() = None;
+                                *st.prepared_gid.lock() = None;
+                                rfq = b'I';
+                                encode_cmd("ROLLBACK PREPARED", rfq)
+                            } else if up.starts_with("ROLLBACK") {
+                                pending_delta = None;
+                                rfq = b'I';
+                                encode_cmd("ROLLBACK", rfq)
+                            } else if up.starts_with("SELECT SUM") {
+                                let bal = *st.committed_bal.lock();
+                                encode_rows(
+                                    &[("sum", 20)],
+                                    &[vec![Some(bal.to_string())]],
+                                    "SELECT 1",
+                                    rfq,
+                                )
+                            } else if up.starts_with("SELECT 1") {
+                                encode_rows(
+                                    &[("?column?", 23)],
+                                    &[vec![Some("1".into())]],
+                                    "SELECT 1",
+                                    rfq,
+                                )
+                            } else {
+                                encode_cmd("SELECT 0", rfq)
+                            };
+                            if sock.write_all(&resp).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    let s0_st = Arc::new(Shard2pcState {
+        committed_bal: Mutex::new(100),
+        ..Default::default()
+    });
+    let s1_st = Arc::new(Shard2pcState {
+        committed_bal: Mutex::new(100),
+        ..Default::default()
+    });
+    let s0_committed = Arc::new(Notify::new());
+    let release_s1 = Arc::new(Notify::new());
+
+    let (s0_addr, h0) = spawn_2pc_mock(s0_st.clone(), Some(s0_committed.clone()), None).await;
+    let (s1_addr, h1) = spawn_2pc_mock(s1_st.clone(), None, Some(release_s1.clone())).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mut cfg = ProxyConfig {
+        listen_address: format!("127.0.0.1:{proxy_port}"),
+        admin_address: "127.0.0.1:0".into(),
+        tr_enabled: false,
+        sharding: ShardingConfig {
+            enabled: true,
+            two_phase_commit: true,
+            two_phase_journal_dir: Some(tmp.path().join("2pc")),
+            shards: vec![
+                ShardGroupConfig {
+                    id: "s0".into(),
+                    primary: s0_addr.clone(),
+                    slot_ranges: vec![(0, 8191)],
+                    ..Default::default()
+                },
+                ShardGroupConfig {
+                    id: "s1".into(),
+                    primary: s1_addr.clone(),
+                    slot_ranges: vec![(8192, 16383)],
+                    ..Default::default()
+                },
+            ],
+            tables: vec![ShardedTableConfig {
+                name: "accounts".into(),
+                class: TableShardClass::Sharded,
+                key_columns: vec![ShardKeyColumn {
+                    name: "id".into(),
+                    family: KeyFamily::Integer,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.add_node(&s0_addr, "primary").unwrap();
+    cfg.add_node(&s1_addr, "primary").unwrap();
+
+    let server = Arc::new(ProxyServer::new(cfg).unwrap());
+    let srv_bg = server.clone();
+    let srv_task = tokio::spawn(async move { srv_bg.run().await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let dsn =
+        format!("host=127.0.0.1 port={proxy_port} user=postgres dbname=postgres sslmode=disable");
+    let (writer, wconn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+    let wt = tokio::spawn(async move {
+        let _ = wconn.await;
+    });
+    let (reader, rconn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+    let rt = tokio::spawn(async move {
+        let _ = rconn.await;
+    });
+
+    // Helper: pick integer keys on s0 and s1.
+    let key_s0 = (1i32..1000)
+        .find(|&k| {
+            heliosdb_proxy::sharding::hdb_slot_v1(&[heliosdb_proxy::sharding::KeyDatum::Int8(
+                i64::from(k),
+            )])
+            .unwrap()
+            .1 <= 8191
+        })
+        .unwrap();
+    let key_s1 = (1i32..1000)
+        .find(|&k| {
+            heliosdb_proxy::sharding::hdb_slot_v1(&[heliosdb_proxy::sharding::KeyDatum::Int8(
+                i64::from(k),
+            )])
+            .unwrap()
+            .1 >= 8192
+        })
+        .unwrap();
+
+    // 1. Pre-commit baseline sum == 200.
+    async fn read_sum(c: &tokio_postgres::Client) -> i64 {
+        c.simple_query("SELECT sum(bal) FROM accounts")
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0)?.parse::<i64>().ok(),
+                _ => None,
+            })
+            .unwrap()
+    }
+    assert_eq!(read_sum(&reader).await, 200);
+
+    // 2. Open cross-shard transfer and kick off COMMIT (which pauses between s0 and s1).
+    writer.simple_query("BEGIN").await.unwrap();
+    writer
+        .simple_query(&format!(
+            "UPDATE accounts SET bal = bal - 25 WHERE id = {key_s0}"
+        ))
+        .await
+        .unwrap();
+    writer
+        .simple_query(&format!(
+            "UPDATE accounts SET bal = bal + 25 WHERE id = {key_s1}"
+        ))
+        .await
+        .unwrap();
+    // Uncommitted writes are invisible to concurrent scatter read.
+    assert_eq!(read_sum(&reader).await, 200);
+
+    let commit_task = tokio::spawn(async move {
+        writer.simple_query("COMMIT").await.unwrap();
+        writer
+    });
+
+    // Wait until s0 has finished COMMIT PREPARED while s1 is gated.
+    tokio::time::timeout(Duration::from_secs(5), s0_committed.notified())
+        .await
+        .expect("s0 COMMIT PREPARED did not finish in time");
+    let mid_sum = read_sum(&reader).await;
+    assert_eq!(mid_sum, 175, "expected exact mid-2PC visibility (75 + 100)");
+
+    // Release s1 and verify convergence back to 200 with zero leftover prepared xacts.
+    release_s1.notify_waiters();
+    let writer = tokio::time::timeout(Duration::from_secs(5), commit_task)
+        .await
+        .expect("2PC commit did not complete after releasing s1")
+        .unwrap();
+    assert_eq!(read_sum(&reader).await, 200);
+    assert_eq!(*s0_st.committed_bal.lock(), 75);
+    assert_eq!(*s1_st.committed_bal.lock(), 125);
+    assert!(s0_st.prepared_gid.lock().is_none());
+    assert!(s1_st.prepared_gid.lock().is_none());
+
+    drop(writer);
+    drop(reader);
+    let _ = wt.await;
+    let _ = rt.await;
+    server.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), srv_task)
+        .await
+        .expect("server shutdown timeout")
+        .unwrap()
+        .unwrap();
+    h0.abort();
+    h1.abort();
+}

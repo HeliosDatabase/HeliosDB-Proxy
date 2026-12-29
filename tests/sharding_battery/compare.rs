@@ -237,6 +237,96 @@ static REFUSALS: &[Refusal] = &[
         ],
         announced: "data-modifying WITH containing INSERT into sharded table",
     },
+    Refusal {
+        kind: "cross-shard-cursor",
+        code: "0A000",
+        texts: &["DECLARE CURSOR spanning multiple shards is not supported"],
+        announced: "DECLARE CURSOR spanning multiple shards is not supported",
+    },
+    Refusal {
+        kind: "copy-out-multi-shard",
+        code: "0A000",
+        texts: &["COPY TO STDOUT across multiple shards is not supported"],
+        announced: "COPY TO STDOUT across multiple shards is not supported",
+    },
+    Refusal {
+        kind: "fetch-unsupported",
+        code: "0A000",
+        texts: &["FETCH WITH TIES, PERCENT, or non-integer row count is not supported across shards"],
+        announced: "FETCH WITH TIES, PERCENT, or non-integer row count is not supported across shards",
+    },
+    Refusal {
+        kind: "distinct-on",
+        code: "0A000",
+        texts: &["SELECT DISTINCT ON is not supported across shards"],
+        announced: "SELECT DISTINCT ON is not supported across shards",
+    },
+    Refusal {
+        kind: "set-operation",
+        code: "0A000",
+        texts: &["set operations (UNION/INTERSECT/EXCEPT) are not supported across shards"],
+        announced: "set operations (UNION/INTERSECT/EXCEPT) are not supported across shards",
+    },
+    Refusal {
+        kind: "cte-non-distributable",
+        code: "0A000",
+        texts: &["CTE with aggregates, grouping, DISTINCT, limits, windows, or set operations is not supported across shards"],
+        announced: "CTE with aggregates, grouping, DISTINCT, limits, windows, or set operations is not supported across shards",
+    },
+    Refusal {
+        kind: "derived-non-distributable",
+        code: "0A000",
+        texts: &["derived table subquery with aggregates, grouping, DISTINCT, limits, windows, or set operations is not supported across shards"],
+        announced: "derived table subquery with aggregates, grouping, DISTINCT, limits, windows, or set operations is not supported across shards",
+    },
+    Refusal {
+        kind: "agg-distinct",
+        code: "0A000",
+        texts: &["aggregates with DISTINCT are not supported across shards"],
+        announced: "aggregates with DISTINCT are not supported across shards",
+    },
+    Refusal {
+        kind: "ordered-agg",
+        code: "0A000",
+        texts: &["ordered STRING_AGG or ARRAY_AGG is not supported across shards"],
+        announced: "ordered STRING_AGG or ARRAY_AGG is not supported across shards",
+    },
+    Refusal {
+        kind: "compound-agg-expr",
+        code: "0A000",
+        texts: &["compound expressions over aggregates are not supported across shards"],
+        announced: "compound expressions over aggregates are not supported across shards",
+    },
+    Refusal {
+        kind: "collate-order",
+        code: "0A000",
+        texts: &["COLLATE in ORDER BY or GROUP BY is not supported across shards"],
+        announced: "COLLATE in ORDER BY or GROUP BY is not supported across shards",
+    },
+    Refusal {
+        kind: "window-unpartitioned",
+        code: "0A000",
+        texts: &["window function without shard-key PARTITION BY is not supported across shards"],
+        announced: "window function without shard-key PARTITION BY is not supported across shards",
+    },
+    Refusal {
+        kind: "scalar-subquery",
+        code: "0A000",
+        texts: &["scalar subquery is not supported across shards"],
+        announced: "scalar subquery is not supported across shards",
+    },
+    Refusal {
+        kind: "subquery-predicate",
+        code: "0A000",
+        texts: &["subquery predicate across shards is not supported"],
+        announced: "subquery predicate across shards is not supported",
+    },
+    Refusal {
+        kind: "reference-outer-join",
+        code: "0A000",
+        texts: &["outer join preserving a reference table or FULL OUTER JOIN across shards is not supported"],
+        announced: "outer join preserving a reference table or FULL OUTER JOIN across shards is not supported",
+    },
 ];
 
 /// The documented refusal that `reply` is, if it is one.

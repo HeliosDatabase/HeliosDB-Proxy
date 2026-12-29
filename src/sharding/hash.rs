@@ -623,6 +623,8 @@ pub fn parse_datum_for_family_with_mode(
             KeyFamily::Auto => {
                 return if let Ok(v) = raw.parse::<i64>() {
                     Ok(KeyDatum::Int8(v))
+                } else if let Some(u) = parse_canonical_uuid_str(raw) {
+                    Ok(KeyDatum::Uuid(*u.as_bytes()))
                 } else {
                     Ok(KeyDatum::Text {
                         value: raw.to_string(),
@@ -736,6 +738,14 @@ pub fn parse_datum_for_family_with_mode(
             Ok(KeyDatum::Uuid(*u.as_bytes()))
         }
     }
+}
+
+fn parse_canonical_uuid_str(raw: &str) -> Option<uuid::Uuid> {
+    let b = raw.as_bytes();
+    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+        return None;
+    }
+    uuid::Uuid::parse_str(raw).ok()
 }
 
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {

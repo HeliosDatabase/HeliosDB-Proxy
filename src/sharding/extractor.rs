@@ -632,16 +632,19 @@ pub enum RoutePlan {
     MultiRowInsertSplit {
         table: String,
         insert_prefix: String,
+        /// Optional trailing `ON CONFLICT ...` / `RETURNING ...` clause preserved per shard.
+        insert_suffix: String,
         per_shard_rows: HashMap<usize, Vec<(usize, String)>>,
         reason: RouteReason,
     },
-    /// `COPY table [(cols)] FROM STDIN ...` requiring per-row splitting across shards.
+    /// `COPY table [(cols)] FROM STDIN ...` requiring per-row splitting or reference broadcast.
     CopySplit {
         table: String,
         columns: Vec<String>,
         delimiter: char,
         is_csv: bool,
         has_header: bool,
+        is_reference: bool,
         reason: RouteReason,
     },
     /// Reference-table write or opted-in fan-out write across all shards.
@@ -834,6 +837,12 @@ fn parse_shard_comment_hint(comment: &str) -> Option<String> {
 /// Parsed `INSERT` target table, explicit columns, and tuple expressions.
 pub type ParsedInsertTuples = (String, Vec<String>, Vec<(String, Vec<ExtractedExpr>)>);
 
+#[derive(Debug, Clone)]
+enum CopyOutTarget {
+    Query(String),
+    Table(String),
+}
+
 /// Cached structural extraction for repeatable query shapes.
 #[derive(Debug, Clone)]
 pub struct CachedShape {
@@ -842,10 +851,14 @@ pub struct CachedShape {
     pub schemas: Vec<String>,
     /// For `INSERT`: `(table, column_names, tuples_raw_exprs_and_strings)`.
     pub insert_tuples: Option<ParsedInsertTuples>,
+    /// Trailing `ON CONFLICT ...` / `RETURNING ...` suffix on `INSERT ... VALUES (...)`.
+    insert_suffix: String,
     /// Predicate constraints `col -> list of value exprs` (multiple for `IN (...)`).
     pub eq_predicates: HashMap<String, Vec<ExtractedExpr>>,
     /// `COPY` header info if `CopyFrom`.
     pub copy_info: Option<(String, Vec<String>, char, bool, bool)>,
+    /// `COPY (...) TO STDOUT` or `COPY tbl TO STDOUT` target when present.
+    copy_out_target: Option<CopyOutTarget>,
     pub is_write: bool,
     /// Cached `has_write_in_with` flag so cache hits skip lexing entirely.
     has_write_in_with: bool,
@@ -1268,7 +1281,9 @@ impl CachedShape {
         }
 
         let mut insert_tuples = None;
+        let mut insert_suffix = String::new();
         let mut copy_info = None;
+        let mut copy_out_target = None;
         let mut updated_columns = Vec::new();
 
         match kind {
@@ -1286,7 +1301,12 @@ impl CachedShape {
                     &mut schemas,
                     &mut table_aliases,
                 ) {
-                    insert_tuples = parse_insert_structure(sql, toks, &tbl, into_pos);
+                    if let Some((parsed, suffix)) =
+                        parse_insert_structure_with_suffix(sql, toks, &tbl, into_pos)
+                    {
+                        insert_tuples = Some(parsed);
+                        insert_suffix = suffix;
+                    }
                 }
             }
             StmtKind::Update => {
@@ -1370,9 +1390,15 @@ impl CachedShape {
                 }
             }
             StmtKind::CopyFrom => {
-                copy_info = parse_copy_header(toks, |idx| {
-                    push_table(toks, idx, &mut raw_tables, &mut schemas, &mut table_aliases)
-                });
+                if let Some(inner_sql) = parse_copy_out_query(sql) {
+                    copy_out_target = Some(CopyOutTarget::Query(inner_sql));
+                } else if let Some(tbl) = parse_copy_out_table(toks) {
+                    copy_out_target = Some(CopyOutTarget::Table(tbl));
+                } else {
+                    copy_info = parse_copy_header(toks, |idx| {
+                        push_table(toks, idx, &mut raw_tables, &mut schemas, &mut table_aliases)
+                    });
+                }
             }
             StmtKind::Select => {
                 let mut i = 0usize;
@@ -1491,8 +1517,10 @@ impl CachedShape {
             raw_tables,
             schemas,
             insert_tuples,
+            insert_suffix,
             eq_predicates,
             copy_info,
+            copy_out_target,
             is_write,
             has_write_in_with: write_in_with,
             has_insert_in_with: insert_in_with,
@@ -1571,12 +1599,91 @@ where
     from_stdin.then_some((tbl, cols, delim, is_csv, header))
 }
 
-fn parse_insert_structure(
+fn parse_copy_out_query(sql: &str) -> Option<String> {
+    let lead = crate::protocol::skip_leading_comments(sql).trim_start();
+    if !crate::protocol::leads_with_keyword(lead.as_bytes(), "COPY") {
+        return None;
+    }
+    let after_copy = lead[4..].trim_start();
+    if !after_copy.starts_with('(') {
+        return None;
+    }
+    let bytes = after_copy.as_bytes();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                let inner = after_copy[1..i].trim();
+                let tail = after_copy[i + 1..].trim_start();
+                if crate::protocol::leads_with_keyword(tail.as_bytes(), "TO") {
+                    let after_to = tail[2..].trim_start();
+                    if crate::protocol::leads_with_keyword(after_to.as_bytes(), "STDOUT") {
+                        return Some(inner.to_string());
+                    }
+                }
+                return None;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_copy_out_table(toks: &[Tok<'_>]) -> Option<String> {
+    let (tbl, _) = read_qualified_table(toks, 1)?;
+    let mut pos = table_token_end(toks, 1);
+    if matches!(toks.get(pos), Some(Tok::Sym("("))) {
+        while pos < toks.len() && !matches!(toks[pos], Tok::Sym(")")) {
+            pos += 1;
+        }
+        if pos < toks.len() {
+            pos += 1;
+        }
+    }
+    if toks.get(pos).is_some_and(|t| t.is_kw("TO"))
+        && toks.get(pos + 1).is_some_and(|t| t.is_kw("STDOUT"))
+    {
+        Some(tbl)
+    } else {
+        None
+    }
+}
+
+fn parse_insert_structure_with_suffix(
     sql: &str,
     toks: &[Tok<'_>],
     tbl: &str,
     tbl_start: usize,
-) -> Option<ParsedInsertTuples> {
+) -> Option<(ParsedInsertTuples, String)> {
     let mut pos = tbl_start + 1;
     if matches!(toks.get(pos), Some(Tok::Sym("."))) {
         pos += 2;
@@ -1604,7 +1711,7 @@ fn parse_insert_structure(
     // Extract raw VALUES tuple substrings directly from `sql` for clean lossless per-shard splitting!
     let values_kw_byte = find_keyword_byte_offset(sql, "VALUES")?;
     let after_values = &sql[values_kw_byte + "VALUES".len()..];
-    let tuples = split_values_tuples(after_values);
+    let (tuples, suffix) = split_values_tuples_and_suffix(after_values);
     if tuples.is_empty() {
         return None;
     }
@@ -1639,7 +1746,7 @@ fn parse_insert_structure(
         }
         parsed_tuples.push((raw_tuple, exprs));
     }
-    Some((tbl.to_string(), columns, parsed_tuples))
+    Some(((tbl.to_string(), columns, parsed_tuples), suffix))
 }
 
 fn find_keyword_byte_offset(sql: &str, kw: &str) -> Option<usize> {
@@ -1691,13 +1798,22 @@ fn find_keyword_byte_offset(sql: &str, kw: &str) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
 fn split_values_tuples(s: &str) -> Vec<String> {
+    split_values_tuples_and_suffix(s).0
+}
+
+fn split_values_tuples_and_suffix(s: &str) -> (Vec<String>, String) {
     let mut out = Vec::new();
+    let mut suffix = String::new();
     let bytes = s.as_bytes();
-    let leads = |at: usize, kw: &str| {
+    let ident_b = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let leads_kw = |at: usize, kw: &str| {
         bytes
             .get(at..at + kw.len())
             .is_some_and(|w| w.eq_ignore_ascii_case(kw.as_bytes()))
+            && (at == 0 || !ident_b(bytes[at - 1]))
+            && bytes.get(at + kw.len()).is_none_or(|&next| !ident_b(next))
     };
     let mut i = 0usize;
     let mut depth = 0usize;
@@ -1734,15 +1850,15 @@ fn split_values_tuples(s: &str) -> Vec<String> {
                     out.push(s[st..=i].trim().to_string());
                 }
             }
-        } else if depth == 0 && (b == b';' || leads(i, "RETURNING") || leads(i, "ON")) {
-            // Stop at trailing ON CONFLICT / RETURNING / ;
-            if !s[i..].starts_with(|c: char| c.is_ascii_whitespace() || c == ',') {
-                break;
+        } else if depth == 0 && (b == b';' || leads_kw(i, "RETURNING") || leads_kw(i, "ON")) {
+            if b != b';' {
+                suffix = s[i..].trim().trim_end_matches(';').trim().to_string();
             }
+            break;
         }
         i += 1;
     }
-    out
+    (out, suffix)
 }
 
 fn is_where_terminator(tok: &Tok<'_>) -> bool {
@@ -2144,6 +2260,53 @@ impl RoutingPlanCache {
         session_shard_override: Option<&str>,
         session_tenant: Option<&str>,
     ) -> RoutePlan {
+        // Check `DECLARE <name> ... CURSOR ... FOR <inner_sql>` before tokenization so
+        // single-shard cursors route to their owning shard and cross-shard cursors refuse.
+        if let Some((_, inner_sql)) = parse_declare_cursor(sql) {
+            return match self.plan_single(
+                inner_sql,
+                binds,
+                snap,
+                session_shard_override,
+                session_tenant,
+            ) {
+                RoutePlan::SingleShard {
+                    shard_idx,
+                    shard_id,
+                    target_addr,
+                    slot,
+                    reason,
+                    table,
+                    is_write,
+                    set_broadcaster_guc,
+                } => RoutePlan::SingleShard {
+                    shard_idx,
+                    shard_id,
+                    target_addr,
+                    slot,
+                    reason,
+                    table,
+                    is_write,
+                    set_broadcaster_guc,
+                },
+                RoutePlan::Passthrough => RoutePlan::Passthrough,
+                RoutePlan::Refuse {
+                    sqlstate,
+                    message,
+                    reason,
+                } => RoutePlan::Refuse {
+                    sqlstate,
+                    message,
+                    reason,
+                },
+                _ => RoutePlan::Refuse {
+                    sqlstate: "0A000",
+                    message: "DECLARE CURSOR spanning multiple shards is not supported".to_string(),
+                    reason: RouteReason::RefusedKeylessWrite,
+                },
+            };
+        }
+
         // Fast path on cache hit: avoid lexing unless a SQL comment hint may exist,
         // and share the analyzed shape via Arc without deep-cloning vectors/maps.
         let (shape, hint_override): (Arc<CachedShape>, Option<String>) =
@@ -2202,6 +2365,81 @@ impl RoutingPlanCache {
             };
         }
 
+        if let Some(target) = shape.copy_out_target.clone() {
+            match target {
+                CopyOutTarget::Query(inner_sql) => {
+                    return match self.plan_single(
+                        &inner_sql,
+                        binds,
+                        snap,
+                        session_shard_override,
+                        session_tenant,
+                    ) {
+                        RoutePlan::SingleShard {
+                            shard_idx,
+                            shard_id,
+                            target_addr,
+                            slot,
+                            reason,
+                            table,
+                            is_write,
+                            set_broadcaster_guc,
+                        } => RoutePlan::SingleShard {
+                            shard_idx,
+                            shard_id,
+                            target_addr,
+                            slot,
+                            reason,
+                            table,
+                            is_write,
+                            set_broadcaster_guc,
+                        },
+                        RoutePlan::Passthrough => RoutePlan::Passthrough,
+                        RoutePlan::Refuse {
+                            sqlstate,
+                            message,
+                            reason,
+                        } => RoutePlan::Refuse {
+                            sqlstate,
+                            message,
+                            reason,
+                        },
+                        _ => RoutePlan::Refuse {
+                            sqlstate: "0A000",
+                            message: "COPY TO STDOUT across multiple shards is not supported"
+                                .to_string(),
+                            reason: RouteReason::RefusedKeylessWrite,
+                        },
+                    };
+                }
+                CopyOutTarget::Table(tbl) => {
+                    if let Some(policy) = snap.table(&tbl) {
+                        if policy.class == TableShardClass::Sharded && snap.shards.len() > 1 {
+                            return RoutePlan::Refuse {
+                                sqlstate: "0A000",
+                                message: "COPY TO STDOUT across multiple shards is not supported"
+                                    .to_string(),
+                                reason: RouteReason::RefusedKeylessWrite,
+                            };
+                        }
+                        if let Some(home_idx) = snap.home_shard {
+                            let s = &snap.shards[home_idx];
+                            return RoutePlan::SingleShard {
+                                shard_idx: home_idx,
+                                shard_id: s.id.clone(),
+                                target_addr: s.primary.clone(),
+                                slot: None,
+                                reason: RouteReason::ReferenceLocalRead,
+                                table: Some(policy.name.clone()),
+                                is_write: false,
+                                set_broadcaster_guc: false,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some((tbl, cols, delim, is_csv, has_header)) = shape.copy_info.clone() {
             if let Some(policy) = snap.table(&tbl) {
                 if policy.class == TableShardClass::Sharded {
@@ -2214,15 +2452,19 @@ impl RoutingPlanCache {
                         delimiter: delim,
                         is_csv,
                         has_header,
+                        is_reference: false,
                         reason: RouteReason::CopySplit,
                     };
                 }
                 if policy.class == TableShardClass::Reference {
-                    return RoutePlan::BroadcastWrite {
-                        shard_indices: (0..snap.shards.len()).collect(),
+                    return RoutePlan::CopySplit {
+                        table: tbl,
+                        columns: cols,
+                        delimiter: delim,
+                        is_csv,
+                        has_header,
+                        is_reference: true,
                         reason: RouteReason::ReferenceBroadcast,
-                        table: Some(tbl),
-                        set_broadcaster_guc: true,
                     };
                 }
             }
@@ -2389,6 +2631,19 @@ impl RoutingPlanCache {
 
         // Handle INSERT tuple resolution (including multi-row INSERT splitter!).
         if shape.kind == StmtKind::Insert {
+            if !shape.insert_suffix.is_empty()
+                && snap.shards.len() > 1
+                && on_conflict_updates_shard_key(&shape.insert_suffix, policy)
+            {
+                return RoutePlan::Refuse {
+                    sqlstate: "0A000",
+                    message: format!(
+                        "UPDATE modifying shard key column on sharded table {:?} refused across multiple shards; DELETE and re-INSERT the row instead",
+                        policy.name
+                    ),
+                    reason: RouteReason::RefusedKeylessWrite,
+                };
+            }
             let Some((_, cols, tuples)) = shape
                 .insert_tuples
                 .as_ref()
@@ -2599,6 +2854,7 @@ impl RoutingPlanCache {
                             return RoutePlan::MultiRowInsertSplit {
                                 table: policy.name.clone(),
                                 insert_prefix,
+                                insert_suffix: shape.insert_suffix.clone(),
                                 per_shard_rows: per_shard,
                                 reason: RouteReason::MultiRowInsertSplit,
                             };
@@ -2680,11 +2936,14 @@ impl RoutingPlanCache {
                             set_broadcaster_guc: false,
                         }
                     } else {
-                        RoutePlan::ScatterRead {
-                            shard_indices: indices,
-                            reason: RouteReason::ScatterRead,
-                            table: Some(policy.name.clone()),
-                        }
+                        guard_scatter(
+                            sql,
+                            snap,
+                            Some(policy),
+                            indices,
+                            RouteReason::ScatterRead,
+                            Some(policy.name.clone()),
+                        )
                     }
                 }
             }
@@ -2726,11 +2985,14 @@ impl RoutingPlanCache {
                                 set_broadcaster_guc: false,
                             }
                         } else {
-                            RoutePlan::ScatterRead {
-                                shard_indices: reg_shards.clone(),
-                                reason: RouteReason::ScatterRead,
-                                table: Some(policy.name.clone()),
-                            }
+                            guard_scatter(
+                                sql,
+                                snap,
+                                Some(policy),
+                                reg_shards.clone(),
+                                RouteReason::ScatterRead,
+                                Some(policy.name.clone()),
+                            )
                         }
                     } else {
                         RoutePlan::Refuse {
@@ -2740,11 +3002,14 @@ impl RoutingPlanCache {
                         }
                     }
                 } else {
-                    RoutePlan::ScatterRead {
-                        shard_indices: (0..snap.shards.len()).collect(),
-                        reason: RouteReason::ScatterRead,
-                        table: Some(policy.name.clone()),
-                    }
+                    guard_scatter(
+                        sql,
+                        snap,
+                        Some(policy),
+                        (0..snap.shards.len()).collect(),
+                        RouteReason::ScatterRead,
+                        Some(policy.name.clone()),
+                    )
                 }
             }
             Err((code, msg)) => RoutePlan::Refuse {
@@ -2754,6 +3019,126 @@ impl RoutingPlanCache {
             },
         }
     }
+}
+
+fn guard_scatter(
+    sql: &str,
+    snap: &ShardMapSnapshot,
+    policy: Option<&TablePlacement>,
+    shard_indices: Vec<usize>,
+    reason: RouteReason,
+    table: Option<String>,
+) -> RoutePlan {
+    if shard_indices.len() > 1 {
+        if let Some((sqlstate, message)) =
+            super::merge::check_unsupported_scatter_sql(sql, snap, policy)
+        {
+            return RoutePlan::Refuse {
+                sqlstate,
+                message,
+                reason: RouteReason::RefusedKeylessWrite,
+            };
+        }
+    }
+    RoutePlan::ScatterRead {
+        shard_indices,
+        reason,
+        table,
+    }
+}
+
+fn on_conflict_updates_shard_key(suffix: &str, policy: &TablePlacement) -> bool {
+    if policy.key_columns.is_empty() {
+        return false;
+    }
+    let (toks, _) = tokenize_sql(suffix);
+    let Some(set_pos) = toks
+        .windows(3)
+        .position(|w| w[0].is_kw("DO") && w[1].is_kw("UPDATE") && w[2].is_kw("SET"))
+    else {
+        return false;
+    };
+    let mut expect_col = true;
+    let mut depth = 0usize;
+    for tok in &toks[set_pos + 3..] {
+        if depth == 0
+            && (tok.is_kw("WHERE") || tok.is_kw("RETURNING") || matches!(tok, Tok::Sym(";")))
+        {
+            break;
+        }
+        match tok {
+            Tok::Sym("(") => depth += 1,
+            Tok::Sym(")") => depth = depth.saturating_sub(1),
+            Tok::Sym(",") if depth == 0 => expect_col = true,
+            t if depth == 0 && expect_col => {
+                if let Some(col) = t.as_ident() {
+                    let nc = normalize_ident(&col);
+                    if policy
+                        .key_columns
+                        .iter()
+                        .any(|kc| normalize_ident(&kc.name) == nc)
+                    {
+                        return true;
+                    }
+                }
+                expect_col = false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Parse `DECLARE <name> [options] CURSOR [{WITH|WITHOUT} HOLD] FOR <inner_sql>`.
+pub fn parse_declare_cursor(sql: &str) -> Option<(String, &str)> {
+    let lead = crate::protocol::skip_leading_comments(sql).trim_start();
+    if !crate::protocol::leads_with_keyword(lead.as_bytes(), "DECLARE") {
+        return None;
+    }
+    let (toks, _) = tokenize_sql(lead);
+    if toks.len() < 5 || !toks[0].is_kw("DECLARE") {
+        return None;
+    }
+    let cursor_name = normalize_ident(&toks[1].as_ident()?);
+    let has_cursor = toks[2..].iter().any(|t| t.is_kw("CURSOR"));
+    if !has_cursor {
+        return None;
+    }
+    let for_off = find_keyword_byte_offset(lead, "FOR")?;
+    let inner = lead[for_off + 3..].trim().trim_end_matches(';').trim();
+    if inner.is_empty() {
+        return None;
+    }
+    Some((cursor_name, inner))
+}
+
+/// Parse `FETCH ... FROM|IN <name>`, `MOVE ... FROM|IN <name>`, or `CLOSE <name>`.
+pub fn parse_cursor_op(sql: &str) -> Option<(&'static str, String)> {
+    let lead = crate::protocol::skip_leading_comments(sql).trim_start();
+    let (toks, _) = tokenize_sql(lead);
+    let first = toks.first()?;
+    if first.is_kw("CLOSE") {
+        let name_tok = toks.get(1)?;
+        if name_tok.is_kw("ALL") {
+            return Some(("CLOSE_ALL", String::new()));
+        }
+        return Some(("CLOSE", normalize_ident(&name_tok.as_ident()?)));
+    }
+    if first.is_kw("FETCH") || first.is_kw("MOVE") {
+        let op = if first.is_kw("FETCH") {
+            "FETCH"
+        } else {
+            "MOVE"
+        };
+        if let Some(pos) = toks.iter().position(|t| t.is_kw("FROM") || t.is_kw("IN")) {
+            let name_tok = toks.get(pos + 1)?;
+            return Some((op, normalize_ident(&name_tok.as_ident()?)));
+        }
+        if toks.len() == 2 {
+            return Some((op, normalize_ident(&toks[1].as_ident()?)));
+        }
+    }
+    None
 }
 
 fn check_residency(
@@ -3072,8 +3457,8 @@ pub fn parse_explain_shard(sql: &str) -> Option<&str> {
     None
 }
 
-/// Detect `SET [SESSION | LOCAL] <guc> (= | TO) <val>` -> `Some(rhs_unquoted)`.
-fn parse_set_guc_value(sql: &str, guc_name: &str) -> Option<String> {
+/// Detect `SET [SESSION | LOCAL] <guc> (= | TO) <val>` -> `Some((is_local, rhs_unquoted))`.
+fn parse_set_guc_value_scoped(sql: &str, guc_name: &str) -> Option<(bool, String)> {
     let trimmed = crate::protocol::skip_leading_comments(sql).trim();
     let stmt = trimmed.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
     if !crate::protocol::starts_with_ci(stmt, "SET")
@@ -3082,10 +3467,12 @@ fn parse_set_guc_value(sql: &str, guc_name: &str) -> Option<String> {
         return None;
     }
     let mut rest = stmt[3..].trim_start();
+    let mut is_local = false;
     for scope in ["SESSION", "LOCAL"] {
         if crate::protocol::starts_with_ci(rest, scope)
             && rest[scope.len()..].starts_with(|c: char| c.is_ascii_whitespace())
         {
+            is_local = scope == "LOCAL";
             rest = rest[scope.len()..].trim_start();
             break;
         }
@@ -3108,7 +3495,7 @@ fn parse_set_guc_value(sql: &str, guc_name: &str) -> Option<String> {
     } else {
         None
     }?;
-    Some(unquote_sql_str(rhs).trim().to_string())
+    Some((is_local, unquote_sql_str(rhs).trim().to_string()))
 }
 
 fn is_reset_guc(sql: &str, guc_name: &str) -> bool {
@@ -3119,30 +3506,47 @@ fn is_reset_guc(sql: &str, guc_name: &str) -> bool {
         && stmt[5..].trim().eq_ignore_ascii_case(guc_name)
 }
 
+/// Detect `SET [SESSION | LOCAL] helios.shard (= | TO) <val>` or `RESET helios.shard`,
+/// returning `(is_local, parsed_value)`.
+pub fn parse_set_helios_shard_scoped(sql: &str) -> Option<(bool, Result<Option<String>, String>)> {
+    if is_reset_guc(sql, "helios.shard") {
+        return Some((false, Ok(None)));
+    }
+    let (is_local, val) = parse_set_guc_value_scoped(sql, "helios.shard")?;
+    let parsed = if val.is_empty()
+        || val.eq_ignore_ascii_case("default")
+        || val.eq_ignore_ascii_case("auto")
+    {
+        Ok(None)
+    } else {
+        Ok(Some(val))
+    };
+    Some((is_local, parsed))
+}
+
 /// Detect `SET [SESSION | LOCAL] helios.shard (= | TO) <val>` or `RESET helios.shard`.
 pub fn parse_set_helios_shard(sql: &str) -> Option<Result<Option<String>, String>> {
-    if is_reset_guc(sql, "helios.shard") {
-        return Some(Ok(None));
+    parse_set_helios_shard_scoped(sql).map(|(_, res)| res)
+}
+
+/// Detect `SET [SESSION | LOCAL] helios.tenant (= | TO) <val>` or `RESET helios.tenant`,
+/// returning `(is_local, parsed_value)`.
+pub fn parse_set_helios_tenant_scoped(sql: &str) -> Option<(bool, Option<String>)> {
+    if is_reset_guc(sql, "helios.tenant") {
+        return Some((false, None));
     }
-    let val = parse_set_guc_value(sql, "helios.shard")?;
-    if val.is_empty() || val.eq_ignore_ascii_case("default") || val.eq_ignore_ascii_case("auto") {
-        Some(Ok(None))
+    let (is_local, val) = parse_set_guc_value_scoped(sql, "helios.tenant")?;
+    let parsed = if val.is_empty() || val.eq_ignore_ascii_case("default") {
+        None
     } else {
-        Some(Ok(Some(val)))
-    }
+        Some(val)
+    };
+    Some((is_local, parsed))
 }
 
 /// Detect `SET [SESSION | LOCAL] helios.tenant (= | TO) <val>` or `RESET helios.tenant`.
 pub fn parse_set_helios_tenant(sql: &str) -> Option<Option<String>> {
-    if is_reset_guc(sql, "helios.tenant") {
-        return Some(None);
-    }
-    let val = parse_set_guc_value(sql, "helios.tenant")?;
-    if val.is_empty() || val.eq_ignore_ascii_case("default") {
-        Some(None)
-    } else {
-        Some(Some(val))
-    }
+    parse_set_helios_tenant_scoped(sql).map(|(_, val)| val)
 }
 
 /// Detect `SHOW helios.tenant`.
@@ -4391,11 +4795,10 @@ key_columns = [{ name = "k" }]
             other => panic!("expected refusal for ambiguous backslash quote: {other:?}"),
         }
 
-        // OR / NOT / arithmetic / subquery predicates never silently narrow to one shard.
+        // OR / NOT / arithmetic predicates never silently narrow to one shard.
         for sql in [
             format!("SELECT * FROM orders WHERE customer_id = {k0} OR v > 0"),
             format!("SELECT * FROM orders WHERE customer_id = {k0} + 1"),
-            format!("SELECT * FROM orders WHERE customer_id IN (SELECT customer_id FROM orders WHERE customer_id = {k0})"),
             "(SELECT customer_id FROM orders)".to_string(),
         ] {
             assert!(
@@ -4406,6 +4809,21 @@ key_columns = [{ name = "k" }]
                 "expected ScatterRead for {sql}"
             );
         }
+        // Non-correlated IN-subquery predicates fail closed with 0A000 instead of silently
+        // running per shard and dropping cross-shard matches.
+        assert!(matches!(
+            cache.plan(
+                &format!("SELECT * FROM orders WHERE customer_id IN (SELECT customer_id FROM orders WHERE customer_id = {k0})"),
+                &[],
+                &snap,
+                None,
+                None,
+            ),
+            RoutePlan::Refuse {
+                sqlstate: "0A000",
+                ..
+            }
+        ));
         assert!(matches!(
             cache.plan(
                 &format!("DELETE FROM orders WHERE NOT (customer_id = {k0})"),
@@ -4770,5 +5188,38 @@ key_columns = [{ name = "k" }]
             }
             other => panic!("expected hint override to s10, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wave3_scoped_settings_cursors_copy_out_and_insert_suffix() {
+        assert_eq!(
+            parse_set_helios_shard_scoped("SET LOCAL helios.shard = 's0'"),
+            Some((true, Ok(Some("s0".to_string()))))
+        );
+        assert_eq!(
+            parse_set_helios_shard_scoped("SET SESSION helios.shard = 's0'"),
+            Some((false, Ok(Some("s0".to_string()))))
+        );
+        assert_eq!(
+            parse_set_helios_tenant_scoped("SET LOCAL helios.tenant TO 'acme'"),
+            Some((true, Some("acme".to_string())))
+        );
+        assert_eq!(
+            parse_declare_cursor("DECLARE c NO SCROLL CURSOR FOR SELECT id FROM items"),
+            Some(("c".to_string(), "SELECT id FROM items"))
+        );
+        assert_eq!(
+            parse_cursor_op("FETCH ALL FROM c"),
+            Some(("FETCH", "c".to_string()))
+        );
+        assert_eq!(
+            parse_cursor_op("CLOSE ALL"),
+            Some(("CLOSE_ALL", String::new()))
+        );
+        let (tuples, suffix) = split_values_tuples_and_suffix(
+            " (1, 2), (3, 4) ON CONFLICT (id) DO NOTHING RETURNING id;",
+        );
+        assert_eq!(tuples, vec!["(1, 2)", "(3, 4)"]);
+        assert_eq!(suffix, "ON CONFLICT (id) DO NOTHING RETURNING id");
     }
 }

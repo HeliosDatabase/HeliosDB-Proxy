@@ -15,9 +15,9 @@ use crate::sharding::copy_split::{
 };
 use crate::sharding::extractor::{
     columnless_write_needs_schema, format_explain_shard_lines, is_reset_or_discard_all,
-    is_show_helios_tenant, parse_alter_or_drop_table, parse_create_table_columns,
-    parse_explain_shard, parse_pg_bind_payload, parse_pg_bind_result_formats,
-    parse_pg_parse_payload, parse_set_helios_shard, parse_set_helios_tenant,
+    is_show_helios_tenant, parse_alter_or_drop_table, parse_create_table_columns, parse_cursor_op,
+    parse_declare_cursor, parse_explain_shard, parse_pg_bind_payload, parse_pg_bind_result_formats,
+    parse_pg_parse_payload, parse_set_helios_shard_scoped, parse_set_helios_tenant_scoped,
     substitute_pg_binds_typed, writes_in_with,
 };
 use crate::sharding::map::{parse_hd001_epoch, parse_hd001_redirect, ShardGroupState};
@@ -35,9 +35,10 @@ use crate::sharding::write_coord::{
     CommittingTransaction,
 };
 use crate::sharding::{
-    build_per_shard_inserts, parse_shard_error_fields, split_copy_rows_by_shard_with_mode,
-    BindValue, CopySplitTarget, HandoverWaitOutcome, Hd001Reason, RoutePlan, RouteReason,
-    ScatterPlan, ShardBackendError, ShardRuntime, TwoPhaseFaultPoint,
+    build_per_shard_inserts_with_suffix, parse_shard_error_fields, renumber_shard_insert_params,
+    split_copy_rows_by_shard_with_mode, BindValue, CopySplitTarget, HandoverWaitOutcome,
+    Hd001Reason, RoutePlan, RouteReason, ScatterPlan, ShardBackendError, ShardParamStmt,
+    ShardRuntime, ShardWriteOutcome, TwoPhaseFaultPoint,
 };
 
 /// Result of inspecting an Extended-protocol cycle under `[sharding]`.
@@ -79,9 +80,10 @@ impl<'a> ShardedTx<'a> {
         self.session.sharded_tx_participants().clone()
     }
 
-    /// Execute per-shard split `INSERT` statements directly on the client's
-    /// open transaction connections (`conns`) without opening extra connections
-    /// or committing early.
+    /// Execute per-shard split `INSERT` statements (optionally parameterized with raw
+    /// binary/text bind frames) directly on the client's open transaction connections
+    /// (`conns`) without opening extra connections or committing early.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn exec_split_insert_in_tx(
         &self,
@@ -93,14 +95,42 @@ impl<'a> ShardedTx<'a> {
         state: &Arc<ServerState>,
         config: &ProxyConfig,
     ) -> std::result::Result<u64, Vec<u8>> {
+        let param_built: Vec<(usize, ShardParamStmt)> = built
+            .iter()
+            .map(|(idx, sql, _)| (*idx, ShardParamStmt::plain(sql.clone())))
+            .collect();
+        self.exec_split_insert_params_in_tx(
+            &param_built,
+            snap,
+            current_node,
+            sharding,
+            conns,
+            state,
+            config,
+        )
+        .await
+        .map(|o| o.total_rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn exec_split_insert_params_in_tx(
+        &self,
+        built: &[(usize, ShardParamStmt)],
+        snap: &crate::sharding::map::ShardMapSnapshot,
+        current_node: Option<&str>,
+        sharding: &Arc<ShardRuntime>,
+        conns: &mut ConnMap,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+    ) -> std::result::Result<ShardWriteOutcome, Vec<u8>> {
         if self.session.last_rfq_status.load(Ordering::Relaxed) == b'E' {
             return Err(ProxyServer::create_error_response(
                 "25P02",
                 "current transaction is aborted, commands ignored until end of transaction block",
             ));
         }
-        let mut targets: Vec<(String, String)> = Vec::with_capacity(built.len());
-        for (idx, sql_stmt, _) in built {
+        let mut targets: Vec<(String, ShardParamStmt)> = Vec::with_capacity(built.len());
+        for (idx, stmt) in built {
             let Some(shard) = snap.shards.get(*idx) else {
                 ProxyServer::note_ready_for_query(self.session, b'E', true);
                 return Err(ProxyServer::create_error_response(
@@ -108,7 +138,7 @@ impl<'a> ShardedTx<'a> {
                     &format!("missing shard metadata for index {idx}"),
                 ));
             };
-            targets.push((shard.primary.clone(), sql_stmt.clone()));
+            targets.push((shard.primary.clone(), stmt.clone()));
         }
         for (addr, _) in &targets {
             if let Err((code, msg)) = ProxyServer::join_sharded_tx(
@@ -128,25 +158,107 @@ impl<'a> ShardedTx<'a> {
                 return Err(ProxyServer::create_error_response(code, &msg));
             }
         }
-        let replies = ProxyServer::run_on_shards(
-            targets.iter().map(|(a, s)| (a.as_str(), s.clone())),
-            conns,
-            state,
-        )
-        .await;
-        let mut total_rows = 0u64;
-        let mut first_err: Option<Vec<u8>> = None;
-        for (addr, reply) in replies {
-            match reply {
-                ShardReply::Done(tag) => {
-                    total_rows = total_rows.saturating_add(parse_affected_rows(&tag));
+        let max_frame = state.limits.max_backend_frame_bytes;
+        let read_timeout = state.limits.backend_read_timeout;
+        let mut stmt_map: HashMap<&str, &ShardParamStmt> =
+            targets.iter().map(|(a, s)| (a.as_str(), s)).collect();
+        let running: Vec<_> = conns
+            .iter_mut()
+            .filter_map(|(addr, conn)| Some((addr.clone(), stmt_map.remove(addr.as_str())?, conn)))
+            .map(|(addr, stmt, conn)| async move {
+                conn.ran_sharded();
+                if !stmt.params.is_empty() {
+                    conn.unnamed_destroyed();
+                    let wire = ProxyServer::encode_param_exec_batch(stmt);
+                    let res = async {
+                        conn.stream
+                            .write_all(&wire)
+                            .await
+                            .map_err(|e| ProxyError::Network(format!("write error: {e}")))?;
+                        ProxyServer::read_complete_simple_response(
+                            &mut conn.stream,
+                            &mut conn.response_buf,
+                            max_frame,
+                            Some(read_timeout),
+                        )
+                        .await
+                    }
+                    .await;
+                    (addr, res)
+                } else {
+                    let frame = crate::protocol::QueryMessage {
+                        query: stmt.sql.clone(),
+                    }
+                    .encode()
+                    .encode();
+                    let res = async {
+                        conn.stream
+                            .write_all(&frame)
+                            .await
+                            .map_err(|e| ProxyError::Network(format!("write error: {e}")))?;
+                        ProxyServer::read_complete_simple_response(
+                            &mut conn.stream,
+                            &mut conn.response_buf,
+                            max_frame,
+                            Some(read_timeout),
+                        )
+                        .await
+                    }
+                    .await;
+                    (addr, res)
                 }
-                ShardReply::Refused(frame) => {
-                    if first_err.is_none() {
-                        first_err = Some(frame);
+            })
+            .collect();
+        let replies = join_all_futures(running).await;
+        let mut outcome = ShardWriteOutcome::default();
+        let mut first_err: Option<Vec<u8>> = None;
+        let mut lost_addrs = Vec::new();
+        for (addr, res) in replies {
+            match res {
+                Ok(resp) => {
+                    let frames = ProxyServer::walk_batch_frames(&resp.raw);
+                    if let Some((_, err)) = frames.iter().find(|(tag, _)| *tag == b'E') {
+                        if first_err.is_none() {
+                            first_err = Some(
+                                Message::new(MessageType::ErrorResponse, BytesMut::from(*err))
+                                    .encode()
+                                    .to_vec(),
+                            );
+                        }
+                        continue;
+                    }
+                    for (tag, body) in frames {
+                        match tag {
+                            b'T' if outcome.row_description.is_none() => {
+                                outcome.row_description = Some(
+                                    Message::new(MessageType::RowDescription, BytesMut::from(body))
+                                        .encode()
+                                        .to_vec(),
+                                );
+                            }
+                            b'D' => {
+                                outcome.data_rows.push(
+                                    Message::new(MessageType::DataRow, BytesMut::from(body))
+                                        .encode()
+                                        .to_vec(),
+                                );
+                            }
+                            b'C' => {
+                                let text = std::str::from_utf8(body)
+                                    .unwrap_or("")
+                                    .trim_end_matches('\0');
+                                outcome.total_rows =
+                                    outcome.total_rows.saturating_add(parse_affected_rows(text));
+                                if outcome.command_tag.is_none() {
+                                    outcome.command_tag = Some(text.to_string());
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                ShardReply::Lost(e) => {
+                Err(e) => {
+                    lost_addrs.push(addr.clone());
                     if first_err.is_none() {
                         first_err = Some(ProxyServer::create_error_response(
                             "40001",
@@ -154,22 +266,17 @@ impl<'a> ShardedTx<'a> {
                         ));
                     }
                 }
-                ShardReply::NotOpen => {
-                    if first_err.is_none() {
-                        first_err = Some(ProxyServer::create_error_response(
-                            "40001",
-                            &format!("shard {addr} lost its open transaction state"),
-                        ));
-                    }
-                }
             }
+        }
+        for addr in lost_addrs {
+            conns.remove(&addr);
         }
         if let Some(err_frame) = first_err {
             ProxyServer::note_ready_for_query(self.session, b'E', true);
             return Err(err_frame);
         }
         ProxyServer::note_ready_for_query(self.session, b'T', false);
-        Ok(total_rows)
+        Ok(outcome)
     }
 
     /// Stream split `COPY ... FROM STDIN` rows directly on the client's open
@@ -575,7 +682,7 @@ impl ProxyServer {
                 return Ok(Some(wire.len() as u64));
             }
 
-            if let Some(res) = parse_set_helios_shard(raw_sql) {
+            if let Some((is_local, res)) = parse_set_helios_shard_scoped(raw_sql) {
                 let is_reset = crate::protocol::skip_leading_comments(raw_sql)
                     .trim_start()
                     .get(..5)
@@ -593,11 +700,27 @@ impl ProxyServer {
                             .await?;
                             return Ok(Some(sent));
                         }
-                        *session.shard_override.lock() = Some(val);
-                        let wire = Self::encode_tag_and_rfq(
+                        let mut wire = Vec::new();
+                        if is_local && !session.in_transaction.load(Ordering::Relaxed) {
+                            wire.extend_from_slice(&Self::create_notice_response(
+                                "25P01",
+                                "SET LOCAL can only be used in transaction blocks",
+                            ));
+                        } else {
+                            if is_local {
+                                let prev = session.shard_override.lock().clone();
+                                sharding.with_session_extras_mut(session, |extras| {
+                                    if extras.saved_shard_override.is_none() {
+                                        extras.saved_shard_override = Some(prev);
+                                    }
+                                });
+                            }
+                            *session.shard_override.lock() = Some(val);
+                        }
+                        wire.extend_from_slice(&Self::encode_tag_and_rfq(
                             "SET",
                             session.last_rfq_status.load(Ordering::Relaxed),
-                        );
+                        ));
                         client
                             .write_all(&wire)
                             .await
@@ -605,11 +728,27 @@ impl ProxyServer {
                         return Ok(Some(wire.len() as u64));
                     }
                     Ok(None) => {
-                        *session.shard_override.lock() = None;
-                        let wire = Self::encode_tag_and_rfq(
+                        let mut wire = Vec::new();
+                        if is_local && !session.in_transaction.load(Ordering::Relaxed) {
+                            wire.extend_from_slice(&Self::create_notice_response(
+                                "25P01",
+                                "SET LOCAL can only be used in transaction blocks",
+                            ));
+                        } else {
+                            if is_local {
+                                let prev = session.shard_override.lock().clone();
+                                sharding.with_session_extras_mut(session, |extras| {
+                                    if extras.saved_shard_override.is_none() {
+                                        extras.saved_shard_override = Some(prev);
+                                    }
+                                });
+                            }
+                            *session.shard_override.lock() = None;
+                        }
+                        wire.extend_from_slice(&Self::encode_tag_and_rfq(
                             if is_reset { "RESET" } else { "SET" },
                             session.last_rfq_status.load(Ordering::Relaxed),
-                        );
+                        ));
                         client
                             .write_all(&wire)
                             .await
@@ -639,16 +778,32 @@ impl ProxyServer {
                 .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
             return Ok(Some(wire.len() as u64));
         }
-        if let Some(new_tenant) = parse_set_helios_tenant(raw_sql) {
+        if let Some((is_local, new_tenant)) = parse_set_helios_tenant_scoped(raw_sql) {
             let is_reset = crate::protocol::skip_leading_comments(raw_sql)
                 .trim_start()
                 .get(..5)
                 .is_some_and(|p| p.eq_ignore_ascii_case("RESET"));
-            *session.tenant_override.lock() = new_tenant;
-            let wire = Self::encode_tag_and_rfq(
+            let mut wire = Vec::new();
+            if is_local && !session.in_transaction.load(Ordering::Relaxed) {
+                wire.extend_from_slice(&Self::create_notice_response(
+                    "25P01",
+                    "SET LOCAL can only be used in transaction blocks",
+                ));
+            } else {
+                if is_local {
+                    let prev = session.tenant_override.lock().clone();
+                    sharding.with_session_extras_mut(session, |extras| {
+                        if extras.saved_tenant_override.is_none() {
+                            extras.saved_tenant_override = Some(prev);
+                        }
+                    });
+                }
+                *session.tenant_override.lock() = new_tenant;
+            }
+            wire.extend_from_slice(&Self::encode_tag_and_rfq(
                 if is_reset { "RESET" } else { "SET" },
                 session.last_rfq_status.load(Ordering::Relaxed),
-            );
+            ));
             client
                 .write_all(&wire)
                 .await
@@ -677,11 +832,19 @@ impl ProxyServer {
         if is_reset_or_discard_all(raw_sql) {
             *session.tenant_override.lock() = None;
             *session.shard_override.lock() = None;
+            sharding.with_session_extras_mut(session, |extras| {
+                extras.saved_shard_override = None;
+                extras.saved_tenant_override = None;
+                extras.cursors.clear();
+            });
         }
 
         // 3. Explicit multi-shard transaction COMMIT / ROLLBACK coordination (`S3`).
         let tx = ShardedTx::new(session);
         let in_tx = session.in_transaction.load(Ordering::Relaxed);
+        if !in_tx {
+            Self::restore_local_shard_overrides(session, sharding, false);
+        }
         let savepoint = Self::note_sharded_tx_statement(session, raw_sql, in_tx);
         tx.clear_if_idle(in_tx);
         if in_tx {
@@ -705,12 +868,14 @@ impl ProxyServer {
                     )
                     .await;
                     tx.clear();
+                    Self::restore_local_shard_overrides(session, sharding, true);
                     client
                         .write_all(&wire)
                         .await
                         .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
                     return Ok(Some((lead_addr, wire.len() as u64)));
                 }
+                Self::restore_local_shard_overrides(session, sharding, true);
                 // Open on one shard only: that one ends it (`open_tx_shard`).
                 return Ok(None);
             } else if let Some(wire) =
@@ -721,6 +886,45 @@ impl ProxyServer {
                     .await
                     .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
                 return Ok(Some((None, wire.len() as u64)));
+            }
+        }
+
+        // Route FETCH / MOVE / CLOSE to the shard owning a declared single-shard cursor.
+        if let Some((op, cursor_name)) = parse_cursor_op(raw_sql) {
+            if op == "CLOSE_ALL" {
+                sharding.with_session_extras_mut(session, |extras| extras.cursors.clear());
+            } else if let Some((_, cursor_addr)) = sharding
+                .with_session_extras(session.id, |e| e.cursors.get(&cursor_name).cloned())
+                .flatten()
+            {
+                let res = Self::exec_single_shard_simple(
+                    client,
+                    conns,
+                    SingleShardCall {
+                        target_addr: &cursor_addr,
+                        raw_sql,
+                        set_broadcaster_guc: false,
+                        in_tx,
+                        routed_slot: None,
+                        shard_id: "",
+                        can_retry_non_transient: false,
+                        can_retry_transient: false,
+                        can_retry_broadcaster: false,
+                    },
+                    sharding,
+                    session,
+                    state,
+                    config,
+                )
+                .await?;
+                if op == "CLOSE" {
+                    sharding.with_session_extras_mut(session, |extras| {
+                        extras.cursors.remove(&cursor_name);
+                    });
+                }
+                if let SingleShardExec::Done { bytes_sent, .. } = res {
+                    return Ok(Some((Some(cursor_addr), bytes_sent)));
+                }
             }
         }
 
@@ -1038,6 +1242,15 @@ impl ProxyServer {
                                 }
                             }
                             let _ = had_error;
+                            if !had_error {
+                                if let Some((cursor_name, _)) = parse_declare_cursor(raw_sql) {
+                                    sharding.with_session_extras_mut(session, |extras| {
+                                        extras
+                                            .cursors
+                                            .insert(cursor_name, (shard_idx, exec_addr.clone()));
+                                    });
+                                }
+                            }
                             if offloaded {
                                 state
                                     .metrics
@@ -1223,6 +1436,7 @@ impl ProxyServer {
             }
             RoutePlan::MultiRowInsertSplit {
                 insert_prefix,
+                insert_suffix,
                 per_shard_rows,
                 ..
             } => {
@@ -1230,11 +1444,19 @@ impl ProxyServer {
                     .metrics
                     .fanout_queries_total
                     .fetch_add(1, Ordering::Relaxed);
-                let built = build_per_shard_inserts(&insert_prefix, &per_shard_rows);
+                let built = build_per_shard_inserts_with_suffix(
+                    &insert_prefix,
+                    &per_shard_rows,
+                    &insert_suffix,
+                );
                 if in_tx {
+                    let param_built: Vec<(usize, ShardParamStmt)> = built
+                        .iter()
+                        .map(|(idx, sql_stmt, _)| (*idx, ShardParamStmt::plain(sql_stmt.clone())))
+                        .collect();
                     let wire = match ShardedTx::new(session)
-                        .exec_split_insert_in_tx(
-                            &built,
+                        .exec_split_insert_params_in_tx(
+                            &param_built,
                             &snap,
                             current_node,
                             sharding,
@@ -1244,7 +1466,7 @@ impl ProxyServer {
                         )
                         .await
                     {
-                        Ok(rows) => Self::encode_tag_and_rfq(&format!("INSERT 0 {rows}"), b'T'),
+                        Ok(outcome) => Self::encode_write_outcome("INSERT", &outcome, b'T'),
                         Err(mut err_frame) => {
                             err_frame.extend_from_slice(&Self::create_ready_for_query(b'E'));
                             err_frame
@@ -1278,15 +1500,24 @@ impl ProxyServer {
                 let mut participants = Vec::with_capacity(built.len());
                 for (idx, sql_stmt, _) in built {
                     if let Some((sid, bcfg)) = cfgs.get(&idx) {
-                        participants.push((sid.clone(), bcfg.clone(), vec![sql_stmt]));
+                        participants.push((
+                            sid.clone(),
+                            bcfg.clone(),
+                            vec![ShardParamStmt::plain(sql_stmt)],
+                        ));
                     }
                 }
                 match sharding
                     .two_phase
-                    .execute_on_shards(participants, effective_2pc, TwoPhaseFaultPoint::None)
+                    .execute_on_shards_detailed(
+                        participants,
+                        effective_2pc,
+                        false,
+                        TwoPhaseFaultPoint::None,
+                    )
                     .await
                 {
-                    Ok(rows) => {
+                    Ok(outcome) => {
                         #[cfg(feature = "query-analytics")]
                         Self::record_analytics(
                             state,
@@ -1294,12 +1525,13 @@ impl ProxyServer {
                             raw_sql,
                             "2pc",
                             exec_started.elapsed(),
-                            rows,
+                            outcome.total_rows,
                             None,
                         )
                         .await;
-                        let wire = Self::encode_tag_and_rfq(
-                            &format!("INSERT 0 {rows}"),
+                        let wire = Self::encode_write_outcome(
+                            "INSERT",
+                            &outcome,
                             session.last_rfq_status.load(Ordering::Relaxed),
                         );
                         client
@@ -1439,6 +1671,7 @@ impl ProxyServer {
                 columns,
                 delimiter,
                 has_header,
+                is_reference,
                 ..
             } => {
                 let format = parse_copy_format(raw_sql);
@@ -1458,7 +1691,7 @@ impl ProxyServer {
                     &policy.columns
                 };
                 let mut key_col_indices = Vec::with_capacity(policy.key_columns.len());
-                if !policy.key_columns.is_empty() {
+                if !is_reference && !policy.key_columns.is_empty() {
                     if eff_cols.is_empty() {
                         let keys: Vec<String> =
                             policy.key_columns.iter().map(|c| c.name.clone()).collect();
@@ -1503,7 +1736,11 @@ impl ProxyServer {
                 } else {
                     policy.key_columns.len().max(1)
                 };
-                let copy_stmt = build_shard_copy_sql(&table, &columns, delimiter, format);
+                let copy_stmt = if is_reference {
+                    raw_sql.trim().trim_end_matches(';').to_string()
+                } else {
+                    build_shard_copy_sql(&table, &columns, delimiter, format)
+                };
                 let splitter = StreamingCopySplitter::new(StreamingCopyConfig {
                     format,
                     delimiter,
@@ -1532,6 +1769,8 @@ impl ProxyServer {
                         targets,
                         deferred_error: None,
                         aborted_shards: false,
+                        is_reference,
+                        ref_guc: is_reference && sharding.config.reference_broadcast_guc,
                     },
                 );
                 *session.pending_sharded_copy.lock() =
@@ -1620,14 +1859,25 @@ impl ProxyServer {
                 }
                 let mut routed_batch: Vec<(usize, usize, Vec<u8>)> = Vec::new();
                 let snap = Arc::clone(&active.snap);
-                let feed_res = active.splitter.feed_chunk(&msg.payload, &snap, |row| {
-                    routed_batch.push((row.shard_idx, row.client_row_num, row.raw_bytes.to_vec()));
-                    Ok(())
-                });
-                if let Err((code, err)) = feed_res {
-                    Self::abort_active_copy_shards(&mut active, conns.as_deref_mut()).await;
-                    active.deferred_error = Some((code.to_string(), err));
-                    return Ok(());
+                if active.is_reference {
+                    let raw = msg.payload.to_vec();
+                    for idx in 0..snap.shards.len() {
+                        routed_batch.push((idx, 0, raw.clone()));
+                    }
+                } else {
+                    let feed_res = active.splitter.feed_chunk(&msg.payload, &snap, |row| {
+                        routed_batch.push((
+                            row.shard_idx,
+                            row.client_row_num,
+                            row.raw_bytes.to_vec(),
+                        ));
+                        Ok(())
+                    });
+                    if let Err((code, err)) = feed_res {
+                        Self::abort_active_copy_shards(&mut active, conns.as_deref_mut()).await;
+                        active.deferred_error = Some((code.to_string(), err));
+                        return Ok(());
+                    }
                 }
                 if !routed_batch.is_empty() {
                     if let Err((code, err)) = Self::dispatch_routed_copy_rows(
@@ -1675,7 +1925,7 @@ impl ProxyServer {
                 if let Some(handle) = active_entry {
                     let mut active = handle.lock().await;
                     let in_tx = matches!(active.targets, ActiveCopyTargets::InTx(_));
-                    if active.deferred_error.is_none() {
+                    if active.deferred_error.is_none() && !active.is_reference {
                         let mut tail_rows: Vec<(usize, usize, Vec<u8>)> = Vec::new();
                         let snap = Arc::clone(&active.snap);
                         let fin_res = active.splitter.finish(&snap, |row| {
@@ -1982,7 +2232,7 @@ impl ProxyServer {
                                 &shard.primary,
                                 ShardUse::Wrote,
                                 current_node,
-                                false,
+                                active.is_reference,
                                 sharding,
                                 session_conns,
                                 session,
@@ -2000,6 +2250,20 @@ impl ProxyServer {
                                     ),
                                 ));
                             };
+                            if active.ref_guc
+                                && !session.sharded_tx_ref_guc().contains(&shard.primary)
+                            {
+                                let set_f = crate::protocol::QueryMessage {
+                                    query: "SET LOCAL hdb.reference_broadcast = 'on'".to_string(),
+                                }
+                                .encode()
+                                .encode();
+                                bc.stream.write_all(&set_f).await.map_err(|e| {
+                                    ("40001".to_string(), format!("COPY shard {}: {e}", shard.id))
+                                })?;
+                                let _ = drain_until_rfq(&mut bc.stream).await;
+                                session.sharded_tx_ref_guc().insert(shard.primary.clone());
+                            }
                             bc.unnamed_destroyed();
                             bc.ran_sharded();
                             let mut q_body = BytesMut::with_capacity(copy_stmt.len() + 1);
@@ -2089,8 +2353,9 @@ impl ProxyServer {
                                     format!("missing config for shard {shard_idx}"),
                                 ));
                             };
-                            let wrap_in_tx = sharding.config.resolved_two_phase_mode()
-                                != TwoPhaseCommitMode::Off;
+                            let wrap_in_tx = active.ref_guc
+                                || sharding.config.resolved_two_phase_mode()
+                                    != TwoPhaseCommitMode::Off;
                             let mut cli = connect_copy_shard(&sharding.two_phase, &cfg)
                                 .await
                                 .map_err(|e| {
@@ -2103,6 +2368,13 @@ impl ProxyServer {
                                 cli.simple_query("BEGIN").await.map_err(|e| {
                                     ("08006".to_string(), format!("COPY shard {sid}: {e}"))
                                 })?;
+                            }
+                            if active.ref_guc {
+                                cli.simple_query("SET LOCAL hdb.reference_broadcast = 'on'")
+                                    .await
+                                    .map_err(|e| {
+                                        ("08006".to_string(), format!("COPY shard {sid}: {e}"))
+                                    })?;
                             }
                             let mut q_body = BytesMut::with_capacity(copy_stmt.len() + 1);
                             q_body.extend_from_slice(copy_stmt.as_bytes());
@@ -2272,7 +2544,14 @@ impl ProxyServer {
                         }
                         match drain_until_rfq_with_where(&mut bc.stream).await {
                             Ok(tag) => {
-                                total_rows = total_rows.saturating_add(parse_affected_rows(&tag));
+                                let n = parse_affected_rows(&tag);
+                                if active.is_reference {
+                                    if total_rows == 0 {
+                                        total_rows = n;
+                                    }
+                                } else {
+                                    total_rows = total_rows.saturating_add(n);
+                                }
                             }
                             Err((code, msg, where_field)) => {
                                 if code.is_none() {
@@ -2375,7 +2654,14 @@ impl ProxyServer {
                     }
                     match drain_until_rfq_with_where(s.client.stream_mut()).await {
                         Ok(tag) => {
-                            total_rows = total_rows.saturating_add(parse_affected_rows(&tag));
+                            let n = parse_affected_rows(&tag);
+                            if active.is_reference {
+                                if total_rows == 0 {
+                                    total_rows = n;
+                                }
+                            } else {
+                                total_rows = total_rows.saturating_add(n);
+                            }
                             if s.in_tx {
                                 ready_to_commit.push((s.sid, s.cfg, s.client));
                             } else {
@@ -2700,26 +2986,42 @@ impl ProxyServer {
                     .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
                 return Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)));
             }
-            if let Some(new_tenant) = parse_set_helios_tenant(&sql) {
+            if let Some((is_local, new_tenant)) = parse_set_helios_tenant_scoped(&sql) {
                 let is_reset = crate::protocol::skip_leading_comments(&sql)
                     .trim_start()
                     .get(..5)
                     .is_some_and(|p| p.eq_ignore_ascii_case("RESET"));
-                *session.tenant_override.lock() = new_tenant;
-                let wire = Self::build_ext_control_reply(
+                let mut wire = Vec::new();
+                if is_local && !session.in_transaction.load(Ordering::Relaxed) {
+                    wire.extend_from_slice(&Self::create_notice_response(
+                        "25P01",
+                        "SET LOCAL can only be used in transaction blocks",
+                    ));
+                } else {
+                    if is_local {
+                        let prev = session.tenant_override.lock().clone();
+                        sharding.with_session_extras_mut(session, |extras| {
+                            if extras.saved_tenant_override.is_none() {
+                                extras.saved_tenant_override = Some(prev);
+                            }
+                        });
+                    }
+                    *session.tenant_override.lock() = new_tenant;
+                }
+                wire.extend_from_slice(&Self::build_ext_control_reply(
                     &frames,
                     if is_reset { "RESET" } else { "SET" },
                     None,
                     &result_formats,
                     rfq,
-                );
+                ));
                 client
                     .write_all(&wire)
                     .await
                     .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
                 return Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)));
             }
-            if let Some(res) = parse_set_helios_shard(&sql) {
+            if let Some((is_local, res)) = parse_set_helios_shard_scoped(&sql) {
                 let is_reset = crate::protocol::skip_leading_comments(&sql)
                     .trim_start()
                     .get(..5)
@@ -2738,14 +3040,30 @@ impl ProxyServer {
                         return Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)));
                     }
                     Ok(val_opt) => {
-                        *session.shard_override.lock() = val_opt;
-                        let wire = Self::build_ext_control_reply(
+                        let mut wire = Vec::new();
+                        if is_local && !session.in_transaction.load(Ordering::Relaxed) {
+                            wire.extend_from_slice(&Self::create_notice_response(
+                                "25P01",
+                                "SET LOCAL can only be used in transaction blocks",
+                            ));
+                        } else {
+                            if is_local {
+                                let prev = session.shard_override.lock().clone();
+                                sharding.with_session_extras_mut(session, |extras| {
+                                    if extras.saved_shard_override.is_none() {
+                                        extras.saved_shard_override = Some(prev);
+                                    }
+                                });
+                            }
+                            *session.shard_override.lock() = val_opt;
+                        }
+                        wire.extend_from_slice(&Self::build_ext_control_reply(
                             &frames,
                             if is_reset { "RESET" } else { "SET" },
                             None,
                             &result_formats,
                             rfq,
-                        );
+                        ));
                         client
                             .write_all(&wire)
                             .await
@@ -2766,6 +3084,11 @@ impl ProxyServer {
             if is_reset_or_discard_all(&sql) {
                 *session.tenant_override.lock() = None;
                 *session.shard_override.lock() = None;
+                sharding.with_session_extras_mut(session, |extras| {
+                    extras.saved_shard_override = None;
+                    extras.saved_tenant_override = None;
+                    extras.cursors.clear();
+                });
             }
         }
 
@@ -3313,7 +3636,7 @@ impl ProxyServer {
                     ))
                     .await;
                 }
-                let inlined = substitute_pg_binds_typed(&sql, &binds, &parsed_oids);
+                let param_stmt = renumber_shard_insert_params(&sql, &binds, &parsed_oids);
                 let (user, pass, db, _) = Self::sharded_session_creds(session, config).await;
                 let cfgs = Self::shard_logins(
                     shard_indices,
@@ -3329,55 +3652,33 @@ impl ProxyServer {
                     if let Some((sid, bcfg)) = cfgs.get(idx) {
                         let stmts = if set_guc {
                             vec![
-                                "SET LOCAL hdb.reference_broadcast = 'on'".to_string(),
-                                inlined.clone(),
+                                ShardParamStmt::plain(
+                                    "SET LOCAL hdb.reference_broadcast = 'on'".to_string(),
+                                ),
+                                param_stmt.clone(),
                             ]
                         } else {
-                            vec![inlined.clone()]
+                            vec![param_stmt.clone()]
                         };
                         participants.push((sid.clone(), bcfg.clone(), stmts));
                     }
                 }
                 match sharding
                     .two_phase
-                    .execute_on_shards(participants, effective_2pc, TwoPhaseFaultPoint::None)
+                    .execute_on_shards_detailed(
+                        participants,
+                        effective_2pc,
+                        is_ref,
+                        TwoPhaseFaultPoint::None,
+                    )
                     .await
                 {
-                    Ok(rows) => {
+                    Ok(outcome) => {
                         if matches!(plan, RoutePlan::DdlFanOut { .. }) {
                             sharding.invalidate_caches();
                             Self::sync_ddl_table_columns(&sql, sharding);
                         }
-                        let tag = Self::infer_write_command_tag(&inlined, rows);
-                        let mut reply = Vec::with_capacity(64);
-                        for (tag_byte, _) in &frames {
-                            match *tag_byte {
-                                b'P' => reply.extend_from_slice(
-                                    &Message::new(MessageType::ParseComplete, BytesMut::new())
-                                        .encode(),
-                                ),
-                                b'B' => reply.extend_from_slice(
-                                    &Message::new(MessageType::BindComplete, BytesMut::new())
-                                        .encode(),
-                                ),
-                                b'C' => reply.extend_from_slice(
-                                    &Message::new(MessageType::CloseComplete, BytesMut::new())
-                                        .encode(),
-                                ),
-                                b'D' => reply.extend_from_slice(
-                                    &Message::new(MessageType::NoData, BytesMut::new()).encode(),
-                                ),
-                                b'E' => {
-                                    let mut cc = BytesMut::from(tag.as_bytes());
-                                    cc.put_u8(0);
-                                    reply.extend_from_slice(
-                                        &Message::new(MessageType::CommandComplete, cc).encode(),
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-                        reply.extend_from_slice(&Self::create_ready_for_query(rfq));
+                        let reply = Self::encode_ext_write_outcome(&frames, &sql, &outcome, rfq);
                         client
                             .write_all(&reply)
                             .await
@@ -3396,166 +3697,116 @@ impl ProxyServer {
                     }
                 }
             }
-            RoutePlan::MultiRowInsertSplit { .. } if ext.wait_ready && has_execute => {
-                let inlined = substitute_pg_binds_typed(&sql, &binds, &parsed_oids);
-                match sharding.plans.plan(
-                    &inlined,
-                    &[],
-                    &snap,
-                    override_val.as_deref(),
-                    tenant.as_deref(),
-                ) {
-                    RoutePlan::MultiRowInsertSplit {
-                        insert_prefix,
-                        per_shard_rows,
-                        ..
-                    } => {
-                        sharding
-                            .metrics
-                            .fanout_queries_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        let built = build_per_shard_inserts(&insert_prefix, &per_shard_rows);
-                        if in_tx {
-                            let (simple_wire, rfq_out) = match ShardedTx::new(session)
-                                .exec_split_insert_in_tx(
-                                    &built,
-                                    &snap,
-                                    current_node,
-                                    sharding,
-                                    conns,
-                                    state,
-                                    config,
-                                )
-                                .await
-                            {
-                                Ok(rows) => (
-                                    Self::encode_tag_and_rfq(&format!("INSERT 0 {rows}"), b'T'),
-                                    b'T',
-                                ),
-                                Err(err_frame) => (err_frame, b'E'),
-                            };
-                            let reply = Self::build_ext_tx_reply(
-                                &frames,
-                                &simple_wire,
-                                ext.wait_ready,
-                                rfq_out,
-                            );
+            RoutePlan::MultiRowInsertSplit {
+                ref insert_prefix,
+                ref insert_suffix,
+                ref per_shard_rows,
+                ..
+            } if ext.wait_ready && has_execute => {
+                // Keep original `$n` placeholders and raw Bind parameter frames
+                // (OID, format code, bytes) per shard so undeclared binary text
+                // parameters like `Param::binary(0, b"one")` are never mangled to hex!
+                sharding
+                    .metrics
+                    .fanout_queries_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let built = build_per_shard_inserts_with_suffix(
+                    insert_prefix,
+                    per_shard_rows,
+                    insert_suffix,
+                );
+                let param_built: Vec<(usize, ShardParamStmt)> = built
+                    .into_iter()
+                    .map(|(idx, sql_stmt, _)| {
+                        (
+                            idx,
+                            renumber_shard_insert_params(&sql_stmt, &binds, &parsed_oids),
+                        )
+                    })
+                    .collect();
+                if in_tx {
+                    let (simple_wire, rfq_out) = match ShardedTx::new(session)
+                        .exec_split_insert_params_in_tx(
+                            &param_built,
+                            &snap,
+                            current_node,
+                            sharding,
+                            conns,
+                            state,
+                            config,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => {
+                            let reply =
+                                Self::encode_ext_write_outcome(&frames, "INSERT", &outcome, b'T');
                             client.write_all(&reply).await.map_err(|e| {
                                 ProxyError::Network(format!("Client write error: {e}"))
                             })?;
                             return Ok(ShardedExtOutcome::Handled((None, reply.len() as u64)));
                         }
-                        let indices: Vec<usize> = built.iter().map(|(i, _, _)| *i).collect();
-                        let rfq = session.last_rfq_status.load(Ordering::Relaxed);
-                        let effective_2pc = match sharding.resolve_two_phase_for_shards(&indices) {
-                            Ok(v) => v,
-                            Err((code, msg)) => {
-                                let mut wire = Self::create_error_response(code, &msg);
-                                wire.extend_from_slice(&Self::create_ready_for_query(rfq));
-                                client.write_all(&wire).await.map_err(|e| {
-                                    ProxyError::Network(format!("Client write error: {e}"))
-                                })?;
-                                return Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)));
-                            }
-                        };
-                        let (user, pass, db, _) =
-                            Self::sharded_session_creds(session, config).await;
-                        let cfgs = Self::shard_logins(
-                            &indices,
-                            &user,
-                            pass.as_deref(),
-                            db.as_deref(),
-                            sharding,
-                            state,
-                            config,
-                        );
-                        let mut participants = Vec::with_capacity(built.len());
-                        for (idx, sql_stmt, _) in built {
-                            if let Some((sid, bcfg)) = cfgs.get(&idx) {
-                                participants.push((sid.clone(), bcfg.clone(), vec![sql_stmt]));
-                            }
-                        }
-                        match sharding
-                            .two_phase
-                            .execute_on_shards(
-                                participants,
-                                effective_2pc,
-                                TwoPhaseFaultPoint::None,
-                            )
+                        Err(err_frame) => (err_frame, b'E'),
+                    };
+                    let reply =
+                        Self::build_ext_tx_reply(&frames, &simple_wire, ext.wait_ready, rfq_out);
+                    client
+                        .write_all(&reply)
+                        .await
+                        .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+                    return Ok(ShardedExtOutcome::Handled((None, reply.len() as u64)));
+                }
+                let indices: Vec<usize> = param_built.iter().map(|(i, _)| *i).collect();
+                let rfq = session.last_rfq_status.load(Ordering::Relaxed);
+                let effective_2pc = match sharding.resolve_two_phase_for_shards(&indices) {
+                    Ok(v) => v,
+                    Err((code, msg)) => {
+                        let mut wire = Self::create_error_response(code, &msg);
+                        wire.extend_from_slice(&Self::create_ready_for_query(rfq));
+                        client
+                            .write_all(&wire)
                             .await
-                        {
-                            Ok(rows) => {
-                                let tag = format!("INSERT 0 {rows}");
-                                let mut reply = Vec::with_capacity(64);
-                                for (tag_byte, _) in &frames {
-                                    match *tag_byte {
-                                        b'P' => reply.extend_from_slice(
-                                            &Message::new(
-                                                MessageType::ParseComplete,
-                                                BytesMut::new(),
-                                            )
-                                            .encode(),
-                                        ),
-                                        b'B' => reply.extend_from_slice(
-                                            &Message::new(
-                                                MessageType::BindComplete,
-                                                BytesMut::new(),
-                                            )
-                                            .encode(),
-                                        ),
-                                        b'C' => reply.extend_from_slice(
-                                            &Message::new(
-                                                MessageType::CloseComplete,
-                                                BytesMut::new(),
-                                            )
-                                            .encode(),
-                                        ),
-                                        b'D' => reply.extend_from_slice(
-                                            &Message::new(MessageType::NoData, BytesMut::new())
-                                                .encode(),
-                                        ),
-                                        b'E' => {
-                                            let mut cc = BytesMut::from(tag.as_bytes());
-                                            cc.put_u8(0);
-                                            reply.extend_from_slice(
-                                                &Message::new(MessageType::CommandComplete, cc)
-                                                    .encode(),
-                                            );
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                reply.extend_from_slice(&Self::create_ready_for_query(rfq));
-                                client.write_all(&reply).await.map_err(|e| {
-                                    ProxyError::Network(format!("Client write error: {e}"))
-                                })?;
-                                Ok(ShardedExtOutcome::Handled((None, reply.len() as u64)))
-                            }
-                            Err((code, msg)) => {
-                                let mut wire = Self::create_error_response(
-                                    code.as_deref().unwrap_or("0A000"),
-                                    &msg,
-                                );
-                                wire.extend_from_slice(&Self::create_ready_for_query(rfq));
-                                client.write_all(&wire).await.map_err(|e| {
-                                    ProxyError::Network(format!("Client write error: {e}"))
-                                })?;
-                                Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)))
-                            }
-                        }
+                            .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+                        return Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)));
                     }
-                    RoutePlan::SingleShard { target_addr, .. } => {
-                        Ok(ShardedExtOutcome::ForceTarget {
-                            addr: target_addr,
-                            offloaded: false,
-                            fallback_primary: None,
-                        })
+                };
+                let (user, pass, db, _) = Self::sharded_session_creds(session, config).await;
+                let cfgs = Self::shard_logins(
+                    &indices,
+                    &user,
+                    pass.as_deref(),
+                    db.as_deref(),
+                    sharding,
+                    state,
+                    config,
+                );
+                let mut participants = Vec::with_capacity(param_built.len());
+                for (idx, param_stmt) in param_built {
+                    if let Some((sid, bcfg)) = cfgs.get(&idx) {
+                        participants.push((sid.clone(), bcfg.clone(), vec![param_stmt]));
                     }
-                    RoutePlan::Refuse {
-                        sqlstate, message, ..
-                    } => {
-                        let rfq = session.last_rfq_status.load(Ordering::Relaxed);
-                        let mut wire = Self::create_error_response(sqlstate, &message);
+                }
+                match sharding
+                    .two_phase
+                    .execute_on_shards_detailed(
+                        participants,
+                        effective_2pc,
+                        false,
+                        TwoPhaseFaultPoint::None,
+                    )
+                    .await
+                {
+                    Ok(outcome) => {
+                        let reply =
+                            Self::encode_ext_write_outcome(&frames, "INSERT", &outcome, rfq);
+                        client
+                            .write_all(&reply)
+                            .await
+                            .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
+                        Ok(ShardedExtOutcome::Handled((None, reply.len() as u64)))
+                    }
+                    Err((code, msg)) => {
+                        let mut wire =
+                            Self::create_error_response(code.as_deref().unwrap_or("0A000"), &msg);
                         wire.extend_from_slice(&Self::create_ready_for_query(rfq));
                         client
                             .write_all(&wire)
@@ -3563,7 +3814,6 @@ impl ProxyServer {
                             .map_err(|e| ProxyError::Network(format!("Client write error: {e}")))?;
                         Ok(ShardedExtOutcome::Handled((None, wire.len() as u64)))
                     }
-                    _ => Ok(ShardedExtOutcome::NotApplicable),
                 }
             }
             RoutePlan::ScatterRead {
@@ -4731,28 +4981,37 @@ impl ProxyServer {
             if let Some((sid, bcfg)) = cfgs.get(idx) {
                 let stmts = if set_broadcaster_guc {
                     vec![
-                        "SET LOCAL hdb.reference_broadcast = 'on'".to_string(),
-                        raw_sql.to_string(),
+                        ShardParamStmt::plain(
+                            "SET LOCAL hdb.reference_broadcast = 'on'".to_string(),
+                        ),
+                        ShardParamStmt::plain(raw_sql.to_string()),
                     ]
                 } else {
-                    vec![raw_sql.to_string()]
+                    vec![ShardParamStmt::plain(raw_sql.to_string())]
                 };
                 participants.push((sid.clone(), bcfg.clone(), stmts));
             }
         }
         match sharding
             .two_phase
-            .execute_on_shards(participants, two_phase, TwoPhaseFaultPoint::None)
+            .execute_on_shards_detailed(
+                participants,
+                two_phase,
+                is_reference_broadcast,
+                TwoPhaseFaultPoint::None,
+            )
             .await
         {
-            Ok(rows) => {
+            Ok(outcome) => {
                 if !is_reference_broadcast {
                     sharding.invalidate_caches();
                     Self::sync_ddl_table_columns(raw_sql, sharding);
                 }
-                let tag = Self::infer_write_command_tag(raw_sql, rows);
-                let wire =
-                    Self::encode_tag_and_rfq(&tag, session.last_rfq_status.load(Ordering::Relaxed));
+                let wire = Self::encode_write_outcome(
+                    raw_sql,
+                    &outcome,
+                    session.last_rfq_status.load(Ordering::Relaxed),
+                );
                 client
                     .write_all(&wire)
                     .await
@@ -5745,84 +6004,64 @@ impl ProxyServer {
             }
         }
 
+        let use_barrier = !in_tx && addrs.len() > 1 && !Self::is_non_tx_ddl_sql(raw_sql);
         let futs: Vec<_> = refs
             .into_iter()
             .map(|(addr, bc)| {
                 let query_bytes: &[u8] = query_frame.as_ref();
                 let need_guc = set_broadcaster_guc && (!in_tx || !guc_ref_already.contains(&addr));
+                let wrap_tx = need_guc && !in_tx || use_barrier;
                 async move {
                     bc.ran_sharded();
-                    if need_guc {
-                        if in_tx {
-                            let set_f = crate::protocol::QueryMessage {
-                                query: "SET LOCAL hdb.reference_broadcast = 'on'".to_string(),
-                            }
-                            .encode()
-                            .encode();
-                            bc.stream.write_all(&set_f).await.map_err(|e| {
-                                ProxyError::Network(format!("shard GUC write error: {e}"))
-                            })?;
-                            let _ = Self::read_complete_simple_response(
-                                &mut bc.stream,
-                                &mut bc.response_buf,
-                                max_b,
-                                Some(read_to),
-                            )
-                            .await?;
-                        } else {
-                            let prep = crate::protocol::QueryMessage {
-                                query: "BEGIN; SET LOCAL hdb.reference_broadcast = 'on'"
-                                    .to_string(),
-                            }
-                            .encode()
-                            .encode();
-                            bc.stream.write_all(&prep).await.map_err(|e| {
-                                ProxyError::Network(format!("shard BEGIN+GUC write error: {e}"))
-                            })?;
-                            let _ = Self::read_complete_simple_response(
-                                &mut bc.stream,
-                                &mut bc.response_buf,
-                                max_b,
-                                Some(read_to),
-                            )
-                            .await?;
-                        }
-                    }
-
-                    bc.stream.write_all(query_bytes).await.map_err(|e| {
-                        ProxyError::Network(format!("shard broadcast write error: {e}"))
-                    })?;
-                    let mut resp = Self::read_complete_simple_response(
-                        &mut bc.stream,
-                        &mut bc.response_buf,
-                        max_b,
-                        Some(read_to),
-                    )
-                    .await?;
-
-                    if need_guc && !in_tx {
-                        let fin_sql = if resp.had_error { "ROLLBACK" } else { "COMMIT" };
-                        let fin_f = crate::protocol::QueryMessage {
-                            query: fin_sql.to_string(),
+                    if need_guc && in_tx {
+                        let set_f = crate::protocol::QueryMessage {
+                            query: "SET LOCAL hdb.reference_broadcast = 'on'".to_string(),
                         }
                         .encode()
                         .encode();
-                        bc.stream.write_all(&fin_f).await.map_err(|e| {
-                            ProxyError::Network(format!("shard COMMIT write error: {e}"))
+                        bc.stream.write_all(&set_f).await.map_err(|e| {
+                            ProxyError::Network(format!("shard GUC write error: {e}"))
                         })?;
-                        let end = Self::read_complete_simple_response(
+                        let _ = Self::read_complete_simple_response(
                             &mut bc.stream,
                             &mut bc.response_buf,
                             max_b,
                             Some(read_to),
                         )
                         .await?;
-                        bc.ran_sharded();
-                        // A deferred constraint fails here: nothing is stored.
-                        if !resp.had_error && end.had_error {
-                            resp = end;
+                    } else if wrap_tx {
+                        let prep_sql = if need_guc {
+                            "BEGIN; SET LOCAL hdb.reference_broadcast = 'on'"
+                        } else {
+                            "BEGIN"
+                        };
+                        let prep = crate::protocol::QueryMessage {
+                            query: prep_sql.to_string(),
                         }
+                        .encode()
+                        .encode();
+                        bc.stream.write_all(&prep).await.map_err(|e| {
+                            ProxyError::Network(format!("shard BEGIN write error: {e}"))
+                        })?;
+                        let _ = Self::read_complete_simple_response(
+                            &mut bc.stream,
+                            &mut bc.response_buf,
+                            max_b,
+                            Some(read_to),
+                        )
+                        .await?;
                     }
+
+                    bc.stream.write_all(query_bytes).await.map_err(|e| {
+                        ProxyError::Network(format!("shard broadcast write error: {e}"))
+                    })?;
+                    let resp = Self::read_complete_simple_response(
+                        &mut bc.stream,
+                        &mut bc.response_buf,
+                        max_b,
+                        Some(read_to),
+                    )
+                    .await?;
                     Ok::<(String, SimpleResponseBuf), ProxyError>((addr, resp))
                 }
             })
@@ -5839,11 +6078,11 @@ impl ProxyServer {
             }
         };
         let lead_addr = addrs[0].clone();
-        let mut total_rows = 0u64;
+        let mut outcome = ShardWriteOutcome::default();
         let mut first_err: Option<(Vec<u8>, bool, u8)> = None;
         let mut any_error = false;
         let forward_hdb = config.pool.forward_hdb_params;
-        for (addr, resp) in results {
+        for (pos, (addr, resp)) in results.into_iter().enumerate() {
             let has_hdb =
                 Self::observe_shard_wire_frames(&resp.raw, &addr, state, sharding, forward_hdb);
             if resp.had_error {
@@ -5853,8 +6092,130 @@ impl ProxyServer {
                     first_err = Some((resp.raw, has_hdb, st));
                 }
             } else {
-                total_rows =
-                    total_rows.saturating_add(Self::extract_command_complete_rows(&resp.raw));
+                let frames = Self::walk_batch_frames(&resp.raw);
+                if is_reference_broadcast {
+                    if pos == 0 {
+                        outcome.total_rows = Self::extract_command_complete_rows(&resp.raw);
+                        for (tag, body) in frames {
+                            match tag {
+                                b'T' => {
+                                    outcome.row_description = Some(
+                                        Message::new(
+                                            MessageType::RowDescription,
+                                            BytesMut::from(body),
+                                        )
+                                        .encode()
+                                        .to_vec(),
+                                    );
+                                }
+                                b'D' => {
+                                    outcome.data_rows.push(
+                                        Message::new(MessageType::DataRow, BytesMut::from(body))
+                                            .encode()
+                                            .to_vec(),
+                                    );
+                                }
+                                b'C' if outcome.command_tag.is_none() => {
+                                    outcome.command_tag = Some(
+                                        std::str::from_utf8(body)
+                                            .unwrap_or("")
+                                            .trim_end_matches('\0')
+                                            .to_string(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else {
+                    outcome.total_rows = outcome
+                        .total_rows
+                        .saturating_add(Self::extract_command_complete_rows(&resp.raw));
+                    for (tag, body) in frames {
+                        match tag {
+                            b'T' if outcome.row_description.is_none() => {
+                                outcome.row_description = Some(
+                                    Message::new(MessageType::RowDescription, BytesMut::from(body))
+                                        .encode()
+                                        .to_vec(),
+                                );
+                            }
+                            b'D' => {
+                                outcome.data_rows.push(
+                                    Message::new(MessageType::DataRow, BytesMut::from(body))
+                                        .encode()
+                                        .to_vec(),
+                                );
+                            }
+                            b'C' if outcome.command_tag.is_none() => {
+                                outcome.command_tag = Some(
+                                    std::str::from_utf8(body)
+                                        .unwrap_or("")
+                                        .trim_end_matches('\0')
+                                        .to_string(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        // Barrier completion: COMMIT all iff zero errors across all shards, else ROLLBACK all.
+        if (set_broadcaster_guc && !in_tx) || use_barrier {
+            let fin_sql = if any_error { "ROLLBACK" } else { "COMMIT" };
+            let mut fin_refs: Vec<(String, &mut BackendConn)> = Vec::with_capacity(addrs.len());
+            {
+                let mut by_addr: HashMap<String, &mut BackendConn> = conns
+                    .iter_mut()
+                    .filter(|(a, _)| addrs.iter().any(|t| t == *a))
+                    .map(|(a, bc)| (a.clone(), bc))
+                    .collect();
+                for addr in &addrs {
+                    if let Some(bc) = by_addr.remove(addr) {
+                        fin_refs.push((addr.clone(), bc));
+                    }
+                }
+            }
+            let fin_futs: Vec<_> = fin_refs
+                .into_iter()
+                .map(|(addr, bc)| async move {
+                    let fin_f = crate::protocol::QueryMessage {
+                        query: fin_sql.to_string(),
+                    }
+                    .encode()
+                    .encode();
+                    bc.stream.write_all(&fin_f).await.map_err(|e| {
+                        ProxyError::Network(format!("shard {fin_sql} write error: {e}"))
+                    })?;
+                    let end = Self::read_complete_simple_response(
+                        &mut bc.stream,
+                        &mut bc.response_buf,
+                        max_b,
+                        Some(read_to),
+                    )
+                    .await?;
+                    bc.ran_sharded();
+                    Ok::<(String, SimpleResponseBuf), ProxyError>((addr, end))
+                })
+                .collect();
+            match Self::execute_broadcast_ordered(fin_futs).await {
+                Ok(fin_results) => {
+                    for (_, end) in fin_results {
+                        if !any_error && end.had_error {
+                            any_error = true;
+                            if first_err.is_none() {
+                                first_err = Some((end.raw, false, b'I'));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    for addr in &addrs {
+                        conns.remove(addr);
+                    }
+                    return Err(e);
+                }
             }
         }
         if in_tx && set_broadcaster_guc && !any_error {
@@ -5881,8 +6242,7 @@ impl ProxyServer {
         }
         let rfq_st = if in_tx { b'T' } else { b'I' };
         Self::note_ready_for_query(session, rfq_st, false);
-        let tag = Self::infer_write_command_tag(raw_sql, total_rows);
-        let wire = Self::encode_tag_and_rfq(&tag, rfq_st);
+        let wire = Self::encode_write_outcome(raw_sql, &outcome, rfq_st);
         client
             .write_all(&wire)
             .await
@@ -6136,7 +6496,9 @@ impl ProxyServer {
         let lead_addr = addrs[0].clone();
         let mut first_ok: Option<(Vec<u8>, bool, u8)> = None;
         let mut first_err: Option<(Vec<u8>, bool, u8)> = None;
-        for (addr, resp) in results {
+        let mut summed_rows = 0u64;
+        let mut extra_data_rows: Vec<Vec<u8>> = Vec::new();
+        for (pos, (addr, resp)) in results.into_iter().enumerate() {
             let has_hdb =
                 Self::observe_shard_wire_frames(&resp.raw, &addr, state, sharding, forward_hdb);
             let client_rfq = if !in_tx && set_broadcaster_guc {
@@ -6148,8 +6510,25 @@ impl ProxyServer {
                 if first_err.is_none() {
                     first_err = Some((resp.raw, has_hdb, client_rfq));
                 }
-            } else if first_ok.is_none() {
-                first_ok = Some((resp.raw, has_hdb, client_rfq));
+            } else {
+                if !is_reference_broadcast {
+                    summed_rows =
+                        summed_rows.saturating_add(Self::extract_command_complete_rows(&resp.raw));
+                    if pos > 0 {
+                        for (tag, body) in Self::walk_batch_frames(&resp.raw) {
+                            if tag == b'D' {
+                                extra_data_rows.push(
+                                    Message::new(MessageType::DataRow, BytesMut::from(body))
+                                        .encode()
+                                        .to_vec(),
+                                );
+                            }
+                        }
+                    }
+                }
+                if first_ok.is_none() {
+                    first_ok = Some((resp.raw, has_hdb, client_rfq));
+                }
             }
         }
         if in_tx && set_broadcaster_guc && first_err.is_none() {
@@ -6180,7 +6559,11 @@ impl ProxyServer {
             }
         }
         let (mut raw_ok, has_hdb, rfq_st) = first_ok.expect("non-empty broadcast shards");
-        Self::rewrite_trailing_rfq(&mut raw_ok, rfq_st);
+        if !is_reference_broadcast && addrs.len() > 1 {
+            raw_ok = Self::merge_ext_broadcast_ok(&raw_ok, summed_rows, &extra_data_rows, rfq_st);
+        } else {
+            Self::rewrite_trailing_rfq(&mut raw_ok, rfq_st);
+        }
         Self::note_ready_for_query(session, rfq_st, false);
         let filtered = Self::filter_hdb_parameter_frames(&raw_ok, !has_hdb);
         let out = filtered.as_ref();
@@ -6552,11 +6935,20 @@ impl ProxyServer {
                 .split_whitespace()
                 .nth(1)
                 .is_some_and(|w| w.eq_ignore_ascii_case("TRANSACTION"));
+        let is_tx_local_guc = word("SET")
+            && lead
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("LOCAL"))
+            && lead
+                .split_whitespace()
+                .nth(2)
+                .is_some_and(|w| !w.to_ascii_lowercase().starts_with("helios."));
         let failed = session.last_rfq_status.load(Ordering::Relaxed) == b'E';
         if opens {
             *begin = sql.trim().trim_end_matches(';').to_string();
         } else if (savepoint && (!failed || !word("SAVEPOINT") && !word("RELEASE")))
-            || (transaction_mode && !failed)
+            || ((transaction_mode || is_tx_local_guc) && !failed)
         {
             if begin.is_empty() {
                 begin.push_str("BEGIN");
@@ -6567,7 +6959,7 @@ impl ProxyServer {
                 begin.push_str(sql.trim().trim_end_matches(';'));
             }
         }
-        in_tx && savepoint
+        in_tx && (savepoint || (is_tx_local_guc && !failed))
     }
 
     /// A shard of the open transaction whose connection is gone: it has rolled
@@ -7160,6 +7552,263 @@ impl ProxyServer {
         out
     }
 
+    fn encode_write_outcome(sql: &str, outcome: &ShardWriteOutcome, rfq_status: u8) -> Vec<u8> {
+        let tag = Self::infer_write_command_tag_with_fallback(
+            sql,
+            outcome.total_rows,
+            outcome.command_tag.as_deref(),
+        );
+        let mut out = Vec::with_capacity(tag.len() + 64 + outcome.data_rows.len() * 32);
+        if let Some(ref rd) = outcome.row_description {
+            out.extend_from_slice(rd);
+            for dr in &outcome.data_rows {
+                out.extend_from_slice(dr);
+            }
+        }
+        out.extend_from_slice(&Self::encode_tag_and_rfq(&tag, rfq_status));
+        out
+    }
+
+    fn encode_ext_write_outcome(
+        frames: &[(u8, &[u8])],
+        sql: &str,
+        outcome: &ShardWriteOutcome,
+        rfq_status: u8,
+    ) -> Vec<u8> {
+        let tag = Self::infer_write_command_tag_with_fallback(
+            sql,
+            outcome.total_rows,
+            outcome.command_tag.as_deref(),
+        );
+        let mut reply = Vec::with_capacity(64 + outcome.data_rows.len() * 32);
+        for (tag_byte, _) in frames {
+            match *tag_byte {
+                b'P' => reply.extend_from_slice(
+                    &Message::new(MessageType::ParseComplete, BytesMut::new()).encode(),
+                ),
+                b'B' => reply.extend_from_slice(
+                    &Message::new(MessageType::BindComplete, BytesMut::new()).encode(),
+                ),
+                b'C' => reply.extend_from_slice(
+                    &Message::new(MessageType::CloseComplete, BytesMut::new()).encode(),
+                ),
+                b'D' => {
+                    if let Some(ref rd) = outcome.row_description {
+                        reply.extend_from_slice(rd);
+                    } else {
+                        reply.extend_from_slice(
+                            &Message::new(MessageType::NoData, BytesMut::new()).encode(),
+                        );
+                    }
+                }
+                b'E' => {
+                    for dr in &outcome.data_rows {
+                        reply.extend_from_slice(dr);
+                    }
+                    let mut cc = BytesMut::from(tag.as_bytes());
+                    cc.put_u8(0);
+                    reply.extend_from_slice(
+                        &Message::new(MessageType::CommandComplete, cc).encode(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        reply.extend_from_slice(&Self::create_ready_for_query(rfq_status));
+        reply
+    }
+
+    fn infer_write_command_tag_with_fallback(
+        sql: &str,
+        rows: u64,
+        first_tag: Option<&str>,
+    ) -> String {
+        if let Some(tag) = first_tag {
+            if let Some(rest) = tag.strip_prefix("INSERT ") {
+                if let Some((oid, _)) = rest.split_once(' ') {
+                    return format!("INSERT {oid} {rows}");
+                }
+            }
+            if tag.starts_with("UPDATE ") {
+                return format!("UPDATE {rows}");
+            }
+            if tag.starts_with("DELETE ") {
+                return format!("DELETE {rows}");
+            }
+            if tag.starts_with("COPY ") {
+                return format!("COPY {rows}");
+            }
+            return tag.to_string();
+        }
+        Self::infer_write_command_tag(sql, rows)
+    }
+
+    fn merge_ext_broadcast_ok(
+        first_ok: &[u8],
+        summed_rows: u64,
+        extra_data_rows: &[Vec<u8>],
+        rfq_st: u8,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(first_ok.len() + extra_data_rows.len() * 32 + 16);
+        let mut inserted_extra = false;
+        let mut pos = 0usize;
+        while pos + 5 <= first_ok.len() {
+            let tag = first_ok[pos];
+            let len = u32::from_be_bytes([
+                first_ok[pos + 1],
+                first_ok[pos + 2],
+                first_ok[pos + 3],
+                first_ok[pos + 4],
+            ]) as usize;
+            let total = len + 1;
+            if pos + total > first_ok.len() {
+                break;
+            }
+            let frame = &first_ok[pos..pos + total];
+            let body = &first_ok[pos + 5..pos + total];
+            match tag {
+                b'C' => {
+                    if !inserted_extra {
+                        for dr in extra_data_rows {
+                            out.extend_from_slice(dr);
+                        }
+                        inserted_extra = true;
+                    }
+                    let orig = std::str::from_utf8(body)
+                        .unwrap_or("")
+                        .trim_end_matches('\0');
+                    let merged_tag =
+                        Self::infer_write_command_tag_with_fallback("", summed_rows, Some(orig));
+                    let mut cc = BytesMut::from(merged_tag.as_bytes());
+                    cc.put_u8(0);
+                    out.extend_from_slice(&Message::new(MessageType::CommandComplete, cc).encode());
+                }
+                b'Z' => {
+                    out.extend_from_slice(&Self::create_ready_for_query(rfq_st));
+                }
+                _ => out.extend_from_slice(frame),
+            }
+            pos += total;
+        }
+        out
+    }
+
+    fn encode_param_exec_batch(stmt: &ShardParamStmt) -> Vec<u8> {
+        let mut out = Vec::with_capacity(stmt.sql.len() + 64 + stmt.params.len() * 16);
+        let mut push = |tag: u8, body: &[u8]| {
+            out.push(tag);
+            out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+            out.extend_from_slice(body);
+        };
+        let mut parse_body = Vec::with_capacity(stmt.sql.len() + 4 + stmt.params.len() * 4);
+        parse_body.push(0);
+        parse_body.extend_from_slice(stmt.sql.as_bytes());
+        parse_body.push(0);
+        parse_body.extend_from_slice(&(stmt.params.len() as i16).to_be_bytes());
+        for (oid, _, _) in &stmt.params {
+            parse_body.extend_from_slice(&oid.unwrap_or(0).to_be_bytes());
+        }
+        push(b'P', &parse_body);
+        let mut bind_body = Vec::with_capacity(32 + stmt.params.len() * 12);
+        bind_body.push(0);
+        bind_body.push(0);
+        bind_body.extend_from_slice(&(stmt.params.len() as i16).to_be_bytes());
+        for (_, fmt, _) in &stmt.params {
+            bind_body.extend_from_slice(&fmt.to_be_bytes());
+        }
+        bind_body.extend_from_slice(&(stmt.params.len() as i16).to_be_bytes());
+        for (_, _, bytes) in &stmt.params {
+            match bytes {
+                None => bind_body.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(b) => {
+                    bind_body.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                    bind_body.extend_from_slice(b);
+                }
+            }
+        }
+        bind_body.extend_from_slice(&0i16.to_be_bytes());
+        push(b'B', &bind_body);
+        push(b'D', &[b'P', 0]);
+        push(b'E', &[0, 0, 0, 0, 0]);
+        push(b'S', &[]);
+        out
+    }
+
+    fn create_notice_response(sqlstate: &str, message: &str) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.extend_from_slice(b"SNOTICE\0VNOTICE\0C");
+        body.extend_from_slice(sqlstate.as_bytes());
+        body.put_u8(0);
+        body.put_u8(b'M');
+        body.extend_from_slice(message.as_bytes());
+        body.put_u8(0);
+        body.put_u8(0);
+        Message::new(MessageType::NoticeResponse, body)
+            .encode()
+            .to_vec()
+    }
+
+    fn restore_local_shard_overrides(
+        session: &Arc<ClientSession>,
+        sharding: &Arc<ShardRuntime>,
+        clear_cursors: bool,
+    ) {
+        let restored = sharding.with_session_extras(session.id, |e| {
+            (
+                e.saved_shard_override.is_some(),
+                e.saved_tenant_override.is_some(),
+                clear_cursors && !e.cursors.is_empty(),
+            )
+        });
+        if matches!(
+            restored,
+            Some((true, _, _)) | Some((_, true, _)) | Some((_, _, true))
+        ) {
+            let (s_opt, t_opt) = sharding.with_session_extras_mut(session, |extras| {
+                if clear_cursors {
+                    extras.cursors.clear();
+                }
+                (
+                    extras.saved_shard_override.take(),
+                    extras.saved_tenant_override.take(),
+                )
+            });
+            if let Some(prev) = s_opt {
+                *session.shard_override.lock() = prev;
+            }
+            if let Some(prev) = t_opt {
+                *session.tenant_override.lock() = prev;
+            }
+        }
+    }
+
+    fn is_non_tx_ddl_sql(sql: &str) -> bool {
+        let lead = crate::protocol::skip_leading_comments(sql).trim_start();
+        let mut words = lead.split_whitespace();
+        let w1 = words.next().unwrap_or("");
+        let w2 = words.next().unwrap_or("");
+        let w3 = words.next().unwrap_or("");
+        let w4 = words.next().unwrap_or("");
+        w1.eq_ignore_ascii_case("VACUUM")
+            || w1.eq_ignore_ascii_case("CLUSTER")
+            || w1.eq_ignore_ascii_case("REINDEX")
+            || w1.eq_ignore_ascii_case("DISCARD")
+            || w1.eq_ignore_ascii_case("CHECKPOINT")
+            || (w1.eq_ignore_ascii_case("ALTER") && w2.eq_ignore_ascii_case("SYSTEM"))
+            || ((w1.eq_ignore_ascii_case("CREATE") || w1.eq_ignore_ascii_case("DROP"))
+                && w2.eq_ignore_ascii_case("DATABASE"))
+            || (w1.eq_ignore_ascii_case("CREATE")
+                && w2.eq_ignore_ascii_case("INDEX")
+                && w3.eq_ignore_ascii_case("CONCURRENTLY"))
+            || (w1.eq_ignore_ascii_case("CREATE")
+                && w2.eq_ignore_ascii_case("UNIQUE")
+                && w3.eq_ignore_ascii_case("INDEX")
+                && w4.eq_ignore_ascii_case("CONCURRENTLY"))
+            || (w1.eq_ignore_ascii_case("DROP")
+                && w2.eq_ignore_ascii_case("INDEX")
+                && w3.eq_ignore_ascii_case("CONCURRENTLY"))
+    }
+
     fn encode_single_text_col_result(
         col_name: &str,
         lines: &[String],
@@ -7599,6 +8248,8 @@ struct ActiveShardedCopy {
     targets: ActiveCopyTargets,
     deferred_error: Option<(String, String)>,
     aborted_shards: bool,
+    is_reference: bool,
+    ref_guc: bool,
 }
 
 fn active_sharded_copies(

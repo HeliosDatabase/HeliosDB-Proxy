@@ -234,13 +234,14 @@ pub static KNOWN: &[Known] = &[
             d.g
         ))]
     }),
-    // Each shard runs the subquery on its own rows.
-    known("key-in-subquery", Fails(Kind::Rows), |d| {
+    // Non-colocated / non-correlated subquery predicates fail closed with 0A000.
+    known("key-in-subquery", Expect::Refused, |d| {
         vec![check_that(format!(
             "SELECT id FROM items WHERE grp IN (SELECT grp FROM items WHERE id = {}) ORDER BY id",
             d.a
         ))]
-    }),
+    })
+    .documented(),
     known("key-expression", Fixed, |d| {
         vec![check_that(format!(
             "SELECT id FROM items WHERE id = {} + {}",
@@ -366,7 +367,7 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("setting-on-other-shard", Fails(Kind::Rows), |d| {
+    known("setting-on-other-shard", Fixed, |d| {
         vec![
             setup("BEGIN"),
             setup(read(d.a)),
@@ -378,7 +379,7 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("set-local-shard", Fails(Kind::Rows), |_| {
+    known("set-local-shard", Fixed, |_| {
         vec![
             setup("BEGIN"),
             setup("SET LOCAL helios.shard = 's0'"),
@@ -411,13 +412,14 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("cursor", Fails(Kind::Rows), |_| {
+    known("cursor", Expect::Refused, |_| {
         vec![
             setup("BEGIN"),
-            setup("DECLARE c CURSOR FOR SELECT id FROM items"),
-            check_that("FETCH ALL FROM c"),
+            check_that("DECLARE c CURSOR FOR SELECT id FROM items"),
+            setup("FETCH ALL FROM c"),
         ]
-    }),
+    })
+    .documented(),
     known("parenthesised-select", Fixed, |_| {
         vec![check_that("(SELECT id FROM items)")]
     }),
@@ -431,11 +433,11 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("split-insert-returning", Fails(Kind::Columns), |d| {
+    known("split-insert-returning", Fixed, |d| {
         vec![check_that(format!("{} RETURNING id", insert(&[d.x, d.y])))]
     })
     .documented(),
-    known("split-insert-on-conflict", Fails(Kind::Error), |d| {
+    known("split-insert-on-conflict", Fixed, |d| {
         vec![check_that(format!(
             "{} ON CONFLICT (id) DO NOTHING",
             insert(&[d.a, d.y])
@@ -473,7 +475,7 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("copy-reference", Fails(Kind::Flow), |d| {
+    known("copy-reference", Fixed, |d| {
         let row = format!("{}\tnew\n", d.lonely + 1);
         vec![
             setup("BEGIN"),
@@ -484,9 +486,10 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("copy-out-query", Fails(Kind::Rows), |_| {
+    known("copy-out-query", Expect::Refused, |_| {
         vec![check_that("COPY (SELECT id FROM items) TO STDOUT")]
-    }),
+    })
+    .documented(),
     known("copy-error-code", Fixed, |d| {
         let rows = format!("{}\t1\n{}\tnot a number\n", d.x, d.y);
         vec![Act::new(
@@ -508,8 +511,8 @@ pub static KNOWN: &[Known] = &[
             check_that(format!("SELECT n FROM people WHERE k = 'k{key}\tz'")),
         ]
     }),
-    // Without a declared type the value is stored as text of its bytes.
-    known("binary-text-parameter", Fails(Kind::Rows), |d| {
+    // Undeclared binary parameters are forwarded raw per shard (never mangled to hex).
+    known("binary-text-parameter", Fixed, |d| {
         let (one, two) = (d.keys.text_on(0, 1), d.keys.text_on(1, 1));
         vec![
             Act::new(
@@ -523,6 +526,7 @@ pub static KNOWN: &[Known] = &[
             check_that(format!("SELECT note FROM people WHERE k = '{one}'")),
         ]
     }),
+    // Deliberate `hash_mode = "legacy_v1"` backward-compat default in 3.6.x; fixed in `strict_v2` (default in 4.0.0).
     known("text-key-spaces", Fails(Kind::Rows), |d| {
         let n = first_key(|n| {
             let trimmed = d.keys.shard_of_text(Some(&format!("s{n}")));
@@ -532,8 +536,9 @@ pub static KNOWN: &[Known] = &[
             setup(format!("INSERT INTO people (k, n) VALUES (' s{n}', 1)")),
             read_person(&format!(" s{n}")),
         ]
-    }),
-    // The text is taken for the value NULL, in every spelling.
+    })
+    .documented(),
+    // Deliberate `hash_mode = "legacy_v1"` backward-compat default in 3.6.x; fixed in `strict_v2` (default in 4.0.0).
     known("text-key-null", Fails(Kind::Rows), |d| {
         let null = d.keys.shard_of_text(None);
         let spelling = |n: usize| -> String {
@@ -555,7 +560,9 @@ pub static KNOWN: &[Known] = &[
             setup(format!("INSERT INTO people (k, n) VALUES ('{key}', 1)")),
             read_person(&key),
         ]
-    }),
+    })
+    .documented(),
+    // Deliberate `hash_mode = "legacy_v1"` backward-compat default in 3.6.x; fixed in `strict_v2` (default in 4.0.0).
     known("uuid-key-auto", Fails(Kind::Rows), |d| {
         let id = d.keys.uuid_split();
         vec![
@@ -571,14 +578,13 @@ pub static KNOWN: &[Known] = &[
         ]
     })
     .documented(),
-    known("update-returning-several", Fails(Kind::Columns), |d| {
+    known("update-returning-several", Fixed, |d| {
         vec![check_that(format!(
             "UPDATE items SET amt = 1 WHERE id IN ({}, {}) RETURNING id",
             d.a, d.b
         ))]
     }),
-    // The tag counts the rows of the first shard only.
-    known("update-in-extended", Fails(Kind::Tag), |d| {
+    known("update-in-extended", Fixed, |d| {
         vec![
             setup("BEGIN"),
             Act::new(
@@ -591,21 +597,19 @@ pub static KNOWN: &[Known] = &[
             ),
         ]
     }),
-    // The tag counts the row once for every shard.
-    known("reference-write-count", Fails(Kind::Tag), |d| {
+    known("reference-write-count", Fixed, |d| {
         vec![check_that(format!(
             "INSERT INTO kinds (id, label) VALUES ({}, 'new')",
             d.lonely + 1
         ))]
     }),
-    known("reference-write-returning", Fails(Kind::Columns), |d| {
+    known("reference-write-returning", Fixed, |d| {
         vec![check_that(format!(
             "INSERT INTO kinds (id, label) VALUES ({}, 'new') RETURNING id",
             d.lonely + 1
         ))]
     }),
-    // One shard has stored its part of a statement that failed.
-    known("broadcast-without-2pc", Fails(Kind::Rows), |d| {
+    known("broadcast-without-2pc", Fixed, |d| {
         let ids = format!("({}, {})", d.a, d.b);
         vec![
             setup(format!("UPDATE items SET amt = 21 WHERE id = {}", d.a)),
@@ -656,11 +660,11 @@ pub static KNOWN: &[Known] = &[
         )]
     })
     .documented(),
-    known("count-distinct", Fails(Kind::Rows), |_| {
+    known("count-distinct", Expect::Refused, |_| {
         vec![check_that("SELECT count(DISTINCT grp) FROM items")]
     })
     .documented(),
-    known("string-agg", Fails(Kind::Rows), |_| {
+    known("string-agg", Expect::Refused, |_| {
         vec![check_that(
             "SELECT string_agg(note, '-' ORDER BY id) FROM items",
         )]
@@ -682,55 +686,64 @@ pub static KNOWN: &[Known] = &[
         vec![check_that("SELECT note FROM items ORDER BY id").ordered()]
     })
     .documented(),
-    known(COLLATION, Fails(Kind::Order), |_| {
+    known(COLLATION, Expect::Refused, |_| {
         let sql = format!("SELECT note FROM items ORDER BY note COLLATE \"{ICU_ROOT}\"");
         vec![check_that(sql).ordered()]
-    }),
-    known("aggregate-expression", Fails(Kind::Rows), |_| {
+    })
+    .documented(),
+    known("aggregate-expression", Expect::Refused, |_| {
         vec![check_that("SELECT coalesce(sum(amt), 0) FROM items")]
-    }),
-    known("cte-aggregate", Fails(Kind::Rows), |_| {
+    })
+    .documented(),
+    known("cte-aggregate", Expect::Refused, |_| {
         vec![check_that(
             "WITH g AS (SELECT grp, count(*) AS n FROM items GROUP BY grp) \
              SELECT max(n) FROM g",
         )]
-    }),
-    known("fetch-first", Fails(Kind::Rows), |_| {
+    })
+    .documented(),
+    known("fetch-first", Fixed, |_| {
         vec![check_that(
             "SELECT id FROM items ORDER BY id FETCH FIRST 1 ROW ONLY",
         )]
-    }),
-    known("window", Fails(Kind::Rows), |_| {
+    })
+    .documented(),
+    known("window", Expect::Refused, |_| {
         vec![check_that(
             "SELECT id, row_number() OVER (ORDER BY id) FROM items",
         )]
-    }),
-    known("distinct-on", Fails(Kind::Rows), |_| {
+    })
+    .documented(),
+    known("distinct-on", Expect::Refused, |_| {
         vec![check_that(
             "SELECT DISTINCT ON (grp) grp, id FROM items ORDER BY grp, id",
         )]
-    }),
-    known("union", Fails(Kind::Rows), |_| {
+    })
+    .documented(),
+    known("union", Expect::Refused, |_| {
         vec![check_that(
             "SELECT grp FROM items UNION SELECT grp FROM items",
         )]
-    }),
-    known("derived-distinct", Fails(Kind::Rows), |_| {
+    })
+    .documented(),
+    known("derived-distinct", Expect::Refused, |_| {
         vec![check_that(
             "SELECT grp FROM (SELECT DISTINCT grp FROM items) d",
         )]
-    }),
-    known("scalar-subquery", Fails(Kind::Rows), |_| {
+    })
+    .documented(),
+    known("scalar-subquery", Expect::Refused, |_| {
         vec![check_that(
             "SELECT id, (SELECT count(*) FROM items) AS n FROM items",
         )]
-    }),
-    // Every shard finds that the kind has no item.
-    known("reference-outer-join", Fails(Kind::Rows), |_| {
+    })
+    .documented(),
+    known("reference-outer-join", Expect::Refused, |_| {
         vec![check_that(
             "SELECT k.label, i.note FROM kinds k LEFT JOIN items i ON i.grp = k.id",
         )]
-    }),
+    })
+    .documented(),
     known("scatter-error-code", Fixed, |_| {
         vec![check_that("SELECT 100 / (amt - 20) FROM items").failing()]
     }),
@@ -952,7 +965,130 @@ pub static OFFLINE: &[Offline] = &[
     ("known-cases-are-judged", check_judge),
     ("strict-v2-hash-mode", check_strict_v2_hash_mode),
     ("batch-routing-is-provable", check_batch_routing),
+    (
+        "unsupported-scatter-refused",
+        check_unsupported_scatter_refused,
+    ),
 ];
+
+fn check_unsupported_scatter_refused() -> Result<Outcome, String> {
+    use heliosdb_proxy::config::{
+        KeyFamily, ShardGroupConfig, ShardKeyColumn, ShardedTableConfig, ShardingConfig,
+        TableShardClass,
+    };
+    use heliosdb_proxy::sharding::extractor::{RoutePlan, RoutingPlanCache};
+    use heliosdb_proxy::sharding::map::ShardMapSnapshot;
+
+    let snap = ShardMapSnapshot::from_config(&ShardingConfig {
+        enabled: true,
+        shards: vec![
+            ShardGroupConfig {
+                id: "s0".into(),
+                primary: "127.0.0.1:5431".into(),
+                slot_ranges: vec![(0, 8191)],
+                ..Default::default()
+            },
+            ShardGroupConfig {
+                id: "s1".into(),
+                primary: "127.0.0.1:5432".into(),
+                slot_ranges: vec![(8192, 16383)],
+                ..Default::default()
+            },
+        ],
+        tables: vec![
+            ShardedTableConfig {
+                name: "items".into(),
+                class: TableShardClass::Sharded,
+                colocation_group: Some("g".into()),
+                key_columns: vec![ShardKeyColumn {
+                    name: "id".into(),
+                    family: KeyFamily::Integer,
+                }],
+                ..Default::default()
+            },
+            ShardedTableConfig {
+                name: "item_tags".into(),
+                class: TableShardClass::Sharded,
+                colocation_group: Some("g".into()),
+                key_columns: vec![ShardKeyColumn {
+                    name: "item_id".into(),
+                    family: KeyFamily::Integer,
+                }],
+                ..Default::default()
+            },
+            ShardedTableConfig {
+                name: "kinds".into(),
+                class: TableShardClass::Reference,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let cache = RoutingPlanCache::new();
+    let cases = [
+        "SELECT id FROM items WHERE grp IN (SELECT grp FROM items WHERE id = 1) ORDER BY id",
+        "DECLARE c CURSOR FOR SELECT id FROM items",
+        "COPY (SELECT id FROM items) TO STDOUT",
+        "SELECT count(DISTINCT grp) FROM items",
+        "SELECT string_agg(note, '-' ORDER BY id) FROM items",
+        "SELECT note FROM items ORDER BY note COLLATE \"und-x-icu\"",
+        "SELECT coalesce(sum(amt), 0) FROM items",
+        "WITH g AS (SELECT grp, count(*) AS n FROM items GROUP BY grp) SELECT max(n) FROM g",
+        "SELECT id, row_number() OVER (ORDER BY id) FROM items",
+        "SELECT DISTINCT ON (grp) grp, id FROM items ORDER BY grp, id",
+        "SELECT grp FROM items UNION SELECT grp FROM items",
+        "SELECT grp FROM (SELECT DISTINCT grp FROM items) d",
+        "SELECT id, (SELECT count(*) FROM items) AS n FROM items",
+        "SELECT k.label, i.note FROM kinds k LEFT JOIN items i ON i.grp = k.id",
+        "SELECT id FROM items ORDER BY id FETCH FIRST 1 ROW WITH TIES",
+        "INSERT INTO items (id, amt) VALUES (1, 1), (2, 1) ON CONFLICT (id) DO UPDATE SET id = 3",
+    ];
+    for sql in cases {
+        match cache.plan(sql, &[], &snap, None, None) {
+            RoutePlan::Refuse {
+                sqlstate: "0A000",
+                message,
+                ..
+            } => {
+                let reply = crate::wire::Reply {
+                    error: Some(("0A000".to_string(), message.clone())),
+                    ..crate::wire::Reply::default()
+                };
+                if crate::compare::refusal(&reply).is_none() {
+                    return Err(format!(
+                        "refusal message not registered in compare::REFUSALS for {sql}: {message}"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!("expected 0A000 refusal for {sql}, got {other:?}"));
+            }
+        }
+    }
+    // Verify valid shapes remain unblocked (including FETCH FIRST ONLY, correlated EXISTS, CTE scan, copy-reference).
+    for sql in [
+        "SELECT id FROM items ORDER BY id FETCH FIRST 1 ROW ONLY",
+        "SELECT id, name FROM items i WHERE EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = i.id AND t.qty > 5) ORDER BY id",
+        "WITH picked AS (SELECT id, amt FROM items WHERE amt > 5) SELECT id, amt FROM picked ORDER BY id",
+        "SELECT i.id, k.label FROM items i JOIN kinds k ON k.id = i.grp WHERE i.amt > 1 ORDER BY i.id",
+        "SELECT i.id, k.label FROM items i LEFT JOIN kinds k ON k.id = i.grp ORDER BY i.id",
+        "SELECT id, row_number() OVER (PARTITION BY id ORDER BY amt) FROM items",
+    ] {
+        if !matches!(cache.plan(sql, &[], &snap, None, None), RoutePlan::ScatterRead { .. }) {
+            return Err(format!("expected ScatterRead for valid SQL: {sql}"));
+        }
+    }
+    if !matches!(
+        cache.plan("COPY kinds (id, label) FROM STDIN", &[], &snap, None, None),
+        RoutePlan::CopySplit {
+            is_reference: true,
+            ..
+        }
+    ) {
+        return Err("expected CopySplit { is_reference: true } for COPY kinds FROM STDIN".into());
+    }
+    Ok(Outcome::Passed)
+}
 
 fn check_strict_v2_hash_mode() -> Result<Outcome, String> {
     use heliosdb_proxy::config::{
@@ -1050,6 +1186,77 @@ fn check_strict_v2_hash_mode() -> Result<Outcome, String> {
     )) != Some(spaced_slot)
     {
         return Err("StrictV2 must preserve leading space in text keys".into());
+    }
+    // All 16 ASCII case spellings of "null" must stay distinct from SQL NULL under StrictV2.
+    for n in 0..16usize {
+        let spelling: String = "null"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if (n >> i) & 1 == 1 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let datum =
+            parse_datum_for_family_with_mode(KeyFamily::Text, &spelling, ShardHashMode::StrictV2)
+                .map_err(|e| e.to_string())?;
+        let slot = hdb_slot_v1(&[datum]).map_err(|e| e.to_string())?.1;
+        if slot == null_slot {
+            return Err(format!("StrictV2 collapsed '{spelling}' to NULL"));
+        }
+        if slot_of(cache.plan(
+            &format!("SELECT * FROM people WHERE k = '{spelling}'"),
+            &[],
+            &strict,
+            None,
+            None,
+        )) != Some(slot)
+        {
+            return Err(format!("StrictV2 misrouted literal '{spelling}'"));
+        }
+    }
+
+    // `uuid-key-auto`: under StrictV2, canonical hyphenated UUID text literal and binary UUID
+    // (`OID 2950`) must resolve to the exact same slot, while LegacyV1 keeps text hashing.
+    let auto_cfg = ShardingConfig {
+        enabled: true,
+        shards: cfg.shards.clone(),
+        tables: vec![ShardedTableConfig {
+            name: "autos".into(),
+            class: TableShardClass::Sharded,
+            key_columns: vec![ShardKeyColumn {
+                name: "id".into(),
+                family: KeyFamily::Auto,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let auto_map = ShardMap::from_config(&auto_cfg);
+    let auto_legacy = auto_map.snapshot();
+    auto_map.set_hash_mode(ShardHashMode::StrictV2);
+    let auto_strict = auto_map.snapshot();
+    let sample_uuid = Keys::new(2).uuid_split();
+    let bin_bind = [heliosdb_proxy::sharding::extractor::BindValue::Binary {
+        oid: Some(UUID),
+        bytes: sample_uuid.as_bytes().to_vec(),
+    }];
+    let text_sql = format!("SELECT v FROM autos WHERE id = '{sample_uuid}'");
+    let bin_sql = "SELECT v FROM autos WHERE id = $1";
+    let legacy_text_slot = slot_of(cache.plan(&text_sql, &[], &auto_legacy, None, None));
+    let legacy_bin_slot = slot_of(cache.plan(bin_sql, &bin_bind, &auto_legacy, None, None));
+    if legacy_text_slot == legacy_bin_slot {
+        return Err("expected LegacyV1 auto uuid text vs binary split".into());
+    }
+    let strict_text_slot = slot_of(cache.plan(&text_sql, &[], &auto_strict, None, None));
+    let strict_bin_slot = slot_of(cache.plan(bin_sql, &bin_bind, &auto_strict, None, None));
+    if strict_text_slot != strict_bin_slot {
+        return Err(
+            "StrictV2 auto uuid text and binary OID 2950 must route to the same slot".into(),
+        );
     }
 
     let payload = b"\\N\t1\nnull\t2\n s1\t3\n";
