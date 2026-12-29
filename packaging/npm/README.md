@@ -1,4 +1,4 @@
-# heliosdb-proxy (Node.js launcher)
+# @heliosdb/proxy (Node.js launcher)
 
 Zero-dependency Node.js launcher for [HeliosProxy](https://github.com/HeliosDatabase/HeliosDB-Proxy).
 
@@ -10,17 +10,20 @@ signals, and exit code forwarded.
 
 ## Usage
 
-**This package is not published on the npm registry yet.** Do not run
-`npx heliosdb-proxy`: any package of that name on the registry is not ours. The
-HeliosProxy release notes will announce it when it is published. Until then, run
-the launcher from a checkout:
+Run directly with `npx`:
 
 ```bash
-git clone https://github.com/HeliosDatabase/HeliosDB-Proxy.git
-cd HeliosDB-Proxy
-node packaging/npm/bin/heliosdb-proxy.js --version
-node packaging/npm/bin/heliosdb-proxy.js -c proxy.toml
-node packaging/npm/bin/heliosdb-proxy.js check --strict -c proxy.toml
+npx @heliosdb/proxy --version
+npx @heliosdb/proxy -c proxy.toml
+npx @heliosdb/proxy check --strict -c proxy.toml
+```
+
+Or install globally:
+
+```bash
+npm install -g @heliosdb/proxy
+heliosdb-proxy --version
+heliosdb-proxy -c proxy.toml
 ```
 
 Requires Node.js >= 18 and system `tar`.

@@ -1,6 +1,9 @@
 {
-  "name": "heliosdb-proxy",
-  "version": "3.6.0",
+  "name": "@heliosdb/proxy",
+  "version": "3.6.1",
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Thin Node.js launcher for HeliosProxy — downloads and SHA-256 verifies the matching GitHub Release binary and executes it. Linux needs glibc 2.28 or newer; musl is not supported.",
   "license": "Apache-2.0",
   "author": "HeliosDB <support@heliosdb.com>",

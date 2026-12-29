@@ -328,3 +328,41 @@ jobs:
           git config user.email "support@heliosdb.com"
           git add Formula/heliosdb-proxy.rb
           git diff --cached --quiet || (git commit -m "heliosdb-proxy ${version}" && git push origin HEAD)
+
+  npm-publish:
+    name: Publish @heliosdb/proxy to npm
+    needs: [release]
+    if: ${{ !contains(inputs.tag || github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+      - name: Run launcher tests
+        run: node --test packaging/npm/test/launcher.test.js
+      - name: Publish @heliosdb/proxy
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN not set; skipping npm publish."
+            exit 0
+          fi
+          version="${RELEASE_TAG#v}"
+          pkg_version="$(jq -r .version packaging/npm/package.json)"
+          if [ "$pkg_version" != "$version" ]; then
+            echo "FATAL: packaging/npm/package.json version ($pkg_version) != tag version ($version)" >&2
+            exit 1
+          fi
+          if npm view "@heliosdb/proxy@${version}" version >/dev/null 2>&1; then
+            echo "@heliosdb/proxy@${version} already published; skipping."
+            exit 0
+          fi
+          cd packaging/npm
+          npm publish --access public
