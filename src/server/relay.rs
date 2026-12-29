@@ -692,88 +692,18 @@ impl ProxyServer {
         let mut admitted_msg: Option<Message> = None;
         if let Some(pre) = pre_admitted {
             plugin_override = pre.route.clone();
-            let rl_mode = match continues_cycle {
-                None => admission::RateLimitMode::Check,
-                Some(cycle) if cycle.runs => admission::RateLimitMode::Pace,
-                Some(_) => admission::RateLimitMode::Defer,
-            };
-            if let Err(refusal) = Box::pin(admission::admit_pg_rate_limit(
-                facts.sql, session, state, config, rl_mode,
-            ))
-            .await
-            {
-                let sent = Box::pin(Self::write_statement_refusal(
-                    client,
-                    session,
-                    refusal.sqlstate(),
-                    &refusal.message,
-                ))
-                .await?;
-                return Ok((None, sent));
-            }
-        } else if admission::any_policy_active(state) {
-            let rl_mode = match continues_cycle {
-                None => admission::RateLimitMode::Check,
-                Some(cycle) if cycle.runs => admission::RateLimitMode::Pace,
-                Some(_) => admission::RateLimitMode::Defer,
-            };
-            let admitted = if sharded.is_some() {
-                Box::pin(admission::admit_sharded_statement(
+            #[cfg(feature = "rate-limiting")]
+            if state.rate_limiter.is_some() {
+                let rl_mode = match continues_cycle {
+                    None => admission::RateLimitMode::Check,
+                    Some(cycle) if cycle.runs => admission::RateLimitMode::Pace,
+                    Some(_) => admission::RateLimitMode::Defer,
+                };
+                if let Err(refusal) = Box::pin(admission::admit_pg_rate_limit(
                     facts.sql, session, state, config, rl_mode,
                 ))
                 .await
-            } else {
-                Box::pin(admission::admit_pg_statement(
-                    admission::AdmissionEntryPoint::PgSimple,
-                    facts.sql,
-                    session,
-                    state,
-                    config,
-                    rl_mode,
-                ))
-                .await
-            };
-            match admitted {
-                Ok(admitted) => {
-                    #[cfg(feature = "wasm-plugins")]
-                    if continues_cycle.is_none() {
-                        if let Some(bytes) = admitted.cached.as_deref() {
-                            let status = session.last_rfq_status.load(Ordering::Relaxed);
-                            match Self::synthesise_cached_response(bytes, status) {
-                                Ok(reply) => {
-                                    Box::pin(client.write_all(&reply)).await.map_err(|e| {
-                                        ProxyError::client_error(format!(
-                                            "Client write error: {}",
-                                            e
-                                        ))
-                                    })?;
-                                    return Ok((None, reply.len() as u64));
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        error = %e,
-                                        "failed to synthesise cached response; falling back to backend"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    let sql_changed = admitted.sql_changed();
-                    plugin_override = admitted.route;
-                    if admitted.rewritten_by_rule {
-                        session.cycle_counted.store(false, Ordering::Relaxed);
-                    }
-                    if sql_changed {
-                        session.tr_replay_tainted.store(true, Ordering::Relaxed);
-                        admitted_msg = Some(
-                            crate::protocol::QueryMessage {
-                                query: admitted.sql.into_owned(),
-                            }
-                            .encode(),
-                        );
-                    }
-                }
-                Err(refusal) => {
+                {
                     let sent = Box::pin(Self::write_statement_refusal(
                         client,
                         session,
@@ -782,6 +712,96 @@ impl ProxyServer {
                     ))
                     .await?;
                     return Ok((None, sent));
+                }
+            }
+        } else if admission::any_policy_active(state) {
+            let rl_absent = {
+                #[cfg(feature = "rate-limiting")]
+                {
+                    state.rate_limiter.is_none()
+                }
+                #[cfg(not(feature = "rate-limiting"))]
+                {
+                    true
+                }
+            };
+            if sharded.is_none() && !admission::any_transform_policy_active(state) && rl_absent {
+                #[cfg(feature = "anomaly-detection")]
+                if !facts.sql.is_empty() {
+                    Self::record_anomaly_sql(facts.sql, state, session);
+                }
+            } else {
+                let rl_mode = match continues_cycle {
+                    None => admission::RateLimitMode::Check,
+                    Some(cycle) if cycle.runs => admission::RateLimitMode::Pace,
+                    Some(_) => admission::RateLimitMode::Defer,
+                };
+                let admitted = if sharded.is_some() {
+                    Box::pin(admission::admit_sharded_statement(
+                        facts.sql, session, state, config, rl_mode,
+                    ))
+                    .await
+                } else {
+                    Box::pin(admission::admit_pg_statement(
+                        admission::AdmissionEntryPoint::PgSimple,
+                        facts.sql,
+                        session,
+                        state,
+                        config,
+                        rl_mode,
+                    ))
+                    .await
+                };
+                match admitted {
+                    Ok(admitted) => {
+                        #[cfg(feature = "wasm-plugins")]
+                        if continues_cycle.is_none() {
+                            if let Some(bytes) = admitted.cached.as_deref() {
+                                let status = session.last_rfq_status.load(Ordering::Relaxed);
+                                match Self::synthesise_cached_response(bytes, status) {
+                                    Ok(reply) => {
+                                        Box::pin(client.write_all(&reply)).await.map_err(|e| {
+                                            ProxyError::client_error(format!(
+                                                "Client write error: {}",
+                                                e
+                                            ))
+                                        })?;
+                                        return Ok((None, reply.len() as u64));
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            "failed to synthesise cached response; falling back to backend"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let sql_changed = admitted.sql_changed();
+                        plugin_override = admitted.route;
+                        if admitted.rewritten_by_rule {
+                            session.cycle_counted.store(false, Ordering::Relaxed);
+                        }
+                        if sql_changed {
+                            session.tr_replay_tainted.store(true, Ordering::Relaxed);
+                            admitted_msg = Some(
+                                crate::protocol::QueryMessage {
+                                    query: admitted.sql.into_owned(),
+                                }
+                                .encode(),
+                            );
+                        }
+                    }
+                    Err(refusal) => {
+                        let sent = Box::pin(Self::write_statement_refusal(
+                            client,
+                            session,
+                            refusal.sqlstate(),
+                            &refusal.message,
+                        ))
+                        .await?;
+                        return Ok((None, sent));
+                    }
                 }
             }
         }
@@ -1830,7 +1850,7 @@ impl ProxyServer {
                             backend.non_guc_dirty = false;
                             backend.session_locks = false;
                             backend.prepared.clear();
-                            backend.prepared_sigs.clear();
+                            backend.prepared_sigs_clear();
                             backend.stale.clear();
                             None
                         }
@@ -2447,35 +2467,39 @@ impl ProxyServer {
         // the backend keeps it open (and a later Sync commits it), so one
         // that executes anything is paced instead.
         #[cfg(feature = "rate-limiting")]
-        let limited = match continues_cycle {
-            None => {
-                Box::pin(Self::rate_limit_check(
-                    session,
-                    state,
-                    config,
-                    || {
-                        let held = unnamed.or(reparked).or_else(|| {
-                            prior_unnamed.filter(|_| !Self::batch_parses_unnamed(batch))
-                        });
-                        Self::tx_end_batch_exempt_with_registry(
-                            batch,
-                            held.map(|(parse, _)| parse.as_ref()),
-                            registry,
-                        )
-                    },
-                    |scope| Self::batch_cost(scope, &ext, registry),
-                ))
-                .await
-            }
-            Some(cycle) => {
-                if cycle.runs {
-                    Box::pin(Self::rate_limit_pace(session, state, config, |scope| {
-                        Self::batch_cost(scope, &ext, registry)
-                    }))
-                    .await;
+        let limited = if state.rate_limiter.is_some() {
+            match continues_cycle {
+                None => {
+                    Box::pin(Self::rate_limit_check(
+                        session,
+                        state,
+                        config,
+                        || {
+                            let held = unnamed.or(reparked).or_else(|| {
+                                prior_unnamed.filter(|_| !Self::batch_parses_unnamed(batch))
+                            });
+                            Self::tx_end_batch_exempt_with_registry(
+                                batch,
+                                held.map(|(parse, _)| parse.as_ref()),
+                                registry,
+                            )
+                        },
+                        |scope| Self::batch_cost(scope, &ext, registry),
+                    ))
+                    .await
                 }
-                None
+                Some(cycle) => {
+                    if cycle.runs {
+                        Box::pin(Self::rate_limit_pace(session, state, config, |scope| {
+                            Self::batch_cost(scope, &ext, registry)
+                        }))
+                        .await;
+                    }
+                    None
+                }
             }
+        } else {
+            None
         };
         #[cfg(feature = "rate-limiting")]
         if let Some(mut resp) = limited {
@@ -3170,7 +3194,7 @@ impl ProxyServer {
                                     backend.non_guc_dirty = false;
                                     backend.session_locks = false;
                                     backend.prepared.clear();
-                                    backend.prepared_sigs.clear();
+                                    backend.prepared_sigs_clear();
                                     backend.stale.clear();
                                     backend.unnamed_sig = None;
                                     backend.unnamed_untracked = false;
@@ -3234,7 +3258,7 @@ impl ProxyServer {
                     #[cfg(feature = "pool-modes")]
                     if need_owner_reset {
                         let reg_sig = Self::parse_frame_signature_slice(parse_bytes);
-                        let srv_sig = backend.prepared_sigs.get(name).map(Bytes::as_ref);
+                        let srv_sig = backend.prepared_sigs_get(name).map(Bytes::as_ref);
                         let sig_matches = matches!(
                             (srv_sig, reg_sig),
                             (Some(a), Some(b)) if !a.is_empty() && a == b
@@ -3266,7 +3290,7 @@ impl ProxyServer {
             if need_owner_reset && owner_reset_wire.is_empty() {
                 for name in defines {
                     let exists_on_backend =
-                        backend.prepared.contains(name) || backend.prepared_sigs.contains_key(name);
+                        backend.prepared.contains(name) || backend.prepared_sigs_contains(name);
                     if exists_on_backend
                         && !steps
                             .iter()
@@ -3402,7 +3426,7 @@ impl ProxyServer {
                             backend.stale.remove(name);
                             backend.prepared.remove(name);
                             #[cfg(feature = "pool-modes")]
-                            backend.prepared_sigs.remove(name);
+                            backend.prepared_sigs_remove(name);
                         }
                         Ahead::Prepare(name) => {
                             backend.prepared.insert(name.clone());
@@ -3411,7 +3435,7 @@ impl ProxyServer {
                                 if let Some(sig) =
                                     registry.get(name).and_then(Self::parse_frame_signature)
                                 {
-                                    backend.prepared_sigs.insert(name.clone(), sig);
+                                    backend.prepared_sigs_insert(name.clone(), sig);
                                 }
                             }
                         }
@@ -3785,7 +3809,7 @@ impl ProxyServer {
             backend.non_guc_dirty = false;
             backend.session_locks = false;
             backend.prepared.clear();
-            backend.prepared_sigs.clear();
+            backend.prepared_sigs_clear();
             backend.stale.clear();
             backend.unnamed_sig = None;
             backend.unnamed_untracked = false;
@@ -3800,7 +3824,7 @@ impl ProxyServer {
                         backend.stale.remove(name);
                         backend.prepared.remove(name);
                         #[cfg(feature = "pool-modes")]
-                        backend.prepared_sigs.remove(name);
+                        backend.prepared_sigs_remove(name);
                     }
                     Ahead::Prepare(name) => {
                         backend.prepared.insert(name.clone());
@@ -3809,7 +3833,7 @@ impl ProxyServer {
                             if let Some(sig) =
                                 registry.get(name).and_then(Self::parse_frame_signature)
                             {
-                                backend.prepared_sigs.insert(name.clone(), sig);
+                                backend.prepared_sigs_insert(name.clone(), sig);
                             }
                         }
                     }
@@ -3880,7 +3904,7 @@ impl ProxyServer {
                         Self::record_batch_defined_sigs(
                             batch,
                             session.cycle_errored.load(Ordering::Relaxed),
-                            &mut backend.prepared_sigs,
+                            backend.prepared_sigs_mut(),
                         );
                     }
                     // ...and the (re)forwarded unnamed statement. After an error
@@ -4322,12 +4346,12 @@ impl ProxyServer {
             match super::sql_prepared::statement_effect(stmt) {
                 Some(super::sql_prepared::PrepareEffect::DeallocateAll) => {
                     bc.prepared.clear();
-                    bc.prepared_sigs.clear();
+                    bc.prepared_sigs_clear();
                     bc.stale.clear();
                 }
                 Some(super::sql_prepared::PrepareEffect::Deallocate(name)) => {
                     bc.prepared.remove(&name);
-                    bc.prepared_sigs.remove(&name);
+                    bc.prepared_sigs_remove(&name);
                     bc.stale.remove(&name);
                 }
                 _ => {}
@@ -6262,7 +6286,7 @@ impl ProxyServer {
                 for name in left_closed {
                     bc.prepared.remove(name);
                     #[cfg(feature = "pool-modes")]
-                    bc.prepared_sigs.remove(name);
+                    bc.prepared_sigs_remove(name);
                 }
                 #[cfg(feature = "pool-modes")]
                 {
@@ -6272,7 +6296,7 @@ impl ProxyServer {
             } else {
                 for name in closes {
                     #[cfg(feature = "pool-modes")]
-                    let had_sig = bc.prepared_sigs.remove(name).is_some();
+                    let had_sig = bc.prepared_sigs_remove(name).is_some();
                     #[cfg(not(feature = "pool-modes"))]
                     let had_sig = false;
                     if bc.prepared.remove(name) || had_sig {
