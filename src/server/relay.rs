@@ -1277,6 +1277,40 @@ impl ProxyServer {
             })
             .await?;
         }
+        if config.commit_outcome.enabled
+            && config.commit_outcome.auto_create_table
+            && !offloaded
+            && continues_cycle.is_none()
+            && session.last_rfq_status.load(Ordering::Relaxed) == b'I'
+        {
+            Box::pin(async {
+                let db = {
+                    let vars = session.variables.read().await;
+                    vars.get("database").cloned().unwrap_or_default()
+                };
+                let ready_key = format!("{target}\0{db}");
+                if !state.commit_outcome_ready.contains(&ready_key) {
+                    if let Some(bc) = conns.get_mut(&target).filter(|b| !b.hot_standby) {
+                        if let Err(e) =
+                            Self::ensure_commit_outcome_table(bc, state, config, &target, &db)
+                                .await
+                        {
+                            Self::record_backend_failure_class(
+                                state,
+                                &target,
+                                Self::classify_proxy_error(&e),
+                                &e.to_string(),
+                            );
+                            BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                            conns.remove(&target);
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok::<(), ProxyError>(())
+            })
+            .await?;
+        }
         // An offloaded read runs with the session's settings mirrored onto
         // the standby connection; if that cannot be done, the home serves it.
         // A connection that once took mirrored settings and now serves as home
@@ -3021,6 +3055,43 @@ impl ProxyServer {
                     );
                     BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                     return Err(e);
+                }
+                Ok::<(), ProxyError>(())
+            })
+            .await?;
+        }
+        if config.commit_outcome.enabled
+            && config.commit_outcome.auto_create_table
+            && !offloaded
+            && continues_cycle.is_none()
+            && session.last_rfq_status.load(Ordering::Relaxed) == b'I'
+            && (unnamed.is_some()
+                || reparked.is_some()
+                || !super::sql_prepared::uses_prior_unnamed(batch))
+        {
+            Box::pin(async {
+                let db = {
+                    let vars = session.variables.read().await;
+                    vars.get("database").cloned().unwrap_or_default()
+                };
+                let ready_key = format!("{target}\0{db}");
+                if !state.commit_outcome_ready.contains(&ready_key) {
+                    if let Some(bc) = conns.get_mut(&target).filter(|b| !b.hot_standby) {
+                        if let Err(e) =
+                            Self::ensure_commit_outcome_table(bc, state, config, &target, &db)
+                                .await
+                        {
+                            Self::record_backend_failure_class(
+                                state,
+                                &target,
+                                Self::classify_proxy_error(&e),
+                                &e.to_string(),
+                            );
+                            BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                            conns.remove(&target);
+                            return Err(e);
+                        }
+                    }
                 }
                 Ok::<(), ProxyError>(())
             })

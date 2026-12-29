@@ -553,6 +553,11 @@ pub struct ProxyConfig {
     /// schema-only temp-table and read-only cursor restoration (`PX-S01`).
     #[serde(default)]
     pub tr: TrConfig,
+    /// Opt-in commit-outcome token (`[commit_outcome]`, Row 37) eliminating
+    /// ambiguous SQLSTATE `08007` when a backend fails while a plain `COMMIT`
+    /// is in flight under `tr_mode = "transaction"`. Default disabled.
+    #[serde(default)]
+    pub commit_outcome: CommitOutcomeConfig,
     /// Multi-proxy fleet coordination (`[fleet]`, `PX-H01`): peer HMAC auth,
     /// promotion votes, and invalidation fan-out. Default disabled.
     #[serde(default)]
@@ -1295,6 +1300,40 @@ impl Default for TrConfig {
             restore_temp_tables: false,
             restore_cursors: false,
             max_cursors_per_session: default_tr_max_cursors_per_session(),
+        }
+    }
+}
+
+/// `[commit_outcome]` — opt-in commit-outcome token eliminating SQLSTATE `08007`
+/// on plain `COMMIT` in flight under `tr_mode = "transaction"` (Row 37).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommitOutcomeConfig {
+    /// Enable pre-`COMMIT` token stamping and post-failover outcome probing.
+    /// Default `false` (zero overhead when disabled).
+    pub enabled: bool,
+    /// Target table (`name` or `schema.name`, ASCII identifiers `[A-Za-z_][A-Za-z0-9_]*`).
+    /// Schema: `(token TEXT PRIMARY KEY, created_at BIGINT NOT NULL)`.
+    pub table: String,
+    /// Automatically issue `CREATE TABLE IF NOT EXISTS <table> (...)` once per
+    /// `(node, db)` while idle on a primary. Set `false` when pre-created by a
+    /// DBA with least-privilege `INSERT`/`SELECT`/`DELETE` grants.
+    pub auto_create_table: bool,
+    /// Retention period (seconds) before tokens are eligible for pruning.
+    /// Must be `>= 60` when `enabled = true`.
+    pub retention_secs: u64,
+    /// Background pruning interval in seconds (`0` disables pruning).
+    pub prune_interval_secs: u64,
+}
+
+impl Default for CommitOutcomeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            table: "public.helios_commit_outcomes".to_string(),
+            auto_create_table: true,
+            retention_secs: 3600,
+            prune_interval_secs: 300,
         }
     }
 }
@@ -8145,6 +8184,7 @@ impl Default for ProxyConfig {
             switchover: SwitchoverToml::default(),
             batch: BatchToml::default(),
             tr: TrConfig::default(),
+            commit_outcome: CommitOutcomeConfig::default(),
             fleet: FleetConfig::default(),
             sharding: ShardingConfig::default(),
             oads: OadsConfig::default(),
@@ -9839,6 +9879,18 @@ impl ProxyConfig {
         if self.tr.restore_cursors && self.tr.max_cursors_per_session == 0 {
             return Err(ProxyError::Config(
                 "tr.max_cursors_per_session must be >= 1 when tr.restore_cursors = true"
+                    .to_string(),
+            ));
+        }
+        if !crate::server::commit_outcome::is_valid_table_ident(&self.commit_outcome.table) {
+            return Err(ProxyError::Config(format!(
+                "commit_outcome.table {:?} must be a valid unquoted SQL identifier (name or schema.name, ASCII [A-Za-z_][A-Za-z0-9_]*, max 63 bytes per segment)",
+                self.commit_outcome.table
+            )));
+        }
+        if self.commit_outcome.enabled && self.commit_outcome.retention_secs < 60 {
+            return Err(ProxyError::Config(
+                "commit_outcome.retention_secs must be >= 60 when commit_outcome.enabled = true"
                     .to_string(),
             ));
         }

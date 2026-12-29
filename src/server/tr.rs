@@ -512,6 +512,9 @@ pub(super) struct TrSession {
     pub(super) held_cursors: Vec<(crate::cursor_restore::CursorState, bool)>,
     pub(super) cursor_seen_restorable: bool,
     pub(super) cursor_unrestorable: bool,
+    /// Row 37 (`[commit_outcome]`): 128-bit token inserted in the active
+    /// transaction immediately before forwarding a plain `COMMIT`.
+    pub(super) inflight_commit_token: Option<std::num::NonZeroU128>,
 }
 
 #[derive(Clone)]
@@ -571,6 +574,7 @@ impl TrSession {
             held_cursors: Vec::new(),
             cursor_seen_restorable: false,
             cursor_unrestorable: false,
+            inflight_commit_token: None,
         }
     }
 }
@@ -4516,6 +4520,9 @@ impl ProxyServer {
         } = rec;
         // Set only by a re-execution that reached the replacement.
         tr.fault_resent = false;
+        // Consume any pre-COMMIT commit-outcome token immediately so it can
+        // never leak into a later statement or fault.
+        let commit_token = tr.inflight_commit_token.take();
         // TR-06: ONE deadline for the whole recovery — primary wait, connect and
         // auth, session restore, replay — instead of per-phase timeouts that
         // could add up well beyond `write_timeout_secs`.
@@ -4681,6 +4688,42 @@ impl ProxyServer {
         // A replay recreates what the open transaction made on the
         // replacement; any other re-home does not.
         let replays_transaction = action == TrAction::ReplayThenReexecute;
+        if let Some(token) = commit_token {
+            if config.commit_outcome.enabled
+                && fault.phase == FaultPhase::OutcomeUnknown
+                && fault.class == crate::FailureClass::NodeFault
+                && in_tx
+                && kind == StmtKind::Commit
+                && !copying
+                && !copy_open
+                && !prior_flush
+                && !fault.progress.terminal
+                && !fault.progress.raw
+                && fault.progress.bytes == 0
+            {
+                return Box::pin(Self::tr_resolve_commit_outcome(
+                    TrRecovery {
+                        client,
+                        conns,
+                        current_node,
+                        tr,
+                        cycle_node,
+                        registry,
+                        session,
+                        state,
+                        config,
+                    },
+                    fault,
+                    inflight,
+                    token,
+                    tx_replayable,
+                    wait_ready,
+                    deadline,
+                    fault_seen,
+                ))
+                .await;
+            }
+        }
         match action {
             TrAction::CloseIncompleteResponse => {
                 state.latency.failover_duration.record(fault_seen.elapsed());

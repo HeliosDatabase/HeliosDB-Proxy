@@ -432,6 +432,43 @@ unique columns). If rows before that position were inserted or deleted in the me
 client misses rows or gets rows twice, without an error. A job that deletes the rows it has
 just fetched must not use it.
 
+### Commit-outcome token (`[commit_outcome]`)
+
+When a backend fails between receiving a plain `COMMIT` and returning its acknowledgement,
+transaction replay normally returns SQLSTATE `08007` (`transaction_resolution_unknown`).
+With `[commit_outcome] enabled = true` (default `false`), `tr_mode = "transaction"`, and
+non-sharded traffic, the proxy inserts a 128-bit random token row into `table` inside the
+same transaction right before forwarding a plain single-statement `COMMIT` (or `END`) for a
+write-bearing transaction. If the socket drops while `COMMIT` is in flight, recovery probes
+`SELECT 1 FROM <table> WHERE token = '<hex>'` on the replacement primary:
+
+- **Token present** — the transaction definitely committed; the proxy synthesizes `CommandComplete("COMMIT")` + `ReadyForQuery('I')` (and replays any pending committed GUCs onto the replacement connection).
+- **Token absent** — the transaction definitely rolled back; the proxy replays the transaction (if replayable) with a fresh token and `COMMIT`, or returns SQLSTATE `40001` with `ReadyForQuery('I')` so the client can safely retry.
+- **Probe error** — fails closed to SQLSTATE `08007`.
+
+Read-only transactions (`BEGIN READ ONLY` / `SELECT`-only) skip the token insert.
+
+```toml
+[commit_outcome]
+enabled = false
+table = "public.helios_commit_outcomes"
+auto_create_table = true
+retention_secs = 3600
+prune_interval_secs = 300
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `false` | Enable pre-`COMMIT` token stamping and post-failover outcome resolution. |
+| `table` | string | `"public.helios_commit_outcomes"` | Unquoted SQL identifier (`name` or `schema.name`, ASCII `[A-Za-z_][A-Za-z0-9_]*`, max 63 bytes per segment). Schema: `(token TEXT PRIMARY KEY, created_at BIGINT NOT NULL)`. |
+| `auto_create_table` | bool | `true` | Issue `CREATE TABLE IF NOT EXISTS` once per `(node, db)` while idle on a primary. Set `false` when pre-created by a DBA. |
+| `retention_secs` | u64 | `3600` | Seconds to retain token rows before pruning (must be `>= 60` when `enabled = true`). |
+| `prune_interval_secs` | u64 | `300` | Interval in seconds between background prune passes using `[health]` credentials (`0` disables pruning). |
+
+When `auto_create_table = false`, grant the application role `INSERT` and `SELECT` on `table`, and grant the `[health]` pruning role `DELETE` on `table` (if `prune_interval_secs > 0`).
+
+Metrics exposed on `/metrics/prometheus` and `/api/stats`: `tr_commit_outcome_stamped_total`, `tr_commit_outcome_resolved_committed_total`, `tr_commit_outcome_resolved_aborted_total`, and `tr_commit_outcome_replayed_total`.
+
 ---
 
 ## Admin API Security

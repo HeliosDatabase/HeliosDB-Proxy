@@ -223,6 +223,14 @@ pub(super) struct TrMetrics {
     /// Sessions whose settings changed in a way the proxy could not follow
     /// (an extended-protocol SET it could not read).
     pub(super) session_set_untracked: AtomicU64,
+    /// Commit-outcome tokens inserted before plain `COMMIT`s (Row 37).
+    pub(super) commit_outcome_stamped: AtomicU64,
+    /// In-flight `COMMIT` faults resolved as committed via token probe.
+    pub(super) commit_outcome_resolved_committed: AtomicU64,
+    /// In-flight `COMMIT` faults resolved as rolled back via token probe.
+    pub(super) commit_outcome_resolved_aborted: AtomicU64,
+    /// Confirmed-rolled-back `COMMIT`s replayed and re-committed.
+    pub(super) commit_outcome_replayed: AtomicU64,
 }
 
 impl TrMetrics {
@@ -236,6 +244,14 @@ impl TrMetrics {
             replay_cap_exceeded: self.replay_cap_exceeded.load(Ordering::Relaxed),
             session_set_cap_exceeded: self.session_set_cap_exceeded.load(Ordering::Relaxed),
             session_set_untracked: self.session_set_untracked.load(Ordering::Relaxed),
+            commit_outcome_stamped: self.commit_outcome_stamped.load(Ordering::Relaxed),
+            commit_outcome_resolved_committed: self
+                .commit_outcome_resolved_committed
+                .load(Ordering::Relaxed),
+            commit_outcome_resolved_aborted: self
+                .commit_outcome_resolved_aborted
+                .load(Ordering::Relaxed),
+            commit_outcome_replayed: self.commit_outcome_replayed.load(Ordering::Relaxed),
         }
     }
 }
@@ -326,6 +342,14 @@ pub struct TrMetricsSnapshot {
     pub session_set_cap_exceeded: u64,
     /// Sessions whose settings changed in a way the proxy could not follow.
     pub session_set_untracked: u64,
+    /// Commit-outcome tokens inserted before plain `COMMIT`s (Row 37).
+    pub commit_outcome_stamped: u64,
+    /// In-flight `COMMIT` faults resolved as committed via token probe.
+    pub commit_outcome_resolved_committed: u64,
+    /// In-flight `COMMIT` faults resolved as rolled back via token probe.
+    pub commit_outcome_resolved_aborted: u64,
+    /// Confirmed-rolled-back `COMMIT`s replayed and re-committed.
+    pub commit_outcome_replayed: u64,
 }
 
 /// Pool mode statistics snapshot (when pool-modes feature is enabled).

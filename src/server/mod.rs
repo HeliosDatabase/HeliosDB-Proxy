@@ -55,6 +55,7 @@ pub use metrics::{
 };
 
 mod tr;
+pub(crate) mod commit_outcome;
 pub(crate) use tr::TrRefusalCounters;
 #[cfg(test)]
 use tr::{AckedStmt, CycleScan, ReplayFailure, TrAction};
@@ -578,6 +579,9 @@ pub(crate) struct ServerState {
     offload_refusals: OffloadRefusals,
     /// Detailed atomic counters for Transaction Replay refusals by reason.
     tr_refusal_counters: Arc<tr::TrRefusalCounters>,
+    /// `(node\0db)` keys whose `[commit_outcome]` table has already been
+    /// initialized on a primary connection (Row 37).
+    commit_outcome_ready: dashmap::DashSet<String>,
     /// Authoritative primary tracker (H-01). Standalone (manual) by default;
     /// when `[topology] provider != "static"` it is backed by a topology
     /// provider and its answer is authoritative for the write path.
@@ -1805,6 +1809,7 @@ impl ProxyServer {
             cutover: Arc::new(ArcSwap::from_pointee(None)),
             offload_refusals: OffloadRefusals::default(),
             tr_refusal_counters: Arc::new(tr::TrRefusalCounters::default()),
+            commit_outcome_ready: dashmap::DashSet::new(),
             primary_tracker,
             authoritative_topology,
             routing: Arc::new(crate::routing_snapshot::RoutingView::new(
@@ -3301,6 +3306,7 @@ impl ProxyServer {
         let admin_task = self.spawn_admin_server(gateway_drain.clone());
 
         self.spawn_two_phase_recovery();
+        let commit_outcome_pruner_task = self.spawn_commit_outcome_pruner();
 
         // H-06: per-gateway idle pools for the non-PG-wire gateways, so the
         // HTTP, MCP and GraphQL gateways reuse authenticated backend
@@ -3689,6 +3695,9 @@ impl ProxyServer {
             tracker_task.abort();
         }
         admin_task.abort();
+        if let Some(t) = commit_outcome_pruner_task {
+            t.abort();
+        }
         // Drain what the connection tasks already queued before killing the
         // consumer, so a graceful handoff does not silently lose the last few
         // hundred samples. Bounded by the same `shutdown_drain_timeout_secs`

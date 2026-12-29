@@ -901,6 +901,7 @@ async fn test_apply_authenticate_hook_with_manager_no_plugins_defers() {
         tls_acceptor: arc_swap::ArcSwapOption::from(None),
         backend_tls_config: arc_swap::ArcSwap::from(crate::backend::tls::default_client_config()),
         auth_file: None,
+        commit_outcome_ready: dashmap::DashSet::new(),
         #[cfg(feature = "auth-proxy")]
         auth_gateway: None,
         mirror: None,

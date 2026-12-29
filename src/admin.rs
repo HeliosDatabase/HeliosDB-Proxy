@@ -6233,6 +6233,26 @@ impl AdminServer {
                 "Sessions whose settings changed in a way the proxy could not follow (reads kept home, failover refused)",
                 tr.session_set_untracked,
             ),
+            (
+                "tr_commit_outcome_stamped_total",
+                "Commit-outcome tokens inserted before plain COMMITs (commit_outcome.enabled)",
+                tr.commit_outcome_stamped,
+            ),
+            (
+                "tr_commit_outcome_resolved_committed_total",
+                "In-flight COMMIT faults resolved as committed via commit-outcome token probe",
+                tr.commit_outcome_resolved_committed,
+            ),
+            (
+                "tr_commit_outcome_resolved_aborted_total",
+                "In-flight COMMIT faults resolved as rolled back via commit-outcome token probe",
+                tr.commit_outcome_resolved_aborted,
+            ),
+            (
+                "tr_commit_outcome_replayed_total",
+                "Confirmed-rolled-back COMMITs replayed and re-committed via commit-outcome token",
+                tr.commit_outcome_replayed,
+            ),
         ] {
             output.push_str(&format!("# HELP heliosdb_proxy_{name} {help}\n"));
             output.push_str(&format!("# TYPE heliosdb_proxy_{name} counter\n"));
@@ -6874,6 +6894,14 @@ struct MetricsResponse {
     tr_session_set_cap_exceeded_total: u64,
     /// Sessions whose settings changed in a way the proxy could not follow.
     tr_session_set_untracked_total: u64,
+    /// Commit-outcome tokens inserted before plain `COMMIT`s.
+    tr_commit_outcome_stamped_total: u64,
+    /// In-flight `COMMIT` faults resolved as committed via token probe.
+    tr_commit_outcome_resolved_committed_total: u64,
+    /// In-flight `COMMIT` faults resolved as rolled back via token probe.
+    tr_commit_outcome_resolved_aborted_total: u64,
+    /// Confirmed-rolled-back `COMMIT`s replayed and re-committed.
+    tr_commit_outcome_replayed_total: u64,
     /// TR-07 recovery journal: transactions recorded as committed.
     /// Client startups that waited for an eligible healthy node.
     startup_waits_total: u64,
@@ -6911,6 +6939,10 @@ impl From<ServerMetricsSnapshot> for MetricsResponse {
             tr_replay_cap_exceeded_total: m.tr.replay_cap_exceeded,
             tr_session_set_cap_exceeded_total: m.tr.session_set_cap_exceeded,
             tr_session_set_untracked_total: m.tr.session_set_untracked,
+            tr_commit_outcome_stamped_total: m.tr.commit_outcome_stamped,
+            tr_commit_outcome_resolved_committed_total: m.tr.commit_outcome_resolved_committed,
+            tr_commit_outcome_resolved_aborted_total: m.tr.commit_outcome_resolved_aborted,
+            tr_commit_outcome_replayed_total: m.tr.commit_outcome_replayed,
             startup_waits_total: m.startup_waits,
             startup_wait_timeouts_total: m.startup_wait_timeouts,
             journal_committed_total: m.journal_committed,
@@ -8054,6 +8086,10 @@ mod tests {
                 replay_cap_exceeded: 3,
                 session_set_cap_exceeded: 8,
                 session_set_untracked: 7,
+                commit_outcome_stamped: 0,
+                commit_outcome_resolved_committed: 0,
+                commit_outcome_resolved_aborted: 0,
+                commit_outcome_replayed: 0,
             },
         };
 

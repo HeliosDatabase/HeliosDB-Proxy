@@ -1335,6 +1335,18 @@
         "session_set_untracked_total": {
           "$ref": "#/$defs/count"
         },
+        "commit_outcome_stamped_total": {
+          "$ref": "#/$defs/count"
+        },
+        "commit_outcome_resolved_committed_total": {
+          "$ref": "#/$defs/count"
+        },
+        "commit_outcome_resolved_aborted_total": {
+          "$ref": "#/$defs/count"
+        },
+        "commit_outcome_replayed_total": {
+          "$ref": "#/$defs/count"
+        },
         "refusals_total": {
           "anyOf": [
             {

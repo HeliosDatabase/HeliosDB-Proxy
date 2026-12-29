@@ -997,6 +997,10 @@ struct TransactionReplay {
     replay_cap_exceeded_total: u64,
     session_set_cap_exceeded_total: u64,
     session_set_untracked_total: u64,
+    commit_outcome_stamped_total: u64,
+    commit_outcome_resolved_committed_total: u64,
+    commit_outcome_resolved_aborted_total: u64,
+    commit_outcome_replayed_total: u64,
     /// By reason; `None` when the latency histograms are not attached.
     refusals_total: Option<BTreeMap<&'static str, u64>>,
     /// Detailed TR refusal reasons (Row 34); `None` when not attached.
@@ -1043,6 +1047,10 @@ async fn transaction_replay(
         replay_cap_exceeded_total: tr.replay_cap_exceeded,
         session_set_cap_exceeded_total: tr.session_set_cap_exceeded,
         session_set_untracked_total: tr.session_set_untracked,
+        commit_outcome_stamped_total: tr.commit_outcome_stamped,
+        commit_outcome_resolved_committed_total: tr.commit_outcome_resolved_committed,
+        commit_outcome_resolved_aborted_total: tr.commit_outcome_resolved_aborted,
+        commit_outcome_replayed_total: tr.commit_outcome_replayed,
         refusals_total,
         refusal_details,
         journal: Journal {

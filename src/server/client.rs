@@ -4361,45 +4361,144 @@ impl ProxyServer {
                                         std::sync::atomic::Ordering::Relaxed,
                                     );
                                 }
-                                let fwd = ForwardCtx {
-                                    client: stream,
-                                    conns,
-                                    current_node: current_node.as_deref(),
-                                    reads: &ReadRouting {
-                                        offload_on,
-                                        may_offload: offload_on
-                                            && !tr.guc_cap_hit
-                                            && !Self::standby_blocked_by_serializable(session, tr)
-                                            && !session
-                                                .reads_pinned
-                                                .load(std::sync::atomic::Ordering::Relaxed),
-                                        batch_reads: false,
-                                        batch_whole: true,
-                                        gucs: &tr.gucs,
-                                        guc_epoch: tr.guc_epoch,
-                                        read_your_writes: ryw,
-                                    },
-                                    session,
-                                    state,
-                                    config,
-                                    fault: &mut fault,
-                                    continues_cycle: cycle_node
-                                        .as_deref()
-                                        .filter(|_| cycle_open)
-                                        .or_else(|| current_node.as_deref().filter(|_| copy_in))
-                                        .map(|node| OpenCycle { node, runs: true }),
-                                };
-                                if fcall.is_some() {
-                                    Box::pin(Self::forward_function_call(fwd, active_msg)).await
-                                } else {
-                                    Self::forward_simple_query_prevalidated_sql(
-                                        fwd,
-                                        active_msg,
-                                        query_end,
-                                        query_sql,
-                                        pre_admitted.as_ref(),
+                                let stamp_err = if config.commit_outcome.enabled
+                                    && config.effective_tr_mode() == TrMode::Transaction
+                                    && state.sharding.is_none()
+                                    && status_before_request == b'T'
+                                    && fcall.is_none()
+                                    && !tr.tx_aborted
+                                    && !tr.ext_dispatched
+                                    && tr.ext_copy_end.is_none()
+                                    && query_sql.is_some_and(
+                                        super::commit_outcome::is_plain_commit_sql,
                                     )
+                                {
+                                    Box::pin(async {
+                                        if !session.tx_state.read().await.has_writes {
+                                            return None;
+                                        }
+                                        let Some(node) = current_node.as_deref() else {
+                                            return None;
+                                        };
+                                        let Some(bc) =
+                                            conns.get_mut(node).filter(|b| !b.hot_standby)
+                                        else {
+                                            return None;
+                                        };
+                                        let token = super::commit_outcome::next_commit_token();
+                                        let outcome =
+                                            super::commit_outcome::stamp_commit_outcome(
+                                                &mut bc.stream,
+                                                &config.commit_outcome.table,
+                                                token,
+                                                state.limits.backend_write_timeout,
+                                                state.limits.backend_read_timeout,
+                                                state.limits.max_backend_frame_bytes,
+                                            )
+                                            .await;
+                                        bc.unnamed_destroyed();
+                                        match outcome {
+                                            super::commit_outcome::StampOutcome::Stamped => {
+                                                tr.inflight_commit_token = Some(token);
+                                                state
+                                                    .metrics
+                                                    .tr
+                                                    .commit_outcome_stamped
+                                                    .fetch_add(
+                                                        1,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                None
+                                            }
+                                            super::commit_outcome::StampOutcome::NodeFault(e) => {
+                                                let node_owned = node.to_string();
+                                                Self::record_backend_failure_class(
+                                                    state,
+                                                    &node_owned,
+                                                    Self::classify_proxy_error(&e),
+                                                    &e.to_string(),
+                                                );
+                                                Self::abandon_conn(
+                                                    conns,
+                                                    &node_owned,
+                                                    session,
+                                                    state,
+                                                )
+                                                .await;
+                                                Some((node_owned, e))
+                                            }
+                                            super::commit_outcome::StampOutcome::SqlError(msg) => {
+                                                tracing::warn!(
+                                                    target: "helios::tr",
+                                                    node,
+                                                    error = %msg,
+                                                    "commit-outcome stamp returned SQL error; proceeding without token"
+                                                );
+                                                None
+                                            }
+                                        }
+                                    })
                                     .await
+                                } else {
+                                    None
+                                };
+                                if let Some((node_owned, e)) = stamp_err {
+                                    fault = Some(BackendFault {
+                                        node: node_owned,
+                                        phase: FaultPhase::NotDelivered,
+                                        progress: ResponseProgress::default(),
+                                        kind: Some(StmtKind::Commit),
+                                        class: crate::FailureClass::NodeFault,
+                                        error: e.to_string(),
+                                    });
+                                    Err(e)
+                                } else {
+                                    let fwd = ForwardCtx {
+                                        client: stream,
+                                        conns,
+                                        current_node: current_node.as_deref(),
+                                        reads: &ReadRouting {
+                                            offload_on,
+                                            may_offload: offload_on
+                                                && !tr.guc_cap_hit
+                                                && !Self::standby_blocked_by_serializable(
+                                                    session, tr,
+                                                )
+                                                && !session
+                                                    .reads_pinned
+                                                    .load(std::sync::atomic::Ordering::Relaxed),
+                                            batch_reads: false,
+                                            batch_whole: true,
+                                            gucs: &tr.gucs,
+                                            guc_epoch: tr.guc_epoch,
+                                            read_your_writes: ryw,
+                                        },
+                                        session,
+                                        state,
+                                        config,
+                                        fault: &mut fault,
+                                        continues_cycle: cycle_node
+                                            .as_deref()
+                                            .filter(|_| cycle_open)
+                                            .or_else(|| current_node.as_deref().filter(|_| copy_in))
+                                            .map(|node| OpenCycle { node, runs: true }),
+                                    };
+                                    if fcall.is_some() {
+                                        Box::pin(Self::forward_function_call(fwd, active_msg)).await
+                                    } else {
+                                        let r = Self::forward_simple_query_prevalidated_sql(
+                                            fwd,
+                                            active_msg,
+                                            query_end,
+                                            query_sql,
+                                            pre_admitted.as_ref(),
+                                        )
+                                        .await;
+                                        if r.is_ok() {
+                                            tr.inflight_commit_token = None;
+                                        }
+                                        r
+                                    }
                                 }
                             }
                         };
@@ -5817,78 +5916,199 @@ impl ProxyServer {
                                             current_node.as_deref(),
                                         ),
                                     };
-                                    Self::forward_extended_batch_with_cycle(
-                                        ForwardCtx {
-                                            client: stream,
-                                            conns,
-                                            current_node: route_from,
-                                            reads: &ReadRouting {
-                                                offload_on,
-                                                may_offload: offload_on
-                                                    && !tr.guc_cap_hit
-                                                    && !Self::standby_blocked_by_serializable(
-                                                        session, tr,
+                                    let mut force_repark_unnamed = false;
+                                    let stamp_err = if config.commit_outcome.enabled
+                                        && config.effective_tr_mode() == TrMode::Transaction
+                                        && state.sharding.is_none()
+                                        && status_before == b'T'
+                                        && wait_ready
+                                        && !batch_flushed
+                                        && !continues_cycle
+                                        && !copy_in
+                                        && !tr.tx_aborted
+                                        && !tr.ext_dispatched
+                                        && tr.ext_copy_end.is_none()
+                                        && super::commit_outcome::is_plain_commit_extended_batch(
+                                            &batch,
+                                            &stmt_registry,
+                                            held_unnamed
+                                                .as_ref()
+                                                .or(plugin_unnamed.as_ref())
+                                                .or(session_unnamed_parse.as_ref()),
+                                        )
+                                    {
+                                        Box::pin(async {
+                                            if !session.tx_state.read().await.has_writes {
+                                                return None;
+                                            }
+                                            let Some(node) = route_from else {
+                                                return None;
+                                            };
+                                            let Some(bc) =
+                                                conns.get_mut(node).filter(|b| !b.hot_standby)
+                                            else {
+                                                return None;
+                                            };
+                                            if super::commit_outcome::extended_batch_binds_prior_unnamed(&batch) {
+                                                force_repark_unnamed = true;
+                                            }
+                                            let token = super::commit_outcome::next_commit_token();
+                                            let outcome =
+                                                super::commit_outcome::stamp_commit_outcome(
+                                                    &mut bc.stream,
+                                                    &config.commit_outcome.table,
+                                                    token,
+                                                    state.limits.backend_write_timeout,
+                                                    state.limits.backend_read_timeout,
+                                                    state.limits.max_backend_frame_bytes,
+                                                )
+                                                .await;
+                                            bc.unnamed_destroyed();
+                                            match outcome {
+                                                super::commit_outcome::StampOutcome::Stamped => {
+                                                    tr.inflight_commit_token = Some(token);
+                                                    state
+                                                        .metrics
+                                                        .tr
+                                                        .commit_outcome_stamped
+                                                        .fetch_add(
+                                                            1,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
+                                                    None
+                                                }
+                                                super::commit_outcome::StampOutcome::NodeFault(
+                                                    e,
+                                                ) => {
+                                                    let node_owned = node.to_string();
+                                                    Self::record_backend_failure_class(
+                                                        state,
+                                                        &node_owned,
+                                                        Self::classify_proxy_error(&e),
+                                                        &e.to_string(),
+                                                    );
+                                                    Self::abandon_conn(
+                                                        conns,
+                                                        &node_owned,
+                                                        session,
+                                                        state,
                                                     )
-                                                    && !session
-                                                        .reads_pinned
-                                                        .load(std::sync::atomic::Ordering::Relaxed),
-                                                batch_reads,
-                                                batch_whole: wait_ready && !batch_flushed,
-                                                gucs: &tr.gucs,
-                                                guc_epoch: tr.guc_epoch,
-                                                read_your_writes: ryw,
+                                                    .await;
+                                                    Some((node_owned, e))
+                                                }
+                                                super::commit_outcome::StampOutcome::SqlError(
+                                                    msg,
+                                                ) => {
+                                                    tracing::warn!(
+                                                        target: "helios::tr",
+                                                        node,
+                                                        error = %msg,
+                                                        "commit-outcome stamp returned SQL error; proceeding without token"
+                                                    );
+                                                    None
+                                                }
+                                            }
+                                        })
+                                        .await
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((node_owned, e)) = stamp_err {
+                                        fault = Some(BackendFault {
+                                            node: node_owned,
+                                            phase: FaultPhase::NotDelivered,
+                                            progress: ResponseProgress::default(),
+                                            kind: Some(StmtKind::Commit),
+                                            class: crate::FailureClass::NodeFault,
+                                            error: e.to_string(),
+                                        });
+                                        Err(e)
+                                    } else {
+                                        let commit_hold = if tr.inflight_commit_token.is_some() {
+                                            hold.max(4096)
+                                        } else {
+                                            hold
+                                        };
+                                        let r = Self::forward_extended_batch_with_cycle(
+                                            ForwardCtx {
+                                                client: stream,
+                                                conns,
+                                                current_node: route_from,
+                                                reads: &ReadRouting {
+                                                    offload_on,
+                                                    may_offload: offload_on
+                                                        && !tr.guc_cap_hit
+                                                        && !Self::standby_blocked_by_serializable(
+                                                            session, tr,
+                                                        )
+                                                        && !session.reads_pinned.load(
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        ),
+                                                    batch_reads,
+                                                    batch_whole: wait_ready && !batch_flushed,
+                                                    gucs: &tr.gucs,
+                                                    guc_epoch: tr.guc_epoch,
+                                                    read_your_writes: ryw,
+                                                },
+                                                session,
+                                                state,
+                                                config,
+                                                fault: &mut fault,
+                                                continues_cycle: cycle_node
+                                                    .as_deref()
+                                                    .filter(|_| continues_cycle)
+                                                    .or_else(|| {
+                                                        current_node.as_deref().filter(|_| copy_in)
+                                                    })
+                                                    .map(|node| OpenCycle { node, runs }),
                                             },
-                                            session,
-                                            state,
-                                            config,
-                                            fault: &mut fault,
-                                            continues_cycle: cycle_node
-                                                .as_deref()
-                                                .filter(|_| continues_cycle)
-                                                .or_else(|| {
-                                                    current_node.as_deref().filter(|_| copy_in)
-                                                })
-                                                .map(|node| OpenCycle { node, runs }),
-                                        },
-                                        ExtBatch {
-                                            batch: &batch,
-                                            route_sql,
-                                            wait_ready,
-                                            defines: &batch_defines,
-                                            unnamed: held_unnamed.as_ref(),
-                                            reparked: (batch_binds_unnamed
-                                                && !batch_parsed_unnamed
-                                                && held_unnamed.is_none())
-                                            .then(|| {
-                                                plugin_unnamed.as_ref().or_else(|| {
-                                                    // A shard that does not hold it
-                                                    // is given the statement first.
-                                                    session_unnamed_parse.as_ref().filter(|_| {
-                                                        move_off_unnamed_home
-                                                            || state.sharding.is_some()
+                                            ExtBatch {
+                                                batch: &batch,
+                                                route_sql,
+                                                wait_ready,
+                                                defines: &batch_defines,
+                                                unnamed: held_unnamed.as_ref(),
+                                                reparked: (batch_binds_unnamed
+                                                    && !batch_parsed_unnamed
+                                                    && held_unnamed.is_none())
+                                                .then(|| {
+                                                    plugin_unnamed.as_ref().or_else(|| {
+                                                        // A shard that does not hold it
+                                                        // is given the statement first.
+                                                        session_unnamed_parse.as_ref().filter(
+                                                            |_| {
+                                                                force_repark_unnamed
+                                                                    || move_off_unnamed_home
+                                                                    || state.sharding.is_some()
+                                                            },
+                                                        )
                                                     })
                                                 })
-                                            })
-                                            .flatten(),
-                                            stmt_facts: Some(&stmt_facts),
-                                            unnamed_facts: (!batch_parsed_unnamed)
-                                                .then_some(unnamed_facts.as_deref())
                                                 .flatten(),
-                                            prior_unnamed: plugin_unnamed
-                                                .as_ref()
-                                                .or(session_unnamed_parse.as_ref()),
-                                        },
-                                        &batch_refs,
-                                        &stmt_registry,
-                                        hold,
-                                        &ext_hooks.route,
-                                        if wait_ready {
-                                            std::mem::take(&mut cycle_route)
-                                        } else {
-                                            cycle_route.clone()
-                                        },
-                                    )
-                                    .await
+                                                stmt_facts: Some(&stmt_facts),
+                                                unnamed_facts: (!batch_parsed_unnamed)
+                                                    .then_some(unnamed_facts.as_deref())
+                                                    .flatten(),
+                                                prior_unnamed: plugin_unnamed
+                                                    .as_ref()
+                                                    .or(session_unnamed_parse.as_ref()),
+                                            },
+                                            &batch_refs,
+                                            &stmt_registry,
+                                            commit_hold,
+                                            &ext_hooks.route,
+                                            if wait_ready {
+                                                std::mem::take(&mut cycle_route)
+                                            } else {
+                                                cycle_route.clone()
+                                            },
+                                        )
+                                        .await;
+                                        if r.is_ok() {
+                                            tr.inflight_commit_token = None;
+                                        }
+                                        r
+                                    }
                                 }
                             };
                             match fr {
@@ -6250,11 +6470,12 @@ impl ProxyServer {
                         }
                         // A COPY that follows is the extended protocol's.
                         ext_copy = true;
+                        let skip_ext_set = std::mem::take(&mut tr.skip_settings);
                         if tr.track_gucs {
                             let (completed, errored) = Self::tally(session);
                             let outcome = ext_set.at_boundary(ExtSetBoundary {
                                 sync: wait_ready,
-                                forwarded,
+                                forwarded: forwarded && !skip_ext_set,
                                 before: status_before,
                                 after: status_after,
                                 failed: session
@@ -6267,13 +6488,15 @@ impl ProxyServer {
                             });
                             let idle_after_sync =
                                 wait_ready && forwarded && !copying && status_after == b'I';
-                            if Self::tr_ext_set_outcome(
-                                tr,
-                                outcome,
-                                idle_after_sync,
-                                session,
-                                state,
-                            ) && offload_on
+                            if !skip_ext_set
+                                && Self::tr_ext_set_outcome(
+                                    tr,
+                                    outcome,
+                                    idle_after_sync,
+                                    session,
+                                    state,
+                                )
+                                && offload_on
                             {
                                 session
                                     .reads_pinned
