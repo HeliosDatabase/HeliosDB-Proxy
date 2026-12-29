@@ -1737,7 +1737,7 @@ for raw_drv in "${DRIVER_LIST[@]}"; do
       ;;
     java)
       if docker run --rm --network host \
-        -v "$WORK_DIR/java-driver:/work:ro" \
+        -v "$WORK_DIR/java-driver:/work" \
         -e "PROXY_PORT=$PROXY_PORT" \
         -e "PG_USER=$PG_USER" \
         -e "PG_PASS=$PG_PASS" \
@@ -1746,7 +1746,7 @@ for raw_drv in "${DRIVER_LIST[@]}"; do
         -e "S1_ID=$S1_ID" -e "S1_ID_2=$S1_ID_2" \
         -e "S0_TEXT=$S0_TEXT" -e "S1_TEXT=$S1_TEXT" \
         "$JAVA_IMAGE" \
-        sh -ec "curl -fsSL https://repo1.maven.org/maven2/org/postgresql/postgresql/${PGJDBC_VERSION}/postgresql-${PGJDBC_VERSION}.jar -o /tmp/pgjdbc.jar && javac -cp /tmp/pgjdbc.jar -d /tmp /work/ShardingDriverTest.java && java -cp /tmp:/tmp/pgjdbc.jar ShardingDriverTest" \
+        sh -ec "curl -fsSL https://repo1.maven.org/maven2/org/postgresql/postgresql/${PGJDBC_VERSION}/postgresql-${PGJDBC_VERSION}.jar -o /work/pgjdbc.jar && javac -cp /work/pgjdbc.jar -d /work /work/ShardingDriverTest.java && java -cp /work:/work/pgjdbc.jar ShardingDriverTest" \
         >"$LOG_FILE" 2>&1; then
         echo "  PASS java"
         record_driver "java" "PASS" "$LOG_FILE"

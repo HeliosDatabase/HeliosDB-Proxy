@@ -1543,9 +1543,11 @@ async fn a_with_query_that_writes_takes_part_in_the_commit() {
     }
 }
 
-/// Without two-phase commit each shard stores its part by itself. When one
-/// fails, the client gets that shard's own SQLSTATE; when its answer is lost,
-/// 08007, because the part may be stored.
+/// Without two-phase commit, split `INSERT` runs behind a `BEGIN ... COMMIT/ROLLBACK`
+/// barrier: a failure or disconnect during `INSERT` rolls back the other shard and
+/// returns `22001` / `08006` with nothing stored, while a lost answer to `COMMIT`
+/// returns `08007` naming the shard that stored its part. `COPY` commits each shard
+/// on `CopyDone`, returning the shard's SQLSTATE or `08007` naming shard `s0`.
 #[tokio::test]
 async fn a_split_write_names_the_error_of_its_shard() {
     let cluster = Cluster::start(2).await;
@@ -1555,15 +1557,44 @@ async fn a_split_write_names_the_error_of_its_shard() {
     let insert = b"INSERT INTO accounts (region, v) VALUES ('r0', 1), ('r1', 2)\0";
     let copy = b"COPY accounts (region, v) FROM STDIN\0";
     let rows = [wire(b'd', b"r0\t1\nr1\t2\n"), wire(b'c', b"")].concat();
-    for (statement, fault, code, stored) in [
-        ("INSERT", Fault::CloseAfter, "08007", vec![0, 1]),
-        ("INSERT", Fault::Refuse("22001"), "22001", vec![0]),
-        ("COPY DONE", Fault::CloseAfter, "08007", vec![0, 1]),
-        ("COPY DONE", Fault::Refuse("23P01"), "23P01", vec![0]),
+    for (is_copy, statement, fault, code, stored, names_s0) in [
+        (false, "INSERT", Fault::CloseAfter, "08006", vec![], false),
+        (
+            false,
+            "INSERT",
+            Fault::Refuse("22001"),
+            "22001",
+            vec![],
+            false,
+        ),
+        (
+            false,
+            "COMMIT",
+            Fault::CloseAfter,
+            "08007",
+            vec![0, 1],
+            true,
+        ),
+        (
+            true,
+            "COPY DONE",
+            Fault::CloseAfter,
+            "08007",
+            vec![0, 1],
+            true,
+        ),
+        (
+            true,
+            "COPY DONE",
+            Fault::Refuse("23P01"),
+            "23P01",
+            vec![0],
+            true,
+        ),
     ] {
         let mut client = RawClient::connect(&server, &config).await;
         cluster.fault(1, statement, fault);
-        let failed = if statement == "INSERT" {
+        let failed = if !is_copy {
             client.ask(&wire(b'Q', insert), b'Z').await
         } else {
             let ready = client.ask(&wire(b'Q', copy), b'G').await;
@@ -1572,7 +1603,11 @@ async fn a_split_write_names_the_error_of_its_shard() {
         };
         assert_eq!(sqlstate_of(&failed).as_deref(), Some(code), "{failed:?}");
         let text = String::from_utf8_lossy(&failed[0]).into_owned();
-        assert!(text.contains("shard s0 has stored its part"), "{text}");
+        assert_eq!(
+            text.contains("shard s0 has stored its part"),
+            names_s0,
+            "{text}"
+        );
         assert_eq!(cluster.stored(), stored);
         cluster.stored.lock().unwrap().clear();
     }

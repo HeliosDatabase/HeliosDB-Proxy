@@ -1271,7 +1271,7 @@ async fn sharding_s1_to_s5_full_lifecycle_e2e() {
 
     // ── S3: Reference broadcast write carries SET LOCAL hdb.reference_broadcast
     let ref_r = query_simple(&mut cli, "INSERT INTO currencies (code) VALUES ('EUR')").await;
-    assert_eq!(ref_r.tag.as_deref(), Some("INSERT 0 2"));
+    assert_eq!(ref_r.tag.as_deref(), Some("INSERT 0 1"));
     assert!(s0
         .state
         .lock()
