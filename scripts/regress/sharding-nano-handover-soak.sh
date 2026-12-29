@@ -141,14 +141,14 @@ docker run -d --network host --name "$C_S0" \
   --entrypoint /usr/local/bin/heliosdb-nano \
   "$NANO_IMAGE" \
   start --memory --listen 127.0.0.1 --port "$S0_PG_PORT" --http-port 0 \
-  --auth scram-sha-256 --physical-replication=false --archive=false >"$OUT_DIR/nano-s0.cid"
+  --auth trust --physical-replication=false --archive=false >"$OUT_DIR/nano-s0.cid"
 
 docker run -d --network host --name "$C_S1" \
   -e "HELIOSDB_PASSWORD=$NANO_PASSWORD" \
   --entrypoint /usr/local/bin/heliosdb-nano \
   "$NANO_IMAGE" \
   start --memory --listen 127.0.0.1 --port "$S1_PG_PORT" --http-port 0 \
-  --auth scram-sha-256 --physical-replication=false --archive=false >"$OUT_DIR/nano-s1.cid"
+  --auth trust --physical-replication=false --archive=false >"$OUT_DIR/nano-s1.cid"
 
 CONFIG_PATH="$WORK_DIR/proxy-nano-soak.toml"
 STATE_PATH="$WORK_DIR/handover_state.json"
