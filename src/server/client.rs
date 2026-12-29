@@ -57,6 +57,19 @@ pub(super) struct SessionHeld<'a> {
     pub(super) hold: Option<QueryHold<'a>>,
 }
 
+/// Cold undo buffers for `Parse` frames received during `tr.tx_aborted`
+/// emulation, heap-allocated only when a failover leaves the transaction
+/// aborted so steady-state sessions keep only an 8-byte `Option<Box<_>>`.
+#[derive(Default)]
+struct AbortedTxUndo {
+    registry: Vec<(String, Option<bytes::Bytes>)>,
+    #[cfg(feature = "edge-proxy")]
+    edge: Vec<(String, Option<Option<Vec<String>>>)>,
+    facts: Vec<(String, Option<Arc<PreparedStmtFacts>>)>,
+    unnamed_facts: Option<Option<Arc<PreparedStmtFacts>>>,
+    unnamed_parse: Option<Option<(bytes::Bytes, bytes::Bytes)>>,
+}
+
 /// What the session's open extended cycle does to its session-level advisory
 /// locks with a statement that releases them all (`pg_advisory_unlock_all()`,
 /// `DISCARD ALL`). Such a statement runs at an Execute of the portal bound to
@@ -1910,7 +1923,7 @@ impl ProxyServer {
                     Some(msg) => Ok(Some(msg)),
                     None => match tokio::time::timeout_at(
                         handshake_deadline,
-                        Self::read_startup_packet(&mut client_stream, &mut buffer),
+                        Box::pin(Self::read_startup_packet(&mut client_stream, &mut buffer)),
                     )
                     .await
                     {
@@ -1943,11 +1956,11 @@ impl ProxyServer {
                             .policy
                             .sessions_drained
                             .fetch_add(1, Ordering::Relaxed);
-                        Self::refuse_with(
+                        Box::pin(Self::refuse_with(
                             &mut client_stream,
                             &Self::shutdown_error_bytes(),
                             state.limits.client_write_timeout,
-                        )
+                        ))
                         .await;
                         Ok(())
                     }
@@ -1963,10 +1976,10 @@ impl ProxyServer {
                                     client = %addr,
                                     "client connection cap reached; refusing connection"
                                 );
-                                Self::refuse_over_capacity(
+                                Box::pin(Self::refuse_over_capacity(
                                     &mut client_stream,
                                     state.limits.client_write_timeout,
-                                )
+                                ))
                                 .await;
                                 Ok(())
                             }
@@ -1981,11 +1994,11 @@ impl ProxyServer {
                                     limit = refusal.limit,
                                     "tenant client cap reached; refusing connection"
                                 );
-                                Self::refuse_with(
+                                Box::pin(Self::refuse_with(
                                     &mut client_stream,
                                     &Self::create_fatal_response("53300", &refusal.to_string()),
                                     state.limits.client_write_timeout,
-                                )
+                                ))
                                 .await;
                                 Ok(())
                             }
@@ -2009,11 +2022,11 @@ impl ProxyServer {
                                                     reason = %refusal,
                                                     "tenant pool_max_connections reached; refusing connection"
                                                 );
-                                                Self::refuse_with(
+                                                Box::pin(Self::refuse_with(
                                                     &mut client_stream,
                                                     &Self::create_fatal_response("53300", &refusal),
                                                     state.limits.client_write_timeout,
-                                                )
+                                                ))
                                                 .await;
                                                 Ok(())
                                             }
@@ -2028,10 +2041,10 @@ impl ProxyServer {
                                             client = %addr,
                                             "client connection cap reached; refusing connection"
                                         );
-                                        Self::refuse_over_capacity(
+                                        Box::pin(Self::refuse_over_capacity(
                                             &mut client_stream,
                                             state.limits.client_write_timeout,
-                                        )
+                                        ))
                                         .await;
                                         Ok(())
                                     }
@@ -2731,14 +2744,14 @@ impl ProxyServer {
                             Box::pin(Self::apply_search_path(&mut bc, &set, state)).await
                         {
                             tracing::warn!(tenant = plan.id(), error = %e, "could not set the tenant's search_path; closing the session");
-                            Self::refuse_with(
+                            Box::pin(Self::refuse_with(
                                 stream,
                                 &Self::create_fatal_response(
                                     "08006",
                                     &format!("the tenant's search_path could not be set: {e}"),
                                 ),
                                 state.limits.client_write_timeout,
-                            )
+                            ))
                             .await;
                             return Ok(());
                         }
@@ -2819,12 +2832,9 @@ impl ProxyServer {
         // Flush-terminated parts until the Sync (F2).
         let mut batch_left_closed: Vec<String> = Vec::new();
         // Registry writes (name, previous value) of Parses that arrived while
-        // the aborted-transaction emulation was active: if their batch is then
-        // answered 25P02 without being forwarded, the backend kept the old
-        // definitions and these writes are undone (TR-08 review F1).
-        let mut aborted_undo: Vec<(String, Option<bytes::Bytes>)> = Vec::new();
-        #[cfg(feature = "edge-proxy")]
-        let mut aborted_edge_undo: Vec<(String, Option<Option<Vec<String>>>)> = Vec::new();
+        // the aborted-transaction emulation was active: allocated only if
+        // failover leaves `tr.tx_aborted` set (TR-08 review F1).
+        let mut aborted_undo: Option<Box<AbortedTxUndo>> = None;
         // Edge invalidation metadata for extended-protocol statements,
         // memoized at Parse time (name -> Some(tables) when the statement is
         // DML, None when read-only) so steady-state Bind/Execute cycles of a
@@ -2926,8 +2936,6 @@ impl ProxyServer {
         // write routing, standby-read safety).
         let mut stmt_facts: HashMap<String, Arc<PreparedStmtFacts>> = HashMap::new();
         let mut unnamed_facts: Option<Arc<PreparedStmtFacts>> = None;
-        let mut aborted_facts_undo: Vec<(String, Option<Arc<PreparedStmtFacts>>)> = Vec::new();
-        let mut aborted_unnamed_facts_undo: Option<Option<Arc<PreparedStmtFacts>>> = None;
         // Session-level tracking of the last delivered unnamed `Parse` (full
         // `Parse` frame + signature) so `TrAction::Reexecute` and write-forced
         // standby moves can classify and re-prepare `""` across extended cycles
@@ -2935,7 +2943,6 @@ impl ProxyServer {
         let mut session_unnamed_parse: Option<(bytes::Bytes, bytes::Bytes)> = None;
         let mut pending_unnamed_parse: Option<(bytes::Bytes, bytes::Bytes)> = None;
         let mut batch_closed_unnamed = false;
-        let mut aborted_unnamed_parse_undo: Option<Option<(bytes::Bytes, bytes::Bytes)>> = None;
         let mut cycle_route = CycleRoute::default();
         // Read offload (`[load_balancer] standby_reads`): on when reads may
         // leave the primary and a standby can serve them. Mirroring the
@@ -2950,32 +2957,41 @@ impl ProxyServer {
             state.backend_pool.is_some() && config.pool_mode.multiplex_session_settings;
         #[cfg(not(feature = "pool-modes"))]
         let multiplex_gucs = false;
-        tr.track_gucs |= offload_on || state.batcher.is_some() || multiplex_gucs;
+        #[cfg(feature = "pool-modes")]
+        let owner_reset_gucs =
+            state.backend_pool.is_some() && config.pool_mode.reset_on_owner_change;
+        #[cfg(not(feature = "pool-modes"))]
+        let owner_reset_gucs = false;
+        tr.track_gucs |=
+            offload_on || state.batcher.is_some() || multiplex_gucs || owner_reset_gucs;
         let mut synced_guc_state: (u64, bool) = (
             tr.guc_epoch,
             tr.track_gucs && !tr.gucs_unknown && !tr.guc_cap_hit,
         );
         if let Some(sm) = state.session_migrate.as_ref() {
-            let (user, database) = {
-                let vars = session.variables.read().await;
-                (
-                    session
-                        .verified_user_id()
-                        .map(str::to_owned)
-                        .or_else(|| vars.get("user").cloned())
-                        .unwrap_or_default(),
-                    vars.get("database").cloned().unwrap_or_default(),
-                )
-            };
-            let node_id = current_node
-                .as_deref()
-                .map(crate::journal_capture::node_id_for_backend)
-                .unwrap_or_default();
-            let _ = sm
-                .register_session(crate::session_migrate::SessionState::new(
-                    session.id, user, database, node_id,
-                ))
-                .await;
+            let current_node_ref = current_node.as_deref();
+            Box::pin(async move {
+                let (user, database) = {
+                    let vars = session.variables.read().await;
+                    (
+                        session
+                            .verified_user_id()
+                            .map(str::to_owned)
+                            .or_else(|| vars.get("user").cloned())
+                            .unwrap_or_default(),
+                        vars.get("database").cloned().unwrap_or_default(),
+                    )
+                };
+                let node_id = current_node_ref
+                    .map(crate::journal_capture::node_id_for_backend)
+                    .unwrap_or_default();
+                let _ = sm
+                    .register_session(crate::session_migrate::SessionState::new(
+                        session.id, user, database, node_id,
+                    ))
+                    .await;
+            })
+            .await;
         }
         if synced_guc_state.1 {
             session.guc_snapshot.lock().valid = true;
@@ -3035,11 +3051,11 @@ impl ProxyServer {
                     client = %session.client_addr,
                     "transaction block under statement pooling; closing the session"
                 );
-                Self::refuse_with(
+                Box::pin(Self::refuse_with(
                     stream,
                     &Self::create_fatal_response("0A000", STATEMENT_POOLING_TRANSACTION),
                     state.limits.client_write_timeout,
-                )
+                ))
                 .await;
                 return Ok(());
             }
@@ -3220,14 +3236,14 @@ impl ProxyServer {
                     .copy_in_progress
                     .load(std::sync::atomic::Ordering::Relaxed)
                 {
-                    Self::refuse_with(
+                    Box::pin(Self::refuse_with(
                         stream,
                         &Self::create_fatal_response(
                             "08006",
                             "backend connection lost during COPY; connection closed",
                         ),
                         state.limits.client_write_timeout,
-                    )
+                    ))
                     .await;
                     break;
                 }
@@ -3328,14 +3344,14 @@ impl ProxyServer {
                         .copy_input_timeouts
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::warn!(client = %session.client_addr, "COPY input stalled; ending session");
-                    Self::refuse_with(
+                    Box::pin(Self::refuse_with(
                         stream,
                         &Self::create_fatal_response(
                             "57014",
                             "terminating connection due to COPY input timeout",
                         ),
                         state.limits.client_write_timeout,
-                    )
+                    ))
                     .await;
                     // COPY input accepted by the socket may still be running
                     // on the backend. Cancel and drop its connection before
@@ -3481,11 +3497,11 @@ impl ProxyServer {
                         || tr.ext_copy_end.is_some()
                         || session.copy_in_progress.load(Ordering::Relaxed)
                     {
-                        Self::refuse_with(
+                        Box::pin(Self::refuse_with(
                             stream,
                             &Self::create_fatal_response("0A000", STATEMENT_POOLING_TRANSACTION),
                             state.limits.client_write_timeout,
-                        )
+                        ))
                         .await;
                         return Ok(());
                     }
@@ -3523,11 +3539,11 @@ impl ProxyServer {
                             || tr.ext_copy_end.is_some()
                             || session.copy_in_progress.load(Ordering::Relaxed)
                         {
-                            Self::refuse_with(
+                            Box::pin(Self::refuse_with(
                                 stream,
                                 &Self::create_fatal_response(sqlstate, reason),
                                 state.limits.client_write_timeout,
-                            )
+                            ))
                             .await;
                             return Ok(());
                         }
@@ -3566,7 +3582,7 @@ impl ProxyServer {
                                 // client's Sync whatever the client is told
                                 // here. Closing the session ends that cycle
                                 // unfinished (`cancel_open_cycle`).
-                                Self::refuse_with(
+                                Box::pin(Self::refuse_with(
                                     stream,
                                     &Self::create_fatal_response(
                                         sqlstate.as_ref(),
@@ -3575,7 +3591,7 @@ impl ProxyServer {
                                         ),
                                     ),
                                     state.limits.client_write_timeout,
-                                )
+                                ))
                                 .await;
                                 return Ok(());
                             }
@@ -3614,7 +3630,7 @@ impl ProxyServer {
                             crate::protocol::simple_query_payload_end(&msg.payload)
                         };
                         let Some(query_end) = query_end else {
-                            Self::refuse_with(
+                            Box::pin(Self::refuse_with(
                                 stream,
                                 &Self::create_fatal_response(
                                     "08P01",
@@ -3625,7 +3641,7 @@ impl ProxyServer {
                                     },
                                 ),
                                 state.limits.client_write_timeout,
-                            )
+                            ))
                             .await;
                             return Ok(());
                         };
@@ -3812,19 +3828,20 @@ impl ProxyServer {
                         let mut answered = if oads_answered {
                             true
                         } else if opens_block {
-                            let sent = Self::write_statement_refusal(
+                            let sent = Box::pin(Self::write_statement_refusal(
                                 stream,
                                 session,
                                 "0A000",
                                 STATEMENT_POOLING_TRANSACTION,
-                            )
+                            ))
                             .await?;
                             super::worker_local::record_bytes_sent(&state.metrics, sent);
                             true
                         } else if let Some((sqlstate, reason)) = prepare_refusal.as_ref() {
-                            let sent =
-                                Self::write_statement_refusal(stream, session, sqlstate, reason)
-                                    .await?;
+                            let sent = Box::pin(Self::write_statement_refusal(
+                                stream, session, sqlstate, reason,
+                            ))
+                            .await?;
                             super::worker_local::record_bytes_sent(&state.metrics, sent);
                             true
                         } else if unreadable {
@@ -3835,12 +3852,12 @@ impl ProxyServer {
                                 feature = "oads"
                             ))]
                             {
-                                let sent = Self::write_statement_refusal(
+                                let sent = Box::pin(Self::write_statement_refusal(
                                     stream,
                                     session,
                                     super::ext_hooks::UNREADABLE_SQLSTATE,
                                     super::ext_hooks::UNREADABLE_STATEMENT,
-                                )
+                                ))
                                 .await?;
                                 super::worker_local::record_bytes_sent(&state.metrics, sent);
                                 true
@@ -3979,12 +3996,12 @@ impl ProxyServer {
                                             }
                                         }
                                         Err(refusal) => {
-                                            let sent = Self::write_statement_refusal(
+                                            let sent = Box::pin(Self::write_statement_refusal(
                                                 stream,
                                                 session,
                                                 refusal.sqlstate(),
                                                 &refusal.message,
-                                            )
+                                            ))
                                             .await?;
                                             super::worker_local::record_bytes_sent(
                                                 &state.metrics,
@@ -4079,8 +4096,10 @@ impl ProxyServer {
                                         QueryGateWait::ClientGone => return Ok(()),
                                         refused => {
                                             // Nothing ran: the status stays 'I'.
-                                            Self::write_query_refusal(stream, state, refused, true)
-                                                .await?;
+                                            Box::pin(Self::write_query_refusal(
+                                                stream, state, refused, true,
+                                            ))
+                                            .await?;
                                             continue;
                                         }
                                     },
@@ -4107,9 +4126,10 @@ impl ProxyServer {
                             ))
                             .await
                             {
-                                let sent =
-                                    Self::answer_gate_refusal(stream, session, refusal, true)
-                                        .await?;
+                                let sent = Box::pin(Self::answer_gate_refusal(
+                                    stream, session, refusal, true,
+                                ))
+                                .await?;
                                 super::worker_local::record_bytes_sent(&state.metrics, sent);
                                 super::worker_local::record_query_completed(&state.metrics);
                                 #[cfg(feature = "pool-modes")]
@@ -4171,69 +4191,75 @@ impl ProxyServer {
                         // statement is refused exactly as PostgreSQL would
                         // (25P02) — never run in autocommit on the new backend.
                         if tr.tx_aborted {
-                            let sql = query_sql.unwrap_or("");
-                            let mut resp = if Self::tr_ends_transaction(sql) {
-                                tr.tx_aborted = false;
-                                Self::note_ready_for_query(session, b'I', false);
-                                Self::journal_discard(session, b'I');
-                                let mut r = Self::create_command_complete("ROLLBACK");
-                                r.extend_from_slice(&Self::create_ready_for_query(b'I'));
-                                r
-                            } else {
-                                Self::note_ready_for_query(session, b'E', true);
-                                Self::journal_discard(session, b'E');
-                                let mut r = Self::create_error_response(
-                                    "25P02",
-                                    "current transaction is aborted, commands ignored until end of transaction block (aborted by proxy failover)",
+                            let pending_non_empty = !pending.is_empty() || held_unnamed.is_some();
+                            let cycle_node_ref = cycle_node.as_deref();
+                            Box::pin(async {
+                                let sql = query_sql.unwrap_or("");
+                                let mut resp = if Self::tr_ends_transaction(sql) {
+                                    tr.tx_aborted = false;
+                                    Self::note_ready_for_query(session, b'I', false);
+                                    Self::journal_discard(session, b'I');
+                                    let mut r = Self::create_command_complete("ROLLBACK");
+                                    r.extend_from_slice(&Self::create_ready_for_query(b'I'));
+                                    r
+                                } else {
+                                    Self::note_ready_for_query(session, b'E', true);
+                                    Self::journal_discard(session, b'E');
+                                    let mut r = Self::create_error_response(
+                                        "25P02",
+                                        "current transaction is aborted, commands ignored until end of transaction block (aborted by proxy failover)",
+                                    );
+                                    r.extend_from_slice(&Self::create_ready_for_query(b'E'));
+                                    r
+                                };
+                                stream.write_all(&resp).await.map_err(|e| {
+                                    ProxyError::client_error(format!("Client write error: {}", e))
+                                })?;
+                                // Nothing reached a backend: no setting changed.
+                                tr.skip_settings = true;
+                                Self::tr_after_simple_with_sql(
+                                    tr, active_msg, query_sql, session, state,
+                                )
+                                .await;
+                                // Whatever the lost backend had open died with it.
+                                tr.ext_dispatched = false;
+                                tr.ext_copy_end = None;
+                                refused_open = false;
+                                super::worker_local::record_bytes_sent(
+                                    &state.metrics,
+                                    resp.len() as u64,
                                 );
-                                r.extend_from_slice(&Self::create_ready_for_query(b'E'));
-                                r
-                            };
-                            stream.write_all(&resp).await.map_err(|e| {
-                                ProxyError::client_error(format!("Client write error: {}", e))
-                            })?;
-                            // Nothing reached a backend: no setting changed.
-                            tr.skip_settings = true;
-                            Self::tr_after_simple_with_sql(
-                                tr, active_msg, query_sql, session, state,
-                            )
-                            .await;
-                            // Whatever the lost backend had open died with it.
-                            tr.ext_dispatched = false;
-                            tr.ext_copy_end = None;
-                            refused_open = false;
-                            super::worker_local::record_bytes_sent(
-                                &state.metrics,
-                                resp.len() as u64,
-                            );
-                            super::worker_local::record_query_completed(&state.metrics);
-                            // A synthesized ROLLBACK ended the transaction:
-                            // under transaction/statement pooling the
-                            // replacement connection is parked first (a 25P02
-                            // leaves the session in its transaction, and it is
-                            // kept), then the tenant permit returns.
-                            #[cfg(feature = "pool-modes")]
-                            Self::release_to_pool_if_idle(
-                                conns,
-                                current_node.as_deref(),
-                                session,
-                                state,
-                                config,
-                            )
-                            .await;
-                            Self::tenant_query_release_if_idle(
-                                hold,
-                                session,
-                                Self::cycle_keeps_permit(
-                                    !pending.is_empty() || held_unnamed.is_some(),
-                                    tr,
-                                    refused_open,
-                                    cycle_node.as_deref(),
+                                super::worker_local::record_query_completed(&state.metrics);
+                                // A synthesized ROLLBACK ended the transaction:
+                                // under transaction/statement pooling the
+                                // replacement connection is parked first (a 25P02
+                                // leaves the session in its transaction, and it is
+                                // kept), then the tenant permit returns.
+                                #[cfg(feature = "pool-modes")]
+                                Self::release_to_pool_if_idle(
                                     conns,
-                                ),
-                                Self::session_locks_held(track_session_locks, conns),
-                            );
-                            resp.clear();
+                                    current_node.as_deref(),
+                                    session,
+                                    state,
+                                    config,
+                                )
+                                .await;
+                                Self::tenant_query_release_if_idle(
+                                    hold,
+                                    session,
+                                    Self::cycle_keeps_permit(
+                                        pending_non_empty,
+                                        tr,
+                                        refused_open,
+                                        cycle_node_ref,
+                                        conns,
+                                    ),
+                                    Self::session_locks_held(track_session_locks, conns),
+                                );
+                                resp.clear();
+                                Ok::<(), ProxyError>(())
+                            })
+                            .await?;
                             continue;
                         }
 
@@ -4678,9 +4704,9 @@ impl ProxyServer {
                                                     // The ErrorResponse goes out at
                                                     // once; this message is the
                                                     // first of the discarded cycle.
-                                                    Self::write_query_refusal(
+                                                    Box::pin(Self::write_query_refusal(
                                                         stream, state, refused, false,
-                                                    )
+                                                    ))
                                                     .await?;
                                                     // PostgreSQL destroys the
                                                     // unnamed statement before it
@@ -4755,12 +4781,13 @@ impl ProxyServer {
                                 }
                                 if unnamed {
                                     if tr.tx_aborted {
-                                        if aborted_unnamed_facts_undo.is_none() {
-                                            aborted_unnamed_facts_undo =
-                                                Some(unnamed_facts.clone());
+                                        let undo =
+                                            aborted_undo.get_or_insert_with(Default::default);
+                                        if undo.unnamed_facts.is_none() {
+                                            undo.unnamed_facts = Some(unnamed_facts.clone());
                                         }
-                                        if aborted_unnamed_parse_undo.is_none() {
-                                            aborted_unnamed_parse_undo =
+                                        if undo.unnamed_parse.is_none() {
+                                            undo.unnamed_parse =
                                                 Some(session_unnamed_parse.clone());
                                         }
                                     }
@@ -4818,8 +4845,10 @@ impl ProxyServer {
                                     let previous_facts =
                                         stmt_facts.insert(name.clone(), Arc::clone(&parsed_facts));
                                     if tr.tx_aborted {
-                                        aborted_undo.push((name.clone(), previous));
-                                        aborted_facts_undo.push((name.clone(), previous_facts));
+                                        let undo =
+                                            aborted_undo.get_or_insert_with(Default::default);
+                                        undo.registry.push((name.clone(), previous));
+                                        undo.facts.push((name.clone(), previous_facts));
                                     }
                                     stmt_registry_bytes = projected;
                                     Self::remember_batch_name(
@@ -4904,7 +4933,10 @@ impl ProxyServer {
                                             if tr.tx_aborted {
                                                 let previous =
                                                     edge_stmt_meta.insert(key.clone(), meta);
-                                                aborted_edge_undo.push((key, previous));
+                                                aborted_undo
+                                                    .get_or_insert_with(Default::default)
+                                                    .edge
+                                                    .push((key, previous));
                                             } else {
                                                 edge_stmt_meta.insert(key, meta);
                                             }
@@ -5209,6 +5241,16 @@ impl ProxyServer {
                                 && hold.is_none()
                                 && !track_session_locks
                                 && !session.sql_prepared_live.load(Ordering::Relaxed)
+                                && {
+                                    #[cfg(feature = "pool-modes")]
+                                    {
+                                        !config.pool_mode.reset_on_owner_change
+                                    }
+                                    #[cfg(not(feature = "pool-modes"))]
+                                    {
+                                        true
+                                    }
+                                }
                                 && !cache_open_for_pipe
                                 && !rate_or_obs_active
                                 && !tr.restore_temp_tables
@@ -5282,13 +5324,8 @@ impl ProxyServer {
                             cycle_route = CycleRoute::default();
                             ext_hooks.end_cycle();
                             batch_reads = true;
-                            aborted_undo.clear();
-                            aborted_facts_undo.clear();
-                            aborted_unnamed_facts_undo = None;
-                            aborted_unnamed_parse_undo = None;
+                            aborted_undo = None;
                             ext_hooks.clear_aborted_undo();
-                            #[cfg(feature = "edge-proxy")]
-                            aborted_edge_undo.clear();
                             Self::tally_reset(session);
                             continue;
                         }
@@ -5312,143 +5349,139 @@ impl ProxyServer {
                         // emulation answers the Sync that follows it.)
                         if tr.tx_aborted && hook_refusal.is_none() {
                             skip_forward = true;
-                            let end = Self::aborted_end_reply(
-                                &batch,
-                                held_unnamed.as_ref().map(|(parse, _)| &parse[..]),
-                                |name| {
-                                    if name.is_empty() {
-                                        return unnamed_facts.as_ref().and_then(|f| f.sql());
-                                    }
-                                    stmt_facts.get(name).and_then(|f| f.sql())
-                                },
-                            );
-                            if let Some((mut resp, ended)) = end {
-                                if ended {
-                                    tr.tx_aborted = false;
-                                    tr.prev_status = b'I';
-                                    Self::note_ready_for_query(session, b'I', false);
-                                    Self::journal_discard(session, b'I');
-                                }
-                                // Whatever the lost backend had open died with it.
-                                tr.ext_dispatched = false;
-                                tr.ext_copy_end = None;
-                                refused_open = false;
-                                if wait_ready {
-                                    let status = if ended { b'I' } else { b'E' };
-                                    Self::note_ready_for_query(session, status, false);
-                                    resp.extend_from_slice(&Self::create_ready_for_query(status));
-                                }
-                                stream.write_all(&resp).await.map_err(|e| {
-                                    ProxyError::client_error(format!("Client write error: {}", e))
-                                })?;
-                                super::worker_local::record_bytes_sent(
-                                    &state.metrics,
-                                    resp.len() as u64,
-                                );
-                                // The session has the statements it prepared
-                                // and closed here; no backend saw either, so
-                                // each drops its own copy before the next use.
-                                for name in &batch_left_closed {
-                                    if let Some(removed) = stmt_registry.remove(name) {
-                                        stmt_registry_bytes =
-                                            stmt_registry_bytes.saturating_sub(removed.len());
-                                    }
-                                    ext_hooks.forget(name);
-                                    stmt_facts.remove(name);
-                                }
-                                Self::note_statement_closes(conns, None, &batch_closes, &[]);
-                                Self::note_statement_closes(conns, None, &batch_defines, &[]);
-                                held_unnamed = None;
-                                let parsed = pending_unnamed_parse.take();
-                                Self::orphan_unnamed(
-                                    conns,
-                                    UnnamedStale {
-                                        statement: parsed.is_some() || batch_closed_unnamed,
-                                        portal: true,
+                            Box::pin(async {
+                                let end = Self::aborted_end_reply(
+                                    &batch,
+                                    held_unnamed.as_ref().map(|(parse, _)| &parse[..]),
+                                    |name| {
+                                        if name.is_empty() {
+                                            return unnamed_facts.as_ref().and_then(|f| f.sql());
+                                        }
+                                        stmt_facts.get(name).and_then(|f| f.sql())
                                     },
                                 );
-                                if parsed.is_some() {
-                                    session_unnamed_parse.clone_from(&parsed);
-                                    plugin_unnamed = parsed;
-                                    unnamed_bound = Bound::Other;
-                                    unnamed_node = None;
-                                } else if batch_closed_unnamed {
-                                    session_unnamed_parse = None;
-                                    unnamed_facts = None;
-                                    ext_hooks.clear_unnamed();
-                                }
-                                batch_closed_unnamed = false;
-                            } else {
-                                let bare_sync = batch.len() == 5 && batch[0] == b'S';
-                                let mut resp = Vec::new();
-                                emulated_error = !bare_sync;
-                                if !bare_sync {
-                                    resp.extend_from_slice(&Self::create_error_response(
-                                        "25P02",
-                                        "current transaction is aborted, commands ignored until end of transaction block (aborted by proxy failover)",
-                                    ));
-                                }
-                                if wait_ready {
-                                    resp.extend_from_slice(&Self::create_ready_for_query(b'E'));
-                                    Self::note_ready_for_query(session, b'E', !bare_sync);
-                                    Self::journal_discard(session, b'E');
-                                }
-                                if !resp.is_empty() {
+                                if let Some((mut resp, ended)) = end {
+                                    if ended {
+                                        tr.tx_aborted = false;
+                                        tr.prev_status = b'I';
+                                        Self::note_ready_for_query(session, b'I', false);
+                                        Self::journal_discard(session, b'I');
+                                    }
+                                    // Whatever the lost backend had open died with it.
+                                    tr.ext_dispatched = false;
+                                    tr.ext_copy_end = None;
+                                    refused_open = false;
+                                    if wait_ready {
+                                        let status = if ended { b'I' } else { b'E' };
+                                        Self::note_ready_for_query(session, status, false);
+                                        resp.extend_from_slice(&Self::create_ready_for_query(status));
+                                    }
                                     stream.write_all(&resp).await.map_err(|e| {
-                                        ProxyError::client_error(format!(
-                                            "Client write error: {}",
-                                            e
-                                        ))
+                                        ProxyError::client_error(format!("Client write error: {}", e))
                                     })?;
-                                    state
-                                        .metrics
-                                        .bytes_sent
-                                        .fetch_add(resp.len() as u64, Ordering::Relaxed);
-                                }
-                                held_unnamed = None;
-                                pending_unnamed_parse = None;
-                                batch_closed_unnamed = false;
-                                // Nothing was closed on the backend: forget the
-                                // batch's Close requests without pruning.
-                                batch_closes.clear();
-                                batch_left_closed.clear();
-                                // ...and nothing was Parsed: the backend kept
-                                // the definitions the registry must keep too.
-                                if !aborted_facts_undo.is_empty() {
-                                    Self::undo_map_writes(
-                                        &mut stmt_facts,
-                                        std::mem::take(&mut aborted_facts_undo),
+                                    super::worker_local::record_bytes_sent(
+                                        &state.metrics,
+                                        resp.len() as u64,
                                     );
-                                }
-                                if let Some(prev) = aborted_unnamed_facts_undo.take() {
-                                    unnamed_facts = prev;
-                                }
-                                if let Some(prev) = aborted_unnamed_parse_undo.take() {
-                                    session_unnamed_parse = prev;
-                                }
-                                ext_hooks.rollback_aborted();
-                                if !aborted_undo.is_empty() {
-                                    Self::undo_map_writes(
-                                        &mut stmt_registry,
-                                        std::mem::take(&mut aborted_undo),
+                                    // The session has the statements it prepared
+                                    // and closed here; no backend saw either, so
+                                    // each drops its own copy before the next use.
+                                    for name in &batch_left_closed {
+                                        if let Some(removed) = stmt_registry.remove(name) {
+                                            stmt_registry_bytes =
+                                                stmt_registry_bytes.saturating_sub(removed.len());
+                                        }
+                                        ext_hooks.forget(name);
+                                        stmt_facts.remove(name);
+                                    }
+                                    Self::note_statement_closes(conns, None, &batch_closes, &[]);
+                                    Self::note_statement_closes(conns, None, &batch_defines, &[]);
+                                    held_unnamed = None;
+                                    let parsed = pending_unnamed_parse.take();
+                                    Self::orphan_unnamed(
+                                        conns,
+                                        UnnamedStale {
+                                            statement: parsed.is_some() || batch_closed_unnamed,
+                                            portal: true,
+                                        },
                                     );
-                                    stmt_registry_bytes =
-                                        stmt_registry.values().map(|b| b.len()).sum();
+                                    if parsed.is_some() {
+                                        session_unnamed_parse.clone_from(&parsed);
+                                        plugin_unnamed = parsed;
+                                        unnamed_bound = Bound::Other;
+                                        unnamed_node = None;
+                                    } else if batch_closed_unnamed {
+                                        session_unnamed_parse = None;
+                                        unnamed_facts = None;
+                                        ext_hooks.clear_unnamed();
+                                    }
+                                    batch_closed_unnamed = false;
+                                } else {
+                                    let bare_sync = batch.len() == 5 && batch[0] == b'S';
+                                    let mut resp = Vec::new();
+                                    emulated_error = !bare_sync;
+                                    if !bare_sync {
+                                        resp.extend_from_slice(&Self::create_error_response(
+                                            "25P02",
+                                            "current transaction is aborted, commands ignored until end of transaction block (aborted by proxy failover)",
+                                        ));
+                                    }
+                                    if wait_ready {
+                                        resp.extend_from_slice(&Self::create_ready_for_query(b'E'));
+                                        Self::note_ready_for_query(session, b'E', !bare_sync);
+                                        Self::journal_discard(session, b'E');
+                                    }
+                                    if !resp.is_empty() {
+                                        stream.write_all(&resp).await.map_err(|e| {
+                                            ProxyError::client_error(format!(
+                                                "Client write error: {}",
+                                                e
+                                            ))
+                                        })?;
+                                        state
+                                            .metrics
+                                            .bytes_sent
+                                            .fetch_add(resp.len() as u64, Ordering::Relaxed);
+                                    }
+                                    held_unnamed = None;
+                                    pending_unnamed_parse = None;
+                                    batch_closed_unnamed = false;
+                                    // Nothing was closed on the backend: forget the
+                                    // batch's Close requests without pruning.
+                                    batch_closes.clear();
+                                    batch_left_closed.clear();
+                                    // ...and nothing was Parsed: the backend kept
+                                    // the definitions the registry must keep too.
+                                    if let Some(undo) = aborted_undo.take() {
+                                        let undo = *undo;
+                                        if !undo.facts.is_empty() {
+                                            Self::undo_map_writes(&mut stmt_facts, undo.facts);
+                                        }
+                                        if let Some(prev) = undo.unnamed_facts {
+                                            unnamed_facts = prev;
+                                        }
+                                        if let Some(prev) = undo.unnamed_parse {
+                                            session_unnamed_parse = prev;
+                                        }
+                                        if !undo.registry.is_empty() {
+                                            Self::undo_map_writes(
+                                                &mut stmt_registry,
+                                                undo.registry,
+                                            );
+                                            stmt_registry_bytes =
+                                                stmt_registry.values().map(|b| b.len()).sum();
+                                        }
+                                        #[cfg(feature = "edge-proxy")]
+                                        Self::undo_map_writes(&mut edge_stmt_meta, undo.edge);
+                                    }
+                                    ext_hooks.rollback_aborted();
                                 }
-                                #[cfg(feature = "edge-proxy")]
-                                Self::undo_map_writes(
-                                    &mut edge_stmt_meta,
-                                    std::mem::take(&mut aborted_edge_undo),
-                                );
-                            }
+                                Ok::<(), ProxyError>(())
+                            })
+                            .await?;
                         }
-                        aborted_undo.clear();
-                        aborted_facts_undo.clear();
-                        aborted_unnamed_facts_undo = None;
-                        aborted_unnamed_parse_undo = None;
+                        aborted_undo = None;
                         ext_hooks.clear_aborted_undo();
-                        #[cfg(feature = "edge-proxy")]
-                        aborted_edge_undo.clear();
                         // The backend that held the session's open cycle failed
                         // (the recovery cleared `ext_dispatched`).
                         let mut faulted = false;
@@ -5560,9 +5593,10 @@ impl ProxyServer {
                         } else if let Some(refusal) = held_refusal {
                             // Nothing of the batch reaches a backend; a Flush
                             // batch gets no ReadyForQuery.
-                            let sent =
-                                Self::answer_gate_refusal(stream, session, refusal, wait_ready)
-                                    .await?;
+                            let sent = Box::pin(Self::answer_gate_refusal(
+                                stream, session, refusal, wait_ready,
+                            ))
+                            .await?;
                             (None, sent)
                         } else if let Some((refusal, _)) = hook_refusal.take() {
                             // A statement hook refused the cycle at this
@@ -6426,6 +6460,17 @@ impl ProxyServer {
                             &batch_closes,
                             &batch_left_closed,
                         );
+                        #[cfg(feature = "pool-modes")]
+                        if config.pool_mode.reset_on_owner_change
+                            && !batch_left_closed.is_empty()
+                            && session.cycle_errored.load(Ordering::Relaxed)
+                        {
+                            if let Some(bc) = current_node.as_ref().and_then(|n| conns.get_mut(n)) {
+                                for name in &batch_left_closed {
+                                    bc.stale.insert(name.clone());
+                                }
+                            }
+                        }
                         #[cfg(not(feature = "edge-proxy"))]
                         batch_closes.clear();
                         // Edge builds also prune per-statement invalidation metadata
@@ -6483,270 +6528,281 @@ impl ProxyServer {
 
                     // ---- COPY sub-protocol (client -> backend) ----
                     MessageType::CopyData | MessageType::CopyDone | MessageType::CopyFail => {
-                        if state.sharding.is_some() && Self::has_pending_sharded_copy(session) {
-                            Box::pin(Self::handle_sharded_copy_msg_in_tx(
-                                stream,
-                                conns,
-                                current_node.as_deref(),
-                                &msg,
-                                session,
-                                state,
-                                config,
-                            ))
-                            .await?;
-                            continue;
-                        }
-                        let is_copy_end =
-                            matches!(msg.msg_type, MessageType::CopyDone | MessageType::CopyFail);
-                        // Only a COPY in progress ends: PostgreSQL ignores a
-                        // stray CopyDone/CopyFail outside copy-in, so it ends
-                        // no extended COPY (no `tr.ext_copy_end`, which would let
-                        // a bare Flush through and dispatch a cycle without its
-                        // tenant permit) and drains no response.
-                        let ends_copy = is_copy_end
-                            && session
-                                .copy_in_progress
-                                .load(std::sync::atomic::Ordering::Relaxed);
-                        let conn = current_node.as_ref().and_then(|n| conns.get_mut(n));
-                        match conn {
-                            Some(b) => {
-                                let mut copy_message = msg.encode();
-                                if ends_copy && ext_copy && state.limits.copy_idle_timeout.is_some()
-                                {
-                                    // PostgreSQL can buffer CommandComplete after
-                                    // CopyDone until Flush/Sync. Request its reply
-                                    // without ending the implicit transaction, so
-                                    // the final-Sync timer starts after backend
-                                    // work completes rather than staying unarmed.
-                                    copy_message.extend_from_slice(&[b'H', 0, 0, 0, 4]);
-                                }
-                                if let Err(e) = b.stream.write_all(&copy_message).await {
-                                    // The backend died mid-COPY: the data stream
-                                    // cannot be recovered in any tr_mode — one
-                                    // error, then close (never a bare drop).
-                                    let node = current_node.clone().unwrap_or_default();
-                                    let err = format!("Backend copy write error: {}", e);
-                                    Self::record_backend_failure_class(
-                                        state,
-                                        &node,
-                                        crate::FailureClass::NodeFault,
-                                        &err,
-                                    );
-                                    Box::pin(Self::abandon_conn(conns, &node, session, state))
-                                        .await;
-                                    session
-                                        .copy_in_progress
-                                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                                    // The query that started the COPY never drains.
-                                    tr.copy_query = None;
-                                    let in_tx = session
-                                        .in_transaction
-                                        .load(std::sync::atomic::Ordering::Relaxed);
-                                    let _ = Self::tr_send_error(
-                                        stream,
-                                        "08006",
-                                        &format!(
-                                            "backend {} failed during COPY ({}); connection closed",
-                                            node, err
-                                        ),
-                                        in_tx,
-                                        true,
-                                    )
-                                    .await;
-                                    return Ok(());
-                                }
-                                if ends_copy && ext_copy {
-                                    tr.ext_copy_end_completions =
-                                        session.cycle_completions.load(Ordering::Relaxed);
-                                    // An extended-protocol COPY: the backend
-                                    // ignored the cycle's Sync during copy-in, so
-                                    // the ReadyForQuery answers the client's next
-                                    // Sync (libpq and tokio-postgres send one
-                                    // after CopyDone). Waiting for it here would
-                                    // stall until that Sync, which is not read.
-                                    session
-                                        .copy_in_progress
-                                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                                    ext_copy = false;
-                                    tr.ext_copy_end =
-                                        Some(matches!(msg.msg_type, MessageType::CopyDone));
-                                    cycle_node.clone_from(&current_node);
-                                } else if ends_copy {
-                                    let node = current_node.clone().unwrap();
-                                    // Cleared before the drain: a query with a
-                                    // second COPY makes the relay set it again
-                                    // when it yields for that one.
-                                    session
-                                        .copy_in_progress
-                                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                                    let r = Self::stream_until_ready_buffered(
-                                        stream,
-                                        &mut b.stream,
-                                        &mut b.response_buf,
-                                        session,
-                                        state,
-                                        0,
-                                    )
-                                    .await;
-                                    // Drained back to ReadyForQuery, unless the
-                                    // relay yielded for the next COPY: then the
-                                    // session is still mid-COPY.
-                                    let copying_on = r.is_ok()
-                                        && session
-                                            .copy_in_progress
-                                            .load(std::sync::atomic::Ordering::Relaxed);
-                                    if !copying_on {
-                                        session
-                                            .copy_in_progress
-                                            .store(false, std::sync::atomic::Ordering::Relaxed);
-                                    }
-                                    match r {
-                                        Ok(sent) if copying_on => {
-                                            state
-                                                .metrics
-                                                .bytes_sent
-                                                .fetch_add(sent, Ordering::Relaxed);
-                                        }
-                                        Ok(sent) => {
-                                            Box::pin(Self::copy_drained(
-                                                tr,
-                                                matches!(msg.msg_type, MessageType::CopyDone),
-                                                session,
-                                                state,
-                                                config,
-                                            ))
-                                            .await;
-                                            state
-                                                .metrics
-                                                .bytes_sent
-                                                .fetch_add(sent, Ordering::Relaxed);
-                                        }
-                                        Err(e) => {
-                                            let err = e.to_string();
-                                            let client_gone = e.class.is_client_error();
-                                            let ended = e.progress.terminal || e.progress.raw;
-                                            if !client_gone && !ended {
-                                                Self::record_backend_failure_class(
-                                                    state, &node, e.class, &err,
-                                                );
-                                            }
-                                            Box::pin(Self::abandon_conn(
-                                                conns, &node, session, state,
-                                            ))
-                                            .await;
-                                            if client_gone {
-                                                return Err(e.error);
-                                            }
-                                            if ended {
-                                                return Ok(());
-                                            }
-                                            // Backend fault mid-COPY drain: tell the
-                                            // client (08006) and close — every tr_mode.
-                                            let in_tx = session
-                                                .in_transaction
-                                                .load(std::sync::atomic::Ordering::Relaxed);
-                                            let _ = Self::tr_send_error(
-                                                stream,
-                                                "08006",
-                                                &format!(
-                                                    "backend {} failed during COPY ({}); connection closed",
-                                                    node, err
-                                                ),
-                                                in_tx,
-                                                true,
-                                            )
-                                            .await;
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-                            }
-                            None => {
-                                // The client is streaming COPY frames but the
-                                // backend connection is gone (dropped/redialed).
-                                // Silently discarding them hangs the client
-                                // forever; instead tell it the copy failed and
-                                // return it to a clean idle state. Only a COPY
-                                // in progress, though: a session idle under
-                                // transaction/statement pooling has no
-                                // connection, and a stray CopyData/CopyDone/
-                                // CopyFail there (pgx sends CopyDone after a
-                                // COPY that failed or was refused at once) is
-                                // ignored, as PostgreSQL ignores it; an answer
-                                // would put every later reply one behind.
-                                if session
-                                    .copy_in_progress
-                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                {
-                                    session
-                                        .copy_in_progress
-                                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                                    // Its CopyDone/CopyFail, now or after more
-                                    // CopyData, is told the COPY failed.
-                                    copy_lost = true;
-                                    // The query that started the COPY never drains.
-                                    tr.copy_query = None;
-                                    // The COPY aborted — nothing loaded — so discard any
-                                    // deferred invalidation stash, else it would later
-                                    // fire against an unrelated COPY's drain.
-                                    #[cfg(feature = "edge-proxy")]
-                                    {
-                                        *session
-                                            .pending_edge_copy_tables
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner()) = None;
-                                    }
-                                }
-                                if is_copy_end && std::mem::take(&mut copy_lost) {
-                                    let emsg = Self::create_error_response(
-                                        "57000",
-                                        "COPY aborted: backend connection lost",
-                                    );
-                                    let _ = stream.write_all(&emsg).await;
-                                    // An extended COPY's ReadyForQuery answers
-                                    // the client's next Sync.
-                                    if !std::mem::take(&mut ext_copy) {
-                                        let _ = stream
-                                            .write_all(&Self::create_ready_for_query(b'I'))
-                                            .await;
-                                    }
-                                }
-                            }
-                        }
-                        // A COPY that drained to ReadyForQuery may leave the
-                        // session idle; an extended COPY keeps the permit
-                        // until the Sync that settles it (`tr.ext_copy_end`).
-                        if is_copy_end {
-                            Self::sync_session_gucs(tr, session, &mut synced_guc_state);
-                            // Transaction/Statement pooling: park the
-                            // connection once the session is idle (never
-                            // mid-COPY, mid-transaction or with a cycle still
-                            // open on it)...
-                            #[cfg(feature = "pool-modes")]
-                            if !tr.ext_dispatched && tr.ext_copy_end.is_none() {
-                                Self::release_to_pool_if_idle(
+                        let copy_done_exit = Box::pin(async {
+                            if state.sharding.is_some() && Self::has_pending_sharded_copy(session) {
+                                Box::pin(Self::handle_sharded_copy_msg_in_tx(
+                                    stream,
                                     conns,
                                     current_node.as_deref(),
+                                    &msg,
                                     session,
                                     state,
                                     config,
-                                )
-                                .await;
+                                ))
+                                .await?;
+                                return Ok::<bool, ProxyError>(false);
                             }
-                            // ...then return the tenant permit, so the waiter
-                            // it wakes finds the connection parked.
-                            Self::tenant_query_release_if_idle(
-                                hold,
-                                session,
-                                Self::cycle_keeps_permit(
-                                    !pending.is_empty() || held_unnamed.is_some(),
-                                    tr,
-                                    refused_open,
-                                    cycle_node.as_deref(),
-                                    conns,
-                                ),
-                                Self::session_locks_held(track_session_locks, conns),
+                            let is_copy_end = matches!(
+                                msg.msg_type,
+                                MessageType::CopyDone | MessageType::CopyFail
                             );
+                            // Only a COPY in progress ends: PostgreSQL ignores a
+                            // stray CopyDone/CopyFail outside copy-in, so it ends
+                            // no extended COPY (no `tr.ext_copy_end`, which would let
+                            // a bare Flush through and dispatch a cycle without its
+                            // tenant permit) and drains no response.
+                            let ends_copy = is_copy_end
+                                && session
+                                    .copy_in_progress
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                            let conn = current_node.as_ref().and_then(|n| conns.get_mut(n));
+                            match conn {
+                                Some(b) => {
+                                    let mut copy_message = msg.encode();
+                                    if ends_copy
+                                        && ext_copy
+                                        && state.limits.copy_idle_timeout.is_some()
+                                    {
+                                        // PostgreSQL can buffer CommandComplete after
+                                        // CopyDone until Flush/Sync. Request its reply
+                                        // without ending the implicit transaction, so
+                                        // the final-Sync timer starts after backend
+                                        // work completes rather than staying unarmed.
+                                        copy_message.extend_from_slice(&[b'H', 0, 0, 0, 4]);
+                                    }
+                                    if let Err(e) = b.stream.write_all(&copy_message).await {
+                                        // The backend died mid-COPY: the data stream
+                                        // cannot be recovered in any tr_mode — one
+                                        // error, then close (never a bare drop).
+                                        let node = current_node.clone().unwrap_or_default();
+                                        let err = format!("Backend copy write error: {}", e);
+                                        Self::record_backend_failure_class(
+                                            state,
+                                            &node,
+                                            crate::FailureClass::NodeFault,
+                                            &err,
+                                        );
+                                        Box::pin(Self::abandon_conn(conns, &node, session, state))
+                                            .await;
+                                        session
+                                            .copy_in_progress
+                                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                                        // The query that started the COPY never drains.
+                                        tr.copy_query = None;
+                                        let in_tx = session
+                                            .in_transaction
+                                            .load(std::sync::atomic::Ordering::Relaxed);
+                                        let _ = Self::tr_send_error(
+                                            stream,
+                                            "08006",
+                                            &format!(
+                                                "backend {} failed during COPY ({}); connection closed",
+                                                node, err
+                                            ),
+                                            in_tx,
+                                            true,
+                                        )
+                                        .await;
+                                        return Ok(true);
+                                    }
+                                    if ends_copy && ext_copy {
+                                        tr.ext_copy_end_completions =
+                                            session.cycle_completions.load(Ordering::Relaxed);
+                                        // An extended-protocol COPY: the backend
+                                        // ignored the cycle's Sync during copy-in, so
+                                        // the ReadyForQuery answers the client's next
+                                        // Sync (libpq and tokio-postgres send one
+                                        // after CopyDone). Waiting for it here would
+                                        // stall until that Sync, which is not read.
+                                        session
+                                            .copy_in_progress
+                                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                                        ext_copy = false;
+                                        tr.ext_copy_end =
+                                            Some(matches!(msg.msg_type, MessageType::CopyDone));
+                                        cycle_node.clone_from(&current_node);
+                                    } else if ends_copy {
+                                        let node = current_node.clone().unwrap();
+                                        // Cleared before the drain: a query with a
+                                        // second COPY makes the relay set it again
+                                        // when it yields for that one.
+                                        session
+                                            .copy_in_progress
+                                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                                        let r = Self::stream_until_ready_buffered(
+                                            stream,
+                                            &mut b.stream,
+                                            &mut b.response_buf,
+                                            session,
+                                            state,
+                                            0,
+                                        )
+                                        .await;
+                                        // Drained back to ReadyForQuery, unless the
+                                        // relay yielded for the next COPY: then the
+                                        // session is still mid-COPY.
+                                        let copying_on = r.is_ok()
+                                            && session
+                                                .copy_in_progress
+                                                .load(std::sync::atomic::Ordering::Relaxed);
+                                        if !copying_on {
+                                            session
+                                                .copy_in_progress
+                                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                        match r {
+                                            Ok(sent) if copying_on => {
+                                                state
+                                                    .metrics
+                                                    .bytes_sent
+                                                    .fetch_add(sent, Ordering::Relaxed);
+                                            }
+                                            Ok(sent) => {
+                                                Box::pin(Self::copy_drained(
+                                                    tr,
+                                                    matches!(msg.msg_type, MessageType::CopyDone),
+                                                    session,
+                                                    state,
+                                                    config,
+                                                ))
+                                                .await;
+                                                state
+                                                    .metrics
+                                                    .bytes_sent
+                                                    .fetch_add(sent, Ordering::Relaxed);
+                                            }
+                                            Err(e) => {
+                                                let err = e.to_string();
+                                                let client_gone = e.class.is_client_error();
+                                                let ended = e.progress.terminal || e.progress.raw;
+                                                if !client_gone && !ended {
+                                                    Self::record_backend_failure_class(
+                                                        state, &node, e.class, &err,
+                                                    );
+                                                }
+                                                Box::pin(Self::abandon_conn(
+                                                    conns, &node, session, state,
+                                                ))
+                                                .await;
+                                                if client_gone {
+                                                    return Err(e.error);
+                                                }
+                                                if ended {
+                                                    return Ok(true);
+                                                }
+                                                // Backend fault mid-COPY drain: tell the
+                                                // client (08006) and close — every tr_mode.
+                                                let in_tx = session
+                                                    .in_transaction
+                                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                                let _ = Self::tr_send_error(
+                                                    stream,
+                                                    "08006",
+                                                    &format!(
+                                                        "backend {} failed during COPY ({}); connection closed",
+                                                        node, err
+                                                    ),
+                                                    in_tx,
+                                                    true,
+                                                )
+                                                .await;
+                                                return Ok(true);
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    // The client is streaming COPY frames but the
+                                    // backend connection is gone (dropped/redialed).
+                                    // Silently discarding them hangs the client
+                                    // forever; instead tell it the copy failed and
+                                    // return it to a clean idle state. Only a COPY
+                                    // in progress, though: a session idle under
+                                    // transaction/statement pooling has no
+                                    // connection, and a stray CopyData/CopyDone/
+                                    // CopyFail there (pgx sends CopyDone after a
+                                    // COPY that failed or was refused at once) is
+                                    // ignored, as PostgreSQL ignores it; an answer
+                                    // would put every later reply one behind.
+                                    if session
+                                        .copy_in_progress
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                    {
+                                        session
+                                            .copy_in_progress
+                                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                                        // Its CopyDone/CopyFail, now or after more
+                                        // CopyData, is told the COPY failed.
+                                        copy_lost = true;
+                                        // The query that started the COPY never drains.
+                                        tr.copy_query = None;
+                                        // The COPY aborted — nothing loaded — so discard any
+                                        // deferred invalidation stash, else it would later
+                                        // fire against an unrelated COPY's drain.
+                                        #[cfg(feature = "edge-proxy")]
+                                        {
+                                            *session
+                                                .pending_edge_copy_tables
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()) = None;
+                                        }
+                                    }
+                                    if is_copy_end && std::mem::take(&mut copy_lost) {
+                                        let emsg = Self::create_error_response(
+                                            "57000",
+                                            "COPY aborted: backend connection lost",
+                                        );
+                                        let _ = stream.write_all(&emsg).await;
+                                        // An extended COPY's ReadyForQuery answers
+                                        // the client's next Sync.
+                                        if !std::mem::take(&mut ext_copy) {
+                                            let _ = stream
+                                                .write_all(&Self::create_ready_for_query(b'I'))
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
+                            // A COPY that drained to ReadyForQuery may leave the
+                            // session idle; an extended COPY keeps the permit
+                            // until the Sync that settles it (`tr.ext_copy_end`).
+                            if is_copy_end {
+                                Self::sync_session_gucs(tr, session, &mut synced_guc_state);
+                                // Transaction/Statement pooling: park the
+                                // connection once the session is idle (never
+                                // mid-COPY, mid-transaction or with a cycle still
+                                // open on it)...
+                                #[cfg(feature = "pool-modes")]
+                                if !tr.ext_dispatched && tr.ext_copy_end.is_none() {
+                                    Self::release_to_pool_if_idle(
+                                        conns,
+                                        current_node.as_deref(),
+                                        session,
+                                        state,
+                                        config,
+                                    )
+                                    .await;
+                                }
+                                // ...then return the tenant permit, so the waiter
+                                // it wakes finds the connection parked.
+                                Self::tenant_query_release_if_idle(
+                                    hold,
+                                    session,
+                                    Self::cycle_keeps_permit(
+                                        !pending.is_empty() || held_unnamed.is_some(),
+                                        tr,
+                                        refused_open,
+                                        cycle_node.as_deref(),
+                                        conns,
+                                    ),
+                                    Self::session_locks_held(track_session_locks, conns),
+                                );
+                            }
+                            Ok(false)
+                        })
+                        .await?;
+                        if copy_done_exit {
+                            return Ok(());
                         }
                     }
 
@@ -6755,14 +6811,14 @@ impl ProxyServer {
                     // fabricated ReadyForQuery could mask an open
                     // transaction, COPY or extended cycle.
                     _ => {
-                        Self::refuse_with(
+                        Box::pin(Self::refuse_with(
                             stream,
                             &Self::create_fatal_response(
                                 "08P01",
                                 "unexpected frontend message type",
                             ),
                             state.limits.client_write_timeout,
-                        )
+                        ))
                         .await;
                         return Ok(());
                     }
@@ -6795,7 +6851,15 @@ impl ProxyServer {
         // its Sync), is left to drop (closed → backend rolls back). The
         // tenant permit (`hold`) returns after this, when the loop ends.
         #[cfg(feature = "pool-modes")]
-        Self::park_idle_conns(conns, tr, cycle_node.as_deref(), session, state, config).await;
+        Box::pin(Self::park_idle_conns(
+            conns,
+            tr,
+            cycle_node.as_deref(),
+            session,
+            state,
+            config,
+        ))
+        .await;
 
         Ok(())
     }

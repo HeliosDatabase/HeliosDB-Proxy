@@ -1358,6 +1358,11 @@ pub(super) struct BackendConn {
     /// test_on_acquire = false`), and no request written on it yet: a first
     /// write it refuses reached no backend (`ProxyServer::send_failed`).
     pub(super) unprobed: bool,
+    /// Server-side prepared statement signatures (`name -> Parse payload after name\0`)
+    /// tracked when `[pool_mode] reset_on_owner_change = true` (Row 14). Empty
+    /// (zero allocation) when `reset_on_owner_change` is false.
+    #[cfg(feature = "pool-modes")]
+    pub(super) prepared_sigs: HashMap<String, bytes::Bytes>,
     /// The SQL `PREPARE`d statements (folded names) this socket holds, as
     /// far as the proxy saw (`[pool_mode] prepared_statement_mode =
     /// "track"`).
@@ -1419,6 +1424,8 @@ impl BackendConn {
             _tenant_slot: None,
             opened_at,
             unprobed: false,
+            #[cfg(feature = "pool-modes")]
+            prepared_sigs: HashMap::new(),
             sql_prepared: HashSet::new(),
         }
     }
@@ -1472,7 +1479,7 @@ impl BackendConn {
     /// (`[pool_mode] reset_on_owner_change`). Any change in user, database,
     /// effective role, tenant, session GUC state, or role-change flag produces
     /// a distinct 256-bit digest so state never leaks across identities.
-    #[cfg(feature = "pool-modes")]
+    #[cfg(all(test, feature = "pool-modes"))]
     pub(crate) fn compute_owner_identity_digest(
         user: &str,
         database: &str,
@@ -1490,6 +1497,36 @@ impl BackendConn {
         }
         hasher.update(guc_digest);
         hasher.update([u8::from(has_role_change)]);
+        hasher.finalize().into()
+    }
+
+    /// Compute the domain-separated digest for a full Row 14 [`crate::pool::PoolOwnerKey`]
+    /// including user, database, role, tenant, canonical startup options digest,
+    /// applied GUC digest, and role-change flag.
+    #[cfg(feature = "pool-modes")]
+    pub(crate) fn owner_key_digest(owner: &crate::pool::PoolOwnerKey) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"helios.pool.owner.v2\0");
+        for part in [
+            owner.user.as_str(),
+            owner.database.as_str(),
+            owner.role.as_deref().unwrap_or(""),
+            owner.tenant.as_deref().unwrap_or(""),
+        ] {
+            hasher.update((part.len() as u32).to_be_bytes());
+            hasher.update(part.as_bytes());
+        }
+        hasher.update(owner.startup_options_digest);
+        hasher.update(owner.guc_digest);
+        hasher.update([u8::from(owner.has_role_change)]);
+        match owner.session_id {
+            Some(sid) => {
+                hasher.update([1u8]);
+                hasher.update(sid.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
         hasher.finalize().into()
     }
 
@@ -1542,7 +1579,9 @@ impl BackendConn {
             self.pending_owner_reset = false;
             self.dirty = false;
             self.non_guc_dirty = false;
+            self.session_locks = false;
             self.prepared.clear();
+            self.prepared_sigs.clear();
             self.stale.clear();
             self.unnamed_sig = None;
             self.unnamed_untracked = false;

@@ -604,16 +604,18 @@ impl ProxyServer {
         if validated_query_end.is_none()
             && !crate::protocol::valid_simple_query_payload(&msg.payload)
         {
-            let response = Self::create_fatal_response("08P01", "invalid simple Query payload");
-            client
-                .write_all(&response)
-                .await
-                .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
-            client
-                .shutdown()
-                .await
-                .map_err(|e| ProxyError::client_error(format!("Client shutdown error: {}", e)))?;
-            return Err(ProxyError::Protocol("invalid simple Query payload".into()));
+            return Box::pin(async {
+                let response = Self::create_fatal_response("08P01", "invalid simple Query payload");
+                client
+                    .write_all(&response)
+                    .await
+                    .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
+                client.shutdown().await.map_err(|e| {
+                    ProxyError::client_error(format!("Client shutdown error: {}", e))
+                })?;
+                Err(ProxyError::Protocol("invalid simple Query payload".into()))
+            })
+            .await;
         }
         // `[batch]` (W05-3): the client loop's verdict on coalescing this
         // statement, consumed here so a re-execution is never coalesced.
@@ -629,33 +631,40 @@ impl ProxyServer {
             let raw_sql = facts.sql;
             if explain_helios::may_be_explain_helios(raw_sql) {
                 if let Some((fmt, inner_sql)) = explain_helios::parse_explain_helios(raw_sql) {
-                    let report = Self::explain_for_session(session, state, config, &inner_sql);
-                    let rfq = session.last_rfq_status.load(Ordering::Relaxed);
-                    let wire = report.encode_pg_wire(fmt, rfq);
-                    client.write_all(&wire).await.map_err(|e| {
-                        ProxyError::client_error(format!("Client write error: {}", e))
-                    })?;
-                    return Ok((None, wire.len() as u64));
+                    return Box::pin(async {
+                        let report = Self::explain_for_session(session, state, config, &inner_sql);
+                        let rfq = session.last_rfq_status.load(Ordering::Relaxed);
+                        let wire = report.encode_pg_wire(fmt, rfq);
+                        client.write_all(&wire).await.map_err(|e| {
+                            ProxyError::client_error(format!("Client write error: {}", e))
+                        })?;
+                        Ok((None, wire.len() as u64))
+                    })
+                    .await;
                 }
             }
             if Self::may_be_resume_token_sql(raw_sql) {
                 if let Some(res) =
                     Box::pin(Self::maybe_handle_resume_token_sql(raw_sql, session, state)).await
                 {
-                    match res {
-                        Ok(wire) => {
-                            client.write_all(&wire).await.map_err(|e| {
-                                ProxyError::client_error(format!("Client write error: {}", e))
-                            })?;
-                            return Ok((None, wire.len() as u64));
+                    return Box::pin(async {
+                        match res {
+                            Ok(wire) => {
+                                client.write_all(&wire).await.map_err(|e| {
+                                    ProxyError::client_error(format!("Client write error: {}", e))
+                                })?;
+                                Ok((None, wire.len() as u64))
+                            }
+                            Err(reason) => {
+                                let sent = Self::write_statement_refusal(
+                                    client, session, "22023", &reason,
+                                )
+                                .await?;
+                                Ok((None, sent))
+                            }
                         }
-                        Err(reason) => {
-                            let sent =
-                                Self::write_statement_refusal(client, session, "22023", &reason)
-                                    .await?;
-                            return Ok((None, sent));
-                        }
-                    }
+                    })
+                    .await;
                 }
             }
         }
@@ -693,12 +702,12 @@ impl ProxyServer {
             ))
             .await
             {
-                let sent = Self::write_statement_refusal(
+                let sent = Box::pin(Self::write_statement_refusal(
                     client,
                     session,
                     refusal.sqlstate(),
                     &refusal.message,
-                )
+                ))
                 .await?;
                 return Ok((None, sent));
             }
@@ -732,7 +741,7 @@ impl ProxyServer {
                             let status = session.last_rfq_status.load(Ordering::Relaxed);
                             match Self::synthesise_cached_response(bytes, status) {
                                 Ok(reply) => {
-                                    client.write_all(&reply).await.map_err(|e| {
+                                    Box::pin(client.write_all(&reply)).await.map_err(|e| {
                                         ProxyError::client_error(format!(
                                             "Client write error: {}",
                                             e
@@ -765,12 +774,12 @@ impl ProxyServer {
                     }
                 }
                 Err(refusal) => {
-                    let sent = Self::write_statement_refusal(
+                    let sent = Box::pin(Self::write_statement_refusal(
                         client,
                         session,
                         refusal.sqlstate(),
                         &refusal.message,
-                    )
+                    ))
                     .await?;
                     return Ok((None, sent));
                 }
@@ -784,9 +793,9 @@ impl ProxyServer {
         let cycle = continues_cycle.filter(|cycle| conns.contains_key(cycle.node));
         if let Some(cycle) = cycle.filter(|_| state.sharding.is_some()) {
             let statement = [(facts.sql.to_string(), Vec::new())];
-            Self::check_open_cycle(
+            Box::pin(Self::check_open_cycle(
                 client, cycle.node, &statement, conns, session, state, config,
-            )
+            ))
             .await?;
         }
 
@@ -831,12 +840,12 @@ impl ProxyServer {
             Option::<crate::lsn::CausalTokenError>::None,
         );
         if let Some(err) = resume_token_err {
-            let sent = Self::write_statement_refusal(
+            let sent = Box::pin(Self::write_statement_refusal(
                 client,
                 session,
                 "22023",
                 &format!("invalid helios.resume_token hint: {err}"),
-            )
+            ))
             .await?;
             return Ok((None, sent));
         }
@@ -865,8 +874,7 @@ impl ProxyServer {
             .await
             {
                 let reply = Self::branch_refusal_reply(&refusal, session, true);
-                client
-                    .write_all(&reply)
+                Box::pin(client.write_all(&reply))
                     .await
                     .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
                 return Ok((None, reply.len() as u64));
@@ -1056,12 +1064,12 @@ impl ProxyServer {
             None => None,
             Some(Ok(address)) => Some(address),
             Some(Err(reason)) => {
-                let sent = Self::write_statement_refusal(
+                let sent = Box::pin(Self::write_statement_refusal(
                     client,
                     session,
                     UNKNOWN_TARGET_SQLSTATE,
                     &reason,
-                )
+                ))
                 .await?;
                 return Ok((None, sent));
             }
@@ -1147,7 +1155,7 @@ impl ProxyServer {
                     resp.extend_from_slice(&Self::create_ready_for_query(
                         session.last_rfq_status.load(Ordering::Relaxed),
                     ));
-                    client.write_all(&resp).await.map_err(|e| {
+                    Box::pin(client.write_all(&resp)).await.map_err(|e| {
                         ProxyError::client_error(format!("Client write error: {}", e))
                     })?;
                     return Ok((None, resp.len() as u64));
@@ -1212,36 +1220,42 @@ impl ProxyServer {
                 BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
                 return Err(e);
             }
-            Box::pin(Self::offload_refused(state, session, &target, &e)).await;
-            offloaded = false;
-            target = Self::choose_target_node(
-                false,
-                None,
-                current_node,
-                ReadRoute::Home,
-                session,
-                state,
-                config,
-            )
-            .await?
-            .0;
-            #[cfg(all(
-                feature = "pool-modes",
-                any(feature = "query-cache", feature = "edge-proxy")
-            ))]
-            {
-                leased_here = !conns.contains_key(&target);
-            }
-            if let Err(e) = Self::ensure_conn_boxed(conns, &target, session, config, state).await {
-                Self::record_backend_failure_class(
+            Box::pin(async {
+                Self::offload_refused(state, session, &target, &e).await;
+                offloaded = false;
+                target = Self::choose_target_node(
+                    false,
+                    None,
+                    current_node,
+                    ReadRoute::Home,
+                    session,
                     state,
-                    &target,
-                    Self::classify_proxy_error(&e),
-                    &e.to_string(),
-                );
-                BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                return Err(e);
-            }
+                    config,
+                )
+                .await?
+                .0;
+                #[cfg(all(
+                    feature = "pool-modes",
+                    any(feature = "query-cache", feature = "edge-proxy")
+                ))]
+                {
+                    leased_here = !conns.contains_key(&target);
+                }
+                if let Err(e) =
+                    Self::ensure_conn_boxed(conns, &target, session, config, state).await
+                {
+                    Self::record_backend_failure_class(
+                        state,
+                        &target,
+                        Self::classify_proxy_error(&e),
+                        &e.to_string(),
+                    );
+                    BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                    return Err(e);
+                }
+                Ok::<(), ProxyError>(())
+            })
+            .await?;
         }
         // An offloaded read runs with the session's settings mirrored onto
         // the standby connection; if that cannot be done, the home serves it.
@@ -1260,40 +1274,51 @@ impl ProxyServer {
             ))
             .await
         {
-            if strict {
-                let why = "the session's settings could not be applied there";
-                let reason = Self::placed_node_unusable(&target, why);
-                return Box::pin(Self::refuse_placed_read(client, session, &reason, true)).await;
-            }
-            served_by_standby = false;
-            mirrored = false;
-            target = Self::choose_target_node(
-                false,
-                None,
-                current_node,
-                ReadRoute::Home,
-                session,
-                state,
-                config,
-            )
-            .await?
-            .0;
-            #[cfg(all(
-                feature = "pool-modes",
-                any(feature = "query-cache", feature = "edge-proxy")
-            ))]
-            {
-                leased_here = !conns.contains_key(&target);
-            }
-            if let Err(e) = Self::ensure_conn_boxed(conns, &target, session, config, state).await {
-                Self::record_backend_failure_class(
+            if let Some(answered) = Box::pin(async {
+                if strict {
+                    let why = "the session's settings could not be applied there";
+                    let reason = Self::placed_node_unusable(&target, why);
+                    return Self::refuse_placed_read(client, session, &reason, true)
+                        .await
+                        .map(Some);
+                }
+                served_by_standby = false;
+                mirrored = false;
+                target = Self::choose_target_node(
+                    false,
+                    None,
+                    current_node,
+                    ReadRoute::Home,
+                    session,
                     state,
-                    &target,
-                    Self::classify_proxy_error(&e),
-                    &e.to_string(),
-                );
-                BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                return Err(e);
+                    config,
+                )
+                .await?
+                .0;
+                #[cfg(all(
+                    feature = "pool-modes",
+                    any(feature = "query-cache", feature = "edge-proxy")
+                ))]
+                {
+                    leased_here = !conns.contains_key(&target);
+                }
+                if let Err(e) =
+                    Self::ensure_conn_boxed(conns, &target, session, config, state).await
+                {
+                    Self::record_backend_failure_class(
+                        state,
+                        &target,
+                        Self::classify_proxy_error(&e),
+                        &e.to_string(),
+                    );
+                    BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                    return Err(e);
+                }
+                Ok(None)
+            })
+            .await?
+            {
+                return Ok(answered);
             }
         }
         if served_by_standby {
@@ -1382,13 +1407,15 @@ impl ProxyServer {
         };
 
         #[cfg(feature = "edge-proxy")]
-        let mut edge_ctx: Option<(
+        type EdgeCtx = (
             crate::edge::CacheKey,
             Vec<String>,
             u64,
             u64,
             std::time::Duration,
-        )> = if !cache_read_eligible
+        );
+        #[cfg(feature = "edge-proxy")]
+        let mut edge_ctx: Option<Box<EdgeCtx>> = if !cache_read_eligible
             || is_write
             || continues_cycle.is_some()
             || !config.edge.enabled
@@ -1407,46 +1434,46 @@ impl ProxyServer {
                     .in_transaction
                     .load(std::sync::atomic::Ordering::Relaxed)
             {
-                // Tenant identity + result-affecting startup params
-                // (TimeZone, options=-c..., extra_float_digits, ...) all
-                // partition the key: identical SQL under a different
-                // session environment must not share a slot.
-                let (database, user, session_vars) = {
-                    let vars = session.variables.read().await;
-                    let database = vars
-                        .get("database")
-                        .cloned()
-                        .unwrap_or_else(|| "default".to_string());
-                    let user = vars.get("user").cloned().unwrap_or_default();
-                    let mut rest: Vec<(String, String)> = vars
-                        .iter()
-                        .filter(|(k, _)| k.as_str() != "database" && k.as_str() != "user")
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    rest.sort();
-                    (database, user, rest)
-                };
-                let mut session_vars = session_vars;
-                // The synthetic key is internal; it also separates startup
-                // parameters whose names happen to match it.
-                if namespace != [0; 32] {
-                    session_vars.push((
-                        "__helios_effective_backend_scope".to_string(),
-                        format!("{namespace:02x?}"),
-                    ));
-                }
-                let fp = crate::edge::fingerprint::analyze_with(
-                    sql,
-                    &database,
-                    &user,
-                    &session_vars,
-                    edge_verbatim,
-                );
-                // A proven integer literal has no backend relation dependency.
-                // Every other table-free shape still declines caching.
-                if fp.tables.is_empty() && !crate::replay_sql::literal_scalar_select(sql) {
-                    None
-                } else {
+                match Box::pin(async {
+                    // Tenant identity + result-affecting startup params
+                    // (TimeZone, options=-c..., extra_float_digits, ...) all
+                    // partition the key: identical SQL under a different
+                    // session environment must not share a slot.
+                    let (database, user, mut session_vars) = {
+                        let vars = session.variables.read().await;
+                        let database = vars
+                            .get("database")
+                            .cloned()
+                            .unwrap_or_else(|| "default".to_string());
+                        let user = vars.get("user").cloned().unwrap_or_default();
+                        let mut rest: Vec<(String, String)> = vars
+                            .iter()
+                            .filter(|(k, _)| k.as_str() != "database" && k.as_str() != "user")
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        rest.sort();
+                        (database, user, rest)
+                    };
+                    // The synthetic key is internal; it also separates startup
+                    // parameters whose names happen to match it.
+                    if namespace != [0; 32] {
+                        session_vars.push((
+                            "__helios_effective_backend_scope".to_string(),
+                            format!("{namespace:02x?}"),
+                        ));
+                    }
+                    let fp = crate::edge::fingerprint::analyze_with(
+                        sql,
+                        &database,
+                        &user,
+                        &session_vars,
+                        edge_verbatim,
+                    );
+                    // A proven integer literal has no backend relation dependency.
+                    // Every other table-free shape still declines caching.
+                    if fp.tables.is_empty() && !crate::replay_sql::literal_scalar_select(sql) {
+                        return Ok::<_, ProxyError>(Ok(None));
+                    }
                     let key = crate::edge::CacheKey {
                         fingerprint: fp.fingerprint,
                         params_hash: fp.params_hash,
@@ -1471,7 +1498,7 @@ impl ProxyServer {
                             untouched_lease,
                         )
                         .await;
-                        return Ok((None, entry.response_bytes.len() as u64));
+                        return Ok(Err((None, entry.response_bytes.len() as u64)));
                     }
                     // Miss: stamp the read before it reaches a backend, in
                     // the INVALIDATION clock's domain. Home role: mint from
@@ -1498,7 +1525,18 @@ impl ProxyServer {
                         .as_ref()
                         .and_then(|t| t.min_in(sql))
                         .map_or(default_ttl, |t| t.min(default_ttl));
-                    Some((key, fp.tables, read_version, inval_epoch, ttl))
+                    Ok(Ok(Some(Box::new((
+                        key,
+                        fp.tables,
+                        read_version,
+                        inval_epoch,
+                        ttl,
+                    )))))
+                })
+                .await?
+                {
+                    Ok(ctx) => ctx,
+                    Err(hit) => return Ok(hit),
                 }
             } else {
                 None
@@ -1514,13 +1552,15 @@ impl ProxyServer {
         // once instead of twice. A `cache=skip` read keeps no context, so no
         // capture is armed for it.
         #[cfg(feature = "query-cache")]
-        let mut cache_ctx: Option<(crate::cache::CacheContext, crate::cache::QueryPrep)> =
-            if !cache_read_eligible || is_write || continues_cycle.is_some() || cache_refused {
-                None
-            } else if let (Some(qc), Some(namespace)) =
-                (state.query_cache.as_ref(), effective_namespace)
-            {
-                let sql = facts.sql();
+        let mut cache_ctx: Option<
+            Box<(crate::cache::CacheContext, crate::cache::QueryPrep)>,
+        > = if !cache_read_eligible || is_write || continues_cycle.is_some() || cache_refused {
+            None
+        } else if let (Some(qc), Some(namespace)) =
+            (state.query_cache.as_ref(), effective_namespace)
+        {
+            let sql = facts.sql();
+            match Box::pin(async {
                 match Self::cacheable_read_ctx(
                     session,
                     facts.is_cacheable_read(&state.volatile_scan),
@@ -1572,15 +1612,21 @@ impl ProxyServer {
                                 untouched_lease,
                             )
                             .await;
-                            return Ok((None, result.data.len() as u64));
+                            return Ok::<_, ProxyError>(Err((None, result.data.len() as u64)));
                         }
-                        prep.storable().then_some((ctx, prep))
+                        Ok(Ok(prep.storable().then(|| Box::new((ctx, prep)))))
                     }
-                    None => None,
+                    None => Ok(Ok(None)),
                 }
-            } else {
-                None
-            };
+            })
+            .await?
+            {
+                Ok(ctx) => ctx,
+                Err(hit) => return Ok(hit),
+            }
+        } else {
+            None
+        };
 
         // PX-F05 (`[cache] dependency_resolution`): merge known catalog
         // dependencies before fetch, pre-flight refuse when configured with
@@ -1610,53 +1656,60 @@ impl ProxyServer {
                 .filter(|_| ((query_fill || edge_fill) && !served_by_standby) || refuse_check)
                 .and_then(|scope| Self::cache_deps_lookup(state, facts.sql(), &scope));
             if deps.is_some() {
-                let refused = match Box::pin(Self::cache_deps_preflight_refuse(
-                    client,
-                    conns.get_mut(&target).expect("just ensured"),
-                    session,
-                    state,
-                    config,
-                    &target,
-                    &mut deps,
-                ))
-                .await
-                {
-                    Ok(refused) => refused,
-                    Err(e) => {
-                        Self::send_failed(conns, &target, &e, session, state);
-                        BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                        Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
-                        return Err(e);
-                    }
-                };
-                if refused {
-                    let response = super::cache_deps::unsupported_refuse_frames();
-                    Self::write_scope_rejection(
+                if let Some(refused_reply) = Box::pin(async {
+                    let refused = match Box::pin(Self::cache_deps_preflight_refuse(
                         client,
-                        &response,
-                        state.limits.client_write_timeout,
-                    )
-                    .await?;
-                    Self::tally_frames(session, &response);
-                    Self::note_ready_for_query(session, b'I', true);
-                    return Ok((Some(target), response.len() as u64));
+                        conns.get_mut(&target).expect("just ensured"),
+                        session,
+                        state,
+                        config,
+                        &target,
+                        &mut deps,
+                    ))
+                    .await
+                    {
+                        Ok(refused) => refused,
+                        Err(e) => {
+                            Self::send_failed(conns, &target, &e, session, state);
+                            BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                            Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
+                            return Err(e);
+                        }
+                    };
+                    if refused {
+                        let response = super::cache_deps::unsupported_refuse_frames();
+                        Self::write_scope_rejection(
+                            client,
+                            &response,
+                            state.limits.client_write_timeout,
+                        )
+                        .await?;
+                        Self::tally_frames(session, &response);
+                        Self::note_ready_for_query(session, b'I', true);
+                        return Ok(Some((Some(target.clone()), response.len() as u64)));
+                    }
+                    Ok::<_, ProxyError>(None)
+                })
+                .await?
+                {
+                    return Ok(refused_reply);
                 }
             }
-            deps
+            deps.map(Box::new)
         };
         #[cfg(feature = "query-cache")]
-        if let (Some(lookup), Some(qc)) = (deps.as_ref(), state.query_cache.as_ref()) {
+        if let (Some(lookup), Some(qc)) = (deps.as_deref(), state.query_cache.as_ref()) {
             if cache_ctx
-                .as_mut()
+                .as_deref_mut()
                 .is_some_and(|(_, prep)| !lookup.apply_query(qc, prep))
             {
                 cache_ctx = None;
             }
         }
         #[cfg(feature = "edge-proxy")]
-        if let Some(lookup) = deps.as_ref() {
+        if let Some(lookup) = deps.as_deref() {
             if edge_ctx
-                .as_mut()
+                .as_deref_mut()
                 .is_some_and(|(_, tables, ..)| !lookup.apply_edge(tables))
             {
                 edge_ctx = None;
@@ -1693,17 +1746,19 @@ impl ProxyServer {
                 return Err(e);
             }
         }
+        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+        struct SimpleCaptureOk {
+            sent: u64,
+            captured: Vec<u8>,
+            rows: usize,
+            scope_stable: bool,
+            scope_probe_failed: bool,
+            resolver_reply: Option<crate::catalog::deps::ResolverReply>,
+        }
         enum SimpleRelayOutcome {
             WriteErr(String),
             #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-            CaptureOk {
-                sent: u64,
-                captured: Vec<u8>,
-                rows: usize,
-                scope_stable: bool,
-                scope_probe_failed: bool,
-                resolver_reply: Option<crate::catalog::deps::ResolverReply>,
-            },
+            CaptureOk(Box<SimpleCaptureOk>),
             StreamOk(u64),
             StreamErr(ResponseFailure),
         }
@@ -1720,7 +1775,10 @@ impl ProxyServer {
             // memo just means the edge gate above, when it is also on, shares that
             // one scan instead of doing its own.
             #[cfg(feature = "pool-modes")]
-            if config.pool_mode.skip_clean_reset && !backend.dirty && facts.leaves_session_state() {
+            if (config.pool_mode.skip_clean_reset || config.pool_mode.reset_on_owner_change)
+                && !backend.dirty
+                && facts.leaves_session_state()
+            {
                 backend.dirty = true;
             }
             #[cfg(feature = "pool-modes")]
@@ -1770,7 +1828,9 @@ impl ProxyServer {
                             backend.owner_role_changed = false;
                             backend.dirty = false;
                             backend.non_guc_dirty = false;
+                            backend.session_locks = false;
                             backend.prepared.clear();
+                            backend.prepared_sigs.clear();
                             backend.stale.clear();
                             None
                         }
@@ -1935,14 +1995,14 @@ impl ProxyServer {
                             } else {
                                 false
                             };
-                            SimpleRelayOutcome::CaptureOk {
+                            SimpleRelayOutcome::CaptureOk(Box::new(SimpleCaptureOk {
                                 sent,
                                 captured,
                                 rows,
                                 scope_stable,
                                 scope_probe_failed,
                                 resolver_reply,
-                            }
+                            }))
                         }
                         Err(e) => SimpleRelayOutcome::StreamErr(e),
                     }
@@ -2000,105 +2060,121 @@ impl ProxyServer {
                 Err(e)
             }
             #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-            SimpleRelayOutcome::CaptureOk {
-                sent,
-                captured,
-                rows,
-                scope_stable,
-                scope_probe_failed,
-                resolver_reply,
-            } => {
-                #[cfg(not(any(feature = "query-cache", feature = "query-analytics")))]
-                let _ = rows;
-                #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
-                let note = if notes {
-                    Self::response_note_take(session)
-                } else {
-                    super::policy::ResponseNote::default()
-                };
-                #[cfg(feature = "circuit-breaker")]
-                Self::circuit_record_response(state, &target, &note);
-                // One conversion; both caches then share the refcounted buffer (no per-miss memcpy, F20).
-                let body = Self::captured_body(captured);
-                let deps_store = match deps.as_ref() {
-                    Some(lookup) if scope_stable => {
-                        Box::pin(Self::cache_deps_settle(
-                            state,
-                            config,
-                            lookup,
-                            resolver_reply,
-                        ))
-                        .await
-                    }
-                    _ => super::cache_deps::DepsStore::Store {
-                        resolved: Vec::new(),
-                        opaque: false,
-                    },
-                };
-                #[cfg(feature = "edge-proxy")]
-                if let Some((key, mut tables, read_version, inval_epoch, ttl)) = edge_ctx {
-                    let keyed_as_now = edge_verbatim
-                        || !state
-                            .heliosdb_backend
-                            .load(std::sync::atomic::Ordering::Acquire);
-                    if scope_stable && keyed_as_now && deps_store.edge_may_store(&mut tables) {
-                        let entry = crate::edge::CacheEntry {
-                            version: read_version,
-                            response_bytes: body.clone(),
-                            tables,
-                            expires_at: std::time::Instant::now() + ttl,
-                        };
-                        let stored = if config.edge.role == crate::edge::EdgeRole::Edge {
-                            state.edge_cache.insert_if_epoch(key, entry, inval_epoch)
-                        } else {
-                            state.edge_cache.insert_if_fresh(key, entry)
-                        };
-                        if !stored {
-                            tracing::debug!(
-                                target: "helios::edge",
-                                "edge store skipped — invalidation raced the read"
-                            );
+            SimpleRelayOutcome::CaptureOk(ok) => {
+                Box::pin(async {
+                    let SimpleCaptureOk {
+                        sent,
+                        captured,
+                        rows,
+                        scope_stable,
+                        scope_probe_failed,
+                        resolver_reply,
+                    } = *ok;
+                    #[cfg(not(any(feature = "query-cache", feature = "query-analytics")))]
+                    let _ = rows;
+                    #[cfg(any(feature = "query-analytics", feature = "circuit-breaker"))]
+                    let note = if notes {
+                        Self::response_note_take(session)
+                    } else {
+                        super::policy::ResponseNote::default()
+                    };
+                    #[cfg(feature = "circuit-breaker")]
+                    Self::circuit_record_response(state, &target, &note);
+                    // One conversion; both caches then share the refcounted buffer (no per-miss memcpy, F20).
+                    let body = Self::captured_body(captured);
+                    let deps_store = match deps.as_deref() {
+                        Some(lookup) if scope_stable => {
+                            Box::pin(Self::cache_deps_settle(
+                                state,
+                                config,
+                                lookup,
+                                resolver_reply,
+                            ))
+                            .await
+                        }
+                        _ => super::cache_deps::DepsStore::Store {
+                            resolved: Vec::new(),
+                            opaque: false,
+                        },
+                    };
+                    #[cfg(feature = "edge-proxy")]
+                    if let Some(edge) = edge_ctx {
+                        let (key, mut tables, read_version, inval_epoch, ttl) = *edge;
+                        let keyed_as_now = edge_verbatim
+                            || !state
+                                .heliosdb_backend
+                                .load(std::sync::atomic::Ordering::Acquire);
+                        if scope_stable && keyed_as_now && deps_store.edge_may_store(&mut tables) {
+                            let entry = crate::edge::CacheEntry {
+                                version: read_version,
+                                response_bytes: body.clone(),
+                                tables,
+                                expires_at: std::time::Instant::now() + ttl,
+                            };
+                            let stored = if config.edge.role == crate::edge::EdgeRole::Edge {
+                                state.edge_cache.insert_if_epoch(key, entry, inval_epoch)
+                            } else {
+                                state.edge_cache.insert_if_fresh(key, entry)
+                            };
+                            if !stored {
+                                tracing::debug!(
+                                    target: "helios::edge",
+                                    "edge store skipped — invalidation raced the read"
+                                );
+                            }
                         }
                     }
-                }
-                #[cfg(feature = "query-cache")]
-                if let (Some((ctx, prep)), Some(qc)) =
-                    (cache_ctx.as_ref(), state.query_cache.as_ref())
-                {
-                    if scope_stable && deps_store.query_may_store(qc, prep) {
-                        Box::pin(qc.put_prepared(
-                            facts.sql,
-                            ctx,
-                            prep,
-                            body.clone(),
-                            rows,
-                            std::time::Duration::ZERO,
+                    #[cfg(feature = "query-cache")]
+                    if let (Some(ctx_prep), Some(qc)) =
+                        (cache_ctx.as_deref(), state.query_cache.as_ref())
+                    {
+                        let (ctx, prep) = ctx_prep;
+                        if scope_stable && deps_store.query_may_store(qc, prep) {
+                            Box::pin(qc.put_prepared(
+                                facts.sql,
+                                ctx,
+                                prep,
+                                body.clone(),
+                                rows,
+                                std::time::Duration::ZERO,
+                            ))
+                            .await;
+                        }
+                    }
+                    let _ = body;
+                    if scope_probe_failed {
+                        Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
+                    }
+                    #[cfg(feature = "pool-modes")]
+                    if !scope_probe_failed
+                        && config.pool_mode.reset_on_owner_change
+                        && !session.last_response_error.load(Ordering::Relaxed)
+                        && super::sql_prepared::may_change(facts.sql())
+                    {
+                        if let Some(bc) = conns.get_mut(&target) {
+                            Self::apply_simple_prepared_effects(bc, facts.sql());
+                        }
+                    }
+                    // TR-07: the capture relay has no journal handle; reconcile
+                    // the transaction state from the status it recorded.
+                    Self::journal_observe_status(session, state).await;
+                    Self::tenant_latency_record(state, session, tenant_started);
+                    #[cfg(feature = "query-analytics")]
+                    if let (Some(sql), Some(started)) = (analytics_sql.as_deref(), started) {
+                        Box::pin(Self::record_analytics(
+                            state,
+                            session,
+                            sql,
+                            &target,
+                            started.elapsed(),
+                            rows as u64,
+                            Self::analytics_error(&note),
                         ))
                         .await;
                     }
-                }
-                let _ = body;
-                if scope_probe_failed {
-                    Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
-                }
-                // TR-07: the capture relay has no journal handle; reconcile
-                // the transaction state from the status it recorded.
-                Self::journal_observe_status(session, state).await;
-                Self::tenant_latency_record(state, session, tenant_started);
-                #[cfg(feature = "query-analytics")]
-                if let (Some(sql), Some(started)) = (analytics_sql.as_deref(), started) {
-                    Box::pin(Self::record_analytics(
-                        state,
-                        session,
-                        sql,
-                        &target,
-                        started.elapsed(),
-                        rows as u64,
-                        Self::analytics_error(&note),
-                    ))
-                    .await;
-                }
-                Ok((Some(target), sent))
+                    Ok((Some(target), sent))
+                })
+                .await
             }
             SimpleRelayOutcome::StreamOk(sent) => {
                 Self::tenant_latency_record(state, session, tenant_started);
@@ -2146,6 +2222,15 @@ impl ProxyServer {
                         Self::analytics_error(&note),
                     ))
                     .await;
+                }
+                #[cfg(feature = "pool-modes")]
+                if config.pool_mode.reset_on_owner_change
+                    && !session.last_response_error.load(Ordering::Relaxed)
+                    && super::sql_prepared::may_change(facts.sql())
+                {
+                    if let Some(bc) = conns.get_mut(&target) {
+                        Self::apply_simple_prepared_effects(bc, facts.sql());
+                    }
                 }
                 Ok((Some(target), sent))
             }
@@ -2339,13 +2424,17 @@ impl ProxyServer {
             if let Some(sql) = route_sql {
                 if explain_helios::may_be_explain_helios(sql) {
                     if let Some((fmt, inner_sql)) = explain_helios::parse_explain_helios(sql) {
-                        let report = Self::explain_for_session(session, state, config, &inner_sql);
-                        let rfq = session.last_rfq_status.load(Ordering::Relaxed);
-                        let wire = report.encode_pg_wire_extended(fmt, rfq, batch);
-                        client.write_all(&wire).await.map_err(|e| {
-                            ProxyError::client_error(format!("Client write error: {}", e))
-                        })?;
-                        return Ok((None, wire.len() as u64));
+                        return Box::pin(async {
+                            let report =
+                                Self::explain_for_session(session, state, config, &inner_sql);
+                            let rfq = session.last_rfq_status.load(Ordering::Relaxed);
+                            let wire = report.encode_pg_wire_extended(fmt, rfq, batch);
+                            client.write_all(&wire).await.map_err(|e| {
+                                ProxyError::client_error(format!("Client write error: {}", e))
+                            })?;
+                            Ok((None, wire.len() as u64))
+                        })
+                        .await;
                     }
                 }
             }
@@ -2360,7 +2449,7 @@ impl ProxyServer {
         #[cfg(feature = "rate-limiting")]
         let limited = match continues_cycle {
             None => {
-                Self::rate_limit_check(
+                Box::pin(Self::rate_limit_check(
                     session,
                     state,
                     config,
@@ -2375,14 +2464,14 @@ impl ProxyServer {
                         )
                     },
                     |scope| Self::batch_cost(scope, &ext, registry),
-                )
+                ))
                 .await
             }
             Some(cycle) => {
                 if cycle.runs {
-                    Self::rate_limit_pace(session, state, config, |scope| {
+                    Box::pin(Self::rate_limit_pace(session, state, config, |scope| {
                         Self::batch_cost(scope, &ext, registry)
-                    })
+                    }))
                     .await;
                 }
                 None
@@ -2395,8 +2484,7 @@ impl ProxyServer {
                     session.last_rfq_status.load(Ordering::Relaxed),
                 ));
             }
-            client
-                .write_all(&resp)
+            Box::pin(client.write_all(&resp))
                 .await
                 .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
             return Ok((None, resp.len() as u64));
@@ -2475,9 +2563,9 @@ impl ProxyServer {
                 }
                 if state.sharding.is_some() {
                     let bound = Self::bound_statements(&ext, registry);
-                    Self::check_open_cycle(
+                    Box::pin(Self::check_open_cycle(
                         client, cycle.node, &bound, conns, session, state, config,
-                    )
+                    ))
                     .await?;
                 }
                 Some(cycle.node)
@@ -2612,8 +2700,7 @@ impl ProxyServer {
             .await
             {
                 let reply = Self::branch_refusal_reply(&refusal, session, wait_ready);
-                client
-                    .write_all(&reply)
+                Box::pin(client.write_all(&reply))
                     .await
                     .map_err(|e| ProxyError::client_error(format!("Client write error: {}", e)))?;
                 return Ok((None, reply.len() as u64));
@@ -2671,7 +2758,7 @@ impl ProxyServer {
                                     session.last_rfq_status.load(Ordering::Relaxed),
                                 ));
                             }
-                            client.write_all(&resp).await.map_err(|e| {
+                            Box::pin(client.write_all(&resp)).await.map_err(|e| {
                                 ProxyError::client_error(format!("Client write error: {}", e))
                             })?;
                             return Ok((None, resp.len() as u64));
@@ -2802,7 +2889,7 @@ impl ProxyServer {
                             session.last_rfq_status.load(Ordering::Relaxed),
                         ));
                     }
-                    client.write_all(&resp).await.map_err(|e| {
+                    Box::pin(client.write_all(&resp)).await.map_err(|e| {
                         ProxyError::client_error(format!("Client write error: {}", e))
                     })?;
                     return Ok((None, resp.len() as u64));
@@ -2833,15 +2920,15 @@ impl ProxyServer {
             && conns.get(&target).is_none_or(|b| {
                 b.response_buf.is_empty() && !b.unnamed_untracked && !b.unnamed_stale.any()
             }) {
-            match Self::extended_cache_backendless_lookup(
+            match Box::pin(Self::extended_cache_backendless_lookup(
                 client, session, state, config, &target, batch, registry,
-            )
+            ))
             .await?
             {
                 super::ext_cache::BackendlessLookup::Hit(sent) => {
                     return Ok((None, sent));
                 }
-                super::ext_cache::BackendlessLookup::Miss(pre) => Some(pre),
+                super::ext_cache::BackendlessLookup::Miss(pre) => Some(Box::new(pre)),
                 super::ext_cache::BackendlessLookup::Skip => None,
             }
         } else {
@@ -2874,33 +2961,39 @@ impl ProxyServer {
                 return Err(e);
             }
             // The standby cannot take this session: the home (or owning shard primary) serves the batch.
-            Box::pin(Self::offload_refused(state, session, &target, &e)).await;
-            offloaded = false;
-            target = if let Some(primary) = sharded_fallback_primary.take() {
-                primary
-            } else {
-                Self::choose_target_node(
-                    false,
-                    None,
-                    current_node,
-                    ReadRoute::Home,
-                    session,
-                    state,
-                    config,
-                )
-                .await?
-                .0
-            };
-            if let Err(e) = Self::ensure_conn_boxed(conns, &target, session, config, state).await {
-                Self::record_backend_failure_class(
-                    state,
-                    &target,
-                    Self::classify_proxy_error(&e),
-                    &e.to_string(),
-                );
-                BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                return Err(e);
-            }
+            Box::pin(async {
+                Self::offload_refused(state, session, &target, &e).await;
+                offloaded = false;
+                target = if let Some(primary) = sharded_fallback_primary.take() {
+                    primary
+                } else {
+                    Self::choose_target_node(
+                        false,
+                        None,
+                        current_node,
+                        ReadRoute::Home,
+                        session,
+                        state,
+                        config,
+                    )
+                    .await?
+                    .0
+                };
+                if let Err(e) =
+                    Self::ensure_conn_boxed(conns, &target, session, config, state).await
+                {
+                    Self::record_backend_failure_class(
+                        state,
+                        &target,
+                        Self::classify_proxy_error(&e),
+                        &e.to_string(),
+                    );
+                    BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                    return Err(e);
+                }
+                Ok::<(), ProxyError>(())
+            })
+            .await?;
         }
         // An offloaded batch runs with the session's settings mirrored onto
         // the standby connection; if that cannot be done, the home serves it.
@@ -2919,38 +3012,46 @@ impl ProxyServer {
             ))
             .await
         {
-            if strict {
-                let why = "the session's settings could not be applied there";
-                let reason = Self::placed_node_unusable(&target, why);
-                return Box::pin(Self::refuse_placed_read(
-                    client, session, &reason, wait_ready,
-                ))
-                .await;
-            }
-            target = if let Some(primary) = sharded_fallback_primary.take() {
-                primary
-            } else {
-                Self::choose_target_node(
-                    false,
-                    None,
-                    current_node,
-                    ReadRoute::Home,
-                    session,
-                    state,
-                    config,
-                )
-                .await?
-                .0
-            };
-            if let Err(e) = Self::ensure_conn_boxed(conns, &target, session, config, state).await {
-                Self::record_backend_failure_class(
-                    state,
-                    &target,
-                    Self::classify_proxy_error(&e),
-                    &e.to_string(),
-                );
-                BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                return Err(e);
+            if let Some(answered) = Box::pin(async {
+                if strict {
+                    let why = "the session's settings could not be applied there";
+                    let reason = Self::placed_node_unusable(&target, why);
+                    return Self::refuse_placed_read(client, session, &reason, wait_ready)
+                        .await
+                        .map(Some);
+                }
+                target = if let Some(primary) = sharded_fallback_primary.take() {
+                    primary
+                } else {
+                    Self::choose_target_node(
+                        false,
+                        None,
+                        current_node,
+                        ReadRoute::Home,
+                        session,
+                        state,
+                        config,
+                    )
+                    .await?
+                    .0
+                };
+                if let Err(e) =
+                    Self::ensure_conn_boxed(conns, &target, session, config, state).await
+                {
+                    Self::record_backend_failure_class(
+                        state,
+                        &target,
+                        Self::classify_proxy_error(&e),
+                        &e.to_string(),
+                    );
+                    BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                    return Err(e);
+                }
+                Ok(None)
+            })
+            .await?
+            {
+                return Ok(answered);
             }
         } else if offloaded {
             state
@@ -2969,7 +3070,6 @@ impl ProxyServer {
             Strategy::LeastConnections | Strategy::PowerOfTwo
         )
         .then(|| state.node_slots.track_inflight(&target));
-        let backend = conns.get_mut(&target).expect("just ensured");
 
         // With sharding, a Flush batch that only prepares must not hold what
         // the client sends next on this shard: that may belong to another
@@ -2990,6 +3090,120 @@ impl ProxyServer {
         // answering the batch.
         let mut skipping = !starts_cycle && session.cycle_errored.load(Ordering::Relaxed);
 
+        // Row 14: when `[pool_mode] reset_on_owner_change` is enabled, decide
+        // and apply any owner-change reset BEFORE planning `Close`/`Parse`
+        // ahead frames so that (a) a pipelined `DISCARD ALL` clears stale
+        // server-side prepared statements first (no wasted `Close` and no
+        // skipped re-`Parse`), and (b) non-pipelined paths (Flush, cache,
+        // SQL-reprepare, buffered unread frames) never execute on a dirty
+        // changed-owner socket.
+        #[cfg(feature = "pool-modes")]
+        let need_owner_reset = config.pool_mode.reset_on_owner_change;
+        #[cfg(not(feature = "pool-modes"))]
+        let _need_owner_reset = false;
+        #[cfg(feature = "pool-modes")]
+        let (owner_reset_wire, pre_cache_may_run, pre_needs_sql_reprepare): (
+            Vec<u8>,
+            Option<bool>,
+            Option<bool>,
+        ) = if need_owner_reset {
+            Box::pin(async {
+                #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                let cache_may_run = starts_cycle
+                    && wait_ready
+                    && conns
+                        .get(&target)
+                        .is_some_and(|b| b.response_buf.is_empty())
+                    && Self::extended_cache_open(session, state, config);
+                #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+                let cache_may_run = false;
+                let needs_sql_reprepare = starts_cycle
+                    && !skipping
+                    && session.sql_prepared_live.load(Ordering::Relaxed)
+                    && (unnamed.is_some() || !super::sql_prepared::uses_prior_unnamed(batch));
+                let owner = Self::pool_owner_key_for(session, false).await;
+                let owner_digest = BackendConn::owner_key_digest(&owner);
+                let can_pipeline_reset = starts_cycle
+                    && wait_ready
+                    && !settles
+                    && !cache_may_run
+                    && !needs_sql_reprepare
+                    && conns
+                        .get(&target)
+                        .is_some_and(|b| b.response_buf.is_empty());
+                if can_pipeline_reset {
+                    let backend = conns.get_mut(&target).expect("just ensured");
+                    let wire = backend
+                        .plan_owner_transition(
+                            owner_digest,
+                            owner.has_role_change,
+                            &config.pool_mode.reset_query,
+                        )
+                        .unwrap_or_default();
+                    Ok::<_, ProxyError>((wire, Some(cache_may_run), Some(needs_sql_reprepare)))
+                } else {
+                    let pending = conns.get(&target).is_some_and(|b| b.pending_owner_reset);
+                    if pending {
+                        let reset_err = {
+                            let backend = conns.get_mut(&target).expect("just ensured");
+                            let reset_sql =
+                                if backend.owner_role_changed || backend.applied_guc_role {
+                                    let base = config.pool_mode.reset_query.trim();
+                                    let base = if base.is_empty() { "DISCARD ALL" } else { base };
+                                    format!("RESET SESSION AUTHORIZATION; RESET ROLE; {base}")
+                                } else {
+                                    config.pool_mode.reset_query.clone()
+                                };
+                            match Box::pin(Self::reset_backend(
+                                &mut backend.stream,
+                                &reset_sql,
+                                state.limits.backend_write_timeout,
+                                state.limits.max_backend_frame_bytes,
+                            ))
+                            .await
+                            {
+                                Ok(_) => {
+                                    backend.owner_key_hash = Some(owner_digest);
+                                    backend.owner_role_changed = owner.has_role_change;
+                                    backend.pending_owner_reset = false;
+                                    backend.dirty = false;
+                                    backend.non_guc_dirty = false;
+                                    backend.session_locks = false;
+                                    backend.prepared.clear();
+                                    backend.prepared_sigs.clear();
+                                    backend.stale.clear();
+                                    backend.unnamed_sig = None;
+                                    backend.unnamed_untracked = false;
+                                    backend.unnamed_stale = UnnamedStale::default();
+                                    None
+                                }
+                                Err(e) => Some(e),
+                            }
+                        };
+                        if let Some(e) = reset_err {
+                            Self::send_failed(conns, &target, &e, session, state);
+                            BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
+                            Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
+                            return Err(e);
+                        }
+                    }
+                    Ok((Vec::new(), Some(cache_may_run), Some(needs_sql_reprepare)))
+                }
+            })
+            .await?
+        } else {
+            (Vec::new(), None, None)
+        };
+        #[cfg(not(feature = "pool-modes"))]
+        let (owner_reset_wire, pre_cache_may_run, pre_needs_sql_reprepare): (
+            Vec<u8>,
+            Option<bool>,
+            Option<bool>,
+        ) = (Vec::new(), None, None);
+        let skip_reset_rfqs = usize::from(!owner_reset_wire.is_empty());
+
+        let backend = conns.get_mut(&target).expect("just ensured");
+
         // What the batch needs on this connection first, in one exchange.
         let mut steps: Vec<Ahead<'_>> = Vec::new();
         let mut wire: Vec<u8> = Vec::new();
@@ -3008,16 +3222,61 @@ impl ProxyServer {
                 }
             }
             // Any referenced named statement this socket is missing is
-            // prepared again from its original `Parse`.
+            // prepared again from its original `Parse`. Under Row 14
+            // (`reset_on_owner_change = true`), skip `Parse` on exact
+            // signature match and prepend `Close(S, name)` + `Parse` when the
+            // server holds a different or unknown signature.
             for name in reprepare.iter().filter(|name| !defines.contains(name)) {
-                if backend.prepared.contains(name) {
-                    continue;
-                }
                 let Some(parse_bytes) = registry.get(name) else {
                     continue; // unknown statement — let the batch surface the error
                 };
+                if backend.prepared.contains(name) {
+                    #[cfg(feature = "pool-modes")]
+                    if need_owner_reset {
+                        let reg_sig = Self::parse_frame_signature_slice(parse_bytes);
+                        let srv_sig = backend.prepared_sigs.get(name).map(Bytes::as_ref);
+                        let sig_matches = matches!(
+                            (srv_sig, reg_sig),
+                            (Some(a), Some(b)) if !a.is_empty() && a == b
+                        );
+                        if sig_matches {
+                            continue;
+                        }
+                        if !steps
+                            .iter()
+                            .any(|step| matches!(step, Ahead::Close(n) if *n == name))
+                        {
+                            Self::push_close_statement(&mut wire, name);
+                            steps.push(Ahead::Close(name));
+                        }
+                        wire.extend_from_slice(parse_bytes);
+                        steps.push(Ahead::Prepare(name));
+                        continue;
+                    }
+                    continue;
+                }
                 wire.extend_from_slice(parse_bytes);
                 steps.push(Ahead::Prepare(name));
+            }
+            // Row 14: on same-owner reuse where the client sends an explicit
+            // named `Parse` for a statement that is already alive on the
+            // backend socket, prepend a pipelined `Close(S, name)` ahead of
+            // `Parse` so PostgreSQL does not reject it with 42P05.
+            #[cfg(feature = "pool-modes")]
+            if need_owner_reset && owner_reset_wire.is_empty() {
+                for name in defines {
+                    let exists_on_backend =
+                        backend.prepared.contains(name) || backend.prepared_sigs.contains_key(name);
+                    if exists_on_backend
+                        && !steps
+                            .iter()
+                            .any(|step| matches!(step, Ahead::Close(n) if *n == name))
+                        && Self::batch_parses_before_close(batch, name)
+                    {
+                        Self::push_close_statement(&mut wire, name);
+                        steps.push(Ahead::Close(name));
+                    }
+                }
             }
         }
         // An unnamed statement or portal the session no longer has (see
@@ -3057,24 +3316,32 @@ impl ProxyServer {
         // cache lookup or SQL-PREPARE exchange, pipeline `Close`/`Parse` frames
         // in the same write as the batch (eliminating the extra `Flush` RTT and
         // avoiding implicit-transaction 25001 hazards on `BEGIN ISOLATION LEVEL`).
-        #[cfg(feature = "pool-modes")]
-        let need_owner_reset = config.pool_mode.reset_on_owner_change;
-        #[cfg(not(feature = "pool-modes"))]
-        let need_owner_reset = false;
-        let eval_ahead_guards = !steps.is_empty() || need_owner_reset;
         #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-        let cache_may_run = eval_ahead_guards
-            && starts_cycle
-            && wait_ready
-            && backend.response_buf.is_empty()
-            && Self::extended_cache_open(session, state, config);
+        let cache_may_run = match pre_cache_may_run {
+            Some(v) => v,
+            None => {
+                !steps.is_empty()
+                    && starts_cycle
+                    && wait_ready
+                    && backend.response_buf.is_empty()
+                    && Self::extended_cache_open(session, state, config)
+            }
+        };
         #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
-        let cache_may_run = false;
-        let needs_sql_reprepare = eval_ahead_guards
-            && starts_cycle
-            && !skipping
-            && session.sql_prepared_live.load(Ordering::Relaxed)
-            && (unnamed.is_some() || !super::sql_prepared::uses_prior_unnamed(batch));
+        let cache_may_run = {
+            let _ = pre_cache_may_run;
+            false
+        };
+        let needs_sql_reprepare = match pre_needs_sql_reprepare {
+            Some(v) => v,
+            None => {
+                !steps.is_empty()
+                    && starts_cycle
+                    && !skipping
+                    && session.sql_prepared_live.load(Ordering::Relaxed)
+                    && (unnamed.is_some() || !super::sql_prepared::uses_prior_unnamed(batch))
+            }
+        };
         let pipeline_ahead = !steps.is_empty()
             && starts_cycle
             && wait_ready
@@ -3133,9 +3400,20 @@ impl ProxyServer {
                     match step {
                         Ahead::Close(name) => {
                             backend.stale.remove(name);
+                            backend.prepared.remove(name);
+                            #[cfg(feature = "pool-modes")]
+                            backend.prepared_sigs.remove(name);
                         }
                         Ahead::Prepare(name) => {
                             backend.prepared.insert(name.clone());
+                            #[cfg(feature = "pool-modes")]
+                            if need_owner_reset {
+                                if let Some(sig) =
+                                    registry.get(name).and_then(Self::parse_frame_signature)
+                                {
+                                    backend.prepared_sigs.insert(name.clone(), sig);
+                                }
+                            }
                         }
                         Ahead::CloseUnnamed(b'S') => backend.unnamed_sig = None,
                         Ahead::CloseUnnamed(_) => {}
@@ -3162,11 +3440,12 @@ impl ProxyServer {
             && Self::extended_cache_open(session, state, config))
         .then(|| super::ext_cache::CacheableBatch::of(batch, unnamed, registry))
         .flatten()
-        .filter(|plan| Self::extended_cache_candidate(plan, session, state, config));
+        .filter(|plan| Self::extended_cache_candidate(plan, session, state, config))
+        .map(Box::new);
         #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
         let mut cache_fill = None;
         #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-        if let Some(plan) = cache_plan.as_ref() {
+        if let Some(plan) = cache_plan.as_deref() {
             use super::ext_cache::ExtendedLookup;
             let registered = (config.tr_enabled || Self::cache_needs_capture(state))
                 .then(|| (&batch[..], unnamed.map(|(msg, _)| &msg[..])));
@@ -3181,7 +3460,7 @@ impl ProxyServer {
             #[cfg(feature = "query-cache")]
             let looked_up = match pre_cache_lookup {
                 Some(pre) => {
-                    Box::pin(Self::extended_cache_finish_pre(&mut cache_conn, plan, pre)).await
+                    Box::pin(Self::extended_cache_finish_pre(&mut cache_conn, plan, *pre)).await
                 }
                 None => {
                     Box::pin(Self::extended_cache_lookup(
@@ -3201,7 +3480,7 @@ impl ProxyServer {
             .await;
             match looked_up {
                 Ok(ExtendedLookup::Bypass) => {}
-                Ok(ExtendedLookup::Miss(fill)) => cache_fill = Some(fill),
+                Ok(ExtendedLookup::Miss(fill)) => cache_fill = Some(Box::new(fill)),
                 // Answered: by the cache, or by the scope proof's refusal.
                 Ok(ExtendedLookup::Hit(sent) | ExtendedLookup::Rejected(sent)) => {
                     return Ok((Some(target), sent));
@@ -3301,45 +3580,6 @@ impl ProxyServer {
         if !proven {
             backend.forget_cache_scope();
         }
-        // Row 14: when `[pool_mode] reset_on_owner_change` is enabled, compare
-        // the session's owner digest against `backend.owner_key_hash` and
-        // pipeline a single reset `Query` frame ahead of any pipelined
-        // `Parse`/batch in one write whenever the owner changed or a deferred
-        // reset is pending (1 backend RTT instead of 2-3).
-        #[cfg(feature = "pool-modes")]
-        let owner_reset_wire: Vec<u8> = if config.pool_mode.reset_on_owner_change
-            && starts_cycle
-            && wait_ready
-            && !settles
-            && !cache_may_run
-            && !needs_sql_reprepare
-            && backend.response_buf.is_empty()
-        {
-            let (guc_digest, has_role) = {
-                let snap = session.guc_snapshot.lock();
-                (snap.guc_digest, snap.has_role)
-            };
-            let (user, db) = {
-                let vars = session.variables.read().await;
-                (
-                    vars.get("user").cloned().unwrap_or_default(),
-                    vars.get("database").cloned().unwrap_or_default(),
-                )
-            };
-            let tenant = session.tenant.get().map(|p| p.id());
-            let owner_digest = BackendConn::compute_owner_identity_digest(
-                &user, &db, None, tenant, guc_digest, has_role,
-            );
-            backend
-                .plan_owner_transition(owner_digest, has_role, &config.pool_mode.reset_query)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        #[cfg(not(feature = "pool-modes"))]
-        let owner_reset_wire: Vec<u8> = Vec::new();
-        let skip_reset_rfqs = usize::from(!owner_reset_wire.is_empty());
-
         let mirror_flip_epoch = state.mirror.as_ref().map(|m| m.flip_epoch());
         // Write any pipelined owner-reset prefix, pipelined `Close`/`Parse`
         // prefix, any unpromoted unnamed `Parse`, and the extended `batch` in
@@ -3430,7 +3670,9 @@ impl ProxyServer {
         // Parse did not lead the batch). Parked without its reset, the next
         // session leasing it could Bind that statement without a Parse.
         #[cfg(feature = "pool-modes")]
-        if (config.pool_mode.skip_clean_reset || config.pool_mode.multiplex_session_settings)
+        if (config.pool_mode.skip_clean_reset
+            || config.pool_mode.multiplex_session_settings
+            || config.pool_mode.reset_on_owner_change)
             && (!backend.dirty || !backend.non_guc_dirty)
             && unnamed.is_none()
             && Self::batch_parses_unnamed(batch)
@@ -3541,7 +3783,9 @@ impl ProxyServer {
             backend.owner_role_changed = false;
             backend.dirty = false;
             backend.non_guc_dirty = false;
+            backend.session_locks = false;
             backend.prepared.clear();
+            backend.prepared_sigs.clear();
             backend.stale.clear();
             backend.unnamed_sig = None;
             backend.unnamed_untracked = false;
@@ -3554,9 +3798,20 @@ impl ProxyServer {
                 match step {
                     Ahead::Close(name) => {
                         backend.stale.remove(name);
+                        backend.prepared.remove(name);
+                        #[cfg(feature = "pool-modes")]
+                        backend.prepared_sigs.remove(name);
                     }
                     Ahead::Prepare(name) => {
                         backend.prepared.insert(name.clone());
+                        #[cfg(feature = "pool-modes")]
+                        if need_owner_reset {
+                            if let Some(sig) =
+                                registry.get(name).and_then(Self::parse_frame_signature)
+                            {
+                                backend.prepared_sigs.insert(name.clone(), sig);
+                            }
+                        }
                     }
                     Ahead::CloseUnnamed(b'S') => backend.unnamed_sig = None,
                     Ahead::CloseUnnamed(_) => {}
@@ -3620,6 +3875,14 @@ impl ProxyServer {
                     for name in defines {
                         backend.prepared.insert(name.clone());
                     }
+                    #[cfg(feature = "pool-modes")]
+                    if need_owner_reset && !defines.is_empty() {
+                        Self::record_batch_defined_sigs(
+                            batch,
+                            session.cycle_errored.load(Ordering::Relaxed),
+                            &mut backend.prepared_sigs,
+                        );
+                    }
                     // ...and the (re)forwarded unnamed statement. After an error
                     // it may hold another one, or none: the backend refused the
                     // Parse, or skipped it.
@@ -3635,7 +3898,7 @@ impl ProxyServer {
                 }
                 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
                 if let (Some(plan), Some(fill), Some((mut body, cacheable, rows))) =
-                    (cache_plan.as_ref(), cache_fill.take(), captured)
+                    (cache_plan.as_deref(), cache_fill.take(), captured)
                 {
                     // The capture relay has no journal handle; reconcile the
                     // transaction state from the status it recorded.
@@ -3656,7 +3919,7 @@ impl ProxyServer {
                                 node: &target,
                             },
                             plan,
-                            fill,
+                            *fill,
                             Self::captured_body(body),
                             rows,
                         ))
@@ -3960,6 +4223,114 @@ impl ProxyServer {
                         other as char
                     )))
                 }
+            }
+        }
+    }
+
+    /// Extract the canonical signature bytes (`sql\0 + param_count + param_oids`)
+    /// from a full `Parse` wire frame (`b'P'` + 4-byte length + payload).
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn parse_frame_signature(frame: &Bytes) -> Option<Bytes> {
+        if frame.first() != Some(&b'P') || frame.len() < 6 {
+            return None;
+        }
+        let payload = &frame[5..];
+        let name_end = payload.iter().position(|&b| b == 0)?;
+        let sig_start = 5 + name_end + 1;
+        (sig_start <= frame.len()).then(|| frame.slice(sig_start..))
+    }
+
+    /// Borrowed counterpart to [`Self::parse_frame_signature`] for zero-alloc
+    /// signature comparisons on the Row 14 re-prepare path.
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn parse_frame_signature_slice(frame: &[u8]) -> Option<&[u8]> {
+        if frame.first() != Some(&b'P') || frame.len() < 6 {
+            return None;
+        }
+        let payload = &frame[5..];
+        let name_end = payload.iter().position(|&b| b == 0)?;
+        Some(&payload[name_end + 1..])
+    }
+
+    /// Returns `true` when `batch` sends `Parse(name, ...)` before any
+    /// `Close(S, name)` (meaning any pre-existing statement `name` on the
+    /// backend must be closed ahead of `batch` to avoid 42P05). Returns
+    /// `false` for continuation batches (after `Flush`) that do not carry a
+    /// `Parse` frame for `name`.
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn batch_parses_before_close(batch: &[u8], name: &str) -> bool {
+        let mut at = 0usize;
+        while let Some(head) = batch.get(at..at + 5) {
+            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            if len < 4 {
+                break;
+            }
+            let end = at.saturating_add(1).saturating_add(len);
+            let Some(payload) = batch.get(at + 5..end) else {
+                break;
+            };
+            match head[0] {
+                b'C' if Self::stmt_kind_name(payload) == Some(name) => return false,
+                b'P' if Self::parse_stmt_name(payload) == name => return true,
+                _ => {}
+            }
+            at = end;
+        }
+        false
+    }
+
+    /// Record named `Parse` signatures executed in `batch` onto
+    /// `prepared_sigs`. On an errored cycle, store an empty sentinel so later
+    /// `Bind`/`Parse` calls fail-closed (never skipping `Parse` or risking 42P05).
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn record_batch_defined_sigs(
+        batch: &[u8],
+        errored: bool,
+        prepared_sigs: &mut HashMap<String, Bytes>,
+    ) {
+        let mut at = 0usize;
+        while let Some(head) = batch.get(at..at + 5) {
+            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            if len < 4 {
+                break;
+            }
+            let end = at.saturating_add(1).saturating_add(len);
+            let Some(payload) = batch.get(at + 5..end) else {
+                break;
+            };
+            if head[0] == b'P' {
+                let name = Self::parse_stmt_name(payload);
+                if !name.is_empty() {
+                    let sig = if errored {
+                        Bytes::new()
+                    } else {
+                        let name_end = name.len();
+                        Bytes::copy_from_slice(&payload[name_end + 1..])
+                    };
+                    prepared_sigs.insert(name.to_string(), sig);
+                }
+            }
+            at = end;
+        }
+    }
+
+    /// Update `bc`'s server-side prepared statement tracking after a successful
+    /// simple-protocol `DISCARD ALL` / `DEALLOCATE` statement (Row 14).
+    #[cfg(feature = "pool-modes")]
+    fn apply_simple_prepared_effects(bc: &mut BackendConn, sql: &str) {
+        for stmt in super::sql_prepared::statements(sql) {
+            match super::sql_prepared::statement_effect(stmt) {
+                Some(super::sql_prepared::PrepareEffect::DeallocateAll) => {
+                    bc.prepared.clear();
+                    bc.prepared_sigs.clear();
+                    bc.stale.clear();
+                }
+                Some(super::sql_prepared::PrepareEffect::Deallocate(name)) => {
+                    bc.prepared.remove(&name);
+                    bc.prepared_sigs.remove(&name);
+                    bc.stale.remove(&name);
+                }
+                _ => {}
             }
         }
     }
@@ -5890,6 +6261,8 @@ impl ProxyServer {
             if Some(addr.as_str()) == target {
                 for name in left_closed {
                     bc.prepared.remove(name);
+                    #[cfg(feature = "pool-modes")]
+                    bc.prepared_sigs.remove(name);
                 }
                 #[cfg(feature = "pool-modes")]
                 {
@@ -5898,7 +6271,11 @@ impl ProxyServer {
                 }
             } else {
                 for name in closes {
-                    if bc.prepared.remove(name) {
+                    #[cfg(feature = "pool-modes")]
+                    let had_sig = bc.prepared_sigs.remove(name).is_some();
+                    #[cfg(not(feature = "pool-modes"))]
+                    let had_sig = false;
+                    if bc.prepared.remove(name) || had_sig {
                         bc.stale.insert(name.clone());
                     }
                 }

@@ -672,46 +672,106 @@ mod tests {
 
     #[test]
     fn latency_histogram_constant_cost_at_14k_vs_1k() {
-        let early = PluginMetrics::new();
-        // Warm up entry creation.
-        early.record_hook_call("p", HookType::PreQuery, Duration::from_micros(5), true);
-        let t0 = Instant::now();
-        for i in 0..1_000u64 {
-            early.record_hook_call(
-                "p",
-                HookType::PreQuery,
-                Duration::from_micros((i % 200) + 1),
-                true,
-            );
-        }
-        let early_per_call = t0.elapsed().as_nanos() as f64 / 1_000.0;
+        const WINDOW: u64 = 1_000;
+        const WINDOWS: usize = 9;
 
-        let late = PluginMetrics::new();
-        for i in 0..13_000u64 {
-            late.record_hook_call(
-                "p",
-                HookType::PreQuery,
-                Duration::from_micros((i % 200) + 1),
-                true,
-            );
-        }
-        let t1 = Instant::now();
-        for i in 0..1_000u64 {
-            late.record_hook_call(
-                "p",
-                HookType::PreQuery,
-                Duration::from_micros((i % 200) + 1),
-                true,
-            );
-        }
-        let late_per_call = t1.elapsed().as_nanos() as f64 / 1_000.0;
+        let metrics = PluginMetrics::new();
+        // Warm up entry creation so every timed window measures steady-state updates.
+        metrics.record_hook_call("p", HookType::PreQuery, Duration::from_micros(5), true);
+        let (initial_ptr, initial_state_bytes, initial_buckets_bytes) = {
+            let h = metrics
+                .hook_latencies
+                .get(&HookType::PreQuery)
+                .expect("histogram entry created");
+            assert_eq!(h.buckets.len(), HIST_NUM_BUCKETS);
+            (
+                h.buckets.as_ptr(),
+                std::mem::size_of_val(&*h),
+                std::mem::size_of_val(h.buckets.as_ref()),
+            )
+        };
 
-        let h = late.get_hook_latency(HookType::PreQuery);
-        assert_eq!(h.count, 14_000);
+        // Take the minimum of multiple 1k-call windows so a single OS preemption
+        // spike on a shared CI runner cannot cause a false failure.
+        let mut early_min_per_call = f64::INFINITY;
+        for w in 0..WINDOWS {
+            let t0 = Instant::now();
+            for i in 0..WINDOW {
+                metrics.record_hook_call(
+                    "p",
+                    HookType::PreQuery,
+                    Duration::from_micros(((w as u64 * WINDOW + i) % 200) + 1),
+                    true,
+                );
+            }
+            early_min_per_call =
+                early_min_per_call.min(t0.elapsed().as_nanos() as f64 / WINDOW as f64);
+        }
+
+        // Advance from 1 + WINDOWS * WINDOW (9,001) to 14,000 recorded calls.
+        let recorded = 1 + (WINDOWS as u64 * WINDOW);
+        for i in recorded..14_000u64 {
+            metrics.record_hook_call(
+                "p",
+                HookType::PreQuery,
+                Duration::from_micros((i % 200) + 1),
+                true,
+            );
+        }
+        {
+            let h = metrics
+                .hook_latencies
+                .get(&HookType::PreQuery)
+                .expect("histogram entry present at 14k");
+            assert_eq!(h.count, 14_000);
+            assert_eq!(h.buckets.len(), HIST_NUM_BUCKETS);
+            assert_eq!(
+                h.buckets.as_ptr(),
+                initial_ptr,
+                "histogram backing buffer reallocated between 1k and 14k calls"
+            );
+            assert_eq!(std::mem::size_of_val(&*h), initial_state_bytes);
+            assert_eq!(
+                std::mem::size_of_val(h.buckets.as_ref()),
+                initial_buckets_bytes
+            );
+            assert_eq!(h.buckets.iter().sum::<u64>(), 14_000);
+        }
+        assert_eq!(metrics.plugin_stats.len(), 1);
+        assert_eq!(metrics.hook_latencies.len(), 1);
+
+        let mut late_min_per_call = f64::INFINITY;
+        for w in 0..WINDOWS {
+            let t1 = Instant::now();
+            for i in 0..WINDOW {
+                metrics.record_hook_call(
+                    "p",
+                    HookType::PreQuery,
+                    Duration::from_micros(((w as u64 * WINDOW + i) % 200) + 1),
+                    true,
+                );
+            }
+            late_min_per_call =
+                late_min_per_call.min(t1.elapsed().as_nanos() as f64 / WINDOW as f64);
+        }
+
+        let expected_total = 14_000 + (WINDOWS as u64 * WINDOW);
+        {
+            let h = metrics
+                .hook_latencies
+                .get(&HookType::PreQuery)
+                .expect("histogram entry present after late windows");
+            assert_eq!(h.count, expected_total);
+            assert_eq!(h.buckets.len(), HIST_NUM_BUCKETS);
+            assert_eq!(h.buckets.as_ptr(), initial_ptr);
+            assert_eq!(h.buckets.iter().sum::<u64>(), expected_total);
+        }
+        let h = metrics.get_hook_latency(HookType::PreQuery);
+        assert_eq!(h.count, expected_total);
         assert!(h.p50 <= h.p90 && h.p90 <= h.p99 && h.p99 <= h.max);
         assert!(
-            late_per_call <= early_per_call * 4.0 + 2_000.0,
-            "expected O(1) per-call cost: early={early_per_call:.1}ns late={late_per_call:.1}ns"
+            late_min_per_call <= early_min_per_call * 4.0 + 2_000.0,
+            "expected O(1) per-call cost: early_min={early_min_per_call:.1}ns late_min={late_min_per_call:.1}ns"
         );
     }
 }
