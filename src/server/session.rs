@@ -1623,7 +1623,11 @@ impl BackendConn {
 
     /// Decide whether switching this connection to `new_owner_hash` requires a
     /// pipelined reset frame (Row 14): same owner on a clean socket skips the
-    /// reset; any owner change or dirty/pending flag emits a reset frame.
+    /// reset; any owner change or pending reset emits a reset frame. Do NOT
+    /// reset mid-lease solely because `self.non_guc_dirty || self.session_locks`
+    /// became `true` during the current client's active transaction — pool
+    /// checkout (`ConnectionOwnerState::needs_reset_for`) sets
+    /// `self.pending_owner_reset` for the next borrower.
     #[cfg(feature = "pool-modes")]
     pub(crate) fn plan_owner_transition(
         &mut self,
@@ -1635,9 +1639,9 @@ impl BackendConn {
         let fresh_clean = self.owner_key_hash.is_none()
             && !self.pending_owner_reset
             && !self.dirty
-            && !self.non_guc_dirty;
-        let needs_reset =
-            self.pending_owner_reset || (!fresh_clean && (!same_owner || self.non_guc_dirty));
+            && !self.non_guc_dirty
+            && !self.session_locks;
+        let needs_reset = self.pending_owner_reset || (!fresh_clean && !same_owner);
         if needs_reset {
             let role_reset = self.owner_role_changed || self.applied_guc_role;
             let wire = Self::build_owner_reset_wire(reset_query, role_reset);

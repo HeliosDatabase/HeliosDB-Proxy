@@ -1022,8 +1022,10 @@ impl ProxyServer {
                     if let Some(bc) = conns.get_mut(target) {
                         let same_owner = owner_state.last_owner().is_some()
                             && !owner_state.owner_changed(&owner);
-                        let ps = owner_state.take_prepared_state();
+                        // Compute `needs_reset_for` BEFORE taking `prepared_state` so
+                        // `has_same_owner_reset_state()` sees `non_guc_dirty || session_locks`.
                         bc.pending_owner_reset = owner_state.needs_reset_for(&owner);
+                        let ps = owner_state.take_prepared_state();
                         bc.owner_role_changed =
                             owner_state.last_owner().is_some_and(|o| o.has_role_change);
                         if same_owner && !bc.pending_owner_reset {

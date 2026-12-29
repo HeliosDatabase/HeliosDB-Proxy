@@ -179,13 +179,22 @@ pub struct PoolModeConfig {
     /// explicitly enabled.
     #[serde(default)]
     pub multiplex_session_settings: bool,
-    /// Opt-in deferred owner-change reset (Transaction/Statement pooling):
-    /// when `true`, a pooled backend connection skips its release reset if the
-    /// next borrower shares the same `(user, database, role, tenant, GUC)`
-    /// owner identity, and pipelines a single reset frame ahead of the next
-    /// extended batch whenever the owner changes (Row 14). Defaults to `false`
-    /// until validated on the live transaction-mode gate.
-    #[serde(default)]
+    /// Deferred owner-change reset (Transaction/Statement pooling; no-op in
+    /// `session` mode): when `true` (default in 4.0), a pooled backend
+    /// connection skips its release reset if the next borrower shares the same
+    /// `(user, database, role, tenant, startup options, tracked GUCs,
+    /// role_changed)` owner identity and the previous lease did not touch
+    /// non-GUC session state (`TEMP TABLE`, `LISTEN`, `WITH HOLD` cursors, SQL
+    /// `PREPARE`, direct `set_config(..., false)`, untracked `SET`s) or
+    /// session-level advisory locks. Any owner change or flagged non-GUC/lock
+    /// state triggers a fail-closed `DISCARD ALL` (with `RESET SESSION
+    /// AUTHORIZATION; RESET ROLE;` when role changed) before the next
+    /// borrower's first statement (Row 14). Set `false` for strict
+    /// PgBouncer-compatible unconditional resets on every release. Note:
+    /// opaque PL/pgSQL functions calling `set_config(..., false)` internally
+    /// cannot be statically seen from client SQL; set `false` if such
+    /// functions mutate session GUCs across same-owner clients.
+    #[serde(default = "default_true")]
     pub reset_on_owner_change: bool,
     /// Opt-in deferred backend checkout (Transaction/Statement pooling): when
     /// `true`, newly connected clients do not pin a dedicated backend socket
@@ -240,7 +249,7 @@ impl Default for PoolModeConfig {
             prepared_statement_mode: default_prepared_statement_mode(),
             skip_clean_reset: false,
             multiplex_session_settings: false,
-            reset_on_owner_change: false,
+            reset_on_owner_change: true,
             deferred_backend_checkout: false,
         }
     }

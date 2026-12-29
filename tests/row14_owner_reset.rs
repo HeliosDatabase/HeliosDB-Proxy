@@ -631,9 +631,28 @@ impl RawPgClient {
 }
 
 #[test]
-fn reset_on_owner_change_default_is_false() {
+fn reset_on_owner_change_default_is_true() {
     let cfg = ProxyConfig::default();
-    assert!(!cfg.pool_mode.reset_on_owner_change);
+    assert!(cfg.pool_mode.reset_on_owner_change);
+    let omitted: ProxyConfig = toml::from_str(
+        r#"
+listen_address = "127.0.0.1:6432"
+[pool_mode]
+mode = "transaction"
+"#,
+    )
+    .unwrap();
+    assert!(omitted.pool_mode.reset_on_owner_change);
+    let explicit_false: ProxyConfig = toml::from_str(
+        r#"
+listen_address = "127.0.0.1:6432"
+[pool_mode]
+mode = "transaction"
+reset_on_owner_change = false
+"#,
+    )
+    .unwrap();
+    assert!(!explicit_false.pool_mode.reset_on_owner_change);
 }
 
 #[tokio::test]
@@ -1004,7 +1023,7 @@ async fn dual_identity_100k_statements_zero_leak_across_users_gucs_and_roles() {
         server_role = Some(role);
 
         prepared.dirty = true;
-        prepared.non_guc_dirty = true;
+        prepared.non_guc_dirty = false;
         prepared.role_changed = owner.has_role_change;
         owner_state.mark_dirty();
         owner_state.set_prepared_state(Some(prepared));
@@ -1210,6 +1229,420 @@ async fn dual_identity_100k_statements_zero_leak_across_users_gucs_and_roles() {
     drop(id_b);
     drop(bob);
     server.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    let _ = pg.stop.send(());
+}
+
+/// Stateful mock backend for same-owner non-GUC and session advisory lock
+/// regression tests: tracks `temp_tables`, `listens`, `locks`, `held_cursors`,
+/// `app_k`, transaction status (`I`/`T`), and `DISCARD ALL` count on a single
+/// pooled backend socket.
+struct StateMockPg {
+    addr: SocketAddr,
+    discard_alls: Arc<AtomicUsize>,
+    dials: Arc<AtomicUsize>,
+    stop: oneshot::Sender<()>,
+}
+
+impl StateMockPg {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let discard_alls = Arc::new(AtomicUsize::new(0));
+        let dials = Arc::new(AtomicUsize::new(0));
+        let (stop, mut stop_rx) = oneshot::channel::<()>();
+
+        let d_clone = Arc::clone(&discard_alls);
+        let n_clone = Arc::clone(&dials);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    res = listener.accept() => {
+                        let Ok((sock, _)) = res else { break; };
+                        let _ = sock.set_nodelay(true);
+                        let da = Arc::clone(&d_clone);
+                        let nl = Arc::clone(&n_clone);
+                        tokio::spawn(async move { Self::serve(sock, da, nl).await; });
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            discard_alls,
+            dials,
+            stop,
+        }
+    }
+
+    async fn serve(
+        mut sock: TcpStream,
+        discard_alls: Arc<AtomicUsize>,
+        dials: Arc<AtomicUsize>,
+    ) {
+        let mut startup_user = String::new();
+        loop {
+            let mut hdr = [0u8; 8];
+            if sock.read_exact(&mut hdr).await.is_err() {
+                return;
+            }
+            let len = u32::from_be_bytes(hdr[0..4].try_into().unwrap()) as usize;
+            let code = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+            if code == 80877103 {
+                let _ = sock.write_all(b"N").await;
+                continue;
+            }
+            let mut body = vec![0u8; len.saturating_sub(8)];
+            if sock.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            let mut pos = 0;
+            while pos < body.len() && body[pos] != 0 {
+                let ke = body[pos..].iter().position(|&b| b == 0).unwrap_or(0);
+                let k = String::from_utf8_lossy(&body[pos..pos + ke]).into_owned();
+                pos += ke + 1;
+                let ve = body[pos..].iter().position(|&b| b == 0).unwrap_or(0);
+                let v = String::from_utf8_lossy(&body[pos..pos + ve]).into_owned();
+                pos += ve + 1;
+                if k == "user" {
+                    startup_user = v;
+                }
+            }
+            break;
+        }
+        if startup_user != "healthprobe" {
+            dials.fetch_add(1, Ordering::AcqRel);
+        }
+        let hello = [
+            wire(b'R', &[0, 0, 0, 0]),
+            wire(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]),
+            wire(b'Z', b"I"),
+        ]
+        .concat();
+        if sock.write_all(&hello).await.is_err() {
+            return;
+        }
+
+        #[derive(Default)]
+        struct S {
+            temp_tables: Vec<String>,
+            listens: Vec<String>,
+            locks: Vec<String>,
+            held_cursors: Vec<String>,
+            app_k: String,
+            tx_status: u8,
+            prepared: HashMap<String, String>,
+            bound_sql: String,
+        }
+        impl S {
+            fn exec(&mut self, sql: &str, discard_alls: &AtomicUsize) -> Vec<u8> {
+                let mut out = Vec::new();
+                for raw in sql.split(';') {
+                    let s = raw.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let u = s.to_ascii_uppercase();
+                    if u == "BEGIN" || u == "BEGIN TRANSACTION" {
+                        self.tx_status = b'T';
+                        out.extend(wire(b'C', b"BEGIN\0"));
+                    } else if u == "COMMIT" || u == "END" {
+                        self.tx_status = b'I';
+                        out.extend(wire(b'C', b"COMMIT\0"));
+                    } else if u == "DISCARD ALL" {
+                        discard_alls.fetch_add(1, Ordering::AcqRel);
+                        self.temp_tables.clear();
+                        self.listens.clear();
+                        self.locks.clear();
+                        self.held_cursors.clear();
+                        self.app_k = "unset".to_string();
+                        self.prepared.clear();
+                        self.bound_sql.clear();
+                        out.extend(wire(b'C', b"DISCARD ALL\0"));
+                    } else if u == "RESET SESSION AUTHORIZATION" || u == "RESET ROLE" {
+                        out.extend(wire(b'C', b"RESET\0"));
+                    } else if u.starts_with("CREATE TEMP TABLE ") {
+                        let rest = s["CREATE TEMP TABLE ".len()..].trim();
+                        let name = rest.split(['(', ' ']).next().unwrap_or("").to_string();
+                        self.temp_tables.push(name);
+                        out.extend(wire(b'C', b"CREATE TABLE\0"));
+                    } else if u.starts_with("INSERT INTO ") {
+                        out.extend(wire(b'C', b"INSERT 0 1\0"));
+                    } else if u.starts_with("LISTEN ") {
+                        self.listens.push(s["LISTEN ".len()..].trim().to_string());
+                        out.extend(wire(b'C', b"LISTEN\0"));
+                    } else if u.contains("PG_ADVISORY_LOCK(") {
+                        self.locks.push(s.to_string());
+                        out.extend(encode_text_row("pg_advisory_lock", ""));
+                    } else if u.contains("PG_ADVISORY_UNLOCK_ALL()") {
+                        self.locks.clear();
+                        out.extend(encode_text_row("pg_advisory_unlock_all", ""));
+                    } else if u.starts_with("DECLARE ") && u.contains("WITH HOLD") {
+                        let name = s["DECLARE ".len()..]
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        self.held_cursors.push(name);
+                        out.extend(wire(b'C', b"DECLARE CURSOR\0"));
+                    } else if u.contains("SET_CONFIG(") {
+                        self.app_k = "v".to_string();
+                        out.extend(encode_text_row("set_config", "v"));
+                    } else if u.starts_with("SET ") {
+                        self.app_k = "v".to_string();
+                        out.extend(wire(b'C', b"SET\0"));
+                    } else if u.starts_with("SELECT") {
+                        let snap = format!(
+                            "temps={}|listens={}|locks={}|cursors={}|app_k={}",
+                            self.temp_tables.join(","),
+                            self.listens.join(","),
+                            self.locks.len(),
+                            self.held_cursors.join(","),
+                            self.app_k,
+                        );
+                        out.extend(encode_text_row("snap", &snap));
+                    } else {
+                        out.extend(wire(b'C', b"OK\0"));
+                    }
+                }
+                out
+            }
+        }
+        let mut st = S {
+            app_k: String::from("unset"),
+            tx_status: b'I',
+            ..Default::default()
+        };
+
+        let mut reply = Vec::new();
+        loop {
+            let mut hdr = [0u8; 5];
+            if sock.read_exact(&mut hdr).await.is_err() {
+                return;
+            }
+            let len = u32::from_be_bytes(hdr[1..].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len - 4];
+            if sock.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            match hdr[0] {
+                b'X' => return,
+                b'Q' => {
+                    let sql = String::from_utf8_lossy(&body[..body.len().saturating_sub(1)]);
+                    let out = st.exec(&sql, &discard_alls);
+                    let z = wire(b'Z', &[st.tx_status]);
+                    if sock.write_all(&[out, z].concat()).await.is_err() {
+                        return;
+                    }
+                }
+                b'P' => {
+                    let ne = body.iter().position(|&b| b == 0).unwrap_or(0);
+                    let name = String::from_utf8_lossy(&body[..ne]).into_owned();
+                    let qe = body[ne + 1..].iter().position(|&b| b == 0).unwrap_or(0);
+                    let sql = String::from_utf8_lossy(&body[ne + 1..ne + 1 + qe]).into_owned();
+                    st.prepared.insert(name, sql);
+                    reply.extend(wire(b'1', &[]));
+                }
+                b'B' => {
+                    let pe = body.iter().position(|&b| b == 0).unwrap_or(0);
+                    let se = body[pe + 1..].iter().position(|&b| b == 0).unwrap_or(0);
+                    let name = String::from_utf8_lossy(&body[pe + 1..pe + 1 + se]).into_owned();
+                    st.bound_sql = st.prepared.get(&name).cloned().unwrap_or_default();
+                    reply.extend(wire(b'2', &[]));
+                }
+                b'E' => {
+                    let sql = st.bound_sql.clone();
+                    reply.extend(st.exec(&sql, &discard_alls));
+                }
+                b'C' => {
+                    if body.first() == Some(&b'S') && body.len() > 1 {
+                        let name =
+                            String::from_utf8_lossy(&body[1..body.len() - 1]).into_owned();
+                        st.prepared.remove(&name);
+                    }
+                    reply.extend(wire(b'3', &[]));
+                }
+                b'S' => {
+                    reply.extend(wire(b'Z', &[st.tx_status]));
+                    if sock.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                    reply.clear();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn ext_exec(sql: &str) -> Vec<u8> {
+    [pg_parse("", sql, &[]), pg_bind(""), pg_execute(), pg_sync()].concat()
+}
+
+#[tokio::test]
+async fn same_owner_non_guc_and_lock_state_resets_before_next_borrower() {
+    let pg = StateMockPg::start().await;
+    let admin_addr = format!("127.0.0.1:{}", free_port());
+    let mut cfg = ProxyConfig {
+        listen_address: "127.0.0.1:0".to_string(),
+        admin_address: admin_addr.clone(),
+        admin_allow_insecure: true,
+        tr_enabled: false,
+        ..Default::default()
+    };
+    cfg.pool.max_connections = 1;
+    cfg.pool.test_on_acquire = false;
+    cfg.pool_mode.mode = PoolingMode::Transaction;
+    cfg.pool_mode.max_pool_size = 1;
+    // Rely on the v4.0.0 default (`reset_on_owner_change = true`).
+    assert!(cfg.pool_mode.reset_on_owner_change);
+    cfg.pool_mode.multiplex_session_settings = false;
+    cfg.pool_mode.deferred_backend_checkout = true;
+    cfg.pool_mode.skip_clean_reset = false;
+    cfg.pool_mode.acquire_timeout_secs = 15;
+    cfg.limits.backend_slot_wait_ms = 15_000;
+    cfg.health.check_interval_secs = 60;
+    cfg.add_node(&pg.addr.to_string(), "primary").unwrap();
+    cfg.validate().unwrap();
+
+    let srv = Arc::new(ProxyServer::new(cfg).unwrap());
+    let run = Arc::clone(&srv);
+    let task = tokio::spawn(async move { run.run().await });
+    let listen = wait_listen(&admin_addr).await;
+
+    let mut c1 = RawPgClient::connect(&listen, "alice", "app").await;
+    let mut c2 = RawPgClient::connect(&listen, "alice", "app").await;
+    let dials_after_connect = pg.dials.load(Ordering::Acquire);
+
+    let clean_snap = "temps=|listens=|locks=0|cursors=|app_k=unset";
+
+    // Clean same-owner reuse must still skip DISCARD ALL (0 resets).
+    assert_eq!(error_code(&c1.exchange(&pg_query("SELECT 1")).await), None);
+    let before_clean = pg.discard_alls.load(Ordering::Acquire);
+    let f = c2.exchange(&pg_query("SELECT 1")).await;
+    assert_eq!(parse_data_row_text(&f).as_deref(), Some(clean_snap));
+    assert_eq!(pg.discard_alls.load(Ordering::Acquire), before_clean);
+
+    // Every non-GUC / lock / set_config state class on BOTH simple and extended protocol
+    // must trigger a fail-closed DISCARD ALL before Client 2's statement.
+    let cases = [
+        ("temp_table_simple", pg_query("CREATE TEMP TABLE tmp_a(id int)")),
+        ("temp_table_ext", ext_exec("CREATE TEMP TABLE tmp_a(id int)")),
+        ("listen_simple", pg_query("LISTEN ch_a")),
+        ("listen_ext", ext_exec("LISTEN ch_a")),
+        ("advisory_lock_simple", pg_query("SELECT pg_advisory_lock(42)")),
+        ("advisory_lock_ext", ext_exec("SELECT pg_advisory_lock(42)")),
+        (
+            "with_hold_cursor_simple",
+            pg_query("DECLARE c_hold CURSOR WITH HOLD FOR SELECT 1"),
+        ),
+        (
+            "with_hold_cursor_ext",
+            ext_exec("DECLARE c_hold CURSOR WITH HOLD FOR SELECT 1"),
+        ),
+        (
+            "set_config_simple",
+            pg_query("SELECT set_config('app.k', 'v', false)"),
+        ),
+        (
+            "set_config_ext",
+            ext_exec("SELECT set_config('app.k', 'v', false)"),
+        ),
+    ];
+    for (label, stmt) in cases {
+        let before = pg.discard_alls.load(Ordering::Acquire);
+        assert_eq!(error_code(&c1.exchange(&stmt).await), None, "{label} c1");
+        let f2 = c2.exchange(&pg_query("SELECT 1")).await;
+        assert_eq!(error_code(&f2), None, "{label} c2");
+        assert_eq!(
+            parse_data_row_text(&f2).as_deref(),
+            Some(clean_snap),
+            "{label} leaked state to same-owner c2"
+        );
+        assert!(
+            pg.discard_alls.load(Ordering::Acquire) > before,
+            "{label} did not trigger DISCARD ALL before same-owner c2"
+        );
+    }
+
+    // Inside Client 1's own explicit transaction, `tmp_b` MUST survive across
+    // statements (no mid-lease DISCARD ALL), and MUST reset before Client 2.
+    let before_tx = pg.discard_alls.load(Ordering::Acquire);
+    assert_eq!(error_code(&c1.exchange(&pg_query("BEGIN")).await), None);
+    assert_eq!(
+        error_code(&c1.exchange(&pg_query("CREATE TEMP TABLE tmp_b(id int)")).await),
+        None
+    );
+    assert_eq!(
+        error_code(&c1.exchange(&ext_exec("INSERT INTO tmp_b VALUES (1)")).await),
+        None
+    );
+    let mid = c1.exchange(&ext_exec("SELECT * FROM tmp_b")).await;
+    assert_eq!(
+        parse_data_row_text(&mid).as_deref(),
+        Some("temps=tmp_b|listens=|locks=0|cursors=|app_k=unset"),
+        "temp table dropped mid-transaction"
+    );
+    assert_eq!(pg.discard_alls.load(Ordering::Acquire), before_tx);
+    assert_eq!(error_code(&c1.exchange(&pg_query("COMMIT")).await), None);
+
+    let after_tx = c2.exchange(&pg_query("SELECT 1")).await;
+    assert_eq!(parse_data_row_text(&after_tx).as_deref(), Some(clean_snap));
+    assert!(pg.discard_alls.load(Ordering::Acquire) > before_tx);
+    assert_eq!(pg.dials.load(Ordering::Acquire), dials_after_connect);
+
+    drop(c1);
+    drop(c2);
+    srv.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    let _ = pg.stop.send(());
+}
+
+#[tokio::test]
+async fn session_mode_ignores_reset_on_owner_change() {
+    let pg = StateMockPg::start().await;
+    let admin_addr = format!("127.0.0.1:{}", free_port());
+    let mut cfg = ProxyConfig {
+        listen_address: "127.0.0.1:0".to_string(),
+        admin_address: admin_addr.clone(),
+        admin_allow_insecure: true,
+        tr_enabled: false,
+        ..Default::default()
+    };
+    cfg.pool.max_connections = 2;
+    cfg.pool.test_on_acquire = false;
+    cfg.pool_mode.mode = PoolingMode::Session;
+    cfg.pool_mode.reset_on_owner_change = true;
+    cfg.health.check_interval_secs = 60;
+    cfg.add_node(&pg.addr.to_string(), "primary").unwrap();
+    cfg.validate().unwrap();
+
+    let srv = Arc::new(ProxyServer::new(cfg).unwrap());
+    let run = Arc::clone(&srv);
+    let task = tokio::spawn(async move { run.run().await });
+    let listen = wait_listen(&admin_addr).await;
+
+    let mut c1 = RawPgClient::connect(&listen, "alice", "app").await;
+    assert_eq!(
+        error_code(&c1.exchange(&pg_query("SET app.k = 'v'")).await),
+        None
+    );
+    assert_eq!(
+        error_code(&c1.exchange(&pg_query("CREATE TEMP TABLE tmp_s(id int)")).await),
+        None
+    );
+    let f = c1.exchange(&ext_exec("SELECT 1")).await;
+    assert_eq!(
+        parse_data_row_text(&f).as_deref(),
+        Some("temps=tmp_s|listens=|locks=0|cursors=|app_k=v"),
+        "session mode must never reset a client's own SET or temp table"
+    );
+    assert_eq!(pg.discard_alls.load(Ordering::Acquire), 0);
+
+    drop(c1);
+    srv.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     let _ = pg.stop.send(());
 }

@@ -1796,17 +1796,20 @@ impl ProxyServer {
             // one scan instead of doing its own.
             #[cfg(feature = "pool-modes")]
             if (config.pool_mode.skip_clean_reset || config.pool_mode.reset_on_owner_change)
+                && state.backend_pool.is_some()
                 && !backend.dirty
                 && facts.leaves_session_state()
             {
                 backend.dirty = true;
             }
             #[cfg(feature = "pool-modes")]
-            if config.pool_mode.multiplex_session_settings
+            if (config.pool_mode.multiplex_session_settings
+                || config.pool_mode.reset_on_owner_change)
                 && state.backend_pool.is_some()
                 && !backend.non_guc_dirty
                 && facts.leaves_session_state()
-                && !Self::is_pure_tracked_guc_query(facts.sql())
+                && !(config.pool_mode.multiplex_session_settings
+                    && Self::is_pure_tracked_guc_query(facts.sql()))
             {
                 backend.non_guc_dirty = true;
             }
@@ -1826,8 +1829,10 @@ impl ProxyServer {
                 backend.unnamed_destroyed();
             }
             #[cfg(feature = "pool-modes")]
-            let owner_reset_err =
-                if config.pool_mode.reset_on_owner_change && backend.pending_owner_reset {
+            let owner_reset_err = if config.pool_mode.reset_on_owner_change
+                && state.backend_pool.is_some()
+                && backend.pending_owner_reset
+            {
                     let reset_sql = if backend.owner_role_changed || backend.applied_guc_role {
                         let base = config.pool_mode.reset_query.trim();
                         let base = if base.is_empty() { "DISCARD ALL" } else { base };
@@ -2168,6 +2173,7 @@ impl ProxyServer {
                     #[cfg(feature = "pool-modes")]
                     if !scope_probe_failed
                         && config.pool_mode.reset_on_owner_change
+                        && state.backend_pool.is_some()
                         && !session.last_response_error.load(Ordering::Relaxed)
                         && super::sql_prepared::may_change(facts.sql())
                     {
@@ -2245,6 +2251,7 @@ impl ProxyServer {
                 }
                 #[cfg(feature = "pool-modes")]
                 if config.pool_mode.reset_on_owner_change
+                    && state.backend_pool.is_some()
                     && !session.last_response_error.load(Ordering::Relaxed)
                     && super::sql_prepared::may_change(facts.sql())
                 {
@@ -3122,7 +3129,10 @@ impl ProxyServer {
         // SQL-reprepare, buffered unread frames) never execute on a dirty
         // changed-owner socket.
         #[cfg(feature = "pool-modes")]
-        let need_owner_reset = config.pool_mode.reset_on_owner_change;
+        let need_owner_reset = config.pool_mode.reset_on_owner_change
+            && state.backend_pool.is_some()
+            && (!session.in_transaction.load(Ordering::Relaxed)
+                || conns.get(&target).is_some_and(|b| b.pending_owner_reset));
         #[cfg(not(feature = "pool-modes"))]
         let _need_owner_reset = false;
         #[cfg(feature = "pool-modes")]
@@ -3697,6 +3707,7 @@ impl ProxyServer {
         if (config.pool_mode.skip_clean_reset
             || config.pool_mode.multiplex_session_settings
             || config.pool_mode.reset_on_owner_change)
+            && state.backend_pool.is_some()
             && (!backend.dirty || !backend.non_guc_dirty)
             && unnamed.is_none()
             && Self::batch_parses_unnamed(batch)

@@ -243,11 +243,25 @@ impl ConnectionOwnerState {
         self.last_owner.as_deref() != Some(owner)
     }
 
-    /// Returns `true` when the connection carries un-reset session state AND
-    /// `owner` differs from the owner that produced it, meaning the caller must
-    /// execute (or batch) a reset before running statements for `owner`.
+    /// Returns `true` when persisted server-side state indicates non-GUC
+    /// session mutations (`CREATE TEMP TABLE`, `LISTEN`, `WITH HOLD` cursors,
+    /// SQL `PREPARE`, direct `set_config(..., false)`, untracked `SET`s) or
+    /// session-level advisory locks that must be cleared by a full reset even
+    /// when the next borrower shares the exact same [`PoolOwnerKey`].
+    pub fn has_same_owner_reset_state(&self) -> bool {
+        self.prepared
+            .as_deref()
+            .is_some_and(|ps| ps.non_guc_dirty || ps.session_locks)
+    }
+
+    /// Returns `true` when the connection must execute (or batch) a reset
+    /// before running statements for `owner`: either because the previous
+    /// lease left non-GUC session state or session advisory locks (fail-closed
+    /// even for the same owner), OR because the connection carries un-reset
+    /// session state and `owner` differs from the owner that produced it.
     pub fn needs_reset_for(&self, owner: &PoolOwnerKey) -> bool {
-        self.reset_pending_on_owner_change && self.owner_changed(owner)
+        self.has_same_owner_reset_state()
+            || (self.reset_pending_on_owner_change && self.owner_changed(owner))
     }
 
     /// Whether un-reset session state is currently pending on this connection.
@@ -322,6 +336,49 @@ mod tests {
         assert!(!state.owner_changed(&owner));
         assert!(!state.needs_reset_for(&owner));
         assert!(state.is_dirty());
+    }
+
+    #[test]
+    fn same_owner_resets_when_non_guc_dirty_or_session_locks() {
+        let owner = base_owner(None);
+
+        // Clean prepared-statement signatures and `dirty == true` alone stay reusable.
+        let mut stmt_only = ConnectionOwnerState::with_owner(owner.clone());
+        stmt_only.mark_dirty();
+        let mut stmts = HashMap::new();
+        stmts.insert("P_0".to_string(), bytes::Bytes::from_static(b"SELECT 1\0"));
+        stmt_only.set_prepared_state(Some(Box::new(PooledPreparedState {
+            statements: stmts,
+            dirty: true,
+            non_guc_dirty: false,
+            session_locks: false,
+            ..Default::default()
+        })));
+        assert!(!stmt_only.has_same_owner_reset_state());
+        assert!(!stmt_only.needs_reset_for(&owner));
+
+        // `non_guc_dirty` forces a fail-closed reset even for the exact same owner.
+        let mut non_guc = ConnectionOwnerState::with_owner(owner.clone());
+        non_guc.set_prepared_state(Some(Box::new(PooledPreparedState {
+            non_guc_dirty: true,
+            ..Default::default()
+        })));
+        assert!(non_guc.has_same_owner_reset_state());
+        assert!(non_guc.needs_reset_for(&owner));
+
+        // `session_locks` forces a fail-closed reset even for the exact same owner.
+        let mut locks = ConnectionOwnerState::with_owner(owner.clone());
+        locks.set_prepared_state(Some(Box::new(PooledPreparedState {
+            session_locks: true,
+            ..Default::default()
+        })));
+        assert!(locks.has_same_owner_reset_state());
+        assert!(locks.needs_reset_for(&owner));
+
+        // Clearing via `mark_reset_complete` clears the guard.
+        locks.mark_reset_complete(Some(owner.clone()));
+        assert!(!locks.has_same_owner_reset_state());
+        assert!(!locks.needs_reset_for(&owner));
     }
 
     #[test]

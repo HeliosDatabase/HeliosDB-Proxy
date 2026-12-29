@@ -4599,6 +4599,37 @@ impl ProxyServer {
                                     .reads_pinned
                                     .store(true, std::sync::atomic::Ordering::Relaxed);
                             }
+                            #[cfg(feature = "pool-modes")]
+                            if config.pool_mode.reset_on_owner_change && !session_pooling {
+                                const NON_GUC_MASK: u8 = super::session_bound::TEMP_OBJECTS
+                                    | super::session_bound::HELD_CURSOR
+                                    | super::session_bound::SQL_PREPARED
+                                    | super::session_bound::LISTENING;
+                                if let Some(bc) =
+                                    current_node.as_ref().and_then(|n| conns.get_mut(n))
+                                {
+                                    if (effect.sets & NON_GUC_MASK) != 0
+                                        || fcall == Some(FunctionCallClass::Unknown)
+                                        || ((effect.sets & super::session_bound::SETTINGS) != 0
+                                            && (!config.pool_mode.multiplex_session_settings
+                                                || query_sql.is_some_and(Self::tr_sets_config)))
+                                    {
+                                        bc.non_guc_dirty = true;
+                                    }
+                                    if (effect.sets & super::session_bound::ADVISORY_LOCK) != 0
+                                        || fcall == Some(FunctionCallClass::Unknown)
+                                    {
+                                        bc.session_locks = true;
+                                    } else if !copy_in
+                                        && !session.last_response_error.load(Ordering::Relaxed)
+                                        && (effect.clears & super::session_bound::ADVISORY_LOCK) != 0
+                                        && (effect.sequential & super::session_bound::ADVISORY_LOCK)
+                                            == 0
+                                    {
+                                        bc.session_locks = false;
+                                    }
+                                }
+                            }
                             tr.bound.apply(
                                 effect,
                                 status_before_request,
@@ -6126,6 +6157,39 @@ impl ProxyServer {
                                 );
                                 bound_effect.executed(&ran)
                             };
+                            #[cfg(feature = "pool-modes")]
+                            if config.pool_mode.reset_on_owner_change && !session_pooling {
+                                const NON_GUC_MASK: u8 = super::session_bound::TEMP_OBJECTS
+                                    | super::session_bound::HELD_CURSOR
+                                    | super::session_bound::SQL_PREPARED
+                                    | super::session_bound::LISTENING;
+                                if let Some(bc) =
+                                    current_node.as_ref().and_then(|n| conns.get_mut(n))
+                                {
+                                    if (bound_effect.sets & NON_GUC_MASK) != 0
+                                        || ((bound_effect.sets & super::session_bound::SETTINGS)
+                                            != 0
+                                            && (!config.pool_mode.multiplex_session_settings
+                                                || !session.guc_snapshot.lock().valid))
+                                    {
+                                        bc.non_guc_dirty = true;
+                                    }
+                                    if (bound_effect.sets & super::session_bound::ADVISORY_LOCK) != 0
+                                    {
+                                        bc.session_locks = true;
+                                    } else if wait_ready
+                                        && !ext_failed
+                                        && (bound_effect.clears
+                                            & super::session_bound::ADVISORY_LOCK)
+                                            != 0
+                                        && (bound_effect.sequential
+                                            & super::session_bound::ADVISORY_LOCK)
+                                            == 0
+                                    {
+                                        bc.session_locks = false;
+                                    }
+                                }
+                            }
                             tr.bound.apply(
                                 bound_effect,
                                 status_before,
