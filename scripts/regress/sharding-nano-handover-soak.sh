@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Live HeliosDB-Nano two-shard slot-range handover soak harness.
 #
-# Starts two disposable HeliosDB-Nano containers published to free
+# Starts two disposable HeliosDB-Nano containers over --network host on free
 # loopback ports, runs <proxy-binary> with durable handover state persistence
 # and [switchover] max_hold_ms = 200, executes MOVES slot-range handovers
 # (prepare_handover -> begin_handover -> concurrent moving + disjoint writers
@@ -136,17 +136,19 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "== starting disposable HeliosDB-Nano shards ($NANO_IMAGE) =="
-docker run -d --name "$C_S0" \
+docker run -d --network host --name "$C_S0" \
   -e "HELIOSDB_PASSWORD=$NANO_PASSWORD" \
-  -e "HELIOSDB_TLS=off" \
-  -p "127.0.0.1:${S0_PG_PORT}:5432" \
-  "$NANO_IMAGE" --memory >"$OUT_DIR/nano-s0.cid"
+  --entrypoint /usr/local/bin/heliosdb-nano \
+  "$NANO_IMAGE" \
+  start --memory --listen 127.0.0.1 --port "$S0_PG_PORT" --http-port 0 \
+  --auth scram-sha-256 --physical-replication=false --archive=false >"$OUT_DIR/nano-s0.cid"
 
-docker run -d --name "$C_S1" \
+docker run -d --network host --name "$C_S1" \
   -e "HELIOSDB_PASSWORD=$NANO_PASSWORD" \
-  -e "HELIOSDB_TLS=off" \
-  -p "127.0.0.1:${S1_PG_PORT}:5432" \
-  "$NANO_IMAGE" --memory >"$OUT_DIR/nano-s1.cid"
+  --entrypoint /usr/local/bin/heliosdb-nano \
+  "$NANO_IMAGE" \
+  start --memory --listen 127.0.0.1 --port "$S1_PG_PORT" --http-port 0 \
+  --auth scram-sha-256 --physical-replication=false --archive=false >"$OUT_DIR/nano-s1.cid"
 
 CONFIG_PATH="$WORK_DIR/proxy-nano-soak.toml"
 STATE_PATH="$WORK_DIR/handover_state.json"
