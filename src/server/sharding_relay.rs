@@ -2513,7 +2513,7 @@ impl ProxyServer {
                 let mut lost_addrs: Vec<String> = Vec::new();
                 if let Some(session_conns) = conns {
                     for entry in map.values_mut() {
-                        if is_binary {
+                        if is_binary && !active.is_reference {
                             entry.buf.extend_from_slice(&PG_BINARY_COPY_TRAILER);
                         }
                         let Some(bc) = session_conns.get_mut(&entry.addr) else {
@@ -2629,7 +2629,7 @@ impl ProxyServer {
                 let fail_frame = Message::new(MessageType::CopyFail, fail_body.split()).encode();
                 let mut shard_iter = shards.into_iter();
                 while let Some(mut s) = shard_iter.next() {
-                    if is_binary {
+                    if is_binary && !active.is_reference {
                         s.buf.extend_from_slice(&PG_BINARY_COPY_TRAILER);
                     }
                     let mut write_err = None;
