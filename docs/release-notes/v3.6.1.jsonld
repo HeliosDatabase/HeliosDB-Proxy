@@ -1,0 +1,104 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy#software",
+      "name": "HeliosProxy",
+      "alternateName": [
+        "heliosdb-proxy",
+        "HeliosDB-Proxy",
+        "@heliosdb/proxy"
+      ],
+      "applicationCategory": "DeveloperApplication",
+      "applicationSubCategory": "Database Proxy",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (x86_64, aarch64)",
+      "softwareVersion": "3.6.1",
+      "datePublished": "2026-12-29",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com/heliosproxy.html",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Proxy",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/releases/3.6.1.md",
+      "programmingLanguage": "Rust",
+      "description": "Apache-2.0 single-binary Rust PostgreSQL wire-protocol (v3.0 and PG 18 v3.2) proxy enforcing #![forbid(unsafe_code)], defaulting to thread_per_core runtime (pin_cores = false; work_stealing opt-out), combining connection pooling with fair direct handoff, opt-in owner-change reset reuse, RLS GUC multiplexing, failover-safe Verified Transaction Replay, exact WAL LSN causal read-your-writes, GA coordinator-free 1-hop 16,384-slot sharding, pg_depend-verified L1/L2/L3 caching with HMAC-SHA256 invalidation streams, crash-safe hash-chained audit trail, zero-trust auth, WASM plugins (ABI 1.1), opt-in Open Agent-Data Standards hooks, and HTTP /sql, GraphQL, and 13-tool governed MCP gateways with opt-in OTLP request tracing."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/releases/3.6.1.md",
+      "headline": "HeliosProxy 3.6.1 release notes: GA [sharding], Row 14 owner-change prepared reuse fix, 19.2 KiB idle session footprint, and @heliosdb/proxy npm launcher",
+      "datePublished": "2026-12-29",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/sharding.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/summary.json",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/ha-lab-results.md"
+      ]
+    },
+    {
+      "@type": "Dataset",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/summary.json",
+      "name": "HeliosProxy Durability-Parity Arena, Sharded OLTP, HA Failover & 3.6.x Summary",
+      "description": "Machine-readable summary of HeliosProxy benchmarks including 27 pgbench durability-parity arena runs (HeliosProxy 3.3.1), October 2026 HA chaos lab failover runs (0 lost, 0 phantom, 0 unknown), Criterion cache/journal microbenchmarks, HeliosProxy 3.6.0 user-path and thread_per_core matrix summaries, and HeliosProxy 3.6.1 GA sharding (90/90 4-PG, 0 differ, 30/30 2PC crashes; 100-move Nano kill -9 soak 0 lost/dup; 4/4 real drivers), Row 21 (19,200 B), Row 14 (0 P_0 errors), and 32/32 user-path perf verification.",
+      "datePublished": "2026-12-29",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "creator": {
+        "@type": "Organization",
+        "name": "HeliosDB"
+      },
+      "distribution": {
+        "@type": "DataDownload",
+        "encodingFormat": "application/json",
+        "contentUrl": "https://github.com/HeliosDatabase/HeliosDB-Proxy/raw/main/docs/benchmarks/summary.json"
+      },
+      "measurementTechnique": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/benchmarks/README.md",
+      "variableMeasured": [
+        "pgbench transactions per second (tps)",
+        "pgbench p99 latency (ms)",
+        "idle session footprint (bytes)",
+        "sharding battery differential agreement and crash recovery",
+        "standby read offload rate (pct)"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What changed in HeliosProxy v3.6.1?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosProxy v3.6.1 promotes [sharding] to GA (all 29 remaining known.rs cases closed or explicitly refused with 0A000, 0 silent misroutes), fixes opt-in [pool_mode] reset_on_owner_change = true same-owner prepared-statement reuse (0 P_0 errors; default remains false for 3.6.x), reduces --release idle session footprint from 28.6 KiB to 19,200 B (18.75 KiB), removes unconditional hot-path admission boxing, eliminates the metrics.rs CI timing flake, and wires @heliosdb/proxy npm publishing into release automation."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Is HeliosProxy [sharding] generally available (GA)?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. As of v3.6.1, [sharding] is GA, backed by 90/90 live 4-PG 18.4 sharding_battery passes (2,020 statements, 1,910 agree, 0 differ, 47 refused, 30/30 2PC crashes clean), a live 2-shard HeliosDB-Nano 5.5.0 100-move kill -9 handover soak (0 lost, 0 duplicates), and 4/4 containerized real-driver suites (psycopg 3, asyncpg, pgx/v5, @neondatabase/serverless, and pgjdbc)."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Should I enable [pool_mode] reset_on_owner_change = true?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Keep the default false if you require strict PgBouncer-compatible resets between separate clients sharing the same DB user and GUCs. Enable reset_on_owner_change = true for high-throughput same-owner prepared-statement workloads when clients do not rely on untracked non-GUC state (TEMP TABLE, LISTEN, session advisory locks, WITH HOLD cursors, or PL/pgSQL set_config(..., false)) being cleared between same-owner connections; v3.6.1 measured 0 P_0 errors with +31.8% to +76.4% PG 18.4 read gains and +24.1% to +201.4% HeliosDB-Nano 5.5.0 read gains at c=64."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How do I install HeliosProxy v3.6.1?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Download prebuilt SHA-256-verified Linux (glibc 2.28 or newer) and macOS binaries plus CycloneDX SBOM from GitHub Releases, run scripts/install.sh, run npx @heliosdb/proxy (npm @heliosdb/proxy), pull multi-arch ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.6.1 (linux/amd64 and linux/arm64), install via Homebrew tap HeliosDatabase/homebrew-tap, or install from crates.io via cargo install heliosdb-proxy --locked --features \"all-features,postgres-topology,oads,observability\"."
+          }
+        }
+      ]
+    }
+  ]
+}

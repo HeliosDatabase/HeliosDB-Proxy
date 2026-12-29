@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.1] - 2026-12-29
+
+Hardening, `[sharding]` GA, and `@heliosdb/proxy` npm launcher release. Promotes `[sharding]` from `preview` to **GA** (closing or explicitly refusing all `29` remaining `known.rs` cases with `0` silent misroutes), fixes opt-in `[pool_mode] reset_on_owner_change = true` same-owner prepared-statement reuse (`0` `P_0` / `42P05` errors, `+31.8%..+76.4%` PG read / `+24.1%..+201.4%` Nano read; default remains `false` until `v4.0.0`), cuts `--release` idle session footprint from `28.6 KiB` to `19,200 B` (`18.75 KiB <= 20 KiB`), removes unconditional hot-path admission boxing, eliminates the `metrics.rs` shared-runner timing flake, and wires `@heliosdb/proxy` npm publishing into `release.yml`. Notes: [docs/releases/3.6.1.md](docs/releases/3.6.1.md).
+
+### Changed
+
+- **`[sharding]` promoted to GA:** removed `"preview"` notices across `docs/sharding.md` and `docs/benchmarks/summary.json` after closing or explicitly refusing (`0A000`) all `29` remaining `tests/sharding_battery/known.rs` entries (`12` Fixed, `14` Refused `0A000`, `3` `legacy_v1`-only with `strict_v2` proven Fixed; `0` silent misroutes). Verified live on 4-PG `18.4` (`90/90`, `2,020` stmts, `1,910` agree, `0` differ, `47` refused `2.4%`, `30/30` 2PC crashes clean), 2-shard HeliosDB-Nano `5.5.0` `100`-move `kill -9` handover soak (`PASS`, `0` lost / `0` duplicates), and `4/4` real-driver suites (`psycopg 3`, `asyncpg`, `pgx/v5`, `@neondatabase/serverless`, `pgjdbc`).
+- **`@heliosdb/proxy` npm launcher release automation:** renamed `packaging/npm/package.json` to `@heliosdb/proxy` (`publishConfig.access = "public"`), updated `packaging/npm/README.md` with live `npx @heliosdb/proxy` usage, and added an idempotent `npm-publish` job to `.github/workflows/release.yml` using `NPM_TOKEN`.
+- **`docs/configuration.md`:** documented `[pool_mode] reset_on_owner_change = false` (default, PgBouncer-compatible eager reset) vs. `true` (opt-in high-throughput mode, including the same-owner untracked non-GUC session-state caveat).
+
+### Fixed
+
+- **Row 14 opt-in `[pool_mode] reset_on_owner_change = true` reuse:** persisted server-side prepared-statement signatures (`PooledPreparedState`) on `ConnectionOwnerState`, skipped redundant `Parse` on exact signature match, prepended pipelined `Close(S, name)` before client `Parse` / mismatched signatures, and handled `DEALLOCATE`/`DISCARD ALL` cleanly (`0` `P_0 already exists` errors and `0` cross-identity leaks across 100k dual-identity statements; default stays `false` in `3.6.1`, flip planned for `v4.0.0` with a same-owner `non_guc_dirty || session_locks` reset guard).
+- **Sharding protocol & driver fixes:** fixed split/reference writes, binary parameters, `SET LOCAL`, 1PC barrier, unanswered SQLSTATE `None`, fan-out `IN (...)` DML counts, `asyncpg` binary `RETURNING`, `pgjdbc` `BEGIN + SET LOCAL helios.shard`, binary `COPY` trailer handling for `asyncpg` & `pgx/v5`, and fail-closed refusal on unsupported scatter SQL (`0A000`).
+- **Idle session footprint (`--release`):** cut Row 21 idle session footprint from `28.6 KiB` to **`19,200 B`** (`18.75 KiB <= 20,480 B`) by boxing cold undo/error paths and `BackendConn::prepared_sigs` (`Option<Box<PreparedSigs>>`, `-40 B` inline when disabled).
+- **Hot-path admission boxing eliminated:** guarded `Box::pin(rate_limit_check/pace)` behind `state.rate_limiter.is_some()` on extended protocol and added synchronous `record_anomaly_sql` bypass on simple protocol when no transform policy or rate limiter is active (`32/32` user-path perf cells PASS, `0` regressions `> 3.0%`).
+- **Shared-runner test flake:** stabilized `plugins::metrics::tests::latency_histogram_constant_cost_at_14k_vs_1k` (`src/plugins/metrics.rs`).
+
 ## [3.6.0] - 2026-12-28
 
 Major correctness, performance, observability, and runtime release. Promotes `[runtime] mode = "thread_per_core"` (`pin_cores = false`, `driver = "auto"`) to default with subsystem tuning configs/docs, unifies statement admission and sharded transactions, adds streaming k-way merge and binary `COPY` sharding, replaces the unauthenticated peer cache mesh with an HMAC-SHA256 invalidation stream, adds a crash-safe hash-chained audit trail, upgrades CI integration tests to HeliosDB-Nano `5.5.0`, and commits full `3.6.0` paired user-path and 128-cell matrix benchmark evidence. `[sharding]` remains marked **`preview`**, and `[pool_mode] reset_on_owner_change` defaults to `false`. Notes: [docs/releases/3.6.0.md](docs/releases/3.6.0.md).

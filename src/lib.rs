@@ -41,15 +41,20 @@
 //!
 //! # Tests & Measurements
 //!
-//! - **Tests of `3.6.0`:** `4,021` Rust tests passed (`3,792`
-//!   in `src/`, `21` in the binaries, `207` in `tests/`,
-//!   `1` documentation test) on default `thread_per_core`, including
-//!   `turmoil` deterministic simulation, `proptest` differential fuzz suites,
-//!   and the 30-case real-daemon `fault_matrix`. Live server gates also
-//!   passed: 4-PG 18.4 `sharding_battery` (`89/89`, `0` differ across `2,018`
-//!   statements, `30/30` 2PC crashes clean) and 2-shard HeliosDB-Nano `5.5.0`
-//!   `HD001`–`HD003` handover (`1/1`, `1.25s`). The crate enforces
+//! - **`3.6.1` Wave 3 Hardening & `[sharding]` GA:** `[sharding]` promoted
+//!   to GA (`29/29` remaining `known.rs` cases closed or refused `0A000`, `0`
+//!   silent misroutes; `90/90` live 4-PG `18.4` `sharding_battery`, `0` differ,
+//!   `30/30` 2PC crashes clean; `100/100` live 2-shard HeliosDB-Nano `5.5.0`
+//!   `kill -9` handover soak, `0` lost / `0` duplicates; `4/4` real-driver
+//!   suites). Opt-in `[pool_mode] reset_on_owner_change = true` fixed (`0`
+//!   `P_0` errors; default `false` in `3.6.1`), `--release` idle session
+//!   footprint cut to `19,200 B` (`<= 20,480 B`), and `32/32` user-path perf
+//!   cells passed (`0` regressions `> 3.0%`). Enforces
 //!   `#![forbid(unsafe_code)]`.
+//! - **Tests of `3.6.0`:** `4,021` Rust tests passed (`3,792` in `src/`, `21`
+//!   in the binaries, `207` in `tests/`, `1` documentation test) on default
+//!   `thread_per_core`. `3.6.1` offline suite count is recorded in
+//!   `docs/releases/3.6.1.md`.
 //! - **Runs with earlier versions, not repeated for `3.6.0`:** `124/124` live
 //!   multi-engine matrix checks across 13 PG-wire targets, recorded for `3.3.2`.
 //! - **HA chaos lab (`docs/ha-lab-results.md`), 13 October 2026, pre-release
@@ -81,7 +86,7 @@
 //! heliosdb-proxy check --strict -c proxy.toml
 //! ```
 //!
-//! # Valid `proxy.toml` Example (`v3.6.0` — Top-Level Keys, No `[proxy]` Table)
+//! # Valid `proxy.toml` Example (`v3.6.1` — Top-Level Keys, No `[proxy]` Table)
 //!
 //! ```toml
 //! listen_address = "127.0.0.1:6432"
