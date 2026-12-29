@@ -1021,8 +1021,10 @@ pub struct ShardingConfig {
     /// 1PC atomic-per-shard negotiation on HeliosDB-Nano) and `false` resolves to `off`.
     #[serde(default)]
     pub two_phase_commit_mode: Option<TwoPhaseCommitMode>,
-    /// Shard-key canonicalization/hash mode (`legacy_v1` default in 3.6.0;
-    /// opt-in `strict_v2` preserves text whitespace and literal `"null"`).
+    /// Shard-key canonicalization/hash mode (`strict_v2` default in 4.0.0:
+    /// preserves text whitespace, keeps literal `"null"` distinct from SQL
+    /// `NULL`, and detects canonical hyphenated UUID strings under
+    /// `family = "auto"`; `legacy_v1` remains available for migration).
     #[serde(default)]
     pub hash_mode: crate::sharding::ShardHashMode,
     /// Fixed home shard ID for unlisted tables, sequences, and advisory locks
@@ -1061,7 +1063,7 @@ impl Default for ShardingConfig {
             keyless_write: KeylessWritePolicy::Refuse,
             two_phase_commit: false,
             two_phase_commit_mode: None,
-            hash_mode: crate::sharding::ShardHashMode::LegacyV1,
+            hash_mode: crate::sharding::ShardHashMode::StrictV2,
             home_shard: None,
             replication: crate::sharding::ShardReplicationConfig::default(),
             handover_state_path: None,

@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use heliosdb_proxy::config::KeyFamily;
-use heliosdb_proxy::sharding::hash::{hdb_slot_v1, parse_datum_for_family, KeyDatum};
+use heliosdb_proxy::sharding::hash::{
+    hdb_slot_v1, parse_datum_for_family_with_mode, KeyDatum, ShardHashMode,
+};
 
 use crate::common_tmp;
 use crate::wire::{Login, Reply, Session};
@@ -177,8 +179,12 @@ impl Keys {
         (1u128..)
             .map(uuid::Uuid::from_u128)
             .find(|id| {
-                let text = parse_datum_for_family(KeyFamily::Auto, &id.to_string())
-                    .expect("a uuid is a key of the family auto");
+                let text = parse_datum_for_family_with_mode(
+                    KeyFamily::Auto,
+                    &id.to_string(),
+                    ShardHashMode::LegacyV1,
+                )
+                .expect("a uuid is a key of the family auto");
                 self.shard_of_datum(text) != self.shard_of_datum(KeyDatum::Uuid(*id.as_bytes()))
             })
             .expect("text and binary form are hashed differently")

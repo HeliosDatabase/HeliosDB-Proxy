@@ -526,8 +526,8 @@ pub static KNOWN: &[Known] = &[
             check_that(format!("SELECT note FROM people WHERE k = '{one}'")),
         ]
     }),
-    // Deliberate `hash_mode = "legacy_v1"` backward-compat default in 3.6.x; fixed in `strict_v2` (default in 4.0.0).
-    known("text-key-spaces", Fails(Kind::Rows), |d| {
+    // Fixed by `hash_mode = "strict_v2"` (default in 4.0.0).
+    known("text-key-spaces", Fixed, |d| {
         let n = first_key(|n| {
             let trimmed = d.keys.shard_of_text(Some(&format!("s{n}")));
             trimmed != d.keys.shard_of_text(Some(&format!(" s{n}")))
@@ -536,10 +536,9 @@ pub static KNOWN: &[Known] = &[
             setup(format!("INSERT INTO people (k, n) VALUES (' s{n}', 1)")),
             read_person(&format!(" s{n}")),
         ]
-    })
-    .documented(),
-    // Deliberate `hash_mode = "legacy_v1"` backward-compat default in 3.6.x; fixed in `strict_v2` (default in 4.0.0).
-    known("text-key-null", Fails(Kind::Rows), |d| {
+    }),
+    // Fixed by `hash_mode = "strict_v2"` (default in 4.0.0).
+    known("text-key-null", Fixed, |d| {
         let null = d.keys.shard_of_text(None);
         let spelling = |n: usize| -> String {
             let letters = "null".chars().enumerate();
@@ -560,10 +559,9 @@ pub static KNOWN: &[Known] = &[
             setup(format!("INSERT INTO people (k, n) VALUES ('{key}', 1)")),
             read_person(&key),
         ]
-    })
-    .documented(),
-    // Deliberate `hash_mode = "legacy_v1"` backward-compat default in 3.6.x; fixed in `strict_v2` (default in 4.0.0).
-    known("uuid-key-auto", Fails(Kind::Rows), |d| {
+    }),
+    // Fixed by `hash_mode = "strict_v2"` (default in 4.0.0).
+    known("uuid-key-auto", Fixed, |d| {
         let id = d.keys.uuid_split();
         vec![
             setup(format!("INSERT INTO autos (id, v) VALUES ('{id}', 1)")),
@@ -576,8 +574,7 @@ pub static KNOWN: &[Known] = &[
                 ),
             ),
         ]
-    })
-    .documented(),
+    }),
     known("update-returning-several", Fixed, |d| {
         vec![check_that(format!(
             "UPDATE items SET amt = 1 WHERE id IN ({}, {}) RETURNING id",
@@ -1130,14 +1127,14 @@ fn check_strict_v2_hash_mode() -> Result<Outcome, String> {
         ..Default::default()
     };
     let map = ShardMap::from_config(&cfg);
-    let legacy = map.snapshot();
-    if legacy.hash_mode != ShardHashMode::LegacyV1 {
-        return Err("default hash_mode must remain LegacyV1 in 3.6.0".into());
-    }
-    map.set_hash_mode(ShardHashMode::StrictV2);
     let strict = map.snapshot();
     if strict.hash_mode != ShardHashMode::StrictV2 {
-        return Err("set_hash_mode did not publish StrictV2".into());
+        return Err("default hash_mode must be StrictV2 in 4.0.0".into());
+    }
+    map.set_hash_mode(ShardHashMode::LegacyV1);
+    let legacy = map.snapshot();
+    if legacy.hash_mode != ShardHashMode::LegacyV1 {
+        return Err("set_hash_mode did not publish LegacyV1".into());
     }
 
     let null_slot = hdb_slot_v1(&[KeyDatum::Null]).map_err(|e| e.to_string())?.1;
@@ -1223,6 +1220,7 @@ fn check_strict_v2_hash_mode() -> Result<Outcome, String> {
     // (`OID 2950`) must resolve to the exact same slot, while LegacyV1 keeps text hashing.
     let auto_cfg = ShardingConfig {
         enabled: true,
+        hash_mode: ShardHashMode::LegacyV1,
         shards: cfg.shards.clone(),
         tables: vec![ShardedTableConfig {
             name: "autos".into(),

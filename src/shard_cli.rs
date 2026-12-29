@@ -27,7 +27,8 @@ use crate::config::{
 use crate::sharding::advisor::CandidateKeyRecommendation;
 use crate::sharding::extractor::BindValue;
 use crate::sharding::hash::{
-    hdb_slot_v1, parse_datum_for_family, pg_hash_slot, KeyDatum, HDB_SLOT_COUNT,
+    hdb_slot_v1, parse_datum_for_family_with_mode, pg_hash_slot, KeyDatum, ShardHashMode,
+    HDB_SLOT_COUNT,
 };
 use crate::sharding::map::normalize_ident;
 use crate::sharding::{RoutePlan, RoutingPlanCache, ShardAdvisor, ShardMap, ShardMapSnapshot};
@@ -104,6 +105,9 @@ pub enum ShardAction {
     AuditUnlisted(AuditUnlistedArgs),
     /// Signal S4 handover write-hold (`begin` / `complete`) around database-driven slot moves.
     Handover(HandoverArgs),
+    /// Audit sharded `text` and `auto` keys whose slot changes from `legacy_v1` to `strict_v2`.
+    #[command(visible_alias = "audit-hash")]
+    MigrateHash(MigrateHashArgs),
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,6 +537,77 @@ pub struct AuditUnlistedReport {
     pub spread_tables: Vec<SpreadUnlistedTable>,
     pub clean_unlisted_tables: Vec<String>,
     pub spread_sequences: Vec<SpreadUnlistedSequence>,
+}
+
+/// Arguments for `heliosdb-proxy shard migrate-hash` (`audit-hash`).
+#[derive(Args, Debug, Clone)]
+pub struct MigrateHashArgs {
+    /// Path to `proxy.toml`.
+    #[arg(short = 'c', long)]
+    pub config: PathBuf,
+
+    /// Optional table name filter (matches configured `[[sharding.tables]]` name).
+    #[arg(long)]
+    pub table: Option<String>,
+
+    /// Offline key value to audit (repeatable).
+    #[arg(long = "key")]
+    pub keys: Vec<String>,
+
+    /// Optional file containing one offline key value per line (blank lines skipped).
+    #[arg(long = "keys-file")]
+    pub keys_file: Option<PathBuf>,
+
+    /// Connect to every configured shard primary and scan `text` / `auto` sharded tables.
+    #[arg(long)]
+    pub live: bool,
+
+    /// Optional path to write deterministic per-shard move & verification SQL for affected keys.
+    #[arg(long = "emit-sql")]
+    pub emit_sql: Option<PathBuf>,
+
+    /// Override database user for `--live` (defaults to `[health] user` / `[topology] user`).
+    #[arg(long)]
+    pub user: Option<String>,
+
+    /// Override database password for `--live` (defaults to `PGPASSWORD` or config).
+    #[arg(long)]
+    pub password: Option<String>,
+
+    /// Override database name for `--live` (defaults to `[health] database` / `[topology] database`).
+    #[arg(long)]
+    pub database: Option<String>,
+
+    /// TLS mode for `--live` (`disable`, `prefer`, `require`).
+    #[arg(long, default_value = "prefer")]
+    pub tls_mode: String,
+}
+
+/// Per-key migration comparison between `legacy_v1` and `strict_v2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HashMigrationEntry {
+    pub table: String,
+    pub column: String,
+    pub key: String,
+    pub legacy_slot: u16,
+    pub legacy_shard: Option<String>,
+    pub strict_slot: u16,
+    pub strict_shard: Option<String>,
+    pub slot_changed: bool,
+    pub moved: bool,
+}
+
+/// Report emitted by `heliosdb-proxy shard migrate-hash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HashMigrationReport {
+    pub status: String,
+    pub configured_hash_mode: String,
+    pub tables_checked: Vec<String>,
+    pub keys_checked: usize,
+    pub slots_changed: usize,
+    pub rows_to_move: usize,
+    pub entries: Vec<HashMigrationEntry>,
+    pub emitted_sql_path: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -2678,7 +2753,7 @@ fn execute_explain(args: &ExplainArgs, json_out: bool) -> (i32, String) {
             }
             let mut datums: Vec<KeyDatum> = Vec::with_capacity(args.keys.len());
             for (raw_val, col) in args.keys.iter().zip(&policy.key_columns) {
-                match parse_datum_for_family(col.family, raw_val) {
+                match parse_datum_for_family_with_mode(col.family, raw_val, snap.hash_mode) {
                     Ok(d) => datums.push(d),
                     Err(e) => return render_err(json_out, e.to_string()),
                 }
@@ -3293,6 +3368,383 @@ fn parse_audit_tls_mode(raw: &str) -> Result<TlsMode, String> {
     }
 }
 
+/// Compute `legacy_v1` vs `strict_v2` slot and shard placement for a single
+/// configured table key.
+pub fn audit_key_migration(
+    table: &str,
+    key: &str,
+    snap: &ShardMapSnapshot,
+) -> Result<HashMigrationEntry, String> {
+    let policy = snap
+        .table(table)
+        .ok_or_else(|| format!("table {table:?} is not configured in [sharding]"))?;
+    if policy.class != TableShardClass::Sharded {
+        return Err(format!(
+            "table {table:?} is class {:?}; only sharded tables are hashed",
+            policy.class
+        ));
+    }
+    if policy.key_columns.len() != 1 {
+        return Err(format!(
+            "table {table:?} has {} key columns; migrate-hash audits single-column text/auto keys",
+            policy.key_columns.len()
+        ));
+    }
+    let col = &policy.key_columns[0];
+    let slot_for = |mode: ShardHashMode| -> Result<u16, String> {
+        let datum = parse_datum_for_family_with_mode(col.family, key, mode)
+            .map_err(|e| format!("{table}.{}: {e}", col.name))?;
+        match policy.function {
+            ShardFunction::HdbSlotV1 => hdb_slot_v1(&[datum]).map(|(_, s)| s).map_err(|e| e.to_string()),
+            ShardFunction::PgHash => Ok(pg_hash_slot(&[datum])),
+            other => Err(format!(
+                "table {table:?} uses non-hash function {other:?}; migrate-hash applies to hdb_slot_v1/pg_hash"
+            )),
+        }
+    };
+    let legacy_slot = slot_for(ShardHashMode::LegacyV1)?;
+    let strict_slot = slot_for(ShardHashMode::StrictV2)?;
+    let shard_id = |slot: u16| {
+        snap.shard_for_slot(slot)
+            .and_then(|idx| snap.shards.get(idx))
+            .map(|s| s.id.clone())
+    };
+    let legacy_shard = shard_id(legacy_slot);
+    let strict_shard = shard_id(strict_slot);
+    let slot_changed = legacy_slot != strict_slot;
+    let moved = legacy_shard != strict_shard;
+    Ok(HashMigrationEntry {
+        table: policy.name.clone(),
+        column: col.name.clone(),
+        key: key.to_string(),
+        legacy_slot,
+        legacy_shard,
+        strict_slot,
+        strict_shard,
+        slot_changed,
+        moved,
+    })
+}
+
+/// Render deterministic, commented per-shard move & verification SQL for rows
+/// whose owning shard changes from `legacy_v1` to `strict_v2`.
+pub fn render_migrate_hash_sql(report: &HashMigrationReport) -> String {
+    let mut out = String::new();
+    out.push_str("-- HeliosProxy shard migrate-hash (legacy_v1 -> strict_v2)\n");
+    out.push_str(&format!(
+        "-- Keys checked: {} | Slots changed: {} | Rows moving shards: {}\n",
+        report.keys_checked, report.slots_changed, report.rows_to_move
+    ));
+    out.push_str(
+        "-- Review carefully and run under a maintenance window or shard handover hold.\n\n",
+    );
+    let moving: Vec<&HashMigrationEntry> = report.entries.iter().filter(|e| e.moved).collect();
+    if moving.is_empty() {
+        out.push_str("-- No rows require cross-shard movement.\n");
+        return out;
+    }
+    for e in moving {
+        let from = e.legacy_shard.as_deref().unwrap_or("UNASSIGNED");
+        let to = e.strict_shard.as_deref().unwrap_or("UNASSIGNED");
+        let lit = quote_sql_string_literal(&e.key);
+        let tbl = e
+            .table
+            .split('.')
+            .map(quote_sql_ident)
+            .collect::<Vec<_>>()
+            .join(".");
+        let col = quote_sql_ident(&e.column);
+        out.push_str(&format!(
+            "-- table={} key={} slot {} -> {} shard {} -> {}\n",
+            e.table, e.key, e.legacy_slot, e.strict_slot, from, to
+        ));
+        out.push_str(&format!(
+            "-- [source shard {from}] Verify & export row before delete:\n"
+        ));
+        out.push_str(&format!("--   SELECT * FROM {tbl} WHERE {col} = {lit};\n"));
+        out.push_str(&format!(
+            "-- [target shard {to}] Import row inside transaction, then verify:\n"
+        ));
+        out.push_str(&format!("--   SELECT count(*) FROM {tbl} WHERE {col} = {lit};\n"));
+        out.push_str(&format!(
+            "-- [source shard {from}] Delete old copy only after target verification:\n"
+        ));
+        out.push_str(&format!(
+            "--   DELETE FROM {tbl} WHERE {col} = {lit};\n\n"
+        ));
+    }
+    out
+}
+
+fn qualify_table_sql(name: &str) -> String {
+    name.split('.')
+        .map(quote_sql_ident)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+async fn execute_migrate_hash(top: &ShardArgs, args: &MigrateHashArgs) -> (i32, String) {
+    let cfg_path = args.config.to_string_lossy();
+    let cfg = match ProxyConfig::from_file(&cfg_path) {
+        Ok(c) => c,
+        Err(e) => return render_err(top.json, format!("failed to load config: {e}")),
+    };
+    if !cfg.sharding.enabled || cfg.sharding.shards.is_empty() {
+        return render_err(
+            top.json,
+            "configuration has no enabled [sharding] shards".to_string(),
+        );
+    }
+    let snap = ShardMapSnapshot::from_config(&cfg.sharding);
+
+    let mut target_tables: Vec<&crate::sharding::map::TablePlacement> = snap
+        .tables
+        .values()
+        .filter(|p| {
+            p.class == TableShardClass::Sharded
+                && matches!(p.function, ShardFunction::HdbSlotV1 | ShardFunction::PgHash)
+                && p.key_columns.len() == 1
+                && matches!(p.key_columns[0].family, KeyFamily::Text | KeyFamily::Auto)
+        })
+        .collect();
+    target_tables.sort_by(|a, b| a.name.cmp(&b.name));
+
+    if let Some(ref filter) = args.table {
+        let want = normalize_ident(filter);
+        target_tables.retain(|p| p.name == want || p.name.ends_with(&format!(".{want}")));
+        if target_tables.is_empty() {
+            return render_err(
+                top.json,
+                format!("table {filter:?} not found or is not a single-column text/auto hash-sharded table"),
+            );
+        }
+    }
+
+    let mut offline_keys: Vec<String> = args.keys.clone();
+    if let Some(ref keys_file) = args.keys_file {
+        let content = match fs::read_to_string(keys_file) {
+            Ok(c) => c,
+            Err(e) => {
+                return render_err(
+                    top.json,
+                    format!("failed to read --keys-file {}: {e}", keys_file.display()),
+                )
+            }
+        };
+        for line in content.lines() {
+            // Preserve leading/trailing spaces on non-empty lines so padded keys are audited verbatim.
+            if !line.is_empty() {
+                offline_keys.push(line.to_string());
+            }
+        }
+    }
+
+    if !args.live && offline_keys.is_empty() {
+        return render_err(
+            top.json,
+            "`shard migrate-hash` requires --live or at least one --key / --keys-file entry"
+                .to_string(),
+        );
+    }
+
+    let mut entries = Vec::new();
+    let mut tables_checked = Vec::new();
+    for policy in &target_tables {
+        tables_checked.push(policy.name.clone());
+    }
+
+    for policy in &target_tables {
+        for k in &offline_keys {
+            match audit_key_migration(&policy.name, k, &snap) {
+                Ok(entry) => entries.push(entry),
+                Err(e) => return render_err(top.json, e),
+            }
+        }
+    }
+
+    if args.live {
+        let tls_mode = match parse_audit_tls_mode(&args.tls_mode) {
+            Ok(m) => m,
+            Err(e) => return render_err(top.json, e),
+        };
+        let timeout = Duration::from_secs(top.timeout_secs.max(1));
+        let user = args
+            .user
+            .clone()
+            .or_else(|| cfg.health.user.clone())
+            .unwrap_or_else(|| cfg.topology.user.clone());
+        let password = args
+            .password
+            .clone()
+            .or_else(|| std::env::var("PGPASSWORD").ok())
+            .or_else(|| cfg.health.password.clone())
+            .or_else(|| cfg.topology.password.clone());
+        let database = args
+            .database
+            .clone()
+            .or_else(|| cfg.health.database.clone())
+            .unwrap_or_else(|| cfg.topology.database.clone());
+        let tls_config = default_client_config();
+
+        for shard in &snap.shards {
+            let Some((host, port_str)) = shard.primary.rsplit_once(':') else {
+                return render_err(
+                    top.json,
+                    format!("invalid primary address {:?} on shard {:?}", shard.primary, shard.id),
+                );
+            };
+            let Ok(port) = port_str.parse::<u16>() else {
+                return render_err(
+                    top.json,
+                    format!("invalid port in {:?} on shard {:?}", shard.primary, shard.id),
+                );
+            };
+            let bcfg = BackendConfig {
+                host: host.to_string(),
+                port,
+                user: user.clone(),
+                password: password.clone(),
+                database: Some(database.clone()),
+                application_name: Some("heliosdb-proxy-shard-migrate-hash".into()),
+                tls_mode,
+                connect_timeout: timeout,
+                query_timeout: timeout,
+                tls_config: tls_config.clone(),
+            };
+            let mut client = match BackendClient::connect(&bcfg).await {
+                Ok(c) => c,
+                Err(e) => {
+                    return render_err(
+                        top.json,
+                        format!(
+                            "failed to connect to shard {:?} ({}): {e}",
+                            shard.id, shard.primary
+                        ),
+                    )
+                }
+            };
+            for policy in &target_tables {
+                let col = &policy.key_columns[0];
+                let col_q = quote_sql_ident(&col.name);
+                let tbl_q = qualify_table_sql(&policy.name);
+                let predicate = match col.family {
+                    KeyFamily::Text => format!(
+                        "{col_q} <> btrim({col_q}) OR lower(btrim({col_q})) = 'null'"
+                    ),
+                    KeyFamily::Auto => format!(
+                        "{col_q}::text <> btrim({col_q}::text) \
+                         OR lower(btrim({col_q}::text)) = 'null' \
+                         OR {col_q}::text ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'"
+                    ),
+                    _ => continue,
+                };
+                let sql = format!(
+                    "SELECT DISTINCT {col_q}::text FROM {tbl_q} WHERE {col_q} IS NOT NULL AND ({predicate})"
+                );
+                let res = match client.simple_query(&sql).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        client.close().await;
+                        return render_err(
+                            top.json,
+                            format!(
+                                "failed to scan {}.{} on shard {:?}: {e}",
+                                policy.name, col.name, shard.id
+                            ),
+                        );
+                    }
+                };
+                for row in res.rows {
+                    let Some(key_val) = row.first().and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    match audit_key_migration(&policy.name, key_val, &snap) {
+                        Ok(entry) => {
+                            if entry.slot_changed || entry.moved {
+                                entries.push(entry);
+                            }
+                        }
+                        Err(e) => {
+                            client.close().await;
+                            return render_err(top.json, e);
+                        }
+                    }
+                }
+            }
+            client.close().await;
+        }
+    }
+
+    let keys_checked = entries.len();
+    let slots_changed = entries.iter().filter(|e| e.slot_changed).count();
+    let rows_to_move = entries.iter().filter(|e| e.moved).count();
+    let status = if rows_to_move == 0 && slots_changed == 0 {
+        "clean"
+    } else {
+        "migration_required"
+    }
+    .to_string();
+
+    let mut report = HashMigrationReport {
+        status,
+        configured_hash_mode: snap.hash_mode.as_str().to_string(),
+        tables_checked,
+        keys_checked,
+        slots_changed,
+        rows_to_move,
+        entries,
+        emitted_sql_path: None,
+    };
+
+    if let Some(ref sql_path) = args.emit_sql {
+        let sql_text = render_migrate_hash_sql(&report);
+        if let Err(e) = fs::write(sql_path, sql_text) {
+            return render_err(
+                top.json,
+                format!("failed to write --emit-sql {}: {e}", sql_path.display()),
+            );
+        }
+        report.emitted_sql_path = Some(sql_path.display().to_string());
+    }
+
+    let exit_code = if report.rows_to_move > 0 { 2 } else { 0 };
+    if top.json {
+        return (
+            exit_code,
+            serde_json::to_string_pretty(&report).unwrap_or_default(),
+        );
+    }
+    let mut out = format!(
+        "configured hash_mode={} | tables={} | keys_checked={} | slots_changed={} | rows_to_move={}\n",
+        report.configured_hash_mode,
+        report.tables_checked.join(", "),
+        report.keys_checked,
+        report.slots_changed,
+        report.rows_to_move,
+    );
+    if report.slots_changed == 0 && report.rows_to_move == 0 {
+        out.push_str("CLEAN: no affected keys change slot or shard under strict_v2.");
+    } else {
+        for e in report.entries.iter().filter(|e| e.slot_changed || e.moved) {
+            out.push_str(&format!(
+                "  - {}.{} key={:?}: slot {} ({}) -> {} ({}) [moved={}]\n",
+                e.table,
+                e.column,
+                e.key,
+                e.legacy_slot,
+                e.legacy_shard.as_deref().unwrap_or("UNASSIGNED"),
+                e.strict_slot,
+                e.strict_shard.as_deref().unwrap_or("UNASSIGNED"),
+                e.moved
+            ));
+        }
+    }
+    if let Some(ref p) = report.emitted_sql_path {
+        out.push_str(&format!("\nSQL written to {p}"));
+    }
+    (exit_code, out)
+}
+
 /// Inspect every configured shard primary to detect rows of unlisted tables (and
 /// sequences already advanced) residing on non-home shards.
 pub async fn audit_unlisted_shards(
@@ -3897,6 +4349,7 @@ pub async fn execute(args: &ShardArgs) -> (i32, String) {
         ShardAction::Apply(app) => execute_apply(args, app).await,
         ShardAction::AuditUnlisted(aud) => execute_audit_unlisted(args, aud).await,
         ShardAction::Handover(ho) => execute_handover(args, ho).await,
+        ShardAction::MigrateHash(mh) => execute_migrate_hash(args, mh).await,
     }
 }
 
@@ -4557,5 +5010,156 @@ key_columns = [{{ name = "id", family = "integer" }}]
         h0.abort();
         h1.abort();
         h2.abort();
+    }
+
+    #[tokio::test]
+    async fn migrate_hash_audits_padded_null_uuid_and_clean_keys() {
+        let tmp = crate::test_tmp::tempdir();
+        let dir = tmp.path();
+        let cfg_path = dir.join("proxy.toml");
+        let sql_path = dir.join("migrate.sql");
+        fs::write(
+            &cfg_path,
+            r#"
+listen_address = "127.0.0.1:6432"
+[[nodes]]
+host = "127.0.0.1"
+port = 5431
+role = "primary"
+[sharding]
+enabled = true
+[[sharding.shards]]
+id = "s0"
+primary = "127.0.0.1:5431"
+slot_ranges = [[0, 8191]]
+[[sharding.shards]]
+id = "s1"
+primary = "127.0.0.1:5432"
+slot_ranges = [[8192, 16383]]
+[[sharding.tables]]
+name = "people"
+class = "sharded"
+key_columns = [{ name = "k", family = "text" }]
+[[sharding.tables]]
+name = "autos"
+class = "sharded"
+key_columns = [{ name = "id", family = "auto" }]
+"#,
+        )
+        .unwrap();
+
+        let cfg = ProxyConfig::from_file(cfg_path.to_str().unwrap()).unwrap();
+        let snap = ShardMapSnapshot::from_config(&cfg.sharding);
+        assert_eq!(snap.hash_mode, ShardHashMode::StrictV2);
+
+        // Clean key has identical placement.
+        let clean = audit_key_migration("people", "alice", &snap).unwrap();
+        assert!(!clean.slot_changed && !clean.moved);
+
+        // Padded text, literal "null", and canonical UUID in `auto` column all change slots.
+        let padded = audit_key_migration("people", " s1", &snap).unwrap();
+        assert!(padded.slot_changed);
+
+        let lit_null = audit_key_migration("people", "null", &snap).unwrap();
+        assert!(lit_null.slot_changed);
+
+        let uuid_key = "123e4567-e89b-12d3-a456-426614174000";
+        let auto_uuid = audit_key_migration("autos", uuid_key, &snap).unwrap();
+        assert!(auto_uuid.slot_changed);
+
+        // CLI JSON + `--emit-sql` check for clean-only key -> exit 0.
+        let (code_clean, out_clean) = execute(&top_args(
+            ShardAction::MigrateHash(MigrateHashArgs {
+                config: cfg_path.clone(),
+                table: Some("people".into()),
+                keys: vec!["alice".into()],
+                keys_file: None,
+                live: false,
+                emit_sql: None,
+                user: None,
+                password: None,
+                database: None,
+                tls_mode: "disable".into(),
+            }),
+            true,
+        ))
+        .await;
+        assert_eq!(code_clean, 0, "{out_clean}");
+        let j_clean: Value = serde_json::from_str(&out_clean).unwrap();
+        assert_eq!(j_clean["status"], "clean");
+        assert_eq!(j_clean["rows_to_move"], 0);
+        assert_eq!(j_clean["configured_hash_mode"], "strict_v2");
+
+        // Find a padded key that crosses from one shard to the other and verify exit 2 + SQL emission.
+        let crossing = (0..500)
+            .map(|n| format!(" s{n}"))
+            .find(|k| audit_key_migration("people", k, &snap).unwrap().moved)
+            .expect("expected a padded key crossing shards");
+        let (code_move, out_move) = execute(&top_args(
+            ShardAction::MigrateHash(MigrateHashArgs {
+                config: cfg_path.clone(),
+                table: Some("people".into()),
+                keys: vec!["alice".into(), crossing.clone(), "null".into()],
+                keys_file: None,
+                live: false,
+                emit_sql: Some(sql_path.clone()),
+                user: None,
+                password: None,
+                database: None,
+                tls_mode: "disable".into(),
+            }),
+            true,
+        ))
+        .await;
+        assert_eq!(code_move, 2, "{out_move}");
+        let j_move: Value = serde_json::from_str(&out_move).unwrap();
+        assert_eq!(j_move["status"], "migration_required");
+        assert!(j_move["rows_to_move"].as_u64().unwrap() >= 1);
+        let emitted = fs::read_to_string(&sql_path).unwrap();
+        assert!(emitted.contains("migrate-hash (legacy_v1 -> strict_v2)"));
+        assert!(emitted.contains(&crossing));
+        assert!(emitted.contains("DELETE FROM"));
+
+        // Verify `shard explain --table` respects configured `hash_mode = "legacy_v1"` too.
+        let cfg_legacy = dir.join("legacy.toml");
+        fs::write(
+            &cfg_legacy,
+            r#"
+listen_address = "127.0.0.1:6432"
+[[nodes]]
+host = "127.0.0.1"
+port = 5431
+role = "primary"
+[sharding]
+enabled = true
+hash_mode = "legacy_v1"
+[[sharding.shards]]
+id = "s0"
+primary = "127.0.0.1:5431"
+slot_ranges = [[0, 16383]]
+[[sharding.tables]]
+name = "people"
+class = "sharded"
+key_columns = [{ name = "k", family = "text" }]
+"#,
+        )
+        .unwrap();
+        let (c_exp, o_exp) = execute(&top_args(
+            ShardAction::Explain(ExplainArgs {
+                config: cfg_legacy,
+                sql: None,
+                table: Some("people".into()),
+                keys: vec!["null".into()],
+                binds: Vec::new(),
+                shard_override: None,
+                tenant: None,
+            }),
+            true,
+        ))
+        .await;
+        assert_eq!(c_exp, 0, "{o_exp}");
+        let j_exp: Value = serde_json::from_str(&o_exp).unwrap();
+        let null_slot = hdb_slot_v1(&[KeyDatum::Null]).unwrap().1;
+        assert_eq!(j_exp["slot"].as_u64(), Some(u64::from(null_slot)));
     }
 }

@@ -23,15 +23,16 @@ pub const PG_HASH_PARTITION_SEED: u64 = 0x7A5B_2236_7996_DCFD;
 
 /// Hash canonicalization mode for shard key literals and text parameters.
 ///
-/// `LegacyV1` remains the default in `3.6.0` for backward compatibility with
-/// existing deployments; `StrictV2` is opt-in (`[sharding] hash_mode = "strict_v2"`)
-/// and preserves leading/trailing whitespace and literal `"null"` strings instead
-/// of trimming or collapsing them to SQL `NULL`.
+/// `StrictV2` is the default as of `4.0.0`: it preserves leading/trailing
+/// whitespace, keeps literal `"null"` strings distinct from SQL `NULL`, and
+/// detects canonical hyphenated UUID strings under `family = "auto"` so text
+/// and binary UUIDs route to the same shard. `LegacyV1` remains available via
+/// `[sharding] hash_mode = "legacy_v1"` for zero-downtime migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShardHashMode {
-    #[default]
     LegacyV1,
+    #[default]
     StrictV2,
 }
 
@@ -594,9 +595,9 @@ pub fn hdb_slot_v1(keys: &[KeyDatum]) -> Result<(u64, u16), HashError> {
 }
 
 /// Parse a SQL literal string into a [`KeyDatum`] typed by `family` using
-/// [`ShardHashMode::LegacyV1`] for backward compatibility.
+/// [`ShardHashMode::default`] ([`ShardHashMode::StrictV2`] as of `4.0.0`).
 pub fn parse_datum_for_family(family: KeyFamily, raw: &str) -> Result<KeyDatum, HashError> {
-    parse_datum_for_family_with_mode(family, raw, ShardHashMode::LegacyV1)
+    parse_datum_for_family_with_mode(family, raw, ShardHashMode::default())
 }
 
 /// Parse a SQL literal string into a [`KeyDatum`] typed by `family` under `mode`.
@@ -1194,13 +1195,14 @@ mod tests {
 
     #[test]
     fn shard_hash_mode_legacy_vs_strict_v2() {
-        assert_eq!(ShardHashMode::default(), ShardHashMode::LegacyV1);
+        assert_eq!(ShardHashMode::default(), ShardHashMode::StrictV2);
         assert_eq!(ShardHashMode::LegacyV1.as_str(), "legacy_v1");
         assert_eq!(ShardHashMode::StrictV2.as_str(), "strict_v2");
 
         // LegacyV1 preserves historical trimming and `"null"` -> NULL behavior.
         assert_eq!(
-            parse_datum_for_family(KeyFamily::Text, "  s1  ").unwrap(),
+            parse_datum_for_family_with_mode(KeyFamily::Text, "  s1  ", ShardHashMode::LegacyV1)
+                .unwrap(),
             KeyDatum::Text {
                 value: "s1".into(),
                 char_trimmed: false,
@@ -1208,7 +1210,8 @@ mod tests {
         );
         for lit in ["null", "NULL", "Null", " nUlL "] {
             assert_eq!(
-                parse_datum_for_family(KeyFamily::Text, lit).unwrap(),
+                parse_datum_for_family_with_mode(KeyFamily::Text, lit, ShardHashMode::LegacyV1)
+                    .unwrap(),
                 KeyDatum::Null,
                 "legacy text {lit:?}"
             );
@@ -1220,7 +1223,14 @@ mod tests {
             );
         }
 
-        // StrictV2 preserves whitespace and literal `"null"` spellings as distinct text keys.
+        // Default (`StrictV2`) preserves whitespace and literal `"null"` spellings as distinct text keys.
+        assert_eq!(
+            parse_datum_for_family(KeyFamily::Text, " s1 ").unwrap(),
+            KeyDatum::Text {
+                value: " s1 ".into(),
+                char_trimmed: false,
+            }
+        );
         assert_eq!(
             parse_datum_for_family_with_mode(KeyFamily::Text, " s1 ", ShardHashMode::StrictV2)
                 .unwrap(),

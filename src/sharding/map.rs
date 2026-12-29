@@ -203,7 +203,7 @@ impl ShardMapSnapshot {
             shards,
             tables,
             handover_ranges,
-            ShardHashMode::LegacyV1,
+            ShardHashMode::default(),
         )
     }
 
@@ -280,7 +280,7 @@ impl ShardMapSnapshot {
             let p = TablePlacement::from_config(t, cfg.default_function, cfg.keyless_write);
             tables.insert(p.name.clone(), p);
         }
-        Self::compile(1, None, shards, tables, Vec::new())
+        Self::compile_with_hash_mode(1, None, shards, tables, Vec::new(), cfg.hash_mode)
     }
 
     /// The same snapshot with the home shard chosen by `preferred` (a shard

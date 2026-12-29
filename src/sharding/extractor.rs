@@ -86,7 +86,7 @@ pub enum BindValue {
 
 impl BindValue {
     pub fn to_datum(&self, family: KeyFamily) -> Result<KeyDatum, String> {
-        self.to_datum_with_mode(family, ShardHashMode::LegacyV1)
+        self.to_datum_with_mode(family, ShardHashMode::default())
     }
 
     pub fn to_datum_with_mode(
@@ -4938,9 +4938,9 @@ key_columns = [{ name = "k" }]
             ..Default::default()
         });
         let cache = RoutingPlanCache::new();
-        let legacy = map.snapshot();
-        map.set_hash_mode(ShardHashMode::StrictV2);
         let strict = map.snapshot();
+        map.set_hash_mode(ShardHashMode::LegacyV1);
+        let legacy = map.snapshot();
 
         let null_slot = hdb_slot_v1(&[KeyDatum::Null]).unwrap().1;
         let lit_null_slot = hdb_slot_v1(&[KeyDatum::Text {
