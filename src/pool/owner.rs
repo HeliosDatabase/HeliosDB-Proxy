@@ -156,11 +156,42 @@ impl PoolOwnerKey {
     }
 }
 
+/// Per-connection server-side state persisted across pool park and direct
+/// handoff when `[pool_mode] reset_on_owner_change = true` (Row 14).
+///
+/// Stored behind `Option<Box<...>>` on [`ConnectionOwnerState`] so the default
+/// pool path pays zero heap allocation while keeping
+/// `size_of::<ConnectionOwnerState>() <= 24`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PooledPreparedState {
+    /// Named server-side prepared statements alive on the backend socket:
+    /// `name -> canonical Parse signature bytes (sql\0 + param count + param OIDs)`.
+    /// An empty signature means the statement name may exist on the backend
+    /// with an unknown definition (must be closed before re-parse or bind).
+    pub statements: HashMap<String, bytes::Bytes>,
+    /// Unnamed statement signature currently alive on the backend socket, if known.
+    pub unnamed_sig: Option<bytes::Bytes>,
+    /// Whether the backend may hold an unnamed statement whose signature is untracked.
+    pub unnamed_untracked: bool,
+    /// Whether the connection carries dirty non-GUC session state (temp tables,
+    /// cursors, locks, `LISTEN`, untracked unnamed statement, etc.).
+    pub non_guc_dirty: bool,
+    /// Whether the connection carries any dirty session state.
+    pub dirty: bool,
+    /// Whether the previous owner changed `ROLE` or `SESSION AUTHORIZATION`.
+    pub role_changed: bool,
+    /// Whether session-level advisory locks may be held on the socket.
+    pub session_locks: bool,
+}
+
 /// Per-connection owner tracking state stored on pooled entries and live
 /// backend connections for owner-change reset decisions (Row 14).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectionOwnerState {
     last_owner: Option<Box<PoolOwnerKey>>,
+    /// Server-side prepared statement map and dirty metadata persisted across
+    /// pool park/handoff when `[pool_mode] reset_on_owner_change = true`.
+    prepared: Option<Box<PooledPreparedState>>,
     /// True when the last owner may have left session-scoped state on the
     /// backend connection that has not yet been cleared by `DISCARD ALL` /
     /// `RESET ALL`.
@@ -178,6 +209,7 @@ impl ConnectionOwnerState {
     pub fn with_owner(owner: PoolOwnerKey) -> Self {
         Self {
             last_owner: Some(Box::new(owner)),
+            prepared: None,
             reset_pending_on_owner_change: false,
         }
     }
@@ -185,6 +217,21 @@ impl ConnectionOwnerState {
     /// The last recorded session owner, if known.
     pub fn last_owner(&self) -> Option<&PoolOwnerKey> {
         self.last_owner.as_deref()
+    }
+
+    /// Inspect persisted server-side prepared-statement state, if any.
+    pub fn prepared_state(&self) -> Option<&PooledPreparedState> {
+        self.prepared.as_deref()
+    }
+
+    /// Store or clear persisted server-side prepared-statement state.
+    pub fn set_prepared_state(&mut self, prepared: Option<Box<PooledPreparedState>>) {
+        self.prepared = prepared;
+    }
+
+    /// Take ownership of persisted server-side prepared-statement state.
+    pub fn take_prepared_state(&mut self) -> Option<Box<PooledPreparedState>> {
+        self.prepared.take()
     }
 
     /// Fail-closed check whether `owner` differs from the connection's last
@@ -220,10 +267,11 @@ impl ConnectionOwnerState {
     }
 
     /// Record that a full reset (`DISCARD ALL` / fallback reset) succeeded on
-    /// this connection, clearing the pending-reset flag and optionally binding
-    /// the new `owner`.
+    /// this connection, clearing the pending-reset flag, persisted prepared
+    /// statement map, and optionally binding the new `owner`.
     pub fn mark_reset_complete(&mut self, owner: Option<PoolOwnerKey>) {
         self.reset_pending_on_owner_change = false;
+        self.prepared = None;
         self.last_owner = owner.map(Box::new);
     }
 }

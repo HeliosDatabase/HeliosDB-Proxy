@@ -63,7 +63,7 @@ pub use lease::{ConnectionLease, LeaseAction};
 pub use manager::ConnectionPoolManager;
 pub use metrics::PoolModeMetrics;
 pub use mode::{PoolingMode, PreparedStatementMode, TransactionEvent};
-pub use owner::{ConnectionOwnerState, PoolOwnerKey};
+pub use owner::{ConnectionOwnerState, PoolOwnerKey, PooledPreparedState};
 pub use prepared::PreparedStatementTracker;
 pub use reset::ConnectionResetExecutor;
 pub use session::SessionModeHandler;

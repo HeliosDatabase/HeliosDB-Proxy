@@ -435,6 +435,14 @@ impl MultiplexGucTarget {
 
 /// Context passed into [`ProxyServer::acquire_via_handoff_or_dial`].
 #[cfg(feature = "pool-modes")]
+struct LeaseAdoptCtx<'a> {
+    owner_state: &'a mut crate::pool::ConnectionOwnerState,
+    owner: Option<&'a crate::pool::PoolOwnerKey>,
+    gucs: &'a MultiplexGucTarget,
+    config: &'a ProxyConfig,
+}
+
+#[cfg(feature = "pool-modes")]
 struct HandoffAcquireCtx<'a> {
     pool: &'a crate::pool::BackendIdlePool,
     key: &'a str,
@@ -1007,26 +1015,45 @@ impl ProxyServer {
             if config.pool_mode.reset_on_owner_change {
                 let already_held = conns.contains_key(target);
                 let owner = Self::pool_owner_key_for(session, false).await;
-                let owner_state =
+                let mut owner_state =
                     Self::open_conn_with_owner(conns, target, session, config, state, wait, &owner)
                         .await?;
                 if !already_held {
                     if let Some(bc) = conns.get_mut(target) {
+                        let same_owner = owner_state.last_owner().is_some()
+                            && !owner_state.owner_changed(&owner);
+                        let ps = owner_state.take_prepared_state();
                         bc.pending_owner_reset = owner_state.needs_reset_for(&owner);
                         bc.owner_role_changed =
                             owner_state.last_owner().is_some_and(|o| o.has_role_change);
-                        if !bc.pending_owner_reset
-                            && owner_state.last_owner().is_some()
-                            && !owner_state.owner_changed(&owner)
-                        {
-                            bc.owner_key_hash = Some(BackendConn::compute_owner_identity_digest(
-                                &owner.user,
-                                &owner.database,
-                                owner.role.as_deref(),
-                                owner.tenant.as_deref(),
-                                owner.guc_digest,
-                                owner.has_role_change,
-                            ));
+                        if same_owner && !bc.pending_owner_reset {
+                            bc.owner_key_hash = Some(BackendConn::owner_key_digest(&owner));
+                            if let Some(ps) = ps {
+                                bc.prepared.reserve(ps.statements.len());
+                                for (name, sig) in ps.statements {
+                                    bc.prepared.insert(name.clone());
+                                    bc.prepared_sigs.insert(name, sig);
+                                }
+                                bc.unnamed_sig = ps.unnamed_sig;
+                                bc.unnamed_untracked = ps.unnamed_untracked;
+                                bc.dirty = ps.dirty || owner_state.is_dirty();
+                                bc.non_guc_dirty = ps.non_guc_dirty;
+                                bc.owner_role_changed |= ps.role_changed;
+                                bc.session_locks = ps.session_locks;
+                            } else {
+                                bc.dirty = owner_state.is_dirty();
+                            }
+                        } else if let Some(ps) = ps {
+                            bc.owner_role_changed |= ps.role_changed;
+                            if ps.dirty
+                                || ps.non_guc_dirty
+                                || !ps.statements.is_empty()
+                                || ps.unnamed_sig.is_some()
+                                || ps.unnamed_untracked
+                                || ps.session_locks
+                            {
+                                bc.pending_owner_reset = true;
+                            }
                         }
                     }
                 }
@@ -1120,11 +1147,11 @@ impl ProxyServer {
             .get()
             .map(|p| p.id().to_string())
             .or_else(|| session.tenant_override.lock().clone());
-        let (guc_digest, has_role_change) = {
+        let (guc_digest, has_role_change, gucs_valid) = {
             let snap = session.guc_snapshot.lock();
-            (snap.guc_digest, snap.has_role)
+            (snap.guc_digest, snap.has_role, snap.valid)
         };
-        let session_id = include_session_id.then_some(session.id);
+        let session_id = (include_session_id || !gucs_valid).then_some(session.id);
         crate::pool::PoolOwnerKey::from_startup_vars(
             user, database, None, tenant, &vars, session_id,
         )
@@ -1204,16 +1231,21 @@ impl ProxyServer {
     /// Returns `Ok(true)` once held in `conns`, or `Ok(false)` when an unprobed
     /// lease failed on its first GUC-sync I/O (evicted as stale so the caller
     /// can take another connection).
+    /// Context for [`Self::adopt_leased_conn`].
     #[cfg(feature = "pool-modes")]
     async fn adopt_leased_conn(
         conns: &mut ConnMap,
         target: &str,
         conn: crate::pool::PooledBackendConn,
-        probe: bool,
-        gucs: &MultiplexGucTarget,
+        adopt: &mut LeaseAdoptCtx<'_>,
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
     ) -> Result<bool> {
+        let probe = adopt.config.pool.test_on_acquire;
+        let gucs = adopt.gucs;
+        let owner = adopt.owner;
+        let owner_state = &mut *adopt.owner_state;
+        let config = adopt.config;
         let pool = state
             .backend_pool
             .as_ref()
@@ -1235,42 +1267,56 @@ impl ProxyServer {
         #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
         Self::adopt_parked_settings(&mut bc, settings, session).await;
 
-        let exact_guc_match =
-            parked_digest == gucs.digest && (gucs.digest == [0; 32] || gucs.enabled);
-        if !exact_guc_match {
+        let owner_needs_reset = owner.is_some_and(|ok| owner_state.needs_reset_for(ok));
+        let owner_role_changed = owner_state.last_owner().is_some_and(|o| o.has_role_change)
+            || owner_state
+                .prepared_state()
+                .is_some_and(|ps| ps.role_changed);
+        let has_target_gucs = gucs.enabled && gucs.gucs.as_deref().is_some_and(|g| !g.is_empty());
+
+        if owner_needs_reset && has_target_gucs {
+            // Row 14 + multiplex_session_settings: run the full owner-change
+            // reset (`DISCARD ALL`, with role resets when needed) BEFORE
+            // restoring the new owner's session GUCs so a subsequent pipelined
+            // `DISCARD ALL` does not wipe the restored GUCs.
             let (wt, rt, mf) = (
                 state.limits.backend_write_timeout,
                 state.limits.backend_read_timeout,
                 state.limits.max_backend_frame_bytes,
             );
+            let base = config.pool_mode.reset_query.trim();
+            let base = if base.is_empty() { "DISCARD ALL" } else { base };
+            let reset_sql = if owner_role_changed || parked_role {
+                format!("RESET SESSION AUTHORIZATION; RESET ROLE; {base}")
+            } else {
+                base.to_string()
+            };
             let was_unprobed = bc.unprobed;
-            let guc_sync = async {
-                if parked_digest != [0; 32] {
-                    Self::tr_reset_mirrored(&mut bc.stream, parked_role, wt, rt, mf).await?;
-                }
-                if gucs.enabled {
-                    if let Some(list) = gucs.gucs.as_deref().filter(|g| !g.is_empty()) {
-                        Self::tr_restore_session_state(&mut bc.stream, list, wt, rt, mf).await?;
-                    }
-                }
+            let list = gucs.gucs.as_deref().expect("checked non-empty");
+            let sync_res = async {
+                Self::reset_backend(&mut bc.stream, &reset_sql, wt, mf).await?;
+                Self::tr_restore_session_state(&mut bc.stream, list, wt, rt, mf).await?;
                 Ok::<(), ProxyError>(())
             }
             .await;
-            match guc_sync {
+            match sync_res {
                 Ok(()) => {
                     bc.unnamed_destroyed();
                     bc.unprobed = false;
-                    if gucs.enabled {
-                        bc.applied_guc_digest = gucs.digest;
-                        bc.applied_guc_role = gucs.has_role;
-                        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-                        {
-                            bc.settings_baseline = gucs.digest == [0; 32];
-                        }
-                    } else {
-                        bc.applied_guc_digest = [0; 32];
-                        bc.applied_guc_role = false;
+                    bc.dirty = false;
+                    bc.non_guc_dirty = false;
+                    bc.session_locks = false;
+                    bc.prepared.clear();
+                    bc.prepared_sigs.clear();
+                    bc.stale.clear();
+                    bc.applied_guc_digest = gucs.digest;
+                    bc.applied_guc_role = gucs.has_role;
+                    bc.owner_role_changed = gucs.has_role;
+                    #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                    {
+                        bc.settings_baseline = gucs.digest == [0; 32];
                     }
+                    owner_state.mark_reset_complete(owner.cloned());
                 }
                 Err(e)
                     if was_unprobed
@@ -1281,7 +1327,59 @@ impl ProxyServer {
                 }
                 Err(e) => return Err(e),
             }
+        } else if !owner_needs_reset {
+            let exact_guc_match =
+                parked_digest == gucs.digest && (gucs.digest == [0; 32] || gucs.enabled);
+            if !exact_guc_match {
+                let (wt, rt, mf) = (
+                    state.limits.backend_write_timeout,
+                    state.limits.backend_read_timeout,
+                    state.limits.max_backend_frame_bytes,
+                );
+                let was_unprobed = bc.unprobed;
+                let guc_sync = async {
+                    if parked_digest != [0; 32] {
+                        Self::tr_reset_mirrored(&mut bc.stream, parked_role, wt, rt, mf).await?;
+                    }
+                    if gucs.enabled {
+                        if let Some(list) = gucs.gucs.as_deref().filter(|g| !g.is_empty()) {
+                            Self::tr_restore_session_state(&mut bc.stream, list, wt, rt, mf)
+                                .await?;
+                        }
+                    }
+                    Ok::<(), ProxyError>(())
+                }
+                .await;
+                match guc_sync {
+                    Ok(()) => {
+                        bc.unnamed_destroyed();
+                        bc.unprobed = false;
+                        if gucs.enabled {
+                            bc.applied_guc_digest = gucs.digest;
+                            bc.applied_guc_role = gucs.has_role;
+                            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                            {
+                                bc.settings_baseline = gucs.digest == [0; 32];
+                            }
+                        } else {
+                            bc.applied_guc_digest = [0; 32];
+                            bc.applied_guc_role = false;
+                        }
+                    }
+                    Err(e)
+                        if was_unprobed
+                            && matches!(e, ProxyError::Network(_) | ProxyError::Connection(_)) =>
+                    {
+                        pool.note_stale_evicted();
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
+        // When `owner_needs_reset && !has_target_gucs`, defer the full reset
+        // to `relay.rs`, which pipelines `RESET SESSION AUTHORIZATION; RESET ROLE; DISCARD ALL`
+        // ahead of the next batch in 1 RTT instead of paying an extra round trip here.
 
         if let Some(set) = plan.and_then(|p| p.set_on_acquire()) {
             Self::apply_search_path(&mut bc, &set, state).await?;
@@ -1387,15 +1485,20 @@ impl ProxyServer {
                             }
                         })
                     };
-                    let Some(leased) = leased else {
+                    let Some(mut leased) = leased else {
                         break;
+                    };
+                    let mut adopt = LeaseAdoptCtx {
+                        owner_state: &mut leased.owner_state,
+                        owner,
+                        gucs: &gucs,
+                        config,
                     };
                     if Self::adopt_leased_conn(
                         conns,
                         target,
                         leased.conn,
-                        probe,
-                        &gucs,
+                        &mut adopt,
                         session,
                         state,
                     )
@@ -1576,18 +1679,16 @@ impl ProxyServer {
                         owner_state: crate::pool::ConnectionOwnerState::new(),
                     })
             };
-            if let Some(leased) = rechecked {
+            if let Some(mut leased) = rechecked {
                 ticket.cancel_into_pool(pool, max_idle, tenant_suffix);
-                if Self::adopt_leased_conn(
-                    conns,
-                    target,
-                    leased.conn,
-                    lease.probe,
+                let mut adopt = LeaseAdoptCtx {
+                    owner_state: &mut leased.owner_state,
+                    owner,
                     gucs,
-                    session,
-                    state,
-                )
-                .await?
+                    config,
+                };
+                if Self::adopt_leased_conn(conns, target, leased.conn, &mut adopt, session, state)
+                    .await?
                 {
                     return Ok(leased.owner_state);
                 }
@@ -1673,7 +1774,7 @@ impl ProxyServer {
                     source_worker,
                 })))) => {
                     let mut conn = *conn;
-                    let owner_state = *owner_state;
+                    let mut owner_state = *owner_state;
                     if conn.expired(lease.max_lifetime) {
                         pool.note_lifetime_expired();
                         drop(conn);
@@ -1695,16 +1796,14 @@ impl ProxyServer {
                         drop(conn);
                         continue;
                     }
-                    if Self::adopt_leased_conn(
-                        conns,
-                        target,
-                        conn,
-                        lease.probe,
+                    let mut adopt = LeaseAdoptCtx {
+                        owner_state: &mut owner_state,
+                        owner,
                         gucs,
-                        session,
-                        state,
-                    )
-                    .await?
+                        config,
+                    };
+                    if Self::adopt_leased_conn(conns, target, conn, &mut adopt, session, state)
+                        .await?
                     {
                         return Ok(owner_state);
                     }
@@ -3369,18 +3468,51 @@ impl ProxyServer {
                 return;
             }
         }
+        // Fail-closed: never relabel a socket whose owner-change reset never ran.
+        if bc.pending_owner_reset {
+            return;
+        }
         let holds_nothing = bc.prepared.is_empty()
+            && bc.prepared_sigs.is_empty()
             && bc.stale.is_empty()
             && bc.unnamed_sig.is_none()
             && !bc.unnamed_untracked
             && !bc.unnamed_stale.any();
+        let owner_has_state = owner_state.last_owner().is_some_and(|o| {
+            o.guc_digest != [0; 32] || o.has_role_change || o.session_id.is_some()
+        });
         if !holds_nothing
             || bc.dirty
             || bc.non_guc_dirty
             || bc.session_locks
             || bc.applied_guc_digest != [0; 32]
+            || owner_has_state
         {
             owner_state.mark_dirty();
+        }
+        let role_changed = bc.owner_role_changed
+            || bc.applied_guc_role
+            || owner_state.last_owner().is_some_and(|o| o.has_role_change);
+        if !holds_nothing || bc.dirty || bc.non_guc_dirty || bc.session_locks || role_changed {
+            let mut statements = std::mem::take(&mut bc.prepared_sigs);
+            for name in &bc.prepared {
+                statements.entry(name.clone()).or_default();
+            }
+            // Any stale name may still exist on the backend with an unknown
+            // definition; store an empty sentinel signature so the next owner
+            // match closes it before re-parse or bind.
+            for name in &bc.stale {
+                statements.insert(name.clone(), bytes::Bytes::new());
+            }
+            owner_state.set_prepared_state(Some(Box::new(crate::pool::PooledPreparedState {
+                statements,
+                unnamed_sig: bc.unnamed_sig.take(),
+                unnamed_untracked: bc.unnamed_untracked,
+                non_guc_dirty: bc.non_guc_dirty,
+                dirty: bc.dirty,
+                role_changed,
+                session_locks: bc.session_locks,
+            })));
         }
         let settings = Self::parked_settings(&bc, None, session);
         let outcome = Self::deliver_or_park_conn(
