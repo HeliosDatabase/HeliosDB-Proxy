@@ -34,7 +34,10 @@ pub use map::{
     parse_hd001_epoch, parse_hd001_redirect, parse_shard_error_fields, pick_home_shard,
     Hd001Reason, PlannedSlotMove, ShardBackendError, ShardMap, ShardMapSnapshot,
 };
-pub use merge::{execute_scatter_gather, merge_shard_results, MergedQueryResult, ScatterPlan};
+pub use merge::{
+    check_unsupported_scatter_sql, execute_scatter_gather, merge_shard_results, MergedQueryResult,
+    ScatterPlan,
+};
 pub use pg_binary::{
     array_elem_oid, cmp_pg_text, decode_binary_array_payload, decode_binary_to_text,
     encode_binary_array_payload, parse_pg_array_text, parse_pg_date_days,
@@ -50,20 +53,41 @@ pub use stream_merge::{
     ShardRowSource, ShardStreamError, StreamMergeError, StreamMergeStats, VecRowSink, VecRowSource,
 };
 pub use write_coord::{
-    build_per_shard_inserts, execute_binary_copy_split, execute_copy_split,
-    split_copy_rows_by_shard, split_copy_rows_by_shard_with_mode, CopySplitTarget, FinalizeMove,
-    RangeMoveFollower, ShardCopyRows, ShardingSqlError, TwoPhaseCoordinator, TwoPhaseFaultPoint,
+    build_per_shard_inserts, build_per_shard_inserts_with_suffix, execute_binary_copy_split,
+    execute_copy_split, renumber_shard_insert_params, split_copy_rows_by_shard,
+    split_copy_rows_by_shard_with_mode, CopySplitTarget, FinalizeMove, RangeMoveFollower,
+    ShardCopyRows, ShardParamStmt, ShardWriteOutcome, ShardingSqlError, TwoPhaseCoordinator,
+    TwoPhaseFaultPoint,
 };
 
 use crate::backend::{BackendConfig, TlsMode};
 use crate::config::{ShardingConfig, TwoPhaseCommitMode};
 use crate::switchover_buffer::SwitchoverGate;
+use dashmap::DashMap;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+use uuid::Uuid;
+
+/// Per-session shard control state stored out-of-band on [`ShardRuntime`] using
+/// a `Weak` reference to avoid retaining dropped sessions or altering `ClientSession`.
+#[derive(Default)]
+pub struct SessionShardExtras {
+    /// Saved pre-transaction `shard_override` when `SET LOCAL helios.shard` ran in a tx.
+    pub saved_shard_override: Option<Option<String>>,
+    /// Saved pre-transaction `tenant_override` when `SET LOCAL helios.tenant` ran in a tx.
+    pub saved_tenant_override: Option<Option<String>>,
+    /// Single-shard cursors declared in this session: normalized name -> `(shard_idx, addr)`.
+    pub cursors: HashMap<String, (usize, String)>,
+}
+
+struct SessionShardEntry {
+    owner: Weak<crate::server::ClientSession>,
+    extras: SessionShardExtras,
+}
 
 /// Metrics exported to `/metrics/prometheus` when `[sharding]` is enabled.
 #[derive(Debug, Default)]
@@ -90,6 +114,7 @@ pub struct ShardRuntime {
     pub replication: Arc<ShardReplicationManager>,
     pub handover: Arc<HandoverManager>,
     pub metrics: ShardMetrics,
+    session_extras: DashMap<Uuid, SessionShardEntry>,
     invalidate_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     logged_nano_1pc_negotiation: AtomicBool,
 }
@@ -110,9 +135,40 @@ impl ShardRuntime {
             replication,
             handover,
             metrics: ShardMetrics::default(),
+            session_extras: DashMap::new(),
             invalidate_cb: Mutex::new(None),
             logged_nano_1pc_negotiation: AtomicBool::new(false),
         })
+    }
+
+    /// Mutate out-of-band sharding state for `session`, opportunistically pruning
+    /// entries for disconnected sessions.
+    pub fn with_session_extras_mut<R>(
+        &self,
+        session: &Arc<crate::server::ClientSession>,
+        f: impl FnOnce(&mut SessionShardExtras) -> R,
+    ) -> R {
+        if self.session_extras.len() >= 64 {
+            self.session_extras
+                .retain(|_, entry| entry.owner.strong_count() > 0);
+        }
+        let mut entry =
+            self.session_extras
+                .entry(session.id)
+                .or_insert_with(|| SessionShardEntry {
+                    owner: Arc::downgrade(session),
+                    extras: SessionShardExtras::default(),
+                });
+        f(&mut entry.extras)
+    }
+
+    /// Read out-of-band sharding state for `session` if present.
+    pub fn with_session_extras<R>(
+        &self,
+        session_id: Uuid,
+        f: impl FnOnce(&SessionShardExtras) -> R,
+    ) -> Option<R> {
+        self.session_extras.get(&session_id).map(|e| f(&e.extras))
     }
 
     /// Builder selecting the fixed home shard for unlisted tables, sequences, and

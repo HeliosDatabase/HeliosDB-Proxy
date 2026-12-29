@@ -502,6 +502,7 @@ struct TopClauses {
     limit_offset_bytes: Option<(usize, usize)>,
     limit_tok: Option<usize>,
     offset_tok: Option<usize>,
+    fetch_span: Option<(usize, usize)>,
     for_clause_byte: Option<usize>,
 }
 
@@ -612,7 +613,20 @@ fn locate_top_level_clauses(toks: &[SqlTok], sql_len: usize) -> TopClauses {
                 lo_start_byte = Some(lo_start_byte.map_or(start_b, |p| p.min(start_b)));
                 lo_end_byte = Some(lo_end_byte.map_or(end_b, |p| p.max(end_b)));
             }
-            Kind::Fetch | Kind::For => {
+            Kind::Fetch => {
+                if let Some(parsed_end) = parse_fetch_only_end(toks, body_tok) {
+                    if parsed_end <= next_kw_tok {
+                        out.fetch_span = Some((body_tok, next_kw_tok));
+                        lo_start_byte = Some(lo_start_byte.map_or(start_b, |p| p.min(start_b)));
+                        lo_end_byte = Some(lo_end_byte.map_or(end_b, |p| p.max(end_b)));
+                        continue;
+                    }
+                }
+                if out.for_clause_byte.is_none() {
+                    out.for_clause_byte = Some(start_b);
+                }
+            }
+            Kind::For => {
                 if out.for_clause_byte.is_none() {
                     out.for_clause_byte = Some(start_b);
                 }
@@ -625,6 +639,29 @@ fn locate_top_level_clauses(toks: &[SqlTok], sql_len: usize) -> TopClauses {
     out
 }
 
+/// Return the token index immediately past `FETCH {FIRST|NEXT} [<n>] {ROW|ROWS} ONLY`
+/// if it is a supported plain integer row-count `ONLY` clause (not `WITH TIES` / `PERCENT`).
+fn parse_fetch_only_end(toks: &[SqlTok], body_tok: usize) -> Option<usize> {
+    let cur = toks.get(body_tok)?;
+    if !cur.text.eq_ignore_ascii_case("FIRST") && !cur.text.eq_ignore_ascii_case("NEXT") {
+        return None;
+    }
+    let mut idx = body_tok + 1;
+    let tok = toks.get(idx)?;
+    if tok.text.parse::<usize>().is_ok() && !tok.is_str && !tok.is_ident {
+        idx += 1;
+    }
+    let unit = toks.get(idx)?;
+    if !unit.text.eq_ignore_ascii_case("ROW") && !unit.text.eq_ignore_ascii_case("ROWS") {
+        return None;
+    }
+    let tail = toks.get(idx + 1)?;
+    if !tail.text.eq_ignore_ascii_case("ONLY") {
+        return None;
+    }
+    Some(idx + 2)
+}
+
 fn parse_limit_offset_from_clauses(
     toks: &[SqlTok],
     clauses: &TopClauses,
@@ -632,7 +669,18 @@ fn parse_limit_offset_from_clauses(
     let limit = clauses
         .limit_tok
         .and_then(|idx| toks.get(idx))
-        .and_then(|t| t.text.parse::<usize>().ok());
+        .and_then(|t| t.text.parse::<usize>().ok())
+        .or_else(|| {
+            let (body_tok, _) = clauses.fetch_span?;
+            let tok = toks.get(body_tok + 1)?;
+            if tok.text.eq_ignore_ascii_case("ROW") || tok.text.eq_ignore_ascii_case("ROWS") {
+                Some(1)
+            } else if !tok.is_str && !tok.is_ident {
+                tok.text.parse::<usize>().ok()
+            } else {
+                None
+            }
+        });
     let offset = clauses
         .offset_tok
         .and_then(|idx| toks.get(idx))
@@ -2258,6 +2306,811 @@ pub async fn execute_scatter_gather(
     merge_shard_results(plan, outcomes, partial_policy, max_memory_bytes)
 }
 
+/// Check whether a multi-shard `ScatterRead` SQL statement uses a construct that
+/// cannot be executed accurately by HeliosProxy's streaming scatter-gather engine
+/// without a distributed planner. Returns `Some(("0A000", message))` to fail closed.
+pub fn check_unsupported_scatter_sql(
+    sql: &str,
+    snap: &super::map::ShardMapSnapshot,
+    primary_policy: Option<&super::map::TablePlacement>,
+) -> Option<(&'static str, String)> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let toks = scan_tokens(trimmed);
+    if toks.is_empty() {
+        return None;
+    }
+
+    // 1. FETCH ... WITH TIES / PERCENT (plain integer FETCH FIRST/NEXT n ROW(S) ONLY is supported).
+    for i in 0..toks.len() {
+        if toks[i].depth == 0
+            && is_kw(&toks[i], "FETCH")
+            && toks
+                .get(i + 1)
+                .is_some_and(|n| is_kw(n, "FIRST") || is_kw(n, "NEXT"))
+            && parse_fetch_only_end(&toks, i + 1).is_none()
+        {
+            return Some((
+                "0A000",
+                "FETCH WITH TIES, PERCENT, or non-integer row count is not supported across shards"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // 2. Top-level SELECT DISTINCT ON (...).
+    let top_words = top_level_words(&toks);
+    let sel_head = top_words.iter().position(|w| is_kw(w, "SELECT"));
+    if let Some(sh) = sel_head {
+        if top_words.get(sh + 1).is_some_and(|w| is_kw(w, "DISTINCT"))
+            && top_words.get(sh + 2).is_some_and(|w| is_kw(w, "ON"))
+        {
+            return Some((
+                "0A000",
+                "SELECT DISTINCT ON is not supported across shards".to_string(),
+            ));
+        }
+    }
+
+    // 3. Top-level set operations: UNION (non-ALL, or ALL with ORDER/LIMIT/OFFSET/FETCH),
+    //    INTERSECT, EXCEPT.
+    let clauses = locate_top_level_clauses(&toks, trimmed.len());
+    let has_top_order_or_limit = clauses.order_by.is_some()
+        || clauses.limit_tok.is_some()
+        || clauses.offset_tok.is_some()
+        || clauses.fetch_span.is_some();
+    for i in 0..toks.len() {
+        if toks[i].depth != 0 || toks[i].is_str || toks[i].is_ident {
+            continue;
+        }
+        if is_kw(&toks[i], "INTERSECT") || is_kw(&toks[i], "EXCEPT") {
+            return Some((
+                "0A000",
+                "set operations (UNION/INTERSECT/EXCEPT) are not supported across shards"
+                    .to_string(),
+            ));
+        }
+        if is_kw(&toks[i], "UNION") {
+            let is_all = toks.get(i + 1).is_some_and(|n| is_kw(n, "ALL"));
+            if !is_all || has_top_order_or_limit {
+                return Some((
+                    "0A000",
+                    "set operations (UNION/INTERSECT/EXCEPT) are not supported across shards"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    // 4. COLLATE in top-level ORDER BY or GROUP BY.
+    for span in [clauses.order_by, clauses.group_by].into_iter().flatten() {
+        if toks[span.0..span.1]
+            .iter()
+            .any(|t| t.depth == 0 && is_kw(t, "COLLATE"))
+        {
+            return Some((
+                "0A000",
+                "COLLATE in ORDER BY or GROUP BY is not supported across shards".to_string(),
+            ));
+        }
+    }
+
+    // 5. WITH CTEs containing grouping/aggregates/DISTINCT/limits/windows/set-ops,
+    //    or outer query aggregating/grouping/distincting over a CTE.
+    let mut cte_names: Vec<String> = Vec::new();
+    let outer_start = if toks.first().is_some_and(|t| is_kw(t, "WITH")) {
+        let mut idx = 1usize;
+        if toks.get(idx).is_some_and(|t| is_kw(t, "RECURSIVE")) {
+            idx += 1;
+        }
+        while let Some(name_tok) = toks.get(idx) {
+            if is_kw(name_tok, "SELECT")
+                || is_kw(name_tok, "INSERT")
+                || is_kw(name_tok, "UPDATE")
+                || is_kw(name_tok, "DELETE")
+            {
+                break;
+            }
+            if !name_tok.is_str {
+                cte_names.push(super::map::normalize_ident(&name_tok.raw));
+            }
+            idx += 1;
+            // Skip optional column list `(c1, c2)`.
+            if toks.get(idx).is_some_and(|t| t.text == "(") {
+                if let Some(close) = find_matching_paren(&toks, idx) {
+                    idx = close + 1;
+                } else {
+                    break;
+                }
+            }
+            if !toks.get(idx).is_some_and(|t| is_kw(t, "AS")) {
+                break;
+            }
+            idx += 1;
+            // Skip optional MATERIALIZED / NOT MATERIALIZED.
+            if toks.get(idx).is_some_and(|t| is_kw(t, "NOT")) {
+                idx += 1;
+            }
+            if toks.get(idx).is_some_and(|t| is_kw(t, "MATERIALIZED")) {
+                idx += 1;
+            }
+            if toks.get(idx).is_some_and(|t| t.text == "(") {
+                let Some(close) = find_matching_paren(&toks, idx) else {
+                    break;
+                };
+                if subquery_has_non_distributable_ops(&toks[idx + 1..close]) {
+                    return Some((
+                        "0A000",
+                        "CTE with aggregates, grouping, DISTINCT, limits, windows, or set operations is not supported across shards"
+                            .to_string(),
+                    ));
+                }
+                idx = close + 1;
+            }
+            if toks.get(idx).is_some_and(|t| t.text == ",") {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        idx
+    } else {
+        0
+    };
+
+    // 6. Derived tables `FROM (SELECT ...)` / `JOIN (SELECT ...)` with non-distributable ops.
+    for i in outer_start..toks.len() {
+        if toks[i].depth != 0 {
+            continue;
+        }
+        if (is_kw(&toks[i], "FROM") || is_kw(&toks[i], "JOIN"))
+            && toks.get(i + 1).is_some_and(|t| t.text == "(")
+        {
+            if let Some(close) = find_matching_paren(&toks, i + 1) {
+                let inner = &toks[i + 2..close];
+                if inner
+                    .first()
+                    .is_some_and(|t| is_kw(t, "SELECT") || is_kw(t, "WITH"))
+                    && subquery_has_non_distributable_ops(inner)
+                {
+                    return Some((
+                        "0A000",
+                        "derived table subquery with aggregates, grouping, DISTINCT, limits, windows, or set operations is not supported across shards"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Check top-level SELECT list, FROM, WHERE, HAVING.
+    let outer = &toks[outer_start..];
+    if let Some(sel_idx) = outer
+        .iter()
+        .position(|t| t.depth == 0 && is_kw(t, "SELECT"))
+    {
+        let mut item_start = sel_idx + 1;
+        if outer
+            .get(item_start)
+            .is_some_and(|t| t.depth == 0 && (is_kw(t, "ALL") || is_kw(t, "DISTINCT")))
+        {
+            item_start += 1;
+        }
+        let from_rel = outer[item_start..]
+            .iter()
+            .position(|t| t.depth == 0 && is_kw(t, "FROM"))
+            .map(|p| item_start + p);
+        let select_end = from_rel.unwrap_or(outer.len());
+        let select_slice = &outer[item_start..select_end];
+
+        // 7. Scalar subqueries in SELECT list.
+        if contains_subquery(select_slice) {
+            return Some((
+                "0A000",
+                "scalar subquery is not supported across shards".to_string(),
+            ));
+        }
+
+        // 8. Aggregate DISTINCT, ordered STRING_AGG/ARRAY_AGG, compound expressions over aggs,
+        //    and outer aggregates/GROUP BY/DISTINCT over a CTE.
+        let mut outer_has_agg_or_group = clauses.group_by.is_some() || clauses.having.is_some();
+        if outer
+            .get(sel_idx + 1)
+            .is_some_and(|t| t.depth == 0 && is_kw(t, "DISTINCT"))
+        {
+            outer_has_agg_or_group = true;
+        }
+        for item in split_toks_top_level_commas(select_slice) {
+            if let Some(err) = check_select_item_aggs(item) {
+                return Some(err);
+            }
+            if contains_agg_call(item) {
+                outer_has_agg_or_group = true;
+            }
+        }
+        if !cte_names.is_empty() && outer_has_agg_or_group {
+            return Some((
+                "0A000",
+                "CTE with aggregates, grouping, DISTINCT, limits, windows, or set operations is not supported across shards"
+                    .to_string(),
+            ));
+        }
+
+        // 9. Reference outer joins & FULL OUTER JOIN across shards.
+        if let Some(from_idx) = from_rel {
+            if let Some(err) = check_from_outer_joins(&outer[from_idx..], snap) {
+                return Some(err);
+            }
+        }
+
+        // 10. Window functions `OVER (...)` / `WINDOW name AS (...)`.
+        if let Some(err) = check_window_partitioning(outer, primary_policy) {
+            return Some(err);
+        }
+
+        // 11. Subqueries in WHERE / HAVING / ON (allow only colocated shard-key correlated EXISTS).
+        if let Some(span) = clauses.having {
+            if contains_subquery(&toks[span.0..span.1]) {
+                return Some((
+                    "0A000",
+                    "scalar subquery is not supported across shards".to_string(),
+                ));
+            }
+        }
+        if let Some(from_idx) = from_rel {
+            if let Some(err) = check_where_on_subqueries(&outer[from_idx..], snap, primary_policy) {
+                return Some(err);
+            }
+        }
+    }
+
+    None
+}
+
+fn is_kw(tok: &SqlTok, kw: &str) -> bool {
+    !tok.is_str && !tok.is_ident && tok.text.eq_ignore_ascii_case(kw)
+}
+
+fn is_agg_func_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "bool_and"
+            | "bool_or"
+            | "string_agg"
+            | "array_agg"
+            | "bit_and"
+            | "bit_or"
+            | "bit_xor"
+            | "json_agg"
+            | "jsonb_agg"
+            | "percentile_cont"
+            | "percentile_disc"
+            | "stddev"
+            | "stddev_pop"
+            | "stddev_samp"
+            | "variance"
+            | "var_pop"
+            | "var_samp"
+    )
+}
+
+fn find_matching_paren(toks: &[SqlTok], open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in toks.iter().enumerate().skip(open_idx) {
+        if !tok.is_str && !tok.is_ident {
+            if tok.text == "(" {
+                depth += 1;
+            } else if tok.text == ")" {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn contains_agg_call(toks: &[SqlTok]) -> bool {
+    toks.windows(2)
+        .any(|w| !w[0].is_str && is_agg_func_name(&w[0].text) && !w[1].is_str && w[1].text == "(")
+}
+
+fn contains_subquery(toks: &[SqlTok]) -> bool {
+    toks.windows(2).any(|w| {
+        !w[0].is_str && w[0].text == "(" && (is_kw(&w[1], "SELECT") || is_kw(&w[1], "WITH"))
+    })
+}
+
+fn subquery_has_non_distributable_ops(toks: &[SqlTok]) -> bool {
+    if contains_agg_call(toks) {
+        return true;
+    }
+    toks.iter().any(|t| {
+        is_kw(t, "DISTINCT")
+            || is_kw(t, "GROUP")
+            || is_kw(t, "HAVING")
+            || is_kw(t, "LIMIT")
+            || is_kw(t, "OFFSET")
+            || is_kw(t, "FETCH")
+            || is_kw(t, "OVER")
+            || is_kw(t, "UNION")
+            || is_kw(t, "INTERSECT")
+            || is_kw(t, "EXCEPT")
+    })
+}
+
+fn split_toks_top_level_commas(toks: &[SqlTok]) -> Vec<&[SqlTok]> {
+    if toks.is_empty() {
+        return Vec::new();
+    }
+    let base_depth = toks[0].depth;
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, tok) in toks.iter().enumerate() {
+        if tok.depth == base_depth && !tok.is_str && !tok.is_ident && tok.text == "," {
+            out.push(&toks[start..idx]);
+            start = idx + 1;
+        }
+    }
+    out.push(&toks[start..]);
+    out
+}
+
+fn check_select_item_aggs(item: &[SqlTok]) -> Option<(&'static str, String)> {
+    if item.is_empty() || !contains_agg_call(item) {
+        return None;
+    }
+    // Window functions like `sum(amt) OVER (...)` are handled by check_window_partitioning.
+    if item.iter().any(|t| is_kw(t, "OVER")) {
+        return None;
+    }
+    // Must start with `<agg_func> ( ... )` optionally followed by `[AS] <alias>`.
+    let is_bare = item.len() >= 3
+        && !item[0].is_str
+        && is_agg_func_name(&item[0].text)
+        && !item[1].is_str
+        && item[1].text == "(";
+    if !is_bare {
+        return Some((
+            "0A000",
+            "compound expressions over aggregates are not supported across shards".to_string(),
+        ));
+    }
+    let Some(close) = find_matching_paren(item, 1) else {
+        return Some((
+            "0A000",
+            "compound expressions over aggregates are not supported across shards".to_string(),
+        ));
+    };
+    let rest = &item[close + 1..];
+    let tail_ok = rest.is_empty()
+        || (rest.len() == 1 && !rest[0].is_str && !is_kw(&rest[0], "FILTER"))
+        || (rest.len() == 2 && is_kw(&rest[0], "AS") && !rest[1].is_str);
+    if !tail_ok {
+        return Some((
+            "0A000",
+            "compound expressions over aggregates are not supported across shards".to_string(),
+        ));
+    }
+    let inner = &item[2..close];
+    let inner_depth = item[1].depth + 1;
+    if inner
+        .iter()
+        .any(|t| t.depth == inner_depth && is_kw(t, "DISTINCT"))
+    {
+        return Some((
+            "0A000",
+            "aggregates with DISTINCT are not supported across shards".to_string(),
+        ));
+    }
+    if (item[0].text.eq_ignore_ascii_case("string_agg")
+        || item[0].text.eq_ignore_ascii_case("array_agg"))
+        && inner
+            .windows(2)
+            .any(|w| w[0].depth == inner_depth && is_kw(&w[0], "ORDER") && is_kw(&w[1], "BY"))
+    {
+        return Some((
+            "0A000",
+            "ordered STRING_AGG or ARRAY_AGG is not supported across shards".to_string(),
+        ));
+    }
+    None
+}
+
+fn check_window_partitioning(
+    outer: &[SqlTok],
+    primary_policy: Option<&super::map::TablePlacement>,
+) -> Option<(&'static str, String)> {
+    let check_spec = |spec: &[SqlTok]| -> Option<(&'static str, String)> {
+        let Some(policy) = primary_policy else {
+            return Some((
+                "0A000",
+                "window function without shard-key PARTITION BY is not supported across shards"
+                    .to_string(),
+            ));
+        };
+        if policy.class != crate::config::TableShardClass::Sharded || policy.key_columns.is_empty()
+        {
+            return Some((
+                "0A000",
+                "window function without shard-key PARTITION BY is not supported across shards"
+                    .to_string(),
+            ));
+        }
+        let spec_depth = spec.first().map_or(0, |t| t.depth);
+        let Some(part_pos) = spec.windows(2).position(|w| {
+            w[0].depth == spec_depth && is_kw(&w[0], "PARTITION") && is_kw(&w[1], "BY")
+        }) else {
+            return Some((
+                "0A000",
+                "window function without shard-key PARTITION BY is not supported across shards"
+                    .to_string(),
+            ));
+        };
+        let after_part = &spec[part_pos + 2..];
+        let part_end = after_part
+            .iter()
+            .position(|t| {
+                t.depth == spec_depth
+                    && (is_kw(t, "ORDER")
+                        || is_kw(t, "ROWS")
+                        || is_kw(t, "RANGE")
+                        || is_kw(t, "GROUPS"))
+            })
+            .unwrap_or(after_part.len());
+        let part_cols: Vec<String> = split_toks_top_level_commas(&after_part[..part_end])
+            .into_iter()
+            .filter_map(|col_toks| {
+                if col_toks.len() == 1 {
+                    Some(super::map::normalize_ident(&col_toks[0].raw))
+                } else if col_toks.len() == 3 && col_toks[1].text == "." {
+                    Some(super::map::normalize_ident(&col_toks[2].raw))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let all_keys_covered = policy.key_columns.iter().all(|kc| {
+            let norm_k = super::map::normalize_ident(&kc.name);
+            part_cols.iter().any(|c| c == &norm_k)
+        });
+        if all_keys_covered {
+            None
+        } else {
+            Some((
+                "0A000",
+                "window function without shard-key PARTITION BY is not supported across shards"
+                    .to_string(),
+            ))
+        }
+    };
+
+    for i in 0..outer.len() {
+        if is_kw(&outer[i], "OVER") {
+            if outer.get(i + 1).is_some_and(|t| t.text == "(") {
+                if let Some(close) = find_matching_paren(outer, i + 1) {
+                    if let Some(err) = check_spec(&outer[i + 2..close]) {
+                        return Some(err);
+                    }
+                }
+            } else {
+                return Some((
+                    "0A000",
+                    "window function without shard-key PARTITION BY is not supported across shards"
+                        .to_string(),
+                ));
+            }
+        }
+        if is_kw(&outer[i], "WINDOW")
+            && outer.get(i + 2).is_some_and(|t| is_kw(t, "AS"))
+            && outer.get(i + 3).is_some_and(|t| t.text == "(")
+        {
+            if let Some(close) = find_matching_paren(outer, i + 3) {
+                if let Some(err) = check_spec(&outer[i + 4..close]) {
+                    return Some(err);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_table_name_at(toks: &[SqlTok], pos: usize) -> Option<(String, usize)> {
+    let first = toks.get(pos)?;
+    if first.is_str || first.text == "(" {
+        return None;
+    }
+    if toks.get(pos + 1).is_some_and(|t| t.text == ".") {
+        let tbl = toks.get(pos + 2)?;
+        Some((format!("{}.{}", first.raw, tbl.raw), pos + 3))
+    } else {
+        Some((first.raw.clone(), pos + 1))
+    }
+}
+
+fn check_from_outer_joins(
+    from_to_end: &[SqlTok],
+    snap: &super::map::ShardMapSnapshot,
+) -> Option<(&'static str, String)> {
+    let base_depth = from_to_end.first()?.depth;
+    let end = from_to_end
+        .iter()
+        .position(|t| {
+            t.depth == base_depth
+                && (is_kw(t, "WHERE")
+                    || is_kw(t, "GROUP")
+                    || is_kw(t, "HAVING")
+                    || is_kw(t, "ORDER")
+                    || is_kw(t, "LIMIT")
+                    || is_kw(t, "OFFSET")
+                    || is_kw(t, "FETCH")
+                    || is_kw(t, "WINDOW")
+                    || is_kw(t, "FOR"))
+        })
+        .unwrap_or(from_to_end.len());
+    let clause = &from_to_end[..end];
+    let mut i = 1usize;
+    let mut seen_ref = false;
+    let mut seen_sharded = false;
+    if clause.get(i).is_some_and(|t| is_kw(t, "ONLY")) {
+        i += 1;
+    }
+    if let Some((tbl, next)) = read_table_name_at(clause, i) {
+        if let Some(p) = snap.table(&tbl) {
+            seen_ref |= p.class == crate::config::TableShardClass::Reference;
+            seen_sharded |= p.class == crate::config::TableShardClass::Sharded;
+        }
+        i = next;
+    }
+    while i < clause.len() {
+        if clause[i].depth != base_depth {
+            i += 1;
+            continue;
+        }
+        let join_kind = if is_kw(&clause[i], "LEFT") {
+            Some("LEFT")
+        } else if is_kw(&clause[i], "RIGHT") {
+            Some("RIGHT")
+        } else if is_kw(&clause[i], "FULL") {
+            Some("FULL")
+        } else if is_kw(&clause[i], "JOIN")
+            || is_kw(&clause[i], "INNER")
+            || is_kw(&clause[i], "CROSS")
+        {
+            Some("INNER")
+        } else {
+            None
+        };
+        if let Some(jk) = join_kind {
+            if let Some(jpos) = clause[i..]
+                .iter()
+                .position(|t| t.depth == base_depth && is_kw(t, "JOIN"))
+            {
+                let mut tpos = i + jpos + 1;
+                if clause.get(tpos).is_some_and(|t| is_kw(t, "ONLY")) {
+                    tpos += 1;
+                }
+                let right_class = read_table_name_at(clause, tpos)
+                    .and_then(|(tbl, _)| snap.table(&tbl).map(|p| p.class));
+                let right_is_ref = right_class == Some(crate::config::TableShardClass::Reference);
+                let right_is_sharded = right_class == Some(crate::config::TableShardClass::Sharded);
+                if jk == "FULL" && (seen_sharded || right_is_sharded) {
+                    return Some((
+                        "0A000",
+                        "outer join preserving a reference table or FULL OUTER JOIN across shards is not supported"
+                            .to_string(),
+                    ));
+                }
+                if jk == "LEFT" && seen_ref && !seen_sharded {
+                    return Some((
+                        "0A000",
+                        "outer join preserving a reference table or FULL OUTER JOIN across shards is not supported"
+                            .to_string(),
+                    ));
+                }
+                if jk == "RIGHT" && seen_sharded && right_is_ref {
+                    return Some((
+                        "0A000",
+                        "outer join preserving a reference table or FULL OUTER JOIN across shards is not supported"
+                            .to_string(),
+                    ));
+                }
+                seen_ref |= right_is_ref;
+                seen_sharded |= right_is_sharded;
+                i = tpos;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn check_where_on_subqueries(
+    from_to_end: &[SqlTok],
+    snap: &super::map::ShardMapSnapshot,
+    primary_policy: Option<&super::map::TablePlacement>,
+) -> Option<(&'static str, String)> {
+    let base_depth = from_to_end.first()?.depth;
+    let mut i = 0usize;
+    // Track table aliases declared in the outer FROM/JOIN for correlated EXISTS checks.
+    let mut outer_aliases: Vec<(String, String)> = Vec::new();
+    while i < from_to_end.len() {
+        if from_to_end[i].depth == base_depth
+            && (is_kw(&from_to_end[i], "FROM") || is_kw(&from_to_end[i], "JOIN"))
+        {
+            let mut p = i + 1;
+            if from_to_end.get(p).is_some_and(|t| is_kw(t, "ONLY")) {
+                p += 1;
+            }
+            if let Some((tbl, after)) = read_table_name_at(from_to_end, p) {
+                let norm_tbl = super::map::normalize_ident(&tbl);
+                outer_aliases.push((norm_tbl.clone(), norm_tbl.clone()));
+                if let Some(tok) = from_to_end.get(after) {
+                    if is_kw(tok, "AS") {
+                        if let Some(alias) = from_to_end.get(after + 1) {
+                            outer_aliases.push((super::map::normalize_ident(&alias.raw), norm_tbl));
+                        }
+                    } else if tok.depth == base_depth
+                        && !tok.is_str
+                        && tok.text != ","
+                        && tok.text != "("
+                        && !is_kw(tok, "ON")
+                        && !is_kw(tok, "WHERE")
+                        && !is_kw(tok, "JOIN")
+                        && !is_kw(tok, "LEFT")
+                        && !is_kw(tok, "RIGHT")
+                        && !is_kw(tok, "FULL")
+                        && !is_kw(tok, "INNER")
+                        && !is_kw(tok, "CROSS")
+                        && !is_kw(tok, "GROUP")
+                        && !is_kw(tok, "ORDER")
+                        && !is_kw(tok, "HAVING")
+                        && !is_kw(tok, "LIMIT")
+                        && !is_kw(tok, "OFFSET")
+                        && !is_kw(tok, "FETCH")
+                    {
+                        outer_aliases.push((super::map::normalize_ident(&tok.raw), norm_tbl));
+                    }
+                }
+            }
+        }
+        if from_to_end[i].depth == base_depth && is_kw(&from_to_end[i], "WHERE") {
+            let wend = from_to_end[i + 1..]
+                .iter()
+                .position(|t| {
+                    t.depth == base_depth
+                        && (is_kw(t, "GROUP")
+                            || is_kw(t, "HAVING")
+                            || is_kw(t, "ORDER")
+                            || is_kw(t, "LIMIT")
+                            || is_kw(t, "OFFSET")
+                            || is_kw(t, "FETCH")
+                            || is_kw(t, "WINDOW")
+                            || is_kw(t, "FOR"))
+                })
+                .map_or(from_to_end.len(), |p| i + 1 + p);
+            let wslice = &from_to_end[i + 1..wend];
+            let mut j = 0usize;
+            while j + 1 < wslice.len() {
+                if !wslice[j].is_str
+                    && wslice[j].text == "("
+                    && (is_kw(&wslice[j + 1], "SELECT") || is_kw(&wslice[j + 1], "WITH"))
+                {
+                    let Some(close) = find_matching_paren(wslice, j) else {
+                        return Some((
+                            "0A000",
+                            "subquery predicate across shards is not supported".to_string(),
+                        ));
+                    };
+                    let is_exists = j > 0 && is_kw(&wslice[j - 1], "EXISTS");
+                    if !is_exists
+                        || !is_colocated_shard_key_exists(
+                            &wslice[j + 1..close],
+                            snap,
+                            primary_policy,
+                            &outer_aliases,
+                        )
+                    {
+                        return Some((
+                            "0A000",
+                            "subquery predicate across shards is not supported".to_string(),
+                        ));
+                    }
+                    j = close + 1;
+                    continue;
+                }
+                j += 1;
+            }
+            break;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_colocated_shard_key_exists(
+    inner: &[SqlTok],
+    snap: &super::map::ShardMapSnapshot,
+    primary_policy: Option<&super::map::TablePlacement>,
+    outer_aliases: &[(String, String)],
+) -> bool {
+    let Some(outer_p) = primary_policy else {
+        return false;
+    };
+    let Some(ref outer_group) = outer_p.colocation_group else {
+        return false;
+    };
+    if outer_p.key_columns.len() != 1 {
+        return false;
+    }
+    let outer_key = super::map::normalize_ident(&outer_p.key_columns[0].name);
+    let inner_depth = inner.first().map_or(0, |t| t.depth);
+    let Some(from_pos) = inner
+        .iter()
+        .position(|t| t.depth == inner_depth && is_kw(t, "FROM"))
+    else {
+        return false;
+    };
+    let Some((inner_tbl, after_tbl)) = read_table_name_at(inner, from_pos + 1) else {
+        return false;
+    };
+    let Some(inner_p) = snap.table(&inner_tbl) else {
+        return false;
+    };
+    if inner_p.class != crate::config::TableShardClass::Sharded
+        || inner_p.colocation_group.as_deref() != Some(outer_group.as_str())
+        || inner_p.key_columns.len() != 1
+    {
+        return false;
+    }
+    let inner_key = super::map::normalize_ident(&inner_p.key_columns[0].name);
+    let inner_norm_tbl = super::map::normalize_ident(&inner_tbl);
+    let mut inner_alias = inner_norm_tbl.clone();
+    if let Some(tok) = inner.get(after_tbl) {
+        if is_kw(tok, "AS") {
+            if let Some(a) = inner.get(after_tbl + 1) {
+                inner_alias = super::map::normalize_ident(&a.raw);
+            }
+        } else if tok.depth == inner_depth && !tok.is_str && !is_kw(tok, "WHERE") {
+            inner_alias = super::map::normalize_ident(&tok.raw);
+        }
+    }
+    let Some(where_pos) = inner
+        .iter()
+        .position(|t| t.depth == inner_depth && is_kw(t, "WHERE"))
+    else {
+        return false;
+    };
+    let wslice = &inner[where_pos + 1..];
+    // Scan for `a.col1 = b.col2` matching `(inner_alias.inner_key, outer_alias.outer_key)`.
+    let is_inner_ref = |q: &str, c: &str| {
+        let nq = super::map::normalize_ident(q);
+        let nc = super::map::normalize_ident(c);
+        nc == inner_key && (nq == inner_alias || nq == inner_norm_tbl)
+    };
+    let is_outer_ref = |q: &str, c: &str| {
+        let nq = super::map::normalize_ident(q);
+        let nc = super::map::normalize_ident(c);
+        nc == outer_key
+            && outer_aliases
+                .iter()
+                .any(|(alias, tbl)| alias == &nq && tbl == &outer_p.name)
+    };
+    wslice.windows(7).any(|w| {
+        w[1].text == "."
+            && w[3].text == "="
+            && w[5].text == "."
+            && ((is_inner_ref(&w[0].raw, &w[2].raw) && is_outer_ref(&w[4].raw, &w[6].raw))
+                || (is_outer_ref(&w[0].raw, &w[2].raw) && is_inner_ref(&w[4].raw, &w[6].raw)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2527,16 +3380,22 @@ mod tests {
         let fetch = ScatterPlan::compile("SELECT id FROM items ORDER BY id FETCH FIRST 1 ROW ONLY");
         assert_eq!(fetch.order_by.len(), 1);
         assert_eq!(fetch.order_by[0].col_name, "id");
-        assert_eq!(
-            fetch.shard_sql,
-            "SELECT id FROM items ORDER BY id FETCH FIRST 1 ROW ONLY"
-        );
+        assert_eq!(fetch.limit, Some(1));
+        assert_eq!(fetch.shard_sql, "SELECT id FROM items ORDER BY id LIMIT 1");
 
         let fetch_hidden =
             ScatterPlan::compile("SELECT note FROM items ORDER BY id FETCH FIRST 1 ROW ONLY");
         assert!(fetch_hidden.shard_sql.contains("id AS __hdb_ord_0"));
-        assert!(fetch_hidden
-            .shard_sql
-            .ends_with("ORDER BY id FETCH FIRST 1 ROW ONLY"));
+        assert!(fetch_hidden.shard_sql.ends_with("ORDER BY id LIMIT 1"));
+
+        let fetch_offset = ScatterPlan::compile(
+            "SELECT id FROM items ORDER BY id OFFSET 2 ROWS FETCH FIRST 3 ROWS ONLY",
+        );
+        assert_eq!(fetch_offset.offset, 2);
+        assert_eq!(fetch_offset.limit, Some(3));
+        assert_eq!(
+            fetch_offset.shard_sql,
+            "SELECT id FROM items ORDER BY id LIMIT 5"
+        );
     }
 }

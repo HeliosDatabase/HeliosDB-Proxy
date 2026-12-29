@@ -166,53 +166,444 @@ pub(crate) fn with_stored_parts(message: String, committed: &[String]) -> String
     )
 }
 
-/// Execute per-shard SQL statements for one non-2PC participant, wrapping multi-statement
-/// batches (e.g. `SET LOCAL hdb.reference_broadcast = 'on'` + DML) in `BEGIN ... COMMIT`.
+/// Maximum buffered wire bytes per shard when capturing `RETURNING` frames.
+const MAX_RETURNING_WIRE_BYTES: usize = 64 * 1024 * 1024;
+
+/// A SQL statement paired with optional raw PG-wire parameters (`(oid, format_code, bytes)`),
+/// preserving undeclared binary/text parameter framing losslessly across shards.
+#[derive(Debug, Clone)]
+pub struct ShardParamStmt {
+    pub sql: String,
+    pub params: Vec<(Option<u32>, i16, Option<Vec<u8>>)>,
+}
+
+impl ShardParamStmt {
+    pub fn plain(sql: String) -> Self {
+        Self {
+            sql,
+            params: Vec::new(),
+        }
+    }
+}
+
+/// Aggregated write outcome across shards, retaining optional `RETURNING` wire frames
+/// (only emitted after 2PC commit or barrier completion succeeds).
+#[derive(Debug, Default, Clone)]
+pub struct ShardWriteOutcome {
+    pub total_rows: u64,
+    pub command_tag: Option<String>,
+    pub row_description: Option<Vec<u8>>,
+    pub data_rows: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Default)]
+struct ParsedWireWrite {
+    rows: u64,
+    command_tag: Option<String>,
+    row_description: Option<Vec<u8>>,
+    data_rows: Vec<Vec<u8>>,
+    error: Option<(Option<String>, String)>,
+}
+
+/// Parse raw PG wire frames (`T`, `D`, `C`, `E`) returned by simple or extended execution.
+fn parse_wire_write_frames(raw: &[u8]) -> ParsedWireWrite {
+    let mut out = ParsedWireWrite::default();
+    let mut pos = 0usize;
+    while pos + 5 <= raw.len() {
+        let tag = raw[pos];
+        let len =
+            u32::from_be_bytes([raw[pos + 1], raw[pos + 2], raw[pos + 3], raw[pos + 4]]) as usize;
+        if len < 4 {
+            break;
+        }
+        let total = len + 1;
+        if pos + total > raw.len() {
+            break;
+        }
+        let frame = &raw[pos..pos + total];
+        let body = &raw[pos + 5..pos + total];
+        match tag {
+            b'T' => {
+                out.row_description = Some(frame.to_vec());
+            }
+            b'D' => {
+                out.data_rows.push(frame.to_vec());
+            }
+            b'C' => {
+                let text = std::str::from_utf8(body)
+                    .unwrap_or("")
+                    .trim_end_matches('\0')
+                    .to_string();
+                out.rows = out.rows.saturating_add(parse_affected_rows(&text));
+                out.command_tag = Some(text);
+            }
+            b'E' => {
+                let mut code = None;
+                let mut msg = None;
+                let mut p = 0usize;
+                while p < body.len() && body[p] != 0 {
+                    let field = body[p];
+                    p += 1;
+                    let end = body[p..]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .map_or(body.len(), |off| p + off);
+                    let val = String::from_utf8_lossy(&body[p..end]).into_owned();
+                    match field {
+                        b'C' => code = Some(val),
+                        b'M' => msg = Some(val),
+                        _ => {}
+                    }
+                    p = (end + 1).min(body.len());
+                }
+                if out.error.is_none() {
+                    out.error = Some((code, msg.unwrap_or_else(|| "shard error".to_string())));
+                }
+            }
+            _ => {}
+        }
+        pos += total;
+    }
+    out
+}
+
+/// Returns `true` when `stmts` contains a statement PostgreSQL forbids inside a transaction block.
+fn is_non_tx_ddl(stmts: &[ShardParamStmt]) -> bool {
+    stmts.iter().any(|s| {
+        let lead = crate::protocol::skip_leading_comments(&s.sql).trim_start();
+        let mut words = lead.split_whitespace();
+        let w1 = words.next().unwrap_or("");
+        let w2 = words.next().unwrap_or("");
+        let w3 = words.next().unwrap_or("");
+        let w4 = words.next().unwrap_or("");
+        w1.eq_ignore_ascii_case("VACUUM")
+            || w1.eq_ignore_ascii_case("CLUSTER")
+            || w1.eq_ignore_ascii_case("REINDEX")
+            || w1.eq_ignore_ascii_case("DISCARD")
+            || w1.eq_ignore_ascii_case("CHECKPOINT")
+            || (w1.eq_ignore_ascii_case("ALTER") && w2.eq_ignore_ascii_case("SYSTEM"))
+            || ((w1.eq_ignore_ascii_case("CREATE") || w1.eq_ignore_ascii_case("DROP"))
+                && w2.eq_ignore_ascii_case("DATABASE"))
+            || (w1.eq_ignore_ascii_case("CREATE")
+                && w2.eq_ignore_ascii_case("INDEX")
+                && w3.eq_ignore_ascii_case("CONCURRENTLY"))
+            || (w1.eq_ignore_ascii_case("CREATE")
+                && w2.eq_ignore_ascii_case("UNIQUE")
+                && w3.eq_ignore_ascii_case("INDEX")
+                && w4.eq_ignore_ascii_case("CONCURRENTLY"))
+            || (w1.eq_ignore_ascii_case("DROP")
+                && w2.eq_ignore_ascii_case("INDEX")
+                && w3.eq_ignore_ascii_case("CONCURRENTLY"))
+    })
+}
+
+fn push_pg_frame(buf: &mut Vec<u8>, tag: u8, body: &[u8]) {
+    buf.push(tag);
+    buf.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    buf.extend_from_slice(body);
+}
+
+/// Execute a parameterized extended-protocol statement (`Parse` + `Bind` + `Execute` + `Sync`)
+/// on `cli`'s backend stream, preserving exact OIDs, format codes, and raw parameter bytes.
+async fn execute_param_stmt_wire(
+    cli: &mut BackendClient,
+    stmt: &ShardParamStmt,
+) -> Result<ParsedWireWrite, ShardFailure> {
+    use tokio::io::AsyncReadExt as _;
+    let mut out = Vec::with_capacity(stmt.sql.len() + 64 + stmt.params.len() * 16);
+    // Parse (unnamed statement)
+    let mut parse_body = Vec::with_capacity(stmt.sql.len() + 4 + stmt.params.len() * 4);
+    parse_body.push(0); // unnamed stmt
+    parse_body.extend_from_slice(stmt.sql.as_bytes());
+    parse_body.push(0);
+    parse_body.extend_from_slice(&(stmt.params.len() as i16).to_be_bytes());
+    for (oid, _, _) in &stmt.params {
+        parse_body.extend_from_slice(&oid.unwrap_or(0).to_be_bytes());
+    }
+    push_pg_frame(&mut out, b'P', &parse_body);
+
+    // Bind (unnamed portal -> unnamed statement)
+    let mut bind_body = Vec::with_capacity(32 + stmt.params.len() * 12);
+    bind_body.push(0); // portal
+    bind_body.push(0); // stmt
+    bind_body.extend_from_slice(&(stmt.params.len() as i16).to_be_bytes());
+    for (_, fmt, _) in &stmt.params {
+        bind_body.extend_from_slice(&fmt.to_be_bytes());
+    }
+    bind_body.extend_from_slice(&(stmt.params.len() as i16).to_be_bytes());
+    for (_, _, bytes) in &stmt.params {
+        match bytes {
+            None => bind_body.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(b) => {
+                bind_body.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                bind_body.extend_from_slice(b);
+            }
+        }
+    }
+    bind_body.extend_from_slice(&0i16.to_be_bytes()); // text result format
+    push_pg_frame(&mut out, b'B', &bind_body);
+
+    // Describe portal so RETURNING emits RowDescription (`T`)
+    push_pg_frame(&mut out, b'D', &[b'P', 0]);
+    // Execute unlimited rows
+    push_pg_frame(&mut out, b'E', &[0, 0, 0, 0, 0]);
+    // Sync
+    push_pg_frame(&mut out, b'S', &[]);
+
+    let stream = cli.stream_mut();
+    stream
+        .write_all(&out)
+        .await
+        .map_err(|e| (Some("08006".to_string()), format!("write failed: {e}")))?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).await.map_err(|e| {
+            (
+                Some("08006".to_string()),
+                format!("read header failed: {e}"),
+            )
+        })?;
+        let tag = hdr[0];
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        if len < 4 {
+            return Err((
+                Some("08P01".to_string()),
+                format!("invalid backend frame length {len}"),
+            ));
+        }
+        let body_len = len - 4;
+        if raw.len() + 5 + body_len > MAX_RETURNING_WIRE_BYTES && tag != b'Z' && tag != b'E' {
+            let mut left = body_len;
+            while left > 0 {
+                let take = left.min(buf.len());
+                stream
+                    .read_exact(&mut buf[..take])
+                    .await
+                    .map_err(|e| (Some("08006".to_string()), format!("drain failed: {e}")))?;
+                left -= take;
+            }
+            continue;
+        }
+        let start = raw.len();
+        raw.extend_from_slice(&hdr);
+        raw.resize(start + 5 + body_len, 0);
+        if body_len > 0 {
+            stream
+                .read_exact(&mut raw[start + 5..])
+                .await
+                .map_err(|e| (Some("08006".to_string()), format!("read body failed: {e}")))?;
+        }
+        if tag == b'Z' {
+            break;
+        }
+    }
+    Ok(parse_wire_write_frames(&raw))
+}
+
+async fn run_shard_param_stmt(
+    cli: &mut BackendClient,
+    stmt: &ShardParamStmt,
+) -> Result<ParsedWireWrite, ShardFailure> {
+    if !stmt.params.is_empty() {
+        return execute_param_stmt_wire(cli, stmt).await;
+    }
+    match cli
+        .simple_query_wire(&stmt.sql, MAX_RETURNING_WIRE_BYTES)
+        .await
+    {
+        Ok(Some((raw, _))) => Ok(parse_wire_write_frames(&raw)),
+        Ok(None) => Err((
+            Some("53200".to_string()),
+            "RETURNING response exceeded max_merge_memory_bytes".to_string(),
+        )),
+        Err(e) => {
+            let code = answered_or(cli, "08006");
+            Err((code, e.to_string()))
+        }
+    }
+}
+
+/// Renumber `$n` placeholders in a split shard `INSERT` SQL statement to `$1..$k`,
+/// collecting only the referenced original bind parameters in order (preserving
+/// undeclared OID and binary/text format code).
+pub fn renumber_shard_insert_params(
+    sql: &str,
+    binds: &[super::extractor::BindValue],
+    param_oids: &[u32],
+) -> ShardParamStmt {
+    if binds.is_empty() {
+        return ShardParamStmt::plain(sql.to_string());
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut params: Vec<(Option<u32>, i16, Option<Vec<u8>>)> = Vec::new();
+    let mut mapping: HashMap<usize, usize> = HashMap::new();
+    let b = sql.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\'' {
+            let start = i;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\'' {
+                    if b.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if b[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        if b[i] == b'$' {
+            let start = i + 1;
+            let mut end = start;
+            while end < b.len() && b[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start {
+                if let Ok(idx1) = sql[start..end].parse::<usize>() {
+                    if idx1 >= 1 && idx1 <= binds.len() {
+                        let new_idx1 = *mapping.entry(idx1).or_insert_with(|| {
+                            let oid = param_oids.get(idx1 - 1).copied().filter(|&o| o != 0);
+                            let entry = match &binds[idx1 - 1] {
+                                super::extractor::BindValue::Null => (oid, 0i16, None),
+                                super::extractor::BindValue::Text(s) => {
+                                    (oid, 0i16, Some(s.as_bytes().to_vec()))
+                                }
+                                super::extractor::BindValue::Binary { oid: b_oid, bytes } => {
+                                    ((*b_oid).or(oid), 1i16, Some(bytes.clone()))
+                                }
+                            };
+                            params.push(entry);
+                            params.len()
+                        });
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "${new_idx1}");
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    ShardParamStmt { sql: out, params }
+}
+
+/// Merge a per-shard `ParsedWireWrite` into `acc` (`is_reference` keeps only the first shard).
+fn merge_shard_write_outcome(
+    acc: &mut ShardWriteOutcome,
+    part: ParsedWireWrite,
+    shard_pos: usize,
+    is_reference: bool,
+) {
+    if is_reference {
+        if shard_pos == 0 {
+            acc.total_rows = part.rows;
+            acc.command_tag = part.command_tag;
+            acc.row_description = part.row_description;
+            acc.data_rows = part.data_rows;
+        }
+    } else {
+        acc.total_rows = acc.total_rows.saturating_add(part.rows);
+        if acc.row_description.is_none() {
+            acc.row_description = part.row_description;
+        }
+        if acc.command_tag.is_none() {
+            acc.command_tag = part.command_tag;
+        }
+        acc.data_rows.extend(part.data_rows);
+    }
+}
+
+/// Execute per-shard SQL statements for one non-2PC participant, returning the open
+/// client when `hold_open` is true so a multi-shard barrier can `COMMIT` or `ROLLBACK`
+/// all participants together after every shard answers.
 async fn execute_one_phase_participant(
     coord: &TwoPhaseCoordinator,
     sid: String,
     cfg: BackendConfig,
-    stmts: Vec<String>,
-) -> Result<u64, ShardFailure> {
+    stmts: Vec<ShardParamStmt>,
+    hold_open: bool,
+) -> Result<(ShardWriteOutcome, Option<BackendClient>), ShardFailure> {
     let mut cli = coord.connect(&cfg).await.map_err(|e| {
         (
             Some("08006".to_string()),
             format!("shard {sid} connect error: {e}"),
         )
     })?;
-    let multi = stmts.len() > 1;
-    if multi {
+    let use_tx = hold_open || stmts.len() > 1;
+    if use_tx {
         if let Err(e) = cli.simple_query("BEGIN").await {
             let code = answered_or(&cli, "08006");
             cli.close().await;
             return Err((code, format!("shard {sid} BEGIN error: {e}")));
         }
     }
-    let mut rows = 0u64;
-    for sql in stmts {
-        match cli.simple_query(&sql).await {
-            Ok(res) => {
-                rows = rows.saturating_add(parse_affected_rows(&res.command_tag));
+    let mut outcome = ShardWriteOutcome::default();
+    for stmt in &stmts {
+        match run_shard_param_stmt(&mut cli, stmt).await {
+            Ok(parsed) => {
+                if let Some((code, msg)) = parsed.error {
+                    let eff_code =
+                        code.or_else(|| Some(if use_tx { "08006" } else { "08007" }.to_string()));
+                    if use_tx {
+                        let _ = cli.simple_query("ROLLBACK").await;
+                    }
+                    cli.close().await;
+                    return Err((eff_code, msg));
+                }
+                outcome.total_rows = outcome.total_rows.saturating_add(parsed.rows);
+                if parsed.command_tag.is_some() {
+                    outcome.command_tag = parsed.command_tag;
+                }
+                if outcome.row_description.is_none() {
+                    outcome.row_description = parsed.row_description;
+                }
+                outcome.data_rows.extend(parsed.data_rows);
             }
-            Err(e) => {
-                // Alone, the statement commits by itself; after `BEGIN` it is
-                // rolled back with its connection.
-                let answered = cli.last_error_sqlstate().is_some();
-                let code = answered_or(&cli, if multi { "08006" } else { "08007" });
-                if multi {
+            Err((code, msg)) => {
+                let answered = cli.last_error_sqlstate().is_some() || code.is_some();
+                let eff_code =
+                    code.or_else(|| Some(if use_tx { "08006" } else { "08007" }.to_string()));
+                if use_tx {
                     let _ = cli.simple_query("ROLLBACK").await;
                 }
                 cli.close().await;
-                let message = if answered || multi {
-                    e.to_string()
+                let message = if answered || use_tx {
+                    msg
                 } else {
-                    outcome_unknown(&sid, e)
+                    outcome_unknown(&sid, msg)
                 };
-                return Err((code, message));
+                return Err((eff_code, message));
             }
         }
     }
-    if multi {
+    if hold_open {
+        return Ok((outcome, Some(cli)));
+    }
+    if use_tx {
         if let Err(e) = cli.simple_query("COMMIT").await {
             let answered = cli.last_error_sqlstate().is_some();
             let code = answered_or(&cli, "08007");
@@ -227,7 +618,7 @@ async fn execute_one_phase_participant(
         }
     }
     cli.close().await;
-    Ok(rows)
+    Ok((outcome, None))
 }
 
 /// A cross-shard transaction without an end record.
@@ -536,28 +927,77 @@ impl TwoPhaseCoordinator {
         two_phase: bool,
         fault: TwoPhaseFaultPoint,
     ) -> Result<u64, ShardFailure> {
+        let param_parts = participants
+            .into_iter()
+            .map(|(sid, cfg, stmts)| {
+                (
+                    sid,
+                    cfg,
+                    stmts.into_iter().map(ShardParamStmt::plain).collect(),
+                )
+            })
+            .collect();
+        self.execute_on_shards_detailed(param_parts, two_phase, false, fault)
+            .await
+            .map(|o| o.total_rows)
+    }
+
+    /// Execute SQL statements (with optional raw binary/text bind parameters) across shards,
+    /// returning aggregated `RETURNING` wire frames and row counts only after commit completes.
+    ///
+    /// - When `is_reference` is `true`, affected row counts and `RETURNING` rows are taken
+    ///   from the first shard only rather than summed/concatenated across replicas.
+    /// - When `two_phase` is `false` and multiple shards participate in transactional work,
+    ///   all shards execute inside `BEGIN` behind a coordinator barrier: if any shard fails,
+    ///   all shards are rolled back instead of leaving partial writes committed.
+    pub(crate) async fn execute_on_shards_detailed(
+        &self,
+        participants: Vec<(String, BackendConfig, Vec<ShardParamStmt>)>,
+        two_phase: bool,
+        is_reference: bool,
+        fault: TwoPhaseFaultPoint,
+    ) -> Result<ShardWriteOutcome, ShardFailure> {
         if participants.is_empty() {
-            return Ok(0);
+            return Ok(ShardWriteOutcome::default());
         }
-        // Single-shard or non-2PC fast path: execute all participants concurrently, wrapping
-        // multi-statement batches (`SET LOCAL hdb.reference_broadcast = 'on'` + DML) in BEGIN..COMMIT.
+        // Single-shard or non-2PC path.
         if participants.len() == 1 || !two_phase {
+            let use_barrier = participants.len() > 1
+                && !participants
+                    .iter()
+                    .any(|(_, _, stmts)| is_non_tx_ddl(stmts));
             let shards: Vec<String> = participants.iter().map(|(s, _, _)| s.clone()).collect();
             let futs: Vec<_> = participants
                 .into_iter()
-                .map(|(sid, cfg, stmts)| execute_one_phase_participant(self, sid, cfg, stmts))
+                .map(|(sid, cfg, stmts)| {
+                    execute_one_phase_participant(self, sid, cfg, stmts, use_barrier)
+                })
                 .collect();
-            let mut total_rows = 0u64;
+            let mut merged = ShardWriteOutcome::default();
             let mut committed = Vec::new();
+            let mut open_clients: Vec<(String, BackendClient)> = Vec::new();
             let mut failed: Option<ShardFailure> = None;
-            for (shard, outcome) in shards.into_iter().zip(join_all_futures(futs).await) {
+            for (pos, (shard, outcome)) in shards
+                .into_iter()
+                .zip(join_all_futures(futs).await)
+                .enumerate()
+            {
                 match outcome {
-                    Ok(rows) => {
-                        total_rows = total_rows.saturating_add(rows);
-                        committed.push(shard);
+                    Ok((part, maybe_cli)) => {
+                        let parsed = ParsedWireWrite {
+                            rows: part.total_rows,
+                            command_tag: part.command_tag,
+                            row_description: part.row_description,
+                            data_rows: part.data_rows,
+                            error: None,
+                        };
+                        merge_shard_write_outcome(&mut merged, parsed, pos, is_reference);
+                        if let Some(cli) = maybe_cli {
+                            open_clients.push((shard, cli));
+                        } else {
+                            committed.push(shard);
+                        }
                     }
-                    // An unknown outcome matters more to the client than a
-                    // refusal elsewhere.
                     Err(e) => {
                         let unknown = |f: &ShardFailure| f.0.as_deref() == Some("08007");
                         if failed.as_ref().is_none_or(|f| unknown(&e) && !unknown(f)) {
@@ -566,8 +1006,58 @@ impl TwoPhaseCoordinator {
                     }
                 }
             }
+            if use_barrier {
+                if let Some((code, message)) = failed {
+                    let rb_futs: Vec<_> = open_clients
+                        .into_iter()
+                        .map(|(_, mut cli)| async move {
+                            let _ = cli.simple_query("ROLLBACK").await;
+                            cli.close().await;
+                        })
+                        .collect();
+                    let _ = join_all_futures(rb_futs).await;
+                    return Err((code, message));
+                }
+                let commit_shards: Vec<String> =
+                    open_clients.iter().map(|(s, _)| s.clone()).collect();
+                let commit_futs: Vec<_> = open_clients
+                    .into_iter()
+                    .map(|(sid, mut cli)| async move {
+                        let res = cli.simple_query("COMMIT").await;
+                        if let Err(e) = res {
+                            let answered = cli.last_error_sqlstate().is_some();
+                            let code = answered_or(&cli, "08007");
+                            let _ = cli.simple_query("ROLLBACK").await;
+                            cli.close().await;
+                            let msg = if answered {
+                                format!("shard {sid} COMMIT error: {e}")
+                            } else {
+                                outcome_unknown(&sid, e)
+                            };
+                            Err((code, msg))
+                        } else {
+                            cli.close().await;
+                            Ok(())
+                        }
+                    })
+                    .collect();
+                for (sid, res) in commit_shards
+                    .into_iter()
+                    .zip(join_all_futures(commit_futs).await)
+                {
+                    match res {
+                        Ok(()) => committed.push(sid),
+                        Err(e) => {
+                            let unknown = |f: &ShardFailure| f.0.as_deref() == Some("08007");
+                            if failed.as_ref().is_none_or(|f| unknown(&e) && !unknown(f)) {
+                                failed = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
             return match failed {
-                None => Ok(total_rows),
+                None => Ok(merged),
                 Some((code, message)) => Err((code, with_stored_parts(message, &committed))),
             };
         }
@@ -581,12 +1071,19 @@ impl TwoPhaseCoordinator {
             )
             .map_err(log_write_error)?;
 
-        let mut total_rows = 0u64;
+        let mut merged = ShardWriteOutcome::default();
         let mut prepared_conns: Vec<Option<BackendClient>> = Vec::with_capacity(participants.len());
         for (i, (sid, cfg, stmts)) in participants.iter().enumerate() {
-            match self.prepare(sid, cfg, stmts, tx.gid(i)).await {
-                Ok((rows, cli)) => {
-                    total_rows = total_rows.saturating_add(rows);
+            match self.prepare_detailed(sid, cfg, stmts, tx.gid(i)).await {
+                Ok((part, cli)) => {
+                    let parsed = ParsedWireWrite {
+                        rows: part.total_rows,
+                        command_tag: part.command_tag,
+                        row_description: part.row_description,
+                        data_rows: part.data_rows,
+                        error: None,
+                    };
+                    merge_shard_write_outcome(&mut merged, parsed, i, is_reference);
                     prepared_conns.push(Some(cli));
                 }
                 Err(e) => return Err(tx.undo_with_conns(i, e, prepared_conns).await),
@@ -625,19 +1122,18 @@ impl TwoPhaseCoordinator {
 
         tx.commit_with_conns(participants.len(), prepared_conns)
             .await?;
-        Ok(total_rows)
+        Ok(merged)
     }
 
     /// Run `stmts` on one shard in a transaction and prepare it as `gid`,
-    /// returning the open authenticated client so `COMMIT PREPARED` /
-    /// `ROLLBACK PREPARED` can reuse it without reconnecting.
-    async fn prepare(
+    /// capturing optional `RETURNING` wire frames and returning the open authenticated client.
+    async fn prepare_detailed(
         &self,
         sid: &str,
         cfg: &BackendConfig,
-        stmts: &[String],
+        stmts: &[ShardParamStmt],
         gid: &str,
-    ) -> Result<(u64, BackendClient), NotPrepared> {
+    ) -> Result<(ShardWriteOutcome, BackendClient), NotPrepared> {
         let mut cli = self.connect(cfg).await.map_err(|e| {
             NotPrepared::refused(Some("08006"), format!("2PC shard {sid} connect error: {e}"))
         })?;
@@ -649,25 +1145,39 @@ impl TwoPhaseCoordinator {
                 format!("2PC shard {sid} BEGIN failed: {e}"),
             ));
         }
-        let mut rows = 0u64;
-        for sql in stmts {
-            match cli.simple_query(sql).await {
-                Ok(res) => {
-                    rows = rows.saturating_add(parse_affected_rows(&res.command_tag));
+        let mut outcome = ShardWriteOutcome::default();
+        for stmt in stmts {
+            match run_shard_param_stmt(&mut cli, stmt).await {
+                Ok(parsed) => {
+                    if let Some((code, msg)) = parsed.error {
+                        let _ = cli.simple_query("ROLLBACK").await;
+                        cli.close().await;
+                        return Err(NotPrepared::refused(
+                            code.as_deref().or(Some("08006")),
+                            format!("2PC shard {sid} error: {msg}"),
+                        ));
+                    }
+                    outcome.total_rows = outcome.total_rows.saturating_add(parsed.rows);
+                    if parsed.command_tag.is_some() {
+                        outcome.command_tag = parsed.command_tag;
+                    }
+                    if outcome.row_description.is_none() {
+                        outcome.row_description = parsed.row_description;
+                    }
+                    outcome.data_rows.extend(parsed.data_rows);
                 }
-                Err(e) => {
-                    let code = answered_or(&cli, "08006");
+                Err((code, msg)) => {
                     let _ = cli.simple_query("ROLLBACK").await;
                     cli.close().await;
                     return Err(NotPrepared::refused(
-                        code.as_deref(),
-                        format!("2PC shard {sid} error: {e}"),
+                        code.as_deref().or(Some("08006")),
+                        format!("2PC shard {sid} error: {msg}"),
                     ));
                 }
             }
         }
         match prepare_transaction(&mut cli, sid, gid).await {
-            Ok(()) => Ok((rows, cli)),
+            Ok(()) => Ok((outcome, cli)),
             Err(e) => {
                 cli.close().await;
                 Err(e)
@@ -1295,7 +1805,18 @@ pub fn build_per_shard_inserts(
     insert_prefix: &str,
     per_shard_rows: &HashMap<usize, Vec<(usize, String)>>,
 ) -> Vec<(usize, String, Vec<usize>)> {
+    build_per_shard_inserts_with_suffix(insert_prefix, per_shard_rows, "")
+}
+
+/// Build per-shard SQL `INSERT INTO ... VALUES ... [ON CONFLICT ...] [RETURNING ...]`
+/// statements, preserving trailing clauses cleanly on every shard.
+pub fn build_per_shard_inserts_with_suffix(
+    insert_prefix: &str,
+    per_shard_rows: &HashMap<usize, Vec<(usize, String)>>,
+    insert_suffix: &str,
+) -> Vec<(usize, String, Vec<usize>)> {
     let mut out = Vec::with_capacity(per_shard_rows.len());
+    let suffix_trim = insert_suffix.trim();
     for (&shard_idx, rows) in per_shard_rows {
         let mut tuple_sqls = Vec::with_capacity(rows.len());
         let mut row_nums = Vec::with_capacity(rows.len());
@@ -1303,7 +1824,11 @@ pub fn build_per_shard_inserts(
             tuple_sqls.push(raw_tup.as_str());
             row_nums.push(*row_num);
         }
-        let sql = format!("{insert_prefix} {}", tuple_sqls.join(", "));
+        let sql = if suffix_trim.is_empty() {
+            format!("{insert_prefix} {}", tuple_sqls.join(", "))
+        } else {
+            format!("{insert_prefix} {} {suffix_trim}", tuple_sqls.join(", "))
+        };
         out.push((shard_idx, sql, row_nums));
     }
     out.sort_by_key(|(idx, _, _)| *idx);
@@ -2864,5 +3389,243 @@ mod tests {
 
         h0.abort();
         h1.abort();
+    }
+
+    #[tokio::test]
+    async fn wave3_param_renumber_suffix_reference_returning_and_1pc_barrier_rollback() {
+        use crate::sharding::extractor::BindValue;
+        use tokio::io::AsyncReadExt as _;
+
+        let mk_cfg = |port| BackendConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "postgres".into(),
+            password: None,
+            database: Some("postgres".into()),
+            application_name: None,
+            tls_mode: crate::backend::TlsMode::Disable,
+            connect_timeout: std::time::Duration::from_secs(2),
+            query_timeout: std::time::Duration::from_secs(2),
+            tls_config: crate::backend::tls::default_client_config(),
+        };
+
+        // 1. Undeclared binary text parameter preserved losslessly across per-shard renumbering.
+        let binds = vec![
+            BindValue::Binary {
+                oid: None,
+                bytes: b"one".to_vec(),
+            },
+            BindValue::Binary {
+                oid: None,
+                bytes: b"two".to_vec(),
+            },
+        ];
+        let renumbered = renumber_shard_insert_params(
+            "INSERT INTO people (k, note) VALUES ('p1', $2) ON CONFLICT (k) DO NOTHING RETURNING k",
+            &binds,
+            &[0, 0],
+        );
+        assert_eq!(
+            renumbered.sql,
+            "INSERT INTO people (k, note) VALUES ('p1', $1) ON CONFLICT (k) DO NOTHING RETURNING k"
+        );
+        assert_eq!(renumbered.params, vec![(None, 1, Some(b"two".to_vec()))]);
+
+        // 2. Suffix preservation on multi-row split inserts.
+        let mut per_shard = HashMap::new();
+        per_shard.insert(0usize, vec![(1, "(1, 10)".to_string())]);
+        per_shard.insert(1usize, vec![(2, "(2, 20)".to_string())]);
+        let built = build_per_shard_inserts_with_suffix(
+            "INSERT INTO items (id, amt) VALUES",
+            &per_shard,
+            "ON CONFLICT (id) DO NOTHING RETURNING id",
+        );
+        assert_eq!(
+            built[0].1,
+            "INSERT INTO items (id, amt) VALUES (1, 10) ON CONFLICT (id) DO NOTHING RETURNING id"
+        );
+        assert_eq!(
+            built[1].1,
+            "INSERT INTO items (id, amt) VALUES (2, 20) ON CONFLICT (id) DO NOTHING RETURNING id"
+        );
+
+        // 3. Mock shards for `!two_phase` barrier rollback and `is_reference` count/RETURNING.
+        async fn spawn_barrier_mock(
+            fail_update: bool,
+        ) -> (
+            u16,
+            Arc<parking_lot::Mutex<Vec<String>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let log = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+            let log_bg = log.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let h = tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let l = log_bg.clone();
+                    tokio::spawn(async move {
+                        let mut lb = [0u8; 4];
+                        if s.read_exact(&mut lb).await.is_err() {
+                            return;
+                        }
+                        let plen = u32::from_be_bytes(lb) as usize;
+                        let mut sb = vec![0u8; plen.saturating_sub(4)];
+                        if s.read_exact(&mut sb).await.is_err() {
+                            return;
+                        }
+                        let mut hi = vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0];
+                        hi.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                        if s.write_all(&hi).await.is_err() {
+                            return;
+                        }
+                        let mut rfq = b'I';
+                        loop {
+                            let mut tg = [0u8; 1];
+                            if s.read_exact(&mut tg).await.is_err() {
+                                break;
+                            }
+                            let mut ml = [0u8; 4];
+                            if s.read_exact(&mut ml).await.is_err() {
+                                break;
+                            }
+                            let mlen = u32::from_be_bytes(ml) as usize;
+                            let mut mb = vec![0u8; mlen.saturating_sub(4)];
+                            if !mb.is_empty() && s.read_exact(&mut mb).await.is_err() {
+                                break;
+                            }
+                            if tg[0] == b'X' {
+                                break;
+                            }
+                            if tg[0] == b'Q' {
+                                let sql = std::str::from_utf8(&mb)
+                                    .unwrap_or("")
+                                    .trim_end_matches('\0');
+                                l.lock().push(sql.to_string());
+                                let mut out = Vec::new();
+                                if sql.eq_ignore_ascii_case("BEGIN") {
+                                    rfq = b'T';
+                                    push_pg_frame(&mut out, b'C', b"BEGIN\0");
+                                } else if sql.eq_ignore_ascii_case("COMMIT") {
+                                    rfq = b'I';
+                                    push_pg_frame(&mut out, b'C', b"COMMIT\0");
+                                } else if sql.eq_ignore_ascii_case("ROLLBACK") {
+                                    rfq = b'I';
+                                    push_pg_frame(&mut out, b'C', b"ROLLBACK\0");
+                                } else if fail_update && sql.starts_with("UPDATE") {
+                                    rfq = b'E';
+                                    push_pg_frame(
+                                        &mut out,
+                                        b'E',
+                                        b"SERROR\0VERROR\0C22012\0Mdivision by zero\0\0",
+                                    );
+                                } else if sql.contains("RETURNING") {
+                                    let mut rd = Vec::new();
+                                    rd.extend_from_slice(&1i16.to_be_bytes());
+                                    rd.extend_from_slice(b"id\0");
+                                    rd.extend_from_slice(&0i32.to_be_bytes());
+                                    rd.extend_from_slice(&0i16.to_be_bytes());
+                                    rd.extend_from_slice(&23u32.to_be_bytes());
+                                    rd.extend_from_slice(&(-1i16).to_be_bytes());
+                                    rd.extend_from_slice(&(-1i32).to_be_bytes());
+                                    rd.extend_from_slice(&0i16.to_be_bytes());
+                                    push_pg_frame(&mut out, b'T', &rd);
+                                    let mut dr = Vec::new();
+                                    dr.extend_from_slice(&1i16.to_be_bytes());
+                                    dr.extend_from_slice(&1i32.to_be_bytes());
+                                    dr.push(b'9');
+                                    push_pg_frame(&mut out, b'D', &dr);
+                                    push_pg_frame(&mut out, b'C', b"INSERT 0 1\0");
+                                } else {
+                                    push_pg_frame(&mut out, b'C', b"UPDATE 1\0");
+                                }
+                                push_pg_frame(&mut out, b'Z', &[rfq]);
+                                if s.write_all(&out).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (port, log, h)
+        }
+
+        let (p0, l0, h0) = spawn_barrier_mock(false).await;
+        let (p1, l1, h1) = spawn_barrier_mock(true).await;
+        let coord = TwoPhaseCoordinator::new(None).unwrap();
+        let err = coord
+            .execute_on_shards_detailed(
+                vec![
+                    (
+                        "s0".into(),
+                        mk_cfg(p0),
+                        vec![ShardParamStmt::plain(
+                            "UPDATE items SET amt = 100 / (amt - 20) WHERE id = 1".into(),
+                        )],
+                    ),
+                    (
+                        "s1".into(),
+                        mk_cfg(p1),
+                        vec![ShardParamStmt::plain(
+                            "UPDATE items SET amt = 100 / (amt - 20) WHERE id = 2".into(),
+                        )],
+                    ),
+                ],
+                false,
+                false,
+                TwoPhaseFaultPoint::None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0.as_deref(), Some("22012"));
+        assert!(
+            l0.lock().iter().any(|s| s == "ROLLBACK") && !l0.lock().iter().any(|s| s == "COMMIT"),
+            "s0 must roll back when s1 fails under 1PC barrier: {:?}",
+            *l0.lock()
+        );
+        assert!(
+            !l1.lock().iter().any(|s| s == "COMMIT"),
+            "s1 must never commit on failure"
+        );
+
+        // Reference write returns single-shard count (1, not 2) and single-shard RETURNING row.
+        let (rp0, _, rh0) = spawn_barrier_mock(false).await;
+        let (rp1, _, rh1) = spawn_barrier_mock(false).await;
+        let ref_out = coord
+            .execute_on_shards_detailed(
+                vec![
+                    (
+                        "s0".into(),
+                        mk_cfg(rp0),
+                        vec![ShardParamStmt::plain(
+                            "INSERT INTO kinds (id, label) VALUES (9, 'new') RETURNING id".into(),
+                        )],
+                    ),
+                    (
+                        "s1".into(),
+                        mk_cfg(rp1),
+                        vec![ShardParamStmt::plain(
+                            "INSERT INTO kinds (id, label) VALUES (9, 'new') RETURNING id".into(),
+                        )],
+                    ),
+                ],
+                false,
+                true,
+                TwoPhaseFaultPoint::None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ref_out.total_rows, 1);
+        assert!(ref_out.row_description.is_some());
+        assert_eq!(ref_out.data_rows.len(), 1);
+
+        h0.abort();
+        h1.abort();
+        rh0.abort();
+        rh1.abort();
     }
 }
