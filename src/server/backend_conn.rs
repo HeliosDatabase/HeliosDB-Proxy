@@ -1030,9 +1030,8 @@ impl ProxyServer {
                             bc.owner_key_hash = Some(BackendConn::owner_key_digest(&owner));
                             if let Some(ps) = ps {
                                 bc.prepared.reserve(ps.statements.len());
-                                for (name, sig) in ps.statements {
+                                for name in ps.statements.keys() {
                                     bc.prepared.insert(name.clone());
-                                    bc.prepared_sigs.insert(name, sig);
                                 }
                                 bc.unnamed_sig = ps.unnamed_sig;
                                 bc.unnamed_untracked = ps.unnamed_untracked;
@@ -1040,6 +1039,7 @@ impl ProxyServer {
                                 bc.non_guc_dirty = ps.non_guc_dirty;
                                 bc.owner_role_changed |= ps.role_changed;
                                 bc.session_locks = ps.session_locks;
+                                bc.set_prepared_sigs(ps.statements);
                             } else {
                                 bc.dirty = owner_state.is_dirty();
                             }
@@ -1307,7 +1307,7 @@ impl ProxyServer {
                     bc.non_guc_dirty = false;
                     bc.session_locks = false;
                     bc.prepared.clear();
-                    bc.prepared_sigs.clear();
+                    bc.prepared_sigs_clear();
                     bc.stale.clear();
                     bc.applied_guc_digest = gucs.digest;
                     bc.applied_guc_role = gucs.has_role;
@@ -3473,7 +3473,7 @@ impl ProxyServer {
             return;
         }
         let holds_nothing = bc.prepared.is_empty()
-            && bc.prepared_sigs.is_empty()
+            && bc.prepared_sigs_is_empty()
             && bc.stale.is_empty()
             && bc.unnamed_sig.is_none()
             && !bc.unnamed_untracked
@@ -3494,7 +3494,7 @@ impl ProxyServer {
             || bc.applied_guc_role
             || owner_state.last_owner().is_some_and(|o| o.has_role_change);
         if !holds_nothing || bc.dirty || bc.non_guc_dirty || bc.session_locks || role_changed {
-            let mut statements = std::mem::take(&mut bc.prepared_sigs);
+            let mut statements = bc.take_prepared_sigs();
             for name in &bc.prepared {
                 statements.entry(name.clone()).or_default();
             }

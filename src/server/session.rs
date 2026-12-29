@@ -1359,15 +1359,23 @@ pub(super) struct BackendConn {
     /// write it refuses reached no backend (`ProxyServer::send_failed`).
     pub(super) unprobed: bool,
     /// Server-side prepared statement signatures (`name -> Parse payload after name\0`)
-    /// tracked when `[pool_mode] reset_on_owner_change = true` (Row 14). Empty
-    /// (zero allocation) when `reset_on_owner_change` is false.
+    /// tracked when `[pool_mode] reset_on_owner_change = true` (Row 14). Boxed
+    /// behind `Option` so default connections pay zero heap allocation and keep
+    /// `BackendConn` compact.
     #[cfg(feature = "pool-modes")]
-    pub(super) prepared_sigs: HashMap<String, bytes::Bytes>,
+    pub(super) prepared_sigs: Option<Box<PreparedSigs>>,
     /// The SQL `PREPARE`d statements (folded names) this socket holds, as
     /// far as the proxy saw (`[pool_mode] prepared_statement_mode =
     /// "track"`).
     pub(super) sql_prepared: HashSet<String>,
 }
+
+/// Heap-boxed wrapper for tracked server-side prepared-statement signatures
+/// (`name -> Parse payload after name\0`), keeping `BackendConn` inline size
+/// down to an `Option<Box<_>>` pointer when `reset_on_owner_change = false`.
+#[cfg(feature = "pool-modes")]
+#[derive(Default)]
+pub(super) struct PreparedSigs(HashMap<String, bytes::Bytes>);
 
 impl BackendConn {
     pub(super) fn new(stream: impl Into<crate::backend::Stream>) -> Self {
@@ -1425,7 +1433,7 @@ impl BackendConn {
             opened_at,
             unprobed: false,
             #[cfg(feature = "pool-modes")]
-            prepared_sigs: HashMap::new(),
+            prepared_sigs: None,
             sql_prepared: HashSet::new(),
         }
     }
@@ -1530,6 +1538,65 @@ impl BackendConn {
         hasher.finalize().into()
     }
 
+    /// Look up a tracked server-side prepared-statement signature by name.
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn prepared_sigs_get(&self, name: &str) -> Option<&bytes::Bytes> {
+        self.prepared_sigs.as_deref().and_then(|m| m.0.get(name))
+    }
+
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn prepared_sigs_contains(&self, name: &str) -> bool {
+        self.prepared_sigs
+            .as_deref()
+            .is_some_and(|m| m.0.contains_key(name))
+    }
+
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn prepared_sigs_insert(&mut self, name: String, sig: bytes::Bytes) {
+        self.prepared_sigs
+            .get_or_insert_with(Default::default)
+            .0
+            .insert(name, sig);
+    }
+
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn prepared_sigs_remove(&mut self, name: &str) -> Option<bytes::Bytes> {
+        self.prepared_sigs
+            .as_deref_mut()
+            .and_then(|m| m.0.remove(name))
+    }
+
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn prepared_sigs_clear(&mut self) {
+        if let Some(m) = self.prepared_sigs.as_deref_mut() {
+            m.0.clear();
+        }
+    }
+
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn prepared_sigs_is_empty(&self) -> bool {
+        self.prepared_sigs.as_deref().is_none_or(|m| m.0.is_empty())
+    }
+
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn set_prepared_sigs(&mut self, map: HashMap<String, bytes::Bytes>) {
+        self.prepared_sigs = if map.is_empty() {
+            None
+        } else {
+            Some(Box::new(PreparedSigs(map)))
+        };
+    }
+
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn take_prepared_sigs(&mut self) -> HashMap<String, bytes::Bytes> {
+        self.prepared_sigs.take().map(|m| m.0).unwrap_or_default()
+    }
+
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn prepared_sigs_mut(&mut self) -> &mut HashMap<String, bytes::Bytes> {
+        &mut self.prepared_sigs.get_or_insert_with(Default::default).0
+    }
+
     /// Encode the wire `Query` frame that resets session state on an owner
     /// change (`RESET SESSION AUTHORIZATION; RESET ROLE; <reset_query>` when
     /// the prior owner altered role/authorization, else `<reset_query>`).
@@ -1581,7 +1648,7 @@ impl BackendConn {
             self.non_guc_dirty = false;
             self.session_locks = false;
             self.prepared.clear();
-            self.prepared_sigs.clear();
+            self.prepared_sigs_clear();
             self.stale.clear();
             self.unnamed_sig = None;
             self.unnamed_untracked = false;

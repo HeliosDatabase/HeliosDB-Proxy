@@ -228,6 +228,28 @@ pub(crate) fn any_policy_active(state: &ServerState) -> bool {
     false
 }
 
+/// Fast-path check for policy stages that can block, rewrite, or reroute a
+/// statement before rate limiting (`wasm-plugins`, `query-rewriting`,
+/// `multi-tenancy`). Excludes anomaly detection (synchronous observation only)
+/// and rate limiting (checked separately).
+#[inline]
+pub(crate) fn any_transform_policy_active(state: &ServerState) -> bool {
+    #[cfg(feature = "wasm-plugins")]
+    if state.plugin_manager.is_some() {
+        return true;
+    }
+    #[cfg(feature = "query-rewriting")]
+    if state.rewriter.is_some() {
+        return true;
+    }
+    #[cfg(feature = "multi-tenancy")]
+    if state.tenant_manager.is_some() {
+        return true;
+    }
+    let _ = state;
+    false
+}
+
 /// Fast-path check for gateway admission (HTTP `/sql`, MCP `query`, GraphQL):
 /// returns `false` when no admission stage is attached to `policy`. Performs
 /// plain field reads only (zero allocations, zero locks).
@@ -327,6 +349,7 @@ pub(crate) async fn admit_pg_statement<'a>(
 /// already ran Stages 1–4 with [`RateLimitMode::Defer`] (such as `client.rs`
 /// ahead of the tenant active-query gate and idle lost-backend failover check,
 /// mirroring extended-protocol `Parse` -> `Sync`).
+#[cfg(feature = "rate-limiting")]
 pub(crate) async fn admit_pg_rate_limit(
     final_sql: &str,
     session: &Arc<ClientSession>,
@@ -334,29 +357,21 @@ pub(crate) async fn admit_pg_rate_limit(
     config: &ProxyConfig,
     rate_limit: RateLimitMode,
 ) -> std::result::Result<(), AdmissionRefusal> {
-    #[cfg(feature = "rate-limiting")]
-    {
-        if state.rate_limiter.is_none() {
-            return Ok(());
-        }
-        let env = AdmissionEnv::Pg {
-            session,
-            state,
-            config,
-        };
-        match rate_limit {
-            RateLimitMode::Defer => Ok(()),
-            RateLimitMode::Pace => {
-                env.pace_rate_limit(final_sql).await;
-                Ok(())
-            }
-            RateLimitMode::Check => env.check_rate_limit(final_sql).await.map(|_| ()),
-        }
+    if state.rate_limiter.is_none() {
+        return Ok(());
     }
-    #[cfg(not(feature = "rate-limiting"))]
-    {
-        let _ = (final_sql, session, state, config, rate_limit);
-        Ok(())
+    let env = AdmissionEnv::Pg {
+        session,
+        state,
+        config,
+    };
+    match rate_limit {
+        RateLimitMode::Defer => Ok(()),
+        RateLimitMode::Pace => {
+            env.pace_rate_limit(final_sql).await;
+            Ok(())
+        }
+        RateLimitMode::Check => env.check_rate_limit(final_sql).await.map(|_| ()),
     }
 }
 

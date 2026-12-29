@@ -3897,117 +3897,136 @@ impl ProxyServer {
                                     // (mirroring extended-protocol `Parse` -> `Sync`) so tenant
                                     // active-query caps (`53300`) keep precedence over rate
                                     // limits (`53400`) and failover replay never double-charges.
-                                    let rl_mode = super::admission::RateLimitMode::Defer;
-                                    let admitted = if state.sharding.is_some() && !continues_cycle {
-                                        Box::pin(super::admission::admit_sharded_statement(
-                                            raw_sql, session, state, config, rl_mode,
-                                        ))
-                                        .await
+                                    if state.sharding.is_none()
+                                        && !super::admission::any_transform_policy_active(state)
+                                    {
+                                        #[cfg(feature = "anomaly-detection")]
+                                        if !raw_sql.is_empty() {
+                                            Self::record_anomaly_sql(raw_sql, state, session);
+                                        }
+                                        pre_admitted = Some(super::relay::PreAdmittedSimple {
+                                            route: RouteOverride::None,
+                                            #[cfg(feature = "query-cache")]
+                                            original_sql: None,
+                                        });
                                     } else {
-                                        Box::pin(super::admission::admit_pg_statement(
-                                            super::admission::AdmissionEntryPoint::PgSimple,
-                                            raw_sql,
-                                            session,
-                                            state,
-                                            config,
-                                            rl_mode,
-                                        ))
-                                        .await
-                                    };
-                                    match admitted {
-                                        Ok(admitted) => {
-                                            #[cfg(feature = "wasm-plugins")]
-                                            if !continues_cycle {
-                                                if let Some(bytes) = admitted.cached.as_deref() {
-                                                    let status = session
-                                                        .last_rfq_status
-                                                        .load(std::sync::atomic::Ordering::Relaxed);
-                                                    match Self::synthesise_cached_response(
-                                                        bytes, status,
-                                                    ) {
-                                                        Ok(reply) => {
-                                                            stream
-                                                                .write_all(&reply)
-                                                                .await
-                                                                .map_err(|e| {
-                                                                    ProxyError::Network(format!(
-                                                                        "Write error: {}",
-                                                                        e
-                                                                    ))
-                                                                })?;
-                                                            super::worker_local::record_bytes_sent(
-                                                                &state.metrics,
-                                                                reply.len() as u64,
-                                                            );
-                                                            answered = true;
-                                                        }
-                                                        Err(e) => {
-                                                            tracing::warn!(
-                                                                error = %e,
-                                                                "failed to synthesise cached response; falling back to backend"
-                                                            );
+                                        let rl_mode = super::admission::RateLimitMode::Defer;
+                                        let admitted =
+                                            if state.sharding.is_some() && !continues_cycle {
+                                                Box::pin(super::admission::admit_sharded_statement(
+                                                    raw_sql, session, state, config, rl_mode,
+                                                ))
+                                                .await
+                                            } else {
+                                                Box::pin(super::admission::admit_pg_statement(
+                                                    super::admission::AdmissionEntryPoint::PgSimple,
+                                                    raw_sql,
+                                                    session,
+                                                    state,
+                                                    config,
+                                                    rl_mode,
+                                                ))
+                                                .await
+                                            };
+                                        match admitted {
+                                            Ok(admitted) => {
+                                                #[cfg(feature = "wasm-plugins")]
+                                                if !continues_cycle {
+                                                    if let Some(bytes) = admitted.cached.as_deref()
+                                                    {
+                                                        let status = session.last_rfq_status.load(
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
+                                                        match Self::synthesise_cached_response(
+                                                            bytes, status,
+                                                        ) {
+                                                            Ok(reply) => {
+                                                                stream
+                                                                    .write_all(&reply)
+                                                                    .await
+                                                                    .map_err(|e| {
+                                                                        ProxyError::Network(
+                                                                            format!(
+                                                                                "Write error: {}",
+                                                                                e
+                                                                            ),
+                                                                        )
+                                                                    })?;
+                                                                super::worker_local::record_bytes_sent(
+                                                                    &state.metrics,
+                                                                    reply.len() as u64,
+                                                                );
+                                                                answered = true;
+                                                            }
+                                                            Err(e) => {
+                                                                tracing::warn!(
+                                                                    error = %e,
+                                                                    "failed to synthesise cached response; falling back to backend"
+                                                                );
+                                                            }
                                                         }
                                                     }
                                                 }
-                                            }
-                                            if !answered {
-                                                let sql_changed = admitted.sql_changed();
-                                                let route = admitted.route;
-                                                if admitted.rewritten_by_rule {
-                                                    session.cycle_counted.store(
-                                                        false,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                    );
-                                                }
-                                                let replaced = if sql_changed {
-                                                    session.tr_replay_tainted.store(
-                                                        true,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                    );
-                                                    let orig = raw_sql.to_string();
-                                                    let encoded = crate::protocol::QueryMessage {
-                                                        query: admitted.sql.into_owned(),
+                                                if !answered {
+                                                    let sql_changed = admitted.sql_changed();
+                                                    let route = admitted.route;
+                                                    if admitted.rewritten_by_rule {
+                                                        session.cycle_counted.store(
+                                                            false,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
                                                     }
-                                                    .encode();
-                                                    Some((encoded, orig))
-                                                } else {
-                                                    None
-                                                };
-                                                #[cfg(feature = "query-cache")]
-                                                let original_sql =
-                                                    if let Some((encoded, orig)) = replaced {
-                                                        query_end = encoded.payload.len() - 1;
-                                                        replaced_msg = Some(encoded);
-                                                        Some(orig)
+                                                    let replaced = if sql_changed {
+                                                        session.tr_replay_tainted.store(
+                                                            true,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
+                                                        let orig = raw_sql.to_string();
+                                                        let encoded =
+                                                            crate::protocol::QueryMessage {
+                                                                query: admitted.sql.into_owned(),
+                                                            }
+                                                            .encode();
+                                                        Some((encoded, orig))
                                                     } else {
                                                         None
                                                     };
-                                                #[cfg(not(feature = "query-cache"))]
-                                                if let Some((encoded, _orig)) = replaced {
-                                                    query_end = encoded.payload.len() - 1;
-                                                    replaced_msg = Some(encoded);
+                                                    #[cfg(feature = "query-cache")]
+                                                    let original_sql =
+                                                        if let Some((encoded, orig)) = replaced {
+                                                            query_end = encoded.payload.len() - 1;
+                                                            replaced_msg = Some(encoded);
+                                                            Some(orig)
+                                                        } else {
+                                                            None
+                                                        };
+                                                    #[cfg(not(feature = "query-cache"))]
+                                                    if let Some((encoded, _orig)) = replaced {
+                                                        query_end = encoded.payload.len() - 1;
+                                                        replaced_msg = Some(encoded);
+                                                    }
+                                                    pre_admitted =
+                                                        Some(super::relay::PreAdmittedSimple {
+                                                            route,
+                                                            #[cfg(feature = "query-cache")]
+                                                            original_sql,
+                                                        });
                                                 }
-                                                pre_admitted =
-                                                    Some(super::relay::PreAdmittedSimple {
-                                                        route,
-                                                        #[cfg(feature = "query-cache")]
-                                                        original_sql,
-                                                    });
                                             }
-                                        }
-                                        Err(refusal) => {
-                                            let sent = Box::pin(Self::write_statement_refusal(
-                                                stream,
-                                                session,
-                                                refusal.sqlstate(),
-                                                &refusal.message,
-                                            ))
-                                            .await?;
-                                            super::worker_local::record_bytes_sent(
-                                                &state.metrics,
-                                                sent,
-                                            );
-                                            answered = true;
+                                            Err(refusal) => {
+                                                let sent = Box::pin(Self::write_statement_refusal(
+                                                    stream,
+                                                    session,
+                                                    refusal.sqlstate(),
+                                                    &refusal.message,
+                                                ))
+                                                .await?;
+                                                super::worker_local::record_bytes_sent(
+                                                    &state.metrics,
+                                                    sent,
+                                                );
+                                                answered = true;
+                                            }
                                         }
                                     }
                                 }
