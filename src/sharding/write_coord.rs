@@ -175,6 +175,7 @@ const MAX_RETURNING_WIRE_BYTES: usize = 64 * 1024 * 1024;
 pub struct ShardParamStmt {
     pub sql: String,
     pub params: Vec<(Option<u32>, i16, Option<Vec<u8>>)>,
+    pub result_formats: Vec<i16>,
 }
 
 impl ShardParamStmt {
@@ -182,6 +183,7 @@ impl ShardParamStmt {
         Self {
             sql,
             params: Vec::new(),
+            result_formats: Vec::new(),
         }
     }
 }
@@ -340,7 +342,10 @@ async fn execute_param_stmt_wire(
             }
         }
     }
-    bind_body.extend_from_slice(&0i16.to_be_bytes()); // text result format
+    bind_body.extend_from_slice(&(stmt.result_formats.len() as i16).to_be_bytes());
+    for fmt in &stmt.result_formats {
+        bind_body.extend_from_slice(&fmt.to_be_bytes());
+    }
     push_pg_frame(&mut out, b'B', &bind_body);
 
     // Describe portal so RETURNING emits RowDescription (`T`)
@@ -405,7 +410,7 @@ async fn run_shard_param_stmt(
     cli: &mut BackendClient,
     stmt: &ShardParamStmt,
 ) -> Result<ParsedWireWrite, ShardFailure> {
-    if !stmt.params.is_empty() {
+    if !stmt.params.is_empty() || !stmt.result_formats.is_empty() {
         return execute_param_stmt_wire(cli, stmt).await;
     }
     match cli
@@ -506,7 +511,11 @@ pub fn renumber_shard_insert_params(
         out.push(ch);
         i += ch.len_utf8();
     }
-    ShardParamStmt { sql: out, params }
+    ShardParamStmt {
+        sql: out,
+        params,
+        result_formats: Vec::new(),
+    }
 }
 
 /// Merge a per-shard `ParsedWireWrite` into `acc` (`is_reference` keeps only the first shard).
