@@ -69,6 +69,11 @@ user, database, role, tenant, or GUCs runs a reset).
   `reset_on_owner_change = false` (PgBouncer-compatible eager reset on every
   checkout).
 - `PoolingMode::Session` is unaffected (`reset_on_owner_change` is a no-op).
+- **Pass-through SCRAM auth under burst concurrency:** when client concurrency
+  exceeds `max_pool_size` with pass-through SCRAM authentication, set
+  `[[nodes]] max_connections` (engaging direct connection handoff) or configure
+  `[auth] mode = "scram"` with an `auth_file` so burst pool misses do not
+  attempt unauthenticated backend dials.
 
 ## 4. Opt-in `[commit_outcome]` token (eliminating `08007` on `COMMIT`)
 

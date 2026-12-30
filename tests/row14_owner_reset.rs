@@ -276,6 +276,7 @@ impl StrictMockPg {
         let mut guc_owner = String::from("default");
         let mut active_role = startup_user.clone();
         let mut errored_until_sync = false;
+        let mut in_tx = false;
         let mut reply = Vec::new();
 
         let apply_simple = |sql: &str,
@@ -283,6 +284,7 @@ impl StrictMockPg {
                             bound: &mut Option<(String, Vec<u32>)>,
                             guc_owner: &mut String,
                             active_role: &mut String,
+                            in_tx: &mut bool,
                             startup_user: &str,
                             stats: &StrictMockStats|
          -> Vec<u8> {
@@ -293,7 +295,16 @@ impl StrictMockPg {
                     continue;
                 }
                 let upper = stmt.to_ascii_uppercase();
-                if upper == "RESET SESSION AUTHORIZATION" {
+                if upper == "BEGIN" {
+                    *in_tx = true;
+                    out.extend(wire(b'C', b"BEGIN\0"));
+                } else if upper == "COMMIT" || upper == "END" {
+                    *in_tx = false;
+                    out.extend(wire(b'C', b"COMMIT\0"));
+                } else if upper == "ROLLBACK" {
+                    *in_tx = false;
+                    out.extend(wire(b'C', b"ROLLBACK\0"));
+                } else if upper == "RESET SESSION AUTHORIZATION" {
                     stats.reset_sess_auths.fetch_add(1, Ordering::AcqRel);
                     *active_role = startup_user.to_string();
                     out.extend(wire(b'C', b"RESET\0"));
@@ -302,12 +313,19 @@ impl StrictMockPg {
                     *active_role = startup_user.to_string();
                     out.extend(wire(b'C', b"RESET\0"));
                 } else if upper == "DISCARD ALL" {
-                    stats.discard_alls.fetch_add(1, Ordering::AcqRel);
-                    prepared.clear();
-                    *bound = None;
-                    *guc_owner = "default".to_string();
-                    *active_role = startup_user.to_string();
-                    out.extend(wire(b'C', b"DISCARD ALL\0"));
+                    if *in_tx {
+                        out.extend(wire(
+                            b'E',
+                            b"SERROR\0C25001\0MDISCARD ALL cannot run inside a transaction block\0\0",
+                        ));
+                    } else {
+                        stats.discard_alls.fetch_add(1, Ordering::AcqRel);
+                        prepared.clear();
+                        *bound = None;
+                        *guc_owner = "default".to_string();
+                        *active_role = startup_user.to_string();
+                        out.extend(wire(b'C', b"DISCARD ALL\0"));
+                    }
                 } else if upper == "DEALLOCATE ALL" {
                     prepared.clear();
                     out.extend(wire(b'C', b"DEALLOCATE ALL\0"));
@@ -372,11 +390,12 @@ impl StrictMockPg {
                         &mut bound,
                         &mut guc_owner,
                         &mut active_role,
+                        &mut in_tx,
                         &startup_user,
                         &stats,
                     );
                     reply.extend(out);
-                    reply.extend(wire(b'Z', b"I"));
+                    reply.extend(wire(b'Z', if in_tx { b"T" } else { b"I" }));
                     if sock.write_all(&reply).await.is_err() {
                         return;
                     }
@@ -463,6 +482,7 @@ impl StrictMockPg {
                                 &mut bound,
                                 &mut guc_owner,
                                 &mut active_role,
+                                &mut in_tx,
                                 &startup_user,
                                 &stats,
                             )
@@ -492,7 +512,7 @@ impl StrictMockPg {
                 }
                 b'S' => {
                     errored_until_sync = false;
-                    reply.extend(wire(b'Z', b"I"));
+                    reply.extend(wire(b'Z', if in_tx { b"T" } else { b"I" }));
                     if sock.write_all(&reply).await.is_err() {
                         return;
                     }
@@ -1723,6 +1743,151 @@ async fn same_owner_resets_before_unnamed_statement_can_leak() {
 
     drop(c1);
     drop(c2);
+    srv.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    let _ = pg.stop.send(());
+}
+
+#[tokio::test]
+async fn same_owner_parse_and_reprepare_inside_begin_zero_42p05() {
+    let pg = StrictMockPg::start().await;
+    let admin_addr = format!("127.0.0.1:{}", free_port());
+    let mut cfg = ProxyConfig {
+        listen_address: "127.0.0.1:0".to_string(),
+        admin_address: admin_addr.clone(),
+        admin_allow_insecure: true,
+        tr_enabled: false,
+        ..Default::default()
+    };
+    cfg.pool.max_connections = 1;
+    cfg.pool.test_on_acquire = false;
+    cfg.pool_mode.mode = PoolingMode::Transaction;
+    cfg.pool_mode.max_pool_size = 1;
+    // Exercise the v4.0.0 default (`reset_on_owner_change = true`).
+    assert!(cfg.pool_mode.reset_on_owner_change);
+    cfg.pool_mode.multiplex_session_settings = false;
+    cfg.pool_mode.deferred_backend_checkout = true;
+    cfg.pool_mode.skip_clean_reset = false;
+    cfg.pool_mode.acquire_timeout_secs = 15;
+    cfg.limits.backend_slot_wait_ms = 15_000;
+    cfg.health.check_interval_secs = 60;
+    cfg.add_node(&pg.addr.to_string(), "primary").unwrap();
+    cfg.validate().unwrap();
+
+    let srv = Arc::new(ProxyServer::new(cfg).unwrap());
+    let run = Arc::clone(&srv);
+    let task = tokio::spawn(async move { run.run().await });
+    let listen = wait_listen(&admin_addr).await;
+
+    let mut c1 = RawPgClient::connect(&listen, "alice", "app").await;
+    let mut c2 = RawPgClient::connect(&listen, "alice", "app").await;
+    let mut c3 = RawPgClient::connect(&listen, "alice", "app").await;
+    let mut c4 = RawPgClient::connect(&listen, "alice", "app").await;
+    let dials_after_connect = pg.stats.dials.load(Ordering::Acquire);
+
+    let parse_bind_exec_p1 = |sql: &str| {
+        [
+            pg_parse("P_1", sql, &[]),
+            pg_bind("P_1"),
+            pg_execute(),
+            pg_sync(),
+        ]
+        .concat()
+    };
+    let bind_exec_p1 = || [pg_bind("P_1"), pg_execute(), pg_sync()].concat();
+
+    // Pre-register P_1 on c3 ("SELECT 1") and c4 ("SELECT 2") before c1/c2 run.
+    assert_eq!(
+        error_code(&c3.exchange(&parse_bind_exec_p1("SELECT 1")).await),
+        None
+    );
+    assert_eq!(
+        error_code(&c4.exchange(&parse_bind_exec_p1("SELECT 2")).await),
+        None
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    pg.clear_counters();
+
+    // c1 parses and runs P_1 = "SELECT 1" inside BEGIN ... COMMIT.
+    assert_eq!(error_code(&c1.exchange(&pg_query("BEGIN;")).await), None);
+    let r1 = c1.exchange(&parse_bind_exec_p1("SELECT 1")).await;
+    assert_eq!(error_code(&r1), None, "c1 parse inside BEGIN failed");
+    assert!(parse_data_row_text(&r1)
+        .as_deref()
+        .is_some_and(|s| s.contains("sql=SELECT 1")));
+    assert_eq!(error_code(&c1.exchange(&pg_query("COMMIT;")).await), None);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // c2 (same owner, never parsed P_1) parses P_1 = "SELECT 1" inside BEGIN on
+    // the reused socket. Must prepend Close(S, "P_1") so strict PG returns no 42P05
+    // and no DISCARD ALL runs.
+    let closes_before_c2 = pg.stats.closes.load(Ordering::Acquire);
+    assert_eq!(error_code(&c2.exchange(&pg_query("BEGIN;")).await), None);
+    let r2 = c2.exchange(&parse_bind_exec_p1("SELECT 1")).await;
+    assert_eq!(error_code(&r2), None, "c2 parse inside BEGIN failed");
+    assert!(parse_data_row_text(&r2)
+        .as_deref()
+        .is_some_and(|s| s.contains("sql=SELECT 1")));
+    assert_eq!(error_code(&c2.exchange(&pg_query("COMMIT;")).await), None);
+    assert_eq!(pg.stats.err_42p05.load(Ordering::Acquire), 0);
+    assert_eq!(pg.stats.discard_alls.load(Ordering::Acquire), 0);
+    assert!(
+        pg.stats.closes.load(Ordering::Acquire) > closes_before_c2,
+        "expected Close(S, P_1) before c2 Parse inside BEGIN"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Part A: c3 re-executes P_1 = "SELECT 1" via reprepare inside BEGIN.
+    // Because c2's Parse inside BEGIN recorded prepared_sigs["P_1"], exact match
+    // skips redundant Close/Parse.
+    let parses_before_c3 = pg.stats.parses.load(Ordering::Acquire);
+    let closes_before_c3 = pg.stats.closes.load(Ordering::Acquire);
+    assert_eq!(error_code(&c3.exchange(&pg_query("BEGIN;")).await), None);
+    let r3 = c3.exchange(&bind_exec_p1()).await;
+    assert_eq!(error_code(&r3), None, "c3 reprepare inside BEGIN failed");
+    assert!(parse_data_row_text(&r3)
+        .as_deref()
+        .is_some_and(|s| s.contains("sql=SELECT 1")));
+    assert_eq!(error_code(&c3.exchange(&pg_query("COMMIT;")).await), None);
+    assert_eq!(
+        pg.stats.parses.load(Ordering::Acquire),
+        parses_before_c3,
+        "exact signature match from c2 BEGIN parse should skip redundant Parse"
+    );
+    assert_eq!(
+        pg.stats.closes.load(Ordering::Acquire),
+        closes_before_c3,
+        "exact signature match from c2 BEGIN parse should skip Close"
+    );
+    assert_eq!(pg.stats.err_42p05.load(Ordering::Acquire), 0);
+    assert_eq!(pg.stats.discard_alls.load(Ordering::Acquire), 0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Part B: c4 re-executes P_1 = "SELECT 2" via reprepare inside BEGIN while
+    // the parked socket holds P_1 = "SELECT 1". Must detect signature mismatch,
+    // prepend Close(S, P_1) + Parse("SELECT 2"), return SELECT 2, zero 42P05/resets.
+    let parses_before_c4 = pg.stats.parses.load(Ordering::Acquire);
+    let closes_before_c4 = pg.stats.closes.load(Ordering::Acquire);
+    assert_eq!(error_code(&c4.exchange(&pg_query("BEGIN;")).await), None);
+    let r4 = c4.exchange(&bind_exec_p1()).await;
+    assert_eq!(error_code(&r4), None, "c4 reprepare inside BEGIN failed");
+    assert!(
+        parse_data_row_text(&r4)
+            .as_deref()
+            .is_some_and(|s| s.contains("sql=SELECT 2")),
+        "expected SELECT 2 from c4 reprepare, got {r4:?}"
+    );
+    assert_eq!(error_code(&c4.exchange(&pg_query("COMMIT;")).await), None);
+    assert!(pg.stats.closes.load(Ordering::Acquire) > closes_before_c4);
+    assert!(pg.stats.parses.load(Ordering::Acquire) > parses_before_c4);
+    assert_eq!(pg.stats.err_42p05.load(Ordering::Acquire), 0);
+    assert_eq!(pg.stats.discard_alls.load(Ordering::Acquire), 0);
+    assert_eq!(pg.stats.dials.load(Ordering::Acquire), dials_after_connect);
+
+    drop(c1);
+    drop(c2);
+    drop(c3);
+    drop(c4);
     srv.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     let _ = pg.stop.send(());

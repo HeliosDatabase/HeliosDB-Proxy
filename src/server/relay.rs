@@ -3201,8 +3201,10 @@ impl ProxyServer {
         // SQL-reprepare, buffered unread frames) never execute on a dirty
         // changed-owner socket.
         #[cfg(feature = "pool-modes")]
-        let need_owner_reset = config.pool_mode.reset_on_owner_change
-            && state.backend_pool.is_some()
+        let owner_reset_enabled =
+            config.pool_mode.reset_on_owner_change && state.backend_pool.is_some();
+        #[cfg(feature = "pool-modes")]
+        let need_owner_reset = owner_reset_enabled
             && (!session.in_transaction.load(Ordering::Relaxed)
                 || conns.get(&target).is_some_and(|b| b.pending_owner_reset));
         #[cfg(not(feature = "pool-modes"))]
@@ -3338,7 +3340,7 @@ impl ProxyServer {
                 };
                 if backend.prepared.contains(name) {
                     #[cfg(feature = "pool-modes")]
-                    if need_owner_reset {
+                    if owner_reset_enabled {
                         let reg_sig = Self::parse_frame_signature_slice(parse_bytes);
                         let srv_sig = backend.prepared_sigs_get(name).map(Bytes::as_ref);
                         let sig_matches = matches!(
@@ -3369,7 +3371,7 @@ impl ProxyServer {
             // backend socket, prepend a pipelined `Close(S, name)` ahead of
             // `Parse` so PostgreSQL does not reject it with 42P05.
             #[cfg(feature = "pool-modes")]
-            if need_owner_reset && owner_reset_wire.is_empty() {
+            if owner_reset_enabled && owner_reset_wire.is_empty() {
                 for name in defines {
                     let exists_on_backend =
                         backend.prepared.contains(name) || backend.prepared_sigs_contains(name);
@@ -3513,7 +3515,7 @@ impl ProxyServer {
                         Ahead::Prepare(name) => {
                             backend.prepared.insert(name.clone());
                             #[cfg(feature = "pool-modes")]
-                            if need_owner_reset {
+                            if owner_reset_enabled {
                                 if let Some(sig) =
                                     registry.get(name).and_then(Self::parse_frame_signature)
                                 {
@@ -3912,7 +3914,7 @@ impl ProxyServer {
                     Ahead::Prepare(name) => {
                         backend.prepared.insert(name.clone());
                         #[cfg(feature = "pool-modes")]
-                        if need_owner_reset {
+                        if owner_reset_enabled {
                             if let Some(sig) =
                                 registry.get(name).and_then(Self::parse_frame_signature)
                             {
@@ -3983,7 +3985,7 @@ impl ProxyServer {
                         backend.prepared.insert(name.clone());
                     }
                     #[cfg(feature = "pool-modes")]
-                    if need_owner_reset && !defines.is_empty() {
+                    if owner_reset_enabled && !defines.is_empty() {
                         Self::record_batch_defined_sigs(
                             batch,
                             session.cycle_errored.load(Ordering::Relaxed),
