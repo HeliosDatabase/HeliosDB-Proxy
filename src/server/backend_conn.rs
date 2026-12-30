@@ -3410,8 +3410,9 @@ impl ProxyServer {
         backend_write_timeout: Duration,
         max_frame_bytes: usize,
     ) -> Result<bool> {
+        let mut reported = false;
         if role_changed {
-            let _ = Self::reset_backend(
+            reported |= Self::reset_backend(
                 stream,
                 "RESET SESSION AUTHORIZATION; RESET ROLE;",
                 backend_write_timeout,
@@ -3419,7 +3420,9 @@ impl ProxyServer {
             )
             .await?;
         }
-        Self::reset_backend(stream, reset_sql, backend_write_timeout, max_frame_bytes).await
+        reported |=
+            Self::reset_backend(stream, reset_sql, backend_write_timeout, max_frame_bytes).await?;
+        Ok(reported)
     }
 
     pub(super) async fn reset_backend<S: AsyncReadExt + AsyncWriteExt + Unpin>(

@@ -1482,6 +1482,12 @@ impl StateMockPg {
                     }
                     reply.extend(wire(b'3', &[]));
                 }
+                b'H' => {
+                    if sock.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                    reply.clear();
+                }
                 b'S' => {
                     reply.extend(wire(b'Z', &[st.tx_status]));
                     if sock.write_all(&reply).await.is_err() {
@@ -1604,6 +1610,30 @@ async fn same_owner_non_guc_and_lock_state_resets_before_next_borrower() {
             "{label} did not trigger DISCARD ALL before same-owner c2"
         );
     }
+
+    // Two-batch Flush flow: Batch 1 parses unnamed `fn_opaque_x($1)` + Flush;
+    // Batch 2 runs Bind("") + Execute + Close('S', "") + Sync. The prior
+    // unnamed Parse must still be visible to `note_extended_owner_dirty_cold`
+    // so `DISCARD ALL` runs before same-owner `c2`.
+    let before_flush_opaque = pg.discard_alls.load(Ordering::Acquire);
+    let batch1 = [pg_parse("", "SELECT fn_opaque_x($1)", &[]), pg_flush()].concat();
+    c1.sock.write_all(&batch1).await.unwrap();
+    let f1 = c1.read_frame().await;
+    assert_eq!(f1.0, b'1', "expected ParseComplete on Flush batch");
+    let batch2 = [pg_bind(""), pg_execute(), pg_close_stmt(""), pg_sync()].concat();
+    let r2 = c1.exchange(&batch2).await;
+    assert_eq!(error_code(&r2), None, "flush opaque batch2 failed: {r2:?}");
+    let f2 = c2.exchange(&pg_query("SELECT 1")).await;
+    assert_eq!(error_code(&f2), None, "c2 after flush opaque");
+    assert_eq!(
+        parse_data_row_text(&f2).as_deref(),
+        Some(clean_snap),
+        "flush opaque UDF + same-batch Close leaked state to same-owner c2"
+    );
+    assert!(
+        pg.discard_alls.load(Ordering::Acquire) > before_flush_opaque,
+        "flush opaque UDF + same-batch Close did not trigger DISCARD ALL before c2"
+    );
 
     // Inside Client 1's own explicit transaction, `tmp_b` MUST survive across
     // statements (no mid-lease DISCARD ALL), and MUST reset before Client 2.

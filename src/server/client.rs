@@ -6125,17 +6125,6 @@ impl ProxyServer {
                         {
                             Self::orphan_unnamed_elsewhere(conns, current_node.as_deref());
                         }
-                        if delivered {
-                            if let Some(p) = pending_unnamed_parse.take() {
-                                session_unnamed_parse = Some(p);
-                                batch_closed_unnamed = false;
-                            } else if batch_closed_unnamed {
-                                session_unnamed_parse = None;
-                                unnamed_facts = None;
-                                ext_hooks.clear_unnamed();
-                                batch_closed_unnamed = false;
-                            }
-                        }
                         // What the batch's statements did to the session's
                         // SQL-prepared statements (`track`), read from the
                         // statements its Executes ran and its tally.
@@ -6280,6 +6269,20 @@ impl ProxyServer {
                                         ext_failed,
                                     );
                                 }
+                            }
+                            // Update `session_unnamed_parse` only after
+                            // `bound_effect`, `note_extended_owner_dirty_cold`,
+                            // and `tr_note_session_objects` have consumed the
+                            // prior batch's unnamed Parse when this batch
+                            // closes `""` (`Bind("") + Execute + Close("")`).
+                            if let Some(p) = pending_unnamed_parse.take() {
+                                session_unnamed_parse = Some(p);
+                                batch_closed_unnamed = false;
+                            } else if batch_closed_unnamed {
+                                session_unnamed_parse = None;
+                                unnamed_facts = None;
+                                ext_hooks.clear_unnamed();
+                                batch_closed_unnamed = false;
                             }
                         }
                         // A session-level advisory lock the batch takes is
@@ -7180,10 +7183,15 @@ impl ProxyServer {
                     || fcall == Some(FunctionCallClass::Unknown)
                     || ((effect.sets & super::session_bound::SETTINGS) != 0
                         && (!config.pool_mode.multiplex_session_settings
-                            || query_sql.is_some_and(Self::tr_sets_config)))
-                    || query_sql.is_some_and(Self::sql_may_call_opaque_function))
+                            || query_sql.is_some_and(Self::tr_sets_config))))
             {
                 bc.non_guc_dirty = true;
+            }
+            if (!bc.non_guc_dirty || !bc.owner_role_changed)
+                && query_sql.is_some_and(Self::sql_may_call_opaque_function)
+            {
+                bc.non_guc_dirty = true;
+                bc.owner_role_changed = true;
             }
             if (effect.sets & super::session_bound::ADVISORY_LOCK) != 0
                 || fcall == Some(FunctionCallClass::Unknown)
@@ -7227,16 +7235,22 @@ impl ProxyServer {
             {
                 bc.non_guc_dirty = true;
             }
-            if !bc.non_guc_dirty {
+            if !bc.non_guc_dirty || !bc.owner_role_changed {
                 let executed =
                     super::sql_prepared::executed_texts(batch, unnamed_parse, stmt_registry);
-                if executed.iter().any(|sql| {
-                    (Self::stmt_leaves_session_state(sql)
+                for sql in &executed {
+                    if Self::sql_may_call_opaque_function(sql) {
+                        bc.non_guc_dirty = true;
+                        bc.owner_role_changed = true;
+                        break;
+                    }
+                    if !bc.non_guc_dirty
+                        && Self::stmt_leaves_session_state(sql)
                         && !(config.pool_mode.multiplex_session_settings
-                            && Self::is_pure_tracked_guc_query(sql)))
-                        || Self::sql_may_call_opaque_function(sql)
-                }) {
-                    bc.non_guc_dirty = true;
+                            && Self::is_pure_tracked_guc_query(sql))
+                    {
+                        bc.non_guc_dirty = true;
+                    }
                 }
             }
             if (bound_effect.sets & super::session_bound::ADVISORY_LOCK) != 0 {
