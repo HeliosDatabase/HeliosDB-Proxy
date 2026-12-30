@@ -1286,32 +1286,8 @@ impl ProxyServer {
             && continues_cycle.is_none()
             && session.last_rfq_status.load(Ordering::Relaxed) == b'I'
         {
-            Box::pin(async {
-                let db = {
-                    let vars = session.variables.read().await;
-                    vars.get("database").cloned().unwrap_or_default()
-                };
-                let ready_key = format!("{target}\0{db}");
-                if !state.commit_outcome_ready.contains(&ready_key) {
-                    if let Some(bc) = conns.get_mut(&target).filter(|b| !b.hot_standby) {
-                        if let Err(e) =
-                            Self::ensure_commit_outcome_table(bc, state, config, &target, &db).await
-                        {
-                            Self::record_backend_failure_class(
-                                state,
-                                &target,
-                                Self::classify_proxy_error(&e),
-                                &e.to_string(),
-                            );
-                            BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                            conns.remove(&target);
-                            return Err(e);
-                        }
-                    }
-                }
-                Ok::<(), ProxyError>(())
-            })
-            .await?;
+            Self::ensure_commit_outcome_ready_cold(conns, &target, session, state, config, fault)
+                .await?;
         }
         // An offloaded read runs with the session's settings mirrored onto
         // the standby connection; if that cannot be done, the home serves it.
@@ -1831,17 +1807,19 @@ impl ProxyServer {
             // memo just means the edge gate above, when it is also on, shares that
             // one scan instead of doing its own.
             #[cfg(feature = "pool-modes")]
-            if (config.pool_mode.skip_clean_reset || config.pool_mode.reset_on_owner_change)
-                && state.backend_pool.is_some()
+            let has_pool = state.backend_pool.is_some();
+            #[cfg(feature = "pool-modes")]
+            if has_pool
+                && (config.pool_mode.skip_clean_reset || config.pool_mode.reset_on_owner_change)
                 && !backend.dirty
                 && facts.leaves_session_state()
             {
                 backend.dirty = true;
             }
             #[cfg(feature = "pool-modes")]
-            if (config.pool_mode.multiplex_session_settings
-                || config.pool_mode.reset_on_owner_change)
-                && state.backend_pool.is_some()
+            if has_pool
+                && (config.pool_mode.multiplex_session_settings
+                    || config.pool_mode.reset_on_owner_change)
                 && !backend.non_guc_dirty
                 && facts.leaves_session_state()
                 && !(config.pool_mode.multiplex_session_settings
@@ -1865,8 +1843,8 @@ impl ProxyServer {
                 backend.unnamed_destroyed();
             }
             #[cfg(feature = "pool-modes")]
-            let owner_reset_err = if config.pool_mode.reset_on_owner_change
-                && state.backend_pool.is_some()
+            let owner_reset_err = if has_pool
+                && config.pool_mode.reset_on_owner_change
                 && backend.pending_owner_reset
             {
                 let reset_sql = if backend.owner_role_changed || backend.applied_guc_role {
@@ -2207,9 +2185,9 @@ impl ProxyServer {
                         Box::pin(Self::abandon_conn(conns, &target, session, state)).await;
                     }
                     #[cfg(feature = "pool-modes")]
-                    if !scope_probe_failed
+                    if state.backend_pool.is_some()
+                        && !scope_probe_failed
                         && config.pool_mode.reset_on_owner_change
-                        && state.backend_pool.is_some()
                         && !session.last_response_error.load(Ordering::Relaxed)
                         && super::sql_prepared::may_change(facts.sql())
                     {
@@ -2286,8 +2264,8 @@ impl ProxyServer {
                     .await;
                 }
                 #[cfg(feature = "pool-modes")]
-                if config.pool_mode.reset_on_owner_change
-                    && state.backend_pool.is_some()
+                if state.backend_pool.is_some()
+                    && config.pool_mode.reset_on_owner_change
                     && !session.last_response_error.load(Ordering::Relaxed)
                     && super::sql_prepared::may_change(facts.sql())
                 {
@@ -3071,32 +3049,8 @@ impl ProxyServer {
                 || reparked.is_some()
                 || !super::sql_prepared::uses_prior_unnamed(batch))
         {
-            Box::pin(async {
-                let db = {
-                    let vars = session.variables.read().await;
-                    vars.get("database").cloned().unwrap_or_default()
-                };
-                let ready_key = format!("{target}\0{db}");
-                if !state.commit_outcome_ready.contains(&ready_key) {
-                    if let Some(bc) = conns.get_mut(&target).filter(|b| !b.hot_standby) {
-                        if let Err(e) =
-                            Self::ensure_commit_outcome_table(bc, state, config, &target, &db).await
-                        {
-                            Self::record_backend_failure_class(
-                                state,
-                                &target,
-                                Self::classify_proxy_error(&e),
-                                &e.to_string(),
-                            );
-                            BackendFault::set(fault, &target, FaultPhase::NotDelivered, &e);
-                            conns.remove(&target);
-                            return Err(e);
-                        }
-                    }
-                }
-                Ok::<(), ProxyError>(())
-            })
-            .await?;
+            Self::ensure_commit_outcome_ready_cold(conns, &target, session, state, config, fault)
+                .await?;
         }
         // An offloaded batch runs with the session's settings mirrored onto
         // the standby connection; if that cannot be done, the home serves it.
@@ -3202,7 +3156,7 @@ impl ProxyServer {
         // changed-owner socket.
         #[cfg(feature = "pool-modes")]
         let owner_reset_enabled =
-            config.pool_mode.reset_on_owner_change && state.backend_pool.is_some();
+            state.backend_pool.is_some() && config.pool_mode.reset_on_owner_change;
         #[cfg(feature = "pool-modes")]
         let need_owner_reset = owner_reset_enabled
             && (!session.in_transaction.load(Ordering::Relaxed)
@@ -3778,10 +3732,10 @@ impl ProxyServer {
         // Parse did not lead the batch). Parked without its reset, the next
         // session leasing it could Bind that statement without a Parse.
         #[cfg(feature = "pool-modes")]
-        if (config.pool_mode.skip_clean_reset
-            || config.pool_mode.multiplex_session_settings
-            || config.pool_mode.reset_on_owner_change)
-            && state.backend_pool.is_some()
+        if state.backend_pool.is_some()
+            && (config.pool_mode.skip_clean_reset
+                || config.pool_mode.multiplex_session_settings
+                || config.pool_mode.reset_on_owner_change)
             && (!backend.dirty || !backend.non_guc_dirty)
             && unnamed.is_none()
             && Self::batch_parses_unnamed(batch)
@@ -7204,6 +7158,41 @@ impl ProxyServer {
                 }
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn ensure_commit_outcome_ready_cold(
+        conns: &mut ConnMap,
+        target: &str,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+        fault: &mut Option<BackendFault>,
+    ) -> Result<()> {
+        let db = {
+            let vars = session.variables.read().await;
+            vars.get("database").cloned().unwrap_or_default()
+        };
+        let ready_key = format!("{target}\0{db}");
+        if !state.commit_outcome_ready.contains(&ready_key) {
+            if let Some(bc) = conns.get_mut(target).filter(|b| !b.hot_standby) {
+                if let Err(e) =
+                    Self::ensure_commit_outcome_table(bc, state, config, target, &db).await
+                {
+                    Self::record_backend_failure_class(
+                        state,
+                        target,
+                        Self::classify_proxy_error(&e),
+                        &e.to_string(),
+                    );
+                    BackendFault::set(fault, target, FaultPhase::NotDelivered, &e);
+                    conns.remove(target);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

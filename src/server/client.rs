@@ -4372,65 +4372,14 @@ impl ProxyServer {
                                     && query_sql
                                         .is_some_and(super::commit_outcome::is_plain_commit_sql)
                                 {
-                                    Box::pin(async {
-                                        if !session.tx_state.read().await.has_writes {
-                                            return None;
-                                        }
-                                        let node = current_node.as_deref()?;
-                                        let bc = conns.get_mut(node).filter(|b| !b.hot_standby)?;
-                                        let token = super::commit_outcome::next_commit_token();
-                                        let outcome =
-                                            super::commit_outcome::stamp_commit_outcome(
-                                                &mut bc.stream,
-                                                &config.commit_outcome.table,
-                                                token,
-                                                state.limits.backend_write_timeout,
-                                                state.limits.backend_read_timeout,
-                                                state.limits.max_backend_frame_bytes,
-                                            )
-                                            .await;
-                                        bc.unnamed_destroyed();
-                                        match outcome {
-                                            super::commit_outcome::StampOutcome::Stamped => {
-                                                tr.inflight_commit_token = Some(token);
-                                                state
-                                                    .metrics
-                                                    .tr
-                                                    .commit_outcome_stamped
-                                                    .fetch_add(
-                                                        1,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                    );
-                                                None
-                                            }
-                                            super::commit_outcome::StampOutcome::NodeFault(e) => {
-                                                let node_owned = node.to_string();
-                                                Self::record_backend_failure_class(
-                                                    state,
-                                                    &node_owned,
-                                                    Self::classify_proxy_error(&e),
-                                                    &e.to_string(),
-                                                );
-                                                Self::abandon_conn(
-                                                    conns,
-                                                    &node_owned,
-                                                    session,
-                                                    state,
-                                                )
-                                                .await;
-                                                Some((node_owned, e))
-                                            }
-                                            super::commit_outcome::StampOutcome::SqlError(msg) => {
-                                                tracing::warn!(
-                                                    target: "helios::tr",
-                                                    node,
-                                                    error = %msg,
-                                                    "commit-outcome stamp returned SQL error; proceeding without token"
-                                                );
-                                                None
-                                            }
-                                        }
-                                    })
+                                    Self::stamp_simple_commit_cold(
+                                        conns,
+                                        current_node.as_deref(),
+                                        tr,
+                                        session,
+                                        state,
+                                        config,
+                                    )
                                     .await
                                 } else {
                                     None
@@ -4487,7 +4436,7 @@ impl ProxyServer {
                                             pre_admitted.as_ref(),
                                         )
                                         .await;
-                                        if r.is_ok() {
+                                        if config.commit_outcome.enabled && r.is_ok() {
                                             tr.inflight_commit_token = None;
                                         }
                                         r
@@ -4692,36 +4641,17 @@ impl ProxyServer {
                                     .store(true, std::sync::atomic::Ordering::Relaxed);
                             }
                             #[cfg(feature = "pool-modes")]
-                            if config.pool_mode.reset_on_owner_change && !session_pooling {
-                                const NON_GUC_MASK: u8 = super::session_bound::TEMP_OBJECTS
-                                    | super::session_bound::HELD_CURSOR
-                                    | super::session_bound::SQL_PREPARED
-                                    | super::session_bound::LISTENING;
-                                if let Some(bc) =
-                                    current_node.as_ref().and_then(|n| conns.get_mut(n))
-                                {
-                                    if (effect.sets & NON_GUC_MASK) != 0
-                                        || fcall == Some(FunctionCallClass::Unknown)
-                                        || ((effect.sets & super::session_bound::SETTINGS) != 0
-                                            && (!config.pool_mode.multiplex_session_settings
-                                                || query_sql.is_some_and(Self::tr_sets_config)))
-                                    {
-                                        bc.non_guc_dirty = true;
-                                    }
-                                    if (effect.sets & super::session_bound::ADVISORY_LOCK) != 0
-                                        || fcall == Some(FunctionCallClass::Unknown)
-                                    {
-                                        bc.session_locks = true;
-                                    } else if !copy_in
-                                        && !session.last_response_error.load(Ordering::Relaxed)
-                                        && (effect.clears & super::session_bound::ADVISORY_LOCK)
-                                            != 0
-                                        && (effect.sequential & super::session_bound::ADVISORY_LOCK)
-                                            == 0
-                                    {
-                                        bc.session_locks = false;
-                                    }
-                                }
+                            if !session_pooling && config.pool_mode.reset_on_owner_change {
+                                Self::note_simple_owner_dirty_cold(
+                                    conns,
+                                    current_node.as_deref(),
+                                    effect,
+                                    fcall,
+                                    query_sql,
+                                    copy_in,
+                                    session,
+                                    config,
+                                );
                             }
                             tr.bound.apply(
                                 effect,
@@ -5922,81 +5852,22 @@ impl ProxyServer {
                                         && !tr.tx_aborted
                                         && !tr.ext_dispatched
                                         && tr.ext_copy_end.is_none()
-                                        && super::commit_outcome::is_plain_commit_extended_batch(
+                                    {
+                                        Self::stamp_extended_commit_cold(
+                                            conns,
+                                            route_from,
                                             &batch,
                                             &stmt_registry,
                                             held_unnamed
                                                 .as_ref()
                                                 .or(plugin_unnamed.as_ref())
                                                 .or(session_unnamed_parse.as_ref()),
-                                        ) {
-                                        Box::pin(async {
-                                            if !session.tx_state.read().await.has_writes {
-                                                return None;
-                                            }
-                                            let node = route_from?;
-                                            let bc =
-                                                conns.get_mut(node).filter(|b| !b.hot_standby)?;
-                                            if super::commit_outcome::extended_batch_binds_prior_unnamed(&batch) {
-                                                force_repark_unnamed = true;
-                                            }
-                                            let token = super::commit_outcome::next_commit_token();
-                                            let outcome =
-                                                super::commit_outcome::stamp_commit_outcome(
-                                                    &mut bc.stream,
-                                                    &config.commit_outcome.table,
-                                                    token,
-                                                    state.limits.backend_write_timeout,
-                                                    state.limits.backend_read_timeout,
-                                                    state.limits.max_backend_frame_bytes,
-                                                )
-                                                .await;
-                                            bc.unnamed_destroyed();
-                                            match outcome {
-                                                super::commit_outcome::StampOutcome::Stamped => {
-                                                    tr.inflight_commit_token = Some(token);
-                                                    state
-                                                        .metrics
-                                                        .tr
-                                                        .commit_outcome_stamped
-                                                        .fetch_add(
-                                                            1,
-                                                            std::sync::atomic::Ordering::Relaxed,
-                                                        );
-                                                    None
-                                                }
-                                                super::commit_outcome::StampOutcome::NodeFault(
-                                                    e,
-                                                ) => {
-                                                    let node_owned = node.to_string();
-                                                    Self::record_backend_failure_class(
-                                                        state,
-                                                        &node_owned,
-                                                        Self::classify_proxy_error(&e),
-                                                        &e.to_string(),
-                                                    );
-                                                    Self::abandon_conn(
-                                                        conns,
-                                                        &node_owned,
-                                                        session,
-                                                        state,
-                                                    )
-                                                    .await;
-                                                    Some((node_owned, e))
-                                                }
-                                                super::commit_outcome::StampOutcome::SqlError(
-                                                    msg,
-                                                ) => {
-                                                    tracing::warn!(
-                                                        target: "helios::tr",
-                                                        node,
-                                                        error = %msg,
-                                                        "commit-outcome stamp returned SQL error; proceeding without token"
-                                                    );
-                                                    None
-                                                }
-                                            }
-                                        })
+                                            &mut force_repark_unnamed,
+                                            tr,
+                                            session,
+                                            state,
+                                            config,
+                                        )
                                         .await
                                     } else {
                                         None
@@ -6092,7 +5963,7 @@ impl ProxyServer {
                                             },
                                         )
                                         .await;
-                                        if r.is_ok() {
+                                        if config.commit_outcome.enabled && r.is_ok() {
                                             tr.inflight_commit_token = None;
                                         }
                                         r
@@ -6366,38 +6237,16 @@ impl ProxyServer {
                                 bound_effect.executed(&ran)
                             };
                             #[cfg(feature = "pool-modes")]
-                            if config.pool_mode.reset_on_owner_change && !session_pooling {
-                                const NON_GUC_MASK: u8 = super::session_bound::TEMP_OBJECTS
-                                    | super::session_bound::HELD_CURSOR
-                                    | super::session_bound::SQL_PREPARED
-                                    | super::session_bound::LISTENING;
-                                if let Some(bc) =
-                                    current_node.as_ref().and_then(|n| conns.get_mut(n))
-                                {
-                                    if (bound_effect.sets & NON_GUC_MASK) != 0
-                                        || ((bound_effect.sets & super::session_bound::SETTINGS)
-                                            != 0
-                                            && (!config.pool_mode.multiplex_session_settings
-                                                || !session.guc_snapshot.lock().valid))
-                                    {
-                                        bc.non_guc_dirty = true;
-                                    }
-                                    if (bound_effect.sets & super::session_bound::ADVISORY_LOCK)
-                                        != 0
-                                    {
-                                        bc.session_locks = true;
-                                    } else if wait_ready
-                                        && !ext_failed
-                                        && (bound_effect.clears
-                                            & super::session_bound::ADVISORY_LOCK)
-                                            != 0
-                                        && (bound_effect.sequential
-                                            & super::session_bound::ADVISORY_LOCK)
-                                            == 0
-                                    {
-                                        bc.session_locks = false;
-                                    }
-                                }
+                            if !session_pooling && config.pool_mode.reset_on_owner_change {
+                                Self::note_extended_owner_dirty_cold(
+                                    conns,
+                                    current_node.as_deref(),
+                                    bound_effect,
+                                    wait_ready,
+                                    ext_failed,
+                                    session,
+                                    config,
+                                );
                             }
                             tr.bound.apply(
                                 bound_effect,
@@ -6459,7 +6308,12 @@ impl ProxyServer {
                         }
                         // A COPY that follows is the extended protocol's.
                         ext_copy = true;
-                        let skip_ext_set = std::mem::take(&mut tr.skip_settings);
+                        let skip_ext_set = if tr.skip_settings {
+                            tr.skip_settings = false;
+                            true
+                        } else {
+                            false
+                        };
                         if tr.track_gucs {
                             let (completed, errored) = Self::tally(session);
                             let outcome = ext_set.at_boundary(ExtSetBoundary {
@@ -6756,8 +6610,8 @@ impl ProxyServer {
                             &batch_left_closed,
                         );
                         #[cfg(feature = "pool-modes")]
-                        if config.pool_mode.reset_on_owner_change
-                            && !session_pooling
+                        if !session_pooling
+                            && config.pool_mode.reset_on_owner_change
                             && !batch_left_closed.is_empty()
                             && session.cycle_errored.load(Ordering::Relaxed)
                         {
@@ -7158,6 +7012,214 @@ impl ProxyServer {
         .await;
 
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn stamp_simple_commit_cold(
+        conns: &mut ConnMap,
+        current_node: Option<&str>,
+        tr: &mut TrSession,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+    ) -> Option<(String, ProxyError)> {
+        if !session.tx_state.read().await.has_writes {
+            return None;
+        }
+        let node = current_node?;
+        let bc = conns.get_mut(node).filter(|b| !b.hot_standby)?;
+        let token = super::commit_outcome::next_commit_token();
+        let outcome = super::commit_outcome::stamp_commit_outcome(
+            &mut bc.stream,
+            &config.commit_outcome.table,
+            token,
+            state.limits.backend_write_timeout,
+            state.limits.backend_read_timeout,
+            state.limits.max_backend_frame_bytes,
+        )
+        .await;
+        bc.unnamed_destroyed();
+        match outcome {
+            super::commit_outcome::StampOutcome::Stamped => {
+                tr.inflight_commit_token = Some(token);
+                state
+                    .metrics
+                    .tr
+                    .commit_outcome_stamped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+            super::commit_outcome::StampOutcome::NodeFault(e) => {
+                let node_owned = node.to_string();
+                Self::record_backend_failure_class(
+                    state,
+                    &node_owned,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
+                Self::abandon_conn(conns, &node_owned, session, state).await;
+                Some((node_owned, e))
+            }
+            super::commit_outcome::StampOutcome::SqlError(msg) => {
+                tracing::warn!(
+                    target: "helios::tr",
+                    node,
+                    error = %msg,
+                    "commit-outcome stamp returned SQL error; proceeding without token"
+                );
+                None
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    async fn stamp_extended_commit_cold(
+        conns: &mut ConnMap,
+        route_from: Option<&str>,
+        batch: &[u8],
+        stmt_registry: &HashMap<String, bytes::Bytes>,
+        prior_unnamed: Option<&(bytes::Bytes, bytes::Bytes)>,
+        force_repark_unnamed: &mut bool,
+        tr: &mut TrSession,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        config: &ProxyConfig,
+    ) -> Option<(String, ProxyError)> {
+        if !super::commit_outcome::is_plain_commit_extended_batch(
+            batch,
+            stmt_registry,
+            prior_unnamed,
+        ) {
+            return None;
+        }
+        if !session.tx_state.read().await.has_writes {
+            return None;
+        }
+        let node = route_from?;
+        let bc = conns.get_mut(node).filter(|b| !b.hot_standby)?;
+        if super::commit_outcome::extended_batch_binds_prior_unnamed(batch) {
+            *force_repark_unnamed = true;
+        }
+        let token = super::commit_outcome::next_commit_token();
+        let outcome = super::commit_outcome::stamp_commit_outcome(
+            &mut bc.stream,
+            &config.commit_outcome.table,
+            token,
+            state.limits.backend_write_timeout,
+            state.limits.backend_read_timeout,
+            state.limits.max_backend_frame_bytes,
+        )
+        .await;
+        bc.unnamed_destroyed();
+        match outcome {
+            super::commit_outcome::StampOutcome::Stamped => {
+                tr.inflight_commit_token = Some(token);
+                state
+                    .metrics
+                    .tr
+                    .commit_outcome_stamped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+            super::commit_outcome::StampOutcome::NodeFault(e) => {
+                let node_owned = node.to_string();
+                Self::record_backend_failure_class(
+                    state,
+                    &node_owned,
+                    Self::classify_proxy_error(&e),
+                    &e.to_string(),
+                );
+                Self::abandon_conn(conns, &node_owned, session, state).await;
+                Some((node_owned, e))
+            }
+            super::commit_outcome::StampOutcome::SqlError(msg) => {
+                tracing::warn!(
+                    target: "helios::tr",
+                    node,
+                    error = %msg,
+                    "commit-outcome stamp returned SQL error; proceeding without token"
+                );
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "pool-modes")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn note_simple_owner_dirty_cold(
+        conns: &mut ConnMap,
+        current_node: Option<&str>,
+        effect: super::session_bound::Effect,
+        fcall: Option<FunctionCallClass>,
+        query_sql: Option<&str>,
+        copy_in: bool,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+    ) {
+        const NON_GUC_MASK: u8 = super::session_bound::TEMP_OBJECTS
+            | super::session_bound::HELD_CURSOR
+            | super::session_bound::SQL_PREPARED
+            | super::session_bound::LISTENING;
+        if let Some(bc) = current_node.and_then(|n| conns.get_mut(n)) {
+            if (effect.sets & NON_GUC_MASK) != 0
+                || fcall == Some(FunctionCallClass::Unknown)
+                || ((effect.sets & super::session_bound::SETTINGS) != 0
+                    && (!config.pool_mode.multiplex_session_settings
+                        || query_sql.is_some_and(Self::tr_sets_config)))
+            {
+                bc.non_guc_dirty = true;
+            }
+            if (effect.sets & super::session_bound::ADVISORY_LOCK) != 0
+                || fcall == Some(FunctionCallClass::Unknown)
+            {
+                bc.session_locks = true;
+            } else if !copy_in
+                && !session.last_response_error.load(Ordering::Relaxed)
+                && (effect.clears & super::session_bound::ADVISORY_LOCK) != 0
+                && (effect.sequential & super::session_bound::ADVISORY_LOCK) == 0
+            {
+                bc.session_locks = false;
+            }
+        }
+    }
+
+    #[cfg(feature = "pool-modes")]
+    #[inline(never)]
+    fn note_extended_owner_dirty_cold(
+        conns: &mut ConnMap,
+        current_node: Option<&str>,
+        bound_effect: super::session_bound::Effect,
+        wait_ready: bool,
+        ext_failed: bool,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+    ) {
+        const NON_GUC_MASK: u8 = super::session_bound::TEMP_OBJECTS
+            | super::session_bound::HELD_CURSOR
+            | super::session_bound::SQL_PREPARED
+            | super::session_bound::LISTENING;
+        if let Some(bc) = current_node.and_then(|n| conns.get_mut(n)) {
+            if (bound_effect.sets & NON_GUC_MASK) != 0
+                || ((bound_effect.sets & super::session_bound::SETTINGS) != 0
+                    && (!config.pool_mode.multiplex_session_settings
+                        || !session.guc_snapshot.lock().valid))
+            {
+                bc.non_guc_dirty = true;
+            }
+            if (bound_effect.sets & super::session_bound::ADVISORY_LOCK) != 0 {
+                bc.session_locks = true;
+            } else if wait_ready
+                && !ext_failed
+                && (bound_effect.clears & super::session_bound::ADVISORY_LOCK) != 0
+                && (bound_effect.sequential & super::session_bound::ADVISORY_LOCK) == 0
+            {
+                bc.session_locks = false;
+            }
+        }
     }
 }
 
