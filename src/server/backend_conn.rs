@@ -1115,7 +1115,7 @@ impl ProxyServer {
     ) -> Result<()> {
         #[cfg(feature = "pool-modes")]
         {
-            if config.pool_mode.reset_on_owner_change {
+            if config.pool_mode.reset_on_owner_change && state.backend_pool.is_some() {
                 let already_held = conns.contains_key(target);
                 let owner = Self::pool_owner_key_for(session, false).await;
                 let mut owner_state =
@@ -3470,6 +3470,7 @@ impl ProxyServer {
     /// client. A no-op in Session mode or when the feature is off. Never
     /// releases mid-transaction.
     #[cfg(feature = "pool-modes")]
+    #[inline]
     pub(super) async fn release_to_pool_if_idle(
         conns: &mut ConnMap,
         node: Option<&str>,
@@ -3477,6 +3478,17 @@ impl ProxyServer {
         state: &Arc<ServerState>,
         config: &ProxyConfig,
     ) {
+        if state.backend_pool.is_none()
+            || node.is_none()
+            || session
+                .in_transaction
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || session
+                .copy_in_progress
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
         if config.pool_mode.reset_on_owner_change {
             Box::pin(async move {
                 let mut owner_state = crate::pool::ConnectionOwnerState::new();

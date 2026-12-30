@@ -6757,6 +6757,7 @@ impl ProxyServer {
                         );
                         #[cfg(feature = "pool-modes")]
                         if config.pool_mode.reset_on_owner_change
+                            && !session_pooling
                             && !batch_left_closed.is_empty()
                             && session.cycle_errored.load(Ordering::Relaxed)
                         {
