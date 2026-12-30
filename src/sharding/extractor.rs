@@ -4486,6 +4486,157 @@ key_columns = [{ name = "k" }]
         let _ = tenant_slot;
     }
 
+    #[test]
+    fn text_key_literal_text_bind_and_binary_oid_must_share_one_slot() {
+        let mut cfg = ShardingConfig {
+            enabled: true,
+            default_function: ShardFunction::HdbSlotV1,
+            hash_mode: ShardHashMode::StrictV2,
+            shards: vec![
+                ShardGroupConfig {
+                    id: "shard-0".into(),
+                    primary: "127.0.0.1:5431".into(),
+                    slot_ranges: vec![(0, 8191)],
+                    ..Default::default()
+                },
+                ShardGroupConfig {
+                    id: "shard-1".into(),
+                    primary: "127.0.0.1:5432".into(),
+                    slot_ranges: vec![(8192, 16383)],
+                    ..Default::default()
+                },
+            ],
+            tables: vec![ShardedTableConfig {
+                name: "text_auto".into(),
+                class: TableShardClass::Sharded,
+                key_columns: vec![ShardKeyColumn {
+                    name: "k".into(),
+                    family: KeyFamily::Auto,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let map = super::super::map::ShardMap::from_config(&cfg);
+        let cache = RoutingPlanCache::new();
+
+        // Confirm the unresolved Auto split-slot bug before resolution:
+        let snap_before = map.snapshot();
+        let lit_before = cache.plan(
+            "SELECT * FROM text_auto WHERE k = '42'",
+            &[],
+            &snap_before,
+            None,
+            None,
+        );
+        let bin25_before = cache.plan(
+            "SELECT * FROM text_auto WHERE k = $1",
+            &[BindValue::Binary {
+                oid: Some(25),
+                bytes: b"42".to_vec(),
+            }],
+            &snap_before,
+            None,
+            None,
+        );
+        assert_ne!(
+            slot_of(&lit_before),
+            slot_of(&bin25_before),
+            "unresolved Auto splits literal '42' (Int8) from binary OID 25 (Text)"
+        );
+
+        // Once resolved from backend metadata (text_auto.k -> KeyFamily::Text),
+        // literal, text bind, binary OID 25, and binary OID 1043 all share one slot.
+        let mut resolved = std::collections::HashMap::new();
+        resolved.insert(("text_auto".to_string(), "k".to_string()), KeyFamily::Text);
+        assert_eq!(map.apply_resolved_key_families(&resolved), 1);
+
+        let snap = map.snapshot();
+        let lit = cache.plan(
+            "SELECT * FROM text_auto WHERE k = '42'",
+            &[],
+            &snap,
+            None,
+            None,
+        );
+        let text_bind = cache.plan(
+            "SELECT * FROM text_auto WHERE k = $1",
+            &[BindValue::Text("42".into())],
+            &snap,
+            None,
+            None,
+        );
+        let bin_oid25 = cache.plan(
+            "SELECT * FROM text_auto WHERE k = $1",
+            &[BindValue::Binary {
+                oid: Some(25),
+                bytes: b"42".to_vec(),
+            }],
+            &snap,
+            None,
+            None,
+        );
+        let bin_oid1043 = cache.plan(
+            "SELECT * FROM text_auto WHERE k = $1",
+            &[BindValue::Binary {
+                oid: Some(1043),
+                bytes: b"42".to_vec(),
+            }],
+            &snap,
+            None,
+            None,
+        );
+        assert_eq!(slot_of(&lit), slot_of(&text_bind));
+        assert_eq!(slot_of(&lit), slot_of(&bin_oid25));
+        assert_eq!(slot_of(&lit), slot_of(&bin_oid1043));
+
+        // Verify integer key columns keep their Int8(42) slot when resolved to Integer.
+        cfg.tables = vec![ShardedTableConfig {
+            name: "int_auto".into(),
+            class: TableShardClass::Sharded,
+            key_columns: vec![ShardKeyColumn {
+                name: "k".into(),
+                family: KeyFamily::Auto,
+            }],
+            ..Default::default()
+        }];
+        let int_map = super::super::map::ShardMap::from_config(&cfg);
+        let mut int_resolved = std::collections::HashMap::new();
+        int_resolved.insert(
+            ("int_auto".to_string(), "k".to_string()),
+            KeyFamily::Integer,
+        );
+        assert_eq!(int_map.apply_resolved_key_families(&int_resolved), 1);
+        let int_snap = int_map.snapshot();
+        let int_lit = cache.plan(
+            "SELECT * FROM int_auto WHERE k = 42",
+            &[],
+            &int_snap,
+            None,
+            None,
+        );
+        let int_bin = cache.plan(
+            "SELECT * FROM int_auto WHERE k = $1",
+            &[BindValue::Binary {
+                oid: Some(23),
+                bytes: 42i32.to_be_bytes().to_vec(),
+            }],
+            &int_snap,
+            None,
+            None,
+        );
+        let (_, expected_int_slot) = hdb_slot_v1(&[KeyDatum::Int8(42)]).unwrap();
+        assert_eq!(slot_of(&int_lit), Some(expected_int_slot));
+        assert_eq!(slot_of(&int_bin), Some(expected_int_slot));
+
+        // Applying a map update carrying Auto must preserve the resolved family.
+        int_map.apply_update(None, None, Vec::new(), Some(cfg.tables.clone()));
+        assert_eq!(
+            int_map.snapshot().table("int_auto").unwrap().key_columns[0].family,
+            KeyFamily::Integer
+        );
+    }
+
     fn slot_of(plan: &RoutePlan) -> Option<u16> {
         match plan {
             RoutePlan::SingleShard { slot, .. } => *slot,

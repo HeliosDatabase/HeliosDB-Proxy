@@ -60,8 +60,8 @@ pub use write_coord::{
     TwoPhaseFaultPoint,
 };
 
-use crate::backend::{BackendConfig, TlsMode};
-use crate::config::{ShardingConfig, TwoPhaseCommitMode};
+use crate::backend::{BackendClient, BackendConfig, TlsMode};
+use crate::config::{KeyFamily, ProxyConfig, ShardingConfig, TwoPhaseCommitMode};
 use crate::switchover_buffer::SwitchoverGate;
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -222,6 +222,56 @@ impl ShardRuntime {
     pub fn with_hash_mode(self, mode: ShardHashMode) -> Self {
         self.map.set_hash_mode(mode);
         self
+    }
+
+    /// Resolve `KeyFamily::Auto` on hash-sharded tables from live backend column
+    /// metadata (`hdb_shard_keys` on HeliosDB-Nano, `RowDescription` OID via
+    /// `SELECT <col> FROM <table> LIMIT 0` on PostgreSQL) and apply them to the
+    /// live [`ShardMap`]. Fails closed if any column cannot be resolved or if
+    /// reachable shards disagree.
+    pub async fn resolve_startup_key_families(
+        &self,
+        config: &ProxyConfig,
+        tls_config: Arc<rustls::ClientConfig>,
+    ) -> Result<usize, String> {
+        let user = config
+            .health
+            .user
+            .clone()
+            .unwrap_or_else(|| config.topology.user.clone());
+        let password = config
+            .health
+            .password
+            .clone()
+            .or_else(|| config.topology.password.clone())
+            .or_else(|| std::env::var("PGPASSWORD").ok());
+        let database = config
+            .health
+            .database
+            .clone()
+            .unwrap_or_else(|| config.topology.database.clone());
+        let resolved = resolve_key_families_from_shards(
+            &self.config,
+            Some(&self.map),
+            &user,
+            password.as_deref(),
+            Some(database.as_str()),
+            config.backend_tls_mode(),
+            tls_config,
+            |addr| config.node_tls_sni(addr).map(str::to_string),
+            Duration::from_millis(self.config.max_scatter_wait_ms.max(2000)),
+        )
+        .await?;
+        let updated = self.map.apply_resolved_key_families(&resolved);
+        for ((tbl, col), fam) in &resolved {
+            tracing::info!(
+                table = %tbl,
+                column = %col,
+                family = %map::key_family_label(*fam),
+                "[sharding] resolved key_columns family = \"auto\" from backend schema"
+            );
+        }
+        Ok(updated)
     }
 
     /// Update the active shard key canonicalization mode on the live shard map snapshot.
@@ -801,6 +851,328 @@ impl ShardRuntime {
             self.metrics.handover_timeouts_total.load(Ordering::Relaxed)
         );
     }
+}
+
+fn quote_probe_table_sql(raw: &str) -> Result<String, String> {
+    let parts: Vec<String> = raw
+        .split('.')
+        .map(|seg| seg.trim().trim_matches('"'))
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| format!("\"{}\"", seg.replace('"', "\"\"")))
+        .collect();
+    if parts.is_empty() {
+        return Err(format!("invalid empty shard table name {raw:?}"));
+    }
+    Ok(parts.join("."))
+}
+
+fn quote_probe_ident_sql(raw: &str) -> String {
+    format!("\"{}\"", raw.trim().trim_matches('"').replace('"', "\"\""))
+}
+
+/// Probe configured shard primaries to resolve `KeyFamily::Auto` on hash-sharded
+/// tables (`HdbSlotV1` / `PgHash`).
+///
+/// - On HeliosDB-Nano (`server_version` contains `heliosdb`), queries
+///   `SELECT table_schema, table_name, column_name, key_family FROM hdb_shard_keys`,
+///   falling back to `SELECT "<col>" FROM <table> LIMIT 0` if the table is not
+///   listed in `hdb_shard_keys`.
+/// - On PostgreSQL, runs `SELECT "<col>" FROM <table> LIMIT 0` and maps
+///   `RowDescription.columns[0].type_oid` via [`map::pg_oid_to_key_family`].
+/// - Fails closed with a clear error when any `hash` + `auto` column cannot be
+///   resolved or when two reachable shards disagree on its family.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_key_families_from_shards<F>(
+    cfg: &ShardingConfig,
+    map: Option<&ShardMap>,
+    user: &str,
+    password: Option<&str>,
+    database: Option<&str>,
+    tls_mode: TlsMode,
+    tls_config: Arc<rustls::ClientConfig>,
+    sni_for: F,
+    timeout: Duration,
+) -> Result<HashMap<(String, String), KeyFamily>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut needed: Vec<(String, String, String, Option<String>)> = Vec::new();
+    for tbl in &cfg.tables {
+        if tbl.class != crate::config::TableShardClass::Sharded {
+            continue;
+        }
+        let func = tbl.function.unwrap_or(cfg.default_function);
+        if !matches!(
+            func,
+            crate::config::ShardFunction::HdbSlotV1 | crate::config::ShardFunction::PgHash
+        ) {
+            continue;
+        }
+        let norm_tbl = map::normalize_ident(&tbl.name);
+        let schema_hint = map::extract_schema_name(&tbl.name);
+        for kc in &tbl.key_columns {
+            if kc.family == KeyFamily::Auto {
+                let norm_col = map::normalize_ident(&kc.name);
+                if !needed
+                    .iter()
+                    .any(|(nt, nc, _, _)| nt == &norm_tbl && nc == &norm_col)
+                {
+                    needed.push((
+                        norm_tbl.clone(),
+                        norm_col,
+                        tbl.name.clone(),
+                        schema_hint.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    if needed.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if user.trim().is_empty() {
+        let cols: Vec<String> = needed
+            .iter()
+            .map(|(t, c, _, _)| format!("{t}.{c}"))
+            .collect();
+        return Err(format!(
+            "cannot resolve [sharding] hash key column family = \"auto\" for [{}]: \
+             no backend credentials configured (set [health] user/database or specify \
+             explicit family = \"text\" / \"integer\" / etc. in [[sharding.tables.key_columns]])",
+            cols.join(", ")
+        ));
+    }
+
+    let mut resolved: HashMap<(String, String), (KeyFamily, String, &'static str)> = HashMap::new();
+    let mut errors_by_key: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut reachable_shards = 0usize;
+
+    for shard in &cfg.shards {
+        let Some((host, port_str)) = shard.primary.rsplit_once(':') else {
+            for (t, c, _, _) in &needed {
+                errors_by_key
+                    .entry((t.clone(), c.clone()))
+                    .or_default()
+                    .push(format!(
+                        "{}: invalid primary address {:?}",
+                        shard.id, shard.primary
+                    ));
+            }
+            continue;
+        };
+        let Ok(port) = port_str.parse::<u16>() else {
+            for (t, c, _, _) in &needed {
+                errors_by_key
+                    .entry((t.clone(), c.clone()))
+                    .or_default()
+                    .push(format!("{}: invalid port in {:?}", shard.id, shard.primary));
+            }
+            continue;
+        };
+        let bcfg = BackendConfig {
+            host: host.to_string(),
+            port,
+            user: user.to_string(),
+            password: password.map(str::to_string),
+            database: database
+                .filter(|d| !d.trim().is_empty())
+                .map(str::to_string),
+            application_name: Some("heliosdb-proxy-shard-probe".into()),
+            tls_mode,
+            connect_timeout: timeout,
+            query_timeout: timeout,
+            tls_config: tls_config.clone(),
+        };
+        let sni = sni_for(&bcfg.address());
+        let mut client = match BackendClient::connect_with_sni(&bcfg, sni.as_deref()).await {
+            Ok(c) => c,
+            Err(e) => {
+                for (t, c, _, _) in &needed {
+                    errors_by_key
+                        .entry((t.clone(), c.clone()))
+                        .or_default()
+                        .push(format!(
+                            "{} ({}): connect failed: {e}",
+                            shard.id, shard.primary
+                        ));
+                }
+                continue;
+            }
+        };
+        reachable_shards += 1;
+
+        let server_version = client
+            .server_parameters
+            .get("server_version")
+            .cloned()
+            .unwrap_or_default();
+        let is_nano = crate::protocol::contains_ci(&server_version, "heliosdb");
+        if let (Some(m), false) = (map, server_version.is_empty()) {
+            m.observe_parameter_status(&shard.primary, "server_version", &server_version);
+        }
+
+        // On HeliosDB-Nano, read canonical declared families from `hdb_shard_keys`.
+        let mut nano_rows: HashMap<(Option<String>, String, String), String> = HashMap::new();
+        let mut nano_by_tbl: HashMap<(String, String), String> = HashMap::new();
+        if is_nano {
+            match client
+                .simple_query(
+                    "SELECT table_schema, table_name, column_name, key_family FROM hdb_shard_keys",
+                )
+                .await
+            {
+                Ok(res) => {
+                    for row in res.rows {
+                        let schema = row
+                            .first()
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_ascii_lowercase());
+                        let tbl = row
+                            .get(1)
+                            .and_then(|v| v.as_str())
+                            .map(map::normalize_ident)
+                            .unwrap_or_default();
+                        let col = row
+                            .get(2)
+                            .and_then(|v| v.as_str())
+                            .map(map::normalize_ident)
+                            .unwrap_or_default();
+                        let fam = row
+                            .get(3)
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default();
+                        if !tbl.is_empty() && !col.is_empty() {
+                            nano_rows.insert((schema, tbl.clone(), col.clone()), fam.clone());
+                            nano_by_tbl.entry((tbl, col)).or_insert(fam);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        shard = %shard.id,
+                        error = %e,
+                        "[sharding] hdb_shard_keys query failed on Nano shard; falling back to LIMIT 0 OID probe"
+                    );
+                }
+            }
+        }
+
+        for (norm_tbl, norm_col, raw_tbl, schema_hint) in &needed {
+            let key = (norm_tbl.clone(), norm_col.clone());
+            let mut found: Option<(KeyFamily, &'static str)> = None;
+
+            if is_nano {
+                let nano_fam = schema_hint
+                    .as_ref()
+                    .and_then(|sh| {
+                        nano_rows.get(&(Some(sh.clone()), norm_tbl.clone(), norm_col.clone()))
+                    })
+                    .or_else(|| nano_by_tbl.get(&key));
+                if let Some(raw_fam) = nano_fam {
+                    match map::parse_nano_key_family(raw_fam) {
+                        Some(fam) => found = Some((fam, "hdb_shard_keys")),
+                        None => {
+                            client.close().await;
+                            return Err(format!(
+                                "cannot resolve [sharding] key column {norm_tbl}.{norm_col} on Nano shard {}: \
+                                 unsupported hdb_shard_keys.key_family {raw_fam:?}; set an explicit \
+                                 family in [[sharding.tables.key_columns]]",
+                                shard.id
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if found.is_none() {
+                let tbl_sql = match quote_probe_table_sql(raw_tbl) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        client.close().await;
+                        return Err(e);
+                    }
+                };
+                let col_sql = quote_probe_ident_sql(norm_col);
+                let sql = format!("SELECT {col_sql} FROM {tbl_sql} LIMIT 0");
+                match client.simple_query(&sql).await {
+                    Ok(res) => match res.columns.first() {
+                        Some(col_meta) => match map::pg_oid_to_key_family(col_meta.type_oid) {
+                            Some(fam) => found = Some((fam, "RowDescription OID")),
+                            None => {
+                                client.close().await;
+                                return Err(format!(
+                                    "cannot resolve [sharding] key column {norm_tbl}.{norm_col} on shard {}: \
+                                     unsupported PostgreSQL type OID {}; set an explicit family in \
+                                     [[sharding.tables.key_columns]]",
+                                    shard.id, col_meta.type_oid
+                                ));
+                            }
+                        },
+                        None => {
+                            errors_by_key
+                                .entry(key.clone())
+                                .or_default()
+                                .push(format!("{}: LIMIT 0 returned no column metadata", shard.id));
+                        }
+                    },
+                    Err(e) => {
+                        errors_by_key
+                            .entry(key.clone())
+                            .or_default()
+                            .push(format!("{}: {sql} failed: {e}", shard.id));
+                    }
+                }
+            }
+
+            if let Some((fam, src)) = found {
+                if let Some((prev_fam, prev_shard, prev_src)) = resolved.get(&key) {
+                    if *prev_fam != fam {
+                        client.close().await;
+                        return Err(format!(
+                            "conflicting shard key type for {norm_tbl}.{norm_col} across shards: \
+                             {prev_shard} ({prev_src}) reports {}, but {} ({src}) reports {}; \
+                             fix schema drift or set explicit family in [[sharding.tables.key_columns]]",
+                            map::key_family_label(*prev_fam),
+                            shard.id,
+                            map::key_family_label(fam)
+                        ));
+                    }
+                } else {
+                    resolved.insert(key, (fam, shard.id.clone(), src));
+                }
+            }
+        }
+
+        client.close().await;
+    }
+
+    let mut missing = Vec::new();
+    for (norm_tbl, norm_col, _, _) in &needed {
+        let key = (norm_tbl.clone(), norm_col.clone());
+        if !resolved.contains_key(&key) {
+            let detail = errors_by_key
+                .get(&key)
+                .map(|v| v.join("; "))
+                .unwrap_or_else(|| "no shard returned metadata".to_string());
+            missing.push(format!("{norm_tbl}.{norm_col} ({detail})"));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "cannot resolve [sharding] hash key column(s) with family = \"auto\" \
+             ({reachable_shards}/{} shard(s) reachable): {}; configure [health] user/database \
+             credentials so startup can inspect the schema, ensure the table exists on a shard, \
+             or set an explicit family = \"text\" / \"integer\" / etc. in [[sharding.tables.key_columns]]",
+            cfg.shards.len(),
+            missing.join(" | ")
+        ));
+    }
+
+    Ok(resolved
+        .into_iter()
+        .map(|(k, (fam, _, _))| (k, fam))
+        .collect())
 }
 
 #[cfg(test)]

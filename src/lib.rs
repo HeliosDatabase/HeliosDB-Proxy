@@ -88,7 +88,7 @@
 //! heliosdb-proxy check --strict -c proxy.toml
 //! ```
 //!
-//! # Valid `proxy.toml` Example (`v3.6.1` — Top-Level Keys, No `[proxy]` Table)
+//! # Valid `proxy.toml` Example (`v4.0.0` — Top-Level Keys, No `[proxy]` Table)
 //!
 //! ```toml
 //! listen_address = "127.0.0.1:6432"

@@ -3064,6 +3064,12 @@ impl ProxyServer {
     pub async fn run(&self) -> Result<()> {
         // Before the first client is served.
         self.restore_recovery_journal();
+        if let Some(ref sh) = self.state.sharding {
+            let tls_cfg = self.state.backend_tls_config.load_full();
+            sh.resolve_startup_key_families(&self.config, tls_cfg)
+                .await
+                .map_err(ProxyError::Config)?;
+        }
 
         // Bind with SO_REUSEPORT so a freshly-started binary can bind the SAME
         // listen address concurrently — the kernel load-balances new

@@ -4,7 +4,7 @@ HeliosProxy `4.0.0` introduces four deliberate breaking or behavioral changes
 plus an opt-in commit-outcome token to eliminate ambiguous `08007` outcomes on
 `COMMIT` failures.
 
-## 1. Removed deprecated modules, `ha-tr` feature, and internal-only public API
+## 1. Upgrading from 3.x (Library users): removed deprecated modules, `ha-tr` feature, and internal-only public API
 
 - **Deleted modules:** `heliosdb_proxy::pipeline` and
   `heliosdb_proxy::load_balancer`. Extended-protocol `Flush`/`Sync` pipelining
@@ -105,3 +105,33 @@ CREATE TABLE public.helios_commit_outcomes (
 
 Grant the application role `INSERT` and `SELECT`, and grant the `[health]`
 pruner role `DELETE` (if `prune_interval_secs > 0`).
+
+## 5. Hash-sharded `family = "auto"` column-type resolution at startup
+
+In `4.0.0`, hash-sharded tables (`hdb_slot_v1` / `pg_hash`) with key columns left
+on `family = "auto"` (either explicit or omitted `family`) resolve their real
+column type at startup from `hdb_shard_keys` on HeliosDB-Nano or from the
+`RowDescription` column type OID (`SELECT "<col>" FROM <table> LIMIT 0`) on
+PostgreSQL. This ensures literals, text-format parameters, and binary-format
+parameters always route to a single slot; integer key columns keep their
+existing `Int8` slots.
+
+- **Who is affected:** deployments using `hdb_slot_v1` or `pg_hash` tables whose
+  `TEXT` (or `UUID`) shard-key column is configured with `family = "auto"`,
+  especially tables containing numeric-looking text keys such as `'42'`.
+- **Fail-closed startup:** if any `hash` + `family = "auto"` key column cannot
+  be resolved at startup (missing `[health]`/`[topology]` credentials, missing
+  table/column, unsupported column type OID, or conflicting types across
+  reachable shards), HeliosProxy refuses to start with an actionable error.
+- **How to check:** run `migrate-hash --live`, which resolves real column types
+  and scans integer-looking text keys, whitespace-padded text, literal `"null"`,
+  and UUID strings on `family = "auto"` columns:
+
+  ```bash
+  heliosdb-proxy shard migrate-hash -c proxy.toml --live --emit-sql migrate.sql
+  ```
+
+- **What to do:** configure explicit `family = "text"` / `"integer"` / `"uuid"`
+  in `[[sharding.tables.key_columns]]` (or provide `[health]` / `[topology]`
+  credentials for startup schema inspection), and move any rows flagged by
+  `migrate-hash --live` during a maintenance window or handover hold.

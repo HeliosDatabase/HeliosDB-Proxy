@@ -7,25 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [4.0.0] - Unreleased
+## [4.0.0] - 2026-12-30
 
-Major release completing Row 36 removals and internal API privatization, Row 37 opt-in commit-outcome token eliminating SQLSTATE `08007` on plain `COMMIT` in flight, `SDK-78` `[sharding] hash_mode = "strict_v2"` default promotion with `shard migrate-hash`, and `[pool_mode] reset_on_owner_change = true` default with fail-closed same-owner non-GUC/lock reset guard. Upgrade guide: [docs/upgrading-to-4.0.md](docs/upgrading-to-4.0.md).
+Major release completing Row 36 removals and internal API privatization, Row 37 opt-in commit-outcome token eliminating SQLSTATE `08007` on plain `COMMIT` in flight, `SDK-78` `[sharding] hash_mode = "strict_v2"` default promotion with `shard migrate-hash`, startup column-type resolution for hash-sharded `family = "auto"` keys, and `[pool_mode] reset_on_owner_change = true` default with fail-closed same-owner non-GUC/lock reset guard. Upgrade guide: [docs/upgrading-to-4.0.md](docs/upgrading-to-4.0.md).
 
 ### Added
 
 - **Opt-in commit-outcome token (`[commit_outcome]`, Row 37):** eliminates ambiguous SQLSTATE `08007` when a backend fails while a plain `COMMIT`/`END` is in flight under `tr_mode = "transaction"` (non-sharded). Stamps a 128-bit random token row in the active transaction before `COMMIT` (skipping read-only transactions); on fault, probes the replacement primary to synthesize `COMMIT` (replaying committed GUCs), replay a confirmed rollback (with a fresh token), or return retryable `40001` with `ReadyForQuery('I')`. Fails closed to `08007` on probe error. Verified across `10,000` real-TCP cuts (`5,000` after-commit + `5,000` before-commit, simple + extended) with `0` `08007` and `10,000/10,000` unique exact-once commits.
-- **`heliosdb-proxy shard migrate-hash` (alias `audit-hash`):** audits keys against `legacy_v1` vs. `strict_v2` placement offline or live against PostgreSQL, reports padded text / literal `"null"` / `auto` UUID divergences, and emits safe `--emit-sql` rebalance scripts.
+- **`heliosdb-proxy shard migrate-hash` (alias `audit-hash`):** audits keys against `legacy_v1` vs. `4.0.0` (`strict_v2` + resolved column family) placement offline or live against PostgreSQL/HeliosDB-Nano, reports padded text / literal `"null"` / numeric-text on `auto->text` / `auto` UUID divergences, and emits safe `--emit-sql` rebalance scripts.
 
 ### Changed (BREAKING)
 
 - **Removed deprecated modules & `ha-tr` no-op feature (Row 36):** deleted `src/pipeline.rs` and `src/load_balancer.rs`, removed the `ha-tr` Cargo feature flag (replaced by `"transaction-replay"` in the capabilities manifest), privatized 19 internal-only daemon modules to `pub(crate)`, and marked 7 binary/CLI modules `#[doc(hidden)] pub`.
-- **`[sharding] hash_mode` now defaults to `"strict_v2"` (`SDK-78`):** preserves leading/trailing whitespace on text keys, stops collapsing literal `"null"` to SQL `NULL`, and hashes canonical UUIDs consistently across text and binary parameters on `auto` columns. Existing clusters written under `legacy_v1` must set `hash_mode = "legacy_v1"` or run `heliosdb-proxy shard migrate-hash`.
+- **`[sharding] hash_mode` now defaults to `"strict_v2"` (`SDK-78`):** preserves leading/trailing whitespace on text keys, stops collapsing literal `"null"` to SQL `NULL`, and hashes canonical UUIDs consistently across text and binary parameters on `auto` columns. Existing clusters written under `legacy_v1` must set `hash_mode = "legacy_v1"` or run `heliosdb-proxy shard migrate-hash --live`.
+- **Startup column-type resolution for hash-sharded `family = "auto"` keys:** resolves `family = "auto"` on `hdb_slot_v1` / `pg_hash` tables from `hdb_shard_keys` (HeliosDB-Nano) or `RowDescription` OID (PostgreSQL) before accepting client traffic, refusing startup when unresolvable or when shards disagree. Affects deployments with `TEXT` or `UUID` hash shard keys left on `family = "auto"` (check with `heliosdb-proxy shard migrate-hash -c proxy.toml --live`; see `docs/upgrading-to-4.0.md`).
 - **`[pool_mode] reset_on_owner_change` now defaults to `true`:** includes a fail-closed same-owner reset guard on `non_guc_dirty || session_locks` so `CREATE TEMP TABLE`, `LISTEN`, session advisory locks, `WITH HOLD` cursors, SQL `PREPARE`, and direct `set_config(..., false)` cannot leak across separate connections sharing the same user and GUCs (see PL/pgSQL opaque-function caveat and `reset_on_owner_change = false` PgBouncer-compatible option in `docs/upgrading-to-4.0.md`).
 
 ### Fixed
 
 - **`ShardMapSnapshot::from_config`:** now forwards `cfg.hash_mode` into `compile_with_hash_mode` instead of falling back to the default hash mode.
-- **Same-owner reset check ordering (`src/server/backend_conn.rs`):** compute `owner_state.needs_reset_for(&owner)` before `owner_state.take_prepared_state()` so `non_guc_dirty || session_locks` is always observed on pooled reacquire.
+- **Same-owner reset check ordering (`src/server/backend_conn.rs`) and `Session`/in-tx guards:** compute `owner_state.needs_reset_for(&owner)` before `take_prepared_state()`, flush `pending_owner_reset` on non-relay `open_conn`, keep same-owner prepared collision tracking active inside `BEGIN ... COMMIT`, and short-circuit `release_to_pool_if_idle` when `backend_pool` is absent, in transaction, or in `Session` mode.
+- **Consistent single-slot routing for `TEXT` hash keys configured as `family = "auto"`:** startup resolution ensures literals, text binds, and binary OID `25`/`1043` binds map to the same slot on PostgreSQL and HeliosDB-Nano (integer keys keep their `Int8` slots).
 
 ## [3.6.1] - 2026-12-29
 

@@ -939,9 +939,22 @@ impl ShardMap {
                 let mut m = HashMap::with_capacity(tlist.len());
                 for t in &tlist {
                     let mut p = TablePlacement::from_config(t, self.default_fn, self.default_kw);
-                    if p.columns.is_empty() {
-                        if let Some(prev) = snap.tables.get(&p.name) {
+                    if let Some(prev) = snap.tables.get(&p.name) {
+                        if p.columns.is_empty() {
                             p.columns = prev.columns.clone();
+                        }
+                        if matches!(p.function, ShardFunction::HdbSlotV1 | ShardFunction::PgHash) {
+                            for kc in &mut p.key_columns {
+                                if kc.family == KeyFamily::Auto {
+                                    if let Some(prev_kc) =
+                                        prev.key_columns.iter().find(|pk| pk.name == kc.name)
+                                    {
+                                        if prev_kc.family != KeyFamily::Auto {
+                                            kc.family = prev_kc.family;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     m.insert(p.name.clone(), p);
@@ -960,6 +973,80 @@ impl ShardMap {
         );
         self.publish(next);
         version
+    }
+
+    /// Return `(normalized_table, normalized_column)` pairs for hash-sharded
+    /// tables that still carry `KeyFamily::Auto`.
+    pub fn auto_hash_key_columns(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for policy in self.current.load().tables.values() {
+            if policy.class != TableShardClass::Sharded
+                || !matches!(
+                    policy.function,
+                    ShardFunction::HdbSlotV1 | ShardFunction::PgHash
+                )
+            {
+                continue;
+            }
+            for kc in &policy.key_columns {
+                if kc.family == KeyFamily::Auto {
+                    out.push((policy.name.clone(), normalize_ident(&kc.name)));
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Atomically replace `KeyFamily::Auto` on hash-sharded key columns with
+    /// concrete families discovered from backend metadata at startup.
+    ///
+    /// Returns the number of key columns updated.
+    pub fn apply_resolved_key_families(
+        &self,
+        resolved: &HashMap<(String, String), KeyFamily>,
+    ) -> usize {
+        if resolved.is_empty() {
+            return 0;
+        }
+        let _g = self.serialize_update.lock();
+        let snap = self.current.load();
+        let mut tables = snap.tables.clone();
+        let mut updated = 0usize;
+        for (tbl_name, policy) in &mut tables {
+            if policy.class != TableShardClass::Sharded
+                || !matches!(
+                    policy.function,
+                    ShardFunction::HdbSlotV1 | ShardFunction::PgHash
+                )
+            {
+                continue;
+            }
+            for kc in &mut policy.key_columns {
+                if kc.family == KeyFamily::Auto {
+                    let key = (tbl_name.clone(), normalize_ident(&kc.name));
+                    if let Some(&family) = resolved.get(&key) {
+                        if family != KeyFamily::Auto {
+                            kc.family = family;
+                            updated += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if updated > 0 {
+            let next = ShardMapSnapshot::compile_with_hash_mode(
+                snap.version + 1,
+                snap.cluster_id.clone(),
+                snap.shards.clone(),
+                tables,
+                snap.handover_ranges.clone(),
+                snap.hash_mode,
+            );
+            self.publish(next);
+        }
+        updated
     }
 
     /// Cache ordered column names for `raw_table` (learned from `CREATE TABLE` DDL or `LIMIT 0` probe).
@@ -1503,6 +1590,41 @@ fn parse_kv_pairs(detail: &str) -> BTreeMap<String, String> {
         }
     }
     map
+}
+
+/// Map a PostgreSQL column type OID (from `RowDescription`) to its canonical
+/// [`KeyFamily`]. Returns `None` for unknown or non-canonical types.
+pub fn pg_oid_to_key_family(oid: u32) -> Option<KeyFamily> {
+    match oid {
+        16 => Some(KeyFamily::Boolean),
+        20 | 21 | 23 => Some(KeyFamily::Integer),
+        700 | 701 => Some(KeyFamily::Float),
+        1700 => Some(KeyFamily::Numeric),
+        19 | 25 | 1042 | 1043 => Some(KeyFamily::Text),
+        17 => Some(KeyFamily::Bytes),
+        1082 => Some(KeyFamily::Date),
+        1114 | 1184 => Some(KeyFamily::Timestamp),
+        1083 | 1266 => Some(KeyFamily::Time),
+        2950 => Some(KeyFamily::Uuid),
+        _ => None,
+    }
+}
+
+/// Parse a Nano `hdb_shard_keys.key_family` string into its canonical [`KeyFamily`].
+pub fn parse_nano_key_family(raw: &str) -> Option<KeyFamily> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "boolean" | "bool" => Some(KeyFamily::Boolean),
+        "integer" | "int" | "int2" | "int4" | "int8" => Some(KeyFamily::Integer),
+        "float" | "float4" | "float8" => Some(KeyFamily::Float),
+        "numeric" | "decimal" => Some(KeyFamily::Numeric),
+        "text" | "varchar" | "char" | "bpchar" | "name" => Some(KeyFamily::Text),
+        "bytes" | "bytea" => Some(KeyFamily::Bytes),
+        "date" => Some(KeyFamily::Date),
+        "timestamp" | "timestamptz" => Some(KeyFamily::Timestamp),
+        "time" | "timetz" => Some(KeyFamily::Time),
+        "uuid" => Some(KeyFamily::Uuid),
+        _ => None,
+    }
 }
 
 /// Map a [`KeyFamily`] default string helper cleanly.

@@ -3375,6 +3375,23 @@ pub fn audit_key_migration(
     key: &str,
     snap: &ShardMapSnapshot,
 ) -> Result<HashMigrationEntry, String> {
+    audit_key_migration_with_resolved_family(table, key, snap, None)
+}
+
+/// Compute `legacy_v1` vs `4.0.0` (`strict_v2` + resolved column family) slot
+/// and shard placement for a single configured table key.
+///
+/// When a hash table key column is configured as `family = "auto"` and
+/// `resolved_family` supplies the actual backend column type (for example
+/// [`KeyFamily::Text`]), `legacy_slot` uses `(LegacyV1, Auto)` — matching how
+/// `3.6.x` routed numeric text literals and text parameters as `Int8` — while
+/// `strict_slot` uses `(StrictV2, resolved_family)`.
+pub fn audit_key_migration_with_resolved_family(
+    table: &str,
+    key: &str,
+    snap: &ShardMapSnapshot,
+    resolved_family: Option<KeyFamily>,
+) -> Result<HashMigrationEntry, String> {
     let policy = snap
         .table(table)
         .ok_or_else(|| format!("table {table:?} is not configured in [sharding]"))?;
@@ -3391,8 +3408,14 @@ pub fn audit_key_migration(
         ));
     }
     let col = &policy.key_columns[0];
-    let slot_for = |mode: ShardHashMode| -> Result<u16, String> {
-        let datum = parse_datum_for_family_with_mode(col.family, key, mode)
+    let (legacy_family, strict_family) = match (col.family, resolved_family) {
+        (KeyFamily::Auto, Some(KeyFamily::Text)) => (KeyFamily::Auto, KeyFamily::Text),
+        (KeyFamily::Auto, Some(KeyFamily::Uuid)) => (KeyFamily::Auto, KeyFamily::Uuid),
+        (KeyFamily::Auto, Some(other)) => (other, other),
+        (fam, _) => (fam, fam),
+    };
+    let slot_for = |family: KeyFamily, mode: ShardHashMode| -> Result<u16, String> {
+        let datum = parse_datum_for_family_with_mode(family, key, mode)
             .map_err(|e| format!("{table}.{}: {e}", col.name))?;
         match policy.function {
             ShardFunction::HdbSlotV1 => hdb_slot_v1(&[datum]).map(|(_, s)| s).map_err(|e| e.to_string()),
@@ -3402,8 +3425,8 @@ pub fn audit_key_migration(
             )),
         }
     };
-    let legacy_slot = slot_for(ShardHashMode::LegacyV1)?;
-    let strict_slot = slot_for(ShardHashMode::StrictV2)?;
+    let legacy_slot = slot_for(legacy_family, ShardHashMode::LegacyV1)?;
+    let strict_slot = slot_for(strict_family, ShardHashMode::StrictV2)?;
     let shard_id = |slot: u16| {
         snap.shard_for_slot(slot)
             .and_then(|idx| snap.shards.get(idx))
@@ -3562,6 +3585,8 @@ async fn execute_migrate_hash(top: &ShardArgs, args: &MigrateHashArgs) -> (i32, 
         }
     }
 
+    let mut resolved_families: HashMap<(String, String), KeyFamily> = HashMap::new();
+    let mut offline_auto_int_warning = false;
     if args.live {
         let tls_mode = match parse_audit_tls_mode(&args.tls_mode) {
             Ok(m) => m,
@@ -3585,6 +3610,23 @@ async fn execute_migrate_hash(top: &ShardArgs, args: &MigrateHashArgs) -> (i32, 
             .or_else(|| cfg.health.database.clone())
             .unwrap_or_else(|| cfg.topology.database.clone());
         let tls_config = default_client_config();
+
+        resolved_families = match crate::sharding::resolve_key_families_from_shards(
+            &cfg.sharding,
+            None,
+            &user,
+            password.as_deref(),
+            Some(database.as_str()),
+            tls_mode,
+            tls_config.clone(),
+            |addr| cfg.node_tls_sni(addr).map(str::to_string),
+            timeout,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return render_err(top.json, e),
+        };
 
         for shard in &snap.shards {
             let Some((host, port_str)) = shard.primary.rsplit_once(':') else {
@@ -3631,15 +3673,33 @@ async fn execute_migrate_hash(top: &ShardArgs, args: &MigrateHashArgs) -> (i32, 
             };
             for policy in &target_tables {
                 let col = &policy.key_columns[0];
+                let resolved_fam = resolved_families
+                    .get(&(policy.name.clone(), normalize_ident(&col.name)))
+                    .copied();
+                let effective_fam = match (col.family, resolved_fam) {
+                    (KeyFamily::Auto, Some(f)) => f,
+                    (fam, _) => fam,
+                };
                 let col_q = quote_sql_ident(&col.name);
                 let tbl_q = qualify_table_sql(&policy.name);
-                let predicate = match col.family {
-                    KeyFamily::Text => format!(
-                        "{col_q} <> btrim({col_q}) OR lower(btrim({col_q})) = 'null'"
-                    ),
-                    KeyFamily::Auto => format!(
+                let predicate = match (col.family, effective_fam) {
+                    (KeyFamily::Auto, KeyFamily::Text) => format!(
                         "{col_q}::text <> btrim({col_q}::text) \
                          OR lower(btrim({col_q}::text)) = 'null' \
+                         OR {col_q}::text ~ '^[+-]?[0-9]+$' \
+                         OR {col_q}::text ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'"
+                    ),
+                    (KeyFamily::Text, _) => format!(
+                        "{col_q} <> btrim({col_q}) OR lower(btrim({col_q})) = 'null'"
+                    ),
+                    (KeyFamily::Auto, KeyFamily::Integer) => continue,
+                    (KeyFamily::Auto, KeyFamily::Uuid) => format!(
+                        "{col_q}::text ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'"
+                    ),
+                    (KeyFamily::Auto, _) => format!(
+                        "{col_q}::text <> btrim({col_q}::text) \
+                         OR lower(btrim({col_q}::text)) = 'null' \
+                         OR {col_q}::text ~ '^[+-]?[0-9]+$' \
                          OR {col_q}::text ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'"
                     ),
                     _ => continue,
@@ -3664,7 +3724,12 @@ async fn execute_migrate_hash(top: &ShardArgs, args: &MigrateHashArgs) -> (i32, 
                     let Some(key_val) = row.first().and_then(|v| v.as_str()) else {
                         continue;
                     };
-                    match audit_key_migration(&policy.name, key_val, &snap) {
+                    match audit_key_migration_with_resolved_family(
+                        &policy.name,
+                        key_val,
+                        &snap,
+                        resolved_fam,
+                    ) {
                         Ok(entry) => {
                             if entry.slot_changed || entry.moved {
                                 entries.push(entry);
@@ -3679,7 +3744,16 @@ async fn execute_migrate_hash(top: &ShardArgs, args: &MigrateHashArgs) -> (i32, 
             }
             client.close().await;
         }
+    } else {
+        for policy in &target_tables {
+            if policy.key_columns[0].family == KeyFamily::Auto
+                && offline_keys.iter().any(|k| k.parse::<i64>().is_ok())
+            {
+                offline_auto_int_warning = true;
+            }
+        }
     }
+    let _ = &resolved_families;
 
     let keys_checked = entries.len();
     let slots_changed = entries.iter().filter(|e| e.slot_changed).count();
@@ -3744,6 +3818,12 @@ async fn execute_migrate_hash(top: &ShardArgs, args: &MigrateHashArgs) -> (i32, 
                 e.moved
             ));
         }
+    }
+    if offline_auto_int_warning {
+        out.push_str(
+            "\nNOTE: integer-looking key(s) on family = \"auto\" require --live \
+             (or explicit family = \"text\") to determine whether the backend column is TEXT or INTEGER.",
+        );
     }
     if let Some(ref p) = report.emitted_sql_path {
         out.push_str(&format!("\nSQL written to {p}"));
@@ -5072,6 +5152,37 @@ key_columns = [{ name = "id", family = "auto" }]
         let uuid_key = "123e4567-e89b-12d3-a456-426614174000";
         let auto_uuid = audit_key_migration("autos", uuid_key, &snap).unwrap();
         assert!(auto_uuid.slot_changed);
+
+        // Resolved TEXT column left on family = "auto": numeric text key "42"
+        // changes slot from Int8(42) (legacy_v1/auto) to Text("42") (4.0.0/text).
+        let auto_text_num =
+            audit_key_migration_with_resolved_family("autos", "42", &snap, Some(KeyFamily::Text))
+                .unwrap();
+        assert!(
+            auto_text_num.slot_changed,
+            "numeric string on auto->text must be flagged"
+        );
+        // Resolved INTEGER column left on family = "auto": integer key "42" stays clean.
+        let auto_int_num = audit_key_migration_with_resolved_family(
+            "autos",
+            "42",
+            &snap,
+            Some(KeyFamily::Integer),
+        )
+        .unwrap();
+        assert!(
+            !auto_int_num.slot_changed && !auto_int_num.moved,
+            "integer column on auto->integer keeps Int8(42) slot"
+        );
+        // Resolved UUID column left on family = "auto": canonical UUID changes slot from Text to Uuid.
+        let auto_uuid_resolved = audit_key_migration_with_resolved_family(
+            "autos",
+            uuid_key,
+            &snap,
+            Some(KeyFamily::Uuid),
+        )
+        .unwrap();
+        assert!(auto_uuid_resolved.slot_changed);
 
         // CLI JSON + `--emit-sql` check for clean-only key -> exit 0.
         let (code_clean, out_clean) = execute(&top_args(
