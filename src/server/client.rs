@@ -4372,14 +4372,14 @@ impl ProxyServer {
                                     && query_sql
                                         .is_some_and(super::commit_outcome::is_plain_commit_sql)
                                 {
-                                    Self::stamp_simple_commit_cold(
+                                    Box::pin(Self::stamp_simple_commit_cold(
                                         conns,
                                         current_node.as_deref(),
                                         tr,
                                         session,
                                         state,
                                         config,
-                                    )
+                                    ))
                                     .await
                                 } else {
                                     None
@@ -5853,7 +5853,7 @@ impl ProxyServer {
                                         && !tr.ext_dispatched
                                         && tr.ext_copy_end.is_none()
                                     {
-                                        Self::stamp_extended_commit_cold(
+                                        Box::pin(Self::stamp_extended_commit_cold(
                                             conns,
                                             route_from,
                                             &batch,
@@ -5867,7 +5867,7 @@ impl ProxyServer {
                                             session,
                                             state,
                                             config,
-                                        )
+                                        ))
                                         .await
                                     } else {
                                         None

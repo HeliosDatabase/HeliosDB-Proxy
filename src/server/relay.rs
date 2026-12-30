@@ -1286,8 +1286,10 @@ impl ProxyServer {
             && continues_cycle.is_none()
             && session.last_rfq_status.load(Ordering::Relaxed) == b'I'
         {
-            Self::ensure_commit_outcome_ready_cold(conns, &target, session, state, config, fault)
-                .await?;
+            Box::pin(Self::ensure_commit_outcome_ready_cold(
+                conns, &target, session, state, config, fault,
+            ))
+            .await?;
         }
         // An offloaded read runs with the session's settings mirrored onto
         // the standby connection; if that cannot be done, the home serves it.
@@ -3049,8 +3051,10 @@ impl ProxyServer {
                 || reparked.is_some()
                 || !super::sql_prepared::uses_prior_unnamed(batch))
         {
-            Self::ensure_commit_outcome_ready_cold(conns, &target, session, state, config, fault)
-                .await?;
+            Box::pin(Self::ensure_commit_outcome_ready_cold(
+                conns, &target, session, state, config, fault,
+            ))
+            .await?;
         }
         // An offloaded batch runs with the session's settings mirrored onto
         // the standby connection; if that cannot be done, the home serves it.
