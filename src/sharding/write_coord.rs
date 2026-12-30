@@ -654,12 +654,57 @@ enum EndedPrepared {
     Gone,
 }
 
+/// Serializes durable appends to `hdb_2pc_coordinator.log` behind an `Arc` so
+/// async callers can offload `flock` + `f.sync_all()` onto Tokio's blocking
+/// thread pool without stalling sibling sessions pinned to a `thread_per_core`
+/// worker thread.
+struct CoordLogWriter {
+    path: PathBuf,
+    /// `true` once the log is known to end with a line break: after a crash
+    /// its last line may be torn.
+    whole_lines: parking_lot::Mutex<bool>,
+    #[cfg(test)]
+    test_delay: parking_lot::Mutex<Option<std::time::Duration>>,
+}
+
+impl CoordLogWriter {
+    fn append_fsync(&self, rec: &TwoPhaseJournalRecord) -> std::io::Result<()> {
+        let payload = serde_json::to_string(rec)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let crc = ieee_crc32(payload.as_bytes());
+        let mut line = format!("{crc:08x}|{payload}\n");
+        let mut whole_lines = self.whole_lines.lock();
+        #[cfg(test)]
+        if let Some(d) = *self.test_delay.lock() {
+            std::thread::sleep(d);
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        #[cfg(unix)]
+        if let Err(e) = rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive) {
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %e,
+                "cannot acquire exclusive flock on 2PC coordinator log before append"
+            );
+        }
+        if !std::mem::take(&mut *whole_lines) && !ends_with_line_break(&mut f)? {
+            line.insert(0, '\n');
+        }
+        f.write_all(line.as_bytes())?;
+        f.sync_all()?;
+        *whole_lines = true;
+        Ok(())
+    }
+}
+
 /// Append-only CRC32-checksummed, `fsync`-enforced 2PC coordinator log.
 pub struct TwoPhaseCoordinator {
     log_path: Option<PathBuf>,
-    /// Serializes appends. `true` once the log is known to end with a line
-    /// break: after a crash its last line may be torn.
-    write_lock: parking_lot::Mutex<bool>,
+    log_writer: Option<Arc<CoordLogWriter>>,
     tx_seq: AtomicU64,
     /// Transactions without an end: those being committed now, and those that
     /// recovery has to finish.
@@ -679,9 +724,17 @@ impl TwoPhaseCoordinator {
         } else {
             None
         };
+        let log_writer = log_path.as_ref().map(|p| {
+            Arc::new(CoordLogWriter {
+                path: p.clone(),
+                whole_lines: parking_lot::Mutex::new(false),
+                #[cfg(test)]
+                test_delay: parking_lot::Mutex::new(None),
+            })
+        });
         Ok(Self {
             log_path,
-            write_lock: parking_lot::Mutex::new(false),
+            log_writer,
             tx_seq: AtomicU64::new(1),
             open: parking_lot::Mutex::new(BTreeMap::new()),
             log_owner: parking_lot::Mutex::new(None),
@@ -719,9 +772,12 @@ impl TwoPhaseCoordinator {
     }
 
     /// Start a cross-shard transaction over `participants` (shard id, and how
-    /// to reach it): name each part and log it as `Preparing`. Fails when the
-    /// log cannot be written, since recovery would not know the transaction.
-    pub(crate) fn begin(
+    /// to reach it): name each part and log it as `Preparing` on Tokio's
+    /// blocking pool so sibling sessions pinned to a `thread_per_core` worker
+    /// thread are never stalled during 2PC journal durability flushes. Fails
+    /// when the log cannot be written, since recovery would not know the
+    /// transaction.
+    pub(crate) async fn begin_async(
         &self,
         participants: Vec<(String, BackendConfig)>,
     ) -> std::io::Result<CommittingTransaction<'_>> {
@@ -741,8 +797,6 @@ impl TwoPhaseCoordinator {
             logins: Arc::new(logins),
             ended: false,
         };
-        // Known here before it is in the log: whoever reads the log meanwhile
-        // finds it running.
         self.open.lock().insert(
             tx_id.clone(),
             OpenTransaction {
@@ -752,7 +806,7 @@ impl TwoPhaseCoordinator {
                 preparing: None,
             },
         );
-        if let Err(e) = self.append_fsync(&tx.record) {
+        if let Err(e) = self.append_fsync_async(tx.record.clone()).await {
             tx.ended = true;
             self.open.lock().remove(&tx_id);
             return Err(e);
@@ -761,34 +815,24 @@ impl TwoPhaseCoordinator {
     }
 
     pub fn append_fsync(&self, rec: &TwoPhaseJournalRecord) -> std::io::Result<()> {
-        let Some(path) = &self.log_path else {
+        let Some(writer) = &self.log_writer else {
             return Ok(());
         };
-        let payload = serde_json::to_string(rec)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let crc = ieee_crc32(payload.as_bytes());
-        let mut line = format!("{crc:08x}|{payload}\n");
-        let mut whole_lines = self.write_lock.lock();
-        let mut f = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(path)?;
-        #[cfg(unix)]
-        if let Err(e) = rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive) {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "cannot acquire exclusive flock on 2PC coordinator log before append"
-            );
-        }
-        if !std::mem::take(&mut *whole_lines) && !ends_with_line_break(&mut f)? {
-            line.insert(0, '\n');
-        }
-        f.write_all(line.as_bytes())?;
-        f.sync_all()?;
-        *whole_lines = true;
-        Ok(())
+        writer.append_fsync(rec)
+    }
+
+    /// Offload [`Self::append_fsync`] to `tokio::task::spawn_blocking` so
+    /// synchronous disk flushes never stall the calling async worker thread.
+    pub(crate) async fn append_fsync_async(
+        &self,
+        rec: TwoPhaseJournalRecord,
+    ) -> std::io::Result<()> {
+        let Some(writer) = self.log_writer.clone() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || writer.append_fsync(&rec))
+            .await
+            .map_err(std::io::Error::other)?
     }
 
     /// Replay the durable coordinator log on startup to compute the latest state per `tx_id`.
@@ -837,7 +881,7 @@ impl TwoPhaseCoordinator {
         let Some(path) = &self.log_path else {
             return Ok(());
         };
-        let _whole_lines = self.write_lock.lock();
+        let _whole_lines = self.log_writer.as_ref().map(|w| w.whole_lines.lock());
         let _owner_shared = if !owns_lock_file {
             let lock_path = path.with_extension("lock");
             match File::open(&lock_path) {
@@ -1070,12 +1114,13 @@ impl TwoPhaseCoordinator {
         }
 
         let mut tx = self
-            .begin(
+            .begin_async(
                 participants
                     .iter()
                     .map(|(sid, cfg, _)| (sid.clone(), cfg.clone()))
                     .collect(),
             )
+            .await
             .map_err(log_write_error)?;
 
         let mut merged = ShardWriteOutcome::default();
@@ -1108,7 +1153,7 @@ impl TwoPhaseCoordinator {
             ));
         }
 
-        if let Err(e) = tx.decide_commit() {
+        if let Err(e) = tx.decide_commit_async().await {
             let (code, message) = log_write_error(e);
             let why = NotPrepared::refused(code.as_deref(), message);
             return Err(tx
@@ -1287,7 +1332,7 @@ impl TwoPhaseCoordinator {
                 }
             }
             if !open {
-                self.record_end(record);
+                self.record_end_async(record).await;
             }
         }
         ended
@@ -1351,7 +1396,7 @@ impl TwoPhaseCoordinator {
                 .iter()
                 .find(|(sid, _)| !settled.contains(sid.as_str()))
             {
-                None => self.record_end(record.clone()),
+                None => self.record_end_async(record.clone()).await,
                 Some((sid, gid)) if !shard_cfgs.iter().any(|(s, _)| s == sid) => {
                     problems.push(format!(
                         "transaction '{gid}' of the log is on shard {sid}, which is not \
@@ -1420,16 +1465,14 @@ impl TwoPhaseCoordinator {
         problem.map_or(Ok(()), Err)
     }
 
-    /// Log that `record`'s transaction is over and forget it.
-    fn record_end(&self, mut record: TwoPhaseJournalRecord) {
+    /// Log that `record`'s transaction is over and forget it (blocking pool).
+    async fn record_end_async(&self, mut record: TwoPhaseJournalRecord) {
         record.state = if record.state == TwoPhaseRecordState::Committing {
             TwoPhaseRecordState::Completed
         } else {
             TwoPhaseRecordState::RolledBack
         };
-        // Without this record the next process looks for the transaction once
-        // more and finds nothing prepared.
-        if let Err(e) = self.append_fsync(&record) {
+        if let Err(e) = self.append_fsync_async(record.clone()).await {
             tracing::warn!(tx = %record.tx_id, error = %e, "cannot log the end of a cross-shard transaction");
         }
         self.open.lock().remove(&record.tx_id);
@@ -1609,14 +1652,12 @@ impl CommittingTransaction<'_> {
         &self.record.participants[i].1
     }
 
-    /// Log the decision to commit: from here on every part must commit. On an
-    /// error every part must roll back.
-    pub(crate) fn decide_commit(&mut self) -> std::io::Result<()> {
+    /// Async variant of [`Self::decide_commit`] using `spawn_blocking`.
+    pub(crate) async fn decide_commit_async(&mut self) -> std::io::Result<()> {
         let mut decided = self.record.clone();
         decided.state = TwoPhaseRecordState::Committing;
-        if let Err(e) = self.coord.append_fsync(&decided) {
-            // The record may have reached the file all the same.
-            let _ = self.coord.append_fsync(&self.record);
+        if let Err(e) = self.coord.append_fsync_async(decided.clone()).await {
+            let _ = self.coord.append_fsync_async(self.record.clone()).await;
             return Err(e);
         }
         if let Some(open) = self.coord.open.lock().get_mut(&decided.tx_id) {
@@ -1626,10 +1667,10 @@ impl CommittingTransaction<'_> {
         Ok(())
     }
 
-    /// Every part has ended as decided: the transaction is over.
-    pub(crate) fn end(mut self) {
+    /// Every part has ended as decided: the transaction is over (blocking pool).
+    pub(crate) async fn end_async(mut self) {
         self.ended = true;
-        self.coord.record_end(self.record.clone());
+        self.coord.record_end_async(self.record.clone()).await;
     }
 
     /// End the parts `now` as decided, each on a connection of its own. The
@@ -1717,7 +1758,7 @@ impl CommittingTransaction<'_> {
             ));
         }
         if left.is_empty() {
-            self.end();
+            self.end_async().await;
             return match problems.is_empty() {
                 true => Ok(()),
                 false => Err(problems.join("; ")),
@@ -2014,7 +2055,10 @@ pub(crate) async fn copy_to_shards(
         })?;
         participants.push((sid.clone(), cfg.clone()));
     }
-    let mut tx = coord.begin(participants.clone()).map_err(log_write_error)?;
+    let mut tx = coord
+        .begin_async(participants.clone())
+        .await
+        .map_err(log_write_error)?;
     let mut total = 0u64;
     let mut prepared_conns: Vec<Option<BackendClient>> = Vec::with_capacity(participants.len());
     for (i, ((sid, cfg), rows)) in participants.iter().zip(by_shard.values()).enumerate() {
@@ -2026,7 +2070,7 @@ pub(crate) async fn copy_to_shards(
             Err(e) => return Err(tx.undo_with_conns(i, e, prepared_conns).await),
         }
     }
-    if let Err(e) = tx.decide_commit() {
+    if let Err(e) = tx.decide_commit_async().await {
         let (code, message) = log_write_error(e);
         let why = NotPrepared::refused(code.as_deref(), message);
         return Err(tx
@@ -2200,7 +2244,10 @@ pub(crate) async fn copy_binary_to_shards(
         })?;
         participants.push((sid.clone(), cfg.clone()));
     }
-    let mut tx = coord.begin(participants.clone()).map_err(log_write_error)?;
+    let mut tx = coord
+        .begin_async(participants.clone())
+        .await
+        .map_err(log_write_error)?;
     let mut total = 0u64;
     let mut prepared_conns: Vec<Option<BackendClient>> = Vec::with_capacity(participants.len());
     for (i, ((sid, cfg), stream)) in participants.iter().zip(by_shard.values()).enumerate() {
@@ -2222,7 +2269,7 @@ pub(crate) async fn copy_binary_to_shards(
             Err(e) => return Err(tx.undo_with_conns(i, e, prepared_conns).await),
         }
     }
-    if let Err(e) = tx.decide_commit() {
+    if let Err(e) = tx.decide_commit_async().await {
         let (code, message) = log_write_error(e);
         let why = NotPrepared::refused(code.as_deref(), message);
         return Err(tx
@@ -2372,7 +2419,7 @@ pub(crate) async fn commit_streamed_copy_shards(
         .iter()
         .map(|(sid, cfg, _)| (sid.clone(), cfg.clone()))
         .collect();
-    let mut tx = coord.begin(meta).map_err(log_write_error)?;
+    let mut tx = coord.begin_async(meta).await.map_err(log_write_error)?;
     let mut prepared_conns: Vec<Option<BackendClient>> = Vec::with_capacity(participants.len());
     let total = participants.len();
 
@@ -2391,7 +2438,7 @@ pub(crate) async fn commit_streamed_copy_shards(
         }
     }
 
-    if let Err(e) = tx.decide_commit() {
+    if let Err(e) = tx.decide_commit_async().await {
         let (code, message) = log_write_error(e);
         let why = NotPrepared::refused(code.as_deref(), message);
         return Err(tx.undo_with_conns(total, why, prepared_conns).await);
@@ -3634,5 +3681,45 @@ mod tests {
         h1.abort();
         rh0.abort();
         rh1.abort();
+    }
+
+    #[test]
+    fn async_append_fsync_does_not_block_sibling_task_on_single_thread_runtime() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = crate::test_tmp::tempdir();
+            let coord = Arc::new(TwoPhaseCoordinator::new(Some(dir.path())).unwrap());
+            *coord.log_writer.as_ref().unwrap().test_delay.lock() =
+                Some(std::time::Duration::from_millis(120));
+
+            let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let ticks_bg = Arc::clone(&ticks);
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done_bg = Arc::clone(&done);
+            let sibling = tokio::spawn(async move {
+                while !done_bg.load(Ordering::Acquire) {
+                    ticks_bg.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            });
+
+            let rec = TwoPhaseJournalRecord {
+                tx_id: "hdb2pc_nonblock".into(),
+                state: TwoPhaseRecordState::Preparing,
+                participants: vec![("s0".into(), "gid_0".into())],
+            };
+            coord.append_fsync_async(rec).await.unwrap();
+            done.store(true, Ordering::Release);
+            sibling.await.unwrap();
+
+            assert!(
+                ticks.load(Ordering::Relaxed) >= 4,
+                "sibling task stalled during 2PC append_fsync_async: ticks={}",
+                ticks.load(Ordering::Relaxed)
+            );
+        });
     }
 }

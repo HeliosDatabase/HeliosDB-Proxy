@@ -1,0 +1,1045 @@
+//! Part A3 exhaustive live isolation test for `[pool_mode] reset_on_owner_change`.
+//!
+//! Connects two warmed-up clients (`a` and `b`) using the **same database user**
+//! through a `PoolingMode::Transaction` proxy with `workers = 1` and
+//! `max_pool_size = 1`, verifying that `a` and `b` execute on the **exact same
+//! backend socket** (`pg_backend_pid()` matches) and checking zero leakage across
+//! all 9 state classes under BOTH simple and extended/prepared protocols, plus
+//! abrupt mid-transaction TCP disconnect:
+//!   1. Session settings (`SET`, `set_config(..., false)`, untracked `SET`,
+//!      `DO $$ ... set_config ... $$`, PL/pgSQL function calling `set_config`,
+//!      opaque parameterized PL/pgSQL `fn_opaque_x($1)`).
+//!   2. Temporary tables (`CREATE TEMP TABLE`).
+//!   3. Prepared statements (SQL `PREPARE` and extended `Parse`/`Execute`).
+//!   4. Session advisory locks (`pg_advisory_lock`).
+//!   5. `LISTEN` channels.
+//!   6. `WITH HOLD` cursors.
+//!   7. `SET ROLE` / `SET SESSION AUTHORIZATION`.
+//!   8. Tenant GUCs (`SET helios.tenant`, `SET app.tenant_id`).
+//!   9. Row-level security (RLS) driven by session GUC / role (non-superuser `r_app`).
+//!
+//! Tests both `reset_on_owner_change = true` and `reset_on_owner_change = false`
+//! against live PostgreSQL 18.4 and HeliosDB-Nano 5.5.0.
+//!
+//! Run live against PostgreSQL 18.4:
+//!   HELIOS_ROW14_PG_ADDR=127.0.0.1:31520 cargo test --locked --release \
+//!     --test row14_live_isolation live_pg_ -- --ignored --nocapture
+//!
+//! Run live against HeliosDB-Nano 5.5.0:
+//!   HELIOS_ROW14_NANO_ADDR=127.0.0.1:31521 cargo test --locked --release \
+//!     --test row14_live_isolation live_nano_ -- --ignored --nocapture
+
+#![forbid(unsafe_code)]
+#![cfg(feature = "pool-modes")]
+
+#[path = "common_tmp.rs"]
+mod common_tmp;
+
+use std::time::Duration;
+
+use bytes::BytesMut;
+use heliosdb_proxy::config::{NodeConfig, NodeRole, PoolingMode, ProxyConfig};
+use heliosdb_proxy::server::ProxyServer;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.push(tag);
+    out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn cstr(s: &str) -> Vec<u8> {
+    let mut v = s.as_bytes().to_vec();
+    v.push(0);
+    v
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 0");
+    l.local_addr().unwrap().port()
+}
+
+struct WireClient {
+    sock: TcpStream,
+    buf: BytesMut,
+}
+
+#[derive(Debug)]
+struct QueryResp {
+    rows: Vec<Vec<Option<String>>>,
+    error: Option<(String, String)>, // (sqlstate, message)
+}
+
+impl QueryResp {
+    fn first_cell(&self) -> Option<&str> {
+        self.rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|c| c.as_deref())
+    }
+
+    fn last_cell(&self) -> Option<&str> {
+        self.rows
+            .last()
+            .and_then(|r| r.first())
+            .and_then(|c| c.as_deref())
+    }
+}
+
+impl WireClient {
+    async fn connect(addr: &str, user: &str, db: &str) -> Self {
+        let mut sock = TcpStream::connect(addr).await.expect("connect");
+        let mut body = Vec::new();
+        body.extend_from_slice(&196_608u32.to_be_bytes());
+        body.extend_from_slice(&cstr("user"));
+        body.extend_from_slice(&cstr(user));
+        body.extend_from_slice(&cstr("database"));
+        body.extend_from_slice(&cstr(db));
+        body.push(0);
+        let mut msg = Vec::with_capacity(4 + body.len());
+        msg.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+        msg.extend_from_slice(&body);
+        sock.write_all(&msg).await.expect("write startup");
+        let mut c = Self {
+            sock,
+            buf: BytesMut::with_capacity(8192),
+        };
+        let r = c.read_until_rfq().await;
+        assert!(r.error.is_none(), "startup error: {:?}", r.error);
+        c
+    }
+
+    async fn read_frame(&mut self) -> (u8, Vec<u8>) {
+        loop {
+            if self.buf.len() >= 5 {
+                let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]])
+                    as usize;
+                if self.buf.len() > len {
+                    let tag = self.buf[0];
+                    let body = self.buf[5..1 + len].to_vec();
+                    let _ = self.buf.split_to(1 + len);
+                    return (tag, body);
+                }
+            }
+            let mut tmp = [0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(5), self.sock.read(&mut tmp))
+                .await
+                .expect("read timeout")
+                .expect("read err");
+            assert!(n > 0, "unexpected EOF from proxy/backend");
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    async fn read_until_rfq(&mut self) -> QueryResp {
+        let mut rows = Vec::new();
+        let mut error = None;
+        loop {
+            let (tag, body) = self.read_frame().await;
+            match tag {
+                b'D' if body.len() >= 2 => {
+                    let ncols = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let mut pos = 2;
+                    let mut row = Vec::with_capacity(ncols);
+                    for _ in 0..ncols {
+                        let flen = i32::from_be_bytes([
+                            body[pos],
+                            body[pos + 1],
+                            body[pos + 2],
+                            body[pos + 3],
+                        ]);
+                        pos += 4;
+                        if flen < 0 {
+                            row.push(None);
+                        } else {
+                            let u = flen as usize;
+                            row.push(Some(String::from_utf8_lossy(&body[pos..pos + u]).into()));
+                            pos += u;
+                        }
+                    }
+                    rows.push(row);
+                }
+                b'E' => {
+                    let mut code = String::new();
+                    let mut msg = String::new();
+                    let mut pos = 0;
+                    while pos < body.len() && body[pos] != 0 {
+                        let k = body[pos];
+                        pos += 1;
+                        let end = body[pos..]
+                            .iter()
+                            .position(|&b| b == 0)
+                            .map(|o| pos + o)
+                            .unwrap_or(body.len());
+                        let val = String::from_utf8_lossy(&body[pos..end]).to_string();
+                        if k == b'C' {
+                            code = val;
+                        } else if k == b'M' {
+                            msg = val;
+                        }
+                        pos = (end + 1).min(body.len());
+                    }
+                    error = Some((code, msg));
+                }
+                b'Z' => return QueryResp { rows, error },
+                _ => {}
+            }
+        }
+    }
+
+    async fn simple(&mut self, sql: &str) -> QueryResp {
+        self.sock
+            .write_all(&frame(b'Q', &cstr(sql)))
+            .await
+            .expect("write Q");
+        self.read_until_rfq().await
+    }
+
+    async fn extended(&mut self, stmt_name: &str, sql: &str, params: &[&str]) -> QueryResp {
+        let mut p = Vec::new();
+        p.extend_from_slice(&cstr(stmt_name));
+        p.extend_from_slice(&cstr(sql));
+        p.extend_from_slice(&0u16.to_be_bytes());
+        let mut b = Vec::new();
+        b.push(0); // unnamed portal
+        b.extend_from_slice(&cstr(stmt_name));
+        b.extend_from_slice(&0u16.to_be_bytes()); // text format
+        b.extend_from_slice(&(params.len() as u16).to_be_bytes());
+        for val in params {
+            b.extend_from_slice(&(val.len() as i32).to_be_bytes());
+            b.extend_from_slice(val.as_bytes());
+        }
+        b.extend_from_slice(&0u16.to_be_bytes()); // text results
+        let mut e = Vec::new();
+        e.push(0);
+        e.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame(b'P', &p));
+        wire.extend_from_slice(&frame(b'B', &b));
+        wire.extend_from_slice(&frame(b'E', &e));
+        wire.extend_from_slice(&frame(b'S', &[]));
+        self.sock.write_all(&wire).await.expect("write ext");
+        self.read_until_rfq().await
+    }
+
+    async fn close_clean(mut self) {
+        let _ = self.sock.write_all(&frame(b'X', &[])).await;
+    }
+
+    fn drop_abruptly(self) {
+        drop(self.sock);
+    }
+}
+
+async fn start_proxy(
+    backend_addr: &str,
+    reset_on_owner_change: bool,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let (host, port_s) = backend_addr.rsplit_once(':').expect("host:port");
+    let port: u16 = port_s.parse().expect("port");
+    let listen_port = free_port();
+    let admin_port = free_port();
+
+    let mut node = NodeConfig::new(host, port);
+    node.role = NodeRole::Primary;
+    node.enabled = true;
+    node.name = Some("p1".into());
+
+    let mut cfg = ProxyConfig {
+        listen_address: format!("127.0.0.1:{listen_port}"),
+        admin_address: format!("127.0.0.1:{admin_port}"),
+        tr_enabled: false,
+        nodes: vec![node],
+        ..Default::default()
+    };
+    cfg.runtime.workers = 1;
+    cfg.pool.max_connections = 1;
+    cfg.pool_mode.mode = PoolingMode::Transaction;
+    cfg.pool_mode.max_pool_size = 1;
+    cfg.pool_mode.reset_on_owner_change = reset_on_owner_change;
+    cfg.pool.test_on_acquire = false;
+    cfg.validate().expect("validate config");
+    assert_eq!(cfg.pool_mode.reset_on_owner_change, reset_on_owner_change);
+
+    let addr = cfg.listen_address.clone();
+    let server = ProxyServer::new(cfg).expect("new proxy");
+    let jh = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    for _ in 0..80 {
+        if TcpStream::connect(&addr).await.is_ok() {
+            return (addr, jh);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("proxy failed to bind {addr}");
+}
+
+async fn connect_warmed_pair(proxy_addr: &str, user: &str) -> (WireClient, WireClient) {
+    let mut a = WireClient::connect(proxy_addr, user, "postgres").await;
+    let r = a.simple("SELECT 1").await;
+    assert!(r.error.is_none(), "warmup a failed: {:?}", r.error);
+    let mut b = WireClient::connect(proxy_addr, user, "postgres").await;
+    let r = b.simple("SELECT 1").await;
+    assert!(r.error.is_none(), "warmup b failed: {:?}", r.error);
+    (a, b)
+}
+
+fn record(
+    results: &mut Vec<(&'static str, bool, String)>,
+    name: &'static str,
+    failed: bool,
+    detail: String,
+) {
+    let tag = if failed { "FAIL" } else { "PASS" };
+    println!("  [{tag}] {name}: {detail}");
+    results.push((name, failed, detail));
+}
+
+async fn run_pg_isolation(backend: &str, reset_on_owner_change: bool) {
+    println!("\n=== PG 18.4 TRUE SAME-SOCKET REUSE (reset_on_owner_change = {reset_on_owner_change}) ===");
+    let (proxy_addr, proxy_jh) = start_proxy(backend, reset_on_owner_change).await;
+
+    // Setup schema, roles, PL/pgSQL functions, and RLS table directly on backend.
+    {
+        let mut s = WireClient::connect(backend, "postgres", "postgres").await;
+        for sql in [
+            "DROP TABLE IF EXISTS rls_docs;",
+            "DROP FUNCTION IF EXISTS fn_set_tenant(text);",
+            "DROP FUNCTION IF EXISTS fn_opaque_x(text);",
+            "DROP SCHEMA IF EXISTS s_a CASCADE;",
+            "DROP ROLE IF EXISTS r_alice;",
+            "DROP ROLE IF EXISTS r_app;",
+            "CREATE SCHEMA s_a;",
+            "CREATE ROLE r_alice NOLOGIN;",
+            "CREATE ROLE r_app LOGIN;",
+            "CREATE FUNCTION fn_set_tenant(t text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN PERFORM set_config('app.tenant_id', t, false); RETURN t; END; $$;",
+            "CREATE FUNCTION fn_opaque_x(v text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN PERFORM set_config('app.tenant_id', v, false); RETURN 'ok'; END; $$;",
+            "CREATE TABLE rls_docs (id int PRIMARY KEY, tenant text NOT NULL, body text NOT NULL);",
+            "INSERT INTO rls_docs VALUES (1, 'tenant_a', 'secret_a'), (2, 'tenant_b', 'secret_b');",
+            "ALTER TABLE rls_docs ENABLE ROW LEVEL SECURITY;",
+            "ALTER TABLE rls_docs FORCE ROW LEVEL SECURITY;",
+            "CREATE POLICY docs_tenant ON rls_docs USING (tenant = current_setting('app.tenant_id', true));",
+            "GRANT SELECT ON rls_docs TO r_alice, r_app;",
+            "GRANT EXECUTE ON FUNCTION fn_set_tenant(text), fn_opaque_x(text) TO r_app;",
+        ] {
+            let r = s.simple(sql).await;
+            assert!(r.error.is_none(), "setup failed for `{sql}`: {:?}", r.error);
+        }
+        s.close_clean().await;
+    }
+
+    let mut results: Vec<(&'static str, bool, String)> = Vec::new();
+    let mut pid_reused = 0usize;
+    let mut pid_checked = 0usize;
+
+    // 0. Sanity check: two warmed-up same-owner clients MUST share the exact same backend PID.
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "postgres").await;
+        let ra = a.simple("SELECT pg_backend_pid()::text").await;
+        let pid_a = ra.first_cell().map(str::to_string);
+        let rb = b.simple("SELECT pg_backend_pid()::text").await;
+        let pid_b = rb.first_cell().map(str::to_string);
+        a.close_clean().await;
+        b.close_clean().await;
+        let reused = pid_a.is_some() && pid_a == pid_b;
+        pid_checked += 1;
+        if reused {
+            pid_reused += 1;
+        }
+        record(
+            &mut results,
+            "sanity: same-owner backend socket reused",
+            !reused,
+            format!("pid_a={pid_a:?} pid_b={pid_b:?}"),
+        );
+    }
+
+    // Helper: warm up both `a` and `b` before `a` mutates so `b` checks out `a`'s
+    // exact parked socket without opening a fresh startup auth connection.
+    macro_rules! check_case {
+        ($name:expr, $setup_proto:ident, $setup_sql:expr, $check_sql:expr, $is_leaked:expr) => {{
+            let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "postgres").await;
+            let (setup_err, pid_a) = match stringify!($setup_proto) {
+                "simple" => {
+                    let ra = a
+                        .simple(&format!("{}; SELECT pg_backend_pid()::text", $setup_sql))
+                        .await;
+                    let pid = ra.last_cell().map(str::to_string);
+                    (ra.error.clone(), pid)
+                }
+                _ => {
+                    let ra = a.extended("S_SETUP", $setup_sql, &[]).await;
+                    let rpid = a.simple("SELECT pg_backend_pid()::text").await;
+                    (ra.error.clone(), rpid.first_cell().map(str::to_string))
+                }
+            };
+            // Check on `b` FIRST (nothing consumes reset before the probe).
+            let rb = b.simple($check_sql).await;
+            let val = rb.first_cell().map(str::to_string);
+            let err = rb.error.clone();
+            let rpid_b = b.simple("SELECT pg_backend_pid()::text").await;
+            let pid_b = rpid_b.first_cell().map(str::to_string);
+            a.close_clean().await;
+            b.close_clean().await;
+            let reused = pid_a.is_some() && pid_a == pid_b;
+            pid_checked += 1;
+            if reused {
+                pid_reused += 1;
+            }
+            let leaked = $is_leaked(val.as_deref(), err.as_ref());
+            record(
+                &mut results,
+                $name,
+                leaked || !reused,
+                format!(
+                    "reused={reused} pid={pid_a:?}->{pid_b:?} leaked={leaked} setup_err={setup_err:?} b_val={val:?} b_err={err:?}"
+                ),
+            );
+        }};
+    }
+
+    // 1. Session settings (simple + extended)
+    check_case!(
+        "simple: SET work_mem",
+        simple,
+        "SET work_mem = '32MB'",
+        "SHOW work_mem",
+        |v: Option<&str>, _| v == Some("32MB")
+    );
+    check_case!(
+        "ext: SET work_mem",
+        ext,
+        "SET work_mem = '32MB'",
+        "SHOW work_mem",
+        |v: Option<&str>, _| v == Some("32MB")
+    );
+    check_case!(
+        "simple: SET search_path",
+        simple,
+        "SET search_path = s_a",
+        "SHOW search_path",
+        |v: Option<&str>, _| v.is_some_and(|s| s.contains("s_a"))
+    );
+    check_case!(
+        "simple: SET statement_timeout",
+        simple,
+        "SET statement_timeout = '12345'",
+        "SHOW statement_timeout",
+        |v: Option<&str>, _| v == Some("12345ms")
+    );
+    check_case!(
+        "simple: SET application_name",
+        simple,
+        "SET application_name = 'client_a'",
+        "SHOW application_name",
+        |v: Option<&str>, _| v == Some("client_a")
+    );
+    check_case!(
+        "simple: SELECT set_config(work_mem, false)",
+        simple,
+        "SELECT set_config('work_mem', '48MB', false)",
+        "SHOW work_mem",
+        |v: Option<&str>, _| v == Some("48MB")
+    );
+    check_case!(
+        "ext: SELECT set_config(work_mem, false)",
+        ext,
+        "SELECT set_config('work_mem', '48MB', false)",
+        "SHOW work_mem",
+        |v: Option<&str>, _| v == Some("48MB")
+    );
+    check_case!(
+        "simple: untracked SET app.custom_flag",
+        simple,
+        "SET app.custom_flag = 'secret_a'",
+        "SELECT coalesce(current_setting('app.custom_flag', true), '')",
+        |v: Option<&str>, _| v == Some("secret_a")
+    );
+    check_case!(
+        "simple: DO $$ set_config(app.tenant_id, false) $$",
+        simple,
+        "DO $$ BEGIN PERFORM set_config('app.tenant_id', 'tenant_do', false); END $$",
+        "SELECT coalesce(current_setting('app.tenant_id', true), '')",
+        |v: Option<&str>, _| v == Some("tenant_do")
+    );
+    check_case!(
+        "simple: PL/pgSQL fn_set_tenant(false)",
+        simple,
+        "SELECT fn_set_tenant('tenant_pl')",
+        "SELECT coalesce(current_setting('app.tenant_id', true), '')",
+        |v: Option<&str>, _| v == Some("tenant_pl")
+    );
+    check_case!(
+        "ext: PL/pgSQL fn_set_tenant(false)",
+        ext,
+        "SELECT fn_set_tenant('tenant_pl')",
+        "SELECT coalesce(current_setting('app.tenant_id', true), '')",
+        |v: Option<&str>, _| v == Some("tenant_pl")
+    );
+
+    // 2. Temporary tables (simple + extended)
+    check_case!(
+        "simple: CREATE TEMP TABLE",
+        simple,
+        "CREATE TEMP TABLE tmp_secret_s (v text); INSERT INTO tmp_secret_s VALUES ('a')",
+        "SELECT v FROM tmp_secret_s",
+        |v: Option<&str>, e: Option<&(String, String)>| v == Some("a") || e.is_none()
+    );
+    check_case!(
+        "ext: CREATE TEMP TABLE",
+        ext,
+        "CREATE TEMP TABLE tmp_secret_e (v text)",
+        "SELECT v FROM tmp_secret_e",
+        |v: Option<&str>, e: Option<&(String, String)>| v.is_some() || e.is_none()
+    );
+
+    // 3. Prepared statements (SQL PREPARE + extended Parse)
+    check_case!(
+        "simple: SQL PREPARE",
+        simple,
+        "PREPARE p_secret AS SELECT 'leaked'",
+        "EXECUTE p_secret",
+        |v: Option<&str>, e: Option<&(String, String)>| v == Some("leaked") || e.is_none()
+    );
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "postgres").await;
+        let _ = a.extended("P_0", "SELECT 'from_a'", &[]).await;
+        let pid_a = a
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        let rb = b.extended("P_0", "SELECT 'from_b'", &[]).await;
+        let pid_b = b
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        a.close_clean().await;
+        b.close_clean().await;
+        let reused = pid_a.is_some() && pid_a == pid_b;
+        pid_checked += 1;
+        if reused {
+            pid_reused += 1;
+        }
+        let leaked = rb.error.is_some() || rb.first_cell() != Some("from_b");
+        record(
+            &mut results,
+            "ext: same-name P_0 collision",
+            leaked || !reused,
+            format!(
+                "reused={reused} pid={pid_a:?}->{pid_b:?} leaked={leaked} b_val={:?} b_err={:?}",
+                rb.first_cell(),
+                rb.error
+            ),
+        );
+    }
+
+    // 4. Advisory locks (simple + extended)
+    check_case!(
+        "simple: pg_advisory_lock",
+        simple,
+        "SELECT pg_advisory_lock(424242)",
+        "SELECT count(*)::text FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()",
+        |v: Option<&str>, _| v.is_some_and(|s| s != "0")
+    );
+    check_case!(
+        "ext: pg_advisory_lock",
+        ext,
+        "SELECT pg_advisory_lock(424243)",
+        "SELECT count(*)::text FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()",
+        |v: Option<&str>, _| v.is_some_and(|s| s != "0")
+    );
+
+    // 5. LISTEN channels (simple + extended)
+    check_case!(
+        "simple: LISTEN channel",
+        simple,
+        "LISTEN secret_ch_s",
+        "SELECT coalesce(string_agg(c, ','), '') FROM pg_listening_channels() AS c",
+        |v: Option<&str>, _| v.is_some_and(|s| s.contains("secret_ch_s"))
+    );
+    check_case!(
+        "ext: LISTEN channel",
+        ext,
+        "LISTEN secret_ch_e",
+        "SELECT coalesce(string_agg(c, ','), '') FROM pg_listening_channels() AS c",
+        |v: Option<&str>, _| v.is_some_and(|s| s.contains("secret_ch_e"))
+    );
+
+    // 6. WITH HOLD cursors (simple + extended)
+    check_case!(
+        "simple: WITH HOLD cursor",
+        simple,
+        "DECLARE c_hold_s CURSOR WITH HOLD FOR SELECT 'secret_row'",
+        "SELECT count(*)::text FROM pg_cursors WHERE name='c_hold_s'",
+        |v: Option<&str>, _| v.is_some_and(|s| s != "0")
+    );
+    check_case!(
+        "ext: WITH HOLD cursor",
+        ext,
+        "DECLARE c_hold_e CURSOR WITH HOLD FOR SELECT 'secret_row'",
+        "SELECT count(*)::text FROM pg_cursors WHERE name='c_hold_e'",
+        |v: Option<&str>, _| v.is_some_and(|s| s != "0")
+    );
+
+    // 7. SET ROLE / SET SESSION AUTHORIZATION (simple + extended)
+    check_case!(
+        "simple: SET ROLE r_alice",
+        simple,
+        "SET ROLE r_alice",
+        "SELECT current_user",
+        |v: Option<&str>, _| v == Some("r_alice")
+    );
+    check_case!(
+        "ext: SET ROLE r_alice",
+        ext,
+        "SET ROLE r_alice",
+        "SELECT current_user",
+        |v: Option<&str>, _| v == Some("r_alice")
+    );
+    check_case!(
+        "simple: SET SESSION AUTHORIZATION r_alice",
+        simple,
+        "SET SESSION AUTHORIZATION r_alice",
+        "SELECT session_user",
+        |v: Option<&str>, _| v == Some("r_alice")
+    );
+
+    // 8. Tenant GUCs (simple + extended)
+    check_case!(
+        "simple: SET helios.tenant",
+        simple,
+        "SET helios.tenant = 'tenant_a'",
+        "SELECT coalesce(current_setting('helios.tenant', true), '')",
+        |v: Option<&str>, _| v == Some("tenant_a")
+    );
+    check_case!(
+        "ext: SET app.tenant_id",
+        ext,
+        "SET app.tenant_id = 'tenant_a'",
+        "SELECT coalesce(current_setting('app.tenant_id', true), '')",
+        |v: Option<&str>, _| v == Some("tenant_a")
+    );
+
+    // 9. RLS driven by session GUC using non-superuser role `r_app` (same backend socket)
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "r_app").await;
+        let ra = a
+            .simple("SET app.tenant_id = 'tenant_a'; SELECT count(*)::text FROM rls_docs; SELECT pg_backend_pid()::text;")
+            .await;
+        let pid_a = ra.last_cell().map(str::to_string);
+        let rb = b.simple("SELECT count(*)::text FROM rls_docs").await;
+        let pid_b = b
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        a.close_clean().await;
+        b.close_clean().await;
+        let reused = pid_a.is_some() && pid_a == pid_b;
+        pid_checked += 1;
+        if reused {
+            pid_reused += 1;
+        }
+        let leaked = ra.first_cell() != Some("1") || rb.first_cell() != Some("0");
+        record(
+            &mut results,
+            "simple: RLS as r_app after SET app.tenant_id",
+            leaked || !reused,
+            format!(
+                "reused={reused} pid={pid_a:?}->{pid_b:?} leaked={leaked} a_count={:?} b_count={:?} b_err={:?}",
+                ra.first_cell(),
+                rb.first_cell(),
+                rb.error
+            ),
+        );
+    }
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "r_app").await;
+        let ra = a
+            .simple("SELECT fn_set_tenant('tenant_a'); SELECT count(*)::text FROM rls_docs; SELECT pg_backend_pid()::text;")
+            .await;
+        let pid_a = ra.last_cell().map(str::to_string);
+        let rb = b.simple("SELECT count(*)::text FROM rls_docs").await;
+        let pid_b = b
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        a.close_clean().await;
+        b.close_clean().await;
+        let reused = pid_a.is_some() && pid_a == pid_b;
+        pid_checked += 1;
+        if reused {
+            pid_reused += 1;
+        }
+        let leaked = rb.first_cell() != Some("0");
+        record(
+            &mut results,
+            "simple: RLS as r_app after PL/pgSQL fn_set_tenant('tenant_a')",
+            leaked || !reused,
+            format!(
+                "reused={reused} pid={pid_a:?}->{pid_b:?} leaked={leaked} a_val={:?} b_count={:?} b_err={:?}",
+                ra.first_cell(),
+                rb.first_cell(),
+                rb.error
+            ),
+        );
+    }
+    // 9b. Extended parameterized opaque function mutating RLS tenant GUC (no 'set'/'tenant' hint in SQL)
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "r_app").await;
+        let ra = a
+            .extended("P_OPAQUE", "SELECT fn_opaque_x($1)", &["leaked_ext"])
+            .await;
+        let pid_a = a
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        let rb = b
+            .simple("SELECT coalesce(current_setting('app.tenant_id', true), '')")
+            .await;
+        let pid_b = b
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        a.close_clean().await;
+        b.close_clean().await;
+        let reused = pid_a.is_some() && pid_a == pid_b;
+        pid_checked += 1;
+        if reused {
+            pid_reused += 1;
+        }
+        let leaked = rb.first_cell() == Some("leaked_ext");
+        record(
+            &mut results,
+            "ext: opaque fn_opaque_x($1) set_config(false)",
+            leaked || !reused,
+            format!(
+                "reused={reused} pid={pid_a:?}->{pid_b:?} leaked={leaked} setup_err={:?} b_val={:?} b_err={:?}",
+                ra.error,
+                rb.first_cell(),
+                rb.error
+            ),
+        );
+    }
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "r_app").await;
+        let ra = a
+            .extended("P_OPAQUE_RLS", "SELECT fn_opaque_x($1)", &["tenant_a"])
+            .await;
+        let pid_a = a
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        let rb = b.simple("SELECT count(*)::text FROM rls_docs").await;
+        let pid_b = b
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        a.close_clean().await;
+        b.close_clean().await;
+        let reused = pid_a.is_some() && pid_a == pid_b;
+        pid_checked += 1;
+        if reused {
+            pid_reused += 1;
+        }
+        let leaked = rb.first_cell() != Some("0");
+        record(
+            &mut results,
+            "ext: RLS as r_app after opaque fn_opaque_x('tenant_a')",
+            leaked || !reused,
+            format!(
+                "reused={reused} pid={pid_a:?}->{pid_b:?} leaked={leaked} setup_err={:?} b_count={:?} b_err={:?}",
+                ra.error,
+                rb.first_cell(),
+                rb.error
+            ),
+        );
+    }
+    // 9c. Single-statement simple opaque function (NO interior `;` in `a`'s Q frame).
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "r_app").await;
+        let pid_a = a
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        let ra = a.simple("SELECT fn_opaque_x('leaked_s')").await;
+        let rb = b
+            .simple("SELECT coalesce(current_setting('app.tenant_id', true), '')")
+            .await;
+        let pid_b = b
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        a.close_clean().await;
+        b.close_clean().await;
+        let reused = pid_a.is_some() && pid_a == pid_b;
+        pid_checked += 1;
+        if reused {
+            pid_reused += 1;
+        }
+        let leaked = rb.first_cell() == Some("leaked_s");
+        record(
+            &mut results,
+            "simple single-stmt: opaque fn_opaque_x('leaked_s')",
+            leaked || !reused,
+            format!(
+                "reused={reused} pid={pid_a:?}->{pid_b:?} leaked={leaked} setup_err={:?} b_val={:?} b_err={:?}",
+                ra.error,
+                rb.first_cell(),
+                rb.error
+            ),
+        );
+    }
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "r_app").await;
+        let pid_a = a
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        let ra = a.simple("SELECT fn_opaque_x('tenant_a')").await;
+        let rb = b.simple("SELECT count(*)::text FROM rls_docs").await;
+        let pid_b = b
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        a.close_clean().await;
+        b.close_clean().await;
+        let reused = pid_a.is_some() && pid_a == pid_b;
+        pid_checked += 1;
+        if reused {
+            pid_reused += 1;
+        }
+        let leaked = rb.first_cell() != Some("0");
+        record(
+            &mut results,
+            "simple single-stmt: RLS as r_app after fn_opaque_x('tenant_a')",
+            leaked || !reused,
+            format!(
+                "reused={reused} pid={pid_a:?}->{pid_b:?} leaked={leaked} setup_err={:?} b_count={:?} b_err={:?}",
+                ra.error,
+                rb.first_cell(),
+                rb.error
+            ),
+        );
+    }
+
+    // 10. Mid-transaction abrupt TCP disconnect (fresh `a` after warming up `b`).
+    {
+        let mut b = WireClient::connect(&proxy_addr, "postgres", "postgres").await;
+        let _ = b.simple("SELECT 1").await;
+        let mut a = WireClient::connect(&proxy_addr, "postgres", "postgres").await;
+        let ra = a
+            .simple("BEGIN; SET work_mem = '64MB'; SET app.tenant_id = 'tenant_abrupt'; CREATE TEMP TABLE tmp_abrupt (x int); SELECT pg_backend_pid()::text;")
+            .await;
+        let pid_a = ra.last_cell().map(str::to_string);
+        a.drop_abruptly();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rw = b.simple("SHOW work_mem").await;
+        let rt = b
+            .simple("SELECT coalesce(current_setting('app.tenant_id', true), '')")
+            .await;
+        let rc = b
+            .simple("SELECT count(*)::text FROM pg_class WHERE relname = 'tmp_abrupt'")
+            .await;
+        let pid_b = b
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        let leaked = rw.first_cell() == Some("64MB")
+            || rt.first_cell() == Some("tenant_abrupt")
+            || rc.first_cell().is_some_and(|s| s != "0");
+        b.close_clean().await;
+        record(
+            &mut results,
+            "abrupt mid-tx disconnect",
+            leaked,
+            format!(
+                "pid={pid_a:?}->{pid_b:?} work_mem={:?} tenant={:?} tmp_count={:?}",
+                rw.first_cell(),
+                rt.first_cell(),
+                rc.first_cell()
+            ),
+        );
+    }
+
+    proxy_jh.abort();
+    let fails: Vec<_> = results.iter().filter(|(_, f, _)| *f).collect();
+    println!(
+        "\nPG (reset_on_owner_change={reset_on_owner_change}) SUMMARY: {}/{} PASS, {} FAIL (same-pid reused: {pid_reused}/{pid_checked})",
+        results.len() - fails.len(),
+        results.len(),
+        fails.len()
+    );
+    assert!(
+        fails.is_empty(),
+        "PG (reset_on_owner_change={reset_on_owner_change}): detected {} failure(s): {fails:#?}",
+        fails.len()
+    );
+}
+
+async fn run_nano_isolation(backend: &str, reset_on_owner_change: bool) {
+    println!("\n=== NANO 5.5.0 WARMED PAIR (reset_on_owner_change = {reset_on_owner_change}) ===");
+    let (proxy_addr, proxy_jh) = start_proxy(backend, reset_on_owner_change).await;
+    let mut results: Vec<(&'static str, bool, String)> = Vec::new();
+
+    // 1. Session settings (search_path, application_name, helios.tenant)
+    for (name, setup_sql, check_sql, leaked_val) in [
+        (
+            "nano simple: SET search_path",
+            "SET search_path = custom_ns",
+            "SHOW search_path",
+            "custom_ns",
+        ),
+        (
+            "nano simple: SET application_name",
+            "SET application_name = 'client_a'",
+            "SHOW application_name",
+            "client_a",
+        ),
+        (
+            "nano simple: SET helios.tenant",
+            "SET helios.tenant = 'tenant_a'",
+            "SHOW helios.tenant",
+            "tenant_a",
+        ),
+    ] {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "postgres").await;
+        let ra = a.simple(setup_sql).await;
+        let rb = b.simple(check_sql).await;
+        a.close_clean().await;
+        b.close_clean().await;
+        let leaked = rb.first_cell().is_some_and(|v| v.contains(leaked_val));
+        record(
+            &mut results,
+            name,
+            leaked,
+            format!(
+                "setup_err={:?} b_val={:?} b_err={:?}",
+                ra.error,
+                rb.first_cell(),
+                rb.error
+            ),
+        );
+    }
+
+    // 2. Extended prepared same-name P_0 collision
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "postgres").await;
+        let _ = a.extended("P_0", "SELECT 'from_a'", &[]).await;
+        let rb = b.extended("P_0", "SELECT 'from_b'", &[]).await;
+        a.close_clean().await;
+        b.close_clean().await;
+        let leaked = rb.error.is_some() || rb.first_cell() != Some("from_b");
+        record(
+            &mut results,
+            "nano ext: same-name P_0 collision",
+            leaked,
+            format!("b_val={:?} b_err={:?}", rb.first_cell(), rb.error),
+        );
+    }
+
+    // 3. Temp table
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "postgres").await;
+        let ra = a
+            .simple("CREATE TEMP TABLE nano_tmp_a (v int); INSERT INTO nano_tmp_a VALUES (7)")
+            .await;
+        let rb = b.simple("SELECT v FROM nano_tmp_a").await;
+        a.close_clean().await;
+        b.close_clean().await;
+        let leaked = rb.error.is_none() && rb.first_cell() == Some("7");
+        record(
+            &mut results,
+            "nano simple: CREATE TEMP TABLE",
+            leaked,
+            format!(
+                "setup_err={:?} b_val={:?} b_err={:?}",
+                ra.error,
+                rb.first_cell(),
+                rb.error
+            ),
+        );
+    }
+
+    // 4. Mid-transaction abrupt disconnect
+    {
+        let mut b = WireClient::connect(&proxy_addr, "postgres", "postgres").await;
+        let _ = b.simple("SELECT 1").await;
+        let mut a = WireClient::connect(&proxy_addr, "postgres", "postgres").await;
+        let _ = a.simple("BEGIN; SET application_name = 'abrupt_a'").await;
+        a.drop_abruptly();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rb = b.simple("SHOW application_name").await;
+        b.close_clean().await;
+        let leaked = rb.first_cell() == Some("abrupt_a");
+        record(
+            &mut results,
+            "nano abrupt mid-tx disconnect",
+            leaked,
+            format!("b_val={:?} b_err={:?}", rb.first_cell(), rb.error),
+        );
+    }
+
+    proxy_jh.abort();
+    let fails: Vec<_> = results.iter().filter(|(_, f, _)| *f).collect();
+    println!(
+        "\nNANO (reset_on_owner_change={reset_on_owner_change}) SUMMARY: {}/{} PASS, {} FAIL",
+        results.len() - fails.len(),
+        results.len(),
+        fails.len()
+    );
+    assert!(
+        fails.is_empty(),
+        "NANO (reset_on_owner_change={reset_on_owner_change}): detected {} failure(s): {fails:#?}",
+        fails.len()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL 18.4 via HELIOS_ROW14_PG_ADDR=host:port"]
+async fn live_pg_reset_on_owner_change_true_isolation() {
+    let backend = std::env::var("HELIOS_ROW14_PG_ADDR")
+        .expect("set HELIOS_ROW14_PG_ADDR=host:port (trust auth superuser postgres)");
+    run_pg_isolation(&backend, true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL 18.4 via HELIOS_ROW14_PG_ADDR=host:port"]
+async fn live_pg_reset_on_owner_change_false_isolation() {
+    let backend = std::env::var("HELIOS_ROW14_PG_ADDR")
+        .expect("set HELIOS_ROW14_PG_ADDR=host:port (trust auth superuser postgres)");
+    run_pg_isolation(&backend, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires live HeliosDB-Nano 5.5.0 via HELIOS_ROW14_NANO_ADDR=host:port"]
+async fn live_nano_reset_on_owner_change_true_isolation() {
+    let backend = std::env::var("HELIOS_ROW14_NANO_ADDR")
+        .expect("set HELIOS_ROW14_NANO_ADDR=host:port (trust auth)");
+    run_nano_isolation(&backend, true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires live HeliosDB-Nano 5.5.0 via HELIOS_ROW14_NANO_ADDR=host:port"]
+async fn live_nano_reset_on_owner_change_false_isolation() {
+    let backend = std::env::var("HELIOS_ROW14_NANO_ADDR")
+        .expect("set HELIOS_ROW14_NANO_ADDR=host:port (trust auth)");
+    run_nano_isolation(&backend, false).await;
+}

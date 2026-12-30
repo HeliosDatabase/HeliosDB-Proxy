@@ -1623,7 +1623,7 @@ async fn a_split_write_names_the_error_of_its_shard() {
 
 /// Regression test for live PG 18.4 `sharding_battery` Seeds 4/5/6/8/9:
 /// when a shard connection is parked with a pending owner-change reset (here
-/// from an unnamed extended statement under the v4.0.0 default
+/// from an unnamed extended statement under opt-in
 /// `reset_on_owner_change = true`), joining that shard for a sharded
 /// transaction must flush `DISCARD ALL` BEFORE `BEGIN` instead of letting
 /// `relay_extended_batch` pipeline `DISCARD ALL` inside the open transaction.
@@ -1633,7 +1633,7 @@ async fn sharded_tx_flushes_pending_owner_reset_before_begin() {
     let cluster = Cluster::start(2).await;
     let mut config = cluster.config(None);
     config.pool_mode.mode = crate::config::PoolingMode::Transaction;
-    assert!(config.pool_mode.reset_on_owner_change);
+    config.pool_mode.reset_on_owner_change = true;
     let server = ProxyServer::new(config.clone()).unwrap();
 
     // Client 1 runs an unnamed extended statement on shard 1 and parks it.

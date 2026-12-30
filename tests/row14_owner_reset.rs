@@ -651,9 +651,9 @@ impl RawPgClient {
 }
 
 #[test]
-fn reset_on_owner_change_default_is_true() {
+fn reset_on_owner_change_default_is_false() {
     let cfg = ProxyConfig::default();
-    assert!(cfg.pool_mode.reset_on_owner_change);
+    assert!(!cfg.pool_mode.reset_on_owner_change);
     let omitted: ProxyConfig = toml::from_str(
         r#"
 listen_address = "127.0.0.1:6432"
@@ -662,17 +662,17 @@ mode = "transaction"
 "#,
     )
     .unwrap();
-    assert!(omitted.pool_mode.reset_on_owner_change);
-    let explicit_false: ProxyConfig = toml::from_str(
+    assert!(!omitted.pool_mode.reset_on_owner_change);
+    let explicit_true: ProxyConfig = toml::from_str(
         r#"
 listen_address = "127.0.0.1:6432"
 [pool_mode]
 mode = "transaction"
-reset_on_owner_change = false
+reset_on_owner_change = true
 "#,
     )
     .unwrap();
-    assert!(!explicit_false.pool_mode.reset_on_owner_change);
+    assert!(explicit_true.pool_mode.reset_on_owner_change);
 }
 
 #[tokio::test]
@@ -1406,6 +1406,9 @@ impl StateMockPg {
                     } else if u.contains("SET_CONFIG(") {
                         self.app_k = "v".to_string();
                         out.extend(encode_text_row("set_config", "v"));
+                    } else if u.contains("FN_OPAQUE_X(") {
+                        self.app_k = "v".to_string();
+                        out.extend(encode_text_row("fn_opaque_x", "ok"));
                     } else if u.starts_with("SET ") {
                         self.app_k = "v".to_string();
                         out.extend(wire(b'C', b"SET\0"));
@@ -1511,8 +1514,8 @@ async fn same_owner_non_guc_and_lock_state_resets_before_next_borrower() {
     cfg.pool.test_on_acquire = false;
     cfg.pool_mode.mode = PoolingMode::Transaction;
     cfg.pool_mode.max_pool_size = 1;
-    // Rely on the v4.0.0 default (`reset_on_owner_change = true`).
-    assert!(cfg.pool_mode.reset_on_owner_change);
+    // Opt into deferred owner-change reset (`reset_on_owner_change = true`).
+    cfg.pool_mode.reset_on_owner_change = true;
     cfg.pool_mode.multiplex_session_settings = false;
     cfg.pool_mode.deferred_backend_checkout = true;
     cfg.pool_mode.skip_clean_reset = false;
@@ -1573,6 +1576,17 @@ async fn same_owner_non_guc_and_lock_state_resets_before_next_borrower() {
         (
             "set_config_ext",
             ext_exec("SELECT set_config('app.k', 'v', false)"),
+        ),
+        ("opaque_udf_simple", pg_query("SELECT fn_opaque_x('v')")),
+        (
+            "opaque_udf_ext",
+            [
+                pg_parse("P_OPAQUE", "SELECT fn_opaque_x($1)", &[]),
+                pg_bind("P_OPAQUE"),
+                pg_execute(),
+                pg_sync(),
+            ]
+            .concat(),
         ),
     ];
     for (label, stmt) in cases {
@@ -1692,8 +1706,8 @@ async fn same_owner_resets_before_unnamed_statement_can_leak() {
     cfg.pool.test_on_acquire = false;
     cfg.pool_mode.mode = PoolingMode::Transaction;
     cfg.pool_mode.max_pool_size = 1;
-    // Exercise the v4.0.0 default (`reset_on_owner_change = true`).
-    assert!(cfg.pool_mode.reset_on_owner_change);
+    // Opt into deferred owner-change reset (`reset_on_owner_change = true`).
+    cfg.pool_mode.reset_on_owner_change = true;
     cfg.pool_mode.multiplex_session_settings = false;
     cfg.pool_mode.deferred_backend_checkout = true;
     cfg.pool_mode.skip_clean_reset = false;
@@ -1763,8 +1777,8 @@ async fn same_owner_parse_and_reprepare_inside_begin_zero_42p05() {
     cfg.pool.test_on_acquire = false;
     cfg.pool_mode.mode = PoolingMode::Transaction;
     cfg.pool_mode.max_pool_size = 1;
-    // Exercise the v4.0.0 default (`reset_on_owner_change = true`).
-    assert!(cfg.pool_mode.reset_on_owner_change);
+    // Opt into deferred owner-change reset (`reset_on_owner_change = true`).
+    cfg.pool_mode.reset_on_owner_change = true;
     cfg.pool_mode.multiplex_session_settings = false;
     cfg.pool_mode.deferred_backend_checkout = true;
     cfg.pool_mode.skip_clean_reset = false;

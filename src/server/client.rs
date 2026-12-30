@@ -6238,12 +6238,22 @@ impl ProxyServer {
                             };
                             #[cfg(feature = "pool-modes")]
                             if !session_pooling && config.pool_mode.reset_on_owner_change {
+                                let earlier = session_unnamed_parse
+                                    .as_ref()
+                                    .filter(|_| !batch_parsed_unnamed);
+                                let unnamed_parse = held_unnamed
+                                    .as_ref()
+                                    .or(earlier)
+                                    .map(|(parse, _)| &parse[..]);
                                 Self::note_extended_owner_dirty_cold(
                                     conns,
                                     current_node.as_deref(),
                                     bound_effect,
                                     wait_ready,
                                     ext_failed,
+                                    &batch,
+                                    unnamed_parse,
+                                    &stmt_registry,
                                     session,
                                     config,
                                 );
@@ -7165,11 +7175,13 @@ impl ProxyServer {
             | super::session_bound::SQL_PREPARED
             | super::session_bound::LISTENING;
         if let Some(bc) = current_node.and_then(|n| conns.get_mut(n)) {
-            if (effect.sets & NON_GUC_MASK) != 0
-                || fcall == Some(FunctionCallClass::Unknown)
-                || ((effect.sets & super::session_bound::SETTINGS) != 0
-                    && (!config.pool_mode.multiplex_session_settings
-                        || query_sql.is_some_and(Self::tr_sets_config)))
+            if !bc.non_guc_dirty
+                && ((effect.sets & NON_GUC_MASK) != 0
+                    || fcall == Some(FunctionCallClass::Unknown)
+                    || ((effect.sets & super::session_bound::SETTINGS) != 0
+                        && (!config.pool_mode.multiplex_session_settings
+                            || query_sql.is_some_and(Self::tr_sets_config)))
+                    || query_sql.is_some_and(Self::sql_may_call_opaque_function))
             {
                 bc.non_guc_dirty = true;
             }
@@ -7189,12 +7201,16 @@ impl ProxyServer {
 
     #[cfg(feature = "pool-modes")]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn note_extended_owner_dirty_cold(
         conns: &mut ConnMap,
         current_node: Option<&str>,
         bound_effect: super::session_bound::Effect,
         wait_ready: bool,
         ext_failed: bool,
+        batch: &[u8],
+        unnamed_parse: Option<&[u8]>,
+        stmt_registry: &HashMap<String, bytes::Bytes>,
         session: &Arc<ClientSession>,
         config: &ProxyConfig,
     ) {
@@ -7203,12 +7219,25 @@ impl ProxyServer {
             | super::session_bound::SQL_PREPARED
             | super::session_bound::LISTENING;
         if let Some(bc) = current_node.and_then(|n| conns.get_mut(n)) {
-            if (bound_effect.sets & NON_GUC_MASK) != 0
-                || ((bound_effect.sets & super::session_bound::SETTINGS) != 0
-                    && (!config.pool_mode.multiplex_session_settings
-                        || !session.guc_snapshot.lock().valid))
+            if !bc.non_guc_dirty
+                && ((bound_effect.sets & NON_GUC_MASK) != 0
+                    || ((bound_effect.sets & super::session_bound::SETTINGS) != 0
+                        && (!config.pool_mode.multiplex_session_settings
+                            || !session.guc_snapshot.lock().valid)))
             {
                 bc.non_guc_dirty = true;
+            }
+            if !bc.non_guc_dirty {
+                let executed =
+                    super::sql_prepared::executed_texts(batch, unnamed_parse, stmt_registry);
+                if executed.iter().any(|sql| {
+                    (Self::stmt_leaves_session_state(sql)
+                        && !(config.pool_mode.multiplex_session_settings
+                            && Self::is_pure_tracked_guc_query(sql)))
+                        || Self::sql_may_call_opaque_function(sql)
+                }) {
+                    bc.non_guc_dirty = true;
+                }
             }
             if (bound_effect.sets & super::session_bound::ADVISORY_LOCK) != 0 {
                 bc.session_locks = true;

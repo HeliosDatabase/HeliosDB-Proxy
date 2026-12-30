@@ -4432,9 +4432,10 @@ impl ProxyServer {
             .collect();
         let all: Vec<&str> = writers.iter().map(String::as_str).collect();
         let others: Vec<&str> = unlisted.iter().map(String::as_str).collect();
-        let begun = parts
-            .ok_or_else(|| std::io::Error::other("a shard address is not host:port"))
-            .and_then(|parts| sharding.two_phase.begin(parts));
+        let begun = match parts {
+            Some(parts) => sharding.two_phase.begin_async(parts).await,
+            None => Err(std::io::Error::other("a shard address is not host:port")),
+        };
         let mut tx = match begun {
             Ok(tx) => tx,
             Err(e) => {
@@ -4465,7 +4466,7 @@ impl ProxyServer {
         if failed.is_none() {
             if let Err(why) = Self::commit_each(unlisted, &[], conns, state).await {
                 failed = Some((writers.len(), why));
-            } else if let Err(e) = tx.decide_commit() {
+            } else if let Err(e) = tx.decide_commit_async().await {
                 let why = match NotCommitted::no_log(&e) {
                     NotCommitted::Failed(_, message) if !unlisted.is_empty() => {
                         NotCommitted::Failed(

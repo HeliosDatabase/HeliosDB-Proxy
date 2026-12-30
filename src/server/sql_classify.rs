@@ -494,6 +494,118 @@ impl ProxyServer {
             .any(|tok| crate::protocol::contains_ci(core, tok))
     }
 
+    /// Conservative check for opt-in `reset_on_owner_change = true`: returns
+    /// `true` if `sql` may invoke any SQL function (which could call
+    /// `set_config(..., false)`, create temp objects, take advisory locks, etc.
+    /// inside an opaque server-side body invisible to client SQL text), or if
+    /// the lexer cannot parse `sql` cleanly (fail closed).
+    ///
+    /// Statements without `(` exit immediately. Pure SQL grammar keywords
+    /// followed by `(` and the target column list of `INSERT INTO [schema.]t
+    /// (c1, c2)` are excluded so standard `pgbench` read/write statements stay
+    /// on the zero-reset fast path.
+    #[cfg(feature = "pool-modes")]
+    pub(super) fn sql_may_call_opaque_function(sql: &str) -> bool {
+        if memchr::memchr(b'(', sql.as_bytes()).is_none() {
+            return false;
+        }
+        let head = crate::protocol::skip_leading_comments(sql);
+        let is_insert_or_with = crate::protocol::leads_with_keyword(head.as_bytes(), "INSERT")
+            || crate::protocol::leads_with_keyword(head.as_bytes(), "WITH");
+        const SQL_NON_CALL_KEYWORDS: &[&str] = &[
+            "VALUES",
+            "IN",
+            "AS",
+            "AND",
+            "OR",
+            "NOT",
+            "EXISTS",
+            "USING",
+            "ON",
+            "WHERE",
+            "HAVING",
+            "SET",
+            "FROM",
+            "JOIN",
+            "RETURNING",
+            "OVER",
+            "WITH",
+            "SELECT",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+            "CASE",
+            "WHEN",
+            "THEN",
+            "ELSE",
+            "ANY",
+            "ALL",
+            "SOME",
+            "EXPLAIN",
+            "DEFAULT",
+            "CONFLICT",
+            "ROW",
+            "TABLE",
+            "FILTER",
+            "PARTITION",
+            "ORDER",
+            "GROUP",
+            "CAST",
+            "COALESCE",
+            "NULLIF",
+            "GREATEST",
+            "LEAST",
+            "EXTRACT",
+        ];
+        for escapes in [false, true] {
+            let mut found = false;
+            let mut in_insert_target = false;
+            let res = crate::replay_sql::words_reading(sql, escapes, |word| {
+                if is_insert_or_with && !word.quoted && word.paren_depth == 0 {
+                    if word.text.eq_ignore_ascii_case("INTO") {
+                        in_insert_target = true;
+                        return true;
+                    }
+                    if word.text.eq_ignore_ascii_case("VALUES")
+                        || word.text.eq_ignore_ascii_case("SELECT")
+                        || word.text.eq_ignore_ascii_case("DEFAULT")
+                        || word.text.eq_ignore_ascii_case("RETURNING")
+                    {
+                        in_insert_target = false;
+                    }
+                }
+                if !word.call {
+                    return true;
+                }
+                if !word.quoted
+                    && SQL_NON_CALL_KEYWORDS
+                        .iter()
+                        .any(|kw| word.text.eq_ignore_ascii_case(kw))
+                {
+                    return true;
+                }
+                if !word.quoted && in_insert_target && word.paren_depth == 0 {
+                    in_insert_target = false;
+                    return true;
+                }
+                found = true;
+                false
+            });
+            match res {
+                Ok(saw_quoted_backslash) => {
+                    if found {
+                        return true;
+                    }
+                    if !saw_quoted_backslash {
+                        return false;
+                    }
+                }
+                Err(()) => return true,
+            }
+        }
+        false
+    }
+
     /// Case-insensitive whole-word (ASCII identifier-boundary) search — a match
     /// requires the token to be bounded by a non-`[A-Za-z0-9_]` char (or the
     /// string edge) on both sides, so a real SQL keyword like `INTO` is caught

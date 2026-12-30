@@ -1597,28 +1597,57 @@ impl BackendConn {
         &mut self.prepared_sigs.get_or_insert_with(Default::default).0
     }
 
-    /// Encode the wire `Query` frame that resets session state on an owner
-    /// change (`RESET SESSION AUTHORIZATION; RESET ROLE; <reset_query>` when
-    /// the prior owner altered role/authorization, else `<reset_query>`).
+    /// Encode the wire `Query` frame(s) that reset session state on an owner
+    /// change. When `role_changed` is `true`, emits **two** separate `Query`
+    /// frames (`RESET SESSION AUTHORIZATION; RESET ROLE;` then `<reset_query>`)
+    /// because PostgreSQL treats a single multi-statement `Query` as an
+    /// implicit transaction block and rejects `DISCARD ALL` inside it with
+    /// SQLSTATE `25001`.
     #[cfg(feature = "pool-modes")]
     pub(crate) fn build_owner_reset_wire(reset_query: &str, role_changed: bool) -> Vec<u8> {
+        fn push_query(out: &mut Vec<u8>, sql: &str) {
+            let len = (4 + sql.len() + 1) as u32;
+            out.push(b'Q');
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(sql.as_bytes());
+            out.push(0);
+        }
         let base = if reset_query.trim().is_empty() {
             "DISCARD ALL"
         } else {
             reset_query.trim()
         };
-        let sql = if role_changed {
-            format!("RESET SESSION AUTHORIZATION; RESET ROLE; {base}")
+        let mut wire = Vec::with_capacity(if role_changed {
+            52 + base.len()
         } else {
-            base.to_string()
-        };
-        let len = (4 + sql.len() + 1) as u32;
-        let mut wire = Vec::with_capacity(1 + len as usize);
-        wire.push(b'Q');
-        wire.extend_from_slice(&len.to_be_bytes());
-        wire.extend_from_slice(sql.as_bytes());
-        wire.push(0);
+            6 + base.len()
+        });
+        if role_changed {
+            push_query(&mut wire, "RESET SESSION AUTHORIZATION; RESET ROLE;");
+        }
+        push_query(&mut wire, base);
         wire
+    }
+
+    /// Count the number of PG wire `Query` frames emitted by
+    /// [`Self::build_owner_reset_wire`].
+    #[cfg(feature = "pool-modes")]
+    pub(crate) fn count_owner_reset_frames(wire: &[u8]) -> usize {
+        let mut pos = 0usize;
+        let mut count = 0usize;
+        while pos + 5 <= wire.len() {
+            let len =
+                u32::from_be_bytes([wire[pos + 1], wire[pos + 2], wire[pos + 3], wire[pos + 4]])
+                    as usize;
+            if len < 4 || pos + 1 + len > wire.len() {
+                break;
+            }
+            if wire[pos] == b'Q' {
+                count += 1;
+            }
+            pos += 1 + len;
+        }
+        count
     }
 
     /// Decide whether switching this connection to `new_owner_hash` requires a

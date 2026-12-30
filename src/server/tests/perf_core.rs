@@ -117,6 +117,35 @@ fn stmt_leaves_session_state_fast_path_preserves_dirty_detection() {
     ));
 }
 
+#[cfg(feature = "pool-modes")]
+#[test]
+fn sql_may_call_opaque_function_catches_udf_preserves_pgbench() {
+    let may_call = ProxyServer::sql_may_call_opaque_function;
+    for sql in [
+        "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+        "UPDATE pgbench_accounts SET abalance = abalance + $1 WHERE aid = $2",
+        "INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)",
+        "INSERT INTO public.pgbench_history (tid) VALUES ($1)",
+        "SELECT id FROM items WHERE id IN ($1, $2)",
+        "SELECT COALESCE($1, 'x')",
+        "SELECT CAST($1 AS int)",
+    ] {
+        assert!(!may_call(sql), "expected false for: {sql}");
+    }
+    for sql in [
+        "SELECT fn_set_tenant('a')",
+        "SELECT fn_opaque_x($1)",
+        "SELECT public.fn_opaque_x($1)",
+        "SELECT \"fn_opaque_x\"($1)",
+        "INSERT INTO t (a) VALUES (fn_opaque_x($1))",
+        "SELECT set_config('app.tenant_id', $1, false)",
+        "SELECT pg_advisory_lock(1)",
+        "SELECT /* unclosed (",
+    ] {
+        assert!(may_call(sql), "expected true for: {sql}");
+    }
+}
+
 #[tokio::test]
 async fn stream_until_ready_future_excludes_4kib_stack_buffer() {
     // Regression guard: `stream_until_ready_buffered_with_prefix` previously
@@ -747,12 +776,17 @@ mod row13_mock {
             let reset_wire = bc.plan_owner_transition(digest, true, "DISCARD ALL");
             if let Some(wire_bytes) = reset_wire {
                 resets_emitted += 1;
-                let sql = std::str::from_utf8(&wire_bytes[5..wire_bytes.len() - 1]).unwrap();
+                assert_eq!(
+                    BackendConn::count_owner_reset_frames(&wire_bytes),
+                    2,
+                    "role-changing owner switch must emit two separate Query frames"
+                );
+                let raw = String::from_utf8_lossy(&wire_bytes);
                 assert!(
-                    sql.contains("RESET SESSION AUTHORIZATION")
-                        && sql.contains("RESET ROLE")
-                        && sql.contains("DISCARD ALL"),
-                    "role-changing owner switch must emit full role+session reset: {sql}"
+                    raw.contains("RESET SESSION AUTHORIZATION")
+                        && raw.contains("RESET ROLE")
+                        && raw.contains("DISCARD ALL"),
+                    "role-changing owner switch must emit full role+session reset: {raw}"
                 );
                 // Backend executes pipelined reset before the new owner's query.
                 backend_guc_owner = None;
@@ -814,10 +848,12 @@ mod row13_mock {
             let mut got = vec![0u8; expected_in.len()];
             backend_peer.read_exact(&mut got).await.unwrap();
             assert_eq!(got, expected_in);
-            // Reply to reset Query + reply to extended batch in one write.
+            // Reply to two separate reset Queries (`RESET SESSION AUTH; RESET ROLE;` + `DISCARD ALL`)
+            // + reply to extended batch in one write.
             let reply = [
                 wire(b'C', b"RESET\0"),
                 wire(b'C', b"RESET\0"),
+                wire(b'Z', b"I"),
                 wire(b'C', b"DISCARD ALL\0"),
                 wire(b'Z', b"I"),
                 wire(b'1', &[]),
@@ -859,7 +895,7 @@ mod row13_mock {
                 hold: 0,
                 prefix: &[],
                 ahead: None,
-                skip_reset_rfqs: 1,
+                skip_reset_rfqs: BackendConn::count_owner_reset_frames(&reset_wire2),
             },
         )
         .await

@@ -180,21 +180,21 @@ pub struct PoolModeConfig {
     #[serde(default)]
     pub multiplex_session_settings: bool,
     /// Deferred owner-change reset (Transaction/Statement pooling; no-op in
-    /// `session` mode): when `true` (default in 4.0), a pooled backend
-    /// connection skips its release reset if the next borrower shares the same
-    /// `(user, database, role, tenant, startup options, tracked GUCs,
-    /// role_changed)` owner identity and the previous lease did not touch
-    /// non-GUC session state (`TEMP TABLE`, `LISTEN`, `WITH HOLD` cursors, SQL
-    /// `PREPARE`, direct `set_config(..., false)`, untracked `SET`s) or
-    /// session-level advisory locks. Any owner change or flagged non-GUC/lock
-    /// state triggers a fail-closed `DISCARD ALL` (with `RESET SESSION
-    /// AUTHORIZATION; RESET ROLE;` when role changed) before the next
-    /// borrower's first statement (Row 14). Set `false` for strict
-    /// PgBouncer-compatible unconditional resets on every release. Note:
-    /// opaque PL/pgSQL functions calling `set_config(..., false)` internally
-    /// cannot be statically seen from client SQL; set `false` if such
-    /// functions mutate session GUCs across same-owner clients.
-    #[serde(default = "default_true")]
+    /// `session` mode): defaults to `false` for strict PgBouncer-compatible
+    /// unconditional `reset_query` execution on every transaction release. When
+    /// opted in (`true`) for high-throughput same-owner prepared workloads, a
+    /// pooled backend connection skips its release reset if the next borrower
+    /// shares the same `(user, database, role, tenant, startup options,
+    /// tracked GUCs, role_changed)` owner identity and the previous lease did
+    /// not touch non-GUC session state (`TEMP TABLE`, `LISTEN`, `WITH HOLD`
+    /// cursors, SQL `PREPARE`, direct `set_config(..., false)`, untracked
+    /// `SET`s), session-level advisory locks, or SQL function calls. Any owner
+    /// change or flagged state triggers a fail-closed `DISCARD ALL` (with
+    /// `RESET SESSION AUTHORIZATION; RESET ROLE;` when role changed) before
+    /// the next borrower's first statement (Row 14). Note: triggers remain
+    /// outside static client SQL inspection; keep `false` when triggers mutate
+    /// session GUCs across same-owner clients.
+    #[serde(default)]
     pub reset_on_owner_change: bool,
     /// Opt-in deferred backend checkout (Transaction/Statement pooling): when
     /// `true`, newly connected clients do not pin a dedicated backend socket
@@ -249,7 +249,7 @@ impl Default for PoolModeConfig {
             prepared_statement_mode: default_prepared_statement_mode(),
             skip_clean_reset: false,
             multiplex_session_settings: false,
-            reset_on_owner_change: true,
+            reset_on_owner_change: false,
             deferred_backend_checkout: false,
         }
     }

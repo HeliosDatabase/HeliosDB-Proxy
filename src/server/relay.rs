@@ -1849,16 +1849,13 @@ impl ProxyServer {
                 && config.pool_mode.reset_on_owner_change
                 && backend.pending_owner_reset
             {
-                let reset_sql = if backend.owner_role_changed || backend.applied_guc_role {
-                    let base = config.pool_mode.reset_query.trim();
-                    let base = if base.is_empty() { "DISCARD ALL" } else { base };
-                    format!("RESET SESSION AUTHORIZATION; RESET ROLE; {base}")
-                } else {
-                    config.pool_mode.reset_query.clone()
-                };
-                match Box::pin(Self::reset_backend(
+                let base = config.pool_mode.reset_query.trim();
+                let base = if base.is_empty() { "DISCARD ALL" } else { base };
+                let role_reset = backend.owner_role_changed || backend.applied_guc_role;
+                match Box::pin(Self::reset_backend_for_owner(
                     &mut backend.stream,
-                    &reset_sql,
+                    base,
+                    role_reset,
                     state.limits.backend_write_timeout,
                     state.limits.max_backend_frame_bytes,
                 ))
@@ -3212,17 +3209,13 @@ impl ProxyServer {
                     if pending {
                         let reset_err = {
                             let backend = conns.get_mut(&target).expect("just ensured");
-                            let reset_sql =
-                                if backend.owner_role_changed || backend.applied_guc_role {
-                                    let base = config.pool_mode.reset_query.trim();
-                                    let base = if base.is_empty() { "DISCARD ALL" } else { base };
-                                    format!("RESET SESSION AUTHORIZATION; RESET ROLE; {base}")
-                                } else {
-                                    config.pool_mode.reset_query.clone()
-                                };
-                            match Box::pin(Self::reset_backend(
+                            let base = config.pool_mode.reset_query.trim();
+                            let base = if base.is_empty() { "DISCARD ALL" } else { base };
+                            let role_reset = backend.owner_role_changed || backend.applied_guc_role;
+                            match Box::pin(Self::reset_backend_for_owner(
                                 &mut backend.stream,
-                                &reset_sql,
+                                base,
+                                role_reset,
                                 state.limits.backend_write_timeout,
                                 state.limits.max_backend_frame_bytes,
                             ))
@@ -3266,7 +3259,10 @@ impl ProxyServer {
             Option<bool>,
             Option<bool>,
         ) = (Vec::new(), None, None);
-        let skip_reset_rfqs = usize::from(!owner_reset_wire.is_empty());
+        #[cfg(feature = "pool-modes")]
+        let skip_reset_rfqs = BackendConn::count_owner_reset_frames(&owner_reset_wire);
+        #[cfg(not(feature = "pool-modes"))]
+        let skip_reset_rfqs = 0usize;
 
         let backend = conns.get_mut(&target).expect("just ensured");
 

@@ -1055,16 +1055,13 @@ impl ProxyServer {
             return Ok(true);
         }
         let was_unprobed = bc.unprobed;
-        let reset_sql = if bc.owner_role_changed || bc.applied_guc_role {
-            let base = config.pool_mode.reset_query.trim();
-            let base = if base.is_empty() { "DISCARD ALL" } else { base };
-            format!("RESET SESSION AUTHORIZATION; RESET ROLE; {base}")
-        } else {
-            config.pool_mode.reset_query.clone()
-        };
-        let res = Self::reset_backend(
+        let base = config.pool_mode.reset_query.trim();
+        let base = if base.is_empty() { "DISCARD ALL" } else { base };
+        let role_reset = bc.owner_role_changed || bc.applied_guc_role;
+        let res = Self::reset_backend_for_owner(
             &mut bc.stream,
-            &reset_sql,
+            base,
+            role_reset,
             state.limits.backend_write_timeout,
             state.limits.max_backend_frame_bytes,
         )
@@ -1085,7 +1082,7 @@ impl ProxyServer {
                 bc.unnamed_destroyed();
                 #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
                 {
-                    bc.settings_baseline = Self::reset_restores_settings(&reset_sql);
+                    bc.settings_baseline = Self::reset_restores_settings(base);
                 }
                 Ok(true)
             }
@@ -1393,14 +1390,10 @@ impl ProxyServer {
             );
             let base = config.pool_mode.reset_query.trim();
             let base = if base.is_empty() { "DISCARD ALL" } else { base };
-            let reset_sql = if owner_role_changed || parked_role {
-                format!("RESET SESSION AUTHORIZATION; RESET ROLE; {base}")
-            } else {
-                base.to_string()
-            };
+            let role_reset = owner_role_changed || parked_role;
             let was_unprobed = bc.unprobed;
             let sync_res = async {
-                Self::reset_backend(&mut bc.stream, &reset_sql, wt, mf).await?;
+                Self::reset_backend_for_owner(&mut bc.stream, base, role_reset, wt, mf).await?;
                 if has_target_gucs && !has_set_on_acquire {
                     let list = gucs.gucs.as_deref().expect("checked non-empty");
                     Self::tr_restore_session_state(&mut bc.stream, list, wt, rt, mf).await?;
@@ -3405,6 +3398,30 @@ impl ProxyServer {
     }
 
     #[cfg(feature = "pool-modes")]
+    /// Reset a backend connection on owner change: when `role_changed` is
+    /// `true`, sends `RESET SESSION AUTHORIZATION; RESET ROLE;` as its own
+    /// `Query` frame FIRST so `DISCARD ALL` runs outside an implicit
+    /// transaction block (PostgreSQL rejects multi-statement `...; DISCARD ALL`
+    /// with SQLSTATE `25001`).
+    pub(super) async fn reset_backend_for_owner<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+        stream: &mut S,
+        reset_sql: &str,
+        role_changed: bool,
+        backend_write_timeout: Duration,
+        max_frame_bytes: usize,
+    ) -> Result<bool> {
+        if role_changed {
+            let _ = Self::reset_backend(
+                stream,
+                "RESET SESSION AUTHORIZATION; RESET ROLE;",
+                backend_write_timeout,
+                max_frame_bytes,
+            )
+            .await?;
+        }
+        Self::reset_backend(stream, reset_sql, backend_write_timeout, max_frame_bytes).await
+    }
+
     pub(super) async fn reset_backend<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         stream: &mut S,
         reset_sql: &str,
