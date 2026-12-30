@@ -763,13 +763,17 @@ fn config_text(login: &Login, keys: &Keys, options: &DaemonOptions, journal: &Pa
         pool_mode,
     } = options;
     let mode = if *two_phase { "on" } else { "off" };
+    let runtime_section = match std::env::var("HELIOS_SHARD_RUNTIME_MODE").ok().as_deref() {
+        Some(m) if !m.trim().is_empty() => format!("[runtime]\nmode = \"{}\"\n\n", m.trim()),
+        _ => String::new(),
+    };
     let mut text = format!(
         r#"listen_address = "127.0.0.1:{port}"
 admin_address = "127.0.0.1:0"
 tr_mode = "none"
 strict_config = true
 
-[pool_mode]
+{runtime_section}[pool_mode]
 mode = "{pool_mode}"
 max_pool_size = 16
 

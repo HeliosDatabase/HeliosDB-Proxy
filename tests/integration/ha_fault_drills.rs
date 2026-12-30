@@ -305,6 +305,7 @@ fn ha_test_config(
     primary_port: u16,
     standby_port: u16,
     fence_command: Vec<String>,
+    state_path: std::path::PathBuf,
 ) -> ProxyConfig {
     let mut p = NodeConfig::new("127.0.0.1", primary_port);
     p.role = NodeRole::Primary;
@@ -356,6 +357,7 @@ fn ha_test_config(
             method: PromoteMethod::PgPromote,
             fence_command,
             fence_timeout_secs: 2,
+            state_path: Some(state_path),
             ..Default::default()
         },
         ..Default::default()
@@ -449,7 +451,15 @@ async fn drill_tcp_blackhole_relay_promotes_standby() {
         abort: relay_jh.abort_handle(),
     };
 
-    let cfg = ha_test_config(free_port(), free_port(), relay_port, s_port, Vec::new());
+    let state_dir = super::common_tmp::tempdir();
+    let cfg = ha_test_config(
+        free_port(),
+        free_port(),
+        relay_port,
+        s_port,
+        Vec::new(),
+        state_dir.path().join("promote-votes.json"),
+    );
     let (proxy_addr, _admin_addr, _proxy_guard) = start_ha_proxy(cfg).await;
 
     // Wait for initial primary discovery and query routing.
@@ -559,7 +569,15 @@ while True:
     reader.read_line(&mut line).await.unwrap();
     let py_port: u16 = line.trim().parse().expect("parse python port");
 
-    let cfg = ha_test_config(free_port(), free_port(), py_port, s_port, Vec::new());
+    let state_dir = super::common_tmp::tempdir();
+    let cfg = ha_test_config(
+        free_port(),
+        free_port(),
+        py_port,
+        s_port,
+        Vec::new(),
+        state_dir.path().join("promote-votes.json"),
+    );
     let (proxy_addr, _admin_addr, _proxy_guard) = start_ha_proxy(cfg).await;
 
     let mut initial = String::new();
@@ -637,7 +655,15 @@ async fn drill_http_witness_503_fences_until_200_allows_promotion() {
             "import urllib.request; r=urllib.request.urlopen('http://{witness_addr}/quorum', timeout=2); assert r.status==200"
         ),
     ];
-    let cfg = ha_test_config(free_port(), free_port(), p_port, s_port, fence_cmd);
+    let state_dir = super::common_tmp::tempdir();
+    let cfg = ha_test_config(
+        free_port(),
+        free_port(),
+        p_port,
+        s_port,
+        fence_cmd,
+        state_dir.path().join("promote-votes.json"),
+    );
     let (_proxy_addr, admin_addr, _proxy_guard) = start_ha_proxy(cfg).await;
 
     // Wait for initial primary detection, then fail primary cleanly.
@@ -648,10 +674,15 @@ async fn drill_http_witness_503_fences_until_200_allows_promotion() {
     let history_url = format!("http://{admin_addr}/api/promotion/history");
 
     // Witness returns 503: auto_promote must record a fenced refusal and NOT promote n2.
+    let t_start = std::time::Instant::now();
     let mut saw_fenced = false;
+    let mut last_status = String::new();
+    let mut last_history = String::new();
+    let promo_url = format!("http://{admin_addr}/api/promotion");
     for _ in 0..80 {
         if let Ok(resp) = client.get(&history_url).send().await {
             if let Ok(json) = resp.json::<serde_json::Value>().await {
+                last_history = json.to_string();
                 if let Some(arr) = json["history"].as_array() {
                     if arr.iter().any(|e| e["fenced"] == true) {
                         saw_fenced = true;
@@ -660,20 +691,36 @@ async fn drill_http_witness_503_fences_until_200_allows_promotion() {
                 }
             }
         }
+        if let Ok(resp) = client.get(&promo_url).send().await {
+            if let Ok(txt) = resp.text().await {
+                last_status = txt;
+            }
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    assert!(saw_fenced, "witness 503 must fence promotion attempt");
+    assert!(
+        saw_fenced,
+        "witness 503 must fence promotion attempt (elapsed={:?}, s_rec={}, status={}, history={})",
+        t_start.elapsed(),
+        s_rec.load(Ordering::Relaxed),
+        last_status,
+        last_history
+    );
     assert!(
         s_rec.load(Ordering::Relaxed),
-        "standby must remain in recovery while fenced"
+        "standby must remain in recovery while fenced (status={}, history={})",
+        last_status,
+        last_history
     );
 
     // Release witness (200 OK): next attempt must succeed and promote n2.
     witness_ok.store(true, Ordering::Relaxed);
+    let t2_start = std::time::Instant::now();
     let mut saw_promoted = false;
     for _ in 0..80 {
         if let Ok(resp) = client.get(&history_url).send().await {
             if let Ok(json) = resp.json::<serde_json::Value>().await {
+                last_history = json.to_string();
                 if let Some(arr) = json["history"].as_array() {
                     if arr.iter().any(|e| e["outcome"] == "promoted") {
                         saw_promoted = true;
@@ -682,11 +729,20 @@ async fn drill_http_witness_503_fences_until_200_allows_promotion() {
                 }
             }
         }
+        if let Ok(resp) = client.get(&promo_url).send().await {
+            if let Ok(txt) = resp.text().await {
+                last_status = txt;
+            }
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
     assert!(
         saw_promoted,
-        "witness 200 must unblock promotion and record promoted outcome"
+        "witness 200 must unblock promotion and record promoted outcome (elapsed={:?}, s_rec={}, status={}, history={})",
+        t2_start.elapsed(),
+        s_rec.load(Ordering::Relaxed),
+        last_status,
+        last_history
     );
     assert!(!s_rec.load(Ordering::Relaxed));
 }

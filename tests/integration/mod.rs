@@ -37,9 +37,17 @@ pub(crate) fn unique_free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+    static NEXT_OFFSET: AtomicU16 = AtomicU16::new(u16::MAX);
     static CLAIMED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
     let claimed = CLAIMED.get_or_init(|| Mutex::new(HashSet::new()));
+    let _ = NEXT_OFFSET.compare_exchange(
+        u16::MAX,
+        (std::process::id() as u16)
+            .wrapping_mul(137)
+            .wrapping_rem(8000),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
 
     for _ in 0..8000 {
         let candidate = 24100 + (NEXT_OFFSET.fetch_add(1, Ordering::Relaxed) % 8000);
