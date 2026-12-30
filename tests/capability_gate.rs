@@ -46,7 +46,7 @@ const ALL_CAPABILITIES: [&str; 28] = [
     "sharding",
     "oads",
     "observability",
-    "ha-tr",
+    "transaction-replay",
 ];
 
 fn base_config() -> ProxyConfig {

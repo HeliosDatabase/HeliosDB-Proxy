@@ -991,6 +991,7 @@ async fn an_idle_session_holds_no_shard_connection() {
     let cluster = Cluster::start(3).await;
     let mut config = cluster.config(None);
     config.pool_mode.mode = crate::config::PoolingMode::Transaction;
+    config.pool_mode.reset_on_owner_change = false;
     let server = ProxyServer::new(config.clone()).unwrap();
     let mut client = PgClient::connect(&server, &config).await;
     let answer = client.query("SELECT region FROM accounts").await;

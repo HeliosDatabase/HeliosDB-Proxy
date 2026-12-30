@@ -102,6 +102,7 @@ impl Default for RetentionConfig {
 
 /// Per-session or per-request staging buffer ensuring only **committed**
 /// transactions (simple, extended, or gateway) are sent to the mirror.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct TxMirrorBuffer {
     origin: Option<MirrorOrigin>,
@@ -109,6 +110,7 @@ pub struct TxMirrorBuffer {
     statements: Vec<MirrorStatement>,
 }
 
+#[cfg(test)]
 impl TxMirrorBuffer {
     /// Start staging writes for a transaction begun at `flip_epoch`.
     pub fn begin(&mut self, origin: MirrorOrigin, flip_epoch: u64) {
@@ -132,16 +134,6 @@ impl TxMirrorBuffer {
     pub fn rollback(&mut self) {
         self.origin = None;
         self.statements.clear();
-    }
-
-    /// Number of staged write statements.
-    pub fn len(&self) -> usize {
-        self.statements.len()
-    }
-
-    /// Whether no writes are currently staged.
-    pub fn is_empty(&self) -> bool {
-        self.statements.is_empty()
     }
 
     /// Take the staged writes as a [`CommittedTx`] ready for

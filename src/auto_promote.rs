@@ -416,6 +416,7 @@ pub struct PromotionVoteStore {
 
 impl PromotionVoteStore {
     /// Non-durable store for isolated unit tests and stateless callers.
+    #[cfg(test)]
     pub fn in_memory() -> Self {
         Self {
             path: None,
@@ -444,10 +445,6 @@ impl PromotionVoteStore {
             path: Some(path),
             state,
         })
-    }
-
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
     }
 
     pub fn state(&self) -> &PersistedVoteState {
@@ -608,6 +605,7 @@ pub fn pick_candidate_with_policy(
 
 /// Choose the standby with the highest replay LSN (preferring sync standbys and
 /// higher operator `priority`, ties: configured order) and apply the lag gate.
+#[cfg(test)]
 pub fn pick_candidate(
     nodes: &[PromoNode],
     cands: &[Candidate],
@@ -818,6 +816,7 @@ async fn do_promote(
 /// Every configured node is probed. A disabled one gets no traffic from this
 /// proxy and is never promoted, but while it runs as a primary other clients
 /// may write to it: no standby is promoted beside it.
+#[cfg(test)]
 pub async fn attempt(
     cfg: &AutoPromoteConfig,
     topo: &TopologyConfig,

@@ -131,31 +131,6 @@ fn test_module_01_connection_pooling_config() {
     }
 }
 
-/// Module 02 — Load Balancer (round-robin, latency-based, read/write split).
-#[test]
-#[allow(deprecated)]
-fn test_module_02_load_balancer_config() {
-    use heliosdb_proxy::load_balancer::{
-        LoadBalancer, LoadBalancerConfig as LbCfg, RoutingStrategy,
-    };
-
-    let lb = LoadBalancer::new(LbCfg {
-        read_write_split: true,
-        read_strategy: RoutingStrategy::RoundRobin,
-        write_strategy: RoutingStrategy::PrimaryOnly,
-        ..Default::default()
-    });
-    drop(lb);
-
-    let lb2 = LoadBalancer::new(LbCfg {
-        read_write_split: false,
-        read_strategy: RoutingStrategy::LatencyBased,
-        write_strategy: RoutingStrategy::PrimaryOnly,
-        ..Default::default()
-    });
-    drop(lb2);
-}
-
 /// Module 03 — Health Checker (configurable query, thresholds).
 #[test]
 fn test_module_03_health_checker_config() {
@@ -183,24 +158,6 @@ fn test_module_03_health_checker_config() {
         check_query: "SELECT 1".to_string(),
         ..Default::default()
     });
-}
-
-/// Module 04 — Request Pipeline (deprecated library-only stub; removal in 4.0).
-#[allow(deprecated)]
-#[test]
-fn test_module_04_request_pipeline_config() {
-    use heliosdb_proxy::pipeline::{PipelineConfig, RequestPipeline};
-
-    let cfg = PipelineConfig {
-        max_depth: 32,
-        enabled: true,
-        ..Default::default()
-    };
-    assert!(cfg.enabled);
-    assert_eq!(cfg.max_depth, 32);
-
-    let pipeline = RequestPipeline::new(cfg);
-    assert_eq!(pipeline.depth(42), 0);
 }
 
 /// Module 05 — Batch Operations (auto-coalesces INSERTs).

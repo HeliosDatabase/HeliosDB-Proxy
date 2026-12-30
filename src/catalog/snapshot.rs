@@ -10,8 +10,8 @@
 
 use std::collections::HashMap;
 
-use super::unsupported::{is_unsupported_sqlstate, UnsupportedBackend};
-use crate::backend::{BackendClient, BackendError, QueryResult, TextValue};
+use super::unsupported::{classify_backend_error, CatalogError, UnsupportedBackend};
+use crate::backend::{BackendClient, QueryResult, TextValue};
 
 /// Which relations a catalog snapshot read covers.
 #[derive(Debug, Clone, Copy)]
@@ -198,32 +198,6 @@ pub struct ForeignKeyMeta {
 pub type CatalogTable = TableMeta;
 /// Type alias preserving `CatalogColumn` naming for gateway callers.
 pub type CatalogColumn = ColumnMeta;
-/// Type alias preserving `CatalogIndex` naming for gateway callers.
-pub type CatalogIndex = IndexMeta;
-/// Type alias preserving `CatalogForeignKey` naming for gateway callers.
-pub type CatalogForeignKey = ForeignKeyMeta;
-
-/// Failure returned by out-of-band catalog snapshot or dependency queries.
-#[derive(Debug, thiserror::Error)]
-pub enum CatalogError {
-    /// The backend does not implement PostgreSQL's system catalogs or returned
-    /// a canned non-matching column shape.
-    #[error(transparent)]
-    Unsupported(#[from] UnsupportedBackend),
-    /// Transport, timeout, or transient backend execution failure.
-    #[error("catalog query failed: {0}")]
-    Backend(#[from] BackendError),
-    /// A catalog row had a missing or unparseable value.
-    #[error("unexpected catalog row: {0}")]
-    Shape(String),
-}
-
-impl CatalogError {
-    /// Whether the failure classifies the backend as lacking PostgreSQL catalog support.
-    pub fn is_unsupported(&self) -> bool {
-        matches!(self, Self::Unsupported(_))
-    }
-}
 
 /// Whether `data_type` (a `pg_catalog.format_type` spelling) names a pgvector
 /// column type (`vector`, `halfvec`, `sparsevec`) in any schema (e.g.
@@ -486,17 +460,6 @@ pub(crate) fn foreign_keys_query(cte: &str) -> String {
     )
 }
 
-pub(crate) fn classify_backend_error(client: &BackendClient, err: BackendError) -> CatalogError {
-    if let Some(code) = client.last_error_sqlstate() {
-        if is_unsupported_sqlstate(code.as_bytes()) {
-            return CatalogError::Unsupported(UnsupportedBackend::new(format!(
-                "SQLSTATE {code}: {err}"
-            )));
-        }
-    }
-    CatalogError::Backend(err)
-}
-
 fn verify_select_shape(
     result: &QueryResult,
     what: &str,
@@ -690,19 +653,6 @@ pub async fn discover_catalog(
     let mut out: Vec<TableMeta> = tables.into_values().collect();
     out.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
     Ok(CatalogSnapshot { tables: out })
-}
-
-/// Convenience wrapper returning the discovered [`TableMeta`] list directly.
-pub async fn read_catalog(
-    client: &mut BackendClient,
-    scope: CatalogScope<'_>,
-    kinds: RelationKinds,
-    parts: CatalogParts,
-    max_tables: usize,
-) -> Result<Vec<TableMeta>, CatalogError> {
-    Ok(discover_catalog(client, scope, kinds, parts, max_tables)
-        .await?
-        .tables)
 }
 
 fn cell<'r>(row: &'r [TextValue], i: usize, what: &str) -> Result<&'r str, CatalogError> {

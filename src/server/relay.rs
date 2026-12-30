@@ -1292,8 +1292,7 @@ impl ProxyServer {
                 if !state.commit_outcome_ready.contains(&ready_key) {
                     if let Some(bc) = conns.get_mut(&target).filter(|b| !b.hot_standby) {
                         if let Err(e) =
-                            Self::ensure_commit_outcome_table(bc, state, config, &target, &db)
-                                .await
+                            Self::ensure_commit_outcome_table(bc, state, config, &target, &db).await
                         {
                             Self::record_backend_failure_class(
                                 state,
@@ -1867,37 +1866,37 @@ impl ProxyServer {
                 && state.backend_pool.is_some()
                 && backend.pending_owner_reset
             {
-                    let reset_sql = if backend.owner_role_changed || backend.applied_guc_role {
-                        let base = config.pool_mode.reset_query.trim();
-                        let base = if base.is_empty() { "DISCARD ALL" } else { base };
-                        format!("RESET SESSION AUTHORIZATION; RESET ROLE; {base}")
-                    } else {
-                        config.pool_mode.reset_query.clone()
-                    };
-                    match Box::pin(Self::reset_backend(
-                        &mut backend.stream,
-                        &reset_sql,
-                        state.limits.backend_write_timeout,
-                        state.limits.max_backend_frame_bytes,
-                    ))
-                    .await
-                    {
-                        Ok(_) => {
-                            backend.pending_owner_reset = false;
-                            backend.owner_role_changed = false;
-                            backend.dirty = false;
-                            backend.non_guc_dirty = false;
-                            backend.session_locks = false;
-                            backend.prepared.clear();
-                            backend.prepared_sigs_clear();
-                            backend.stale.clear();
-                            None
-                        }
-                        Err(e) => Some(format!("Backend owner-change reset error: {e}")),
-                    }
+                let reset_sql = if backend.owner_role_changed || backend.applied_guc_role {
+                    let base = config.pool_mode.reset_query.trim();
+                    let base = if base.is_empty() { "DISCARD ALL" } else { base };
+                    format!("RESET SESSION AUTHORIZATION; RESET ROLE; {base}")
                 } else {
-                    None
+                    config.pool_mode.reset_query.clone()
                 };
+                match Box::pin(Self::reset_backend(
+                    &mut backend.stream,
+                    &reset_sql,
+                    state.limits.backend_write_timeout,
+                    state.limits.max_backend_frame_bytes,
+                ))
+                .await
+                {
+                    Ok(_) => {
+                        backend.pending_owner_reset = false;
+                        backend.owner_role_changed = false;
+                        backend.dirty = false;
+                        backend.non_guc_dirty = false;
+                        backend.session_locks = false;
+                        backend.prepared.clear();
+                        backend.prepared_sigs_clear();
+                        backend.stale.clear();
+                        None
+                    }
+                    Err(e) => Some(format!("Backend owner-change reset error: {e}")),
+                }
+            } else {
+                None
+            };
             #[cfg(not(feature = "pool-modes"))]
             let owner_reset_err: Option<String> = None;
 
@@ -3078,8 +3077,7 @@ impl ProxyServer {
                 if !state.commit_outcome_ready.contains(&ready_key) {
                     if let Some(bc) = conns.get_mut(&target).filter(|b| !b.hot_standby) {
                         if let Err(e) =
-                            Self::ensure_commit_outcome_table(bc, state, config, &target, &db)
-                                .await
+                            Self::ensure_commit_outcome_table(bc, state, config, &target, &db).await
                         {
                             Self::record_backend_failure_class(
                                 state,

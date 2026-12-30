@@ -53,6 +53,12 @@ static OUTCOMES: [[AtomicU64; CacheOutcome::COUNT]; GatewayKind::COUNT] = [
 ];
 
 /// Count one `gateway` request that left the cache as `outcome`.
+#[cfg(any(
+    test,
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "graphql-gateway"
+))]
 pub fn record(gateway: GatewayKind, outcome: CacheOutcome) {
     OUTCOMES[gateway.index()][outcome.index()].fetch_add(1, Ordering::Relaxed);
 }
@@ -102,6 +108,11 @@ pub fn stats_json() -> serde_json::Value {
 }
 
 /// Why a statement is not eligible for a gateway's result cache.
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "graphql-gateway"
+))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ineligible {
     /// Names a system catalog (`pg_catalog`, `information_schema`, `pg_*`).
@@ -120,8 +131,6 @@ pub enum Ineligible {
     Volatile,
     /// Invokes a function call.
     Calls,
-    /// Mutates session state.
-    SessionState,
     /// `trust_backend_read_effects` is off and statement is not a literal scalar `SELECT`.
     Untrusted,
     /// Backend does not support catalog dependency resolution and `dependency_resolution_unsupported` is not `"names"`.
@@ -130,6 +139,11 @@ pub enum Ineligible {
     UnresolvableDependencies,
 }
 
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "graphql-gateway"
+))]
 impl Ineligible {
     /// Machine-readable snake_case reason label (used in `EXPLAIN (HELIOS)` and diagnostics).
     pub const fn as_str(self) -> &'static str {
@@ -142,7 +156,6 @@ impl Ineligible {
             Ineligible::NotPlainRead => "not_plain_read",
             Ineligible::Volatile => "volatile_call",
             Ineligible::Calls => "function_call",
-            Ineligible::SessionState => "session_state",
             Ineligible::Untrusted => "trust_backend_read_effects_off",
             Ineligible::UnsupportedDependencies => "dependency_resolution_unsupported",
             Ineligible::UnresolvableDependencies => "unresolvable_dependencies",
@@ -151,9 +164,7 @@ impl Ineligible {
 }
 
 #[cfg(feature = "query-cache")]
-pub use rules::{
-    CacheRules, GatewayDepCache, GatewayKey, GatewayLookup, GatewayResultCache, StoreTicket,
-};
+pub use rules::{CacheRules, GatewayDepCache, GatewayKey, GatewayLookup, GatewayResultCache};
 
 #[cfg(feature = "query-cache")]
 mod rules {
@@ -403,19 +414,18 @@ mod rules {
 
     /// Lookup result from [`GatewayResultCache`].
     pub enum GatewayLookup {
-        /// Cached JSON payload, its current age, and the primary LSN observed
-        /// when the entry was produced (`0` when unknown).
+        /// Cached JSON payload (and, in unit tests, the primary LSN observed
+        /// when the entry was produced, `0` when unknown).
         Hit {
             data: Bytes,
-            age: Duration,
+            #[cfg(test)]
             lsn: u64,
         },
         /// Cache miss: execute on the backend, call [`GatewayResultCache::resolve_miss_dependencies`]
-        /// before running the statement, and pass this ticket to [`GatewayResultCache::store`]
-        /// (or [`GatewayResultCache::store_at_lsn`]).
+        /// before running the statement, and pass this ticket to [`GatewayResultCache::store_at_lsn`].
         Miss(Box<StoreTicket>),
         /// Bypassed without consulting or populating the cache.
-        Bypass(Option<Ineligible>),
+        Bypass,
     }
 
     #[derive(Debug)]
@@ -469,6 +479,7 @@ mod rules {
         }
 
         /// Cap cached entry lifetime to `ttl` (shorter `[cache]` / table TTLs still apply).
+        #[cfg(feature = "graphql-gateway")]
         pub fn with_max_ttl(mut self, ttl: Duration) -> Self {
             let secs = ttl.as_secs().max(1);
             self.ttl_secs = Some(secs);
@@ -480,16 +491,6 @@ mod rules {
         pub fn with_dependency_resolver(mut self, resolver: Option<Arc<GatewayDepCache>>) -> Self {
             self.dep_cache = resolver;
             self
-        }
-
-        /// Underlying eligibility rules.
-        pub fn rules(&self) -> &CacheRules {
-            &self.rules
-        }
-
-        /// Underlying `QueryCache`.
-        pub fn query_cache(&self) -> &Arc<QueryCache> {
-            &self.cache
         }
 
         /// Domain-separated 32-byte SHA-256 namespace for `key`.
@@ -534,6 +535,7 @@ mod rules {
         }
 
         /// Look up `sql` under `key`, recording `hit`, `miss`, or `bypass`.
+        #[cfg(any(test, feature = "graphql-gateway"))]
         pub async fn lookup(&self, sql: &str, key: &GatewayKey<'_>) -> GatewayLookup {
             self.lookup_hinted(sql, key, self.ttl_secs, self.ttl_hint.as_deref(), None)
                 .await
@@ -553,6 +555,7 @@ mod rules {
         }
 
         /// Look up `sql` under `key` with an explicit per-call `ttl` cap.
+        #[cfg(feature = "graphql-gateway")]
         pub async fn lookup_capped(
             &self,
             sql: &str,
@@ -564,6 +567,7 @@ mod rules {
 
         /// Look up `sql` under `key` with an explicit per-call `ttl` cap and
         /// optional causal `min_lsn` floor.
+        #[cfg(feature = "graphql-gateway")]
         pub async fn lookup_capped_with_min_lsn(
             &self,
             sql: &str,
@@ -586,9 +590,9 @@ mod rules {
             hint: Option<&str>,
             min_lsn: Option<u64>,
         ) -> GatewayLookup {
-            if let Err(why) = self.rules.verdict(sql) {
+            if let Err(_why) = self.rules.verdict(sql) {
                 record(self.gateway, CacheOutcome::Bypass);
-                return GatewayLookup::Bypass(Some(why));
+                return GatewayLookup::Bypass;
             }
 
             let epoch = self.cache.generations().global_generation();
@@ -599,9 +603,9 @@ mod rules {
             if let Some(dep_cache) = &self.dep_cache {
                 match dep_cache.inspect(&self.identity, sql, epoch, now) {
                     DepCheck::NamesOnly => {}
-                    DepCheck::Bypass(why) => {
+                    DepCheck::Bypass(_why) => {
                         record(self.gateway, CacheOutcome::Bypass);
-                        return GatewayLookup::Bypass(Some(why));
+                        return GatewayLookup::Bypass;
                     }
                     DepCheck::Fresh { known } => {
                         known_deps = known;
@@ -645,8 +649,8 @@ mod rules {
                             if min_lsn.is_none_or(|req| entry_lsn >= req) {
                                 record(self.gateway, CacheOutcome::Hit);
                                 return GatewayLookup::Hit {
-                                    age: result.cached_at.elapsed(),
                                     data,
+                                    #[cfg(test)]
                                     lsn: entry_lsn,
                                 };
                             }
@@ -668,7 +672,7 @@ mod rules {
 
             if !prep.storable() {
                 record(self.gateway, CacheOutcome::Bypass);
-                return GatewayLookup::Bypass(None);
+                return GatewayLookup::Bypass;
             }
 
             if pending_deps.is_none()
@@ -676,7 +680,7 @@ mod rules {
                 && !self.cache.add_resolved_dependencies(&mut prep, &known_deps)
             {
                 record(self.gateway, CacheOutcome::Bypass);
-                return GatewayLookup::Bypass(Some(Ineligible::UnresolvableDependencies));
+                return GatewayLookup::Bypass;
             }
 
             record(self.gateway, CacheOutcome::Miss);
@@ -770,6 +774,7 @@ mod rules {
         /// Store the fetched JSON payload `data` (`rows` rows) for `sql` using `ticket`.
         ///
         /// Equivalent to [`Self::store_at_lsn`] with `lsn = 0` (unknown primary LSN).
+        #[cfg(any(test, feature = "graphql-gateway"))]
         pub async fn store(&self, sql: &str, ticket: Box<StoreTicket>, data: Bytes, rows: usize) {
             self.store_at_lsn(sql, ticket, data, rows, 0).await;
         }

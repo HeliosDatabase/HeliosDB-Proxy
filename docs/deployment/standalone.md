@@ -56,7 +56,7 @@ cargo build --release --features "all-features,postgres-topology,oads,observabil
 ### Lightweight HA Build
 
 ```bash
-cargo build --release --features "pool-modes,ha-tr,postgres-topology"
+cargo build --release --features "pool-modes,postgres-topology"
 ```
 
 See [Feature Flags](../feature-flags.md) for all available build options.

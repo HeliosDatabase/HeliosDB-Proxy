@@ -974,6 +974,7 @@ pub(crate) mod test_support {
         last.trim_matches('"').replace("\"\"", "\"")
     }
 
+    #[cfg(feature = "multi-tenancy")]
     pub(crate) fn conventional(sql: &str, status: u8) -> Vec<u8> {
         reply(sql, status, |spelling| {
             let name = relation(spelling);

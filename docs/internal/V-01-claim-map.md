@@ -219,7 +219,7 @@ the fenced JSON block below and fails the test suite if:
     ]
   },
   {
-    "capability": "ha-tr",
+    "capability": "transaction-replay",
     "wired_when_compiled": true,
     "runtime_hook": "Transaction Replay core path (tr_enabled)",
     "test_files": ["src/server/tests/tr_in_session.rs", "src/transaction_journal.rs"],

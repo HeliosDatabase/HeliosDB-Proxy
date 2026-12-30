@@ -3573,6 +3573,7 @@ async fn a_settings_proof_taken_on_reset_settings_survives_the_pool_reset() {
     let (mut relay, backend) = Relay::start_with(
         |c| {
             c.pool_mode.mode = crate::config::PoolingMode::Transaction;
+            c.pool_mode.reset_on_owner_change = false;
             c.cache.proof_ttl_ms = 60_000;
         },
         &[],
@@ -3648,6 +3649,7 @@ async fn a_reset_that_may_not_restore_the_settings_drops_the_parked_proof() {
         let (mut relay, backend) = Relay::start_with(
             |c| {
                 c.pool_mode.mode = crate::config::PoolingMode::Transaction;
+                c.pool_mode.reset_on_owner_change = false;
                 c.pool_mode.reset_query = reset_query.to_string();
                 c.cache.proof_ttl_ms = 60_000;
             },

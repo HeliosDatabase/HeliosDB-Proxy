@@ -1478,7 +1478,7 @@ impl HttpGateway {
                             Some(ticket),
                             Some(crate::gateway_cache::CacheOutcome::Miss),
                         ),
-                        crate::gateway_cache::GatewayLookup::Bypass(_) => (
+                        crate::gateway_cache::GatewayLookup::Bypass => (
                             Some(gw_cache),
                             None,
                             Some(crate::gateway_cache::CacheOutcome::Bypass),

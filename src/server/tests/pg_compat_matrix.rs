@@ -11,10 +11,10 @@
 
 use super::scripted_pg::{startup_bytes_with_params, wire};
 use super::*;
-use crate::catalog::{
-    discover_catalog, resolve_relation_dependencies, CatalogParts, CatalogScope, RelationKinds,
-    RESOLVER_COLUMNS, RESOLVER_TAG,
-};
+#[cfg(any(feature = "schema-routing", feature = "graphql-gateway"))]
+use crate::catalog::{discover_catalog, CatalogParts, CatalogScope, RelationKinds};
+#[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+use crate::catalog::{resolve_relation_dependencies, RESOLVER_COLUMNS, RESOLVER_TAG};
 use crate::config::{NodeRole, ProxyConfig, Strategy};
 use crate::protocol::{
     build_negotiate_protocol_version_frame, parse_shard_error_frame, CancelKeyData, ProtocolCodec,
@@ -30,6 +30,11 @@ use crate::sql_text::{names_system_catalog, VolatileScan};
 use std::sync::atomic::AtomicUsize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(any(
+    feature = "pool-modes",
+    feature = "schema-routing",
+    feature = "graphql-gateway"
+))]
 async fn read_simple_query(p: &mut TcpStream) -> String {
     let mut hdr = [0u8; 5];
     p.read_exact(&mut hdr).await.unwrap();
@@ -101,6 +106,12 @@ fn single_text_result(col: &str, val: Option<&str>, ready: u8) -> Vec<u8> {
     out
 }
 
+#[cfg(any(
+    feature = "schema-routing",
+    feature = "graphql-gateway",
+    feature = "query-cache",
+    feature = "edge-proxy"
+))]
 fn text_rows_frames(cols: &[(&str, u32)], rows: &[Vec<Option<&str>>], tag: &[u8]) -> Vec<u8> {
     let mut rd = (cols.len() as i16).to_be_bytes().to_vec();
     for &(name, oid) in cols {
@@ -725,146 +736,152 @@ role = "multi_writer"
     }
 
     // 3f. Stats-free discover_catalog fallback + generate_subscripts FK + u64 OID in deps.
-    let (c_stream, mut peer) = pair().await;
-    let mut client = crate::backend::BackendClient::from_tcp_for_test(c_stream);
-    let srv = tokio::spawn(async move {
-        let q0 = read_simple_query(&mut peer).await;
-        assert!(q0.contains("REPEATABLE READ"));
-        peer.write_all(&[wire(b'C', b"BEGIN\0"), wire(b'Z', b"T")].concat())
+    #[cfg(any(feature = "schema-routing", feature = "graphql-gateway"))]
+    {
+        let (c_stream, mut peer) = pair().await;
+        let mut client = crate::backend::BackendClient::from_tcp_for_test(c_stream);
+        let srv = tokio::spawn(async move {
+            let q0 = read_simple_query(&mut peer).await;
+            assert!(q0.contains("REPEATABLE READ"));
+            peer.write_all(&[wire(b'C', b"BEGIN\0"), wire(b'Z', b"T")].concat())
+                .await
+                .unwrap();
+
+            let q1 = read_simple_query(&mut peer).await;
+            assert!(q1.contains("pg_stat_all_tables"));
+            peer.write_all(
+                &[
+                    error_frame(
+                        "42P01",
+                        "relation \"pg_catalog.pg_stat_all_tables\" does not exist",
+                    ),
+                    wire(b'Z', b"E"),
+                ]
+                .concat(),
+            )
             .await
             .unwrap();
 
-        let q1 = read_simple_query(&mut peer).await;
-        assert!(q1.contains("pg_stat_all_tables"));
-        peer.write_all(
-            &[
-                error_frame(
-                    "42P01",
-                    "relation \"pg_catalog.pg_stat_all_tables\" does not exist",
-                ),
-                wire(b'Z', b"E"),
-            ]
-            .concat(),
+            let q_rb = read_simple_query(&mut peer).await;
+            assert_eq!(q_rb, "ROLLBACK");
+            peer.write_all(&[wire(b'C', b"ROLLBACK\0"), wire(b'Z', b"I")].concat())
+                .await
+                .unwrap();
+
+            let q_b2 = read_simple_query(&mut peer).await;
+            assert!(q_b2.contains("REPEATABLE READ"));
+            peer.write_all(&[wire(b'C', b"BEGIN\0"), wire(b'Z', b"T")].concat())
+                .await
+                .unwrap();
+
+            let q1_retry = read_simple_query(&mut peer).await;
+            assert!(!q1_retry.contains("pg_stat_all_tables"));
+            assert!(q1_retry.contains("crdb_internal"));
+            let mut r1 = text_rows_frames(
+                &[
+                    ("oid", 25),
+                    ("nspname", 25),
+                    ("relname", 25),
+                    ("relkind", 25),
+                    ("est_rows", 25),
+                    ("seq_scans", 25),
+                    ("idx_scans", 25),
+                    ("writes", 25),
+                ],
+                &[vec![
+                    Some("104"),
+                    Some("public"),
+                    Some("orders"),
+                    Some("r"),
+                    Some("0"),
+                    Some("0"),
+                    Some("0"),
+                    Some("0"),
+                ]],
+                b"SELECT 1\0",
+            );
+            r1.extend_from_slice(&wire(b'Z', b"T"));
+            peer.write_all(&r1).await.unwrap();
+
+            let q_fk = read_simple_query(&mut peer).await;
+            assert!(q_fk.contains("generate_subscripts(con.conkey, 1)"));
+            let mut r_fk = text_rows_frames(
+                &[
+                    ("oid", 25),
+                    ("conname", 25),
+                    ("ord", 25),
+                    ("attname", 25),
+                    ("ref_nspname", 25),
+                    ("ref_relname", 25),
+                    ("ref_attname", 25),
+                ],
+                &[],
+                b"SELECT 0\0",
+            );
+            r_fk.extend_from_slice(&wire(b'Z', b"T"));
+            peer.write_all(&r_fk).await.unwrap();
+
+            let q_commit = read_simple_query(&mut peer).await;
+            assert_eq!(q_commit, "COMMIT");
+            peer.write_all(&[wire(b'C', b"COMMIT\0"), wire(b'Z', b"I")].concat())
+                .await
+                .unwrap();
+        });
+        let snap = discover_catalog(
+            &mut client,
+            CatalogScope::Schemas(&[]),
+            RelationKinds::Stored,
+            CatalogParts {
+                columns: false,
+                indexes: false,
+                foreign_keys: true,
+            },
+            16,
         )
         .await
-        .unwrap();
-
-        let q_rb = read_simple_query(&mut peer).await;
-        assert_eq!(q_rb, "ROLLBACK");
-        peer.write_all(&[wire(b'C', b"ROLLBACK\0"), wire(b'Z', b"I")].concat())
-            .await
-            .unwrap();
-
-        let q_b2 = read_simple_query(&mut peer).await;
-        assert!(q_b2.contains("REPEATABLE READ"));
-        peer.write_all(&[wire(b'C', b"BEGIN\0"), wire(b'Z', b"T")].concat())
-            .await
-            .unwrap();
-
-        let q1_retry = read_simple_query(&mut peer).await;
-        assert!(!q1_retry.contains("pg_stat_all_tables"));
-        assert!(q1_retry.contains("crdb_internal"));
-        let mut r1 = text_rows_frames(
-            &[
-                ("oid", 25),
-                ("nspname", 25),
-                ("relname", 25),
-                ("relkind", 25),
-                ("est_rows", 25),
-                ("seq_scans", 25),
-                ("idx_scans", 25),
-                ("writes", 25),
-            ],
-            &[vec![
-                Some("104"),
-                Some("public"),
-                Some("orders"),
-                Some("r"),
-                Some("0"),
-                Some("0"),
-                Some("0"),
-                Some("0"),
-            ]],
-            b"SELECT 1\0",
-        );
-        r1.extend_from_slice(&wire(b'Z', b"T"));
-        peer.write_all(&r1).await.unwrap();
-
-        let q_fk = read_simple_query(&mut peer).await;
-        assert!(q_fk.contains("generate_subscripts(con.conkey, 1)"));
-        let mut r_fk = text_rows_frames(
-            &[
-                ("oid", 25),
-                ("conname", 25),
-                ("ord", 25),
-                ("attname", 25),
-                ("ref_nspname", 25),
-                ("ref_relname", 25),
-                ("ref_attname", 25),
-            ],
-            &[],
-            b"SELECT 0\0",
-        );
-        r_fk.extend_from_slice(&wire(b'Z', b"T"));
-        peer.write_all(&r_fk).await.unwrap();
-
-        let q_commit = read_simple_query(&mut peer).await;
-        assert_eq!(q_commit, "COMMIT");
-        peer.write_all(&[wire(b'C', b"COMMIT\0"), wire(b'Z', b"I")].concat())
-            .await
-            .unwrap();
-    });
-    let snap = discover_catalog(
-        &mut client,
-        CatalogScope::Schemas(&[]),
-        RelationKinds::Stored,
-        CatalogParts {
-            columns: false,
-            indexes: false,
-            foreign_keys: true,
-        },
-        16,
-    )
-    .await
-    .expect("stats-free fallback succeeds");
-    srv.await.unwrap();
-    assert_eq!(snap.tables.len(), 1);
-    assert_eq!(snap.tables[0].name, "orders");
+        .expect("stats-free fallback succeeds");
+        srv.await.unwrap();
+        assert_eq!(snap.tables.len(), 1);
+        assert_eq!(snap.tables[0].name, "orders");
+    }
 
     // 3g. 64-bit OID + schema-based filter in catalog::deps.
-    let (c_dep, mut p_dep) = pair().await;
-    let mut dep_client = crate::backend::BackendClient::from_tcp_for_test(c_dep);
-    tokio::spawn(async move {
-        let mut hdr = [0u8; 5];
-        p_dep.read_exact(&mut hdr).await.unwrap();
-        let len = u32::from_be_bytes(hdr[1..].try_into().unwrap()) as usize;
-        let mut body = vec![0u8; len - 4];
-        p_dep.read_exact(&mut body).await.unwrap();
-        let sql = String::from_utf8_lossy(&body[..body.len() - 1]);
-        assert!(sql.starts_with(RESOLVER_TAG));
-        assert!(sql.contains("crdb_internal"));
-        assert!(!sql.contains("c.oid < "));
-        let cols: Vec<(&str, u32)> = RESOLVER_COLUMNS.to_vec();
-        let mut out = text_rows_frames(
-            &cols,
-            &[vec![
-                Some("1"),
-                Some("orders"),
-                Some("900000000000000001"), // > u32::MAX (CockroachDB u64 OID)
-                Some("r"),
-                Some("f"),
-                Some("{orders}"),
-                None,
-            ]],
-            b"SELECT 1\0",
-        );
-        out.extend_from_slice(&wire(b'Z', b"I"));
-        p_dep.write_all(&out).await.unwrap();
-    });
-    let deps = resolve_relation_dependencies(&mut dep_client, &["orders".to_string()])
-        .await
-        .expect("u64 OID parses cleanly");
-    assert_eq!(&*deps[0].deps, &["orders"]);
+    #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+    {
+        let (c_dep, mut p_dep) = pair().await;
+        let mut dep_client = crate::backend::BackendClient::from_tcp_for_test(c_dep);
+        tokio::spawn(async move {
+            let mut hdr = [0u8; 5];
+            p_dep.read_exact(&mut hdr).await.unwrap();
+            let len = u32::from_be_bytes(hdr[1..].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len - 4];
+            p_dep.read_exact(&mut body).await.unwrap();
+            let sql = String::from_utf8_lossy(&body[..body.len() - 1]);
+            assert!(sql.starts_with(RESOLVER_TAG));
+            assert!(sql.contains("crdb_internal"));
+            assert!(!sql.contains("c.oid < "));
+            let cols: Vec<(&str, u32)> = RESOLVER_COLUMNS.to_vec();
+            let mut out = text_rows_frames(
+                &cols,
+                &[vec![
+                    Some("1"),
+                    Some("orders"),
+                    Some("900000000000000001"), // > u32::MAX (CockroachDB u64 OID)
+                    Some("r"),
+                    Some("f"),
+                    Some("{orders}"),
+                    None,
+                ]],
+                b"SELECT 1\0",
+            );
+            out.extend_from_slice(&wire(b'Z', b"I"));
+            p_dep.write_all(&out).await.unwrap();
+        });
+        let deps = resolve_relation_dependencies(&mut dep_client, &["orders".to_string()])
+            .await
+            .expect("u64 OID parses cleanly");
+        assert_eq!(&*deps[0].deps, &["orders"]);
+    }
 }
 
 // =========================================================================
@@ -1158,115 +1175,118 @@ tls_sni = "ep-cool-leaf.us-east-2.aws.neon.tech"
     }
 
     // 8b. Partial catalog survival: `indexes` returns 42P01, yet discovered tables + columns survive.
-    let (c_cat, mut p_cat) = pair().await;
-    let mut cat_client = crate::backend::BackendClient::from_tcp_for_test(c_cat);
-    let srv_cat = tokio::spawn(async move {
-        assert!(read_simple_query(&mut p_cat)
-            .await
-            .contains("REPEATABLE READ"));
-        p_cat
-            .write_all(&[wire(b'C', b"BEGIN\0"), wire(b'Z', b"T")].concat())
-            .await
-            .unwrap();
+    #[cfg(any(feature = "schema-routing", feature = "graphql-gateway"))]
+    {
+        let (c_cat, mut p_cat) = pair().await;
+        let mut cat_client = crate::backend::BackendClient::from_tcp_for_test(c_cat);
+        let srv_cat = tokio::spawn(async move {
+            assert!(read_simple_query(&mut p_cat)
+                .await
+                .contains("REPEATABLE READ"));
+            p_cat
+                .write_all(&[wire(b'C', b"BEGIN\0"), wire(b'Z', b"T")].concat())
+                .await
+                .unwrap();
 
-        let _q1 = read_simple_query(&mut p_cat).await;
-        let mut t_resp = text_rows_frames(
-            &[
-                ("oid", 25),
-                ("nspname", 25),
-                ("relname", 25),
-                ("relkind", 25),
-                ("est_rows", 25),
-                ("seq_scans", 25),
-                ("idx_scans", 25),
-                ("writes", 25),
-            ],
-            &[vec![
-                Some("16384"),
-                Some("public"),
-                Some("users"),
-                Some("r"),
-                Some("10"),
-                Some("1"),
-                Some("0"),
-                Some("0"),
-            ]],
-            b"SELECT 1\0",
-        );
-        t_resp.extend_from_slice(&wire(b'Z', b"T"));
-        p_cat.write_all(&t_resp).await.unwrap();
-
-        let _q2 = read_simple_query(&mut p_cat).await;
-        let mut c_resp = text_rows_frames(
-            &[
-                ("oid", 25),
-                ("attname", 25),
-                ("data_type", 25),
-                ("not_null", 25),
-                ("has_default", 25),
-                ("primary_key", 25),
-            ],
-            &[vec![
-                Some("16384"),
-                Some("id"),
-                Some("bigint"),
-                Some("t"),
-                Some("f"),
-                Some("t"),
-            ]],
-            b"SELECT 1\0",
-        );
-        c_resp.extend_from_slice(&wire(b'Z', b"T"));
-        p_cat.write_all(&c_resp).await.unwrap();
-
-        let _q3 = read_simple_query(&mut p_cat).await;
-        p_cat
-            .write_all(
+            let _q1 = read_simple_query(&mut p_cat).await;
+            let mut t_resp = text_rows_frames(
                 &[
-                    error_frame("42P01", "relation \"pg_catalog.pg_am\" does not exist"),
-                    wire(b'Z', b"E"),
-                ]
-                .concat(),
-            )
-            .await
-            .unwrap();
+                    ("oid", 25),
+                    ("nspname", 25),
+                    ("relname", 25),
+                    ("relkind", 25),
+                    ("est_rows", 25),
+                    ("seq_scans", 25),
+                    ("idx_scans", 25),
+                    ("writes", 25),
+                ],
+                &[vec![
+                    Some("16384"),
+                    Some("public"),
+                    Some("users"),
+                    Some("r"),
+                    Some("10"),
+                    Some("1"),
+                    Some("0"),
+                    Some("0"),
+                ]],
+                b"SELECT 1\0",
+            );
+            t_resp.extend_from_slice(&wire(b'Z', b"T"));
+            p_cat.write_all(&t_resp).await.unwrap();
 
-        assert_eq!(read_simple_query(&mut p_cat).await, "ROLLBACK");
-        p_cat
-            .write_all(&[wire(b'C', b"ROLLBACK\0"), wire(b'Z', b"I")].concat())
-            .await
-            .unwrap();
+            let _q2 = read_simple_query(&mut p_cat).await;
+            let mut c_resp = text_rows_frames(
+                &[
+                    ("oid", 25),
+                    ("attname", 25),
+                    ("data_type", 25),
+                    ("not_null", 25),
+                    ("has_default", 25),
+                    ("primary_key", 25),
+                ],
+                &[vec![
+                    Some("16384"),
+                    Some("id"),
+                    Some("bigint"),
+                    Some("t"),
+                    Some("f"),
+                    Some("t"),
+                ]],
+                b"SELECT 1\0",
+            );
+            c_resp.extend_from_slice(&wire(b'Z', b"T"));
+            p_cat.write_all(&c_resp).await.unwrap();
 
-        let _q4 = read_simple_query(&mut p_cat).await;
-        let mut fk_resp = text_rows_frames(
-            &[
-                ("oid", 25),
-                ("conname", 25),
-                ("ord", 25),
-                ("attname", 25),
-                ("ref_nspname", 25),
-                ("ref_relname", 25),
-                ("ref_attname", 25),
-            ],
-            &[],
-            b"SELECT 0\0",
-        );
-        fk_resp.extend_from_slice(&wire(b'Z', b"I"));
-        p_cat.write_all(&fk_resp).await.unwrap();
-    });
-    let snap = discover_catalog(
-        &mut cat_client,
-        CatalogScope::Schemas(&[]),
-        RelationKinds::Stored,
-        CatalogParts::ALL,
-        16,
-    )
-    .await
-    .expect("partial catalog survival succeeds");
-    srv_cat.await.unwrap();
-    assert_eq!(snap.tables.len(), 1);
-    assert_eq!(snap.tables[0].columns.len(), 1);
-    assert_eq!(snap.tables[0].columns[0].name, "id");
+            let _q3 = read_simple_query(&mut p_cat).await;
+            p_cat
+                .write_all(
+                    &[
+                        error_frame("42P01", "relation \"pg_catalog.pg_am\" does not exist"),
+                        wire(b'Z', b"E"),
+                    ]
+                    .concat(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(read_simple_query(&mut p_cat).await, "ROLLBACK");
+            p_cat
+                .write_all(&[wire(b'C', b"ROLLBACK\0"), wire(b'Z', b"I")].concat())
+                .await
+                .unwrap();
+
+            let _q4 = read_simple_query(&mut p_cat).await;
+            let mut fk_resp = text_rows_frames(
+                &[
+                    ("oid", 25),
+                    ("conname", 25),
+                    ("ord", 25),
+                    ("attname", 25),
+                    ("ref_nspname", 25),
+                    ("ref_relname", 25),
+                    ("ref_attname", 25),
+                ],
+                &[],
+                b"SELECT 0\0",
+            );
+            fk_resp.extend_from_slice(&wire(b'Z', b"I"));
+            p_cat.write_all(&fk_resp).await.unwrap();
+        });
+        let snap = discover_catalog(
+            &mut cat_client,
+            CatalogScope::Schemas(&[]),
+            RelationKinds::Stored,
+            CatalogParts::ALL,
+            16,
+        )
+        .await
+        .expect("partial catalog survival succeeds");
+        srv_cat.await.unwrap();
+        assert_eq!(snap.tables.len(), 1);
+        assert_eq!(snap.tables[0].columns.len(), 1);
+        assert_eq!(snap.tables[0].columns[0].name, "id");
+    }
 }
 
 #[tokio::test]

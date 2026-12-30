@@ -204,10 +204,7 @@ impl MockPg {
                 }
             }
         });
-        Self {
-            addr,
-            stop: tx,
-        }
+        Self { addr, stop: tx }
     }
 }
 
@@ -421,7 +418,9 @@ async fn serve_mock_conn(mut sock: TcpStream, db: Arc<StdMutex<MockDb>>) -> std:
                     continue;
                 }
                 let Some((name, n1)) = cstr(&body) else { break };
-                let Some((sql, _)) = cstr(&body[n1..]) else { break };
+                let Some((sql, _)) = cstr(&body[n1..]) else {
+                    break;
+                };
                 st.stmts.insert(name.to_string(), sql.to_string());
                 sock.write_all(&wire(b'1', &[])).await?;
             }
@@ -429,8 +428,12 @@ async fn serve_mock_conn(mut sock: TcpStream, db: Arc<StdMutex<MockDb>>) -> std:
                 if skip_to_sync {
                     continue;
                 }
-                let Some((portal, n1)) = cstr(&body) else { break };
-                let Some((stmt, _)) = cstr(&body[n1..]) else { break };
+                let Some((portal, n1)) = cstr(&body) else {
+                    break;
+                };
+                let Some((stmt, _)) = cstr(&body[n1..]) else {
+                    break;
+                };
                 if let Some(sql) = st.stmts.get(stmt).cloned() {
                     st.portals.insert(portal.to_string(), sql);
                     sock.write_all(&wire(b'2', &[])).await?;
@@ -461,7 +464,9 @@ async fn serve_mock_conn(mut sock: TcpStream, db: Arc<StdMutex<MockDb>>) -> std:
                 if skip_to_sync {
                     continue;
                 }
-                let Some((portal, _)) = cstr(&body) else { break };
+                let Some((portal, _)) = cstr(&body) else {
+                    break;
+                };
                 let sql = st.portals.get(portal).cloned().unwrap_or_default();
                 let Some((resp, err)) = st.exec_sql(&sql, &db) else {
                     break;
@@ -510,12 +515,8 @@ impl PgClient {
         loop {
             while self.buf.len() >= 5 {
                 let tag = self.buf[0];
-                let len = u32::from_be_bytes([
-                    self.buf[1],
-                    self.buf[2],
-                    self.buf[3],
-                    self.buf[4],
-                ]) as usize;
+                let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]])
+                    as usize;
                 if self.buf.len() < 1 + len {
                     break;
                 }
@@ -603,7 +604,10 @@ async fn scrape_metrics(admin_addr: &str) -> String {
 
 fn metric_val(prom: &str, name: &str) -> u64 {
     prom.lines()
-        .find_map(|l| l.strip_prefix(name).and_then(|r| r.trim().parse::<u64>().ok()))
+        .find_map(|l| {
+            l.strip_prefix(name)
+                .and_then(|r| r.trim().parse::<u64>().ok())
+        })
         .unwrap_or(0)
 }
 
@@ -691,7 +695,9 @@ async fn simple_commit_after_cut_synthesizes_commit_and_preserves_guc() {
     assert_eq!((error_code(&f), st), (None, b'T'));
     let (f, st) = c.exchange(&pg_query("SET app.k = 'after_cut'")).await;
     assert_eq!((error_code(&f), st), (None, b'T'));
-    let (f, st) = c.exchange(&pg_query("INSERT INTO items VALUES ('r1')")).await;
+    let (f, st) = c
+        .exchange(&pg_query("INSERT INTO items VALUES ('r1')"))
+        .await;
     assert_eq!((error_code(&f), st), (None, b'T'));
 
     db.lock().unwrap().cut_once = Some(CutMode::AfterCommit);
@@ -711,12 +717,7 @@ async fn simple_commit_after_cut_synthesizes_commit_and_preserves_guc() {
         1,
     )
     .await;
-    wait_metric_eq(
-        &admin,
-        "heliosdb_proxy_tr_unknown_outcome_errors_total",
-        0,
-    )
-    .await;
+    wait_metric_eq(&admin, "heliosdb_proxy_tr_unknown_outcome_errors_total", 0).await;
 
     drop(c);
     srv.shutdown();
@@ -734,7 +735,9 @@ async fn simple_commit_before_cut_replays_once() {
 
     let (_, st) = c.exchange(&pg_query("BEGIN")).await;
     assert_eq!(st, b'T');
-    let (_, st) = c.exchange(&pg_query("INSERT INTO items VALUES ('r2')")).await;
+    let (_, st) = c
+        .exchange(&pg_query("INSERT INTO items VALUES ('r2')"))
+        .await;
     assert_eq!(st, b'T');
 
     db.lock().unwrap().cut_once = Some(CutMode::BeforeCommit);
@@ -749,12 +752,7 @@ async fn simple_commit_before_cut_replays_once() {
     )
     .await;
     wait_metric_eq(&admin, "heliosdb_proxy_tr_commit_outcome_replayed_total", 1).await;
-    wait_metric_eq(
-        &admin,
-        "heliosdb_proxy_tr_unknown_outcome_errors_total",
-        0,
-    )
-    .await;
+    wait_metric_eq(&admin, "heliosdb_proxy_tr_unknown_outcome_errors_total", 0).await;
 
     drop(c);
     srv.shutdown();
@@ -861,10 +859,7 @@ async fn non_replayable_tx_before_commit_cut_returns_40001_idle() {
             .1,
         b'T'
     );
-    assert_eq!(
-        c.exchange(&pg_query("SELECT random()")).await.1,
-        b'T'
-    );
+    assert_eq!(c.exchange(&pg_query("SELECT random()")).await.1, b'T');
 
     db.lock().unwrap().cut_once = Some(CutMode::BeforeCommit);
     let (f, st) = c.exchange(&pg_query("COMMIT")).await;
@@ -882,12 +877,7 @@ async fn non_replayable_tx_before_commit_cut_returns_40001_idle() {
         1,
     )
     .await;
-    wait_metric_eq(
-        &admin,
-        "heliosdb_proxy_tr_unknown_outcome_errors_total",
-        0,
-    )
-    .await;
+    wait_metric_eq(&admin, "heliosdb_proxy_tr_unknown_outcome_errors_total", 0).await;
 
     drop(c);
     srv.shutdown();
@@ -934,12 +924,7 @@ async fn disabled_by_default_returns_08007_with_zero_extra_sql() {
     assert_eq!(error_code(&f).as_deref(), Some("08007"));
     assert_eq!(db.lock().unwrap().stamp_inserts, 0);
 
-    wait_metric_eq(
-        &admin,
-        "heliosdb_proxy_tr_unknown_outcome_errors_total",
-        1,
-    )
-    .await;
+    wait_metric_eq(&admin, "heliosdb_proxy_tr_unknown_outcome_errors_total", 1).await;
 
     drop(c);
     srv.shutdown();
@@ -980,7 +965,9 @@ async fn live_pg_commit_outcome_cuts_zero_08007() {
             .await;
         assert_eq!(error_code(&f), None, "{f:?}");
         let (f, _) = c
-            .exchange(&pg_query("DROP TABLE IF EXISTS public.helios_commit_outcomes"))
+            .exchange(&pg_query(
+                "DROP TABLE IF EXISTS public.helios_commit_outcomes",
+            ))
             .await;
         assert_eq!(error_code(&f), None, "{f:?}");
     }
@@ -1086,7 +1073,10 @@ async fn live_pg_commit_outcome_cuts_zero_08007() {
         sock: TcpStream::connect(&listen).await.unwrap(),
         buf: BytesMut::with_capacity(4096),
     };
-    c.sock.write_all(&pg_startup(&pg_user, &pg_db)).await.unwrap();
+    c.sock
+        .write_all(&pg_startup(&pg_user, &pg_db))
+        .await
+        .unwrap();
     let _ = c.read_until_rfq().await;
     assert_eq!(c.exchange(&pg_query("BEGIN")).await.1, b'T');
     assert_eq!(
@@ -1097,7 +1087,11 @@ async fn live_pg_commit_outcome_cuts_zero_08007() {
     );
     drop_after_commit.store(true, Ordering::SeqCst);
     let (f, st) = c.exchange(&pg_query("COMMIT")).await;
-    assert_eq!((error_code(&f), st), (None, b'I'), "after-commit cut: {f:?}");
+    assert_eq!(
+        (error_code(&f), st),
+        (None, b'I'),
+        "after-commit cut: {f:?}"
+    );
     drop(c);
 
     // Case 2: restart proxy on shim first for before-commit cut.
@@ -1131,7 +1125,10 @@ async fn live_pg_commit_outcome_cuts_zero_08007() {
         sock: TcpStream::connect(&listen2).await.unwrap(),
         buf: BytesMut::with_capacity(4096),
     };
-    c2.sock.write_all(&pg_startup(&pg_user, &pg_db)).await.unwrap();
+    c2.sock
+        .write_all(&pg_startup(&pg_user, &pg_db))
+        .await
+        .unwrap();
     let _ = c2.read_until_rfq().await;
     assert_eq!(c2.exchange(&pg_query("BEGIN")).await.1, b'T');
     assert_eq!(
@@ -1142,7 +1139,11 @@ async fn live_pg_commit_outcome_cuts_zero_08007() {
     );
     drop_before_commit.store(true, Ordering::SeqCst);
     let (f, st) = c2.exchange(&pg_query("COMMIT")).await;
-    assert_eq!((error_code(&f), st), (None, b'I'), "before-commit cut: {f:?}");
+    assert_eq!(
+        (error_code(&f), st),
+        (None, b'I'),
+        "before-commit cut: {f:?}"
+    );
     wait_metric_eq(
         &admin_addr2,
         "heliosdb_proxy_tr_unknown_outcome_errors_total",

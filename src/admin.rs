@@ -120,17 +120,9 @@ pub struct AdminState {
     pub proxy_config: RwLock<Option<ProxyConfig>>,
     /// Round-robin counter for read load balancing
     read_lb_counter: AtomicUsize,
-    /// Registered command handlers
+    /// Registered command handlers (used in unit tests)
+    #[cfg(test)]
     commands: RwLock<HashMap<String, CommandHandler>>,
-    /// Deprecated since 3.1: a connection pool manager the data path never
-    /// used. Nothing reads it; `GET /pools` reports the data-path pool and
-    /// the real per-node connections.
-    #[cfg(feature = "pool-modes")]
-    #[deprecated(
-        since = "3.1.0",
-        note = "unused; `GET /pools` reports the data-path pool"
-    )]
-    pub pool_manager: RwLock<Option<Arc<crate::pool::ConnectionPoolManager>>>,
     /// Circuit-breaker manager. Attached at startup; `/api/circuit` reports
     /// each node's live circuit state (closed / open / half-open).
     #[cfg(feature = "circuit-breaker")]
@@ -309,6 +301,7 @@ pub struct ChaosOverride {
 }
 
 /// Command handler type
+#[cfg(test)]
 type CommandHandler = Arc<dyn Fn(&[&str]) -> Result<String> + Send + Sync>;
 
 /// Configuration snapshot for admin API
@@ -6325,6 +6318,7 @@ impl AdminServer {
     }
 
     /// Shutdown the admin server
+    #[cfg(test)]
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(());
     }
@@ -6384,8 +6378,6 @@ impl AdminState {
     #[allow(deprecated)] // `pool_manager`, kept for 3.0 compatibility
     pub fn new() -> Self {
         Self {
-            #[cfg(feature = "pool-modes")]
-            pool_manager: RwLock::new(None),
             node_health: RwLock::new(HashMap::new()),
             metrics: RwLock::new(ServerMetricsSnapshot {
                 connections_accepted: 0,
@@ -6434,6 +6426,7 @@ impl AdminState {
             }),
             proxy_config: RwLock::new(None),
             read_lb_counter: AtomicUsize::new(0),
+            #[cfg(test)]
             commands: RwLock::new(HashMap::new()),
             #[cfg(feature = "circuit-breaker")]
             circuit_breaker: RwLock::new(None),
@@ -6544,20 +6537,6 @@ impl AdminState {
     /// report its connections and counters. Wired by the server at startup
     /// in transaction and statement pooling modes.
     #[cfg(feature = "pool-modes")]
-    /// Before 3.1 this attached the connection pool manager `GET /pools`
-    /// reported; that manager served no session. Kept for compatibility: it
-    /// is stored and nothing reads it.
-    #[cfg(feature = "pool-modes")]
-    #[deprecated(
-        since = "3.1.0",
-        note = "unused; `GET /pools` reports the data-path pool"
-    )]
-    #[allow(deprecated)]
-    pub async fn with_pool_manager(&self, manager: Arc<crate::pool::ConnectionPoolManager>) {
-        *self.pool_manager.write().await = Some(manager);
-    }
-
-    #[cfg(feature = "pool-modes")]
     pub async fn with_backend_pool(&self, pool: Arc<crate::pool::BackendIdlePool>) {
         *self.backend_pool.write().await = Some(pool);
     }
@@ -6649,6 +6628,7 @@ impl AdminState {
     }
 
     /// Attach the switchover hold gate (`PX-W05`).
+    #[cfg(test)]
     pub async fn with_switchover(&self, gate: Arc<crate::switchover_buffer::SwitchoverBuffer>) {
         *self.switchover.write().await = Some(gate.clone());
         let mut barrier = self.planned_move_barrier.write().await;
@@ -6780,6 +6760,7 @@ impl AdminState {
     }
 
     /// Register a command handler
+    #[cfg(test)]
     pub async fn register_command<F>(&self, name: &str, handler: F)
     where
         F: Fn(&[&str]) -> Result<String> + Send + Sync + 'static,
@@ -6789,6 +6770,7 @@ impl AdminState {
     }
 
     /// Execute a command
+    #[cfg(test)]
     pub async fn execute_command(&self, name: &str, args: &[&str]) -> Result<String> {
         let commands = self.commands.read().await;
         match commands.get(name) {

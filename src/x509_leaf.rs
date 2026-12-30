@@ -290,6 +290,7 @@ pub fn parse_x509_validity(der: &[u8]) -> Result<X509Validity, String> {
 }
 
 /// Verify that `der`'s X.509 `Validity` window covers the current UTC clock.
+#[cfg(feature = "auth-proxy")]
 pub fn check_x509_validity(der: &[u8]) -> Result<X509Validity, String> {
     check_x509_validity_at(der, Utc::now().timestamp())
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# HeliosProxy live test — Transaction Replay (feature: ha-tr).
+# HeliosProxy live test — Transaction Replay (built-in in 4.0; no feature flag).
 #
 # Proves the write journal is populated on the query path AND that the journaled
 # writes can be re-applied via the replay engine (the same machinery the
@@ -9,8 +9,8 @@
 #   3. POST /api/replay over the window -> the journaled INSERT is re-executed
 #      on the target and the rows reappear.
 #
-# Usage:  ./tr-replay-test.sh /path/to/heliosdb-proxy  (binary built with the
-# `ha-tr` feature).
+# Usage:  ./tr-replay-test.sh /path/to/heliosdb-proxy  (built-in Transaction
+# Replay; no `ha-tr` feature flag required since 4.0).
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lib/temp.sh

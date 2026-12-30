@@ -38,14 +38,14 @@ step() { # name cmd...
 features_of() { case $1 in "") echo "";; *) echo "--features $1";; esac; }
 job_fmt()     { step fmt cargo +"$STABLE" fmt --check; }
 job_license() { step license python3 scripts/check-licenses.py; }
-job_check()   { for f in "" ha-tr all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology \
+job_check()   { for f in "" all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology \
                          all-features,postgres-topology,oads,observability; do
                   step "check-${f:-default}" cargo +"$STABLE" check $(features_of "$f"); done; }
-job_clippy()  { for f in "" ha-tr all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology \
+job_clippy()  { for f in "" all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology \
                          all-features,postgres-topology,oads,observability msrv-features; do
                   step "clippy-${f:-default}" cargo +"$STABLE" clippy $(features_of "$f") --tests -- -D warnings; done
                 step clippy-wasm-plugins cargo +"$STABLE" clippy --no-default-features --features wasm-plugins --tests -- -D warnings; }
-job_test()    { for f in "" ha-tr all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology \
+job_test()    { for f in "" all-features all-features,postgres-topology all-features,postgres-topology,heliosdb-topology \
                          all-features,postgres-topology,oads,observability; do
                   step "test-${f:-default}" cargo +"$STABLE" test $(features_of "$f"); done; }
 job_msrv()   { step msrv cargo +"$MSRV" check --locked --features msrv-features; }

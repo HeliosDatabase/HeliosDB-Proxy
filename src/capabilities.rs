@@ -230,11 +230,11 @@ pub fn manifest(config: &ProxyConfig) -> Vec<Capability> {
             Some("[observability] enabled = true; OTLP/HTTP JSON spans per HTTP /sql, GraphQL and MCP gateway request with W3C traceparent propagation; PG-wire client/shard span and per-node/shard timing helpers are available (daemon relay hookup pending)"),
         ),
         c(
-            "ha-tr",
-            cfg!(feature = "ha-tr"),
+            "transaction-replay",
             true,
+            config.tr_enabled,
             true,
-            Some("deprecated no-op; Transaction Replay ships in the default build"),
+            Some("always compiled; toggled at runtime by tr_enabled / tr_mode (replaced removed ha-tr feature in 4.0.0)"),
         ),
     ]
 }
@@ -392,8 +392,9 @@ mod tests {
         assert_eq!(obs.compiled, cfg!(feature = "observability"));
         assert!(!obs.enabled);
         assert_eq!(obs.wired, cfg!(feature = "observability"));
-        // ha-tr is the deprecated TR no-op.
-        assert!(get("ha-tr").note.unwrap_or("").contains("deprecated"));
+        // transaction-replay replaces the removed ha-tr no-op in 4.0.0.
+        let tr = get("transaction-replay");
+        assert!(tr.compiled && tr.enabled && tr.wired);
         // Disabled-by-default subsystems report enabled = false.
         assert!(!get("query-cache").enabled);
         assert!(!get("edge-proxy").enabled);
@@ -604,7 +605,8 @@ mod tests {
                 "heliosdb-topology" => cfg!(feature = "heliosdb-topology"),
                 "distribcache" => cfg!(feature = "distribcache"),
                 "mcp-tool-cache" => cfg!(feature = "query-cache"),
-                "mcp" | "mcp-memory" | "http-gateway" | "fleet" | "ha-tr" | "sharding" => true,
+                "mcp" | "mcp-memory" | "http-gateway" | "fleet" | "transaction-replay"
+                | "sharding" => true,
                 "oads" => cfg!(feature = "oads"),
                 "observability" => cfg!(feature = "observability"),
                 other => panic!("unexpected capability in manifest: {other}"),

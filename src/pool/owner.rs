@@ -245,13 +245,14 @@ impl ConnectionOwnerState {
 
     /// Returns `true` when persisted server-side state indicates non-GUC
     /// session mutations (`CREATE TEMP TABLE`, `LISTEN`, `WITH HOLD` cursors,
-    /// SQL `PREPARE`, direct `set_config(..., false)`, untracked `SET`s) or
-    /// session-level advisory locks that must be cleared by a full reset even
-    /// when the next borrower shares the exact same [`PoolOwnerKey`].
+    /// SQL `PREPARE`, direct `set_config(..., false)`, untracked `SET`s),
+    /// session-level advisory locks, or a live unnamed prepared statement that
+    /// must be cleared by a full reset even when the next borrower shares the
+    /// exact same [`PoolOwnerKey`].
     pub fn has_same_owner_reset_state(&self) -> bool {
-        self.prepared
-            .as_deref()
-            .is_some_and(|ps| ps.non_guc_dirty || ps.session_locks)
+        self.prepared.as_deref().is_some_and(|ps| {
+            ps.non_guc_dirty || ps.session_locks || ps.unnamed_sig.is_some() || ps.unnamed_untracked
+        })
     }
 
     /// Returns `true` when the connection must execute (or batch) a reset
@@ -379,6 +380,24 @@ mod tests {
         locks.mark_reset_complete(Some(owner.clone()));
         assert!(!locks.has_same_owner_reset_state());
         assert!(!locks.needs_reset_for(&owner));
+
+        // Tracked or untracked unnamed statements also force a fail-closed reset
+        // even for the exact same owner, while named `statements` alone do not.
+        let mut unnamed_tracked = ConnectionOwnerState::with_owner(owner.clone());
+        unnamed_tracked.set_prepared_state(Some(Box::new(PooledPreparedState {
+            unnamed_sig: Some(bytes::Bytes::from_static(b"sig")),
+            ..Default::default()
+        })));
+        assert!(unnamed_tracked.has_same_owner_reset_state());
+        assert!(unnamed_tracked.needs_reset_for(&owner));
+
+        let mut unnamed_untracked = ConnectionOwnerState::with_owner(owner.clone());
+        unnamed_untracked.set_prepared_state(Some(Box::new(PooledPreparedState {
+            unnamed_untracked: true,
+            ..Default::default()
+        })));
+        assert!(unnamed_untracked.has_same_owner_reset_state());
+        assert!(unnamed_untracked.needs_reset_for(&owner));
     }
 
     #[test]

@@ -29,9 +29,14 @@ fn parses(h: &Harness, sql: &str) -> usize {
         .count()
 }
 
+fn pooled_eager_reset(c: &mut ProxyConfig) {
+    pooled(c);
+    c.pool_mode.reset_on_owner_change = false;
+}
+
 #[tokio::test]
 async fn a_notice_reaches_the_client_and_the_batch_runs() {
-    let h = Harness::new(0, None, pooled).await;
+    let h = Harness::new(0, None, pooled_eager_reset).await;
     let mut a = prepared(&h, "s1", "select noticed").await;
     for _ in 0..2 {
         a.send(&[run("s1"), sync()].concat()).await;
@@ -43,7 +48,7 @@ async fn a_notice_reaches_the_client_and_the_batch_runs() {
 /// The table is gone: PostgreSQL fails the Bind and the session goes on.
 #[tokio::test]
 async fn a_refusal_answers_the_batch() {
-    let h = Harness::new(0, None, pooled).await;
+    let h = Harness::new(0, None, pooled_eager_reset).await;
     let mut a = prepared(&h, "s1", "select 1 from gone").await;
     refuse(&h, Some("gone"));
     for _ in 0..2 {
@@ -73,7 +78,7 @@ async fn a_refusal_answers_the_batch() {
 /// it is skipped up to the Sync, statements this connection lacks included.
 #[tokio::test]
 async fn a_refusal_in_an_open_cycle_waits_for_its_sync() {
-    let h = Harness::new(0, None, pooled).await;
+    let h = Harness::new(0, None, pooled_eager_reset).await;
     let mut a = prepared(&h, "s1", "select 1 from gone").await;
     a.send(&[parse("s2", "select 2"), sync()].concat()).await;
     assert_served(&a.until_ready().await, b'I');
@@ -101,7 +106,7 @@ async fn a_refusal_in_an_open_cycle_waits_for_its_sync() {
 #[tokio::test]
 async fn a_parse_that_waits_for_a_lock_is_no_node_fault() {
     let h = Harness::new(0, None, |c| {
-        pooled(c);
+        pooled_eager_reset(c);
         c.limits.reprepare_timeout_secs = 1;
     })
     .await;

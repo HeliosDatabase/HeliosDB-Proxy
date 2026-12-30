@@ -1742,7 +1742,7 @@ impl GraphQLEngine {
                             outcomes.push(CacheOutcome::Miss);
                             Some(t)
                         }
-                        GatewayLookup::Bypass(_) => {
+                        GatewayLookup::Bypass => {
                             outcomes.push(CacheOutcome::Bypass);
                             None
                         }

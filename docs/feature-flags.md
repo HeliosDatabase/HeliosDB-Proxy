@@ -23,7 +23,6 @@ All of the following are **off by default**. Enable them individually or via the
 | Feature | Pulls extra deps | Description |
 |---------|------------------|-------------|
 | `pool-modes` | None | Connection pooling modes (Session/Transaction/Statement). Enabled by default. |
-| `ha-tr` | None | **Deprecated no-op.** Transaction Replay (in-session recovery, journal, `/api/replay`, `/api/shadow`) ships in the default build and is toggled by `tr_enabled` in `proxy.toml`. The feature name is kept so downstream mappings keep resolving. |
 | `query-cache` | `lru`, `zstd`, `lz4_flex` | L1 hot / L2 warm / L3 semantic query result caching. Implies `pool-modes`. `zstd` and `lz4_flex` back the opt-in L2 payload compression (`[cache] l2_compression`). |
 | `routing-hints` | None | SQL comment-based query routing hints. |
 | `lag-routing` | None | Replica lag-aware routing with read-your-writes consistency. |
@@ -55,7 +54,7 @@ Topology providers are independent of each other. Choose one based on your backe
 
 Several major subsystems ship unconditionally in the core binary. They are switched on in `proxy.toml`, not by Cargo flags:
 
-- **Pooling & Verified Transaction Replay (`tr_mode`):** always compiled (`ha-tr` is a deprecated no-op).
+- **Pooling & Verified Transaction Replay (`tr_mode`):** always compiled (the deprecated `ha-tr` no-op flag was removed in `4.0.0`).
 - **SCRAM-SHA-256 client auth (`[auth] mode = "scram"`) & `[[hba]]` rules:** always compiled (`src/auth_scram.rs`).
 - **1-Hop Sharding (`[sharding]`, `heliosdb-proxy shard`):** `hdb_slot_v1`, `pg_hash`, list, range, schema, tenant routing, `-M prepared` fan-out, and per-shard standby offload.
 - **Multi-Proxy Fleet & Switchover (`[fleet]`, `[switchover]`, `heliosdb-proxy cluster`):** HMAC-SHA256 peer coordination, an optional majority vote before `[auto_promote]` promotes a standby, and switchover hold gates. The vote does not yet remember for whom a proxy has voted, so two proxies can both win in one outage: keep an external HA manager for fencing.
@@ -64,7 +63,7 @@ Several major subsystems ship unconditionally in the core binary. They are switc
 - **Runtime with one worker thread per CPU (`[runtime] mode = "thread_per_core"`, default since `3.6.0`):** enabled by default with `pin_cores = false` and `driver = "auto"` (`pin_cores = true` is recommended on dedicated Linux PostgreSQL hosts; `mode = "work_stealing"` remains available as an opt-out). Read at startup only. `GET /runtime` shows the workers, their CPUs and their connections. See [Runtime](configuration.md#runtime-runtime).
 - **Cursors and temporary tables across a failover (`[tr] restore_cursors`, `restore_temp_tables`):** both off by default. For a `WITH HOLD` cursor, transaction replay runs the cursor's query again and skips the rows already fetched, so the query needs a stable result order. A temporary table is created again only if it never received rows.
 - **Session list for fleet peers (`[fleet] session_migrate_enabled`, experimental):** off by default. When a proxy is drained with `SIGUSR2`, it sends the identity of each session (user, database and node) to its `[fleet] peers`, which keep it for `session_migrate_token_ttl_secs`. Nothing is restored to a client that reconnects: no settings, no prepared statements, no transaction.
-- **Library modules the daemon does not use:** `failover_controller` and the `CursorRestore` type of `cursor_restore`, for embedded use, and `pipeline`, which is `#[deprecated]` and will be removed in `4.0` (the extended-protocol `Flush`/`Sync` relay handles PG-wire pipelining).
+- **Library modules the daemon does not use:** `failover_controller` and the `CursorRestore` type of `cursor_restore`, for embedded use. (The deprecated `pipeline` and `load_balancer` modules were removed in `4.0.0`; the extended-protocol `Flush`/`Sync` relay handles PG-wire pipelining.)
 
 `[ha]` is rejected at startup in favor of `[topology]` + opt-in `[auto_promote]`.
 
@@ -86,7 +85,7 @@ Several major subsystems ship unconditionally in the core binary. They are switc
 | `all-features` | Every proxy feature module plus `heliosdb-topology`. Does **not** include `postgres-topology`, `oads`, or `observability` — add them explicitly for PostgreSQL/Patroni polling, OADS hooks, and OTLP tracing. |
 | `msrv-features` | MSRV CI verification bundle (`Rust 1.86`). Same as `all-features` **minus `wasm-plugins` and `ldap-auth`** (both pull heavy optional deps -- `wasmtime` and `ldap3` -- that slow the MSRV compile). |
 
-`all-features` expands to: `pool-modes`, `ha-tr`, `heliosdb-topology`, `query-cache`, `routing-hints`, `lag-routing`, `rate-limiting`, `circuit-breaker`, `query-analytics`, `multi-tenancy`, `auth-proxy`, `ldap-auth`, `query-rewriting`, `wasm-plugins`, `graphql-gateway`, `schema-routing`, `distribcache`, `anomaly-detection`, `edge-proxy`.
+`all-features` expands to: `pool-modes`, `heliosdb-topology`, `query-cache`, `routing-hints`, `lag-routing`, `rate-limiting`, `circuit-breaker`, `query-analytics`, `multi-tenancy`, `auth-proxy`, `ldap-auth`, `query-rewriting`, `wasm-plugins`, `graphql-gateway`, `schema-routing`, `distribcache`, `anomaly-detection`, `edge-proxy`.
 
 `msrv-features` expands to the same set **without** `wasm-plugins` and `ldap-auth`.
 
@@ -108,13 +107,13 @@ Enables three connection pooling modes that control when backend connections are
 
 Includes prepared statement tracking, connection reset sequences, lease management, and pool hardening. Statement mode returns the connection after every statement, so no transaction block may stay open across statements: a lone `BEGIN` / `START TRANSACTION` is refused with `0A000`, and a request that leaves a block open ends its session (FATAL `0A000`), as in PgBouncer's statement mode. See `[pool_mode]` in [configuration.md](configuration.md#pool-mode-pool_mode).
 
-### `ha-tr` -- deprecated no-op (Transaction Replay is in the default build)
+### Transaction Replay (`tr_enabled` / `tr_mode`, always compiled)
 
-**Modules (always compiled since the post-1.7.0 change):** `src/transaction_journal.rs`,
+**Modules (always compiled; the deprecated `ha-tr` feature flag was removed in `4.0.0`):** `src/transaction_journal.rs`,
 `src/failover_replay.rs`, `src/replay/`, `src/session_migrate.rs`, `src/cursor_restore.rs`,
 `src/upgrade_orchestrator/`, `src/shadow_execute/`.
 
-Transaction Replay is **on by default**; the `ha-tr` cargo feature gates nothing. The
+Transaction Replay is **on by default**. The
 runtime switch is `tr_enabled` in `proxy.toml` (`--tr=false` on the CLI). Setting it to
 `false` stops write journaling, forces the effective `tr_mode` to `none`, and makes
 `POST /api/replay` return `503`. `POST /api/shadow` stays available: it is an explicit
@@ -395,17 +394,17 @@ Included: connection pooling (Session/Transaction/Statement), load balancing, he
 Connection pooling with full failover protection and topology discovery.
 
 ```bash
-cargo build --release --features "pool-modes,ha-tr,postgres-topology"
+cargo build --release --features "pool-modes,postgres-topology"
 ```
 
-Included: all of the above plus the Transaction Replay journal and operator replay tooling, and automatic primary discovery via PostgreSQL polling. (In-session replay itself is core.)
+Included: all of the above plus the built-in Transaction Replay journal and operator replay tooling, and automatic primary discovery via PostgreSQL polling. (Transaction replay is core in 4.0.)
 
 ### Intelligent Query Proxy
 
 Adds query-level intelligence to the HA proxy.
 
 ```bash
-cargo build --release --features "pool-modes,ha-tr,postgres-topology,query-cache,routing-hints,lag-routing,query-analytics"
+cargo build --release --features "pool-modes,postgres-topology,query-cache,routing-hints,lag-routing,query-analytics"
 ```
 
 Included: all of the above plus query caching, routing hints, lag-aware routing, and query analytics.
@@ -415,7 +414,7 @@ Included: all of the above plus query caching, routing hints, lag-aware routing,
 Full security and multi-tenancy stack.
 
 ```bash
-cargo build --release --features "pool-modes,ha-tr,postgres-topology,query-cache,routing-hints,lag-routing,query-analytics,rate-limiting,circuit-breaker,multi-tenancy,auth-proxy,ldap-auth,query-rewriting,anomaly-detection"
+cargo build --release --features "pool-modes,postgres-topology,query-cache,routing-hints,lag-routing,query-analytics,rate-limiting,circuit-breaker,multi-tenancy,auth-proxy,ldap-auth,query-rewriting,anomaly-detection"
 ```
 
 ### Full-Featured Proxy

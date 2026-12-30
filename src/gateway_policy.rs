@@ -37,12 +37,6 @@ use std::time::Duration;
 
 /// Longest sleep a throttle verdict imposes on one request, matching the
 /// PG-wire listener (a misconfiguration must not pin a task indefinitely).
-#[deprecated(
-    since = "3.2.0",
-    note = "use [rate_limit] max_wait_ms on RateLimitConfig instead"
-)]
-pub const RATE_LIMIT_MAX_BACKPRESSURE: Duration = Duration::from_secs(5);
-
 /// Why a gateway request is refused before it reaches the backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDenied {
@@ -252,6 +246,7 @@ pub enum GatewayHttpAuthError {
 
 /// `ExecutionContext.metadata` key under which the GraphQL gateway hands the
 /// request's tenant to the engine.
+#[cfg(feature = "graphql-gateway")]
 pub const TENANT_METADATA_KEY: &str = "helios.gateway_tenant";
 
 /// Request header carrying a cross-proxy / cross-gateway causal LSN watermark (`D1`).

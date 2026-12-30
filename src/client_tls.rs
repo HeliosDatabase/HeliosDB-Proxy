@@ -30,6 +30,7 @@ pub enum ClientStream {
 
 impl ClientStream {
     /// True when the client stream completed a TLS handshake.
+    #[cfg(feature = "auth-proxy")]
     pub fn is_tls(&self) -> bool {
         matches!(self, ClientStream::Tls(_))
     }
@@ -58,15 +59,10 @@ impl ClientStream {
         crate::server::vectored_io::write_all_slices(self, slices).await
     }
 
-    /// The peer certificate subject (DER-encoded leaf), if the client
-    /// presented one during an mTLS handshake. Used for identity mapping.
-    pub fn peer_cert_present(&self) -> bool {
-        self.peer_leaf_certificate().is_some()
-    }
-
     /// The DER-encoded leaf certificate rustls verified during the mTLS
     /// handshake (`[tls] require_client_cert = true`), or `None` on a
     /// plaintext stream or a TLS stream without client authentication.
+    #[cfg(feature = "auth-proxy")]
     pub fn peer_leaf_certificate(&self) -> Option<&[u8]> {
         match self {
             ClientStream::Plain(_) => None,

@@ -1275,12 +1275,14 @@ impl ProxyServer {
                 .prepared_state()
                 .is_some_and(|ps| ps.role_changed);
         let has_target_gucs = gucs.enabled && gucs.gucs.as_deref().is_some_and(|g| !g.is_empty());
+        let has_set_on_acquire = plan.and_then(|p| p.set_on_acquire()).is_some();
 
-        if owner_needs_reset && has_target_gucs {
-            // Row 14 + multiplex_session_settings: run the full owner-change
-            // reset (`DISCARD ALL`, with role resets when needed) BEFORE
-            // restoring the new owner's session GUCs so a subsequent pipelined
-            // `DISCARD ALL` does not wipe the restored GUCs.
+        if owner_needs_reset && (has_target_gucs || has_set_on_acquire) {
+            // Row 14 + multiplex_session_settings / set_on_acquire: run the full
+            // owner-change reset (`DISCARD ALL`, with role resets when needed)
+            // BEFORE applying `set_on_acquire` search_path or restoring the new
+            // owner's session GUCs so a subsequent pipelined `DISCARD ALL`
+            // does not wipe them.
             let (wt, rt, mf) = (
                 state.limits.backend_write_timeout,
                 state.limits.backend_read_timeout,
@@ -1294,10 +1296,12 @@ impl ProxyServer {
                 base.to_string()
             };
             let was_unprobed = bc.unprobed;
-            let list = gucs.gucs.as_deref().expect("checked non-empty");
             let sync_res = async {
                 Self::reset_backend(&mut bc.stream, &reset_sql, wt, mf).await?;
-                Self::tr_restore_session_state(&mut bc.stream, list, wt, rt, mf).await?;
+                if has_target_gucs && !has_set_on_acquire {
+                    let list = gucs.gucs.as_deref().expect("checked non-empty");
+                    Self::tr_restore_session_state(&mut bc.stream, list, wt, rt, mf).await?;
+                }
                 Ok::<(), ProxyError>(())
             }
             .await;
@@ -1311,12 +1315,22 @@ impl ProxyServer {
                     bc.prepared.clear();
                     bc.prepared_sigs_clear();
                     bc.stale.clear();
-                    bc.applied_guc_digest = gucs.digest;
-                    bc.applied_guc_role = gucs.has_role;
-                    bc.owner_role_changed = gucs.has_role;
-                    #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-                    {
-                        bc.settings_baseline = gucs.digest == [0; 32];
+                    if has_target_gucs && !has_set_on_acquire {
+                        bc.applied_guc_digest = gucs.digest;
+                        bc.applied_guc_role = gucs.has_role;
+                        bc.owner_role_changed = gucs.has_role;
+                        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                        {
+                            bc.settings_baseline = gucs.digest == [0; 32];
+                        }
+                    } else {
+                        bc.applied_guc_digest = [0; 32];
+                        bc.applied_guc_role = false;
+                        bc.owner_role_changed = false;
+                        #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                        {
+                            bc.settings_baseline = !has_set_on_acquire;
+                        }
                     }
                     owner_state.mark_reset_complete(owner.cloned());
                 }
@@ -1394,6 +1408,9 @@ impl ProxyServer {
                     );
                     Self::tr_restore_session_state(&mut bc.stream, list, wt, rt, mf).await?;
                     bc.unnamed_destroyed();
+                    bc.applied_guc_digest = gucs.digest;
+                    bc.applied_guc_role = gucs.has_role;
+                    bc.owner_role_changed |= gucs.has_role;
                 }
             }
         }
@@ -3516,7 +3533,28 @@ impl ProxyServer {
                 session_locks: bc.session_locks,
             })));
         }
-        let settings = Self::parked_settings(&bc, None, session);
+        let (wanted_digest, wanted_role, gucs_valid) =
+            if config.pool_mode.multiplex_session_settings {
+                let snap = session.guc_snapshot.lock();
+                (snap.guc_digest, snap.has_role, snap.valid)
+            } else {
+                ([0; 32], false, false)
+            };
+        let mux_match = config.pool_mode.multiplex_session_settings
+            && gucs_valid
+            && wanted_digest != [0; 32]
+            && !bc.non_guc_dirty
+            && !bc.session_locks;
+        if mux_match {
+            bc.applied_guc_digest = wanted_digest;
+            bc.applied_guc_role = wanted_role;
+        }
+        let mut settings = Self::parked_settings(&bc, None, session);
+        if mux_match {
+            settings.baseline = false;
+            settings.guc_digest = wanted_digest;
+            settings.guc_role = wanted_role;
+        }
         let outcome = Self::deliver_or_park_conn(
             ParkDeliveryCtx {
                 pool,

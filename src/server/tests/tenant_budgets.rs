@@ -2354,6 +2354,7 @@ async fn a_connection_holding_an_unnamed_statement_is_never_parked_unreset() {
     for promote in [false, true] {
         let h = Harness::new(0, None, |c| {
             transaction_pooling(c, true);
+            c.pool_mode.reset_on_owner_change = false;
             c.pool_mode.skip_clean_reset = true;
             c.optimize_unnamed_parse = promote;
         })
@@ -2398,6 +2399,7 @@ async fn a_connection_holding_an_unnamed_statement_is_never_parked_unreset() {
 async fn a_connection_with_a_latin1_setting_is_never_parked_unreset() {
     let h = Harness::new(0, None, |c| {
         transaction_pooling(c, true);
+        c.pool_mode.reset_on_owner_change = false;
         c.pool_mode.skip_clean_reset = true;
         // The tenants' row filter would refuse the text (22021).
         c.multi_tenancy.enabled = false;
@@ -2716,6 +2718,7 @@ async fn a_wait_refused_at_its_end_is_recorded() {
 async fn a_waiting_session_parks_its_backend_connection() {
     let transaction_pooling = |c: &mut ProxyConfig| {
         c.pool_mode.mode = crate::config::PoolingMode::Transaction;
+        c.pool_mode.reset_on_owner_change = false;
     };
     for wait_ms in [2000, 0] {
         let h = Harness::new(wait_ms, None, transaction_pooling).await;
@@ -2755,6 +2758,7 @@ async fn a_waiting_session_parks_its_backend_connection() {
 async fn the_permit_is_released_after_the_connection_is_parked() {
     let h = Harness::new(5000, Some(Duration::from_millis(200)), |c| {
         c.pool_mode.mode = crate::config::PoolingMode::Transaction;
+        c.pool_mode.reset_on_owner_change = false;
     })
     .await;
     let mut a = h.connect("acme").await;
@@ -2809,6 +2813,7 @@ async fn the_permit_is_released_after_the_connection_is_parked() {
 async fn an_extended_sync_parks_the_connection_before_returning_the_permit() {
     let h = Harness::new(5000, Some(Duration::from_millis(200)), |c| {
         transaction_pooling(c, true);
+        c.pool_mode.reset_on_owner_change = false;
     })
     .await;
     let mut a = h.connect("acme").await;
@@ -2855,6 +2860,7 @@ async fn a_cancel_while_the_session_parks_its_connections_ends_the_wait() {
     // its startup connection when the cancel arrives.
     let h = Harness::new(5000, Some(Duration::from_millis(300)), |c| {
         c.pool_mode.mode = crate::config::PoolingMode::Transaction;
+        c.pool_mode.reset_on_owner_change = false;
     })
     .await;
     let mut a = h.connect("acme").await;
@@ -4818,6 +4824,7 @@ async fn an_extended_copy_holds_its_permit_until_the_sync_after_its_end() {
                     c.circuit_breaker.enabled = matches!(end, End::DoneSyncOpenCircuit);
                 }
                 transaction_pooling(c, pooled);
+                c.pool_mode.reset_on_owner_change = false;
             })
             .await;
             let mut a = h.connect("acme").await;
@@ -5439,6 +5446,7 @@ async fn a_flush_continuing_a_lost_extended_copy_leaves_its_sync_to_settle_the_s
             let h = Harness::new(0, None, |c| {
                 c.tr_mode = mode;
                 transaction_pooling(c, pooled);
+                c.pool_mode.reset_on_owner_change = false;
             })
             .await;
             let mut a = h.connect("acme").await;

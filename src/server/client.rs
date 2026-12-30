@@ -4369,22 +4369,15 @@ impl ProxyServer {
                                     && !tr.tx_aborted
                                     && !tr.ext_dispatched
                                     && tr.ext_copy_end.is_none()
-                                    && query_sql.is_some_and(
-                                        super::commit_outcome::is_plain_commit_sql,
-                                    )
+                                    && query_sql
+                                        .is_some_and(super::commit_outcome::is_plain_commit_sql)
                                 {
                                     Box::pin(async {
                                         if !session.tx_state.read().await.has_writes {
                                             return None;
                                         }
-                                        let Some(node) = current_node.as_deref() else {
-                                            return None;
-                                        };
-                                        let Some(bc) =
-                                            conns.get_mut(node).filter(|b| !b.hot_standby)
-                                        else {
-                                            return None;
-                                        };
+                                        let node = current_node.as_deref()?;
+                                        let bc = conns.get_mut(node).filter(|b| !b.hot_standby)?;
                                         let token = super::commit_outcome::next_commit_token();
                                         let outcome =
                                             super::commit_outcome::stamp_commit_outcome(
@@ -4721,7 +4714,8 @@ impl ProxyServer {
                                         bc.session_locks = true;
                                     } else if !copy_in
                                         && !session.last_response_error.load(Ordering::Relaxed)
-                                        && (effect.clears & super::session_bound::ADVISORY_LOCK) != 0
+                                        && (effect.clears & super::session_bound::ADVISORY_LOCK)
+                                            != 0
                                         && (effect.sequential & super::session_bound::ADVISORY_LOCK)
                                             == 0
                                     {
@@ -5393,7 +5387,7 @@ impl ProxyServer {
                                 && {
                                     #[cfg(feature = "pool-modes")]
                                     {
-                                        !config.pool_mode.reset_on_owner_change
+                                        session_pooling || !config.pool_mode.reset_on_owner_change
                                     }
                                     #[cfg(not(feature = "pool-modes"))]
                                     {
@@ -5935,20 +5929,14 @@ impl ProxyServer {
                                                 .as_ref()
                                                 .or(plugin_unnamed.as_ref())
                                                 .or(session_unnamed_parse.as_ref()),
-                                        )
-                                    {
+                                        ) {
                                         Box::pin(async {
                                             if !session.tx_state.read().await.has_writes {
                                                 return None;
                                             }
-                                            let Some(node) = route_from else {
-                                                return None;
-                                            };
-                                            let Some(bc) =
-                                                conns.get_mut(node).filter(|b| !b.hot_standby)
-                                            else {
-                                                return None;
-                                            };
+                                            let node = route_from?;
+                                            let bc =
+                                                conns.get_mut(node).filter(|b| !b.hot_standby)?;
                                             if super::commit_outcome::extended_batch_binds_prior_unnamed(&batch) {
                                                 force_repark_unnamed = true;
                                             }
@@ -6394,7 +6382,8 @@ impl ProxyServer {
                                     {
                                         bc.non_guc_dirty = true;
                                     }
-                                    if (bound_effect.sets & super::session_bound::ADVISORY_LOCK) != 0
+                                    if (bound_effect.sets & super::session_bound::ADVISORY_LOCK)
+                                        != 0
                                     {
                                         bc.session_locks = true;
                                     } else if wait_ready

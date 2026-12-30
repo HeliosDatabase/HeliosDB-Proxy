@@ -75,6 +75,7 @@ impl NodeOverrides {
     }
 
     /// The override on `addr`, if any.
+    #[cfg(test)]
     pub fn get(&self, addr: &str) -> Option<NodeOverride> {
         self.inner.read().get(addr).cloned()
     }
@@ -96,6 +97,7 @@ impl NodeOverrides {
 
     /// Clear every override of `kind`; returns the addresses cleared, in
     /// address order.
+    #[cfg(test)]
     pub fn clear_kind(&self, kind: OverrideKind) -> Vec<String> {
         let mut map = self.inner.write();
         let mut cleared: Vec<String> = map

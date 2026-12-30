@@ -27,6 +27,7 @@ pub struct ReplayConfig {
     /// Wait for WAL to catch up before replay
     pub wait_for_wal_sync: bool,
     /// Max WAL lag to wait for (bytes)
+    #[allow(dead_code)]
     pub max_wal_lag_bytes: u64,
 }
 
@@ -96,6 +97,7 @@ pub enum ReplayState {
     /// Replaying statements
     Replaying,
     /// Verifying results
+    #[allow(dead_code)]
     Verifying,
     /// Completed successfully
     Completed,
@@ -532,20 +534,13 @@ impl FailoverReplay {
     }
 
     /// Get replay state
+    #[cfg(test)]
     pub async fn get_state(&self, tx_id: &Uuid) -> Option<ReplayState> {
         self.active_replays.read().await.get(tx_id).map(|r| r.state)
     }
 
-    /// Get replay progress (statements completed / total)
-    pub async fn get_progress(&self, tx_id: &Uuid) -> Option<(usize, usize)> {
-        self.active_replays
-            .read()
-            .await
-            .get(tx_id)
-            .map(|r| (r.position, r.journal.entries.len()))
-    }
-
     /// Cancel an active replay
+    #[cfg(test)]
     pub async fn cancel_replay(&self, tx_id: &Uuid) -> Result<()> {
         self.active_replays.write().await.remove(tx_id);
         tracing::info!("Cancelled replay for transaction {:?}", tx_id);
@@ -553,21 +548,21 @@ impl FailoverReplay {
     }
 
     /// Get recent replay history
+    #[cfg(test)]
     pub async fn history(&self) -> Vec<ReplayResult> {
         self.completed_replays.read().await.clone()
     }
 
     /// Get statistics
+    #[cfg(test)]
     pub async fn stats(&self) -> ReplayStats {
         let history = self.completed_replays.read().await;
         let successful = history.iter().filter(|r| r.success).count();
-        let total_statements: usize = history.iter().map(|r| r.statements_replayed).sum();
 
         ReplayStats {
             active_replays: self.active_replays.read().await.len(),
             completed_replays: history.len(),
             successful_replays: successful,
-            total_statements_replayed: total_statements,
         }
     }
 }
@@ -596,6 +591,7 @@ pub(crate) fn pg_lsn_to_u64(s: &str) -> Option<u64> {
 }
 
 /// Replay statistics
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct ReplayStats {
     /// Currently active replays
@@ -604,8 +600,6 @@ pub struct ReplayStats {
     pub completed_replays: usize,
     /// Successful replays
     pub successful_replays: usize,
-    /// Total statements replayed
-    pub total_statements_replayed: usize,
 }
 
 #[cfg(test)]

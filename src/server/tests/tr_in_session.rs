@@ -2864,7 +2864,7 @@ fn enabled_capabilities_are_actually_wired() {
                 let sh_server = ProxyServer::new(sh_cfg).unwrap();
                 assert!(sh_server.state.sharding.is_some());
             }
-            "ha-tr" => {
+            "transaction-replay" => {
                 assert!(cap.enabled && cap.wired);
                 assert!(std::sync::Arc::strong_count(&state.transaction_journal) >= 1);
                 assert!(std::sync::Arc::strong_count(&state.tr_read_policy) >= 1);

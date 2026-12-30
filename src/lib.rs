@@ -35,9 +35,11 @@
 //!
 //! # Library Modules
 //!
-//! The proxy daemon does not use `failover_controller`, the `CursorRestore` type
-//! of `cursor_restore`, or `pipeline`; they are for programs that embed this
-//! crate. `pipeline` is deprecated and will be removed in 4.0.
+//! The proxy daemon does not use `failover_controller` or the `CursorRestore`
+//! type of `cursor_restore`; they are for programs that embed this crate.
+//! Internal daemon modules are crate-private (`pub(crate)`) as of `4.0.0`,
+//! and the deprecated `pipeline` and `load_balancer` modules and `ha-tr`
+//! no-op feature have been removed. See `docs/upgrading-to-4.0.md`.
 //!
 //! # Tests & Measurements
 //!
@@ -120,62 +122,64 @@
 
 // ── Core modules (always available) ──────────────────────────────────
 pub(crate) mod accept;
-pub mod admin;
-pub mod agent_contract;
-pub mod auth_scram;
-pub mod auto_promote;
+pub(crate) mod admin;
+pub(crate) mod agent_contract;
+pub(crate) mod auth_scram;
+pub(crate) mod auto_promote;
 pub mod backend;
 pub mod batch;
-pub mod branch;
+pub(crate) mod branch;
 pub mod capabilities;
-pub mod catalog;
+pub(crate) mod catalog;
+#[doc(hidden)]
 pub mod check_cli;
-pub mod client_tls;
+pub(crate) mod client_tls;
+#[doc(hidden)]
 pub mod cluster_cli;
 pub mod config;
 pub mod connection_pool;
-pub mod database_name;
+pub(crate) mod database_name;
 pub mod failover_controller;
 pub mod fleet;
-pub mod gateway_cache;
-pub mod gateway_drain;
+pub(crate) mod gateway_cache;
+pub(crate) mod gateway_drain;
 #[cfg(test)]
 mod gateway_fake_pg;
-pub mod gateway_policy;
+pub(crate) mod gateway_policy;
 pub mod gateway_pool;
 pub mod health_checker;
 pub mod http_gateway;
 pub(crate) mod http_util;
-pub mod load_balancer;
 pub mod lsn;
 pub mod mcp;
 #[cfg(feature = "query-cache")]
 pub mod mcp_cache;
 pub mod mcp_memory;
 pub mod metrics_hist;
-pub mod mirror;
-pub mod node_overrides;
+pub(crate) mod mirror;
+pub(crate) mod node_overrides;
 pub mod node_slots;
-/// Deprecated library-only pipelining stub (scheduled for removal in 4.0).
-pub mod pipeline;
 pub mod plugin_artefact;
+#[doc(hidden)]
 pub mod plugin_registry;
 pub mod primary_tracker;
 pub mod protocol;
 mod replay_sql;
-pub mod request;
-pub mod routing_snapshot;
+pub(crate) mod request;
+pub(crate) mod routing_snapshot;
 pub mod runtime;
 pub mod server;
+#[doc(hidden)]
 pub mod shard_cli;
 pub mod sharding;
 pub mod switchover_buffer;
-pub mod tenant_controls;
+pub(crate) mod tenant_controls;
 pub mod tenant_slots;
 #[cfg(test)]
 pub(crate) mod test_tmp;
+#[doc(hidden)]
 pub mod top;
-pub mod x509_leaf;
+pub(crate) mod x509_leaf;
 
 // ── Connection pooling modes (Session/Transaction/Statement) ─────────
 #[cfg(feature = "pool-modes")]
@@ -183,11 +187,12 @@ pub mod pool;
 
 // ── TR (Transaction Replay) modules ─────────────────────────────────
 pub mod cursor_restore;
-pub mod failover_replay;
+pub(crate) mod failover_replay;
 pub mod journal_capture;
 pub mod journal_store;
+#[doc(hidden)]
 pub mod release_manifest;
-pub mod replay;
+pub(crate) mod replay;
 pub mod session_migrate;
 pub mod transaction_journal;
 
@@ -289,6 +294,7 @@ pub mod distribcache;
 // Always-on: the `heliosdb-proxy install skills` subcommand calls
 // into this. Adds ~80 KiB to the binary (the `.claude/skills/`
 // bundle, embedded by `include_dir!`).
+#[doc(hidden)]
 pub mod skills;
 
 use thiserror::Error;
@@ -566,27 +572,6 @@ mod postgresql_compat_tests {
         assert_eq!(replica.address(), "pg-replica-1.example.com:5433");
     }
 
-    /// Load balancer config works for PostgreSQL cluster with read/write splitting.
-    #[test]
-    #[allow(deprecated)]
-    fn test_pg_load_balancer_config() {
-        use load_balancer::*;
-
-        let config = LoadBalancerConfig {
-            read_write_split: true,
-            read_strategy: RoutingStrategy::RoundRobin,
-            write_strategy: RoutingStrategy::PrimaryOnly,
-            ..Default::default()
-        };
-
-        assert!(config.read_write_split);
-        assert_eq!(config.read_strategy, RoutingStrategy::RoundRobin);
-        assert_eq!(config.write_strategy, RoutingStrategy::PrimaryOnly);
-
-        // Verify the LB can be constructed
-        let _lb = LoadBalancer::new(config);
-    }
-
     /// Health checker works with standard PostgreSQL `SELECT 1` checks.
     #[test]
     fn test_pg_health_config() {
@@ -819,40 +804,6 @@ mod postgresql_compat_tests {
             .iter()
             .any(|s| s.contains("statement_timeout")));
         assert!(restore_stmts.iter().any(|s| s.contains("PREPARE get_user")));
-    }
-
-    /// Pipeline supports PostgreSQL extended query protocol pipelining.
-    #[allow(deprecated)]
-    #[tokio::test]
-    async fn test_pg_pipelining() {
-        use pipeline::*;
-
-        let pipeline = RequestPipeline::new(PipelineConfig {
-            max_depth: 16,
-            enabled: true,
-            ..Default::default()
-        });
-
-        let conn_id = 1;
-
-        // Simulate pipelined Parse/Bind/Execute sequence
-        let t1 = pipeline
-            .submit(conn_id, b"Parse: SELECT $1::int".to_vec())
-            .unwrap();
-        let _t2 = pipeline.submit(conn_id, b"Bind: [42]".to_vec()).unwrap();
-        let _t3 = pipeline.submit(conn_id, b"Execute".to_vec()).unwrap();
-
-        assert_eq!(pipeline.depth(conn_id), 3);
-
-        // Complete in order (FIFO — matches PG protocol)
-        pipeline.complete_next(conn_id, b"ParseComplete".to_vec(), true, None);
-        pipeline.complete_next(conn_id, b"BindComplete".to_vec(), true, None);
-        pipeline.complete_next(conn_id, b"DataRow: 42".to_vec(), true, None);
-
-        assert_eq!(pipeline.depth(conn_id), 0);
-
-        let r1 = t1.wait().await.unwrap();
-        assert!(r1.success);
     }
 
     /// Batch INSERT works for PostgreSQL bulk inserts.

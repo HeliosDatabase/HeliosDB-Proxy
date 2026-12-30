@@ -670,6 +670,7 @@ impl TenantRuntimeControls {
     }
 
     /// Update a single tenant's cache tier live (`None` clears the override).
+    #[cfg(test)]
     pub fn set_cache_tier(&self, tenant: &str, tier: Option<TenantCacheTier>) {
         let mut map = self.tiers.write();
         match tier {
@@ -683,20 +684,6 @@ impl TenantRuntimeControls {
         let restricted = self.default_tier() != TenantCacheTier::All
             || map.values().any(|&t| t != TenantCacheTier::All);
         self.has_restrictions.store(restricted, Ordering::Release);
-    }
-
-    /// Snapshot of all explicit per-tenant cache-tier overrides.
-    pub fn overrides_snapshot(&self) -> BTreeMap<String, TenantCacheTier> {
-        self.tiers
-            .read()
-            .iter()
-            .map(|(k, &v)| (k.clone(), v))
-            .collect()
-    }
-
-    /// Configured quota state path, if any.
-    pub fn quota_state_path(&self) -> Option<PathBuf> {
-        self.quota_state_path.read().clone()
     }
 }
 

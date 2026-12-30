@@ -530,6 +530,7 @@ mod row13_mock {
         let mut cfg = single_node_config(mock.addr);
         cfg.pool_mode.mode = crate::config::PoolingMode::Transaction;
         cfg.pool_mode.skip_clean_reset = false;
+        cfg.pool_mode.reset_on_owner_change = false;
         let server = ProxyServer::new(cfg.clone()).unwrap();
 
         let mut client = PgClient::connect(&server, &cfg).await;
@@ -600,6 +601,7 @@ mod row13_mock {
         let mut cfg = single_node_config(mock.addr);
         cfg.pool_mode.mode = crate::config::PoolingMode::Transaction;
         cfg.pool_mode.skip_clean_reset = false;
+        cfg.pool_mode.reset_on_owner_change = false;
         let server = ProxyServer::new(cfg.clone()).unwrap();
 
         let mut client = PgClient::connect(&server, &cfg).await;

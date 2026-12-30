@@ -1,6 +1,6 @@
 [package]
 name = "heliosdb-proxy"
-version = "3.6.1"
+version = "4.0.0"
 edition = "2021"
 rust-version = "1.86"
 description = "HeliosProxy - Apache-2.0 Rust PostgreSQL wire proxy: pooling with RLS multiplexing, failover-safe Transaction Replay, causal LSN reads, 1-hop sharding, catalog-verified cache, zero-trust auth, WASM plugins, and HTTP/GraphQL/MCP gateways"
@@ -38,12 +38,6 @@ default = ["pool-modes"]
 
 # Connection pooling modes (Session/Transaction/Statement)
 pool-modes = []
-
-# Deprecated no-op: Transaction Replay ships in the default build and is
-# toggled at runtime by `tr_enabled` in proxy.toml / `--tr`. The feature name
-# is kept so downstream feature mappings (e.g. Lite's `heliosdb-proxy?/ha-tr`)
-# keep resolving.
-ha-tr = []
 
 # ── Topology providers ──────────────────────────────────────────────
 
@@ -128,7 +122,7 @@ observability = []
 
 # All proxy features (includes HeliosDB native topology; enable postgres-topology too as needed)
 all-features = [
-    "pool-modes", "ha-tr", "heliosdb-topology",
+    "pool-modes", "heliosdb-topology",
     "query-cache", "routing-hints", "lag-routing",
     "rate-limiting", "circuit-breaker", "query-analytics",
     "multi-tenancy", "auth-proxy", "ldap-auth", "query-rewriting",
@@ -139,7 +133,7 @@ all-features = [
 # MSRV verification bundle: same as all-features without wasm-plugins and
 # ldap-auth, whose dependencies (wasmtime, ldap3) slow down the MSRV build.
 msrv-features = [
-    "pool-modes", "ha-tr", "heliosdb-topology",
+    "pool-modes", "heliosdb-topology",
     "query-cache", "routing-hints", "lag-routing",
     "rate-limiting", "circuit-breaker", "query-analytics",
     "multi-tenancy", "auth-proxy", "query-rewriting",

@@ -7,6 +7,12 @@ use std::time::{Duration, Instant};
 
 /// Reason a backend cannot satisfy PostgreSQL catalog introspection or
 /// catalog-backed dependency resolution.
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "schema-routing",
+    feature = "graphql-gateway"
+))]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("backend catalog unsupported: {reason}")]
 pub struct UnsupportedBackend {
@@ -14,6 +20,12 @@ pub struct UnsupportedBackend {
     pub reason: String,
 }
 
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "schema-routing",
+    feature = "graphql-gateway"
+))]
 impl UnsupportedBackend {
     /// Construct an [`UnsupportedBackend`] with `reason`.
     pub fn new(reason: impl Into<String>) -> Self {
@@ -21,6 +33,56 @@ impl UnsupportedBackend {
             reason: reason.into(),
         }
     }
+}
+
+/// Failure returned by out-of-band catalog snapshot or dependency queries.
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "schema-routing",
+    feature = "graphql-gateway"
+))]
+#[derive(Debug, thiserror::Error)]
+pub enum CatalogError {
+    /// The backend does not implement PostgreSQL's system catalogs or returned
+    /// a canned non-matching column shape.
+    #[error(transparent)]
+    Unsupported(#[from] UnsupportedBackend),
+    /// Transport, timeout, or transient backend execution failure.
+    #[error("catalog query failed: {0}")]
+    Backend(#[from] crate::backend::BackendError),
+    /// A catalog row had a missing or unparseable value.
+    #[cfg(any(feature = "schema-routing", feature = "graphql-gateway"))]
+    #[error("unexpected catalog row: {0}")]
+    Shape(String),
+}
+
+#[cfg(all(test, any(feature = "schema-routing", feature = "graphql-gateway")))]
+impl CatalogError {
+    /// Whether the failure classifies the backend as lacking PostgreSQL catalog support.
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, Self::Unsupported(_))
+    }
+}
+
+#[cfg(any(
+    feature = "query-cache",
+    feature = "edge-proxy",
+    feature = "schema-routing",
+    feature = "graphql-gateway"
+))]
+pub(crate) fn classify_backend_error(
+    client: &crate::backend::BackendClient,
+    err: crate::backend::BackendError,
+) -> CatalogError {
+    if let Some(code) = client.last_error_sqlstate() {
+        if is_unsupported_sqlstate(code.as_bytes()) {
+            return CatalogError::Unsupported(UnsupportedBackend::new(format!(
+                "SQLSTATE {code}: {err}"
+            )));
+        }
+    }
+    CatalogError::Backend(err)
 }
 
 /// Whether a 5-byte PostgreSQL SQLSTATE means the backend cannot run a catalog
@@ -101,11 +163,6 @@ impl<K: Eq + Hash + Clone> UnsupportedTracker<K> {
         }
     }
 
-    /// Configured TTL for unsupported entries.
-    pub fn ttl(&self) -> Duration {
-        self.ttl
-    }
-
     /// Whether `key` currently has an active unsupported entry for `epoch` at `now`.
     pub fn is_unsupported(&self, key: &K, epoch: u64, now: Instant) -> bool {
         self.entries
@@ -114,6 +171,7 @@ impl<K: Eq + Hash + Clone> UnsupportedTracker<K> {
     }
 
     /// Active unsupported reason for `key` if still valid at `(epoch, now)`.
+    #[cfg(any(test, feature = "schema-routing"))]
     pub fn reason(&self, key: &K, epoch: u64, now: Instant) -> Option<String> {
         self.entries
             .get(key)
@@ -162,18 +220,15 @@ impl<K: Eq + Hash + Clone> UnsupportedTracker<K> {
     }
 
     /// Clear `key` when a subsequent probe succeeds on that scope/node.
+    #[cfg(any(
+        test,
+        feature = "query-cache",
+        feature = "edge-proxy",
+        feature = "schema-routing",
+        feature = "graphql-gateway"
+    ))]
     pub fn clear_key(&self, key: &K) {
         self.entries.remove(key);
-    }
-
-    /// Number of tracked keys.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Whether no keys are tracked.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     fn evict_one(&self, now: Instant) {

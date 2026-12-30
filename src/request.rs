@@ -19,6 +19,7 @@
 /// return `None` when the underlying carrier doesn't track that field.
 /// Consumers that need a field unconditionally should guard with
 /// `.ok_or(Error::…)` at the call site.
+#[cfg(all(test, feature = "wasm-plugins"))]
 pub trait RequestView {
     /// SQL text of the query being processed, if this request carries a
     /// query. Returns `None` for non-SQL protocol messages
@@ -54,7 +55,7 @@ pub trait RequestView {
 // is enabled. Other modules can add their own impls beside their carriers
 // as they adopt the trait.
 
-#[cfg(feature = "wasm-plugins")]
+#[cfg(all(test, feature = "wasm-plugins"))]
 impl RequestView for crate::plugins::QueryContext {
     fn query(&self) -> Option<&str> {
         Some(self.query.as_str())

@@ -501,10 +501,9 @@ impl McpToolCache {
             | Ineligible::UnresolvableDependencies => SkipReason::Ambiguous,
             Ineligible::Excluded => SkipReason::Excluded,
             Ineligible::Volatile => SkipReason::Volatile,
-            Ineligible::NotPlainRead
-            | Ineligible::Calls
-            | Ineligible::SessionState
-            | Ineligible::Untrusted => SkipReason::Write,
+            Ineligible::NotPlainRead | Ineligible::Calls | Ineligible::Untrusted => {
+                SkipReason::Write
+            }
         })?;
         let tables = self.normalizer.statement_tables(sql);
         if tables.is_empty() {

@@ -6,13 +6,11 @@
 use std::sync::Arc;
 
 use super::dependency_name;
-use super::snapshot::{classify_backend_error, CatalogError};
-use super::unsupported::{error_sqlstate, is_unsupported_sqlstate, UnsupportedBackend};
+use super::unsupported::{
+    classify_backend_error, error_sqlstate, is_unsupported_sqlstate, CatalogError,
+    UnsupportedBackend,
+};
 use crate::backend::{BackendClient, TextValue};
-
-/// PostgreSQL `FirstNormalObjectId` (`access/transam.h`): objects below this
-/// OID belong to `pg_catalog` / template catalogs, never user base tables.
-pub const FIRST_NORMAL_OBJECT_ID: u32 = 16_384;
 
 /// Leading SQL comment tag identifying dependency-resolver queries in logs.
 pub const RESOLVER_TAG: &str = "/*helios:deps v1*/";
@@ -29,6 +27,7 @@ pub const RESOLVER_COLUMNS: [(&str, u32); 7] = [
 ];
 
 /// Default maximum dependency tables per relation for out-of-band callers.
+#[cfg(test)]
 const DEFAULT_OUT_OF_BAND_MAX_DEPS: usize = 64;
 
 /// Catalog dependency-resolver query and wire parser.
@@ -43,6 +42,7 @@ pub struct ResolverQuery {
 impl ResolverQuery {
     /// Build a resolver query for `spellings` with no local `WITH` CTE names,
     /// capping reported dependencies at `max_deps + 1` so overflows are visible.
+    #[cfg(test)]
     pub fn new(spellings: Vec<String>, max_deps: usize) -> Self {
         Self::with_ctes(spellings, Vec::new(), max_deps)
     }
@@ -139,11 +139,6 @@ FROM roots o LEFT JOIN pg_catalog.pg_class c ON c.oid = o.root ORDER BY o.ord"
     /// Relation spellings resolved by this query, in output row order.
     pub fn spellings(&self) -> &[String] {
         &self.spellings
-    }
-
-    /// Local CTE spellings exempted when `to_regclass` returns `NULL`.
-    pub fn local_ctes(&self) -> &[String] {
-        &self.local_ctes
     }
 
     /// Whether `spelling` is a local `WITH` CTE of the originating statement.
@@ -322,6 +317,7 @@ impl ResolverParser<'_> {
 /// Out-of-band helper resolving `spellings` over a [`BackendClient`] using the
 /// exact same recursive `pg_depend`/`pg_rewrite`/`pg_policy`/`pg_inherits` SQL
 /// and row parser as in-band `cache_deps` (for gateway result caches).
+#[cfg(test)]
 pub async fn resolve_relation_dependencies(
     client: &mut BackendClient,
     spellings: &[String],

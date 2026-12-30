@@ -132,9 +132,7 @@ pub(super) fn is_plain_commit_sql(sql: &str) -> bool {
                 }
                 let start = i;
                 i += 1;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
                 tokens[ntok] = &sql[start..i];
@@ -145,9 +143,7 @@ pub(super) fn is_plain_commit_sql(sql: &str) -> bool {
     }
 
     match ntok {
-        1 => {
-            tokens[0].eq_ignore_ascii_case("COMMIT") || tokens[0].eq_ignore_ascii_case("END")
-        }
+        1 => tokens[0].eq_ignore_ascii_case("COMMIT") || tokens[0].eq_ignore_ascii_case("END"),
         2 => {
             (tokens[0].eq_ignore_ascii_case("COMMIT") || tokens[0].eq_ignore_ascii_case("END"))
                 && (tokens[1].eq_ignore_ascii_case("TRANSACTION")
@@ -220,7 +216,9 @@ pub(super) fn is_plain_commit_extended_batch(
                 } else if stmt.is_empty() {
                     prior_unnamed_sql
                 } else {
-                    registry.get(stmt).and_then(|b| ProxyServer::parse_msg_sql(b))
+                    registry
+                        .get(stmt)
+                        .and_then(|b| ProxyServer::parse_msg_sql(b))
                 };
                 portals.insert(portal, sql);
             }
@@ -624,26 +622,19 @@ impl ProxyServer {
             ..
         } = rec;
 
-        let node = match Self::tr_acquire_replacement(
-            conns,
-            tr,
-            session,
-            state,
-            config,
-            deadline,
-            false,
-        )
-        .await
-        {
-            Ok(n) => n,
-            Err(e) => {
-                state.latency.failover_duration.record(fault_seen.elapsed());
-                return Self::tr_fail_no_replacement(
-                    client, &fault, &e, true, wait_ready, session,
-                )
-                .await;
-            }
-        };
+        let node =
+            match Self::tr_acquire_replacement(conns, tr, session, state, config, deadline, false)
+                .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    state.latency.failover_duration.record(fault_seen.elapsed());
+                    return Self::tr_fail_no_replacement(
+                        client, &fault, &e, true, wait_ready, session,
+                    )
+                    .await;
+                }
+            };
         state
             .latency
             .failover_reconnect
@@ -675,8 +666,15 @@ impl ProxyServer {
                 return Ok(Some((None, sent)));
             };
             bc.unnamed_destroyed();
-            probe_commit_outcome(&mut bc.stream, &config.commit_outcome.table, token, wt, rt, mf)
-                .await
+            probe_commit_outcome(
+                &mut bc.stream,
+                &config.commit_outcome.table,
+                token,
+                wt,
+                rt,
+                mf,
+            )
+            .await
         };
 
         let committed = match probe {
@@ -735,15 +733,11 @@ impl ProxyServer {
                     bc.unnamed_destroyed();
                     let reset_role = had_role || tr.gucs.iter().any(|g| Self::tr_is_role_set(g));
                     match Self::tr_reset_mirrored(&mut bc.stream, reset_role, wt, rt, mf).await {
-                        Ok(()) => Self::tr_restore_session_state(
-                            &mut bc.stream,
-                            &tr.gucs,
-                            wt,
-                            rt,
-                            mf,
-                        )
-                        .await
-                        .map(|_| ()),
+                        Ok(()) => {
+                            Self::tr_restore_session_state(&mut bc.stream, &tr.gucs, wt, rt, mf)
+                                .await
+                                .map(|_| ())
+                        }
                         Err(e) => Err(e),
                     }
                 } else {
@@ -935,7 +929,16 @@ impl ProxyServer {
         let fresh = next_commit_token();
         if let Some(bc) = conns.get_mut(&node) {
             bc.unnamed_destroyed();
-            match stamp_commit_outcome(&mut bc.stream, &config.commit_outcome.table, fresh, wt, rt, mf).await {
+            match stamp_commit_outcome(
+                &mut bc.stream,
+                &config.commit_outcome.table,
+                fresh,
+                wt,
+                rt,
+                mf,
+            )
+            .await
+            {
                 StampOutcome::Stamped => {
                     state
                         .metrics
@@ -955,7 +958,8 @@ impl ProxyServer {
                     let msg = format!(
                         "backend failed during COMMIT; rollback confirmed, replacement failed before re-COMMIT ({e}) — safe to retry"
                     );
-                    let sent = Self::tr_send_error(client, "40001", &msg, false, wait_ready).await?;
+                    let sent =
+                        Self::tr_send_error(client, "40001", &msg, false, wait_ready).await?;
                     Self::tr_settle_tx(tr, Some(false), session, state);
                     Self::tr_clear_tx(session).await;
                     tr.tx_portals.clear();
@@ -1124,7 +1128,9 @@ mod tests {
     fn detects_plain_commit_sql_only() {
         assert!(is_plain_commit_sql("COMMIT"));
         assert!(is_plain_commit_sql("  commit ; "));
-        assert!(is_plain_commit_sql("/* lead */ COMMIT TRANSACTION -- tail\n;"));
+        assert!(is_plain_commit_sql(
+            "/* lead */ COMMIT TRANSACTION -- tail\n;"
+        ));
         assert!(is_plain_commit_sql("COMMIT WORK"));
         assert!(is_plain_commit_sql("END"));
         assert!(is_plain_commit_sql("END TRANSACTION;"));
@@ -1451,14 +1457,12 @@ mod tests {
                                                 break;
                                             }
                                         }
-                                        b'S' => {
-                                            if sock
-                                                .write_all(&rfq(if in_tx { b'T' } else { b'I' }))
-                                                .await
-                                                .is_err()
-                                            {
-                                                break;
-                                            }
+                                        b'S' if sock
+                                            .write_all(&rfq(if in_tx { b'T' } else { b'I' }))
+                                            .await
+                                            .is_err() =>
+                                        {
+                                            break;
                                         }
                                         _ => {}
                                     }
@@ -1609,7 +1613,10 @@ mod tests {
                 sock.write_all(&commit_ext).await.unwrap();
             }
             let (err, st) = recv_rfq(&mut sock, &mut buf).await;
-            assert!(err.is_none() && st == b'I', "COMMIT cut failed at {i} (err={err:?}, st={st})");
+            assert!(
+                err.is_none() && st == b'I',
+                "COMMIT cut failed at {i} (err={err:?}, st={st})"
+            );
             let _ = rest_stop.send(());
             let _ = restore_task.await;
             restore_primary_health(&srv, &pg_addr_str);

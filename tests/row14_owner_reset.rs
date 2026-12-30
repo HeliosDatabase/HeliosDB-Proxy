@@ -1277,11 +1277,7 @@ impl StateMockPg {
         }
     }
 
-    async fn serve(
-        mut sock: TcpStream,
-        discard_alls: Arc<AtomicUsize>,
-        dials: Arc<AtomicUsize>,
-    ) {
+    async fn serve(mut sock: TcpStream, discard_alls: Arc<AtomicUsize>, dials: Arc<AtomicUsize>) {
         let mut startup_user = String::new();
         loop {
             let mut hdr = [0u8; 8];
@@ -1458,8 +1454,7 @@ impl StateMockPg {
                 }
                 b'C' => {
                     if body.first() == Some(&b'S') && body.len() > 1 {
-                        let name =
-                            String::from_utf8_lossy(&body[1..body.len() - 1]).into_owned();
+                        let name = String::from_utf8_lossy(&body[1..body.len() - 1]).into_owned();
                         st.prepared.remove(&name);
                     }
                     reply.extend(wire(b'3', &[]));
@@ -1528,11 +1523,20 @@ async fn same_owner_non_guc_and_lock_state_resets_before_next_borrower() {
     // Every non-GUC / lock / set_config state class on BOTH simple and extended protocol
     // must trigger a fail-closed DISCARD ALL before Client 2's statement.
     let cases = [
-        ("temp_table_simple", pg_query("CREATE TEMP TABLE tmp_a(id int)")),
-        ("temp_table_ext", ext_exec("CREATE TEMP TABLE tmp_a(id int)")),
+        (
+            "temp_table_simple",
+            pg_query("CREATE TEMP TABLE tmp_a(id int)"),
+        ),
+        (
+            "temp_table_ext",
+            ext_exec("CREATE TEMP TABLE tmp_a(id int)"),
+        ),
         ("listen_simple", pg_query("LISTEN ch_a")),
         ("listen_ext", ext_exec("LISTEN ch_a")),
-        ("advisory_lock_simple", pg_query("SELECT pg_advisory_lock(42)")),
+        (
+            "advisory_lock_simple",
+            pg_query("SELECT pg_advisory_lock(42)"),
+        ),
         ("advisory_lock_ext", ext_exec("SELECT pg_advisory_lock(42)")),
         (
             "with_hold_cursor_simple",
@@ -1572,7 +1576,10 @@ async fn same_owner_non_guc_and_lock_state_resets_before_next_borrower() {
     let before_tx = pg.discard_alls.load(Ordering::Acquire);
     assert_eq!(error_code(&c1.exchange(&pg_query("BEGIN")).await), None);
     assert_eq!(
-        error_code(&c1.exchange(&pg_query("CREATE TEMP TABLE tmp_b(id int)")).await),
+        error_code(
+            &c1.exchange(&pg_query("CREATE TEMP TABLE tmp_b(id int)"))
+                .await
+        ),
         None
     );
     assert_eq!(
@@ -1630,7 +1637,10 @@ async fn session_mode_ignores_reset_on_owner_change() {
         None
     );
     assert_eq!(
-        error_code(&c1.exchange(&pg_query("CREATE TEMP TABLE tmp_s(id int)")).await),
+        error_code(
+            &c1.exchange(&pg_query("CREATE TEMP TABLE tmp_s(id int)"))
+                .await
+        ),
         None
     );
     let f = c1.exchange(&ext_exec("SELECT 1")).await;
@@ -1642,6 +1652,77 @@ async fn session_mode_ignores_reset_on_owner_change() {
     assert_eq!(pg.discard_alls.load(Ordering::Acquire), 0);
 
     drop(c1);
+    srv.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    let _ = pg.stop.send(());
+}
+
+#[tokio::test]
+async fn same_owner_resets_before_unnamed_statement_can_leak() {
+    let pg = StrictMockPg::start().await;
+    let admin_addr = format!("127.0.0.1:{}", free_port());
+    let mut cfg = ProxyConfig {
+        listen_address: "127.0.0.1:0".to_string(),
+        admin_address: admin_addr.clone(),
+        admin_allow_insecure: true,
+        tr_enabled: false,
+        ..Default::default()
+    };
+    cfg.pool.max_connections = 1;
+    cfg.pool.test_on_acquire = false;
+    cfg.pool_mode.mode = PoolingMode::Transaction;
+    cfg.pool_mode.max_pool_size = 1;
+    // Exercise the v4.0.0 default (`reset_on_owner_change = true`).
+    assert!(cfg.pool_mode.reset_on_owner_change);
+    cfg.pool_mode.multiplex_session_settings = false;
+    cfg.pool_mode.deferred_backend_checkout = true;
+    cfg.pool_mode.skip_clean_reset = false;
+    cfg.pool_mode.acquire_timeout_secs = 15;
+    cfg.limits.backend_slot_wait_ms = 15_000;
+    cfg.health.check_interval_secs = 60;
+    cfg.add_node(&pg.addr.to_string(), "primary").unwrap();
+    cfg.validate().unwrap();
+
+    let srv = Arc::new(ProxyServer::new(cfg).unwrap());
+    let run = Arc::clone(&srv);
+    let task = tokio::spawn(async move { run.run().await });
+    let listen = wait_listen(&admin_addr).await;
+
+    let mut c1 = RawPgClient::connect(&listen, "alice", "app").await;
+    let mut c2 = RawPgClient::connect(&listen, "alice", "app").await;
+    let dials_after_connect = pg.stats.dials.load(Ordering::Acquire);
+
+    // Session A prepares, binds, and executes an unnamed statement, then parks.
+    let cycle_a = [
+        pg_parse("", "DELETE FROM items WHERE id = $1", &[23]),
+        pg_bind(""),
+        pg_execute(),
+        pg_sync(),
+    ]
+    .concat();
+    assert_eq!(error_code(&c1.exchange(&cycle_a).await), None);
+
+    // Wait briefly for release/park onto the shared idle pool (`max_connections = 1`).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Session B (exact same user/db/GUCs) attempts Bind("") without Parse("").
+    // Fail-closed same-owner reset must clear Session A's unnamed statement so
+    // PostgreSQL returns SQLSTATE 26000.
+    let bind_b = [pg_bind(""), pg_execute(), pg_sync()].concat();
+    let reply_b = c2.exchange(&bind_b).await;
+    assert_eq!(
+        error_code(&reply_b).as_deref(),
+        Some("26000"),
+        "expected SQLSTATE 26000 so unnamed statement cannot leak across same-owner sessions"
+    );
+    assert!(
+        pg.stats.discard_alls.load(Ordering::Acquire) >= 1,
+        "expected DISCARD ALL before same-owner checkout of unnamed statement"
+    );
+    assert_eq!(pg.stats.dials.load(Ordering::Acquire), dials_after_connect);
+
+    drop(c1);
+    drop(c2);
     srv.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     let _ = pg.stop.send(());

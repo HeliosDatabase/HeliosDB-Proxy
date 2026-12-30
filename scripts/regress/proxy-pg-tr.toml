@@ -1,4 +1,4 @@
-# Regression harness — single-node PG18.4 with Transaction Replay (ha-tr).
+# Regression harness — single-node PG18.4 with built-in Transaction Replay.
 # tr_enabled journals write statements so they can be replayed (on failover, or
 # onto a staging target via POST /api/replay).
 listen_address = "127.0.0.1:6432"

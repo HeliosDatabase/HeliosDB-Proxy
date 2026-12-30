@@ -3465,13 +3465,13 @@ pub fn render_migrate_hash_sql(report: &HashMigrationReport) -> String {
         out.push_str(&format!(
             "-- [target shard {to}] Import row inside transaction, then verify:\n"
         ));
-        out.push_str(&format!("--   SELECT count(*) FROM {tbl} WHERE {col} = {lit};\n"));
+        out.push_str(&format!(
+            "--   SELECT count(*) FROM {tbl} WHERE {col} = {lit};\n"
+        ));
         out.push_str(&format!(
             "-- [source shard {from}] Delete old copy only after target verification:\n"
         ));
-        out.push_str(&format!(
-            "--   DELETE FROM {tbl} WHERE {col} = {lit};\n\n"
-        ));
+        out.push_str(&format!("--   DELETE FROM {tbl} WHERE {col} = {lit};\n\n"));
     }
     out
 }
@@ -3590,13 +3590,19 @@ async fn execute_migrate_hash(top: &ShardArgs, args: &MigrateHashArgs) -> (i32, 
             let Some((host, port_str)) = shard.primary.rsplit_once(':') else {
                 return render_err(
                     top.json,
-                    format!("invalid primary address {:?} on shard {:?}", shard.primary, shard.id),
+                    format!(
+                        "invalid primary address {:?} on shard {:?}",
+                        shard.primary, shard.id
+                    ),
                 );
             };
             let Ok(port) = port_str.parse::<u16>() else {
                 return render_err(
                     top.json,
-                    format!("invalid port in {:?} on shard {:?}", shard.primary, shard.id),
+                    format!(
+                        "invalid port in {:?} on shard {:?}",
+                        shard.primary, shard.id
+                    ),
                 );
             };
             let bcfg = BackendConfig {

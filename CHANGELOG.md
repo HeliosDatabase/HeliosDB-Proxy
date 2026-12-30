@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - Unreleased
+
+Major release completing Row 36 removals and internal API privatization, Row 37 opt-in commit-outcome token eliminating SQLSTATE `08007` on plain `COMMIT` in flight, `SDK-78` `[sharding] hash_mode = "strict_v2"` default promotion with `shard migrate-hash`, and `[pool_mode] reset_on_owner_change = true` default with fail-closed same-owner non-GUC/lock reset guard. Upgrade guide: [docs/upgrading-to-4.0.md](docs/upgrading-to-4.0.md).
+
+### Added
+
+- **Opt-in commit-outcome token (`[commit_outcome]`, Row 37):** eliminates ambiguous SQLSTATE `08007` when a backend fails while a plain `COMMIT`/`END` is in flight under `tr_mode = "transaction"` (non-sharded). Stamps a 128-bit random token row in the active transaction before `COMMIT` (skipping read-only transactions); on fault, probes the replacement primary to synthesize `COMMIT` (replaying committed GUCs), replay a confirmed rollback (with a fresh token), or return retryable `40001` with `ReadyForQuery('I')`. Fails closed to `08007` on probe error. Verified across `10,000` real-TCP cuts (`5,000` after-commit + `5,000` before-commit, simple + extended) with `0` `08007` and `10,000/10,000` unique exact-once commits.
+- **`heliosdb-proxy shard migrate-hash` (alias `audit-hash`):** audits keys against `legacy_v1` vs. `strict_v2` placement offline or live against PostgreSQL, reports padded text / literal `"null"` / `auto` UUID divergences, and emits safe `--emit-sql` rebalance scripts.
+
+### Changed (BREAKING)
+
+- **Removed deprecated modules & `ha-tr` no-op feature (Row 36):** deleted `src/pipeline.rs` and `src/load_balancer.rs`, removed the `ha-tr` Cargo feature flag (replaced by `"transaction-replay"` in the capabilities manifest), privatized 19 internal-only daemon modules to `pub(crate)`, and marked 7 binary/CLI modules `#[doc(hidden)] pub`.
+- **`[sharding] hash_mode` now defaults to `"strict_v2"` (`SDK-78`):** preserves leading/trailing whitespace on text keys, stops collapsing literal `"null"` to SQL `NULL`, and hashes canonical UUIDs consistently across text and binary parameters on `auto` columns. Existing clusters written under `legacy_v1` must set `hash_mode = "legacy_v1"` or run `heliosdb-proxy shard migrate-hash`.
+- **`[pool_mode] reset_on_owner_change` now defaults to `true`:** includes a fail-closed same-owner reset guard on `non_guc_dirty || session_locks` so `CREATE TEMP TABLE`, `LISTEN`, session advisory locks, `WITH HOLD` cursors, SQL `PREPARE`, and direct `set_config(..., false)` cannot leak across separate connections sharing the same user and GUCs (see PL/pgSQL opaque-function caveat and `reset_on_owner_change = false` PgBouncer-compatible option in `docs/upgrading-to-4.0.md`).
+
+### Fixed
+
+- **`ShardMapSnapshot::from_config`:** now forwards `cfg.hash_mode` into `compile_with_hash_mode` instead of falling back to the default hash mode.
+- **Same-owner reset check ordering (`src/server/backend_conn.rs`):** compute `owner_state.needs_reset_for(&owner)` before `owner_state.take_prepared_state()` so `non_guc_dirty || session_locks` is always observed on pooled reacquire.
+
 ## [3.6.1] - 2026-12-29
 
 Hardening, `[sharding]` GA, and `@heliosdb/proxy` npm launcher release. Promotes `[sharding]` from `preview` to **GA** (closing or explicitly refusing all `29` remaining `known.rs` cases with `0` silent misroutes), fixes opt-in `[pool_mode] reset_on_owner_change = true` same-owner prepared-statement reuse (`0` `P_0` / `42P05` errors, `+31.8%..+76.4%` PG read / `+24.1%..+201.4%` Nano read; default remains `false` until `v4.0.0`), cuts `--release` idle session footprint from `28.6 KiB` to `19,200 B` (`18.75 KiB <= 20 KiB`), removes unconditional hot-path admission boxing, eliminates the `metrics.rs` shared-runner timing flake, and wires `@heliosdb/proxy` npm publishing into `release.yml`. Notes: [docs/releases/3.6.1.md](docs/releases/3.6.1.md).

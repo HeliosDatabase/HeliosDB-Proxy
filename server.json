@@ -7,12 +7,12 @@
     "url": "https://github.com/HeliosDatabase/HeliosDB-Proxy",
     "source": "github"
   },
-  "version": "3.6.1",
+  "version": "4.0.0",
   "websiteUrl": "https://www.heliosdb.com/heliosproxy.html",
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/heliosdatabase/hdb-heliosdb-proxy:3.6.1",
+      "identifier": "ghcr.io/heliosdatabase/hdb-heliosdb-proxy:4.0.0",
       "transport": {
         "type": "streamable-http",
         "url": "http://127.0.0.1:9092/"

@@ -54,8 +54,8 @@ pub use metrics::{
     AuthProxyMetrics, AuthProxyMetricsSnapshot, ServerMetricsSnapshot, TrMetricsSnapshot,
 };
 
-mod tr;
 pub(crate) mod commit_outcome;
+mod tr;
 pub(crate) use tr::TrRefusalCounters;
 #[cfg(test)]
 use tr::{AckedStmt, CycleScan, ReplayFailure, TrAction};
