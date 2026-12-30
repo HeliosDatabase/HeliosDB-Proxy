@@ -8,6 +8,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "common_tmp.rs"]
+mod common_tmp;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -285,7 +288,7 @@ async fn run_live_two_shard_auto_family_check(env_var: &str, is_nano: bool) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common_tmp::tempdir();
     let cfg_path = tmp.path().join("proxy.toml");
     let cfg_text = format!(
         r#"listen_address = "127.0.0.1:{proxy_port}"
