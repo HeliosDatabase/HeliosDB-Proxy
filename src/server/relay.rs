@@ -184,7 +184,10 @@ impl ProxyServer {
                 return Ok(());
             }
         }
-        Box::pin(Self::open_conn(conns, target, session, config, state, wait)).await
+        Box::pin(Self::open_conn_deferred_reset(
+            conns, target, session, config, state, wait,
+        ))
+        .await
     }
 
     #[inline]
@@ -6776,8 +6779,10 @@ impl ProxyServer {
 
         let mut redial_attempt = 0u8;
         loop {
-            if let Err(e) =
-                Self::open_conn_boxed(conns, &target, session, config, state, true).await
+            if let Err(e) = Box::pin(Self::open_conn(
+                conns, &target, session, config, state, true,
+            ))
+            .await
             {
                 Self::record_backend_failure_class(
                     state,

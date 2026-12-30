@@ -1002,7 +1002,110 @@ impl ProxyServer {
     /// `max_connections` to have room (`[pool] acquire_timeout_secs`). A read
     /// that the home can serve does not: it gets `PoolExhausted` at once, and
     /// for the next `[health] check_interval_secs` without asking the server.
+    ///
+    /// Guarantees that any pending owner-change reset (`reset_on_owner_change`)
+    /// is flushed before returning so non-relay callers (`sharding_relay`,
+    /// `fastpath`, `batch_insert`, `tr`, pipelined sync cycles) never send
+    /// `BEGIN` or other statements on an un-reset connection.
     pub(super) async fn open_conn(
+        conns: &mut ConnMap,
+        target: &str,
+        session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &Arc<ServerState>,
+        wait: bool,
+    ) -> Result<()> {
+        #[cfg(feature = "pool-modes")]
+        if config.pool_mode.reset_on_owner_change && state.backend_pool.is_some() {
+            for attempt in 0..2 {
+                Self::open_conn_deferred_reset(conns, target, session, config, state, wait).await?;
+                if conns.get(target).is_some_and(|b| b.pending_owner_reset) {
+                    let flushed = Box::pin(Self::flush_pending_owner_reset(
+                        conns, target, session, config, state,
+                    ))
+                    .await?;
+                    if flushed {
+                        return Ok(());
+                    }
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(ProxyError::Connection(
+                        "stale pooled backend connection evicted during owner-change reset".into(),
+                    ));
+                }
+                return Ok(());
+            }
+        }
+        Self::open_conn_deferred_reset(conns, target, session, config, state, wait).await
+    }
+
+    #[cfg(feature = "pool-modes")]
+    async fn flush_pending_owner_reset(
+        conns: &mut ConnMap,
+        target: &str,
+        _session: &Arc<ClientSession>,
+        config: &ProxyConfig,
+        state: &Arc<ServerState>,
+    ) -> Result<bool> {
+        let Some(bc) = conns.get_mut(target) else {
+            return Ok(true);
+        };
+        if !bc.pending_owner_reset {
+            return Ok(true);
+        }
+        let was_unprobed = bc.unprobed;
+        let reset_sql = if bc.owner_role_changed || bc.applied_guc_role {
+            let base = config.pool_mode.reset_query.trim();
+            let base = if base.is_empty() { "DISCARD ALL" } else { base };
+            format!("RESET SESSION AUTHORIZATION; RESET ROLE; {base}")
+        } else {
+            config.pool_mode.reset_query.clone()
+        };
+        let res = Self::reset_backend(
+            &mut bc.stream,
+            &reset_sql,
+            state.limits.backend_write_timeout,
+            state.limits.max_backend_frame_bytes,
+        )
+        .await;
+        match res {
+            Ok(_) => {
+                bc.pending_owner_reset = false;
+                bc.owner_role_changed = false;
+                bc.dirty = false;
+                bc.non_guc_dirty = false;
+                bc.session_locks = false;
+                bc.unprobed = false;
+                bc.applied_guc_digest = [0; 32];
+                bc.applied_guc_role = false;
+                bc.prepared.clear();
+                bc.prepared_sigs_clear();
+                bc.stale.clear();
+                bc.unnamed_destroyed();
+                #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+                {
+                    bc.settings_baseline = Self::reset_restores_settings(&reset_sql);
+                }
+                Ok(true)
+            }
+            Err(e) => {
+                conns.remove(target);
+                if was_unprobed && matches!(e, ProxyError::Network(_) | ProxyError::Connection(_)) {
+                    if let Some(pool) = state.backend_pool.as_ref() {
+                        pool.note_stale_evicted();
+                    }
+                    return Ok(false);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Variant of [`Self::open_conn`] that preserves `bc.pending_owner_reset`
+    /// so `relay_simple_query` and `relay_extended_batch` can pipeline the
+    /// owner-change reset with the next statement in one round trip.
+    pub(super) async fn open_conn_deferred_reset(
         conns: &mut ConnMap,
         target: &str,
         session: &Arc<ClientSession>,

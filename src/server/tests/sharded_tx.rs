@@ -294,6 +294,13 @@ impl Cluster {
             tx.savepoint = 0;
             return tag("BEGIN");
         }
+        if starts("DISCARD ALL") {
+            if tx.status != b'I' {
+                tx.status = b'E';
+                return error("25001");
+            }
+            return tag("DISCARD ALL");
+        }
         if sql.contains("pg_prepared_xacts") {
             let prepared = self.prepared.lock().unwrap();
             let here = prepared.keys().filter(|(at, _)| *at == shard);
@@ -1612,4 +1619,78 @@ async fn a_split_write_names_the_error_of_its_shard() {
         assert_eq!(cluster.stored(), stored);
         cluster.stored.lock().unwrap().clear();
     }
+}
+
+/// Regression test for live PG 18.4 `sharding_battery` Seeds 4/5/6/8/9:
+/// when a shard connection is parked with a pending owner-change reset (here
+/// from an unnamed extended statement under the v4.0.0 default
+/// `reset_on_owner_change = true`), joining that shard for a sharded
+/// transaction must flush `DISCARD ALL` BEFORE `BEGIN` instead of letting
+/// `relay_extended_batch` pipeline `DISCARD ALL` inside the open transaction.
+#[cfg(feature = "pool-modes")]
+#[tokio::test]
+async fn sharded_tx_flushes_pending_owner_reset_before_begin() {
+    let cluster = Cluster::start(2).await;
+    let mut config = cluster.config(None);
+    config.pool_mode.mode = crate::config::PoolingMode::Transaction;
+    assert!(config.pool_mode.reset_on_owner_change);
+    let server = ProxyServer::new(config.clone()).unwrap();
+
+    // Client 1 runs an unnamed extended statement on shard 1 and parks it.
+    let mut c1 = RawClient::connect(&server, &config).await;
+    let ext_s1_read = [
+        parse("", "SELECT region FROM accounts WHERE region = 'r1'"),
+        bind("", &[]),
+        execute(),
+        sync(),
+    ]
+    .concat();
+    let r1 = c1.ask(&ext_s1_read, b'Z').await;
+    assert!(sqlstate_of(&r1).is_none(), "warmup failed: {r1:?}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.state.backend_pool.as_ref().unwrap().idle_count() == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "c1 never parked");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Client 2 starts a sharded transaction via simple BEGIN, then runs an
+    // extended write on shard 1 (`join_sharded_tx` -> `ensure_conn` -> `open_conn`).
+    let mut c2 = RawClient::connect(&server, &config).await;
+    let begin_reply = c2.ask(&wire(b'Q', b"BEGIN\0"), b'Z').await;
+    assert!(
+        sqlstate_of(&begin_reply).is_none(),
+        "BEGIN failed: {begin_reply:?}"
+    );
+    let ext_s1_write = [parse("", &insert(1)), bind("", &[]), execute(), sync()].concat();
+    let write_reply = c2.ask(&ext_s1_write, b'Z').await;
+    assert!(
+        sqlstate_of(&write_reply).is_none(),
+        "extended write inside sharded tx must not hit 25001/57P01: {write_reply:?}"
+    );
+    let commit_reply = c2.ask(&wire(b'Q', b"COMMIT\0"), b'Z').await;
+    assert!(
+        sqlstate_of(&commit_reply).is_none(),
+        "COMMIT failed: {commit_reply:?}"
+    );
+
+    let s1_log: Vec<String> = cluster
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(sh, _)| *sh == 1)
+        .map(|(_, sql)| sql.clone())
+        .collect();
+    let discard_pos = s1_log
+        .iter()
+        .position(|s| s.starts_with("DISCARD ALL"))
+        .expect("DISCARD ALL must run on shard 1 before BEGIN");
+    let begin_pos = s1_log
+        .iter()
+        .position(|s| s.starts_with("BEGIN"))
+        .expect("BEGIN must run on shard 1");
+    assert!(
+        discard_pos < begin_pos,
+        "DISCARD ALL ({discard_pos}) must precede BEGIN ({begin_pos}): {s1_log:?}"
+    );
 }
