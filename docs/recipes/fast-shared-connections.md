@@ -21,23 +21,23 @@ By default, HeliosProxy runs `reset_query` (`DISCARD ALL`) after every transacti
 
 ## 2. Measured Gains (`v4.0.0` Final Binary)
 
-All figures come from [`docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md`](../benchmarks/proxy-4.0.0-reset-on-owner-change.md) and [`proxy-4.0.0-reset-on-owner-change.json`](../benchmarks/proxy-4.0.0-reset-on-owner-change.json) (measured on HeliosProxy `4.0.0` commit `d7af954`, same binary for every arm; if `src/` changes again before release, re-measure at least the headline cases; never quote HeliosDB-Nano numbers for PostgreSQL).
+All figures come from [`docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md`](../benchmarks/proxy-4.0.0-reset-on-owner-change.md) and [`proxy-4.0.0-reset-on-owner-change.json`](../benchmarks/proxy-4.0.0-reset-on-owner-change.json) (headline `c = 64` confirmed on HeliosProxy `4.0.0` commit `4dcfc84` / `adb98bf`, full matrix on `d7af954`, same binary for every arm; if `src/` changes again before release, re-measure at least the headline cases; never quote HeliosDB-Nano numbers for PostgreSQL).
 
 PostgreSQL ran without safe disk writes (`fsync = off`, `synchronous_commit = off`) in the headline table; on spinning hard disks with safe writes enabled (`fsync = on`, `synchronous_commit = on`), write gains disappear while read gains remain (`+24%..+58%`).
 
 | Database | Workload (`c = 64`, `workers = 0`, `fsync = off`) | `default` (`false`/`false`) | `skip_clean_reset = true` | `reset_on_owner_change = true` | `both = true` |
 |---|---|---:|---:|---:|---:|
-| **PostgreSQL `18.4`** | Prepared read *(headline)* | `90,485` (`1.55 ms`) | `90,107` (`-0.4%`) | **`149,220` (`+64.9%`, `1.65×`, `0.73 ms`)** | `148,306` (`+63.9%`, `1.64×`) |
-| **PostgreSQL `18.4`** | Prepared write | `11,023` (`26.14 ms`) | `10,983` (`-0.4%`) | `13,582` (`+23.2%`, `1.23×`) | **`13,671` (`+24.0%`, `1.24×`)** |
-| **PostgreSQL `18.4`** | Prepared multi-statement tx | `23,572` (`4.46 ms`) | `23,331` (`-1.0%`) | **`31,061` (`+31.8%`, `1.32×`, `3.13 ms`)** | `30,538` (`+29.6%`, `1.30×`) |
-| **PostgreSQL `18.4`** | Simple read | `96,100` (`1.49 ms`) | **`124,242` (`+29.3%`, `1.29×`, `1.12 ms`)** | `121,418` (`+26.3%`, `1.26×`) | `122,907` (`+27.9%`, `1.28×`) |
-| **PostgreSQL `18.4`** | Simple write | `12,000` (`23.54 ms`) | `12,303` (`+2.5%`) | `12,316` (`+2.6%`) | `12,264` (`+2.2%`) |
-| **PostgreSQL `18.4`** | Simple multi-statement tx | `25,898` (`4.16 ms`) | **`27,737` (`+7.1%`, `1.07×`, `3.78 ms`)** | `27,280` (`+5.3%`) | `27,067` (`+4.5%`) |
+| **PostgreSQL `18.4`** | Prepared read *(headline)* | `91,091` (`1.54 ms`) | `90,394` (`-0.8%`) | **`149,957` (`+64.6%`, `1.65×`, `0.71 ms`)** | `149,657` (`+64.3%`, `1.64×`) |
+| **PostgreSQL `18.4`** | Prepared write | `11,131` (`25.89 ms`) | `10,979` (`-1.4%`) | `13,525` (`+21.5%`, `1.22×`) | **`13,603` (`+22.2%`, `1.22×`, `22.63 ms`)** |
+| **PostgreSQL `18.4`** | Prepared multi-statement tx | `23,723` (`4.46 ms`) | `23,407` (`-1.3%`) | `30,672` (`+29.3%`, `1.29×`) | **`30,917` (`+30.3%`, `1.30×`, `3.23 ms`)** |
+| **PostgreSQL `18.4`** | Simple read | `94,437` (`1.51 ms`) | **`121,386` (`+28.5%`, `1.29×`, `1.15 ms`)** | `119,881` (`+26.9%`, `1.27×`) | `118,840` (`+25.8%`, `1.26×`) |
+| **PostgreSQL `18.4`** | Simple write | `11,585` (`24.55 ms`) | **`12,071` (`+4.2%`, `1.04×`, `23.73 ms`)** | `11,911` (`+2.8%`) | `11,645` (`+0.5%`) |
+| **PostgreSQL `18.4`** | Simple multi-statement tx | `24,693` (`4.42 ms`) | **`27,018` (`+9.4%`, `1.09×`, `3.97 ms`)** | `26,694` (`+8.1%`) | `26,680` (`+8.0%`) |
 | **HeliosDB-Nano `5.6.1`** | All workloads | *Pending `5.6.1` release* | *Pending `5.6.1` release* | *Pending `5.6.1` release* | *Pending `5.6.1` release* |
 
-- **`fsync = on` (durable commits):** spinning-disk writes (`361–432 TPS`) mask the write gain; **reads keep `+24%..+58%`**.
+- **`fsync = on` (durable commits):** spinning-disk writes (`314–506 TPS` across passes, no measurable difference) mask the write gain; **reads keep `+24%..+58%`**.
 - **Single `DISCARD ALL` RTT (PG `18.4`):** `0.0584 ms` mean (`p50 = 0.0578 ms`, `p99 = 0.0677 ms`).
-- **Release check (`v3.6.1` → `4.0.0`, default flags, `workers = 0`, 4 alternating passes):** **`16/16 PASS`** (`-1.84%..+2.58%` TPS, `-5.98%..+2.76%` p99).
+- **Release check (`v3.6.1` → `4.0.0`, default flags, `workers = 0`, 4 alternating passes):** `d7af954` **`16/16 PASS`** (`-1.84%..+2.58%` TPS, `-5.98%..+2.76%` p99) + `4dcfc84` `simple/64` **`4/4 PASS`** (`+0.07%..+1.04%` TPS, `-1.52%..+0.30%` p99).
 
 ---
 

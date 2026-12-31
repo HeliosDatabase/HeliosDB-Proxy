@@ -77,6 +77,7 @@ fn fast_shared_connections_docs_match_defaults_and_stats_fields() {
     assert!(recipe.contains("1.4.0"));
     assert!(recipe.contains("3.6.0"));
     assert!(recipe.contains("3.6.1"));
+    assert!(recipe.contains("adb98bf"));
     assert!(recipe.contains("d7af954"));
     for needle in [
         "pg_trigger",
@@ -105,6 +106,7 @@ fn fast_shared_connections_docs_match_defaults_and_stats_fields() {
 
     // Ensure benchmark doc cites commit, headline fsync note, and durable write interpretation.
     let bench_doc = include_str!("../docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md");
+    assert!(bench_doc.contains("adb98bf"));
     assert!(bench_doc.contains("d7af954"));
     assert!(bench_doc.contains("no measurable difference"));
     assert!(bench_doc.contains("fsync = off"));

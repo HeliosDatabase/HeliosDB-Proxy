@@ -1,7 +1,7 @@
 # HeliosProxy `4.0.0` Benchmark: `reset_on_owner_change` & `skip_clean_reset`
 
 - **Date:** `2026-12-31`
-- **Binary:** HeliosProxy `4.0.0` (commit `d7af954`, `all-features`, `rustc 1.95.0`) — **same binary** across all four modes; only `[pool_mode] skip_clean_reset` and `[pool_mode] reset_on_owner_change` differ. If `src/` changes again before release, at least the headline cases must be re-measured.
+- **Binary:** HeliosProxy `4.0.0` (headline confirmed on commit `4dcfc84` / `adb98bf`, `all-features`, `rustc 1.95.0`; `4dcfc84..adb98bf` only adds `#[cfg(feature = "pool-modes")]` on `Word::qualified`, zero codegen change when `pool-modes` is enabled; full `c = 16, 128`, `workers = 4`, and durable arms measured on `d7af954` before allowing unqualified `current_setting()` for GUC multiplexing) — **same binary** across all four modes; only `[pool_mode] skip_clean_reset` and `[pool_mode] reset_on_owner_change` differ. If `src/` changes again before release, at least the headline cases must be re-measured.
 - **Machine-readable dataset:** [`proxy-4.0.0-reset-on-owner-change.json`](proxy-4.0.0-reset-on-owner-change.json)
 - **Operational guide:** [`docs/recipes/fast-shared-connections.md`](../recipes/fast-shared-connections.md)
 - **Status:** PostgreSQL `18.4` complete (`452` cells, `0` failed transactions, including `16/16` `v3.6.1 → 4.0.0` release regression check). **HeliosDB-Nano `5.6.1` pending final release** (do not quote Nano numbers for PostgreSQL).
@@ -14,17 +14,17 @@ PostgreSQL ran without safe disk writes (`fsync = off`, `synchronous_commit = of
 
 | Database | Workload | `default` (`false`/`false`) TPS (p99) | `skip_clean_reset = true` TPS (`%`, factor, p99) | `reset_on_owner_change = true` TPS (`%`, factor, p99) | `both = true` TPS (`%`, factor, p99) |
 |---|---|---:|---:|---:|---:|
-| **PostgreSQL `18.4`** | **Prepared read** *(headline)* | `90,485` (`1.55 ms`) | `90,107` (`-0.4%`, `1.00×`, `1.55 ms`) | **`149,220` (`+64.9%`, `1.65×`, `0.73 ms`)** | `148,306` (`+63.9%`, `1.64×`, `0.74 ms`) |
-| **PostgreSQL `18.4`** | Prepared write | `11,023` (`26.14 ms`) | `10,983` (`-0.4%`, `1.00×`, `26.03 ms`) | `13,582` (`+23.2%`, `1.23×`, `23.08 ms`) | **`13,671` (`+24.0%`, `1.24×`, `22.75 ms`)** |
-| **PostgreSQL `18.4`** | Simple read | `96,100` (`1.49 ms`) | **`124,242` (`+29.3%`, `1.29×`, `1.12 ms`)** | `121,418` (`+26.3%`, `1.26×`, `1.11 ms`) | `122,907` (`+27.9%`, `1.28×`, `1.10 ms`) |
-| **PostgreSQL `18.4`** | Simple write | `12,000` (`23.54 ms`) | `12,303` (`+2.5%`, `1.03×`, `23.43 ms`) | `12,316` (`+2.6%`, `1.03×`, `23.85 ms`) | `12,264` (`+2.2%`, `1.02×`, `23.96 ms`) |
+| **PostgreSQL `18.4`** | **Prepared read** *(headline)* | `91,091` (`1.54 ms`) | `90,394` (`-0.8%`, `0.99×`, `1.54 ms`) | **`149,957` (`+64.6%`, `1.65×`, `0.71 ms`)** | `149,657` (`+64.3%`, `1.64×`, `0.74 ms`) |
+| **PostgreSQL `18.4`** | Prepared write | `11,131` (`25.89 ms`) | `10,979` (`-1.4%`, `0.99×`, `26.42 ms`) | `13,525` (`+21.5%`, `1.22×`, `23.36 ms`) | **`13,603` (`+22.2%`, `1.22×`, `22.63 ms`)** |
+| **PostgreSQL `18.4`** | Simple read | `94,437` (`1.51 ms`) | **`121,386` (`+28.5%`, `1.29×`, `1.15 ms`)** | `119,881` (`+26.9%`, `1.27×`, `1.15 ms`) | `118,840` (`+25.8%`, `1.26×`, `1.18 ms`) |
+| **PostgreSQL `18.4`** | Simple write | `11,585` (`24.55 ms`) | **`12,071` (`+4.2%`, `1.04×`, `23.73 ms`)** | `11,911` (`+2.8%`, `1.03×`, `24.21 ms`) | `11,645` (`+0.5%`, `1.01×`, `24.89 ms`) |
 | **HeliosDB-Nano `5.6.1`** | All workloads | *Pending `5.6.1` release* | *Pending `5.6.1` release* | *Pending `5.6.1` release* | *Pending `5.6.1` release* |
 
-- **PostgreSQL `18.4` headline case:** `transaction` pooling, `prepared` reads, `c = 64`, `workers = 0` (`default` → `reset_on_owner_change = true`: **`+64.9%` / `1.65×` TPS**, p99 **`1.55 → 0.73 ms`**).
+- **PostgreSQL `18.4` headline case:** `transaction` pooling, `prepared` reads, `c = 64`, `workers = 0` (`default` → `reset_on_owner_change = true`: **`+64.6%` / `1.65×` TPS**, p99 **`1.54 → 0.71 ms`**).
 - **Smallest vs largest gain across `core_w0` (`c = 16..128`):**
   - `skip_clean_reset = true`: `-2.9%` (`prepared multi_stmt_tx`, `0%` skipped) to **`+35.8%` (`1.36×`, `c = 128 simple read`)**.
-  - `reset_on_owner_change = true`: `+1.7%` (`c = 16 simple write`) to **`+64.9%` (`1.65×`, `c = 64 prepared read`)**.
-  - `both = true`: `-1.0%` (`c = 16 simple write`) to **`+63.9%` (`1.64×`, `c = 64 prepared read`)**.
+  - `reset_on_owner_change = true`: `+1.7%` (`c = 16 simple write`) to **`+64.6%` (`1.65×`, `c = 64 prepared read`)**.
+  - `both = true`: `-1.0%` (`c = 16 simple write`) to **`+64.3%` (`1.64×`, `c = 64 prepared read`)**.
 
 ---
 
@@ -40,12 +40,12 @@ PostgreSQL ran without safe disk writes (`fsync = off`, `synchronous_commit = of
 | 16 | `simple` | `read` | `59,122` (`0.41 ms`) | **`73,580` (`+24.5%`, `0.31 ms`)** | `70,584` (`+19.4%`, `0.34 ms`) | `71,962` (`+21.7%`, `0.32 ms`) |
 | 16 | `simple` | `write` | `9,961` (`2.69 ms`) | **`10,321` (`+3.6%`, `2.65 ms`)** | `10,126` (`+1.7%`, `2.70 ms`) | `9,858` (`-1.0%`, `2.83 ms`) |
 | 16 | `simple` | `multi_stmt_tx` | `15,559` (`1.41 ms`) | `16,236` (`+4.4%`, `1.36 ms`) | `16,423` (`+5.6%`, `1.31 ms`) | **`16,476` (`+5.9%`, `1.30 ms`)** |
-| 64 | `prepared` | `read` | `90,485` (`1.55 ms`) | `90,107` (`-0.4%`, `1.55 ms`) | **`149,220` (`+64.9%`, `0.73 ms`)** | `148,306` (`+63.9%`, `0.74 ms`) |
-| 64 | `prepared` | `write` | `11,023` (`26.14 ms`) | `10,983` (`-0.4%`, `26.03 ms`) | `13,582` (`+23.2%`, `23.08 ms`) | **`13,671` (`+24.0%`, `22.75 ms`)** |
-| 64 | `prepared` | `multi_stmt_tx` | `23,572` (`4.46 ms`) | `23,331` (`-1.0%`, `4.46 ms`) | **`31,061` (`+31.8%`, `3.13 ms`)** | `30,538` (`+29.6%`, `3.35 ms`) |
-| 64 | `simple` | `read` | `96,100` (`1.49 ms`) | **`124,242` (`+29.3%`, `1.12 ms`)** | `121,418` (`+26.3%`, `1.11 ms`) | `122,907` (`+27.9%`, `1.10 ms`) |
-| 64 | `simple` | `write` | `12,000` (`23.54 ms`) | `12,303` (`+2.5%`, `23.43 ms`) | **`12,316` (`+2.6%`, `23.85 ms`)** | `12,264` (`+2.2%`, `23.96 ms`) |
-| 64 | `simple` | `multi_stmt_tx` | `25,898` (`4.16 ms`) | **`27,737` (`+7.1%`, `3.78 ms`)** | `27,280` (`+5.3%`, `3.87 ms`) | `27,067` (`+4.5%`, `3.88 ms`) |
+| 64 | `prepared` | `read` | `91,091` (`1.54 ms`) | `90,394` (`-0.8%`, `1.54 ms`) | **`149,957` (`+64.6%`, `0.71 ms`)** | `149,657` (`+64.3%`, `0.74 ms`) |
+| 64 | `prepared` | `write` | `11,131` (`25.89 ms`) | `10,979` (`-1.4%`, `26.42 ms`) | `13,525` (`+21.5%`, `23.36 ms`) | **`13,603` (`+22.2%`, `22.63 ms`)** |
+| 64 | `prepared` | `multi_stmt_tx` | `23,723` (`4.46 ms`) | `23,407` (`-1.3%`, `4.49 ms`) | `30,672` (`+29.3%`, `3.22 ms`) | **`30,917` (`+30.3%`, `3.23 ms`)** |
+| 64 | `simple` | `read` | `94,437` (`1.51 ms`) | **`121,386` (`+28.5%`, `1.15 ms`)** | `119,881` (`+26.9%`, `1.15 ms`) | `118,840` (`+25.8%`, `1.18 ms`) |
+| 64 | `simple` | `write` | `11,585` (`24.55 ms`) | **`12,071` (`+4.2%`, `23.73 ms`)** | `11,911` (`+2.8%`, `24.21 ms`) | `11,645` (`+0.5%`, `24.89 ms`) |
+| 64 | `simple` | `multi_stmt_tx` | `24,693` (`4.42 ms`) | **`27,018` (`+9.4%`, `3.97 ms`)** | `26,694` (`+8.1%`, `4.02 ms`) | `26,680` (`+8.0%`, `4.05 ms`) |
 | 128 | `prepared` | `read` | `94,813` (`4.16 ms`) | `92,996` (`-1.9%`, `4.32 ms`) | `146,977` (`+55.0%`, `2.65 ms`) | **`148,489` (`+56.6%`, `2.48 ms`)** |
 | 128 | `prepared` | `write` | `10,415` (`72.63 ms`) | `10,291` (`-1.2%`, `74.76 ms`) | **`12,702` (`+22.0%`, `63.71 ms`)** | `12,647` (`+21.4%`, `64.15 ms`) |
 | 128 | `prepared` | `multi_stmt_tx` | `24,072` (`11.65 ms`) | `23,498` (`-2.4%`, `11.69 ms`) | `31,533` (`+31.0%`, `6.11 ms`) | **`31,639` (`+31.4%`, `5.98 ms`)** |
@@ -81,9 +81,11 @@ PostgreSQL ran without safe disk writes (`fsync = off`, `synchronous_commit = of
 ## 3. Method
 
 - **Hardware class:** 16-core / 32-thread server (4 NUMA nodes, 24 CPUs exposed without `TOKIO_WORKER_THREADS`), spinning-disk RAID storage, loopback Docker networking.
-- **Same binary & settings:** Identical `4.0.0` binary built from **commit `d7af954`** (`all-features`, `rustc 1.95.0`) across all 4 modes, `pooling_mode = "transaction"`, `max_pool_size = 64`, `TOKIO_WORKER_THREADS` unset, `ulimit -n 65536`. If `src/` changes again before release, at least the headline cases must be re-measured.
+- **Same binary & settings:** Identical `4.0.0` binary built from **`4dcfc84`** (same `pool-modes` codegen as **`adb98bf`**, `all-features`, `rustc 1.95.0`) across all 4 modes for the `c = 64` headline table, and **`d7af954`** for the `c = 16, 128`, `workers = 4`, and durable arms (`pooling_mode = "transaction"`, `max_pool_size = 64`, `TOKIO_WORKER_THREADS` unset, `ulimit -n 65536`). If `src/` changes again before release, at least the headline cases must be re-measured.
 - **Order & spread:** 3 alternating passes (`10 s` per pass, `0` failed transactions) rotating mode order per pass; `p99` computed from `pgbench --log --sampling-rate` per-transaction microsecond logs (`0.05` reads, `0.25` writes, `1.0` durable).
-- **Release regression check (`v3.6.1` → `4.0.0`):** Separate 4-pass alternating check across all 16 default cells (`session`/`transaction` × `simple`/`prepared` × `c = 16, 64` × `read`/`committed_write`, `workers = 0`): **`16/16 PASS`** (`-1.84%..+2.58%` TPS, `-5.98%..+2.76%` p99 against `3.0%` budget).
+- **Release regression checks (`v3.6.1` → `4.0.0`):**
+  - Full 16-cell default check on `d7af954` (`session`/`transaction` × `simple`/`prepared` × `c = 16, 64` × `read`/`committed_write`, `workers = 0`, 4 alt passes): **`16/16 PASS`** (`-1.84%..+2.58%` TPS, `-5.98%..+2.76%` p99 against `3.0%` budget).
+  - Paired 4-cell default `simple/64` confirmation on `4dcfc84` (`adb98bf`, 4 alt passes): **`4/4 PASS`** (`+0.07%..+1.04%` TPS, `-1.52%..+0.30%` p99).
 
 ---
 

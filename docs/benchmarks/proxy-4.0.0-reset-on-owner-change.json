@@ -2,7 +2,7 @@
   "schema_version": 1,
   "date": "2026-12-31",
   "proxy_version": "4.0.0",
-  "proxy_commit": "d7af954",
+  "proxy_commit": "adb98bf",
   "compiler": "rustc 1.95.0",
   "hardware_class": "16-core / 32-thread server (4 NUMA nodes, 24 CPUs exposed), spinning-disk RAID, loopback networking",
   "methodology": {
@@ -13,7 +13,7 @@
     "duration_secs_per_pass": 10,
     "pass_order": "alternating",
     "tokio_worker_threads_env": "unset",
-    "re_measure_note": "Measured on commit d7af954. If src/ changes again before release, at least the headline cases must be re-measured.",
+    "re_measure_note": "c=64 core_w0 headline confirmed on 4dcfc84 (same pool-modes codegen as adb98bf); c=16/128, cmp_w4, and durable_w0 arms measured on d7af954. If src/ changes again before release, at least the headline cases must be re-measured.",
     "durable_writes_note": "With fsync=on and synchronous_commit=on on spinning hard disks, pass-to-pass spread overlaps across all modes on write workloads (no measurable difference); read gains remain (+24%..+58%)."
   },
   "databases": {
@@ -487,72 +487,44 @@
             "workload": "multi_stmt_tx",
             "modes": {
               "default": {
-                "tps_mean": 23571.9,
-                "tps_min": 23182.3,
-                "tps_max": 23910.8,
-                "lat_avg_ms_mean": 2.716,
-                "lat_p99_ms_mean": 4.465,
+                "tps_mean": 23722.6,
+                "tps_min": 23088.8,
+                "tps_max": 24224.6,
+                "lat_avg_ms_mean": 2.699,
+                "lat_p99_ms_mean": 4.457,
                 "gain_pct": 0.0,
                 "factor": 1.0,
-                "p99_delta_pct": 0.0,
-                "skipped_ratio": 0.0,
-                "failed_total": 0,
-                "passes": [
-                  23622.7,
-                  23910.8,
-                  23182.3
-                ]
+                "p99_delta_pct": 0.0
               },
               "skip_clean_reset": {
-                "tps_mean": 23331.5,
-                "tps_min": 22428.1,
-                "tps_max": 23840.9,
-                "lat_avg_ms_mean": 2.745,
-                "lat_p99_ms_mean": 4.457,
-                "gain_pct": -1.02,
-                "factor": 0.99,
-                "p99_delta_pct": -0.18,
-                "skipped_ratio": 0.0,
-                "failed_total": 0,
-                "passes": [
-                  23840.9,
-                  23725.4,
-                  22428.1
-                ]
+                "tps_mean": 23406.5,
+                "tps_min": 22759.5,
+                "tps_max": 23838.7,
+                "lat_avg_ms_mean": 2.735,
+                "lat_p99_ms_mean": 4.494,
+                "gain_pct": -1.33,
+                "factor": 0.987,
+                "p99_delta_pct": 0.83
               },
               "reset_on_owner_change": {
-                "tps_mean": 31060.6,
-                "tps_min": 30543.1,
-                "tps_max": 31583.2,
-                "lat_avg_ms_mean": 2.061,
-                "lat_p99_ms_mean": 3.13,
-                "gain_pct": 31.77,
-                "factor": 1.318,
-                "p99_delta_pct": -29.91,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  31583.2,
-                  30543.1,
-                  31055.6
-                ]
+                "tps_mean": 30672.1,
+                "tps_min": 30280.2,
+                "tps_max": 31045.5,
+                "lat_avg_ms_mean": 2.087,
+                "lat_p99_ms_mean": 3.216,
+                "gain_pct": 29.29,
+                "factor": 1.293,
+                "p99_delta_pct": -27.85
               },
               "both": {
-                "tps_mean": 30537.9,
-                "tps_min": 30057.4,
-                "tps_max": 31207.8,
-                "lat_avg_ms_mean": 2.096,
-                "lat_p99_ms_mean": 3.349,
-                "gain_pct": 29.55,
-                "factor": 1.296,
-                "p99_delta_pct": -24.99,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  30348.4,
-                  31207.8,
-                  30057.4
-                ]
+                "tps_mean": 30916.9,
+                "tps_min": 30741.7,
+                "tps_max": 31032.9,
+                "lat_avg_ms_mean": 2.07,
+                "lat_p99_ms_mean": 3.23,
+                "gain_pct": 30.33,
+                "factor": 1.303,
+                "p99_delta_pct": -27.53
               }
             }
           },
@@ -562,72 +534,44 @@
             "workload": "read",
             "modes": {
               "default": {
-                "tps_mean": 90485.4,
-                "tps_min": 88599.2,
-                "tps_max": 91919.3,
-                "lat_avg_ms_mean": 0.707,
-                "lat_p99_ms_mean": 1.553,
+                "tps_mean": 91090.9,
+                "tps_min": 87865.5,
+                "tps_max": 93646.1,
+                "lat_avg_ms_mean": 0.703,
+                "lat_p99_ms_mean": 1.536,
                 "gain_pct": 0.0,
                 "factor": 1.0,
-                "p99_delta_pct": 0.0,
-                "skipped_ratio": 0.0,
-                "failed_total": 0,
-                "passes": [
-                  91919.3,
-                  90937.6,
-                  88599.2
-                ]
+                "p99_delta_pct": 0.0
               },
               "skip_clean_reset": {
-                "tps_mean": 90106.6,
-                "tps_min": 87065.8,
-                "tps_max": 91718.4,
-                "lat_avg_ms_mean": 0.711,
-                "lat_p99_ms_mean": 1.546,
-                "gain_pct": -0.42,
-                "factor": 0.996,
-                "p99_delta_pct": -0.43,
-                "skipped_ratio": 0.0,
-                "failed_total": 0,
-                "passes": [
-                  91535.7,
-                  91718.4,
-                  87065.8
-                ]
+                "tps_mean": 90394.4,
+                "tps_min": 87826.2,
+                "tps_max": 92648.8,
+                "lat_avg_ms_mean": 0.709,
+                "lat_p99_ms_mean": 1.542,
+                "gain_pct": -0.76,
+                "factor": 0.992,
+                "p99_delta_pct": 0.43
               },
               "reset_on_owner_change": {
-                "tps_mean": 149220.1,
-                "tps_min": 146256.6,
-                "tps_max": 151063.9,
-                "lat_avg_ms_mean": 0.429,
-                "lat_p99_ms_mean": 0.735,
-                "gain_pct": 64.91,
-                "factor": 1.649,
-                "p99_delta_pct": -52.67,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  151063.9,
-                  150339.7,
-                  146256.6
-                ]
+                "tps_mean": 149957.4,
+                "tps_min": 148786.1,
+                "tps_max": 150921.3,
+                "lat_avg_ms_mean": 0.427,
+                "lat_p99_ms_mean": 0.715,
+                "gain_pct": 64.62,
+                "factor": 1.646,
+                "p99_delta_pct": -53.44
               },
               "both": {
-                "tps_mean": 148305.6,
-                "tps_min": 146016.4,
-                "tps_max": 149706.9,
-                "lat_avg_ms_mean": 0.432,
-                "lat_p99_ms_mean": 0.741,
-                "gain_pct": 63.9,
-                "factor": 1.639,
-                "p99_delta_pct": -52.31,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  149193.5,
-                  149706.9,
-                  146016.4
-                ]
+                "tps_mean": 149657.2,
+                "tps_min": 149015.6,
+                "tps_max": 150349.0,
+                "lat_avg_ms_mean": 0.428,
+                "lat_p99_ms_mean": 0.737,
+                "gain_pct": 64.29,
+                "factor": 1.643,
+                "p99_delta_pct": -52.03
               }
             }
           },
@@ -637,72 +581,44 @@
             "workload": "write",
             "modes": {
               "default": {
-                "tps_mean": 11023.3,
-                "tps_min": 10803.2,
-                "tps_max": 11353.7,
-                "lat_avg_ms_mean": 5.809,
-                "lat_p99_ms_mean": 26.138,
+                "tps_mean": 11130.6,
+                "tps_min": 10887.0,
+                "tps_max": 11362.0,
+                "lat_avg_ms_mean": 5.752,
+                "lat_p99_ms_mean": 25.895,
                 "gain_pct": 0.0,
                 "factor": 1.0,
-                "p99_delta_pct": 0.0,
-                "skipped_ratio": 0.0,
-                "failed_total": 0,
-                "passes": [
-                  10912.9,
-                  11353.7,
-                  10803.2
-                ]
+                "p99_delta_pct": 0.0
               },
               "skip_clean_reset": {
-                "tps_mean": 10983.2,
-                "tps_min": 10694.5,
-                "tps_max": 11296.3,
-                "lat_avg_ms_mean": 5.83,
-                "lat_p99_ms_mean": 26.026,
-                "gain_pct": -0.36,
-                "factor": 0.996,
-                "p99_delta_pct": -0.43,
-                "skipped_ratio": 0.0,
-                "failed_total": 0,
-                "passes": [
-                  10958.9,
-                  11296.3,
-                  10694.5
-                ]
+                "tps_mean": 10979.0,
+                "tps_min": 10809.2,
+                "tps_max": 11296.5,
+                "lat_avg_ms_mean": 5.832,
+                "lat_p99_ms_mean": 26.421,
+                "gain_pct": -1.36,
+                "factor": 0.986,
+                "p99_delta_pct": 2.03
               },
               "reset_on_owner_change": {
-                "tps_mean": 13582.0,
-                "tps_min": 13186.3,
-                "tps_max": 13832.9,
-                "lat_avg_ms_mean": 4.714,
-                "lat_p99_ms_mean": 23.08,
-                "gain_pct": 23.21,
-                "factor": 1.232,
-                "p99_delta_pct": -11.7,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  13726.9,
-                  13832.9,
-                  13186.3
-                ]
+                "tps_mean": 13524.6,
+                "tps_min": 13259.6,
+                "tps_max": 13769.8,
+                "lat_avg_ms_mean": 4.733,
+                "lat_p99_ms_mean": 23.36,
+                "gain_pct": 21.51,
+                "factor": 1.215,
+                "p99_delta_pct": -9.79
               },
               "both": {
-                "tps_mean": 13670.7,
-                "tps_min": 13357.9,
-                "tps_max": 13895.2,
-                "lat_avg_ms_mean": 4.683,
-                "lat_p99_ms_mean": 22.752,
-                "gain_pct": 24.02,
-                "factor": 1.24,
-                "p99_delta_pct": -12.95,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  13758.9,
-                  13895.2,
-                  13357.9
-                ]
+                "tps_mean": 13603.0,
+                "tps_min": 13451.2,
+                "tps_max": 13834.6,
+                "lat_avg_ms_mean": 4.706,
+                "lat_p99_ms_mean": 22.634,
+                "gain_pct": 22.21,
+                "factor": 1.222,
+                "p99_delta_pct": -12.59
               }
             }
           },
@@ -712,72 +628,44 @@
             "workload": "multi_stmt_tx",
             "modes": {
               "default": {
-                "tps_mean": 25898.1,
-                "tps_min": 25854.9,
-                "tps_max": 25940.6,
-                "lat_avg_ms_mean": 2.471,
-                "lat_p99_ms_mean": 4.158,
+                "tps_mean": 24692.8,
+                "tps_min": 24438.0,
+                "tps_max": 24892.5,
+                "lat_avg_ms_mean": 2.592,
+                "lat_p99_ms_mean": 4.421,
                 "gain_pct": 0.0,
                 "factor": 1.0,
-                "p99_delta_pct": 0.0,
-                "skipped_ratio": 0.0,
-                "failed_total": 0,
-                "passes": [
-                  25898.9,
-                  25854.9,
-                  25940.6
-                ]
+                "p99_delta_pct": 0.0
               },
               "skip_clean_reset": {
-                "tps_mean": 27737.2,
-                "tps_min": 27543.8,
-                "tps_max": 27928.8,
-                "lat_avg_ms_mean": 2.308,
-                "lat_p99_ms_mean": 3.784,
-                "gain_pct": 7.1,
-                "factor": 1.071,
-                "p99_delta_pct": -8.98,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  27928.8,
-                  27739.0,
-                  27543.8
-                ]
+                "tps_mean": 27018.2,
+                "tps_min": 26536.4,
+                "tps_max": 27591.4,
+                "lat_avg_ms_mean": 2.37,
+                "lat_p99_ms_mean": 3.966,
+                "gain_pct": 9.42,
+                "factor": 1.094,
+                "p99_delta_pct": -10.29
               },
               "reset_on_owner_change": {
-                "tps_mean": 27280.2,
-                "tps_min": 27182.5,
-                "tps_max": 27430.0,
-                "lat_avg_ms_mean": 2.346,
-                "lat_p99_ms_mean": 3.871,
-                "gain_pct": 5.34,
-                "factor": 1.053,
-                "p99_delta_pct": -6.89,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  27430.0,
-                  27182.5,
-                  27228.0
-                ]
+                "tps_mean": 26693.9,
+                "tps_min": 26064.0,
+                "tps_max": 27404.5,
+                "lat_avg_ms_mean": 2.398,
+                "lat_p99_ms_mean": 4.022,
+                "gain_pct": 8.1,
+                "factor": 1.081,
+                "p99_delta_pct": -9.03
               },
               "both": {
-                "tps_mean": 27066.7,
-                "tps_min": 26751.6,
-                "tps_max": 27497.7,
-                "lat_avg_ms_mean": 2.365,
-                "lat_p99_ms_mean": 3.883,
-                "gain_pct": 4.51,
-                "factor": 1.045,
-                "p99_delta_pct": -6.61,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  27497.7,
-                  26950.9,
-                  26751.6
-                ]
+                "tps_mean": 26680.5,
+                "tps_min": 26264.4,
+                "tps_max": 27381.8,
+                "lat_avg_ms_mean": 2.4,
+                "lat_p99_ms_mean": 4.046,
+                "gain_pct": 8.05,
+                "factor": 1.08,
+                "p99_delta_pct": -8.48
               }
             }
           },
@@ -787,72 +675,44 @@
             "workload": "read",
             "modes": {
               "default": {
-                "tps_mean": 96099.9,
-                "tps_min": 93919.7,
-                "tps_max": 97610.2,
-                "lat_avg_ms_mean": 0.666,
-                "lat_p99_ms_mean": 1.488,
+                "tps_mean": 94436.9,
+                "tps_min": 93486.9,
+                "tps_max": 95993.9,
+                "lat_avg_ms_mean": 0.678,
+                "lat_p99_ms_mean": 1.514,
                 "gain_pct": 0.0,
                 "factor": 1.0,
-                "p99_delta_pct": 0.0,
-                "skipped_ratio": 0.0,
-                "failed_total": 0,
-                "passes": [
-                  96769.9,
-                  93919.7,
-                  97610.2
-                ]
+                "p99_delta_pct": 0.0
               },
               "skip_clean_reset": {
-                "tps_mean": 124242.2,
-                "tps_min": 120719.1,
-                "tps_max": 126824.1,
-                "lat_avg_ms_mean": 0.515,
-                "lat_p99_ms_mean": 1.125,
-                "gain_pct": 29.28,
-                "factor": 1.293,
-                "p99_delta_pct": -24.41,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  126824.1,
-                  120719.1,
-                  125183.3
-                ]
+                "tps_mean": 121385.8,
+                "tps_min": 119488.9,
+                "tps_max": 123889.0,
+                "lat_avg_ms_mean": 0.528,
+                "lat_p99_ms_mean": 1.149,
+                "gain_pct": 28.54,
+                "factor": 1.285,
+                "p99_delta_pct": -24.09
               },
               "reset_on_owner_change": {
-                "tps_mean": 121417.6,
-                "tps_min": 119651.0,
-                "tps_max": 123415.1,
-                "lat_avg_ms_mean": 0.527,
-                "lat_p99_ms_mean": 1.113,
-                "gain_pct": 26.35,
-                "factor": 1.263,
-                "p99_delta_pct": -25.2,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  119651.0,
-                  123415.1,
-                  121186.6
-                ]
+                "tps_mean": 119881.3,
+                "tps_min": 118052.4,
+                "tps_max": 122310.4,
+                "lat_avg_ms_mean": 0.534,
+                "lat_p99_ms_mean": 1.145,
+                "gain_pct": 26.94,
+                "factor": 1.269,
+                "p99_delta_pct": -24.35
               },
               "both": {
-                "tps_mean": 122907.1,
-                "tps_min": 121824.0,
-                "tps_max": 123915.4,
-                "lat_avg_ms_mean": 0.52,
-                "lat_p99_ms_mean": 1.097,
-                "gain_pct": 27.9,
-                "factor": 1.279,
-                "p99_delta_pct": -26.27,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  123915.4,
-                  122981.9,
-                  121824.0
-                ]
+                "tps_mean": 118839.6,
+                "tps_min": 115983.1,
+                "tps_max": 121968.7,
+                "lat_avg_ms_mean": 0.539,
+                "lat_p99_ms_mean": 1.18,
+                "gain_pct": 25.84,
+                "factor": 1.258,
+                "p99_delta_pct": -22.04
               }
             }
           },
@@ -862,72 +722,44 @@
             "workload": "write",
             "modes": {
               "default": {
-                "tps_mean": 11999.9,
-                "tps_min": 11659.6,
-                "tps_max": 12199.5,
-                "lat_avg_ms_mean": 5.336,
-                "lat_p99_ms_mean": 23.541,
+                "tps_mean": 11584.8,
+                "tps_min": 11456.2,
+                "tps_max": 11718.5,
+                "lat_avg_ms_mean": 5.525,
+                "lat_p99_ms_mean": 24.554,
                 "gain_pct": 0.0,
                 "factor": 1.0,
-                "p99_delta_pct": 0.0,
-                "skipped_ratio": 0.0,
-                "failed_total": 0,
-                "passes": [
-                  12199.5,
-                  12140.7,
-                  11659.6
-                ]
+                "p99_delta_pct": 0.0
               },
               "skip_clean_reset": {
-                "tps_mean": 12302.6,
-                "tps_min": 12228.3,
-                "tps_max": 12404.8,
-                "lat_avg_ms_mean": 5.202,
-                "lat_p99_ms_mean": 23.429,
-                "gain_pct": 2.52,
-                "factor": 1.025,
-                "p99_delta_pct": -0.48,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  12404.8,
-                  12274.8,
-                  12228.3
-                ]
+                "tps_mean": 12071.1,
+                "tps_min": 12004.8,
+                "tps_max": 12125.3,
+                "lat_avg_ms_mean": 5.302,
+                "lat_p99_ms_mean": 23.728,
+                "gain_pct": 4.2,
+                "factor": 1.042,
+                "p99_delta_pct": -3.36
               },
               "reset_on_owner_change": {
-                "tps_mean": 12316.1,
-                "tps_min": 12296.9,
-                "tps_max": 12348.8,
-                "lat_avg_ms_mean": 5.197,
-                "lat_p99_ms_mean": 23.851,
-                "gain_pct": 2.63,
-                "factor": 1.026,
-                "p99_delta_pct": 1.32,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  12348.8,
-                  12302.6,
-                  12296.9
-                ]
+                "tps_mean": 11911.1,
+                "tps_min": 11848.4,
+                "tps_max": 11949.6,
+                "lat_avg_ms_mean": 5.373,
+                "lat_p99_ms_mean": 24.207,
+                "gain_pct": 2.82,
+                "factor": 1.028,
+                "p99_delta_pct": -1.41
               },
               "both": {
-                "tps_mean": 12264.2,
-                "tps_min": 12186.9,
-                "tps_max": 12410.9,
-                "lat_avg_ms_mean": 5.219,
-                "lat_p99_ms_mean": 23.956,
-                "gain_pct": 2.2,
-                "factor": 1.022,
-                "p99_delta_pct": 1.76,
-                "skipped_ratio": 1.0,
-                "failed_total": 0,
-                "passes": [
-                  12186.9,
-                  12410.9,
-                  12194.9
-                ]
+                "tps_mean": 11644.5,
+                "tps_min": 11313.6,
+                "tps_max": 12119.4,
+                "lat_avg_ms_mean": 5.501,
+                "lat_p99_ms_mean": 24.887,
+                "gain_pct": 0.52,
+                "factor": 1.005,
+                "p99_delta_pct": 1.36
               }
             }
           },
@@ -2070,7 +1902,65 @@
             }
           }
         ]
-      }
+      },
+      "paired_simple64_check_4dcfc84": [
+        {
+          "pool": "session",
+          "protocol": "simple",
+          "clients": 64,
+          "workload": "committed_write",
+          "v3_6_1_tps": 12459.6,
+          "v4_0_0_tps": 12520.3,
+          "tps_delta_pct": 0.49,
+          "v3_6_1_p99_ms": 23.453,
+          "v4_0_0_p99_ms": 23.432,
+          "p99_delta_pct": -0.09,
+          "failed_total": 0,
+          "pass": true
+        },
+        {
+          "pool": "session",
+          "protocol": "simple",
+          "clients": 64,
+          "workload": "read",
+          "v3_6_1_tps": 129679.9,
+          "v4_0_0_tps": 131030.6,
+          "tps_delta_pct": 1.04,
+          "v3_6_1_p99_ms": 1.07,
+          "v4_0_0_p99_ms": 1.054,
+          "p99_delta_pct": -1.52,
+          "failed_total": 0,
+          "pass": true
+        },
+        {
+          "pool": "transaction",
+          "protocol": "simple",
+          "clients": 64,
+          "workload": "committed_write",
+          "v3_6_1_tps": 11986.1,
+          "v4_0_0_tps": 12076.4,
+          "tps_delta_pct": 0.75,
+          "v3_6_1_p99_ms": 23.939,
+          "v4_0_0_p99_ms": 23.925,
+          "p99_delta_pct": -0.06,
+          "failed_total": 0,
+          "pass": true
+        },
+        {
+          "pool": "transaction",
+          "protocol": "simple",
+          "clients": 64,
+          "workload": "read",
+          "v3_6_1_tps": 96996.9,
+          "v4_0_0_tps": 97063.0,
+          "tps_delta_pct": 0.07,
+          "v3_6_1_p99_ms": 1.485,
+          "v4_0_0_p99_ms": 1.49,
+          "p99_delta_pct": 0.3,
+          "failed_total": 0,
+          "pass": true
+        }
+      ]
     },
     "heliosdb_nano_5_6_1": {
       "status": "pending_release",
@@ -2308,5 +2198,7 @@
         "pass": true
       }
     ]
-  }
+  },
+  "headline_confirmed_commit": "4dcfc84 / adb98bf",
+  "full_matrix_commit": "d7af954"
 }
