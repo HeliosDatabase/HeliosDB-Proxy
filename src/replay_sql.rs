@@ -328,6 +328,7 @@ pub(crate) struct Word<'a> {
     pub text: &'a str,
     pub call: bool,
     pub quoted: bool,
+    #[cfg(feature = "pool-modes")]
     pub qualified: bool,
     pub paren_depth: usize,
 }
@@ -420,13 +421,14 @@ pub(crate) fn words_reading(
             }
             let text = &sql[start..i];
             let call = crate::protocol::skip_leading_comments(&sql[i..]).starts_with('(');
-            let qualified = prev_dot;
+            let _qualified = prev_dot;
             prev_dot = false;
             if !f(Word {
                 text,
                 call,
                 quoted: false,
-                qualified,
+                #[cfg(feature = "pool-modes")]
+                qualified: _qualified,
                 paren_depth,
             }) {
                 return Ok(saw_quoted_backslash);
@@ -449,13 +451,14 @@ pub(crate) fn words_reading(
                 }
             }
             let call = crate::protocol::skip_leading_comments(&sql[i..]).starts_with('(');
-            let qualified = prev_dot;
+            let _qualified = prev_dot;
             prev_dot = false;
             if !f(Word {
                 text: &sql[start..i],
                 call,
                 quoted: true,
-                qualified,
+                #[cfg(feature = "pool-modes")]
+                qualified: _qualified,
                 paren_depth,
             }) {
                 return Ok(saw_quoted_backslash);
