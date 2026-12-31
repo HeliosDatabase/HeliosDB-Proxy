@@ -213,41 +213,91 @@ In `4.0.0`, `skip_clean_reset = true`, `multiplex_session_settings = true`, and 
 
    ```bash
    #!/usr/bin/env bash
-   # Usage: PGHOST=127.0.0.1 PGPORT=6432 PGUSER=app PGDATABASE=app ./check-app-session-leak.sh app_workload.sql
+   # Usage:
+   #   PGHOST=127.0.0.1 PGPORT=6432 PGUSER=app PGDATABASE=app \
+   #     [EXTRA_GUCS=app.tenant_id,app.user_id] ./check-app-session-leak.sh app_workload.sql
    set -euo pipefail
    WORKLOAD="${1:?usage: $0 <app_workload.sql>}"
+   SIGDIR="$(mktemp -d)"
+   trap 'rm -rf "$SIGDIR"' EXIT
+   export READY_FILE="$SIGDIR/b_ready"
+   export GO_FILE="$SIGDIR/go_b"
 
-   # Client A: record backend PID and run the application statements through Proxy.
-   OUT_A=$(psql -X -q -t -A -v ON_ERROR_STOP=1 \
-     -c "SELECT pg_backend_pid();" \
-     -f "$WORKLOAD")
-   PID_A="${OUT_A%%$'\n'*}"
+   # Optional custom placeholder GUCs (e.g. app.* / tenant.*) that PostgreSQL omits from pg_settings.
+   EXTRA_GUC_SQL=""
+   if [[ -n "${EXTRA_GUCS:-}" ]]; then
+     IFS=',' read -ra GUCS <<< "$EXTRA_GUCS"
+     for g in "${GUCS[@]}"; do
+       g="$(printf '%s' "$g" | xargs)"
+       [[ -n "$g" ]] || continue
+       if [[ ! "$g" =~ ^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$ ]]; then
+         echo "ERROR: invalid GUC name in EXTRA_GUCS: $g" >&2
+         exit 2
+       fi
+       EXTRA_GUC_SQL+="SELECT 'custom_guc', '$g=' || current_setting('$g', true), '' WHERE NULLIF(current_setting('$g', true), '') IS NOT NULL;"$'\n'
+     done
+   fi
 
-   # Client B: reconnect with the same login and verify it reused the same backend.
-   CHECK_OUT=$(psql -X -q -t -A -F $'\t' -v ON_ERROR_STOP=1 <<'SQL'
+   # Client B: connect and warm up first so both clients authenticate before reuse,
+   # then wait and inspect all 6 session-state categories inside one transaction.
+   (
+     psql -X -q -t -A -F $'\t' -v ON_ERROR_STOP=1 >"$SIGDIR/check.out" <<SQL
+   SELECT 1;
+   \\! touch "\$READY_FILE"
+   \\! sh -c 'i=0; while [ ! -f "\$GO_FILE" ] && [ "\$i" -lt 400 ]; do sleep 0.05; i=\$((i + 1)); done; test -f "\$GO_FILE"'
+   BEGIN;
    SELECT 'pid', pg_backend_pid()::text, '';
    SELECT 'setting', name || '=' || setting, 'source=' || source
      FROM pg_settings WHERE source = 'session';
-   SELECT 'temp_table', n.nspname || '.' || c.relname, ''
+   ${EXTRA_GUC_SQL}SELECT 'temp_table', n.nspname || '.' || c.relname, ''
      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
      WHERE c.relpersistence = 't' AND n.nspname LIKE 'pg_temp_%';
    SELECT 'prepared', name, statement
      FROM pg_prepared_statements;
    SELECT 'advisory_lock', classid::text || ':' || objid::text || ':' || objsubid::text, mode
      FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid();
-   SELECT 'listen', unnest(pg_listening_channels()), '';
+   SELECT 'listen', ch, ''
+     FROM pg_listening_channels() AS ch;
    SELECT 'role', 'current_user=' || current_user, 'session_user=' || session_user
      WHERE current_user <> session_user;
+   COMMIT;
+   SQL
+   ) &
+   B_PID=$!
+
+   for _ in $(seq 1 200); do
+     if [[ -f "$READY_FILE" ]]; then break; fi
+     sleep 0.05
+   done
+   if [[ ! -f "$READY_FILE" ]]; then
+     echo "ERROR: client B failed to warm up" >&2
+     kill "$B_PID" 2>/dev/null || true
+     exit 2
+   fi
+
+   # Client A: warm up, record the pooled backend PID *before* running the workload
+   # (so pg_backend_pid() never resets state left behind by the workload), then run it.
+   OUT_A=$(psql -X -q -t -A -v ON_ERROR_STOP=1 <<SQL
+   SELECT 1;
+   SELECT '__HELIOS_PID__:' || pg_backend_pid()::text;
+   \\i $WORKLOAD
    SQL
    )
+   PID_A=$(printf '%s\n' "$OUT_A" | awk -F':' '$1 == "__HELIOS_PID__" && !seen { print $2; seen = 1 }')
 
+   # Give Proxy a moment to finish parking Client A's backend before Client B checks it out.
+   sleep 0.3
+   touch "$GO_FILE"
+   wait "$B_PID"
+
+   CHECK_OUT="$(cat "$SIGDIR/check.out")"
    PID_B=$(printf '%s\n' "$CHECK_OUT" | awk -F'\t' '$1 == "pid" && !seen { print $2; seen = 1 }')
    if [[ -z "$PID_A" || "$PID_A" != "$PID_B" ]]; then
      echo "ERROR: did not reuse the same backend (client A pid=${PID_A:-none}, client B pid=${PID_B:-none}); use workers=1 and max_pool_size=1" >&2
      exit 2
    fi
 
-   LEFTOVERS=$(printf '%s\n' "$CHECK_OUT" | awk -F'\t' '$1 != "pid" && NF > 0')
+   LEFTOVERS=$(printf '%s\n' "$CHECK_OUT" | awk -F'\t' '$1 != "pid" && $1 != "1" && NF > 0')
    if [[ -n "$LEFTOVERS" ]]; then
      echo "FAIL: leftover session state visible to client B on backend pid=$PID_B:" >&2
      printf '%s\n' "$LEFTOVERS" >&2
@@ -255,6 +305,8 @@ In `4.0.0`, `skip_clean_reset = true`, `multiplex_session_settings = true`, and 
    fi
    echo "PASS: client B reused backend pid=$PID_B with zero leftover session state"
    ```
+
+   > **Note on custom GUCs:** PostgreSQL omits unregistered custom placeholder GUCs (such as `app.tenant_id`) from `pg_settings`. Always pass every custom GUC your application or RLS policies use via `EXTRA_GUCS=app.tenant_id,...`.
 
    *(Optionally, you can also run Proxy's built-in isolation suite against a staging database:)*
 
