@@ -14,7 +14,7 @@ use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -658,11 +658,116 @@ enum EndedPrepared {
 /// async callers can offload `flock` + `f.sync_all()` onto Tokio's blocking
 /// thread pool without stalling sibling sessions pinned to a `thread_per_core`
 /// worker thread.
+/// Summary of scanning `hdb_2pc_coordinator.log` from start to EOF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadLogReport {
+    /// `true` only when EOF was reached with zero I/O errors, zero damaged
+    /// lines, and no torn trailing line lacking `\n`.
+    clean_eof: bool,
+    damaged_lines: usize,
+    torn_tail: bool,
+}
+
+fn sync_parent_dir(
+    path: &Path,
+    #[cfg(test)] fail_dir_sync: &parking_lot::Mutex<bool>,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if *fail_dir_sync.lock() {
+        return Err(std::io::Error::other(
+            "injected parent directory sync failure",
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir = File::open(parent)?;
+    dir.sync_all()
+}
+
+fn read_log_from_reader<R: std::io::BufRead>(
+    reader: &mut R,
+    mut each: impl FnMut(TwoPhaseJournalRecord),
+) -> std::io::Result<ReadLogReport> {
+    let mut raw_line = Vec::new();
+    let mut damaged_lines = 0usize;
+    let mut torn_tail = false;
+    loop {
+        raw_line.clear();
+        let n = reader.read_until(b'\n', &mut raw_line)?;
+        if n == 0 {
+            break;
+        }
+        if !raw_line.ends_with(b"\n") {
+            torn_tail = true;
+        }
+        // Skip torn lines containing invalid UTF-8 bytes so intact records
+        // appended after a crash are still recovered, but record the damage so
+        // startup compaction will not silently delete the file.
+        let Ok(line) = std::str::from_utf8(&raw_line) else {
+            damaged_lines += 1;
+            continue;
+        };
+        let line = line.trim_end_matches(['\n', '\r']);
+        if line.is_empty() {
+            // Bare newline separator inserted after a torn crash tail.
+            continue;
+        }
+        let Some((hex_crc, json)) = line.split_once('|') else {
+            damaged_lines += 1;
+            continue;
+        };
+        let Ok(expected) = u32::from_str_radix(hex_crc, 16) else {
+            damaged_lines += 1;
+            continue;
+        };
+        if ieee_crc32(json.as_bytes()) != expected {
+            damaged_lines += 1;
+            continue;
+        }
+        match serde_json::from_str::<TwoPhaseJournalRecord>(json) {
+            Ok(rec) => each(rec),
+            Err(_) => damaged_lines += 1,
+        }
+    }
+    Ok(ReadLogReport {
+        clean_eof: damaged_lines == 0 && !torn_tail,
+        damaged_lines,
+        torn_tail,
+    })
+}
+
+#[cfg(test)]
+struct TestFailingReader {
+    inner: File,
+    remaining: Option<usize>,
+}
+
+#[cfg(test)]
+impl std::io::Read for TestFailingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(rem) = self.remaining.as_mut() {
+            if *rem == 0 {
+                return Err(std::io::Error::other("injected journal read error"));
+            }
+            let cap = buf.len().min(*rem);
+            let n = self.inner.read(&mut buf[..cap])?;
+            *rem -= n;
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
 struct CoordLogWriter {
     path: PathBuf,
     /// `true` once the log is known to end with a line break: after a crash
     /// its last line may be torn.
     whole_lines: parking_lot::Mutex<bool>,
+    /// `true` only once the parent directory entry for the current log file
+    /// (after initial creation or compaction rename) has been `fsync`ed.
+    dir_synced: parking_lot::Mutex<bool>,
     #[cfg(test)]
     test_delay: parking_lot::Mutex<Option<std::time::Duration>>,
     /// Test-only: inject an `io::Error` after `write_all` (before `sync_all`)
@@ -670,6 +775,12 @@ struct CoordLogWriter {
     /// failed `fsync`.
     #[cfg(test)]
     fail_fsync_after_write: parking_lot::Mutex<usize>,
+    /// Test-only: inject an `io::Error` during parent directory `sync_all`.
+    #[cfg(test)]
+    fail_dir_sync: parking_lot::Mutex<bool>,
+    /// Test-only: inject a mid-file read error after reading N bytes.
+    #[cfg(test)]
+    fail_read_after_bytes: parking_lot::Mutex<Option<usize>>,
 }
 
 /// Result of failing to durably record a `Committing` decision.
@@ -722,13 +833,24 @@ impl CoordLogWriter {
             }
         }
         f.sync_all()?;
+        let mut dir_synced = self.dir_synced.lock();
+        if !*dir_synced {
+            sync_parent_dir(
+                &self.path,
+                #[cfg(test)]
+                &self.fail_dir_sync,
+            )?;
+            *dir_synced = true;
+        }
         *whole_lines = true;
         Ok(())
     }
 
     /// Atomically replace the completed log with an empty file while the
     /// caller holds the exclusive directory owner lock and knows zero
-    /// transactions are open.
+    /// transactions are open and the prior log read cleanly to EOF.
+    /// Propagates parent directory `open` / `sync_all` errors so the caller
+    /// refuses new cross-shard commits until directory durability succeeds.
     fn compact_empty(&self) -> std::io::Result<()> {
         let mut whole_lines = self.whole_lines.lock();
         let meta = match std::fs::metadata(&self.path) {
@@ -750,11 +872,14 @@ impl CoordLogWriter {
             f.sync_all()?;
         }
         std::fs::rename(&tmp, &self.path)?;
-        if let Some(parent) = self.path.parent() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
+        let mut dir_synced = self.dir_synced.lock();
+        *dir_synced = false;
+        sync_parent_dir(
+            &self.path,
+            #[cfg(test)]
+            &self.fail_dir_sync,
+        )?;
+        *dir_synced = true;
         *whole_lines = true;
         Ok(())
     }
@@ -770,6 +895,9 @@ pub struct TwoPhaseCoordinator {
     open: parking_lot::Mutex<BTreeMap<String, OpenTransaction>>,
     /// The locked lock file of the log directory ([`Self::adopt_log`]).
     log_owner: parking_lot::Mutex<Option<File>>,
+    /// Set when reading the journal or syncing its parent directory fails;
+    /// `begin_async` refuses all new cross-shard commits while `Some`.
+    journal_unhealthy: parking_lot::Mutex<Option<String>>,
     /// TLS server names that differ from the host, by `host:port`
     /// (`[[nodes]] tls_sni`).
     tls_names: parking_lot::RwLock<HashMap<String, String>>,
@@ -787,10 +915,15 @@ impl TwoPhaseCoordinator {
             Arc::new(CoordLogWriter {
                 path: p.clone(),
                 whole_lines: parking_lot::Mutex::new(false),
+                dir_synced: parking_lot::Mutex::new(false),
                 #[cfg(test)]
                 test_delay: parking_lot::Mutex::new(None),
                 #[cfg(test)]
                 fail_fsync_after_write: parking_lot::Mutex::new(0),
+                #[cfg(test)]
+                fail_dir_sync: parking_lot::Mutex::new(false),
+                #[cfg(test)]
+                fail_read_after_bytes: parking_lot::Mutex::new(None),
             })
         });
         Ok(Self {
@@ -799,6 +932,7 @@ impl TwoPhaseCoordinator {
             tx_seq: AtomicU64::new(1),
             open: parking_lot::Mutex::new(BTreeMap::new()),
             log_owner: parking_lot::Mutex::new(None),
+            journal_unhealthy: parking_lot::Mutex::new(None),
             tls_names: parking_lot::RwLock::new(HashMap::new()),
         })
     }
@@ -842,6 +976,9 @@ impl TwoPhaseCoordinator {
         &self,
         participants: Vec<(String, BackendConfig)>,
     ) -> std::io::Result<CommittingTransaction<'_>> {
+        if let Some(reason) = self.journal_unhealthy.lock().clone() {
+            return Err(std::io::Error::other(reason));
+        }
         let tx_id = self.next_tx_id();
         let (named, logins): (Vec<_>, Vec<_>) = participants
             .into_iter()
@@ -911,9 +1048,9 @@ impl TwoPhaseCoordinator {
     fn load_unfinished_locked(
         &self,
         owns_lock_file: bool,
-    ) -> std::io::Result<Vec<TwoPhaseJournalRecord>> {
+    ) -> std::io::Result<(Vec<TwoPhaseJournalRecord>, ReadLogReport)> {
         let mut open = BTreeMap::new();
-        self.read_log_locked(owns_lock_file, |rec| match rec.state {
+        let report = self.read_log_locked(owns_lock_file, |rec| match rec.state {
             TwoPhaseRecordState::Preparing | TwoPhaseRecordState::Committing => {
                 open.insert(rec.tx_id.clone(), rec);
             }
@@ -921,7 +1058,7 @@ impl TwoPhaseCoordinator {
                 open.remove(&rec.tx_id);
             }
         })?;
-        Ok(open.into_values().collect())
+        Ok((open.into_values().collect(), report))
     }
 
     /// Pass every intact record of the log to `each`, oldest first, acquiring
@@ -931,16 +1068,21 @@ impl TwoPhaseCoordinator {
     /// Lock order everywhere is strictly: `log_owner` -> `write_lock` -> log `flock`.
     fn read_log(&self, each: impl FnMut(TwoPhaseJournalRecord)) -> std::io::Result<()> {
         let owner = self.log_owner.lock();
-        self.read_log_locked(owner.is_some(), each)
+        let _ = self.read_log_locked(owner.is_some(), each)?;
+        Ok(())
     }
 
     fn read_log_locked(
         &self,
         owns_lock_file: bool,
-        mut each: impl FnMut(TwoPhaseJournalRecord),
-    ) -> std::io::Result<()> {
+        each: impl FnMut(TwoPhaseJournalRecord),
+    ) -> std::io::Result<ReadLogReport> {
         let Some(path) = &self.log_path else {
-            return Ok(());
+            return Ok(ReadLogReport {
+                clean_eof: true,
+                damaged_lines: 0,
+                torn_tail: false,
+            });
         };
         let _whole_lines = self.log_writer.as_ref().map(|w| w.whole_lines.lock());
         let _owner_shared = if !owns_lock_file {
@@ -976,7 +1118,13 @@ impl TwoPhaseCoordinator {
         };
         let file = match File::open(path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ReadLogReport {
+                    clean_eof: true,
+                    damaged_lines: 0,
+                    torn_tail: false,
+                });
+            }
             Err(e) => return Err(e),
         };
         #[cfg(unix)]
@@ -987,35 +1135,17 @@ impl TwoPhaseCoordinator {
                 "cannot acquire shared flock on 2PC coordinator log before read"
             );
         }
+        #[cfg(test)]
+        let mut reader = BufReader::new(TestFailingReader {
+            inner: file,
+            remaining: self
+                .log_writer
+                .as_ref()
+                .and_then(|w| *w.fail_read_after_bytes.lock()),
+        });
+        #[cfg(not(test))]
         let mut reader = BufReader::new(file);
-        let mut raw_line = Vec::new();
-        loop {
-            raw_line.clear();
-            match reader.read_until(b'\n', &mut raw_line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => break,
-            }
-            // Skip torn lines containing invalid UTF-8 bytes so intact records
-            // appended after a crash are still recovered.
-            let Ok(line) = std::str::from_utf8(&raw_line) else {
-                continue;
-            };
-            let line = line.trim_end_matches(['\n', '\r']);
-            let Some((hex_crc, json)) = line.split_once('|') else {
-                continue;
-            };
-            let Ok(expected) = u32::from_str_radix(hex_crc, 16) else {
-                continue;
-            };
-            if ieee_crc32(json.as_bytes()) != expected {
-                continue;
-            }
-            if let Ok(rec) = serde_json::from_str::<TwoPhaseJournalRecord>(json) {
-                each(rec);
-            }
-        }
-        Ok(())
+        read_log_from_reader(&mut reader, each)
     }
 
     /// Execute per-shard SQL statements under 2PC (`PREPARE TRANSACTION` -> `fsync` log -> `COMMIT PREPARED`),
@@ -1589,9 +1719,26 @@ impl TwoPhaseCoordinator {
                 "the two-phase commit log cannot be locked: do not share its directory between processes"
             ),
         }
-        let left = self
-            .load_unfinished_locked(true)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let (left, report) = match self.load_unfinished_locked(true) {
+            Ok(res) => res,
+            Err(e) => {
+                let msg = format!(
+                    "cannot read {}: {e}; refusing new cross-shard commits and keeping journal intact",
+                    path.display()
+                );
+                tracing::error!(path = %path.display(), error = %e, "{msg}");
+                *self.journal_unhealthy.lock() = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        if report.damaged_lines > 0 || report.torn_tail {
+            tracing::warn!(
+                path = %path.display(),
+                damaged_lines = report.damaged_lines,
+                torn_tail = report.torn_tail,
+                "2PC coordinator log contains damaged or incomplete trailing lines; keeping file intact and skipping startup compaction"
+            );
+        }
         let mut open = self.open.lock();
         let had_no_open = left.is_empty() && open.is_empty();
         for record in left {
@@ -1602,14 +1749,16 @@ impl TwoPhaseCoordinator {
                 preparing: None,
             });
         }
-        if lock_acquired && had_no_open {
+        if lock_acquired && had_no_open && report.clean_eof {
             if let Some(writer) = &self.log_writer {
                 if let Err(e) = writer.compact_empty() {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %e,
-                        "cannot compact completed 2PC coordinator log at startup; continuing with existing log"
+                    let msg = format!(
+                        "cannot durably compact {} (directory sync failed: {e}); refusing new cross-shard commits",
+                        path.display()
                     );
+                    tracing::error!(path = %path.display(), error = %e, "{msg}");
+                    *self.journal_unhealthy.lock() = Some(msg.clone());
+                    return Err(msg);
                 }
             }
         }
@@ -4066,5 +4215,232 @@ mod tests {
             );
             assert_eq!(after_bytes, 0);
         }
+    }
+
+    #[test]
+    fn adopt_log_keeps_file_when_middle_line_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        let log_path = dir.path().join("hdb_2pc_coordinator.log");
+        for state in [
+            TwoPhaseRecordState::Preparing,
+            TwoPhaseRecordState::Committing,
+            TwoPhaseRecordState::Completed,
+        ] {
+            coord
+                .append_fsync(&TwoPhaseJournalRecord {
+                    tx_id: "hdb2pc_1_done".into(),
+                    state,
+                    participants: vec![("s0".into(), "hdb2pc_1_done_0".into())],
+                })
+                .unwrap();
+        }
+        // Append a damaged middle line (wrong CRC).
+        let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+        writeln!(f, "deadbeef|{{\"tx_id\":\"corrupt\"}}").unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        for state in [
+            TwoPhaseRecordState::Preparing,
+            TwoPhaseRecordState::Committing,
+            TwoPhaseRecordState::Completed,
+        ] {
+            coord
+                .append_fsync(&TwoPhaseJournalRecord {
+                    tx_id: "hdb2pc_2_done".into(),
+                    state,
+                    participants: vec![("s0".into(), "hdb2pc_2_done_0".into())],
+                })
+                .unwrap();
+        }
+        let size_before = std::fs::metadata(&log_path).unwrap().len();
+        drop(coord);
+
+        let reopened = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        reopened.adopt_log().unwrap();
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().len(),
+            size_before,
+            "log with damaged middle line must NOT be compacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn adopt_log_keeps_file_and_refuses_commits_on_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        let log_path = dir.path().join("hdb_2pc_coordinator.log");
+        for state in [
+            TwoPhaseRecordState::Preparing,
+            TwoPhaseRecordState::Committing,
+            TwoPhaseRecordState::Completed,
+        ] {
+            coord
+                .append_fsync(&TwoPhaseJournalRecord {
+                    tx_id: "hdb2pc_1_done".into(),
+                    state,
+                    participants: vec![("s0".into(), "hdb2pc_1_done_0".into())],
+                })
+                .unwrap();
+        }
+        let size_before = std::fs::metadata(&log_path).unwrap().len();
+        drop(coord);
+
+        let reopened = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        *reopened
+            .log_writer
+            .as_ref()
+            .unwrap()
+            .fail_read_after_bytes
+            .lock() = Some(16);
+        let err = reopened
+            .adopt_log()
+            .expect_err("read error must fail adopt_log");
+        assert!(
+            err.contains("refusing new cross-shard commits"),
+            "got: {err}"
+        );
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), size_before);
+        let cfg = BackendConfig {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            user: "postgres".into(),
+            password: None,
+            database: Some("postgres".into()),
+            application_name: None,
+            tls_mode: crate::backend::TlsMode::Disable,
+            connect_timeout: std::time::Duration::from_secs(1),
+            query_timeout: std::time::Duration::from_secs(1),
+            tls_config: crate::backend::tls::default_client_config(),
+        };
+        assert!(
+            reopened
+                .begin_async(vec![("s0".into(), cfg)])
+                .await
+                .is_err(),
+            "begin_async must refuse new commits after journal read error"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_empty_and_first_create_refuse_commits_on_dir_sync_failure() {
+        let cfg = BackendConfig {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            user: "postgres".into(),
+            password: None,
+            database: Some("postgres".into()),
+            application_name: None,
+            tls_mode: crate::backend::TlsMode::Disable,
+            connect_timeout: std::time::Duration::from_secs(1),
+            query_timeout: std::time::Duration::from_secs(1),
+            tls_config: crate::backend::tls::default_client_config(),
+        };
+
+        // (a) First creation fails when parent directory sync fails.
+        let dir_new = tempfile::tempdir().unwrap();
+        let fresh = TwoPhaseCoordinator::new(Some(dir_new.path())).unwrap();
+        *fresh.log_writer.as_ref().unwrap().fail_dir_sync.lock() = true;
+        let err = fresh
+            .begin_async(vec![("s0".into(), cfg.clone())])
+            .await
+            .err()
+            .expect("first create must fail when parent dir sync fails");
+        assert!(err.to_string().contains("directory sync"), "got: {err}");
+        assert!(fresh.open.lock().is_empty());
+
+        // (b) Startup compaction fails when parent directory sync fails and refuses new commits.
+        let dir_cmp = tempfile::tempdir().unwrap();
+        let coord = TwoPhaseCoordinator::new(Some(dir_cmp.path())).unwrap();
+        for state in [
+            TwoPhaseRecordState::Preparing,
+            TwoPhaseRecordState::Committing,
+            TwoPhaseRecordState::Completed,
+        ] {
+            coord
+                .append_fsync(&TwoPhaseJournalRecord {
+                    tx_id: "hdb2pc_1_done".into(),
+                    state,
+                    participants: vec![("s0".into(), "hdb2pc_1_done_0".into())],
+                })
+                .unwrap();
+        }
+        drop(coord);
+        let reopened = TwoPhaseCoordinator::new(Some(dir_cmp.path())).unwrap();
+        *reopened.log_writer.as_ref().unwrap().fail_dir_sync.lock() = true;
+        let err = reopened
+            .adopt_log()
+            .expect_err("compact_empty must fail on dir sync error");
+        assert!(
+            err.contains("refusing new cross-shard commits"),
+            "got: {err}"
+        );
+        assert!(
+            reopened
+                .begin_async(vec![("s0".into(), cfg)])
+                .await
+                .is_err(),
+            "begin_async must refuse new commits after compaction dir sync error"
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_between_rename_and_dir_sync_never_accepts_new_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("hdb_2pc_coordinator.log");
+        let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        for state in [
+            TwoPhaseRecordState::Preparing,
+            TwoPhaseRecordState::Committing,
+            TwoPhaseRecordState::Completed,
+        ] {
+            coord
+                .append_fsync(&TwoPhaseJournalRecord {
+                    tx_id: "hdb2pc_1_done".into(),
+                    state,
+                    participants: vec![("s0".into(), "hdb2pc_1_done_0".into())],
+                })
+                .unwrap();
+        }
+        let pre_rename_snapshot = std::fs::read(&log_path).unwrap();
+        drop(coord);
+
+        // Simulate crash immediately after rename, before parent directory fsync completes.
+        let reopened = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        *reopened.log_writer.as_ref().unwrap().fail_dir_sync.lock() = true;
+        assert!(reopened.adopt_log().is_err());
+        let cfg = BackendConfig {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            user: "postgres".into(),
+            password: None,
+            database: Some("postgres".into()),
+            application_name: None,
+            tls_mode: crate::backend::TlsMode::Disable,
+            connect_timeout: std::time::Duration::from_secs(1),
+            query_timeout: std::time::Duration::from_secs(1),
+            tls_config: crate::backend::tls::default_client_config(),
+        };
+        assert!(
+            reopened
+                .begin_async(vec![("s0".into(), cfg)])
+                .await
+                .is_err(),
+            "must never accept new commits between rename and dir sync"
+        );
+        drop(reopened);
+
+        // Reopening post-rename empty log succeeds cleanly.
+        let post_rename = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        post_rename.adopt_log().unwrap();
+        assert!(!post_rename.recovery_pending());
+        drop(post_rename);
+
+        // Reopening pre-rename completed snapshot also recovers cleanly with zero lost records.
+        std::fs::write(&log_path, &pre_rename_snapshot).unwrap();
+        let pre_rename = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        pre_rename.adopt_log().unwrap();
+        assert!(!pre_rename.recovery_pending());
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
     }
 }
