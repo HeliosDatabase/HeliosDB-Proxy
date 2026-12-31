@@ -218,9 +218,10 @@ In `4.0.0`, `skip_clean_reset = true`, `multiplex_session_settings = true`, and 
    WORKLOAD="${1:?usage: $0 <app_workload.sql>}"
 
    # Client A: record backend PID and run the application statements through Proxy.
-   PID_A=$(psql -X -q -t -A -v ON_ERROR_STOP=1 \
+   OUT_A=$(psql -X -q -t -A -v ON_ERROR_STOP=1 \
      -c "SELECT pg_backend_pid();" \
-     -f "$WORKLOAD" | head -n 1)
+     -f "$WORKLOAD")
+   PID_A="${OUT_A%%$'\n'*}"
 
    # Client B: reconnect with the same login and verify it reused the same backend.
    CHECK_OUT=$(psql -X -q -t -A -F $'\t' -v ON_ERROR_STOP=1 <<'SQL'
@@ -240,7 +241,7 @@ In `4.0.0`, `skip_clean_reset = true`, `multiplex_session_settings = true`, and 
    SQL
    )
 
-   PID_B=$(printf '%s\n' "$CHECK_OUT" | awk -F'\t' '$1 == "pid" { print $2; exit }')
+   PID_B=$(printf '%s\n' "$CHECK_OUT" | awk -F'\t' '$1 == "pid" && !seen { print $2; seen = 1 }')
    if [[ -z "$PID_A" || "$PID_A" != "$PID_B" ]]; then
      echo "ERROR: did not reuse the same backend (client A pid=${PID_A:-none}, client B pid=${PID_B:-none}); use workers=1 and max_pool_size=1" >&2
      exit 2
