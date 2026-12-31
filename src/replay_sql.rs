@@ -328,6 +328,7 @@ pub(crate) struct Word<'a> {
     pub text: &'a str,
     pub call: bool,
     pub quoted: bool,
+    pub qualified: bool,
     pub paren_depth: usize,
 }
 
@@ -375,6 +376,7 @@ pub(crate) fn words_reading(
     let b = sql.as_bytes();
     let mut i = 0;
     let mut paren_depth = 0usize;
+    let mut prev_dot = false;
     let mut saw_quoted_backslash = false;
     while i < b.len() {
         let start = i;
@@ -418,10 +420,13 @@ pub(crate) fn words_reading(
             }
             let text = &sql[start..i];
             let call = crate::protocol::skip_leading_comments(&sql[i..]).starts_with('(');
+            let qualified = prev_dot;
+            prev_dot = false;
             if !f(Word {
                 text,
                 call,
                 quoted: false,
+                qualified,
                 paren_depth,
             }) {
                 return Ok(saw_quoted_backslash);
@@ -444,15 +449,19 @@ pub(crate) fn words_reading(
                 }
             }
             let call = crate::protocol::skip_leading_comments(&sql[i..]).starts_with('(');
+            let qualified = prev_dot;
+            prev_dot = false;
             if !f(Word {
                 text: &sql[start..i],
                 call,
                 quoted: true,
+                qualified,
                 paren_depth,
             }) {
                 return Ok(saw_quoted_backslash);
             }
         } else if b[i] == b'\'' {
+            prev_dot = false;
             i += 1;
             loop {
                 match b.get(i) {
@@ -473,6 +482,7 @@ pub(crate) fn words_reading(
                 }
             }
         } else if b[i] == b'$' {
+            prev_dot = false;
             let mut end = i + 1;
             if b.get(end).is_some_and(|c| ident_start(*c)) {
                 end += 1;
@@ -493,9 +503,16 @@ pub(crate) fn words_reading(
             }
         } else {
             match b[i] {
-                b'(' => paren_depth += 1,
-                b')' => paren_depth = paren_depth.saturating_sub(1),
-                _ => {}
+                b'.' => prev_dot = true,
+                b'(' => {
+                    prev_dot = false;
+                    paren_depth += 1;
+                }
+                b')' => {
+                    prev_dot = false;
+                    paren_depth = paren_depth.saturating_sub(1);
+                }
+                _ => prev_dot = false,
             }
             i += 1;
         }

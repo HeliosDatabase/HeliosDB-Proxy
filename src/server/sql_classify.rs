@@ -586,6 +586,12 @@ impl ProxyServer {
                 {
                     return true;
                 }
+                if !word.quoted
+                    && !word.qualified
+                    && word.text.eq_ignore_ascii_case("CURRENT_SETTING")
+                {
+                    return true;
+                }
                 if !word.quoted && in_insert_target && word.paren_depth == 0 {
                     in_insert_target = false;
                     return true;

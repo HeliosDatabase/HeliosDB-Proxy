@@ -129,10 +129,15 @@ fn sql_may_call_opaque_function_catches_udf_preserves_pgbench() {
         "SELECT id FROM items WHERE id IN ($1, $2)",
         "SELECT COALESCE($1, 'x')",
         "SELECT CAST($1 AS int)",
+        "SELECT current_setting('app.current_tenant')",
     ] {
         assert!(!may_call(sql), "expected false for: {sql}");
     }
     for sql in [
+        "SELECT current_setting(fn_evil())",
+        "SELECT public.current_setting('app.current_tenant')",
+        "SELECT public . /* c */ current_setting('app.current_tenant')",
+        "SELECT \"current_setting\"('app.current_tenant')",
         "SELECT fn_set_tenant('a')",
         "SELECT fn_opaque_x($1)",
         "SELECT public.fn_opaque_x($1)",
