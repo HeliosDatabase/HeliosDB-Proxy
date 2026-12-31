@@ -4024,7 +4024,7 @@ mod tests {
 
     #[test]
     fn adopt_log_compacts_completed_log_to_zero_bytes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
         let log_path = dir.path().join("hdb_2pc_coordinator.log");
         for state in [
@@ -4064,7 +4064,7 @@ mod tests {
 
     #[test]
     fn adopt_log_preserves_log_when_open_tx_present() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
         let log_path = dir.path().join("hdb_2pc_coordinator.log");
         coord
@@ -4086,7 +4086,7 @@ mod tests {
 
     #[tokio::test]
     async fn begin_async_refuses_when_journal_unwritable() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
         // Replace the journal file path with a directory so OpenOptions::open fails
         // deterministically even as root or on relaxed filesystems.
@@ -4121,7 +4121,7 @@ mod tests {
 
     #[tokio::test]
     async fn decide_commit_async_returns_uncertain_when_fallback_fsync_also_fails() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
         let cfg = BackendConfig {
             host: "127.0.0.1".into(),
@@ -4170,7 +4170,7 @@ mod tests {
     fn probe_journal_bytes_and_replay_time() {
         use std::io::BufWriter;
         for n in [10_000usize, 100_000, 500_000] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::test_tmp::tempdir();
             let log_path = dir.path().join("hdb_2pc_coordinator.log");
             {
                 let f = File::create(&log_path).unwrap();
@@ -4219,7 +4219,7 @@ mod tests {
 
     #[test]
     fn adopt_log_keeps_file_when_middle_line_is_damaged() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
         let log_path = dir.path().join("hdb_2pc_coordinator.log");
         for state in [
@@ -4267,7 +4267,7 @@ mod tests {
 
     #[tokio::test]
     async fn adopt_log_keeps_file_and_refuses_commits_on_read_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
         let log_path = dir.path().join("hdb_2pc_coordinator.log");
         for state in [
@@ -4338,7 +4338,7 @@ mod tests {
         };
 
         // (a) First creation fails when parent directory sync fails.
-        let dir_new = tempfile::tempdir().unwrap();
+        let dir_new = crate::test_tmp::tempdir();
         let fresh = TwoPhaseCoordinator::new(Some(dir_new.path())).unwrap();
         *fresh.log_writer.as_ref().unwrap().fail_dir_sync.lock() = true;
         let err = fresh
@@ -4350,7 +4350,7 @@ mod tests {
         assert!(fresh.open.lock().is_empty());
 
         // (b) Startup compaction fails when parent directory sync fails and refuses new commits.
-        let dir_cmp = tempfile::tempdir().unwrap();
+        let dir_cmp = crate::test_tmp::tempdir();
         let coord = TwoPhaseCoordinator::new(Some(dir_cmp.path())).unwrap();
         for state in [
             TwoPhaseRecordState::Preparing,
@@ -4386,7 +4386,7 @@ mod tests {
 
     #[tokio::test]
     async fn crash_between_rename_and_dir_sync_never_accepts_new_commit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir();
         let log_path = dir.path().join("hdb_2pc_coordinator.log");
         let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
         for state in [
