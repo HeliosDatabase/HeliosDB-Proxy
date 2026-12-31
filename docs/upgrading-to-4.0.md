@@ -52,23 +52,34 @@ default is `"strict_v2"`, which:
 
 - **If starting a fresh cluster:** keep the default (`"strict_v2"`).
 
-## 3. `[pool_mode] reset_on_owner_change` now defaults to `true`
+## 3. `[pool_mode] reset_on_owner_change` stays `false` by default (hardened opt-in)
 
-Transaction and statement pooling now default to `reset_on_owner_change = true`
-(same-owner connection reuse skips `DISCARD ALL` when clean, while changing
-user, database, role, tenant, or GUCs runs a reset).
+Transaction and statement pooling **keep `reset_on_owner_change = false` by
+default** (and `skip_clean_reset = false`), preserving strict
+PgBouncer-compatible unconditional `reset_query` execution on every transaction
+release.
 
-- A **fail-closed same-owner guard** forces a reset whenever the previous
-  borrower ran `CREATE TEMP TABLE`, `LISTEN`, session advisory locks,
-  `WITH HOLD` cursors, SQL `PREPARE`, direct `set_config(..., false)`, or
-  untracked `SET` statements (`non_guc_dirty || session_locks`).
-- **Caveat (opaque server-side code):** a direct `set_config(..., false)` call
-  inside a PL/pgSQL function or trigger body cannot be observed from client SQL
-  text. Applications that call `set_config(..., false)` inside stored
-  functions across connections sharing the same DB user and GUCs should set
-  `reset_on_owner_change = false` (PgBouncer-compatible eager reset on every
-  checkout).
-- `PoolingMode::Session` is unaffected (`reset_on_owner_change` is a no-op).
+- Opting into `reset_on_owner_change = true` skips `DISCARD ALL` when consecutive
+  transactions share the same `(user, database, role, tenant, startup options,
+  tracked GUCs, role_changed)` owner identity and the prior lease stayed clean.
+- A **fail-closed same-owner guard** forces a reset whenever the prior lease
+  touched `CREATE TEMP TABLE`, `LISTEN`, session advisory locks, `WITH HOLD`
+  cursors, SQL `PREPARE`, direct `set_config(..., false)`, untracked `SET`s,
+  `DO` blocks, or explicit SQL function calls.
+  *(Release note for upgrades from `3.6.1`: `3.6.1` with
+  `reset_on_owner_change = true` missed SQL function calls in prepared/extended
+  queries; `4.0.0` closes both simple and extended SQL function calls and fixes
+  the `pending_owner_reset` flag-clearing order.)*
+- **Server-side bypass caveat:** triggers, views, column defaults, custom
+  operators, and rewrite rules can still mutate session state without any
+  function call appearing in client SQL text. Keep `reset_on_owner_change = false`
+  and `skip_clean_reset = false` when sharing one DB login across untrusted
+  tenants or using such server-side objects.
+- `PoolingMode::Session` is unaffected (no-op).
+- See [Fast Shared Connections](recipes/fast-shared-connections.md) and the
+  [PG 18.4 fast-settings benchmark](benchmarks/proxy-4.0.0-reset-on-owner-change.md)
+  to decide which setting fits your workload (including the `tr_enabled = false`
+  write-throughput trade against failover replay).
 - **Pass-through SCRAM auth under burst concurrency:** when client concurrency
   exceeds `max_pool_size` with pass-through SCRAM authentication, set
   `[[nodes]] max_connections` (engaging direct connection handoff) or configure

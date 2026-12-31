@@ -1,0 +1,123 @@
+# HeliosProxy `4.0.0` Benchmark: `reset_on_owner_change` & `skip_clean_reset`
+
+- **Date:** `2026-12-31`
+- **Binary:** HeliosProxy `4.0.0` (`all-features`, `rustc 1.95.0`) — **same binary** across all four modes; only `[pool_mode] skip_clean_reset` and `[pool_mode] reset_on_owner_change` differ.
+- **Machine-readable dataset:** [`proxy-4.0.0-reset-on-owner-change.json`](proxy-4.0.0-reset-on-owner-change.json)
+- **Operational guide:** [`docs/recipes/fast-shared-connections.md`](../recipes/fast-shared-connections.md)
+- **Status:** PostgreSQL `18.4` complete (`452` cells, `0` failed transactions, including `16/16` `v3.6.1 → 4.0.0` release regression check). **HeliosDB-Nano `5.6.1` pending final release** (do not quote Nano numbers for PostgreSQL).
+
+---
+
+## 1. Headline Summary (`c = 64`, `transaction` pooling, `workers = 0`, `fsync = off`)
+
+| Database | Workload | `default` (`false`/`false`) TPS (p99) | `skip_clean_reset = true` TPS (`%`, factor, p99) | `reset_on_owner_change = true` TPS (`%`, factor, p99) | `both = true` TPS (`%`, factor, p99) |
+|---|---|---:|---:|---:|---:|
+| **PostgreSQL `18.4`** | **Prepared read** *(headline)* | `90,485` (`1.55 ms`) | `90,107` (`-0.4%`, `1.00×`, `1.55 ms`) | **`149,220` (`+64.9%`, `1.65×`, `0.73 ms`)** | `148,306` (`+63.9%`, `1.64×`, `0.74 ms`) |
+| **PostgreSQL `18.4`** | Prepared write | `11,023` (`26.14 ms`) | `10,983` (`-0.4%`, `1.00×`, `26.03 ms`) | `13,582` (`+23.2%`, `1.23×`, `23.08 ms`) | **`13,671` (`+24.0%`, `1.24×`, `22.75 ms`)** |
+| **PostgreSQL `18.4`** | Simple read | `96,100` (`1.49 ms`) | **`124,242` (`+29.3%`, `1.29×`, `1.12 ms`)** | `121,418` (`+26.3%`, `1.26×`, `1.11 ms`) | `122,907` (`+27.9%`, `1.28×`, `1.10 ms`) |
+| **PostgreSQL `18.4`** | Simple write | `12,000` (`23.54 ms`) | `12,303` (`+2.5%`, `1.03×`, `23.43 ms`) | `12,316` (`+2.6%`, `1.03×`, `23.85 ms`) | `12,264` (`+2.2%`, `1.02×`, `23.96 ms`) |
+| **HeliosDB-Nano `5.6.1`** | All workloads | *Pending `5.6.1` release* | *Pending `5.6.1` release* | *Pending `5.6.1` release* | *Pending `5.6.1` release* |
+
+- **PostgreSQL `18.4` headline case:** `transaction` pooling, `prepared` reads, `c = 64`, `workers = 0` (`default` → `reset_on_owner_change = true`: **`+64.9%` / `1.65×` TPS**, p99 **`1.55 → 0.73 ms`**).
+- **Smallest vs largest gain across `core_w0` (`c = 16..128`):**
+  - `skip_clean_reset = true`: `-2.9%` (`prepared multi_stmt_tx`, `0%` skipped) to **`+35.8%` (`1.36×`, `c = 128 simple read`)**.
+  - `reset_on_owner_change = true`: `+1.7%` (`c = 16 simple write`) to **`+64.9%` (`1.65×`, `c = 64 prepared read`)**.
+  - `both = true`: `-1.0%` (`c = 16 simple write`) to **`+63.9%` (`1.64×`, `c = 64 prepared read`)**.
+
+---
+
+## 2. Full PostgreSQL `18.4` Tables (Mean of 3 Alternating 10 s Passes, `0` Failed Txns)
+
+### 2.1 Core Matrix (`workers = 0`, `fsync = off`, `synchronous_commit = off`)
+
+| Clients | Protocol | Workload | `default` TPS (p99) | `skip_clean_reset` TPS (`%`, p99) | `reset_on_owner_change` TPS (`%`, p99) | `both` TPS (`%`, p99) |
+|---:|---|---|---:|---:|---:|---:|
+| 16 | `prepared` | `read` | `56,617` (`0.44 ms`) | `55,166` (`-2.6%`, `0.45 ms`) | `87,110` (`+53.9%`, `0.28 ms`) | **`88,213` (`+55.8%`, `0.27 ms`)** |
+| 16 | `prepared` | `write` | `9,186` (`2.94 ms`) | `9,235` (`+0.5%`, `2.91 ms`) | `11,911` (`+29.7%`, `2.37 ms`) | **`12,055` (`+31.2%`, `2.36 ms`)** |
+| 16 | `prepared` | `multi_stmt_tx` | `14,571` (`1.48 ms`) | `14,152` (`-2.9%`, `1.54 ms`) | `18,989` (`+30.3%`, `1.18 ms`) | **`19,072` (`+30.9%`, `1.16 ms`)** |
+| 16 | `simple` | `read` | `59,122` (`0.41 ms`) | **`73,580` (`+24.5%`, `0.31 ms`)** | `70,584` (`+19.4%`, `0.34 ms`) | `71,962` (`+21.7%`, `0.32 ms`) |
+| 16 | `simple` | `write` | `9,961` (`2.69 ms`) | **`10,321` (`+3.6%`, `2.65 ms`)** | `10,126` (`+1.7%`, `2.70 ms`) | `9,858` (`-1.0%`, `2.83 ms`) |
+| 16 | `simple` | `multi_stmt_tx` | `15,559` (`1.41 ms`) | `16,236` (`+4.4%`, `1.36 ms`) | `16,423` (`+5.6%`, `1.31 ms`) | **`16,476` (`+5.9%`, `1.30 ms`)** |
+| 64 | `prepared` | `read` | `90,485` (`1.55 ms`) | `90,107` (`-0.4%`, `1.55 ms`) | **`149,220` (`+64.9%`, `0.73 ms`)** | `148,306` (`+63.9%`, `0.74 ms`) |
+| 64 | `prepared` | `write` | `11,023` (`26.14 ms`) | `10,983` (`-0.4%`, `26.03 ms`) | `13,582` (`+23.2%`, `23.08 ms`) | **`13,671` (`+24.0%`, `22.75 ms`)** |
+| 64 | `prepared` | `multi_stmt_tx` | `23,572` (`4.46 ms`) | `23,331` (`-1.0%`, `4.46 ms`) | **`31,061` (`+31.8%`, `3.13 ms`)** | `30,538` (`+29.6%`, `3.35 ms`) |
+| 64 | `simple` | `read` | `96,100` (`1.49 ms`) | **`124,242` (`+29.3%`, `1.12 ms`)** | `121,418` (`+26.3%`, `1.11 ms`) | `122,907` (`+27.9%`, `1.10 ms`) |
+| 64 | `simple` | `write` | `12,000` (`23.54 ms`) | `12,303` (`+2.5%`, `23.43 ms`) | **`12,316` (`+2.6%`, `23.85 ms`)** | `12,264` (`+2.2%`, `23.96 ms`) |
+| 64 | `simple` | `multi_stmt_tx` | `25,898` (`4.16 ms`) | **`27,737` (`+7.1%`, `3.78 ms`)** | `27,280` (`+5.3%`, `3.87 ms`) | `27,067` (`+4.5%`, `3.88 ms`) |
+| 128 | `prepared` | `read` | `94,813` (`4.16 ms`) | `92,996` (`-1.9%`, `4.32 ms`) | `146,977` (`+55.0%`, `2.65 ms`) | **`148,489` (`+56.6%`, `2.48 ms`)** |
+| 128 | `prepared` | `write` | `10,415` (`72.63 ms`) | `10,291` (`-1.2%`, `74.76 ms`) | **`12,702` (`+22.0%`, `63.71 ms`)** | `12,647` (`+21.4%`, `64.15 ms`) |
+| 128 | `prepared` | `multi_stmt_tx` | `24,072` (`11.65 ms`) | `23,498` (`-2.4%`, `11.69 ms`) | `31,533` (`+31.0%`, `6.11 ms`) | **`31,639` (`+31.4%`, `5.98 ms`)** |
+| 128 | `simple` | `read` | `99,348` (`4.19 ms`) | **`134,899` (`+35.8%`, `2.67 ms`)** | `127,354` (`+28.2%`, `3.09 ms`) | `128,139` (`+29.0%`, `2.96 ms`) |
+| 128 | `simple` | `write` | `10,975` (`72.19 ms`) | **`11,332` (`+3.3%`, `69.09 ms`)** | `11,177` (`+1.8%`, `71.53 ms`) | `11,061` (`+0.8%`, `72.45 ms`) |
+| 128 | `simple` | `multi_stmt_tx` | `26,521` (`10.24 ms`) | `27,562` (`+3.9%`, `10.02 ms`) | **`28,317` (`+6.8%`, `9.15 ms`)** | `27,906` (`+5.2%`, `9.47 ms`) |
+
+*`multi_stmt_tx` executes `BEGIN; SELECT abalance ...; UPDATE pgbench_accounts ...; INSERT INTO pgbench_history ...; COMMIT;`. Full per-pass min/max spreads are in [`proxy-4.0.0-reset-on-owner-change.json`](proxy-4.0.0-reset-on-owner-change.json).*
+
+### 2.2 `workers = 4` Comparison Arm (`c = 64`, `fsync = off`)
+
+| Protocol | Workload | `default` TPS (p99) | `skip_clean_reset` TPS (`%`, p99) | `reset_on_owner_change` TPS (`%`, p99) | `both` TPS (`%`, p99) |
+|---|---|---:|---:|---:|---:|
+| `prepared` | `read` | `50,301` (`1.58 ms`) | `48,882` (`-2.8%`, `1.63 ms`) | `66,326` (`+31.9%`, `1.21 ms`) | **`67,538` (`+34.3%`, `1.18 ms`)** |
+| `prepared` | `write` | `8,532` (`32.14 ms`) | `8,279` (`-3.0%`, `33.09 ms`) | `9,218` (`+8.0%`, `31.66 ms`) | **`9,259` (`+8.5%`, `30.06 ms`)** |
+| `simple` | `read` | `49,918` (`1.57 ms`) | **`67,961` (`+36.1%`, `1.19 ms`)** | `62,809` (`+25.8%`, `1.27 ms`) | `63,088` (`+26.4%`, `1.26 ms`) |
+| `simple` | `write` | `8,714` (`31.22 ms`) | **`8,847` (`+1.5%`, `30.97 ms`)** | `8,791` (`+0.9%`, `31.41 ms`) | `8,786` (`+0.8%`, `31.54 ms`) |
+
+### 2.3 Durable Commits Arm (`workers = 0`, `c = 64`, `fsync = on`, `synchronous_commit = on`)
+
+| Protocol | Workload | `default` TPS (p99) | `skip_clean_reset` TPS (`%`, p99) | `reset_on_owner_change` TPS (`%`, p99) | `both` TPS (`%`, p99) |
+|---|---|---:|---:|---:|---:|
+| `prepared` | `read` | `91,087` (`1.57 ms`) | `89,744` (`-1.5%`, `1.59 ms`) | `142,746` (`+56.7%`, `0.74 ms`) | **`143,718` (`+57.8%`, `0.72 ms`)** |
+| `prepared` | `write` | `408` (`899.8 ms`) | `374` (`-8.4%`, `910.6 ms`) | `422` (`+3.5%`, `862.0 ms`) | `361` (`-11.5%`, `939.0 ms`) |
+| `prepared` | `multi_stmt_tx` | `2,764` (`63.5 ms`) | `2,454` (`-11.2%`, `94.1 ms`) | `2,956` (`+6.9%`, `58.7 ms`) | `2,676` (`-3.2%`, `68.3 ms`) |
+| `simple` | `read` | `97,444` (`1.52 ms`) | **`124,504` (`+27.8%`, `1.05 ms`)** | `120,642` (`+23.8%`, `1.07 ms`) | `121,428` (`+24.6%`, `1.07 ms`) |
+| `simple` | `write` | `432` (`869.4 ms`) | `394` (`-8.6%`, `940.0 ms`) | `416` (`-3.5%`, `895.8 ms`) | `405` (`-6.0%`, `892.5 ms`) |
+
+*With `fsync = on`, spinning-disk write flushes dominate durable writes (`361–432 TPS`) and mask the reset savings; **reads keep the full `+24%..+58%` gain**.*
+
+---
+
+## 3. Method
+
+- **Hardware class:** 16-core / 32-thread server (4 NUMA nodes, 24 CPUs exposed without `TOKIO_WORKER_THREADS`), spinning-disk RAID storage, loopback Docker networking.
+- **Same binary & settings:** Identical `4.0.0` binary (`all-features`, `rustc 1.95.0`) across all 4 modes, `pooling_mode = "transaction"`, `max_pool_size = 64`, `TOKIO_WORKER_THREADS` unset, `ulimit -n 65536`.
+- **Order & spread:** 3 alternating passes (`10 s` per pass, `0` failed transactions) rotating mode order per pass; `p99` computed from `pgbench --log --sampling-rate` per-transaction microsecond logs (`0.05` reads, `0.25` writes, `1.0` durable).
+- **Release regression check (`v3.6.1` → `4.0.0`):** Separate 4-pass alternating check across all 16 default cells (`session`/`transaction` × `simple`/`prepared` × `c = 16, 64` × `read`/`committed_write`, `workers = 0`): **`16/16 PASS`** (`-1.84%..+2.58%` TPS, `-5.98%..+2.76%` p99 against `3.0%` budget).
+
+---
+
+## 4. Why the Gain Depends on `DISCARD ALL` Cost
+
+Direct 1,000-RTT sequential `DISCARD ALL` timing on PostgreSQL `18.4` (`pg18-discard-all.json`):
+
+| Database | `min` | `p50` | `mean` | `p95` | `p99` | `max` |
+|---|---:|---:|---:|---:|---:|---:|
+| **PostgreSQL `18.4`** | `0.0483 ms` | `0.0578 ms` | **`0.0584 ms`** | `0.0647 ms` | `0.0677 ms` | `0.0964 ms` |
+| **HeliosDB-Nano `5.6.1`** | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* |
+
+Skipping a `0.058 ms` round-trip plus prepared-statement re-creation explains why `reset_on_owner_change = true` delivers `+54%..+65%` on PostgreSQL `18.4` prepared reads (and why `skip_clean_reset = true` alone skips `0%` of prepared statements while delivering `+24%..+36%` on simple reads). Any backend where `DISCARD ALL` is costlier sees a proportionally larger factor (to be measured directly on released `HeliosDB-Nano 5.6.1`).
+
+---
+
+## 5. Implications
+
+| Flag | What is skipped | Still detected & reset | Cannot see (static SQL limit) | Do NOT use when |
+|---|---|---|---|---|
+| `default` (`false`/`false`) | Nothing (strict `DISCARD ALL` every tx) | Everything | N/A (safe baseline) | N/A |
+| `skip_clean_reset = true` | `DISCARD ALL` on clean simple SQL | `SET`, `set_config`, `DO`, explicit UDFs, `TEMP TABLE`, `PREPARE`, `LISTEN`, advisory lock, `WITH HOLD`, `SET ROLE` | Triggers, views, column defaults, custom operators, rewrite rules | Shared login across tenants or session-mutating DB objects |
+| `reset_on_owner_change = true` | `DISCARD ALL` for same owner on clean prepared/simple SQL | Same list as above (simple & extended, incl. same-batch `Close`) + owner identity change | Triggers, views, column defaults, custom operators, rewrite rules | Shared login across tenants with RLS or session-mutating DB objects |
+
+Operational guide, verification script, and dual-instance configs: [`docs/recipes/fast-shared-connections.md`](../recipes/fast-shared-connections.md).
+
+---
+
+## 6. How to Reproduce
+
+```bash
+# Run against a local PostgreSQL 18.4 container (`postgres:18.4-bookworm`, trust auth, scale 10):
+unset TOKIO_WORKER_THREADS
+ulimit -n 65536
+pgbench -h 127.0.0.1 -p 6432 -U postgres -n -c 64 -j 4 -T 10 -r \
+  -l --log-prefix=/tmp/pglog/tx --sampling-rate=0.05 -S -M prepared postgres
+```
+
+Toggle `[pool_mode] skip_clean_reset` and `[pool_mode] reset_on_owner_change` across the same compiled `4.0.0` binary and compare TPS, p99, and `GET /api/stats` → `pools.idle_pool.resets_skipped_total`.

@@ -152,7 +152,7 @@ Part of the **HeliosDatabase** family: [HeliosDB-Nano](https://github.com/Helios
 | Comparisons (PgBouncer, PgDoorman, Pgpool-II, PgCat / PgDog AGPL, ProxySQL, Odyssey, Citus) | [docs/comparisons.md](docs/comparisons.md) · [Focused guides](docs/comparisons/README.md) |
 | Frequently Asked Questions (14 AEO answers + honest boundaries) | [docs/FAQ.md](docs/FAQ.md) |
 | Zero-friction Docker starters (R/W HA, 16K sharding, WASM, MCP) | [examples/starters/README.md](examples/starters/README.md) · [Builder apps](examples/builders/README.md) |
-| Task recipes (Failover Replay, RLS, Causal Replicas, 1-Hop Sharding, MCP) | [docs/recipes/README.md](docs/recipes/README.md) |
+| Task recipes (Failover Replay, RLS, Fast Shared Connections, Causal Replicas, 1-Hop Sharding, MCP) | [docs/recipes/README.md](docs/recipes/README.md) · [Fast Shared Connections](docs/recipes/fast-shared-connections.md) |
 | Complete configuration reference (`proxy.toml`) | [docs/configuration.md](docs/configuration.md) |
 | Intelligent sharding (`hdb_slot_v1`, `pg_hash`, 2PC, `shard` CLI) | [docs/sharding.md](docs/sharding.md) |
 | Live TUI (`top`), hot tuning, fleet coordination & `cluster` CLI | [docs/fleet-and-ha.md](docs/fleet-and-ha.md) |
@@ -162,7 +162,7 @@ Part of the **HeliosDatabase** family: [HeliosDB-Nano](https://github.com/Helios
 | Cargo feature flags & subsystem wiring (`src/capabilities.rs`) | [docs/feature-flags.md](docs/feature-flags.md) |
 | 13-engine compatibility matrix | [docs/compatibility.md](docs/compatibility.md) |
 | `3.6.1` release notes | [docs/releases/3.6.1.md](docs/releases/3.6.1.md) · [v3.6.1 JSON-LD](docs/release-notes/v3.6.1.jsonld) |
-| Machine-readable benchmark summary (`3.3.x`, `3.6.0` & `3.6.1` results) | [summary.json](docs/benchmarks/summary.json) · [3.6.0 matrix JSON](docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.json) |
+| Machine-readable benchmark summary (`3.3.x`, `3.6.0`, `3.6.1` & `4.0.0` PG results) | [summary.json](docs/benchmarks/summary.json) · [3.6.0 matrix JSON](docs/benchmarks/proxy-3.6.0-userpath-and-tpc-2026-12.json) · [4.0.0 fast-settings](docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md) |
 | LLM & MCP agent machine specs | [`llms.txt`](llms.txt) · [`docs/llms.txt`](docs/llms.txt) · [`context7.json`](context7.json) · [`server.json`](server.json) · [`smithery.yaml`](smithery.yaml) |
 
 ---
