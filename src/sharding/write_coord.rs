@@ -665,6 +665,24 @@ struct CoordLogWriter {
     whole_lines: parking_lot::Mutex<bool>,
     #[cfg(test)]
     test_delay: parking_lot::Mutex<Option<std::time::Duration>>,
+    /// Test-only: inject an `io::Error` after `write_all` (before `sync_all`)
+    /// for the next N appends to model bytes reaching page cache before a
+    /// failed `fsync`.
+    #[cfg(test)]
+    fail_fsync_after_write: parking_lot::Mutex<usize>,
+}
+
+/// Result of failing to durably record a `Committing` decision.
+#[derive(Debug)]
+pub(crate) enum DecideCommitError {
+    /// A follow-up durable `Preparing` record superseded any cached/torn
+    /// `Committing` bytes, so rolling back prepared shards is safe.
+    Aborted(std::io::Error),
+    /// Neither `Committing` nor the fallback `Preparing` record could be
+    /// `fsync`ed. The `Committing` bytes may already be in the page cache and
+    /// reach disk later, so callers MUST NOT roll back prepared shards; return
+    /// SQLSTATE `08007` and leave recovery in charge.
+    Uncertain(std::io::Error),
 }
 
 impl CoordLogWriter {
@@ -695,7 +713,48 @@ impl CoordLogWriter {
             line.insert(0, '\n');
         }
         f.write_all(line.as_bytes())?;
+        #[cfg(test)]
+        {
+            let mut n = self.fail_fsync_after_write.lock();
+            if *n > 0 {
+                *n -= 1;
+                return Err(std::io::Error::other("injected fsync failure after write"));
+            }
+        }
         f.sync_all()?;
+        *whole_lines = true;
+        Ok(())
+    }
+
+    /// Atomically replace the completed log with an empty file while the
+    /// caller holds the exclusive directory owner lock and knows zero
+    /// transactions are open.
+    fn compact_empty(&self) -> std::io::Result<()> {
+        let mut whole_lines = self.whole_lines.lock();
+        let meta = match std::fs::metadata(&self.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if meta.len() == 0 {
+            *whole_lines = true;
+            return Ok(());
+        }
+        let tmp = self.path.with_extension("log.compact");
+        {
+            let f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        if let Some(parent) = self.path.parent() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         *whole_lines = true;
         Ok(())
     }
@@ -730,6 +789,8 @@ impl TwoPhaseCoordinator {
                 whole_lines: parking_lot::Mutex::new(false),
                 #[cfg(test)]
                 test_delay: parking_lot::Mutex::new(None),
+                #[cfg(test)]
+                fail_fsync_after_write: parking_lot::Mutex::new(0),
             })
         });
         Ok(Self {
@@ -1153,12 +1214,27 @@ impl TwoPhaseCoordinator {
             ));
         }
 
-        if let Err(e) = tx.decide_commit_async().await {
-            let (code, message) = log_write_error(e);
-            let why = NotPrepared::refused(code.as_deref(), message);
-            return Err(tx
-                .undo_with_conns(participants.len(), why, prepared_conns)
-                .await);
+        if let Err(err) = tx.decide_commit_async().await {
+            return match err {
+                DecideCommitError::Aborted(e) => {
+                    let (code, message) = log_write_error(e);
+                    let why = NotPrepared::refused(code.as_deref(), message);
+                    Err(tx
+                        .undo_with_conns(participants.len(), why, prepared_conns)
+                        .await)
+                }
+                DecideCommitError::Uncertain(e) => {
+                    drop(prepared_conns);
+                    Err((
+                        Some("08007".to_string()),
+                        format!(
+                            "cross-shard transaction {} outcome unknown: failed to persist commit \
+                             decision ({e}); prepared transactions remain in doubt for recovery",
+                            tx.record.tx_id
+                        ),
+                    ))
+                }
+            };
         }
 
         if fault == TwoPhaseFaultPoint::CrashAfterLogBeforeCommit {
@@ -1496,9 +1572,10 @@ impl TwoPhaseCoordinator {
             .append(true)
             .open(&lock_path)
             .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+        let mut lock_acquired = false;
         #[cfg(unix)]
         match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {}
+            Ok(()) => lock_acquired = true,
             Err(rustix::io::Errno::WOULDBLOCK) => {
                 return Err(format!(
                     "another process uses {}; the transactions it left open are finished after it \
@@ -1516,6 +1593,7 @@ impl TwoPhaseCoordinator {
             .load_unfinished_locked(true)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mut open = self.open.lock();
+        let had_no_open = left.is_empty() && open.is_empty();
         for record in left {
             open.entry(record.tx_id.clone()).or_insert(OpenTransaction {
                 record,
@@ -1523,6 +1601,17 @@ impl TwoPhaseCoordinator {
                 running: false,
                 preparing: None,
             });
+        }
+        if lock_acquired && had_no_open {
+            if let Some(writer) = &self.log_writer {
+                if let Err(e) = writer.compact_empty() {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "cannot compact completed 2PC coordinator log at startup; continuing with existing log"
+                    );
+                }
+            }
         }
         *owner = Some(file);
         Ok(())
@@ -1653,12 +1742,28 @@ impl CommittingTransaction<'_> {
     }
 
     /// Async variant of [`Self::decide_commit`] using `spawn_blocking`.
-    pub(crate) async fn decide_commit_async(&mut self) -> std::io::Result<()> {
+    ///
+    /// If persisting `Committing` fails, attempts to append a durable
+    /// `Preparing` record to supersede any bytes that may have reached the page
+    /// cache. Only when that fallback succeeds is rolling back safe
+    /// ([`DecideCommitError::Aborted`]); otherwise returns
+    /// [`DecideCommitError::Uncertain`] and marks `self.ended = true` so `Drop`
+    /// keeps `open.running = true` and live recovery never rolls back a
+    /// potentially-committed transaction.
+    pub(crate) async fn decide_commit_async(&mut self) -> Result<(), DecideCommitError> {
         let mut decided = self.record.clone();
         decided.state = TwoPhaseRecordState::Committing;
         if let Err(e) = self.coord.append_fsync_async(decided.clone()).await {
-            let _ = self.coord.append_fsync_async(self.record.clone()).await;
-            return Err(e);
+            if self
+                .coord
+                .append_fsync_async(self.record.clone())
+                .await
+                .is_ok()
+            {
+                return Err(DecideCommitError::Aborted(e));
+            }
+            self.ended = true;
+            return Err(DecideCommitError::Uncertain(e));
         }
         if let Some(open) = self.coord.open.lock().get_mut(&decided.tx_id) {
             open.record.state = decided.state;
@@ -2070,12 +2175,27 @@ pub(crate) async fn copy_to_shards(
             Err(e) => return Err(tx.undo_with_conns(i, e, prepared_conns).await),
         }
     }
-    if let Err(e) = tx.decide_commit_async().await {
-        let (code, message) = log_write_error(e);
-        let why = NotPrepared::refused(code.as_deref(), message);
-        return Err(tx
-            .undo_with_conns(participants.len(), why, prepared_conns)
-            .await);
+    if let Err(err) = tx.decide_commit_async().await {
+        return match err {
+            DecideCommitError::Aborted(e) => {
+                let (code, message) = log_write_error(e);
+                let why = NotPrepared::refused(code.as_deref(), message);
+                Err(tx
+                    .undo_with_conns(participants.len(), why, prepared_conns)
+                    .await)
+            }
+            DecideCommitError::Uncertain(e) => {
+                drop(prepared_conns);
+                Err((
+                    Some("08007".to_string()),
+                    format!(
+                        "cross-shard transaction {} outcome unknown: failed to persist commit \
+                         decision ({e}); prepared transactions remain in doubt for recovery",
+                        tx.record.tx_id
+                    ),
+                ))
+            }
+        };
     }
     tx.commit_with_conns(participants.len(), prepared_conns)
         .await?;
@@ -2269,12 +2389,27 @@ pub(crate) async fn copy_binary_to_shards(
             Err(e) => return Err(tx.undo_with_conns(i, e, prepared_conns).await),
         }
     }
-    if let Err(e) = tx.decide_commit_async().await {
-        let (code, message) = log_write_error(e);
-        let why = NotPrepared::refused(code.as_deref(), message);
-        return Err(tx
-            .undo_with_conns(participants.len(), why, prepared_conns)
-            .await);
+    if let Err(err) = tx.decide_commit_async().await {
+        return match err {
+            DecideCommitError::Aborted(e) => {
+                let (code, message) = log_write_error(e);
+                let why = NotPrepared::refused(code.as_deref(), message);
+                Err(tx
+                    .undo_with_conns(participants.len(), why, prepared_conns)
+                    .await)
+            }
+            DecideCommitError::Uncertain(e) => {
+                drop(prepared_conns);
+                Err((
+                    Some("08007".to_string()),
+                    format!(
+                        "cross-shard transaction {} outcome unknown: failed to persist commit \
+                         decision ({e}); prepared transactions remain in doubt for recovery",
+                        tx.record.tx_id
+                    ),
+                ))
+            }
+        };
     }
     tx.commit_with_conns(participants.len(), prepared_conns)
         .await?;
@@ -2438,10 +2573,25 @@ pub(crate) async fn commit_streamed_copy_shards(
         }
     }
 
-    if let Err(e) = tx.decide_commit_async().await {
-        let (code, message) = log_write_error(e);
-        let why = NotPrepared::refused(code.as_deref(), message);
-        return Err(tx.undo_with_conns(total, why, prepared_conns).await);
+    if let Err(err) = tx.decide_commit_async().await {
+        return match err {
+            DecideCommitError::Aborted(e) => {
+                let (code, message) = log_write_error(e);
+                let why = NotPrepared::refused(code.as_deref(), message);
+                Err(tx.undo_with_conns(total, why, prepared_conns).await)
+            }
+            DecideCommitError::Uncertain(e) => {
+                drop(prepared_conns);
+                Err((
+                    Some("08007".to_string()),
+                    format!(
+                        "cross-shard transaction {} outcome unknown: failed to persist commit \
+                         decision ({e}); prepared transactions remain in doubt for recovery",
+                        tx.record.tx_id
+                    ),
+                ))
+            }
+        };
     }
     tx.commit_with_conns(total, prepared_conns).await?;
     Ok(())
@@ -3721,5 +3871,200 @@ mod tests {
                 ticks.load(Ordering::Relaxed)
             );
         });
+    }
+
+    #[test]
+    fn adopt_log_compacts_completed_log_to_zero_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        let log_path = dir.path().join("hdb_2pc_coordinator.log");
+        for state in [
+            TwoPhaseRecordState::Preparing,
+            TwoPhaseRecordState::Committing,
+            TwoPhaseRecordState::Completed,
+        ] {
+            coord
+                .append_fsync(&TwoPhaseJournalRecord {
+                    tx_id: "hdb2pc_1_done".into(),
+                    state,
+                    participants: vec![("s0".into(), "hdb2pc_1_done_0".into())],
+                })
+                .unwrap();
+        }
+        assert!(std::fs::metadata(&log_path).unwrap().len() > 0);
+        drop(coord);
+
+        let reopened = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        reopened.adopt_log().unwrap();
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
+        assert!(reopened.load_latest_states().unwrap().is_empty());
+
+        // Subsequent append after compaction succeeds cleanly.
+        reopened
+            .append_fsync(&TwoPhaseJournalRecord {
+                tx_id: "hdb2pc_2_next".into(),
+                state: TwoPhaseRecordState::Preparing,
+                participants: vec![("s0".into(), "hdb2pc_2_next_0".into())],
+            })
+            .unwrap();
+        assert!(reopened
+            .load_latest_states()
+            .unwrap()
+            .contains_key("hdb2pc_2_next"));
+    }
+
+    #[test]
+    fn adopt_log_preserves_log_when_open_tx_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        let log_path = dir.path().join("hdb_2pc_coordinator.log");
+        coord
+            .append_fsync(&TwoPhaseJournalRecord {
+                tx_id: "hdb2pc_1_open".into(),
+                state: TwoPhaseRecordState::Committing,
+                participants: vec![("s0".into(), "hdb2pc_1_open_0".into())],
+            })
+            .unwrap();
+        let size_before = std::fs::metadata(&log_path).unwrap().len();
+        assert!(size_before > 0);
+        drop(coord);
+
+        let reopened = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        reopened.adopt_log().unwrap();
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), size_before);
+        assert!(reopened.recovery_pending());
+    }
+
+    #[tokio::test]
+    async fn begin_async_refuses_when_journal_unwritable() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        // Replace the journal file path with a directory so OpenOptions::open fails
+        // deterministically even as root or on relaxed filesystems.
+        let log_path = dir.path().join("hdb_2pc_coordinator.log");
+        std::fs::create_dir(&log_path).unwrap();
+        let err = coord
+            .begin_async(vec![(
+                "s0".into(),
+                BackendConfig {
+                    host: "127.0.0.1".into(),
+                    port: 5432,
+                    user: "postgres".into(),
+                    password: None,
+                    database: Some("postgres".into()),
+                    application_name: None,
+                    tls_mode: crate::backend::TlsMode::Disable,
+                    connect_timeout: std::time::Duration::from_secs(1),
+                    query_timeout: std::time::Duration::from_secs(1),
+                    tls_config: crate::backend::tls::default_client_config(),
+                },
+            )])
+            .await
+            .err()
+            .expect("unwritable journal must refuse begin_async before PREPARE");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::IsADirectory,
+            "unexpected error: {err:?}"
+        );
+        assert!(coord.open.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn decide_commit_async_returns_uncertain_when_fallback_fsync_also_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        let cfg = BackendConfig {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            user: "postgres".into(),
+            password: None,
+            database: Some("postgres".into()),
+            application_name: None,
+            tls_mode: crate::backend::TlsMode::Disable,
+            connect_timeout: std::time::Duration::from_secs(1),
+            query_timeout: std::time::Duration::from_secs(1),
+            tls_config: crate::backend::tls::default_client_config(),
+        };
+        let mut tx = coord
+            .begin_async(vec![("s0".into(), cfg.clone()), ("s1".into(), cfg)])
+            .await
+            .unwrap();
+        let tx_id = tx.tx_id().to_string();
+        // Fail both the Committing fsync AND the fallback Preparing fsync after write_all.
+        *coord
+            .log_writer
+            .as_ref()
+            .unwrap()
+            .fail_fsync_after_write
+            .lock() = 2;
+        let err = tx
+            .decide_commit_async()
+            .await
+            .expect_err("double fsync failure must return Uncertain");
+        assert!(
+            matches!(err, DecideCommitError::Uncertain(_)),
+            "expected Uncertain, got {err:?}"
+        );
+        drop(tx);
+        // `open.running` must stay true so live recovery does NOT roll back a
+        // transaction whose Committing bytes may already have reached disk.
+        let open = coord.open.lock();
+        assert!(
+            open.get(&tx_id).is_some_and(|t| t.running),
+            "open.running must remain true after Uncertain decide_commit_async"
+        );
+    }
+
+    #[test]
+    #[ignore = "timing probe for 2PC journal sizing and startup replay"]
+    fn probe_journal_bytes_and_replay_time() {
+        use std::io::BufWriter;
+        for n in [10_000usize, 100_000, 500_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let log_path = dir.path().join("hdb_2pc_coordinator.log");
+            {
+                let f = File::create(&log_path).unwrap();
+                let mut w = BufWriter::with_capacity(256 * 1024, f);
+                for i in 1..=n {
+                    let tx_id = format!("hdb2pc_{i}_0123456789ab");
+                    let p0 = format!("{tx_id}_0");
+                    let p1 = format!("{tx_id}_1");
+                    for state in [
+                        TwoPhaseRecordState::Preparing,
+                        TwoPhaseRecordState::Committing,
+                        TwoPhaseRecordState::Completed,
+                    ] {
+                        let rec = TwoPhaseJournalRecord {
+                            tx_id: tx_id.clone(),
+                            state,
+                            participants: vec![
+                                ("s0".into(), p0.clone()),
+                                ("s1".into(), p1.clone()),
+                            ],
+                        };
+                        let payload = serde_json::to_string(&rec).unwrap();
+                        let crc = ieee_crc32(payload.as_bytes());
+                        writeln!(w, "{crc:08x}|{payload}").unwrap();
+                    }
+                }
+                w.flush().unwrap();
+                w.get_ref().sync_all().unwrap();
+            }
+            let bytes = std::fs::metadata(&log_path).unwrap().len();
+            let b_per_tx = bytes as f64 / n as f64;
+            let gb_day_12 = b_per_tx * 12.0 * 86_400.0 / 1e9;
+            let gb_day_380 = b_per_tx * 380.0 * 86_400.0 / 1e9;
+            let coord = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+            let t0 = std::time::Instant::now();
+            coord.adopt_log().unwrap();
+            let replay_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let after_bytes = std::fs::metadata(&log_path).unwrap().len();
+            println!(
+                "txns={n} bytes={bytes} ({:.2} MB) bytes_per_tx={b_per_tx:.1} gb_day@12tps={gb_day_12:.2} gb_day@380tps={gb_day_380:.2} adopt_and_compact_ms={replay_ms:.1} bytes_after_compact={after_bytes}",
+                bytes as f64 / 1e6
+            );
+            assert_eq!(after_bytes, 0);
+        }
     }
 }

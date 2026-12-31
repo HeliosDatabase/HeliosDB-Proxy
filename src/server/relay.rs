@@ -1810,40 +1810,10 @@ impl ProxyServer {
             // one scan instead of doing its own.
             #[cfg(feature = "pool-modes")]
             let has_pool = state.backend_pool.is_some();
-            #[cfg(feature = "pool-modes")]
-            if has_pool
-                && (config.pool_mode.skip_clean_reset || config.pool_mode.reset_on_owner_change)
-                && !backend.dirty
-                && facts.leaves_session_state()
-            {
-                backend.dirty = true;
-            }
-            #[cfg(feature = "pool-modes")]
-            if has_pool
-                && (config.pool_mode.multiplex_session_settings
-                    || config.pool_mode.reset_on_owner_change)
-                && !backend.non_guc_dirty
-                && facts.leaves_session_state()
-                && !(config.pool_mode.multiplex_session_settings
-                    && Self::is_pure_tracked_guc_query(facts.sql()))
-            {
-                backend.non_guc_dirty = true;
-            }
-
-            // The Query destroys whatever unnamed statement and portal the socket
-            // holds (a failed write drops the socket): an identical unnamed Parse
-            // after it must reach the backend again. It also retires the
-            // connection's settings proof, unless it is the read just proven
-            // (a cacheable read leaves the settings as they were).
-            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
-            let keeps_settings = effective_namespace.is_some();
-            #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
-            let keeps_settings = false;
-            if keeps_settings {
-                backend.unnamed_destroyed_keeping_settings();
-            } else {
-                backend.unnamed_destroyed();
-            }
+            // Flush any deferred owner-change reset for the *previous* borrower
+            // BEFORE marking dirty flags for the *current* statement; otherwise
+            // clearing flags after `reset_backend_for_owner` would erase the
+            // current statement's dirty mark (e.g., `DO $$ set_config(...) $$`).
             #[cfg(feature = "pool-modes")]
             let owner_reset_err = if has_pool
                 && config.pool_mode.reset_on_owner_change
@@ -1879,6 +1849,49 @@ impl ProxyServer {
             };
             #[cfg(not(feature = "pool-modes"))]
             let owner_reset_err: Option<String> = None;
+
+            #[cfg(feature = "pool-modes")]
+            if owner_reset_err.is_none()
+                && has_pool
+                && (config.pool_mode.skip_clean_reset
+                    || config.pool_mode.multiplex_session_settings
+                    || config.pool_mode.reset_on_owner_change)
+                && (!backend.dirty || !backend.non_guc_dirty || !backend.owner_role_changed)
+            {
+                let opaque = Self::sql_may_call_opaque_function(facts.sql());
+                if opaque {
+                    backend.dirty = true;
+                    backend.non_guc_dirty = true;
+                    backend.owner_role_changed = true;
+                } else if facts.leaves_session_state() {
+                    if config.pool_mode.skip_clean_reset || config.pool_mode.reset_on_owner_change {
+                        backend.dirty = true;
+                    }
+                    if (config.pool_mode.multiplex_session_settings
+                        || config.pool_mode.reset_on_owner_change)
+                        && !backend.non_guc_dirty
+                        && !(config.pool_mode.multiplex_session_settings
+                            && Self::is_pure_tracked_guc_query(facts.sql()))
+                    {
+                        backend.non_guc_dirty = true;
+                    }
+                }
+            }
+
+            // The Query destroys whatever unnamed statement and portal the socket
+            // holds (a failed write drops the socket): an identical unnamed Parse
+            // after it must reach the backend again. It also retires the
+            // connection's settings proof, unless it is the read just proven
+            // (a cacheable read leaves the settings as they were).
+            #[cfg(any(feature = "query-cache", feature = "edge-proxy"))]
+            let keeps_settings = effective_namespace.is_some();
+            #[cfg(not(any(feature = "query-cache", feature = "edge-proxy")))]
+            let keeps_settings = false;
+            if keeps_settings {
+                backend.unnamed_destroyed_keeping_settings();
+            } else {
+                backend.unnamed_destroyed();
+            }
 
             let backend_err = if let Some(msg) = owner_reset_err {
                 Some(msg)
@@ -3732,14 +3745,14 @@ impl ProxyServer {
         // Parse did not lead the batch). Parked without its reset, the next
         // session leasing it could Bind that statement without a Parse.
         #[cfg(feature = "pool-modes")]
-        if state.backend_pool.is_some()
+        let current_batch_dirty_unnamed = state.backend_pool.is_some()
             && (config.pool_mode.skip_clean_reset
                 || config.pool_mode.multiplex_session_settings
                 || config.pool_mode.reset_on_owner_change)
-            && (!backend.dirty || !backend.non_guc_dirty)
             && unnamed.is_none()
-            && Self::batch_parses_unnamed(batch)
-        {
+            && Self::batch_parses_unnamed(batch);
+        #[cfg(feature = "pool-modes")]
+        if current_batch_dirty_unnamed && (!backend.dirty || !backend.non_guc_dirty) {
             backend.dirty = true;
             backend.non_guc_dirty = true;
         }
@@ -3844,14 +3857,16 @@ impl ProxyServer {
         if skip_reset_rfqs > 0 && r.is_ok() {
             backend.pending_owner_reset = false;
             backend.owner_role_changed = false;
-            backend.dirty = false;
-            backend.non_guc_dirty = false;
+            // Preserve dirty marks from the current batch (which ran after the
+            // pipelined reset frames on the wire).
+            backend.dirty = current_batch_dirty_unnamed;
+            backend.non_guc_dirty = current_batch_dirty_unnamed;
             backend.session_locks = false;
             backend.prepared.clear();
             backend.prepared_sigs_clear();
             backend.stale.clear();
             backend.unnamed_sig = None;
-            backend.unnamed_untracked = false;
+            backend.unnamed_untracked = current_batch_dirty_unnamed;
         }
         let (ahead_done, ahead_errored) = pipelined_ahead
             .as_ref()

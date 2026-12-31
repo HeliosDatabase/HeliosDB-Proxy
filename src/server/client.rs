@@ -4641,7 +4641,11 @@ impl ProxyServer {
                                     .store(true, std::sync::atomic::Ordering::Relaxed);
                             }
                             #[cfg(feature = "pool-modes")]
-                            if !session_pooling && config.pool_mode.reset_on_owner_change {
+                            if !session_pooling
+                                && (config.pool_mode.reset_on_owner_change
+                                    || config.pool_mode.skip_clean_reset
+                                    || config.pool_mode.multiplex_session_settings)
+                            {
                                 Self::note_simple_owner_dirty_cold(
                                     conns,
                                     current_node.as_deref(),
@@ -6226,7 +6230,11 @@ impl ProxyServer {
                                 bound_effect.executed(&ran)
                             };
                             #[cfg(feature = "pool-modes")]
-                            if !session_pooling && config.pool_mode.reset_on_owner_change {
+                            if !session_pooling
+                                && (config.pool_mode.reset_on_owner_change
+                                    || config.pool_mode.skip_clean_reset
+                                    || config.pool_mode.multiplex_session_settings)
+                            {
                                 let earlier = session_unnamed_parse
                                     .as_ref()
                                     .filter(|_| !batch_parsed_unnamed);
@@ -7185,13 +7193,27 @@ impl ProxyServer {
                         && (!config.pool_mode.multiplex_session_settings
                             || query_sql.is_some_and(Self::tr_sets_config))))
             {
+                bc.dirty = true;
                 bc.non_guc_dirty = true;
+            } else if !bc.dirty && (effect.sets & super::session_bound::SETTINGS) != 0 {
+                bc.dirty = true;
             }
-            if (!bc.non_guc_dirty || !bc.owner_role_changed)
+            if (!bc.dirty || !bc.non_guc_dirty || !bc.owner_role_changed)
                 && query_sql.is_some_and(Self::sql_may_call_opaque_function)
             {
+                bc.dirty = true;
                 bc.non_guc_dirty = true;
                 bc.owner_role_changed = true;
+            } else if (!bc.dirty || !bc.non_guc_dirty)
+                && query_sql.is_some_and(Self::stmt_leaves_session_state)
+            {
+                bc.dirty = true;
+                if !(bc.non_guc_dirty
+                    || config.pool_mode.multiplex_session_settings
+                        && query_sql.is_some_and(Self::is_pure_tracked_guc_query))
+                {
+                    bc.non_guc_dirty = true;
+                }
             }
             if (effect.sets & super::session_bound::ADVISORY_LOCK) != 0
                 || fcall == Some(FunctionCallClass::Unknown)
@@ -7233,23 +7255,29 @@ impl ProxyServer {
                         && (!config.pool_mode.multiplex_session_settings
                             || !session.guc_snapshot.lock().valid)))
             {
+                bc.dirty = true;
                 bc.non_guc_dirty = true;
+            } else if !bc.dirty && (bound_effect.sets & super::session_bound::SETTINGS) != 0 {
+                bc.dirty = true;
             }
-            if !bc.non_guc_dirty || !bc.owner_role_changed {
+            if !bc.dirty || !bc.non_guc_dirty || !bc.owner_role_changed {
                 let executed =
                     super::sql_prepared::executed_texts(batch, unnamed_parse, stmt_registry);
                 for sql in &executed {
                     if Self::sql_may_call_opaque_function(sql) {
+                        bc.dirty = true;
                         bc.non_guc_dirty = true;
                         bc.owner_role_changed = true;
                         break;
                     }
-                    if !bc.non_guc_dirty
-                        && Self::stmt_leaves_session_state(sql)
-                        && !(config.pool_mode.multiplex_session_settings
-                            && Self::is_pure_tracked_guc_query(sql))
-                    {
-                        bc.non_guc_dirty = true;
+                    if Self::stmt_leaves_session_state(sql) {
+                        bc.dirty = true;
+                        if !(bc.non_guc_dirty
+                            || config.pool_mode.multiplex_session_settings
+                                && Self::is_pure_tracked_guc_query(sql))
+                        {
+                            bc.non_guc_dirty = true;
+                        }
                     }
                 }
             }

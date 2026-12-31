@@ -1936,3 +1936,105 @@ async fn same_owner_parse_and_reprepare_inside_begin_zero_42p05() {
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     let _ = pg.stop.send(());
 }
+
+#[tokio::test]
+async fn skip_clean_reset_and_multiplex_reset_on_opaque_udfs_keep_plain_sql_fast() {
+    for (skip_clean_reset, multiplex_session_settings, label) in [
+        (true, false, "skip_clean_reset"),
+        (false, true, "multiplex_session_settings"),
+    ] {
+        let pg = StrictMockPg::start().await;
+        let admin_addr = format!("127.0.0.1:{}", free_port());
+        let mut cfg = ProxyConfig {
+            listen_address: "127.0.0.1:0".to_string(),
+            admin_address: admin_addr.clone(),
+            admin_allow_insecure: true,
+            tr_enabled: false,
+            ..Default::default()
+        };
+        cfg.pool.max_connections = 1;
+        cfg.pool.test_on_acquire = false;
+        cfg.pool_mode.mode = PoolingMode::Transaction;
+        cfg.pool_mode.max_pool_size = 1;
+        cfg.pool_mode.reset_on_owner_change = false;
+        cfg.pool_mode.skip_clean_reset = skip_clean_reset;
+        cfg.pool_mode.multiplex_session_settings = multiplex_session_settings;
+        cfg.pool_mode.acquire_timeout_secs = 15;
+        cfg.limits.backend_slot_wait_ms = 15_000;
+        cfg.health.check_interval_secs = 60;
+        cfg.add_node(&pg.addr.to_string(), "primary").unwrap();
+        cfg.validate().unwrap();
+
+        let srv = Arc::new(ProxyServer::new(cfg).unwrap());
+        let run = Arc::clone(&srv);
+        let task = tokio::spawn(async move { run.run().await });
+        let listen = wait_listen(&admin_addr).await;
+
+        let mut c1 = RawPgClient::connect(&listen, "alice", "app").await;
+        let _ = c1.exchange(&pg_query("SELECT 1")).await;
+        pg.clear_counters();
+
+        // 1. Plain pgbench-shaped SELECT / INSERT / UPDATE under skip_clean_reset skips DISCARD ALL.
+        if skip_clean_reset {
+            for sql in [
+                "SELECT abalance FROM pgbench_accounts WHERE aid = 1",
+                "UPDATE pgbench_accounts SET abalance = abalance + 1 WHERE aid = 1",
+                "INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES (1, 1, 1, 1, CURRENT_TIMESTAMP)",
+            ] {
+                let r = c1.exchange(&pg_query(sql)).await;
+                assert_eq!(error_code(&r), None, "{label} plain sql failed: {sql}");
+            }
+            assert_eq!(
+                pg.stats.discard_alls.load(Ordering::Acquire),
+                0,
+                "{label} must skip DISCARD ALL for plain pgbench DML"
+            );
+        }
+
+        // 2. Simple opaque UDF forces DISCARD ALL (and role reset).
+        let r = c1.exchange(&pg_query("SELECT fn_opaque_x('a')")).await;
+        assert_eq!(error_code(&r), None, "{label} simple opaque UDF failed");
+        let mut saw_discard = false;
+        for _ in 0..50 {
+            if pg.stats.discard_alls.load(Ordering::Acquire) >= 1 {
+                saw_discard = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            saw_discard,
+            "{label} must run DISCARD ALL after simple opaque UDF"
+        );
+        // Role reset only runs when the connection is deferred-reset on reuse or
+        // reset_query is not DISCARD ALL (DISCARD ALL already resets role on PG).
+        pg.clear_counters();
+
+        // 3. Extended unnamed opaque UDF with same-batch Close forces DISCARD ALL.
+        let batch1 = [pg_parse("", "SELECT fn_opaque_x($1)", &[]), pg_flush()].concat();
+        c1.sock.write_all(&batch1).await.unwrap();
+        let f1 = c1.read_frame().await;
+        assert_eq!(f1.0, b'1', "{label} expected ParseComplete on Flush batch");
+        let r2 = c1
+            .exchange(&[pg_bind(""), pg_execute(), pg_close_stmt(""), pg_sync()].concat())
+            .await;
+        assert_eq!(error_code(&r2), None, "{label} extended batch2 failed");
+        let mut saw_ext_discard = false;
+        for _ in 0..50 {
+            if pg.stats.discard_alls.load(Ordering::Acquire) >= 1 {
+                saw_ext_discard = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            saw_ext_discard,
+            "{label} must run DISCARD ALL after extended opaque UDF"
+        );
+
+        drop(c1);
+        srv.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = pg.stop.send(());
+    }
+}

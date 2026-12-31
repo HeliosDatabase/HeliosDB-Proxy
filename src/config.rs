@@ -156,15 +156,14 @@ pub struct PoolModeConfig {
     #[serde(default = "default_prepared_statement_mode")]
     pub prepared_statement_mode: PreparedStatementMode,
     /// Conditional reset (Transaction/Statement pooling): when true, a
-    /// connection that provably touched no session state (no `SET`/GUC, temp
-    /// table, prepared statement, `LISTEN`, advisory lock, …) is parked WITHOUT
-    /// running `reset_query`, saving a backend round-trip per clean transaction.
-    /// Classification is conservative — anything not provably session-neutral
-    /// still runs the full reset — so a misclassification only ever costs an
-    /// unnecessary reset, never leaks state. Off by default; intended for
-    /// autocommit / simple-protocol workloads. See the `stmt_leaves_session_state`
-    /// classifier for the exact (documented) limitation around session-setting
-    /// user functions.
+    /// connection that appears to touch no session state (no `SET`/GUC, temp
+    /// table, prepared statement, `LISTEN`, advisory lock, or opaque SQL
+    /// function call) is parked WITHOUT running `reset_query`, saving a
+    /// backend round-trip per clean transaction. Off by default (`false`).
+    /// Server-side triggers, views, column defaults, custom operators, and
+    /// rewrite rules can mutate session state without an explicit function call
+    /// in client SQL; keep `false` when sharing one DB login across untrusted
+    /// tenants or using such server-side objects.
     #[serde(default)]
     pub skip_clean_reset: bool,
     /// Transaction / Statement pooling GUC & RLS context multiplexing (`D2`):

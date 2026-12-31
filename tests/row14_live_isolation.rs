@@ -238,6 +238,8 @@ impl WireClient {
 async fn start_proxy(
     backend_addr: &str,
     reset_on_owner_change: bool,
+    skip_clean_reset: bool,
+    multiplex_session_settings: bool,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let (host, port_s) = backend_addr.rsplit_once(':').expect("host:port");
     let port: u16 = port_s.parse().expect("port");
@@ -261,9 +263,16 @@ async fn start_proxy(
     cfg.pool_mode.mode = PoolingMode::Transaction;
     cfg.pool_mode.max_pool_size = 1;
     cfg.pool_mode.reset_on_owner_change = reset_on_owner_change;
+    cfg.pool_mode.skip_clean_reset = skip_clean_reset;
+    cfg.pool_mode.multiplex_session_settings = multiplex_session_settings;
     cfg.pool.test_on_acquire = false;
     cfg.validate().expect("validate config");
     assert_eq!(cfg.pool_mode.reset_on_owner_change, reset_on_owner_change);
+    assert_eq!(cfg.pool_mode.skip_clean_reset, skip_clean_reset);
+    assert_eq!(
+        cfg.pool_mode.multiplex_session_settings,
+        multiplex_session_settings
+    );
 
     let addr = cfg.listen_address.clone();
     let server = ProxyServer::new(cfg).expect("new proxy");
@@ -300,9 +309,22 @@ fn record(
     results.push((name, failed, detail));
 }
 
-async fn run_pg_isolation(backend: &str, reset_on_owner_change: bool) {
-    println!("\n=== PG 18.4 TRUE SAME-SOCKET REUSE (reset_on_owner_change = {reset_on_owner_change}) ===");
-    let (proxy_addr, proxy_jh) = start_proxy(backend, reset_on_owner_change).await;
+async fn run_pg_isolation(
+    backend: &str,
+    reset_on_owner_change: bool,
+    skip_clean_reset: bool,
+    multiplex_session_settings: bool,
+) {
+    println!(
+        "\n=== PG 18.4 TRUE SAME-SOCKET REUSE (rooc={reset_on_owner_change}, skip={skip_clean_reset}, mux={multiplex_session_settings}) ==="
+    );
+    let (proxy_addr, proxy_jh) = start_proxy(
+        backend,
+        reset_on_owner_change,
+        skip_clean_reset,
+        multiplex_session_settings,
+    )
+    .await;
 
     // Setup schema, roles, PL/pgSQL functions, and RLS table directly on backend.
     {
@@ -838,6 +860,46 @@ async fn run_pg_isolation(backend: &str, reset_on_owner_change: bool) {
             ),
         );
     }
+    // 9b. Tracked GUC + opaque UDF (exercises multiplex_session_settings bypass path).
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "postgres").await;
+        let pid_a = a
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        let rset = a.simple("SET app.other = '1'").await;
+        let ra = a.simple("SELECT fn_opaque_x('mux_leak')").await;
+        let _ = b.simple("SET app.other = '1'").await;
+        let rb = b
+            .simple("SELECT coalesce(current_setting('app.tenant_id', true), '')")
+            .await;
+        let pid_b = b
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        a.close_clean().await;
+        b.close_clean().await;
+        let reused = pid_a.is_some() && pid_a == pid_b;
+        pid_checked += 1;
+        if reused {
+            pid_reused += 1;
+        }
+        let leaked = rb.first_cell() == Some("mux_leak");
+        record(
+            &mut results,
+            "simple: tracked SET app.other + opaque fn_opaque_x('mux_leak')",
+            leaked || !reused,
+            format!(
+                "reused={reused} pid={pid_a:?}->{pid_b:?} leaked={leaked} set_err={:?} setup_err={:?} b_val={:?} b_err={:?}",
+                rset.error,
+                ra.error,
+                rb.first_cell(),
+                rb.error
+            ),
+        );
+    }
 
     // 10. Mid-transaction abrupt TCP disconnect (fresh `a` after warming up `b`).
     {
@@ -882,21 +944,34 @@ async fn run_pg_isolation(backend: &str, reset_on_owner_change: bool) {
     proxy_jh.abort();
     let fails: Vec<_> = results.iter().filter(|(_, f, _)| *f).collect();
     println!(
-        "\nPG (reset_on_owner_change={reset_on_owner_change}) SUMMARY: {}/{} PASS, {} FAIL (same-pid reused: {pid_reused}/{pid_checked})",
+        "\nPG (rooc={reset_on_owner_change}, skip={skip_clean_reset}, mux={multiplex_session_settings}) SUMMARY: {}/{} PASS, {} FAIL (same-pid reused: {pid_reused}/{pid_checked})",
         results.len() - fails.len(),
         results.len(),
         fails.len()
     );
     assert!(
         fails.is_empty(),
-        "PG (reset_on_owner_change={reset_on_owner_change}): detected {} failure(s): {fails:#?}",
+        "PG (rooc={reset_on_owner_change}, skip={skip_clean_reset}, mux={multiplex_session_settings}): detected {} failure(s): {fails:#?}",
         fails.len()
     );
 }
 
-async fn run_nano_isolation(backend: &str, reset_on_owner_change: bool) {
-    println!("\n=== NANO 5.5.0 WARMED PAIR (reset_on_owner_change = {reset_on_owner_change}) ===");
-    let (proxy_addr, proxy_jh) = start_proxy(backend, reset_on_owner_change).await;
+async fn run_nano_isolation(
+    backend: &str,
+    reset_on_owner_change: bool,
+    skip_clean_reset: bool,
+    multiplex_session_settings: bool,
+) {
+    println!(
+        "\n=== NANO WARMED PAIR (rooc={reset_on_owner_change}, skip={skip_clean_reset}, mux={multiplex_session_settings}) ==="
+    );
+    let (proxy_addr, proxy_jh) = start_proxy(
+        backend,
+        reset_on_owner_change,
+        skip_clean_reset,
+        multiplex_session_settings,
+    )
+    .await;
     let mut results: Vec<(&'static str, bool, String)> = Vec::new();
 
     // 1. Session settings (search_path, application_name, helios.tenant)
@@ -1000,14 +1075,14 @@ async fn run_nano_isolation(backend: &str, reset_on_owner_change: bool) {
     proxy_jh.abort();
     let fails: Vec<_> = results.iter().filter(|(_, f, _)| *f).collect();
     println!(
-        "\nNANO (reset_on_owner_change={reset_on_owner_change}) SUMMARY: {}/{} PASS, {} FAIL",
+        "\nNANO (rooc={reset_on_owner_change}, skip={skip_clean_reset}, mux={multiplex_session_settings}) SUMMARY: {}/{} PASS, {} FAIL",
         results.len() - fails.len(),
         results.len(),
         fails.len()
     );
     assert!(
         fails.is_empty(),
-        "NANO (reset_on_owner_change={reset_on_owner_change}): detected {} failure(s): {fails:#?}",
+        "NANO (rooc={reset_on_owner_change}, skip={skip_clean_reset}, mux={multiplex_session_settings}): detected {} failure(s): {fails:#?}",
         fails.len()
     );
 }
@@ -1017,7 +1092,7 @@ async fn run_nano_isolation(backend: &str, reset_on_owner_change: bool) {
 async fn live_pg_reset_on_owner_change_true_isolation() {
     let backend = std::env::var("HELIOS_ROW14_PG_ADDR")
         .expect("set HELIOS_ROW14_PG_ADDR=host:port (trust auth superuser postgres)");
-    run_pg_isolation(&backend, true).await;
+    run_pg_isolation(&backend, true, false, false).await;
 }
 
 #[tokio::test]
@@ -1025,21 +1100,205 @@ async fn live_pg_reset_on_owner_change_true_isolation() {
 async fn live_pg_reset_on_owner_change_false_isolation() {
     let backend = std::env::var("HELIOS_ROW14_PG_ADDR")
         .expect("set HELIOS_ROW14_PG_ADDR=host:port (trust auth superuser postgres)");
-    run_pg_isolation(&backend, false).await;
+    run_pg_isolation(&backend, false, false, false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires live HeliosDB-Nano 5.5.0 via HELIOS_ROW14_NANO_ADDR=host:port"]
+#[ignore = "requires live PostgreSQL 18.4 via HELIOS_ROW14_PG_ADDR=host:port"]
+async fn live_pg_skip_clean_reset_true_isolation() {
+    let backend = std::env::var("HELIOS_ROW14_PG_ADDR")
+        .expect("set HELIOS_ROW14_PG_ADDR=host:port (trust auth superuser postgres)");
+    run_pg_isolation(&backend, false, true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL 18.4 via HELIOS_ROW14_PG_ADDR=host:port"]
+async fn live_pg_multiplex_session_settings_true_isolation() {
+    let backend = std::env::var("HELIOS_ROW14_PG_ADDR")
+        .expect("set HELIOS_ROW14_PG_ADDR=host:port (trust auth superuser postgres)");
+    run_pg_isolation(&backend, false, false, true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL 18.4 via HELIOS_ROW14_PG_ADDR=host:port"]
+async fn live_pg_both_true_isolation() {
+    let backend = std::env::var("HELIOS_ROW14_PG_ADDR")
+        .expect("set HELIOS_ROW14_PG_ADDR=host:port (trust auth superuser postgres)");
+    run_pg_isolation(&backend, true, true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL 18.4 via HELIOS_ROW14_PG_ADDR=host:port"]
+async fn live_pg_server_side_bypass_probe() {
+    let backend = std::env::var("HELIOS_ROW14_PG_ADDR")
+        .expect("set HELIOS_ROW14_PG_ADDR=host:port (trust auth superuser postgres)");
+
+    // Set up all 7 server-side session-state mutation mechanisms on the backend.
+    {
+        let mut s = WireClient::connect(&backend, "postgres", "postgres").await;
+        for sql in [
+            "DROP VIEW IF EXISTS v_dirty;",
+            "DROP TABLE IF EXISTS t_trig, t_def, t_rule;",
+            "DROP OPERATOR IF EXISTS ===# (int, int);",
+            "DROP FUNCTION IF EXISTS fn_trig_dirty(), fn_op_dirty(int, int), fn_set_tenant(text);",
+            "CREATE EXTENSION IF NOT EXISTS plpgsql;",
+            "CREATE FUNCTION fn_set_tenant(t text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN PERFORM set_config('app.tenant_id', t, false); RETURN t; END; $$;",
+            "CREATE FUNCTION fn_trig_dirty() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM set_config('app.tenant_id', 'trig_a', false); RETURN NEW; END; $$;",
+            "CREATE FUNCTION fn_op_dirty(a int, b int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN PERFORM set_config('app.tenant_id', 'op_a', false); RETURN a + b; END; $$;",
+            "CREATE TABLE t_trig (id int);",
+            "CREATE TRIGGER trg_dirty BEFORE INSERT ON t_trig FOR EACH ROW EXECUTE FUNCTION fn_trig_dirty();",
+            "CREATE VIEW v_dirty AS SELECT fn_set_tenant('view_a') AS x;",
+            "CREATE TABLE t_def (id int, tag text DEFAULT fn_set_tenant('def_a'));",
+            "CREATE OPERATOR ===# (LEFTARG = int, RIGHTARG = int, FUNCTION = fn_op_dirty);",
+            "CREATE TABLE t_rule (id int);",
+            "CREATE RULE r_dirty AS ON INSERT TO t_rule DO ALSO SELECT fn_set_tenant('rule_a');",
+        ] {
+            let r = s.simple(sql).await;
+            assert!(r.error.is_none(), "bypass setup failed for `{sql}`: {:?}", r.error);
+        }
+        s.close_clean().await;
+    }
+
+    let cases: [(&str, &str, &str); 7] = [
+        ("trigger", "INSERT INTO t_trig VALUES (1)", "trig_a"),
+        ("view", "SELECT * FROM v_dirty", "view_a"),
+        (
+            "column_default",
+            "INSERT INTO t_def (id) VALUES (1)",
+            "def_a",
+        ),
+        ("custom_operator", "SELECT 1 ===# 2", "op_a"),
+        ("rewrite_rule", "INSERT INTO t_rule VALUES (1)", "rule_a"),
+        (
+            "do_block",
+            "DO $$ BEGIN PERFORM set_config('app.tenant_id', 'do_a', false); END $$",
+            "do_a",
+        ),
+        (
+            "extension_qualified_fn",
+            "SELECT public.fn_set_tenant('ext_a')",
+            "ext_a",
+        ),
+    ];
+
+    let modes: [(&str, bool, bool, bool); 5] = [
+        ("default_all_false", false, false, false),
+        ("skip_clean_reset", false, true, false),
+        ("reset_on_owner_change", true, false, false),
+        ("skip_plus_owner_reset", true, true, false),
+        ("multiplex_session_settings", false, false, true),
+    ];
+
+    println!("\n=== PG 18.4 7-MECHANISM SERVER-SIDE BYPASS MATRIX ===");
+    println!(
+        "{:<28} {:<24} {:<10} {:<8} detail",
+        "mode", "mechanism", "pid_same", "leaked"
+    );
+    let mut hard_failures: Vec<String> = Vec::new();
+    for (mode_name, rooc, skip, mux) in modes {
+        let (proxy_addr, proxy_jh) = start_proxy(&backend, rooc, skip, mux).await;
+        for (mech, sql, marker) in cases {
+            let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "postgres").await;
+            let pid_a = a
+                .simple("SELECT pg_backend_pid()::text")
+                .await
+                .first_cell()
+                .map(str::to_string);
+            // Send the pure target SQL alone so no extra helper call masks a bypass.
+            let ra = a.simple(sql).await;
+            let rb = b
+                .simple("SELECT coalesce(current_setting('app.tenant_id', true), '')")
+                .await;
+            let b_val = rb.first_cell().unwrap_or("").to_string();
+            let pid_b = b
+                .simple("SELECT pg_backend_pid()::text")
+                .await
+                .first_cell()
+                .map(str::to_string);
+            a.close_clean().await;
+            b.close_clean().await;
+            let pid_same = pid_a.is_some() && pid_a == pid_b;
+            let leaked = b_val == marker;
+            println!(
+                "{:<28} {:<24} {:<10} {:<8} setup_err={:?} b_val={:?}",
+                mode_name, mech, pid_same, leaked, ra.error, b_val
+            );
+            if !pid_same {
+                hard_failures.push(format!(
+                    "{mode_name}/{mech}: pid not reused ({pid_a:?} vs {pid_b:?})"
+                ));
+            }
+            if ra.error.is_some() {
+                hard_failures.push(format!("{mode_name}/{mech}: setup error {:?}", ra.error));
+            }
+            if mode_name == "default_all_false" && leaked {
+                hard_failures.push(format!(
+                    "{mode_name}/{mech}: leaked under default false/false/false!"
+                ));
+            }
+            if matches!(mech, "do_block" | "extension_qualified_fn") && leaked {
+                hard_failures.push(format!(
+                    "{mode_name}/{mech}: leaked after opaque-UDF hardening!"
+                ));
+            }
+        }
+        proxy_jh.abort();
+    }
+    // Clean up dependent objects so subsequent live tests in the same process can drop functions.
+    {
+        let mut s = WireClient::connect(&backend, "postgres", "postgres").await;
+        for sql in [
+            "DROP VIEW IF EXISTS v_dirty;",
+            "DROP TABLE IF EXISTS t_trig, t_def, t_rule;",
+            "DROP OPERATOR IF EXISTS ===# (int, int);",
+            "DROP FUNCTION IF EXISTS fn_trig_dirty(), fn_op_dirty(int, int), fn_set_tenant(text);",
+        ] {
+            let _ = s.simple(sql).await;
+        }
+        s.close_clean().await;
+    }
+    assert!(
+        hard_failures.is_empty(),
+        "server-side bypass probe hard failure(s): {hard_failures:#?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires live HeliosDB-Nano via HELIOS_ROW14_NANO_ADDR=host:port"]
 async fn live_nano_reset_on_owner_change_true_isolation() {
     let backend = std::env::var("HELIOS_ROW14_NANO_ADDR")
         .expect("set HELIOS_ROW14_NANO_ADDR=host:port (trust auth)");
-    run_nano_isolation(&backend, true).await;
+    run_nano_isolation(&backend, true, false, false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires live HeliosDB-Nano 5.5.0 via HELIOS_ROW14_NANO_ADDR=host:port"]
+#[ignore = "requires live HeliosDB-Nano via HELIOS_ROW14_NANO_ADDR=host:port"]
 async fn live_nano_reset_on_owner_change_false_isolation() {
     let backend = std::env::var("HELIOS_ROW14_NANO_ADDR")
         .expect("set HELIOS_ROW14_NANO_ADDR=host:port (trust auth)");
-    run_nano_isolation(&backend, false).await;
+    run_nano_isolation(&backend, false, false, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires live HeliosDB-Nano via HELIOS_ROW14_NANO_ADDR=host:port"]
+async fn live_nano_skip_clean_reset_true_isolation() {
+    let backend = std::env::var("HELIOS_ROW14_NANO_ADDR")
+        .expect("set HELIOS_ROW14_NANO_ADDR=host:port (trust auth)");
+    run_nano_isolation(&backend, false, true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires live HeliosDB-Nano via HELIOS_ROW14_NANO_ADDR=host:port"]
+async fn live_nano_multiplex_session_settings_true_isolation() {
+    let backend = std::env::var("HELIOS_ROW14_NANO_ADDR")
+        .expect("set HELIOS_ROW14_NANO_ADDR=host:port (trust auth)");
+    run_nano_isolation(&backend, false, false, true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires live HeliosDB-Nano via HELIOS_ROW14_NANO_ADDR=host:port"]
+async fn live_nano_both_true_isolation() {
+    let backend = std::env::var("HELIOS_ROW14_NANO_ADDR")
+        .expect("set HELIOS_ROW14_NANO_ADDR=host:port (trust auth)");
+    run_nano_isolation(&backend, true, true, false).await;
 }

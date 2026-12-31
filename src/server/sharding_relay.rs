@@ -4466,17 +4466,35 @@ impl ProxyServer {
         if failed.is_none() {
             if let Err(why) = Self::commit_each(unlisted, &[], conns, state).await {
                 failed = Some((writers.len(), why));
-            } else if let Err(e) = tx.decide_commit_async().await {
-                let why = match NotCommitted::no_log(&e) {
-                    NotCommitted::Failed(_, message) if !unlisted.is_empty() => {
-                        NotCommitted::Failed(
-                            "08007",
-                            format!("{message}, but shard {} has committed", unlisted.join(", ")),
-                        )
+            } else if let Err(err) = tx.decide_commit_async().await {
+                match err {
+                    crate::sharding::write_coord::DecideCommitError::Aborted(e) => {
+                        let why = match NotCommitted::no_log(&e) {
+                            NotCommitted::Failed(_, message) if !unlisted.is_empty() => {
+                                NotCommitted::Failed(
+                                    "08007",
+                                    format!(
+                                        "{message}, but shard {} has committed",
+                                        unlisted.join(", ")
+                                    ),
+                                )
+                            }
+                            why => why,
+                        };
+                        failed = Some((writers.len(), why));
                     }
-                    why => why,
-                };
-                failed = Some((writers.len(), why));
+                    crate::sharding::write_coord::DecideCommitError::Uncertain(e) => {
+                        let tx_id = tx.tx_id().to_string();
+                        drop(tx);
+                        return Err(NotCommitted::Failed(
+                            "08007",
+                            format!(
+                                "cross-shard transaction {tx_id} outcome unknown: failed to persist \
+                                 commit decision ({e}); prepared transactions remain in doubt for recovery"
+                            ),
+                        ));
+                    }
+                }
             }
         }
         if let Some((prepared, why)) = failed {

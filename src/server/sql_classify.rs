@@ -410,12 +410,14 @@ impl ProxyServer {
     /// `false`; everything ambiguous returns `true` (forcing the full reset,
     /// which is merely slower, never unsafe).
     ///
-    /// Known, documented limitation: a `SELECT` that calls a user-defined
-    /// function which internally runs `set_config(..., is_local => false)` or
-    /// takes an advisory lock via an aliased path is NOT detectable from the
-    /// SQL text. The direct forms (`set_config`, `pg_advisory*`, `nextval`,
-    /// `setval`) ARE caught. This is why `skip_clean_reset` is opt-in and
-    /// intended for autocommit/simple-protocol workloads.
+    /// Known, documented limitation: `skip_clean_reset`,
+    /// `multiplex_session_settings`, and `reset_on_owner_change` also run
+    /// [`Self::sql_may_call_opaque_function`] so explicit SQL calls to
+    /// user-defined functions force a reset. However, server-side triggers,
+    /// views, column defaults, custom operators, and rewrite rules can still
+    /// mutate session state (`set_config(..., false)`, temp tables, advisory
+    /// locks) without any function call appearing in the client SQL text. This
+    /// is why all three optimizations are opt-in (`false` by default).
     ///
     /// Also reused by the edge cache as its sticky session-eligibility
     /// gate: a session that leaves session state (GUCs, SET ROLE, temp
