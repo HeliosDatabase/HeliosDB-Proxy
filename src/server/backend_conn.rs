@@ -3425,6 +3425,7 @@ impl ProxyServer {
         Ok(reported)
     }
 
+    #[cfg(feature = "pool-modes")]
     pub(super) async fn reset_backend<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         stream: &mut S,
         reset_sql: &str,
