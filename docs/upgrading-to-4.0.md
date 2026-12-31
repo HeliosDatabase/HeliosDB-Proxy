@@ -66,10 +66,16 @@ release.
   touched `CREATE TEMP TABLE`, `LISTEN`, session advisory locks, `WITH HOLD`
   cursors, SQL `PREPARE`, direct `set_config(..., false)`, untracked `SET`s,
   `DO` blocks, or explicit SQL function calls.
-  *(Release note for upgrades from `3.6.1`: `3.6.1` with
-  `reset_on_owner_change = true` missed SQL function calls in prepared/extended
-  queries; `4.0.0` closes both simple and extended SQL function calls and fixes
-  the `pending_owner_reset` flag-clearing order.)*
+  *(Release note for upgrades from earlier versions:
+  - `skip_clean_reset = true` (introduced in `1.4.0`, affected `1.4.0–3.6.1`):
+    missed calls to user-defined SQL functions in simple queries, allowing
+    session state (such as a tenant GUC set inside a UDF) to persist on a reused
+    connection so a subsequent client could see another client's rows under RLS.
+    Closed in `4.0.0`.
+  - `reset_on_owner_change = true` (introduced in `3.6.0`, affected
+    `3.6.0–3.6.1`): missed SQL function calls in prepared/extended (and
+    single-statement simple) queries. Closed in `4.0.0`, along with the
+    `pending_owner_reset` flag-clearing ordering.)*
 - **Server-side bypass caveat:** triggers, views, column defaults, custom
   operators, and rewrite rules can still mutate session state without any
   function call appearing in client SQL text. Keep `reset_on_owner_change = false`

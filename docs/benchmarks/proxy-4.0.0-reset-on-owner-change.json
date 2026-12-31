@@ -12,7 +12,9 @@
     "passes_per_cell": 3,
     "duration_secs_per_pass": 10,
     "pass_order": "alternating",
-    "tokio_worker_threads_env": "unset"
+    "tokio_worker_threads_env": "unset",
+    "re_measure_note": "Measured on commit d7af954. If src/ changes again before release, at least the headline cases must be re-measured.",
+    "durable_writes_note": "With fsync=on and synchronous_commit=on on spinning hard disks, pass-to-pass spread overlaps across all modes on write workloads (no measurable difference); read gains remain (+24%..+58%)."
   },
   "databases": {
     "postgresql_18_4": {
@@ -1720,7 +1722,8 @@
                   2749.9,
                   2827.0,
                   1786.0
-                ]
+                ],
+                "interpretation": "no_measurable_difference"
               },
               "reset_on_owner_change": {
                 "tps_mean": 2955.7,
@@ -1737,7 +1740,8 @@
                   2617.6,
                   3193.9,
                   3055.7
-                ]
+                ],
+                "interpretation": "no_measurable_difference"
               },
               "both": {
                 "tps_mean": 2675.8,
@@ -1754,7 +1758,8 @@
                   2665.3,
                   2520.5,
                   2841.7
-                ]
+                ],
+                "interpretation": "no_measurable_difference"
               }
             }
           },
@@ -1870,7 +1875,8 @@
                   385.5,
                   372.5,
                   362.6
-                ]
+                ],
+                "interpretation": "no_measurable_difference"
               },
               "reset_on_owner_change": {
                 "tps_mean": 422.1,
@@ -1887,7 +1893,8 @@
                   414.6,
                   382.7,
                   469.1
-                ]
+                ],
+                "interpretation": "no_measurable_difference"
               },
               "both": {
                 "tps_mean": 360.9,
@@ -1904,7 +1911,8 @@
                   399.4,
                   314.4,
                   368.9
-                ]
+                ],
+                "interpretation": "no_measurable_difference"
               }
             }
           },
@@ -2020,7 +2028,8 @@
                   398.6,
                   427.2,
                   357.4
-                ]
+                ],
+                "interpretation": "no_measurable_difference"
               },
               "reset_on_owner_change": {
                 "tps_mean": 416.3,
@@ -2037,7 +2046,8 @@
                   390.1,
                   416.3,
                   442.6
-                ]
+                ],
+                "interpretation": "no_measurable_difference"
               },
               "both": {
                 "tps_mean": 405.4,
@@ -2054,7 +2064,8 @@
                   506.0,
                   357.2,
                   353.1
-                ]
+                ],
+                "interpretation": "no_measurable_difference"
               }
             }
           }

@@ -21,7 +21,9 @@ By default, HeliosProxy runs `reset_query` (`DISCARD ALL`) after every transacti
 
 ## 2. Measured Gains (`v4.0.0` Final Binary)
 
-All figures come from [`docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md`](../benchmarks/proxy-4.0.0-reset-on-owner-change.md) and [`proxy-4.0.0-reset-on-owner-change.json`](../benchmarks/proxy-4.0.0-reset-on-owner-change.json) (same final `4.0.0` binary for every arm; never quote HeliosDB-Nano numbers for PostgreSQL).
+All figures come from [`docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md`](../benchmarks/proxy-4.0.0-reset-on-owner-change.md) and [`proxy-4.0.0-reset-on-owner-change.json`](../benchmarks/proxy-4.0.0-reset-on-owner-change.json) (measured on HeliosProxy `4.0.0` commit `d7af954`, same binary for every arm; if `src/` changes again before release, re-measure at least the headline cases; never quote HeliosDB-Nano numbers for PostgreSQL).
+
+PostgreSQL ran without safe disk writes (`fsync = off`, `synchronous_commit = off`) in the headline table; on spinning hard disks with safe writes enabled (`fsync = on`, `synchronous_commit = on`), write gains disappear while read gains remain (`+24%..+58%`).
 
 | Database | Workload (`c = 64`, `workers = 0`, `fsync = off`) | `default` (`false`/`false`) | `skip_clean_reset = true` | `reset_on_owner_change = true` | `both = true` |
 |---|---|---:|---:|---:|---:|
@@ -43,7 +45,9 @@ All figures come from [`docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md`](.
 
 In `4.0.0`, `skip_clean_reset = true`, `multiplex_session_settings = true`, and `reset_on_owner_change = true` all run both `stmt_leaves_session_state` and `sql_may_call_opaque_function` across both simple and extended protocols.
 
-> **Upgrade note (`3.6.1` → `4.0.0`):** In `3.6.1`, opting into `reset_on_owner_change = true` missed SQL function calls inside prepared/extended queries. `4.0.0` closes both simple and extended SQL function calls and fixes `pending_owner_reset` flag-clearing ordering.
+> **Upgrade note (earlier versions → `4.0.0`):**
+> - `skip_clean_reset = true` (introduced in **`1.4.0`**, affected **`1.4.0–3.6.1`**) missed calls to user-defined SQL functions in simple queries, allowing session state to persist on a reused connection so a subsequent client could see another client's rows under RLS. Closed in `4.0.0`.
+> - `reset_on_owner_change = true` (introduced in **`3.6.0`**, affected **`3.6.0–3.6.1`**) missed SQL function calls in prepared/extended (and single-statement simple) queries. Closed in `4.0.0`, along with `pending_owner_reset` flag-clearing ordering.
 
 ### Explicit client SQL state classes (verified `35/35 PASS` on live PG `18.4` across all modes)
 
@@ -92,15 +96,106 @@ In `4.0.0`, `skip_clean_reset = true`, `multiplex_session_settings = true`, and 
 
 ## 6. How to Check Before Switching On (and Roll Back)
 
-1. **Audit your database for hidden session mutations** before enabling either flag:
+1. **Audit your database (non-system schemas) for hidden session mutations** before enabling either flag:
 
    ```sql
-   SELECT proname, prosrc
-   FROM pg_proc
-   WHERE prosrc ILIKE '%set_config%'
-      OR prosrc ILIKE '%advisory%'
-      OR prosrc ILIKE '%CREATE%TEMP%';
+   WITH flagged_procs AS (
+       SELECT
+           p.oid,
+           n.nspname,
+           p.proname,
+           l.lanname,
+           pg_get_function_identity_arguments(p.oid) AS args,
+           CASE
+               WHEN l.lanname IN ('c', 'internal') THEN 'opaque_language:' || l.lanname
+               WHEN p.proconfig IS NOT NULL THEN 'proconfig'
+               ELSE 'source_pattern'
+           END AS reason
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       JOIN pg_language l ON l.oid = p.prolang
+       WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+         AND n.nspname NOT LIKE 'pg_toast%'
+         AND (
+             l.lanname IN ('c', 'internal')
+             OR p.proconfig IS NOT NULL
+             OR p.prosrc ~* '(\mset_config\M|\mset\s+(local\s+)?(role|session\s+authorization|[a-z_][a-z0-9_.]*\s*(=|to))|\mexecute\M|\mlisten\M|\mprepare\M|\madvisory|\mcreate\s+(temp|temporary)\M|\mwith\s+hold\M)'
+         )
+   )
+   SELECT 'function' AS object_type,
+          nspname || '.' || proname || '(' || args || ')' AS object_name,
+          reason AS detail
+   FROM flagged_procs
+   UNION ALL
+   SELECT 'trigger',
+          n.nspname || '.' || c.relname || '.' || t.tgname,
+          'calls ' || fp.nspname || '.' || fp.proname
+   FROM pg_trigger t
+   JOIN pg_class c ON c.oid = t.tgrelid
+   JOIN pg_namespace n ON n.oid = c.relnamespace
+   JOIN flagged_procs fp ON fp.oid = t.tgfoid
+   WHERE NOT t.tgisinternal
+     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+     AND n.nspname NOT LIKE 'pg_toast%'
+   UNION ALL
+   SELECT 'view',
+          n.nspname || '.' || c.relname,
+          'depends on ' || fp.nspname || '.' || fp.proname
+   FROM pg_class c
+   JOIN pg_namespace n ON n.oid = c.relnamespace
+   JOIN pg_rewrite r ON r.ev_class = c.oid AND r.rulename = '_RETURN'
+   JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+   JOIN flagged_procs fp ON d.refclassid = 'pg_proc'::regclass AND d.refobjid = fp.oid
+   WHERE c.relkind = 'v'
+     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+     AND n.nspname NOT LIKE 'pg_toast%'
+   UNION ALL
+   SELECT 'column_default',
+          n.nspname || '.' || c.relname || '.' || a.attname,
+          pg_get_expr(ad.adbin, ad.adrelid)
+   FROM pg_attrdef ad
+   JOIN pg_class c ON c.oid = ad.adrelid
+   JOIN pg_namespace n ON n.oid = c.relnamespace
+   JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
+   LEFT JOIN pg_depend d ON d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid
+       AND d.refclassid = 'pg_proc'::regclass
+   LEFT JOIN flagged_procs fp ON fp.oid = d.refobjid
+   WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+     AND n.nspname NOT LIKE 'pg_toast%'
+     AND (
+         fp.oid IS NOT NULL
+         OR pg_get_expr(ad.adbin, ad.adrelid) ~* '(\mset_config\M|\mset\s+|\mlisten\M|\mprepare\M)'
+     )
+   UNION ALL
+   SELECT 'operator',
+          n.nspname || '.' || o.oprname,
+          'calls ' || fp.nspname || '.' || fp.proname
+   FROM pg_operator o
+   JOIN pg_namespace n ON n.oid = o.oprnamespace
+   JOIN flagged_procs fp ON fp.oid = o.oprcode
+   WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+     AND n.nspname NOT LIKE 'pg_toast%'
+   UNION ALL
+   SELECT 'rule',
+          n.nspname || '.' || c.relname || '.' || r.rulename,
+          pg_get_ruledef(r.oid)
+   FROM pg_rewrite r
+   JOIN pg_class c ON c.oid = r.ev_class
+   JOIN pg_namespace n ON n.oid = c.relnamespace
+   LEFT JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+       AND d.refclassid = 'pg_proc'::regclass
+   LEFT JOIN flagged_procs fp ON fp.oid = d.refobjid
+   WHERE r.rulename <> '_RETURN'
+     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+     AND n.nspname NOT LIKE 'pg_toast%'
+     AND (
+         fp.oid IS NOT NULL
+         OR pg_get_ruledef(r.oid) ~* '(\mset_config\M|\mset\s+|\mlisten\M|\mprepare\M)'
+     )
+   ORDER BY 1, 2;
    ```
+
+   > **Important:** an empty result is **not proof of safety**. Functions written in C or other compiled/external languages, installed extensions, dynamic SQL assembled across helpers, or indirect calls cannot be proved free of session side effects by scanning `pg_proc.prosrc`.
 
 2. **Watch skipped vs total parked resets** on the Admin API (`GET /api/stats` — note that `resets_skipped_total` is currently exposed on `/api/stats`, not as a Prometheus `heliosdb_proxy_pool_*` counter):
 
@@ -114,7 +209,53 @@ In `4.0.0`, `skip_clean_reset = true`, `multiplex_session_settings = true`, and 
    "
    ```
 
-3. **Run the live isolation test** against a staging database:
+3. **Test your own application workload for leftover session state** against a staging Proxy configured with `workers = 1` and `max_pool_size = 1` (with your chosen `skip_clean_reset` / `reset_on_owner_change` flags). Save your application's representative statements in `app_workload.sql`, then run:
+
+   ```bash
+   #!/usr/bin/env bash
+   # Usage: PGHOST=127.0.0.1 PGPORT=6432 PGUSER=app PGDATABASE=app ./check-app-session-leak.sh app_workload.sql
+   set -euo pipefail
+   WORKLOAD="${1:?usage: $0 <app_workload.sql>}"
+
+   # Client A: record backend PID and run the application statements through Proxy.
+   PID_A=$(psql -X -q -t -A -v ON_ERROR_STOP=1 \
+     -c "SELECT pg_backend_pid();" \
+     -f "$WORKLOAD" | head -n 1)
+
+   # Client B: reconnect with the same login and verify it reused the same backend.
+   CHECK_OUT=$(psql -X -q -t -A -F $'\t' -v ON_ERROR_STOP=1 <<'SQL'
+   SELECT 'pid', pg_backend_pid()::text, '';
+   SELECT 'setting', name || '=' || setting, 'source=' || source
+     FROM pg_settings WHERE source = 'session';
+   SELECT 'temp_table', n.nspname || '.' || c.relname, ''
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.relpersistence = 't' AND n.nspname LIKE 'pg_temp_%';
+   SELECT 'prepared', name, statement
+     FROM pg_prepared_statements;
+   SELECT 'advisory_lock', classid::text || ':' || objid::text || ':' || objsubid::text, mode
+     FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid();
+   SELECT 'listen', unnest(pg_listening_channels()), '';
+   SELECT 'role', 'current_user=' || current_user, 'session_user=' || session_user
+     WHERE current_user <> session_user;
+   SQL
+   )
+
+   PID_B=$(printf '%s\n' "$CHECK_OUT" | awk -F'\t' '$1 == "pid" { print $2; exit }')
+   if [[ -z "$PID_A" || "$PID_A" != "$PID_B" ]]; then
+     echo "ERROR: did not reuse the same backend (client A pid=${PID_A:-none}, client B pid=${PID_B:-none}); use workers=1 and max_pool_size=1" >&2
+     exit 2
+   fi
+
+   LEFTOVERS=$(printf '%s\n' "$CHECK_OUT" | awk -F'\t' '$1 != "pid" && NF > 0')
+   if [[ -n "$LEFTOVERS" ]]; then
+     echo "FAIL: leftover session state visible to client B on backend pid=$PID_B:" >&2
+     printf '%s\n' "$LEFTOVERS" >&2
+     exit 1
+   fi
+   echo "PASS: client B reused backend pid=$PID_B with zero leftover session state"
+   ```
+
+   *(Optionally, you can also run Proxy's built-in isolation suite against a staging database:)*
 
    ```bash
    HELIOS_ROW14_PG_ADDR=127.0.0.1:5432 \

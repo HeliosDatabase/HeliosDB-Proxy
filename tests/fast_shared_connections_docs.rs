@@ -58,13 +58,56 @@ fn fast_shared_connections_docs_match_defaults_and_stats_fields() {
             || cfg_doc.contains("recipes/fast-shared-connections.md")
     );
 
-    // Ensure upgrading-to-4.0.md does not falsely claim reset_on_owner_change defaults to true.
+    // Ensure upgrading-to-4.0.md does not falsely claim reset_on_owner_change defaults to true
+    // and names both opt-in UDF leak windows.
     let upgrade_doc = include_str!("../docs/upgrading-to-4.0.md");
     assert!(
         !upgrade_doc.contains("now default to `reset_on_owner_change = true`"),
         "docs/upgrading-to-4.0.md still claims reset_on_owner_change defaults to true"
     );
     assert!(upgrade_doc.contains("keep `reset_on_owner_change = false` by"));
+    assert!(upgrade_doc.contains("skip_clean_reset = true"));
+    assert!(upgrade_doc.contains("1.4.0"));
+    assert!(upgrade_doc.contains("reset_on_owner_change = true"));
+    assert!(upgrade_doc.contains("3.6.0"));
+    assert!(upgrade_doc.contains("3.6.1"));
+
+    // Ensure recipe covers both opt-in UDF leak windows, thorough audit SQL, and app leak check.
+    assert!(recipe.contains("skip_clean_reset = true"));
+    assert!(recipe.contains("1.4.0"));
+    assert!(recipe.contains("3.6.0"));
+    assert!(recipe.contains("3.6.1"));
+    assert!(recipe.contains("d7af954"));
+    for needle in [
+        "pg_trigger",
+        "pg_settings",
+        "source = 'session'",
+        "pg_prepared_statements",
+        "pg_listening_channels",
+        "pg_locks",
+        "current_user",
+        "empty result",
+        "fsync = off",
+    ] {
+        assert!(recipe.contains(needle), "recipe missing `{needle}`");
+    }
+
+    // Ensure CHANGELOG.md does not falsely say reset_on_owner_change defaults to true.
+    let changelog = include_str!("../CHANGELOG.md");
+    assert!(
+        !changelog.contains("reset_on_owner_change` now defaults to `true`"),
+        "CHANGELOG.md still claims reset_on_owner_change defaults to true"
+    );
+    assert!(
+        !changelog.contains("reset_on_owner_change = true` default"),
+        "CHANGELOG.md still claims reset_on_owner_change = true default"
+    );
+
+    // Ensure benchmark doc cites commit, headline fsync note, and durable write interpretation.
+    let bench_doc = include_str!("../docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md");
+    assert!(bench_doc.contains("d7af954"));
+    assert!(bench_doc.contains("no measurable difference"));
+    assert!(bench_doc.contains("fsync = off"));
 
     // Verify `/api/stats` really emits the exact documented field name.
     let stats_src = include_str!("../src/admin/stats.rs");

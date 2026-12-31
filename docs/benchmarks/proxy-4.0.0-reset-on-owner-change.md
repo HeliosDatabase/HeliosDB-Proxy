@@ -1,7 +1,7 @@
 # HeliosProxy `4.0.0` Benchmark: `reset_on_owner_change` & `skip_clean_reset`
 
 - **Date:** `2026-12-31`
-- **Binary:** HeliosProxy `4.0.0` (`all-features`, `rustc 1.95.0`) — **same binary** across all four modes; only `[pool_mode] skip_clean_reset` and `[pool_mode] reset_on_owner_change` differ.
+- **Binary:** HeliosProxy `4.0.0` (commit `d7af954`, `all-features`, `rustc 1.95.0`) — **same binary** across all four modes; only `[pool_mode] skip_clean_reset` and `[pool_mode] reset_on_owner_change` differ. If `src/` changes again before release, at least the headline cases must be re-measured.
 - **Machine-readable dataset:** [`proxy-4.0.0-reset-on-owner-change.json`](proxy-4.0.0-reset-on-owner-change.json)
 - **Operational guide:** [`docs/recipes/fast-shared-connections.md`](../recipes/fast-shared-connections.md)
 - **Status:** PostgreSQL `18.4` complete (`452` cells, `0` failed transactions, including `16/16` `v3.6.1 → 4.0.0` release regression check). **HeliosDB-Nano `5.6.1` pending final release** (do not quote Nano numbers for PostgreSQL).
@@ -9,6 +9,8 @@
 ---
 
 ## 1. Headline Summary (`c = 64`, `transaction` pooling, `workers = 0`, `fsync = off`)
+
+PostgreSQL ran without safe disk writes (`fsync = off`, `synchronous_commit = off`) in the headline table; on spinning hard disks with safe writes enabled (`fsync = on`, `synchronous_commit = on`), write gains disappear while read gains remain (`+24%..+58%`).
 
 | Database | Workload | `default` (`false`/`false`) TPS (p99) | `skip_clean_reset = true` TPS (`%`, factor, p99) | `reset_on_owner_change = true` TPS (`%`, factor, p99) | `both = true` TPS (`%`, factor, p99) |
 |---|---|---:|---:|---:|---:|
@@ -64,22 +66,22 @@
 
 ### 2.3 Durable Commits Arm (`workers = 0`, `c = 64`, `fsync = on`, `synchronous_commit = on`)
 
-| Protocol | Workload | `default` TPS (p99) | `skip_clean_reset` TPS (`%`, p99) | `reset_on_owner_change` TPS (`%`, p99) | `both` TPS (`%`, p99) |
+| Protocol | Workload | `default` TPS (min–max, p99) | `skip_clean_reset` TPS (min–max, Δ, p99) | `reset_on_owner_change` TPS (min–max, Δ, p99) | `both` TPS (min–max, Δ, p99) |
 |---|---|---:|---:|---:|---:|
-| `prepared` | `read` | `91,087` (`1.57 ms`) | `89,744` (`-1.5%`, `1.59 ms`) | `142,746` (`+56.7%`, `0.74 ms`) | **`143,718` (`+57.8%`, `0.72 ms`)** |
-| `prepared` | `write` | `408` (`899.8 ms`) | `374` (`-8.4%`, `910.6 ms`) | `422` (`+3.5%`, `862.0 ms`) | `361` (`-11.5%`, `939.0 ms`) |
-| `prepared` | `multi_stmt_tx` | `2,764` (`63.5 ms`) | `2,454` (`-11.2%`, `94.1 ms`) | `2,956` (`+6.9%`, `58.7 ms`) | `2,676` (`-3.2%`, `68.3 ms`) |
-| `simple` | `read` | `97,444` (`1.52 ms`) | **`124,504` (`+27.8%`, `1.05 ms`)** | `120,642` (`+23.8%`, `1.07 ms`) | `121,428` (`+24.6%`, `1.07 ms`) |
-| `simple` | `write` | `432` (`869.4 ms`) | `394` (`-8.6%`, `940.0 ms`) | `416` (`-3.5%`, `895.8 ms`) | `405` (`-6.0%`, `892.5 ms`) |
+| `prepared` | `read` | `91,087` (`89,886–92,324`, `1.57 ms`) | `89,744` (`87,295–91,284`, `-1.5%`, `1.59 ms`) | `142,746` (`142,255–143,247`, `+56.7%`, `0.74 ms`) | **`143,718` (`141,978–145,895`, `+57.8%`, `0.72 ms`)** |
+| `prepared` | `write` | `408` (`371–442`, `899.8 ms`) | `374` (`363–386`, no measurable difference, `910.6 ms`) | `422` (`383–469`, no measurable difference, `862.0 ms`) | `361` (`314–399`, no measurable difference, `939.0 ms`) |
+| `prepared` | `multi_stmt_tx` | `2,764` (`2,213–3,284`, `63.5 ms`) | `2,454` (`1,786–2,827`, no measurable difference, `94.1 ms`) | `2,956` (`2,618–3,194`, no measurable difference, `58.7 ms`) | `2,676` (`2,521–2,842`, no measurable difference, `68.3 ms`) |
+| `simple` | `read` | `97,444` (`97,295–97,621`, `1.52 ms`) | **`124,504` (`122,087–126,471`, `+27.8%`, `1.05 ms`)** | `120,642` (`118,324–121,853`, `+23.8%`, `1.07 ms`) | `121,428` (`120,148–122,765`, `+24.6%`, `1.07 ms`) |
+| `simple` | `write` | `432` (`399–486`, `869.4 ms`) | `394` (`357–427`, no measurable difference, `940.0 ms`) | `416` (`390–443`, no measurable difference, `895.8 ms`) | `405` (`353–506`, no measurable difference, `892.5 ms`) |
 
-*With `fsync = on`, spinning-disk write flushes dominate durable writes (`361–432 TPS`) and mask the reset savings; **reads keep the full `+24%..+58%` gain**.*
+*With `fsync = on`, spinning-disk write flushes dominate durable writes (`314–506 TPS` across passes) and their pass-to-pass spread overlaps completely across modes (`no measurable difference`). **Reads keep the full `+24%..+58%` gain** with tight, non-overlapping pass ranges.*
 
 ---
 
 ## 3. Method
 
 - **Hardware class:** 16-core / 32-thread server (4 NUMA nodes, 24 CPUs exposed without `TOKIO_WORKER_THREADS`), spinning-disk RAID storage, loopback Docker networking.
-- **Same binary & settings:** Identical `4.0.0` binary (`all-features`, `rustc 1.95.0`) across all 4 modes, `pooling_mode = "transaction"`, `max_pool_size = 64`, `TOKIO_WORKER_THREADS` unset, `ulimit -n 65536`.
+- **Same binary & settings:** Identical `4.0.0` binary built from **commit `d7af954`** (`all-features`, `rustc 1.95.0`) across all 4 modes, `pooling_mode = "transaction"`, `max_pool_size = 64`, `TOKIO_WORKER_THREADS` unset, `ulimit -n 65536`. If `src/` changes again before release, at least the headline cases must be re-measured.
 - **Order & spread:** 3 alternating passes (`10 s` per pass, `0` failed transactions) rotating mode order per pass; `p99` computed from `pgbench --log --sampling-rate` per-transaction microsecond logs (`0.05` reads, `0.25` writes, `1.0` durable).
 - **Release regression check (`v3.6.1` → `4.0.0`):** Separate 4-pass alternating check across all 16 default cells (`session`/`transaction` × `simple`/`prepared` × `c = 16, 64` × `read`/`committed_write`, `workers = 0`): **`16/16 PASS`** (`-1.84%..+2.58%` TPS, `-5.98%..+2.76%` p99 against `3.0%` budget).
 
