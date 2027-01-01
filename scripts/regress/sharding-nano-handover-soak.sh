@@ -18,7 +18,7 @@
 #   scripts/regress/sharding-nano-handover-soak.sh <proxy-binary>
 #
 # Environment variables:
-#   HELIOS_NANO_IMAGE   Nano image (default: ghcr.io/heliosdatabase/heliosdb-nano:5.5.0)
+#   HELIOS_NANO_IMAGE   Nano image (default: ghcr.io/heliosdatabase/heliosdb-nano:5.6.1)
 #   HELIOS_NANO_USER    Backend user (default: postgres)
 #   HELIOS_NANO_PASSWORD Backend password (default: random per-run secret)
 #   HELIOS_NANO_DB      Backend database (default: postgres)
@@ -52,7 +52,7 @@ for cmd in docker python3; do
   fi
 done
 
-NANO_IMAGE="${HELIOS_NANO_IMAGE:-ghcr.io/heliosdatabase/heliosdb-nano:5.5.0}"
+NANO_IMAGE="${HELIOS_NANO_IMAGE:-ghcr.io/heliosdatabase/heliosdb-nano:5.6.1}"
 NANO_USER="${HELIOS_NANO_USER:-postgres}"
 NANO_DB="${HELIOS_NANO_DB:-postgres}"
 NANO_PASSWORD="${HELIOS_NANO_PASSWORD:-$(python3 -c 'import secrets; print(secrets.token_hex(12))')}"

@@ -21,11 +21,11 @@ By default, HeliosProxy runs `reset_query` (`DISCARD ALL`) after every transacti
 
 ## 2. Measured Gains (`v4.0.0` Final Binary)
 
-All figures come from [`docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md`](../benchmarks/proxy-4.0.0-reset-on-owner-change.md) and [`proxy-4.0.0-reset-on-owner-change.json`](../benchmarks/proxy-4.0.0-reset-on-owner-change.json) (headline `c = 64` confirmed on HeliosProxy `4.0.0` commit `4dcfc84` / `adb98bf`, full matrix on `d7af954`, same binary for every arm; if `src/` changes again before release, re-measure at least the headline cases; never quote HeliosDB-Nano numbers for PostgreSQL).
+All figures come from [`docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md`](../benchmarks/proxy-4.0.0-reset-on-owner-change.md) and [`proxy-4.0.0-reset-on-owner-change.json`](../benchmarks/proxy-4.0.0-reset-on-owner-change.json) (headline `c = 64` confirmed on HeliosProxy `4.0.0` commit `4dcfc84` / `adb98bf`, PostgreSQL `c = 16, 128` / `workers = 4` / durable on `d7af954`, all Nano `5.6.1` arms on `4dcfc84`, same binary for every arm; never quote HeliosDB-Nano numbers for PostgreSQL). Gains vary sharply by workload — cells with zero gain or slight noise are shown alongside the gains.
 
-PostgreSQL ran without safe disk writes (`fsync = off`, `synchronous_commit = off`) in the headline table; on spinning hard disks with safe writes enabled (`fsync = on`, `synchronous_commit = on`), write gains disappear while read gains remain (`+24%..+58%`).
+In the table below, PostgreSQL ran with `fsync = off`, `synchronous_commit = off`, and HeliosDB-Nano `5.6.1` ran with `--no-durable` (`--data-dir /data`). With safe disk writes enabled on spinning hard disks, read gains persist (`+24%..+58%` PG, `+39%..+121%` Nano) while durable simple writes show no measurable difference (Nano `60`-pair log-scale geometric mean **`1.02×`**, 95% bootstrap CI **`0.96×–1.07×`**, median `1.03×`).
 
-| Database | Workload (`c = 64`, `workers = 0`, `fsync = off`) | `default` (`false`/`false`) | `skip_clean_reset = true` | `reset_on_owner_change = true` | `both = true` |
+| Database | Workload (`c = 64`, `workers = 0`, non-durable) | `default` (`false`/`false`) | `skip_clean_reset = true` | `reset_on_owner_change = true` | `both = true` |
 |---|---|---:|---:|---:|---:|
 | **PostgreSQL `18.4`** | Prepared read *(headline)* | `91,091` (`1.54 ms`) | `90,394` (`-0.8%`) | **`149,957` (`+64.6%`, `1.65×`, `0.71 ms`)** | `149,657` (`+64.3%`, `1.64×`) |
 | **PostgreSQL `18.4`** | Prepared write | `11,131` (`25.89 ms`) | `10,979` (`-1.4%`) | `13,525` (`+21.5%`, `1.22×`) | **`13,603` (`+22.2%`, `1.22×`, `22.63 ms`)** |
@@ -33,11 +33,24 @@ PostgreSQL ran without safe disk writes (`fsync = off`, `synchronous_commit = of
 | **PostgreSQL `18.4`** | Simple read | `94,437` (`1.51 ms`) | **`121,386` (`+28.5%`, `1.29×`, `1.15 ms`)** | `119,881` (`+26.9%`, `1.27×`) | `118,840` (`+25.8%`, `1.26×`) |
 | **PostgreSQL `18.4`** | Simple write | `11,585` (`24.55 ms`) | **`12,071` (`+4.2%`, `1.04×`, `23.73 ms`)** | `11,911` (`+2.8%`) | `11,645` (`+0.5%`) |
 | **PostgreSQL `18.4`** | Simple multi-statement tx | `24,693` (`4.42 ms`) | **`27,018` (`+9.4%`, `1.09×`, `3.97 ms`)** | `26,694` (`+8.1%`) | `26,680` (`+8.0%`) |
-| **HeliosDB-Nano `5.6.1`** | All workloads | *Pending `5.6.1` release* | *Pending `5.6.1` release* | *Pending `5.6.1` release* | *Pending `5.6.1` release* |
+| **HeliosDB-Nano `5.6.1`** | Prepared read *(headline)* | `68,659` (`1.36 ms`) | `66,801` (`-2.7%`, `0.97×`) | **`158,569` (`+130.9%`, `2.31×`, `0.73 ms`)** | `153,479` (`+123.5%`, `2.23×`) |
+| **HeliosDB-Nano `5.6.1`** | Prepared write | `13,678` (`9.26 ms`) | `14,113` (`+3.2%`, `1.03×`) | `18,904` (`+38.2%`, `1.38×`) | **`19,162` (`+40.1%`, `1.40×`, `6.72 ms`)** |
+| **HeliosDB-Nano `5.6.1`** | Prepared multi-statement tx | `20,153` (`5.35 ms`) | `19,898` (`-1.3%`, `0.99×`) | `28,045` (`+39.2%`, `1.39×`) | **`28,948` (`+43.6%`, `1.44×`, `4.34 ms`)** |
+| **HeliosDB-Nano `5.6.1`** | Simple read | `106,414` (`0.99 ms`) | **`156,318` (`+46.9%`, `1.47×`, `0.77 ms`)** | `151,787` (`+42.6%`, `1.43×`) | `151,851` (`+42.7%`, `1.43×`) |
+| **HeliosDB-Nano `5.6.1`** | Simple write | `17,718` (`6.42 ms`) | `18,200` (`+2.7%`, `1.03×`) | `17,920` (`+1.1%`, `1.01×`) | **`18,702` (`+5.5%`, `1.06×`, `6.01 ms`)** |
+| **HeliosDB-Nano `5.6.1`** | Simple multi-statement tx | `27,918` (`4.09 ms`) | `28,898` (`+3.5%`, `1.03×`) | `29,279` (`+4.9%`, `1.05×`) | **`29,329` (`+5.1%`, `1.05×`, `3.85 ms`)** |
 
-- **`fsync = on` (durable commits):** spinning-disk writes (`314–506 TPS` across passes, no measurable difference) mask the write gain; **reads keep `+24%..+58%`**.
-- **Single `DISCARD ALL` RTT (PG `18.4`):** `0.0584 ms` mean (`p50 = 0.0578 ms`, `p99 = 0.0677 ms`).
-- **Release check (`v3.6.1` → `4.0.0`, default flags, `workers = 0`, 4 alternating passes):** `d7af954` **`16/16 PASS`** (`-1.84%..+2.58%` TPS, `-5.98%..+2.76%` p99) + `4dcfc84` `simple/64` **`4/4 PASS`** (`+0.07%..+1.04%` TPS, `-1.52%..+0.30%` p99).
+- **Flat / negative cells to keep in mind:** `skip_clean_reset = true` skips **`0%`** of prepared statements on both databases (`-4.1%..+3.2%`, noise). Simple writes at `c = 16` or `c = 128` show `-1.7%..+5.5%` (flat to marginal).
+- **Durable commits on spinning hard disks:**
+  - **PostgreSQL `18.4` (`fsync = on`, 3 passes, less certain):** writes (`314–506 TPS`) show **no measurable difference** across modes; reads keep **`+24%..+58%`**.
+  - **HeliosDB-Nano `5.6.1` (`--durable`, `60` alternating pairs at `c = 64`, log-scale geometric mean & 95% bootstrap CI; `±3%` precision was not reached within `60` pairs):** `simple write` geometric mean **`1.02×`** (`0.96×–1.07×`, median **`1.03×`**, `100%` resets skipped — **no measurable difference**, the initial 3-pass `0.86×` is not confirmed); `prepared write` geometric mean **`1.20×`** (`1.13×–1.27×`, median **`1.19×`**, **real gain**). Other 3-pass durable cells are **less certain**; reads keep **`+39%..+121%`**.
+- **Single `DISCARD ALL` RTT:** PG `18.4` `0.0584 ms` mean (`p50 = 0.0578`, `p99 = 0.0677`) vs Nano `5.6.1` `0.0939 ms` mean (`p50 = 0.0942`, `p99 = 0.1079`, **`1.61×`** costlier).
+- **Release check (`v3.6.1` → `4.0.0`, default flags, `workers = 0`, 4 alternating passes):** PG `18.4` `d7af954` **`16/16 PASS`** (`-1.84%..+2.58%` TPS, `-5.98%..+2.76%` p99) + `4dcfc84` `simple/64` **`4/4 PASS`**; Nano `5.6.1` paired median TPS ratios **`0.990×–1.014×`** (`13/16` within `3.0%` mean `p99`; `3` `session` read cells `+3.50%..+6.35%` under `load1` median `19.42` with flat TPS `-0.34%..+0.02%`).
+
+### One Clear Rule: When to Switch On (and Minimum Versions)
+
+- **PostgreSQL `14–18`:** Keep both flags **`false`** unless one trusted application owns each DB login with no session-mutating triggers/views/defaults/operators/rules. When safe, use `reset_on_owner_change = true` for prepared workloads (`+54%..+65%` reads, `+22%..+30%` non-durable writes) or `skip_clean_reset = true` for plain simple reads (`+24%..+36%`).
+- **HeliosDB-Nano (minimum version `5.6.1`):** Do **not** enable `transaction`/`statement` pooling reset optimizations on Nano `< 5.6.1` (`5.6.1` fixes `DISCARD ALL` / `DISCARD TEMP` / `DISCARD TEMPORARY` to drop session temp tables before returning `CommandComplete`, verified `50/50` checks across `5/5` `row14_live_isolation` modes). On **`5.6.1+`** with one trusted app per login, use `reset_on_owner_change = true` for prepared workloads (`+71%..+135%` reads, `+24%..+46%` non-durable writes, `1.20×` durable prepared writes) or `skip_clean_reset = true` for plain simple reads (`+26%..+50%`).
 
 ---
 

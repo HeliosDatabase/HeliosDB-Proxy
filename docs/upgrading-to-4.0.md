@@ -83,9 +83,10 @@ release.
   tenants or using such server-side objects.
 - `PoolingMode::Session` is unaffected (no-op).
 - See [Fast Shared Connections](recipes/fast-shared-connections.md) and the
-  [PG 18.4 fast-settings benchmark](benchmarks/proxy-4.0.0-reset-on-owner-change.md)
-  to decide which setting fits your workload (including the `tr_enabled = false`
-  write-throughput trade against failover replay).
+  [PG 18.4 + Nano 5.6.1 fast-settings benchmark](benchmarks/proxy-4.0.0-reset-on-owner-change.md)
+  to decide which setting fits your workload (minimum safe HeliosDB-Nano version
+  is **`5.6.1`**, which fixes `DISCARD ALL` / `DISCARD TEMP` temp-table cleanup;
+  also covers the `tr_enabled = false` write-throughput trade against failover replay).
 - **Pass-through SCRAM auth under burst concurrency:** when client concurrency
   exceeds `max_pool_size` with pass-through SCRAM authentication, set
   `[[nodes]] max_connections` (engaging direct connection handoff) or configure

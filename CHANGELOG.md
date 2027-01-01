@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [4.0.0] - 2026-12-30
+## [4.0.0] - 2027-01-01
 
-Major release completing Row 36 removals and internal API privatization, Row 37 opt-in commit-outcome token eliminating SQLSTATE `08007` on plain `COMMIT` in flight, `SDK-78` `[sharding] hash_mode = "strict_v2"` default promotion with `shard migrate-hash`, startup column-type resolution for hash-sharded `family = "auto"` keys, and hardening of opt-in `[pool_mode] reset_on_owner_change` and `skip_clean_reset` (both remain `false` by default) plus fail-closed 2PC journal compaction and uncertain-fsync (`08007`) handling. Upgrade guide: [docs/upgrading-to-4.0.md](docs/upgrading-to-4.0.md).
+Major release completing Row 36 removals and internal API privatization, Row 37 opt-in commit-outcome token eliminating SQLSTATE `08007` on plain `COMMIT` in flight, `SDK-78` `[sharding] hash_mode = "strict_v2"` default promotion with `shard migrate-hash`, startup column-type resolution for hash-sharded `family = "auto"` keys, and hardening of opt-in `[pool_mode] reset_on_owner_change` and `skip_clean_reset` (both remain `false` by default; minimum safe HeliosDB-Nano version **`5.6.1`**) plus fail-closed 2PC journal compaction and uncertain-fsync (`08007`) handling. Notes: [docs/releases/4.0.0.md](docs/releases/4.0.0.md) · Upgrade guide: [docs/upgrading-to-4.0.md](docs/upgrading-to-4.0.md) · Benchmark: [docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md](docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md).
 
 ### Added
 

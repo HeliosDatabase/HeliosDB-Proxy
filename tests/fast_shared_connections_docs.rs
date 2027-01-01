@@ -104,12 +104,32 @@ fn fast_shared_connections_docs_match_defaults_and_stats_fields() {
         "CHANGELOG.md still claims reset_on_owner_change = true default"
     );
 
-    // Ensure benchmark doc cites commit, headline fsync note, and durable write interpretation.
+    // Ensure benchmark doc cites commit, headline fsync note, Nano 5.6.1 results, and durable write interpretation.
     let bench_doc = include_str!("../docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md");
     assert!(bench_doc.contains("adb98bf"));
     assert!(bench_doc.contains("d7af954"));
     assert!(bench_doc.contains("no measurable difference"));
     assert!(bench_doc.contains("fsync = off"));
+    assert!(bench_doc.contains("HeliosDB-Nano `5.6.1`"));
+    assert!(bench_doc.contains("0.0939 ms"));
+    assert!(bench_doc.contains("1.02×"));
+    assert!(bench_doc.contains("0.96×–1.07×"));
+    assert!(bench_doc.contains("1.20×"));
+    assert!(bench_doc.contains("1.13×–1.27×"));
+    assert!(bench_doc.contains("60"));
+    assert!(bench_doc.contains("less certain"));
+    assert!(!bench_doc.contains("+4.09%"));
+    assert!(!bench_doc.contains("+22.82%"));
+    assert!(!bench_doc.contains("Pending `5.6.1` release"));
+    assert!(!bench_doc.contains("2-3x"));
+    assert!(!recipe.contains("+4.09%"));
+    assert!(!recipe.contains("+22.82%"));
+    assert!(!recipe.contains("Pending `5.6.1` release"));
+    assert!(!recipe.contains("2-3x"));
+    assert!(recipe.contains("1.02×"));
+    assert!(recipe.contains("1.20×"));
+    assert!(recipe.contains("less certain"));
+    assert!(recipe.contains("HeliosDB-Nano (minimum version `5.6.1`)"));
 
     // Verify `/api/stats` really emits the exact documented field name.
     let stats_src = include_str!("../src/admin/stats.rs");

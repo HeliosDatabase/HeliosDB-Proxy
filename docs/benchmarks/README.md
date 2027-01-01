@@ -12,7 +12,7 @@ This directory archives reproducible benchmark results, JSON summaries, and auto
 
 | File | Purpose |
 | :--- | :--- |
-| [proxy-4.0.0-reset-on-owner-change.md](proxy-4.0.0-reset-on-owner-change.md) | HeliosProxy `4.0.0` transaction-pool reset-skipping benchmark (`default`, `skip_clean_reset`, `reset_on_owner_change`, `both`) on PostgreSQL `18.4` (`c = 16, 64, 128`, multi-stmt tx, `workers = 0` vs `4`, durable commits, single `DISCARD ALL` timing; HeliosDB-Nano `5.6.1` pending) |
+| [proxy-4.0.0-reset-on-owner-change.md](proxy-4.0.0-reset-on-owner-change.md) | HeliosProxy `4.0.0` transaction-pool reset-skipping benchmark (`default`, `skip_clean_reset`, `reset_on_owner_change`, `both`) on PostgreSQL `18.4` (`452` cells) and HeliosDB-Nano `5.6.1` (`452` matrix + relay cells + `60`-pair durable-write log-scale geometric-mean/bootstrap CI follow-up; `DISCARD ALL` direct timings `0.0584 ms` PG vs `0.0939 ms` Nano) |
 | [proxy-4.0.0-reset-on-owner-change.json](proxy-4.0.0-reset-on-owner-change.json) | Machine-readable dataset for the `4.0.0` fast-shared-connections benchmark matrix |
 | [proxy-3.6.0-userpath-and-tpc-2026-12.md](proxy-3.6.0-userpath-and-tpc-2026-12.md) | HeliosProxy `3.6.0` paired user-path gates (`3.4.0` / `3.5.1` → `3.6.0`, PG `18.4` & Nano `5.5.0`, `0` regressions) and 128-cell `thread_per_core` matrix (`PROMOTE_DEFAULT`, `+36.25%` pinned / `+35.18%` unpinned mean TPS, `+70%..+94%` stacked over `3.5.1`), plus live sharding/handover proofs and honest methodology notes |
 | [proxy-3.6.0-userpath-and-tpc-2026-12.json](proxy-3.6.0-userpath-and-tpc-2026-12.json) | Machine-readable dataset for the `3.6.0` user-path gates, 8-leg `thread_per_core` matrix, RSS, Row 14/21 findings, and live correctness gates |
