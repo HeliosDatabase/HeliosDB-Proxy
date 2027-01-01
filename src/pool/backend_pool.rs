@@ -922,6 +922,17 @@ impl BackendIdlePool {
         self.handoff.has_waiters_for_node(node)
     }
 
+    /// Whether any live session of `tenant_suffix` is queued for direct
+    /// handoff on a node other than `exclude_node`.
+    pub(crate) fn has_tenant_waiter_on_other_node(
+        &self,
+        exclude_node: &str,
+        tenant_suffix: &str,
+    ) -> bool {
+        self.handoff
+            .has_tenant_waiter_on_other_node(exclude_node, tenant_suffix)
+    }
+
     /// Liveness probe exposed for Row 15 handed-off sockets.
     pub(crate) fn is_stream_alive(stream: &mut crate::backend::Stream) -> bool {
         Self::probe_alive(stream)
@@ -975,9 +986,13 @@ impl BackendIdlePool {
                 self.handed_over.fetch_add(1, Ordering::Relaxed);
                 return DeliveryOutcome::YieldedSlot;
             }
+            #[cfg(test)]
+            deliver_test_hook::pause_before_checkin(ctx.key);
             if !self.checkin_backend_with_owner(ctx.key, conn, max_idle, owner_state) {
                 return DeliveryOutcome::DroppedOverCapacity;
             }
+            #[cfg(test)]
+            deliver_test_hook::pause_after_checkin(ctx.key);
         } else {
             match self.handoff.try_deliver_conn(ctx, conn, owner_state) {
                 DeliveryResult::HandedOff => {
@@ -998,6 +1013,7 @@ impl BackendIdlePool {
         }
         // Store-load barrier paired with `HandoffCoordinator::register`: if a
         // waiter registered concurrently right before we parked, wake it now.
+        std::sync::atomic::fence(Ordering::SeqCst);
         if self.handoff.has_waiters_for_node(ctx.node) {
             if let Some(lease) = self.checkout_parked(
                 ctx.key,
@@ -1322,6 +1338,24 @@ impl BackendIdlePool {
         self.evict_one_where(|key| key.ends_with(suffix))
     }
 
+    /// Like [`Self::evict_one_idle_for_node`], but never evicts an idle
+    /// connection of `exclude_key` itself (Row 15 handoff acquisition must
+    /// reuse racing same-key idle connections instead of closing and redialing).
+    pub(crate) fn evict_one_idle_for_node_excluding(&self, node: &str, exclude_key: &str) -> bool {
+        let prefix = format!("{}\0", node);
+        self.evict_one_where(|key| key != exclude_key && key.starts_with(&prefix))
+    }
+
+    /// Like [`Self::evict_one_idle_for_tenant`], but never evicts an idle
+    /// connection of `exclude_key` itself.
+    pub(crate) fn evict_one_idle_for_tenant_excluding(
+        &self,
+        suffix: &str,
+        exclude_key: &str,
+    ) -> bool {
+        self.evict_one_where(|key| key != exclude_key && key.ends_with(suffix))
+    }
+
     fn evict_one_where(&self, matches: impl Fn(&str) -> bool) -> bool {
         for mut entry in self.idle.iter_mut() {
             if !matches(entry.key()) || entry.value().is_empty() {
@@ -1431,6 +1465,87 @@ impl BackendIdlePool {
         if let Some(mut spec) = self.specs.get_mut(key) {
             spec.no_credential = true;
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod deliver_test_hook {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    use parking_lot::Mutex;
+
+    struct Gate {
+        key_contains: String,
+        reached: mpsc::SyncSender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static BEFORE_CHECKIN: Mutex<Option<Gate>> = Mutex::new(None);
+    static AFTER_CHECKIN: Mutex<Option<Gate>> = Mutex::new(None);
+
+    pub(crate) fn arm_before_checkin(
+        key_contains: impl Into<String>,
+    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (r_tx, r_rx) = mpsc::sync_channel(1);
+        let (g_tx, g_rx) = mpsc::sync_channel(1);
+        *BEFORE_CHECKIN.lock() = Some(Gate {
+            key_contains: key_contains.into(),
+            reached: r_tx,
+            release: g_rx,
+        });
+        ARMED.store(true, Ordering::Release);
+        (r_rx, g_tx)
+    }
+
+    pub(crate) fn arm_after_checkin(
+        key_contains: impl Into<String>,
+    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (r_tx, r_rx) = mpsc::sync_channel(1);
+        let (g_tx, g_rx) = mpsc::sync_channel(1);
+        *AFTER_CHECKIN.lock() = Some(Gate {
+            key_contains: key_contains.into(),
+            reached: r_tx,
+            release: g_rx,
+        });
+        ARMED.store(true, Ordering::Release);
+        (r_rx, g_tx)
+    }
+
+    pub(crate) fn clear() {
+        *BEFORE_CHECKIN.lock() = None;
+        *AFTER_CHECKIN.lock() = None;
+        ARMED.store(false, Ordering::Release);
+    }
+
+    fn pause(slot: &Mutex<Option<Gate>>, key: &str) {
+        if !ARMED.load(Ordering::Acquire) {
+            return;
+        }
+        let gate = {
+            let mut guard = slot.lock();
+            if guard
+                .as_ref()
+                .is_some_and(|g| key.contains(g.key_contains.as_str()))
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(g) = gate {
+            let _ = g.reached.send(());
+            let _ = g.release.recv();
+        }
+    }
+
+    pub(crate) fn pause_before_checkin(key: &str) {
+        pause(&BEFORE_CHECKIN, key);
+    }
+
+    pub(crate) fn pause_after_checkin(key: &str) {
+        pause(&AFTER_CHECKIN, key);
     }
 }
 
@@ -2033,6 +2148,56 @@ mod tests {
         // Off-worker calls (e.g., health failover) also evict across shards.
         assert_eq!(pool.evict_idle_for_node("10.0.0.2:5432"), 1);
         assert_eq!(pool.idle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn evict_one_idle_excluding_skips_same_key_unsharded_and_sharded() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut server_halves = Vec::new();
+        for sharded in [false, true] {
+            let pool = BackendIdlePool::new(8, 1000);
+            if sharded {
+                pool.shard_by_worker(4);
+            }
+            let key_a = format!("{}\0t=acme", pool_key("10.0.0.1:5432", "alice", "appdb"));
+            let key_b = format!("{}\0t=acme", pool_key("10.0.0.1:5432", "bob", "appdb"));
+            let key_c = format!("{}\0t=other", pool_key("10.0.0.1:5432", "carol", "appdb"));
+
+            let (c1, s1) = live_pair(&listener).await;
+            let (c2, s2) = live_pair(&listener).await;
+            let (c3, s3) = live_pair(&listener).await;
+            server_halves.extend([s1, s2, s3]);
+
+            if sharded {
+                let _w0 = crate::runtime::enter_worker_context(0, 4);
+                assert!(pool.checkin(&key_a, c1));
+            } else {
+                assert!(pool.checkin(&key_a, c1));
+            }
+            assert!(!pool.evict_one_idle_for_node_excluding("10.0.0.1:5432", &key_a));
+            assert!(!pool.evict_one_idle_for_tenant_excluding("\0t=acme", &key_a));
+            assert_eq!(pool.idle_count_for(&key_a), 1);
+
+            if sharded {
+                let _w1 = crate::runtime::enter_worker_context(1, 4);
+                assert!(pool.checkin(&key_b, c2));
+                assert!(pool.checkin(&key_c, c3));
+            } else {
+                assert!(pool.checkin(&key_b, c2));
+                assert!(pool.checkin(&key_c, c3));
+            }
+            assert!(pool.evict_one_idle_for_tenant_excluding("\0t=acme", &key_a));
+            assert_eq!(pool.idle_count_for(&key_a), 1);
+            assert_eq!(pool.idle_count_for(&key_b), 0);
+            assert_eq!(pool.idle_count_for(&key_c), 1);
+
+            assert!(pool.evict_one_idle_for_node_excluding("10.0.0.1:5432", &key_a));
+            assert_eq!(pool.idle_count_for(&key_a), 1);
+            assert_eq!(pool.idle_count_for(&key_c), 0);
+
+            assert!(!pool.evict_one_idle_for_node_excluding("10.0.0.1:5432", &key_a));
+            assert_eq!(pool.idle_count(), 1);
+        }
     }
 
     /// What a worker of a four-worker `thread_per_core` server does with the

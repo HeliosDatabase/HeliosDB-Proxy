@@ -302,6 +302,31 @@ impl HandoffCoordinator {
                 .is_some_and(|q| q.waiter_count.load(Ordering::SeqCst) > 0)
     }
 
+    /// Whether any live session of `tenant_suffix` is queued for handoff on a
+    /// different node (`other_node != exclude_node`). Fast O(1) atomic return
+    /// when no handoff waiters exist anywhere.
+    pub fn has_tenant_waiter_on_other_node(&self, exclude_node: &str, tenant_suffix: &str) -> bool {
+        if self.total_waiting.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        for entry in self.nodes.iter() {
+            if entry.key() == exclude_node
+                || entry.value().waiter_count.load(Ordering::Relaxed) == 0
+            {
+                continue;
+            }
+            let st = entry.value().state.lock();
+            if st
+                .waiters
+                .iter()
+                .any(|w| !w.tx.is_closed() && w.tenant_suffix.as_deref() == Some(tenant_suffix))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Snapshot of handoff statistics.
     pub fn stats(&self) -> HandoffStats {
         HandoffStats {
@@ -799,11 +824,7 @@ impl HandoffTicket {
                         conn_tenant_suffix: tenant_suffix,
                         has_direct_waiter: false,
                     };
-                    if let DeliveryResult::NotConsumed(c, o) =
-                        self.coordinator.try_deliver_conn(&ctx, *conn, *owner_state)
-                    {
-                        let _ = pool.checkin_backend_with_owner(&self.key, *c, max_idle, *o);
-                    }
+                    let _ = pool.deliver_or_park(&ctx, *conn, *owner_state, max_idle);
                 }
                 HandoffOutcome::YieldedSlot {
                     node_slot,
@@ -1128,5 +1149,39 @@ mod tests {
             _ => panic!("expected wait_a to receive same-owner connection"),
         }
         drop(wait_b.recv());
+    }
+
+    #[test]
+    fn has_tenant_waiter_on_other_node_is_exact() {
+        let coord = Arc::new(HandoffCoordinator::new());
+        assert!(!coord.has_tenant_waiter_on_other_node("n1:5432", "\0t=acme"));
+
+        // Same-node waiter for acme must NOT count as an other-node waiter.
+        let t_same = coord.register("n1:5432", "k1".into(), Some("\0t=acme".into()), None, None);
+        assert!(!coord.has_tenant_waiter_on_other_node("n1:5432", "\0t=acme"));
+        assert!(coord.has_tenant_waiter_on_other_node("n2:5432", "\0t=acme"));
+        assert!(!coord.has_tenant_waiter_on_other_node("n2:5432", "\0t=globex"));
+
+        // Another-node waiter for a different tenant must NOT match acme.
+        let t_other = coord.register(
+            "n2:5432",
+            "k2".into(),
+            Some("\0t=globex".into()),
+            None,
+            None,
+        );
+        assert!(!coord.has_tenant_waiter_on_other_node("n1:5432", "\0t=acme"));
+        assert!(coord.has_tenant_waiter_on_other_node("n1:5432", "\0t=globex"));
+
+        // Another-node waiter for acme matches until dropped/cancelled.
+        let t_acme_n2 = coord.register("n2:5432", "k3".into(), Some("\0t=acme".into()), None, None);
+        assert!(coord.has_tenant_waiter_on_other_node("n1:5432", "\0t=acme"));
+
+        drop(t_acme_n2);
+        assert!(!coord.has_tenant_waiter_on_other_node("n1:5432", "\0t=acme"));
+        drop(t_other);
+        assert!(!coord.has_tenant_waiter_on_other_node("n1:5432", "\0t=globex"));
+        drop(t_same);
+        assert!(!coord.has_tenant_waiter_on_other_node("n2:5432", "\0t=acme"));
     }
 }

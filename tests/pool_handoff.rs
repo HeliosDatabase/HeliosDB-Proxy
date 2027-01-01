@@ -121,6 +121,7 @@ struct MockPgStats {
     active_conns: AtomicUsize,
     peak_conns: AtomicUsize,
     queries_served: AtomicUsize,
+    resets_seen: AtomicUsize,
 }
 
 impl MockPgStats {
@@ -130,6 +131,7 @@ impl MockPgStats {
             active_conns: AtomicUsize::new(0),
             peak_conns: AtomicUsize::new(0),
             queries_served: AtomicUsize::new(0),
+            resets_seen: AtomicUsize::new(0),
         })
     }
 }
@@ -228,6 +230,7 @@ async fn start_mock_pg(
                         let _active_guard =
                             is_client_conn.then(|| ActiveConnGuard::enter(Arc::clone(&stats)));
                         let mut status = TransactionStatus::Idle;
+                        let mut owner_tag = "clean".to_string();
 
                         loop {
                             let msg = loop {
@@ -265,7 +268,30 @@ async fn start_mock_pg(
                                         || upper.starts_with("RESET")
                                         || upper.starts_with("DEALLOCATE")
                                     {
+                                        owner_tag.clear();
+                                        owner_tag.push_str("clean");
+                                        if is_client_conn {
+                                            stats.resets_seen.fetch_add(1, Ordering::Relaxed);
+                                        }
                                         reply.extend_from_slice(&build_command_complete("DISCARD ALL"));
+                                    } else if upper.starts_with("SET APP.OWNER") {
+                                        if let Some((_, rhs)) = sql.split_once('=') {
+                                            owner_tag = rhs
+                                                .trim()
+                                                .trim_end_matches(';')
+                                                .trim()
+                                                .trim_matches('\'')
+                                                .to_string();
+                                        }
+                                        reply.extend_from_slice(&build_command_complete("SET"));
+                                    } else if upper.contains("CURRENT_SETTING('APP.OWNER')") {
+                                        if is_client_conn {
+                                            stats.queries_served.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        reply.extend_from_slice(&build_text_select_reply(
+                                            "owner_tag",
+                                            &owner_tag,
+                                        ));
                                     } else {
                                         if is_client_conn && !query_delay.is_zero() {
                                             tokio::time::sleep(query_delay).await;
@@ -296,11 +322,21 @@ async fn start_mock_pg(
 }
 
 fn free_loopback_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static NEXT_OFFSET: AtomicUsize = AtomicUsize::new(0);
+    // Stay strictly below Linux's default ephemeral range (32768..60999) so
+    // SO_REUSEPORT admin listeners can never collide with concurrent
+    // `127.0.0.1:0` listeners or outbound client sockets in the same netns.
+    const BASE: usize = 18_000;
+    const SPAN: usize = 13_000; // 18_000..30_999
+    let seed = ((std::process::id() as usize).wrapping_mul(131)) % SPAN;
+    for _ in 0..SPAN {
+        let off = NEXT_OFFSET.fetch_add(1, Ordering::Relaxed);
+        let port = (BASE + ((seed + off) % SPAN)) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free loopback port in {BASE}..{}", BASE + SPAN);
 }
 
 async fn wait_proxy_listen_addr(admin_addr: &str) -> String {
@@ -1148,4 +1184,301 @@ async fn thousand_idle_sessions_stay_within_max_pool_size_backend_connections() 
     assert_eq!(pool.deferred_stats().peak_logical_sessions, IDLE_SESSIONS);
     assert_eq!(pool_step1.deferred_stats().logical_sessions, 0);
     let _ = stop_tx.send(());
+}
+
+/// Row 15 tenant-capped gate:
+/// With `[multi_tenancy]` `pool_max_connections = 2` (and node `max_connections = 0`),
+/// 6 concurrent clients of tenant `acme` open **0 new backend connections after warm-up**,
+/// never exceed the tenant cap of 2, never hang/timeout, and maintain strict isolation
+/// when a second tenant (`globex`) runs concurrently.
+#[cfg(feature = "multi-tenancy")]
+#[tokio::test]
+async fn tenant_capped_handoff_zero_new_dials_fairness_and_bounds() {
+    use heliosdb_proxy::config::TenantSpec;
+
+    let (pg_port, stats, stop_pg) = start_mock_pg(Duration::ZERO, Duration::from_millis(1)).await;
+    let admin_port = free_loopback_port();
+    let admin_addr = format!("127.0.0.1:{admin_port}");
+    let mut cfg = ProxyConfig {
+        listen_address: "127.0.0.1:0".into(),
+        admin_address: admin_addr.clone(),
+        tr_enabled: false,
+        ..Default::default()
+    };
+    cfg.pool.max_connections = 0;
+    cfg.pool_mode.mode = PoolingMode::Transaction;
+    cfg.pool_mode.max_pool_size = 8;
+    cfg.pool_mode.skip_clean_reset = false;
+    cfg.pool_mode.acquire_timeout_secs = 10;
+    cfg.limits.backend_slot_wait_ms = 10_000;
+    cfg.limits.max_concurrent_reconnects_per_node = 0;
+    cfg.health.check_interval_secs = 60;
+    cfg.multi_tenancy.enabled = true;
+    cfg.multi_tenancy.identify_by = "user".into();
+    cfg.multi_tenancy.tenant_settings = vec![
+        TenantSpec {
+            id: "acme".into(),
+            pool_max_connections: Some(2),
+            pool_max_idle: Some(2),
+            ..Default::default()
+        },
+        TenantSpec {
+            id: "globex".into(),
+            pool_max_connections: Some(2),
+            pool_max_idle: Some(2),
+            ..Default::default()
+        },
+    ];
+    cfg.add_node(&format!("127.0.0.1:{pg_port}"), "primary")
+        .unwrap();
+    cfg.validate().unwrap();
+
+    let server = Arc::new(ProxyServer::new(cfg).unwrap());
+    let run_server = Arc::clone(&server);
+    let task = tokio::spawn(async move { run_server.run().await });
+    let listen_addr = wait_proxy_listen_addr(&admin_addr).await;
+
+    let mut acme_clients = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let c = Arc::new(connect_client(&listen_addr, "acme", "appdb").await);
+        assert_eq!(fetch_ident(&c).await, "acme@appdb");
+        acme_clients.push(c);
+    }
+
+    // Warm both of acme's 2 tenant-capped connections concurrently.
+    {
+        let wb = Arc::new(Barrier::new(2));
+        let mut wh = Vec::with_capacity(2);
+        for c in acme_clients.iter().take(2) {
+            let c = Arc::clone(c);
+            let b = Arc::clone(&wb);
+            wh.push(tokio::spawn(async move {
+                c.simple_query("BEGIN").await.unwrap();
+                b.wait().await;
+                assert_eq!(fetch_ident(&c).await, "acme@appdb");
+                c.simple_query("COMMIT").await.unwrap();
+            }));
+        }
+        for h in wh {
+            h.await.unwrap();
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut warmed_idle = None;
+    while Instant::now() < deadline {
+        let v: serde_json::Value = reqwest::get(format!("http://{admin_addr}/metrics"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        warmed_idle = v["backend_pool"]["idle"].as_u64();
+        if warmed_idle == Some(2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        warmed_idle,
+        Some(2),
+        "expected both acme connections parked idle before measurement window"
+    );
+
+    let dials_before = stats.total_dials.load(Ordering::Acquire);
+    assert!(
+        stats.peak_conns.load(Ordering::Acquire) <= 2,
+        "acme warmup exceeded tenant cap 2"
+    );
+
+    let barrier = Arc::new(Barrier::new(6));
+    let mut handles = Vec::with_capacity(6);
+    for c in acme_clients {
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            for _ in 0..20 {
+                assert_eq!(fetch_ident(&c).await, "acme@appdb");
+            }
+            c
+        }));
+    }
+    let mut done = Vec::with_capacity(6);
+    for h in handles {
+        done.push(
+            tokio::time::timeout(Duration::from_secs(10), h)
+                .await
+                .expect("tenant-capped waiter hung or timed out")
+                .unwrap(),
+        );
+    }
+
+    let dials_after = stats.total_dials.load(Ordering::Acquire);
+    assert_eq!(
+        dials_after, dials_before,
+        "expected 0 new backend dials under tenant cap after warmup (before={dials_before}, after={dials_after})"
+    );
+    assert!(
+        stats.peak_conns.load(Ordering::Acquire) <= 2,
+        "acme peak conns exceeded tenant cap 2: {}",
+        stats.peak_conns.load(Ordering::Acquire)
+    );
+
+    // Now run globex concurrently alongside acme: total peak <= 4 (2 + 2) and strict isolation.
+    let mut globex_clients = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let c = Arc::new(connect_client(&listen_addr, "globex", "appdb").await);
+        assert_eq!(fetch_ident(&c).await, "globex@appdb");
+        globex_clients.push(c);
+    }
+    let b2 = Arc::new(Barrier::new(done.len() + globex_clients.len()));
+    let mut h2 = Vec::new();
+    for c in done {
+        let b = Arc::clone(&b2);
+        h2.push(tokio::spawn(async move {
+            b.wait().await;
+            for _ in 0..10 {
+                assert_eq!(fetch_ident(&c).await, "acme@appdb");
+            }
+            c
+        }));
+    }
+    for c in globex_clients {
+        let b = Arc::clone(&b2);
+        h2.push(tokio::spawn(async move {
+            b.wait().await;
+            for _ in 0..10 {
+                assert_eq!(fetch_ident(&c).await, "globex@appdb");
+            }
+            c
+        }));
+    }
+    let mut all_done = Vec::new();
+    for h in h2 {
+        all_done.push(
+            tokio::time::timeout(Duration::from_secs(10), h)
+                .await
+                .expect("cross-tenant waiter hung")
+                .unwrap(),
+        );
+    }
+    assert!(
+        stats.peak_conns.load(Ordering::Acquire) <= 4,
+        "combined peak conns exceeded 2+2=4: {}",
+        stats.peak_conns.load(Ordering::Acquire)
+    );
+
+    drop(all_done);
+    server.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("proxy shutdown timeout")
+        .unwrap()
+        .unwrap();
+    let _ = stop_pg.send(());
+}
+
+/// Cross-owner handoff reset safety:
+/// Under `max_connections = 2` with both `reset_on_owner_change = false` and
+/// `reset_on_owner_change = true`, multiple distinct client sessions sharing
+/// the same `(user, db)` pool key mutate `app.owner` inside transactions; every
+/// cross-owner handoff MUST reset the backend socket so no session ever observes
+/// another session's `app.owner` state, with zero hangs and `peak_conns <= 2`.
+#[tokio::test]
+async fn cross_owner_handoff_never_leaks_without_reset() {
+    for &reset_on_owner_change in &[false, true] {
+        let (pg_port, stats, stop_pg) =
+            start_mock_pg(Duration::ZERO, Duration::from_millis(1)).await;
+        let admin_port = free_loopback_port();
+        let admin_addr = format!("127.0.0.1:{admin_port}");
+        let mut cfg = ProxyConfig {
+            listen_address: "127.0.0.1:0".into(),
+            admin_address: admin_addr.clone(),
+            tr_enabled: false,
+            ..Default::default()
+        };
+        cfg.pool.max_connections = 2;
+        cfg.pool_mode.mode = PoolingMode::Transaction;
+        cfg.pool_mode.max_pool_size = 2;
+        cfg.pool_mode.skip_clean_reset = false;
+        cfg.pool_mode.reset_on_owner_change = reset_on_owner_change;
+        cfg.pool_mode.acquire_timeout_secs = 10;
+        cfg.limits.backend_slot_wait_ms = 10_000;
+        cfg.limits.max_concurrent_reconnects_per_node = 0;
+        cfg.health.check_interval_secs = 60;
+        cfg.add_node(&format!("127.0.0.1:{pg_port}"), "primary")
+            .unwrap();
+        cfg.validate().unwrap();
+
+        let server = Arc::new(ProxyServer::new(cfg).unwrap());
+        let run_server = Arc::clone(&server);
+        let task = tokio::spawn(async move { run_server.run().await });
+        let listen_addr = wait_proxy_listen_addr(&admin_addr).await;
+
+        let mut clients = Vec::with_capacity(6);
+        for i in 0..6 {
+            let c = Arc::new(connect_client(&listen_addr, "alice", "appdb").await);
+            assert_eq!(fetch_ident(&c).await, "alice@appdb");
+            clients.push((i, c));
+        }
+
+        let barrier = Arc::new(Barrier::new(6));
+        let mut handles = Vec::with_capacity(6);
+        for (idx, c) in clients {
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let my_tag = format!("owner_{idx}");
+                b.wait().await;
+                for _ in 0..15 {
+                    c.simple_query("BEGIN").await.unwrap();
+                    let rows = c
+                        .simple_query("SELECT current_setting('app.owner')")
+                        .await
+                        .unwrap();
+                    let mut seen = String::new();
+                    for m in rows {
+                        if let tokio_postgres::SimpleQueryMessage::Row(r) = m {
+                            seen = r.get(0).unwrap_or_default().to_string();
+                        }
+                    }
+                    assert!(
+                        seen == "clean" || seen == my_tag,
+                        "cross-owner state leak under reset_on_owner_change={reset_on_owner_change}: session {my_tag} observed {seen:?}"
+                    );
+                    c.simple_query(&format!("SET app.owner = '{my_tag}'"))
+                        .await
+                        .unwrap();
+                    c.simple_query("COMMIT").await.unwrap();
+                }
+                c
+            }));
+        }
+
+        let mut done = Vec::with_capacity(6);
+        for h in handles {
+            done.push(
+                tokio::time::timeout(Duration::from_secs(10), h)
+                    .await
+                    .expect("cross-owner handoff waiter hung")
+                    .unwrap(),
+            );
+        }
+        assert!(
+            stats.peak_conns.load(Ordering::Acquire) <= 2,
+            "peak conns exceeded cap 2 under reset_on_owner_change={reset_on_owner_change}"
+        );
+        assert!(
+            stats.resets_seen.load(Ordering::Acquire) > 0,
+            "expected DISCARD ALL resets across cross-owner handoffs (reset_on_owner_change={reset_on_owner_change})"
+        );
+
+        drop(done);
+        server.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("proxy shutdown timeout")
+            .unwrap()
+            .unwrap();
+        let _ = stop_pg.send(());
+    }
 }

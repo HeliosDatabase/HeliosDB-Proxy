@@ -1810,8 +1810,12 @@ impl ProxyServer {
                 continue;
             }
 
-            let freed = (tenant_capped && plan.is_some_and(|p| Self::free_idle_tenant(state, p)))
-                || (node_capped && Self::free_idle_backend(state, target));
+            #[cfg(test)]
+            handoff_test_hook::pause_before_free_idle(key).await;
+
+            let freed = (tenant_capped
+                && plan.is_some_and(|p| Self::free_idle_tenant_excluding(state, p, key)))
+                || (node_capped && Self::free_idle_backend_excluding(state, target, key));
             if freed {
                 if let Some((n_slot, t_slot)) = try_nonblocking_slots() {
                     ticket.cancel_into_pool(pool, max_idle, tenant_suffix);
@@ -2281,6 +2285,18 @@ impl ProxyServer {
             return pool.evict_one_idle_for_tenant(suffix);
         }
         let _ = (state, plan);
+        false
+    }
+
+    #[cfg(feature = "pool-modes")]
+    fn free_idle_tenant_excluding(
+        state: &ServerState,
+        plan: &crate::tenant_slots::TenantPlan,
+        exclude_key: &str,
+    ) -> bool {
+        if let (Some(pool), Some(suffix)) = (state.backend_pool.as_ref(), plan.pool_suffix()) {
+            return pool.evict_one_idle_for_tenant_excluding(suffix, exclude_key);
+        }
         false
     }
 
@@ -2837,6 +2853,14 @@ impl ProxyServer {
         false
     }
 
+    #[cfg(feature = "pool-modes")]
+    fn free_idle_backend_excluding(state: &ServerState, node: &str, exclude_key: &str) -> bool {
+        if let Some(pool) = state.backend_pool.as_ref() {
+            return pool.evict_one_idle_for_node_excluding(node, exclude_key);
+        }
+        false
+    }
+
     /// The settings a client asked for in its startup packet, as one number
     /// that depends neither on their order nor on the case of their names;
     /// `None` when it asked for none.
@@ -3122,8 +3146,7 @@ impl ProxyServer {
         }
         if let Some(plan) = session.tenant.get() {
             if let (Some(tenant_pool), Some(suffix)) = (plan.pool(), plan.pool_suffix()) {
-                let cross_node_tenant_wait =
-                    tenant_pool.has_waiters() && !pool.has_handoff_waiters(node);
+                let cross_node_tenant_wait = pool.has_tenant_waiter_on_other_node(node, suffix);
                 if (tenant_pool.has_direct_waiters() || cross_node_tenant_wait)
                     && pool.evict_one_idle_for_tenant(suffix)
                 {
@@ -3787,7 +3810,7 @@ impl ProxyServer {
         let tenant_pool = session.tenant.get().and_then(|p| p.pool());
         let has_direct_waiter = state.node_slots.has_direct_waiters(node)
             || tenant_pool.is_some_and(|p| p.has_direct_waiters())
-            || (tenant_pool.is_some_and(|p| p.has_waiters()) && !pool.has_handoff_waiters(node));
+            || tenant_suffix.is_some_and(|s| pool.has_tenant_waiter_on_other_node(node, s));
 
         // Row 15: Check the fair handoff queue BEFORE resetting. Only close the
         // connection immediately if an incompatible waiter must receive the
@@ -4013,8 +4036,7 @@ impl ProxyServer {
                 let tenant_pool = session.tenant.get().and_then(|p| p.pool());
                 let has_direct_waiter = state.node_slots.has_direct_waiters(node)
                     || tenant_pool.is_some_and(|p| p.has_direct_waiters())
-                    || (tenant_pool.is_some_and(|p| p.has_waiters())
-                        && !pool.has_handoff_waiters(node));
+                    || tenant_suffix.is_some_and(|s| pool.has_tenant_waiter_on_other_node(node, s));
                 match pool.plan_release(node, &k, has_direct_waiter) {
                     crate::pool::handoff::ReleasePlan::YieldSlotToWaiter => {
                         let (node_slot, tenant_slot) = (bc._slot.take(), bc._tenant_slot.take());
@@ -4158,5 +4180,485 @@ impl ProxyServer {
         // On reset failure the connection is dropped here (closed), the
         // reset cancelled first if it may still be running.
         Self::cancel_abandoned(bc, node, session, state).await;
+    }
+}
+
+#[cfg(all(test, feature = "pool-modes"))]
+mod handoff_test_hook {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use parking_lot::Mutex;
+    use tokio::sync::oneshot;
+
+    struct Gate {
+        key_contains: String,
+        reached: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static BEFORE_FREE_IDLE: Mutex<Option<Gate>> = Mutex::new(None);
+
+    pub(super) fn arm_before_free_idle(
+        key_contains: impl Into<String>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (r_tx, r_rx) = oneshot::channel();
+        let (g_tx, g_rx) = oneshot::channel();
+        *BEFORE_FREE_IDLE.lock() = Some(Gate {
+            key_contains: key_contains.into(),
+            reached: r_tx,
+            release: g_rx,
+        });
+        ARMED.store(true, Ordering::Release);
+        (r_rx, g_tx)
+    }
+
+    pub(super) fn clear() {
+        *BEFORE_FREE_IDLE.lock() = None;
+        ARMED.store(false, Ordering::Release);
+    }
+
+    pub(super) async fn pause_before_free_idle(key: &str) {
+        if !ARMED.load(Ordering::Acquire) {
+            return;
+        }
+        let gate = {
+            let mut guard = BEFORE_FREE_IDLE.lock();
+            if guard
+                .as_ref()
+                .is_some_and(|g| key.contains(g.key_contains.as_str()))
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(g) = gate {
+            let _ = g.reached.send(());
+            let _ = g.release.await;
+        }
+    }
+}
+
+#[cfg(all(test, feature = "pool-modes"))]
+mod handoff_dekker_race_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::{BufMut, BytesMut};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
+
+    use super::handoff_test_hook;
+    use crate::config::{PoolingMode, ProxyConfig, RuntimeMode, TenantSpec};
+    use crate::pool::backend_pool::deliver_test_hook;
+    use crate::protocol::{
+        CommandComplete, Message, MessageType, ProtocolCodec, QueryMessage, StartupMessage,
+        TransactionStatus,
+    };
+    use crate::server::ProxyServer;
+
+    static HOOK_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn encode_auth_ok_rfq(pid: u32) -> Vec<u8> {
+        let mut out = BytesMut::new();
+        let mut auth = BytesMut::new();
+        auth.put_u32(0);
+        out.extend_from_slice(&Message::new(MessageType::AuthRequest, auth).encode());
+        let mut key = BytesMut::new();
+        key.put_u32(pid);
+        key.put_u32(pid.wrapping_mul(17));
+        out.extend_from_slice(&Message::new(MessageType::BackendKeyData, key).encode());
+        let mut rfq = BytesMut::new();
+        rfq.put_u8(TransactionStatus::Idle.to_byte());
+        out.extend_from_slice(&Message::new(MessageType::ReadyForQuery, rfq).encode());
+        out.to_vec()
+    }
+
+    fn encode_simple_reply(tag: &str, status: TransactionStatus) -> Vec<u8> {
+        let mut out = BytesMut::new();
+        out.extend_from_slice(
+            &CommandComplete {
+                tag: tag.to_string(),
+            }
+            .encode()
+            .encode(),
+        );
+        let mut rfq = BytesMut::new();
+        rfq.put_u8(status.to_byte());
+        out.extend_from_slice(&Message::new(MessageType::ReadyForQuery, rfq).encode());
+        out.to_vec()
+    }
+
+    async fn spawn_counting_mock_pg(
+    ) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>, oneshot::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let d_bg = Arc::clone(&dials);
+        let p_bg = Arc::clone(&peak);
+        let a_bg = Arc::clone(&active);
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut pid = 100u32;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    acc = listener.accept() => {
+                        let Ok((mut s, _)) = acc else { break; };
+                        pid += 1;
+                        let my_pid = pid;
+                        let dials = Arc::clone(&d_bg);
+                        let peak = Arc::clone(&p_bg);
+                        let active = Arc::clone(&a_bg);
+                        tokio::spawn(async move {
+                            let codec = ProtocolCodec::new();
+                            let mut buf = BytesMut::with_capacity(1024);
+                            let mut tmp = [0u8; 1024];
+                            let is_client = loop {
+                                match codec.decode_startup(&mut buf) {
+                                    Ok(Some(StartupMessage::SSLRequest)) => {
+                                        if s.write_all(b"N").await.is_err() { return; }
+                                    }
+                                    Ok(Some(StartupMessage::Startup { params, .. })) => {
+                                        let is_c = params.get("user").map(String::as_str) != Some("healthprobe");
+                                        if is_c {
+                                            dials.fetch_add(1, Ordering::AcqRel);
+                                        }
+                                        if s.write_all(&encode_auth_ok_rfq(my_pid)).await.is_err() { return; }
+                                        break is_c;
+                                    }
+                                    Ok(Some(StartupMessage::CancelRequest { .. })) => return,
+                                    Ok(None) => {
+                                        let Ok(n) = s.read(&mut tmp).await else { return; };
+                                        if n == 0 { return; }
+                                        buf.extend_from_slice(&tmp[..n]);
+                                    }
+                                    Err(_) => return,
+                                }
+                            };
+                            if is_client {
+                                let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                                peak.fetch_max(cur, Ordering::Relaxed);
+                            }
+                            let mut status = TransactionStatus::Idle;
+                            loop {
+                                let msg = loop {
+                                    match codec.decode_message(&mut buf) {
+                                        Ok(Some(m)) => break m,
+                                        Ok(None) => {
+                                            let Ok(n) = s.read(&mut tmp).await else {
+                                                if is_client { active.fetch_sub(1, Ordering::AcqRel); }
+                                                return;
+                                            };
+                                            if n == 0 {
+                                                if is_client { active.fetch_sub(1, Ordering::AcqRel); }
+                                                return;
+                                            }
+                                            buf.extend_from_slice(&tmp[..n]);
+                                        }
+                                        Err(_) => {
+                                            if is_client { active.fetch_sub(1, Ordering::AcqRel); }
+                                            return;
+                                        }
+                                    }
+                                };
+                                match msg.msg_type {
+                                    MessageType::Terminate => {
+                                        if is_client { active.fetch_sub(1, Ordering::AcqRel); }
+                                        return;
+                                    }
+                                    MessageType::Query => {
+                                        let sql = QueryMessage::parse(msg.payload)
+                                            .map(|q| q.query)
+                                            .unwrap_or_default();
+                                        let up = sql.trim().to_ascii_uppercase();
+                                        let reply = if up == "BEGIN" {
+                                            status = TransactionStatus::InTransaction;
+                                            encode_simple_reply("BEGIN", status)
+                                        } else if up == "COMMIT" {
+                                            status = TransactionStatus::Idle;
+                                            encode_simple_reply("COMMIT", status)
+                                        } else if up.starts_with("DISCARD") {
+                                            encode_simple_reply("DISCARD ALL", status)
+                                        } else {
+                                            encode_simple_reply("SELECT 1", status)
+                                        };
+                                        if s.write_all(&reply).await.is_err() {
+                                            if is_client { active.fetch_sub(1, Ordering::AcqRel); }
+                                            return;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        (port, dials, peak, stop_tx)
+    }
+
+    async fn pg_connect(addr: &str, user: &str, db: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut payload = BytesMut::new();
+        payload.put_u32(196_608);
+        for (k, v) in [("user", user), ("database", db)] {
+            payload.extend_from_slice(k.as_bytes());
+            payload.put_u8(0);
+            payload.extend_from_slice(v.as_bytes());
+            payload.put_u8(0);
+        }
+        payload.put_u8(0);
+        let mut pkt = BytesMut::new();
+        pkt.put_u32((payload.len() + 4) as u32);
+        pkt.extend_from_slice(&payload);
+        s.write_all(&pkt).await.unwrap();
+        read_until_rfq(&mut s).await;
+        s
+    }
+
+    async fn pg_query(s: &mut TcpStream, sql: &str) {
+        let mut payload = BytesMut::new();
+        payload.extend_from_slice(sql.as_bytes());
+        payload.put_u8(0);
+        let frame = Message::new(MessageType::Query, payload).encode();
+        s.write_all(&frame).await.unwrap();
+        read_until_rfq(s).await;
+    }
+
+    async fn read_until_rfq(s: &mut TcpStream) {
+        let codec = ProtocolCodec::new();
+        let mut buf = BytesMut::with_capacity(512);
+        let mut tmp = [0u8; 512];
+        loop {
+            while let Some(m) = codec.decode_message(&mut buf).unwrap() {
+                assert_ne!(
+                    m.msg_type,
+                    MessageType::ErrorResponse,
+                    "unexpected backend/proxy error during handoff test: {:?}",
+                    String::from_utf8_lossy(&m.payload)
+                );
+                if m.msg_type == MessageType::ReadyForQuery {
+                    return;
+                }
+            }
+            let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut tmp))
+                .await
+                .expect("timed out waiting for ReadyForQuery (possible lost waiter / hang)")
+                .unwrap();
+            assert!(n > 0, "unexpected EOF waiting for ReadyForQuery");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    async fn wait_listen_addr(admin_addr: &str) -> String {
+        let url = format!("http://{admin_addr}/api/runtime");
+        let client = reqwest::Client::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(resp) = client.get(&url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<serde_json::Value>().await {
+                        if let Some(addr) = v["listen_address"].as_str().filter(|s| !s.is_empty()) {
+                            return addr.to_string();
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("proxy admin {admin_addr} never reported listen_address");
+    }
+
+    async fn run_forced_dekker_window(tenant_capped: bool, mode: RuntimeMode) {
+        let _serial = HOOK_SERIAL.lock().await;
+        deliver_test_hook::clear();
+        handoff_test_hook::clear();
+
+        let (pg_port, dials, peak, stop_pg) = spawn_counting_mock_pg().await;
+        let admin_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let admin_port = admin_listener.local_addr().unwrap().port();
+        drop(admin_listener);
+        let admin_addr = format!("127.0.0.1:{admin_port}");
+        let mut cfg = ProxyConfig {
+            listen_address: "127.0.0.1:0".into(),
+            admin_address: admin_addr.clone(),
+            tr_enabled: false,
+            ..Default::default()
+        };
+        cfg.runtime.mode = mode;
+        if mode == RuntimeMode::ThreadPerCore {
+            cfg.runtime.workers = 2;
+            cfg.runtime.pin_cores = false;
+        }
+        cfg.pool_mode.mode = PoolingMode::Transaction;
+        cfg.pool_mode.max_pool_size = 1;
+        cfg.pool_mode.skip_clean_reset = false;
+        cfg.pool_mode.acquire_timeout_secs = 5;
+        cfg.limits.backend_slot_wait_ms = 5_000;
+        cfg.limits.max_concurrent_reconnects_per_node = 0;
+        cfg.health.check_interval_secs = 60;
+        if tenant_capped {
+            cfg.pool.max_connections = 0;
+            cfg.multi_tenancy.enabled = true;
+            cfg.multi_tenancy.identify_by = "user".into();
+            cfg.multi_tenancy.tenant_settings = vec![TenantSpec {
+                id: "acme".into(),
+                pool_max_connections: Some(1),
+                pool_max_idle: Some(1),
+                ..Default::default()
+            }];
+        } else {
+            cfg.pool.max_connections = 1;
+        }
+        cfg.add_node(&format!("127.0.0.1:{pg_port}"), "primary")
+            .unwrap();
+        cfg.validate().unwrap();
+
+        let server = Arc::new(ProxyServer::new(cfg).unwrap());
+        let srv_bg = Arc::clone(&server);
+        let srv_task = tokio::spawn(async move { srv_bg.run().await });
+        let listen_addr = wait_listen_addr(&admin_addr).await;
+
+        let user = if tenant_capped { "acme" } else { "alice" };
+        let mut c1 = pg_connect(&listen_addr, user, "appdb").await;
+        pg_query(&mut c1, "SELECT 1").await;
+        let mut c2 = pg_connect(&listen_addr, user, "appdb").await;
+        pg_query(&mut c2, "SELECT 1").await;
+
+        // Wait until the single pooled connection is parked idle.
+        let pool = server.state.backend_pool.as_ref().unwrap();
+        let wdead = tokio::time::Instant::now() + Duration::from_secs(3);
+        while pool.idle_count() != 1 {
+            assert!(
+                tokio::time::Instant::now() < wdead,
+                "idle conn never parked"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // C1 checks out the sole connection and holds it open in a transaction.
+        pg_query(&mut c1, "BEGIN").await;
+        let dials_before = dials.load(Ordering::Acquire);
+        let evictions_before = pool.capacity_evictions();
+
+        // Arm the exact 4-step Dekker interleaving:
+        // 1. C1 enters deliver_or_park (!has_waiters) -> pauses BEFORE checkin.
+        // 2. C2 enters acquire_via_handoff_or_dial -> registers ticket + rechecked==None -> pauses BEFORE free_idle_*.
+        // 3. Release C1 -> parks same-key conn -> pauses AFTER checkin, BEFORE Dekker recheck.
+        // 4. Release C2 -> executes free_idle_*_excluding (MUST NOT evict same-key conn!).
+        // 5. Verify conn is still parked & capacity_evictions unchanged, then release C1 into Dekker recheck -> direct handoff!
+        let (c1_pre_reached, c1_pre_go) = deliver_test_hook::arm_before_checkin(user);
+        let (c1_post_reached, c1_post_go) = deliver_test_hook::arm_after_checkin(user);
+        let (c2_pre_reached, c2_pre_go) = handoff_test_hook::arm_before_free_idle(user);
+
+        let c1_task = tokio::spawn(async move {
+            pg_query(&mut c1, "COMMIT").await;
+            c1
+        });
+        tokio::task::spawn_blocking(move || {
+            c1_pre_reached
+                .recv_timeout(Duration::from_secs(3))
+                .expect("C1 did not reach before_checkin")
+        })
+        .await
+        .unwrap();
+
+        let c2_task = tokio::spawn(async move {
+            pg_query(&mut c2, "SELECT 1").await;
+            c2
+        });
+        tokio::time::timeout(Duration::from_secs(3), c2_pre_reached)
+            .await
+            .expect("C2 did not reach before_free_idle")
+            .unwrap();
+
+        // Step 3: Let C1 park its same-key connection, pausing before Dekker recheck.
+        c1_pre_go.send(()).unwrap();
+        tokio::task::spawn_blocking(move || {
+            c1_post_reached
+                .recv_timeout(Duration::from_secs(3))
+                .expect("C1 did not reach after_checkin")
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            pool.idle_count(),
+            1,
+            "C1 should have parked the same-key conn"
+        );
+
+        // Step 4: Release C2 into free_idle_*_excluding while C1 is still paused before Dekker.
+        c2_pre_go.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Without the fix, C2's free_idle_* immediately evicts C1's same-key conn and redials!
+        let evictions_mid = pool.capacity_evictions();
+        let dials_mid = dials.load(Ordering::Acquire);
+        let idle_mid = pool.idle_count();
+
+        // Step 5: Always release C1 so tasks shut down cleanly even before asserting.
+        c1_post_go.send(()).unwrap();
+
+        let c1 = tokio::time::timeout(Duration::from_secs(5), c1_task)
+            .await
+            .expect("C1 hung after release")
+            .unwrap();
+        let c2 = tokio::time::timeout(Duration::from_secs(5), c2_task)
+            .await
+            .expect("C2 lost waiter / timed out")
+            .unwrap();
+
+        let dials_after = dials.load(Ordering::Acquire);
+        let evictions_after = pool.capacity_evictions();
+        let handed_over = pool.handed_over();
+
+        deliver_test_hook::clear();
+        handoff_test_hook::clear();
+        drop((c1, c2));
+        server.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), srv_task)
+            .await
+            .expect("server shutdown timeout")
+            .unwrap()
+            .unwrap();
+        let _ = stop_pg.send(());
+
+        assert_eq!(
+            evictions_mid, evictions_before,
+            "same-key idle connection was evicted during Dekker window (tenant_capped={tenant_capped}, mode={mode:?}, idle_mid={idle_mid}, dials_mid={dials_mid}, dials_before={dials_before})"
+        );
+        assert_eq!(
+            dials_after, dials_before,
+            "expected 0 new dials across forced Dekker window (tenant_capped={tenant_capped}, mode={mode:?}, before={dials_before}, after={dials_after}, evictions={evictions_after})"
+        );
+        assert!(
+            peak.load(Ordering::Acquire) <= 1,
+            "peak backend connections exceeded cap 1: {}",
+            peak.load(Ordering::Acquire)
+        );
+        assert!(
+            handed_over > 0,
+            "expected direct Dekker handoff delivery (tenant_capped={tenant_capped}, mode={mode:?})"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn forced_dekker_window_node_capped_never_evicts_same_key() {
+        run_forced_dekker_window(false, RuntimeMode::WorkStealing).await;
+        run_forced_dekker_window(false, RuntimeMode::ThreadPerCore).await;
+    }
+
+    #[cfg(feature = "multi-tenancy")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn forced_dekker_window_tenant_capped_never_evicts_same_key() {
+        run_forced_dekker_window(true, RuntimeMode::WorkStealing).await;
+        run_forced_dekker_window(true, RuntimeMode::ThreadPerCore).await;
     }
 }
