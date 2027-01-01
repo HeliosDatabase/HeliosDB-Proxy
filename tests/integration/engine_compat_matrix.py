@@ -5,7 +5,7 @@ Spins up disposable, bounded, loopback-only containers sequentially (one engine
 at a time) and tests HeliosProxy against real backends:
   - PostgreSQL 14, 15, 16, 17, 18 (incl. PG 18 v3.2, streaming standby,
     Aurora-Limitless-style `role = "router"`, and replay-timestamp lag fallback)
-  - HeliosDB-Nano 5.5.0 (incl. TLS + tls_sni, hdb_* capture/suppression)
+  - HeliosDB-Nano 5.6.1 (incl. TLS + tls_sni, hdb_* capture/suppression)
   - HeliosDB-Lite 2.0 (isolated temp dirs)
   - CockroachDB v24.3.2 (2-node multi_writer cluster, CANCEL SESSION failover)
   - YugabyteDB 2024.2.1.0 (multi_writer, yb_* catalog/view cache, replay)
@@ -1418,7 +1418,7 @@ def run_nano(binary, temp_dir):
             [
                 "docker", "run", "-d", "--memory=4g", "--cpus=2", "--name", c1,
                 "-e", "HELIOSDB_PASSWORD=nanopw", "-p", f"127.0.0.1:{p1}:5432",
-                "--entrypoint", "sh", "ghcr.io/heliosdatabase/heliosdb-nano:5.5.0", "-c", boot_sh,
+                "--entrypoint", "sh", "ghcr.io/heliosdatabase/heliosdb-nano:5.6.1", "-c", boot_sh,
             ],
             check=True, stdout=subprocess.DEVNULL,
         )
@@ -1426,7 +1426,7 @@ def run_nano(binary, temp_dir):
             [
                 "docker", "run", "-d", "--memory=4g", "--cpus=2", "--name", c2,
                 "-e", "HELIOSDB_PASSWORD=nanopw", "-e", "HELIOSDB_TLS=off", "-p", f"127.0.0.1:{p2}:5432",
-                "ghcr.io/heliosdatabase/heliosdb-nano:5.5.0", "--memory",
+                "ghcr.io/heliosdatabase/heliosdb-nano:5.6.1", "--memory",
             ],
             check=True, stdout=subprocess.DEVNULL,
         )
@@ -1510,7 +1510,7 @@ tls_sni = "heliosdb-nano"
                 [
                     "docker", "run", "-d", "--memory=4g", "--cpus=2", "--name", c3,
                     "-e", "HELIOSDB_PASSWORD=nanopw", "-e", "HELIOSDB_TLS=off", "-p", f"127.0.0.1:{p3}:5432",
-                    "ghcr.io/heliosdatabase/heliosdb-nano:5.5.0", "--memory",
+                    "ghcr.io/heliosdatabase/heliosdb-nano:5.6.1", "--memory",
                 ],
                 check=True, stdout=subprocess.DEVNULL,
             )

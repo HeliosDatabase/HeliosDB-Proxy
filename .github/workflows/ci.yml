@@ -363,7 +363,7 @@ jobs:
           --features "all-features,postgres-topology"
           -- --include-ignored
 
-  # ── Integration tests: HeliosDB Nano 5.5.0 primary + standby ────────
+  # ── Integration tests: HeliosDB Nano 5.6.1 primary + standby ────────
   # NON-BLOCKING (continue-on-error): Nano is a separately released engine, so a
   # Nano regression shows here without blocking Proxy merges.
   #
@@ -379,7 +379,7 @@ jobs:
   # port 5433 / standby 5435). Tests that hit a known Nano bug skip themselves
   # when HELIOS_TEST_BACKEND=nano and name the Nano issue.
   integrate-nano:
-    name: Integration — HeliosDB Nano 5.5.0 (primary + standby)
+    name: Integration — HeliosDB Nano 5.6.1 (primary + standby)
     runs-on: ubuntu-latest
     needs: [fmt, clippy, test]
     continue-on-error: true
@@ -388,7 +388,7 @@ jobs:
 
     services:
       nano:
-        image: ghcr.io/heliosdatabase/heliosdb-nano:5.5.0
+        image: ghcr.io/heliosdatabase/heliosdb-nano:5.6.1
         credentials:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
@@ -405,7 +405,7 @@ jobs:
           --health-start-period 5s
       # ── HA standby (modules 06/08/09/10) ───────────────────────────
       nano-standby:
-        image: ghcr.io/heliosdatabase/heliosdb-nano:5.5.0
+        image: ghcr.io/heliosdatabase/heliosdb-nano:5.6.1
         credentials:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
@@ -441,7 +441,7 @@ jobs:
           echo "TMPDIR=$HOME/.cache/wt-tmp" >> "$GITHUB_ENV"
           cargo build --features "all-features,postgres-topology"
 
-      - name: Integration tests against HeliosDB Nano 5.5.0
+      - name: Integration tests against HeliosDB Nano 5.6.1
         continue-on-error: false
         env:
           HELIOS_TEST_BACKEND: nano
@@ -456,7 +456,7 @@ jobs:
           -- --include-ignored
 
       # ── HA tests: modules 06 / 08 / 09 / 10 with live standby ─────
-      - name: HA integration tests — Nano 5.5.0 primary + standby (modules 06/08/09/10)
+      - name: HA integration tests — Nano 5.6.1 primary + standby (modules 06/08/09/10)
         continue-on-error: false
         env:
           HELIOS_TEST_BACKEND: nano

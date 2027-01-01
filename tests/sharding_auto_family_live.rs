@@ -4,7 +4,7 @@
 //!    and unsupported column OIDs cause `ProxyServer::run` / startup resolution
 //!    to refuse startup with an actionable error.
 //! 2. `#[ignore]` live PostgreSQL 18.4 2-shard test (`HELIOS_SHARD_AUTO_PG_URLS`).
-//! 3. `#[ignore]` live HeliosDB-Nano 5.5.0 2-shard test (`HELIOS_SHARD_AUTO_NANO_URLS`).
+//! 3. `#[ignore]` live HeliosDB-Nano 5.6.1 2-shard test (`HELIOS_SHARD_AUTO_NANO_URLS`).
 
 #![forbid(unsafe_code)]
 
@@ -604,7 +604,7 @@ async fn live_pg_two_shard_auto_family_single_slot_and_migrate_hash() {
 }
 
 #[tokio::test]
-#[ignore = "requires HELIOS_SHARD_AUTO_NANO_URLS pointing at two HeliosDB-Nano 5.5.0 shards"]
+#[ignore = "requires HELIOS_SHARD_AUTO_NANO_URLS pointing at two HeliosDB-Nano 5.6.1 shards"]
 async fn live_nano_two_shard_auto_family_single_slot_and_migrate_hash() {
     run_live_two_shard_auto_family_check("HELIOS_SHARD_AUTO_NANO_URLS", true).await;
 }

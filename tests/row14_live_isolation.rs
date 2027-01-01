@@ -19,13 +19,13 @@
 //!   9. Row-level security (RLS) driven by session GUC / role (non-superuser `r_app`).
 //!
 //! Tests both `reset_on_owner_change = true` and `reset_on_owner_change = false`
-//! against live PostgreSQL 18.4 and HeliosDB-Nano 5.5.0.
+//! against live PostgreSQL 18.4 and HeliosDB-Nano 5.6.1.
 //!
 //! Run live against PostgreSQL 18.4:
 //!   HELIOS_ROW14_PG_ADDR=127.0.0.1:31520 cargo test --locked --release \
 //!     --test row14_live_isolation live_pg_ -- --ignored --nocapture
 //!
-//! Run live against HeliosDB-Nano 5.5.0:
+//! Run live against HeliosDB-Nano 5.6.1:
 //!   HELIOS_ROW14_NANO_ADDR=127.0.0.1:31521 cargo test --locked --release \
 //!     --test row14_live_isolation live_nano_ -- --ignored --nocapture
 
@@ -1069,6 +1069,90 @@ async fn run_nano_isolation(
             "nano abrupt mid-tx disconnect",
             leaked,
             format!("b_val={:?} b_err={:?}", rb.first_cell(), rb.error),
+        );
+    }
+
+    // 5. Two-owner DISCARD ALL isolation checks (owner A changes session GUC
+    //    `helios.tenant` alongside temp tables, prepared statements, and settings;
+    //    owner B borrows the pooled socket with default owner identity, requiring
+    //    Nano 5.6.1 `DISCARD ALL` to clear all three state classes).
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "postgres").await;
+        let ra = a
+            .simple("SET helios.tenant = 'owner_a'; SET search_path = owner_a_ns; CREATE TEMP TABLE nano_tmp_2own (v int); INSERT INTO nano_tmp_2own VALUES (99)")
+            .await;
+        let rb_tmp = b.simple("SELECT v FROM nano_tmp_2own").await;
+        let rb_sp = b.simple("SHOW search_path").await;
+        let rb_tn = b.simple("SHOW helios.tenant").await;
+        a.close_clean().await;
+        b.close_clean().await;
+        let tmp_leaked = rb_tmp.error.is_none() && rb_tmp.first_cell() == Some("99");
+        let sp_leaked = rb_sp.first_cell().is_some_and(|v| v.contains("owner_a_ns"));
+        let tn_leaked = rb_tn.first_cell().is_some_and(|v| v.contains("owner_a"));
+        record(
+            &mut results,
+            "nano two-owner: DISCARD ALL clears temp table",
+            tmp_leaked,
+            format!(
+                "setup_err={:?} b_val={:?} b_err={:?}",
+                ra.error,
+                rb_tmp.first_cell(),
+                rb_tmp.error
+            ),
+        );
+        record(
+            &mut results,
+            "nano two-owner: DISCARD ALL clears search_path and helios.tenant",
+            sp_leaked || tn_leaked,
+            format!(
+                "setup_err={:?} search_path={:?} sp_err={:?} tenant={:?} tn_err={:?}",
+                ra.error,
+                rb_sp.first_cell(),
+                rb_sp.error,
+                rb_tn.first_cell(),
+                rb_tn.error
+            ),
+        );
+    }
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "postgres").await;
+        let ra = a
+            .simple("SET helios.tenant = 'owner_a'; PREPARE p_2own AS SELECT 'from_owner_a'")
+            .await;
+        let rb = b.simple("EXECUTE p_2own").await;
+        a.close_clean().await;
+        b.close_clean().await;
+        let leaked = rb.error.is_none() && rb.first_cell() == Some("from_owner_a");
+        record(
+            &mut results,
+            "nano two-owner: DISCARD ALL clears SQL PREPARE",
+            leaked,
+            format!(
+                "setup_err={:?} b_val={:?} b_err={:?}",
+                ra.error,
+                rb.first_cell(),
+                rb.error
+            ),
+        );
+    }
+    {
+        let (mut a, mut b) = connect_warmed_pair(&proxy_addr, "postgres").await;
+        let _ = a.simple("SET helios.tenant = 'owner_a'").await;
+        let ra = a.extended("P_0", "SELECT 'owner_a_p0'", &[]).await;
+        let rb = b.extended("P_0", "SELECT 'owner_b_p0'", &[]).await;
+        a.close_clean().await;
+        b.close_clean().await;
+        let leaked = rb.error.is_some() || rb.first_cell() != Some("owner_b_p0");
+        record(
+            &mut results,
+            "nano two-owner: DISCARD ALL clears extended P_0",
+            leaked,
+            format!(
+                "setup_err={:?} b_val={:?} b_err={:?}",
+                ra.error,
+                rb.first_cell(),
+                rb.error
+            ),
         );
     }
 
