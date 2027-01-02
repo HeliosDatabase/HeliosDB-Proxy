@@ -649,8 +649,7 @@ impl ProxyServer {
                     "in-band failure — node marked unhealthy for fast failover"
                 );
             }
-            state.health.store(Arc::new(next));
-            Self::publish_routing(state);
+            Self::store_health_and_publish(state, next);
         }
     }
 

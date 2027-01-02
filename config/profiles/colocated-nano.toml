@@ -1,0 +1,36 @@
+# HeliosProxy Profile: Co-located HeliosDB-Nano 5.6.1+ Host
+#
+# Recommended starting point when HeliosProxy shares CPU cores with
+# HeliosDB-Nano. Keep `pin_cores = false` so proxy workers and Nano share
+# cores cleanly without oversubscribing pinned CPUs.
+
+listen_address = "0.0.0.0:5432"
+admin_address = "127.0.0.1:9090"
+
+tr_enabled = true
+tr_mode = "session"
+
+[runtime]
+mode = "thread_per_core"
+workers = 0
+pin_cores = false
+
+[pool_mode]
+mode = "transaction"
+max_pool_size = 64
+# Safe default. On HeliosDB-Nano 5.6.1+ with one trusted app per login,
+# opting into `reset_on_owner_change = true` delivers ~2.4x prepared-read TPS
+# (see docs/benchmarks/proxy-4.0.0-reset-on-owner-change.md).
+reset_on_owner_change = false
+skip_clean_reset = false
+
+[pool]
+max_connections = 100
+
+[health]
+check_interval_secs = 5
+
+[[nodes]]
+host = "127.0.0.1"
+port = 5432
+role = "primary"

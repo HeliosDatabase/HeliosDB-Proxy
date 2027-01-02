@@ -1,25 +1,27 @@
 //! Opt-in OTLP client span hooks for simple and extended PG-wire backend dispatch
-//! (`--features observability`).
+//! (`--features observability`, `[observability] enabled = true, trace_pg_wire = true`).
 //!
-//! When tracing is inactive (`!crate::observability::is_tracing_active()`),
-//! [`start`] returns `None` after a single `OnceLock::get()` check without
+//! When PG-wire tracing is inactive (`!crate::observability::is_pg_wire_tracing_active()`),
+//! [`start`] returns `None` after a cheap atomic/OnceLock check without
 //! invoking the SQL extractor closure, scanning the payload, or allocating.
+//! Boxing the active [`ClientSpan`] keeps `Option<Box<ClientSpan>>` at 8 bytes
+//! inside async relay futures.
 
 use super::*;
 use crate::observability::layer::ClientSpan;
 
 /// Start a PG-wire client span around backend statement dispatch.
 ///
-/// With tracing off, this performs a single `is_tracing_active()` check and
-/// returns `None` immediately — `sql` is never evaluated, so no UTF-8 scan or
-/// string copy happens on the hot path.
+/// With PG-wire tracing off, this performs a cheap
+/// `is_pg_wire_tracing_active()` check and returns `None` immediately — `sql`
+/// is never evaluated, so no UTF-8 scan or string copy happens on the hot path.
 #[inline]
 pub(super) fn start<'a>(
     operation: &'static str,
     current_node: Option<&str>,
     sql: impl FnOnce() -> Option<&'a str>,
-) -> Option<ClientSpan> {
-    if !crate::observability::is_tracing_active() {
+) -> Option<Box<ClientSpan>> {
+    if !crate::observability::is_pg_wire_tracing_active() {
         return None;
     }
     crate::observability::pg_client_span(
@@ -28,6 +30,7 @@ pub(super) fn start<'a>(
         current_node.unwrap_or(""),
         None,
     )
+    .map(Box::new)
 }
 
 /// Borrow the SQL slice of a simple `Query` frame without allocating.
@@ -61,7 +64,7 @@ pub(super) fn extended_sql<'a>(
 /// Never quotes raw SQL or parameter values in error descriptions.
 #[inline]
 pub(super) fn finish(
-    span: Option<ClientSpan>,
+    span: Option<Box<ClientSpan>>,
     initial_node: Option<&str>,
     result: &Result<(Option<String>, u64)>,
     session: &ClientSession,
@@ -155,6 +158,11 @@ mod tests {
     #[test]
     fn tracing_off_is_single_check_no_sql_eval_and_returns_none() {
         assert!(!crate::observability::is_tracing_active());
+        assert!(!crate::observability::is_pg_wire_tracing_active());
+        assert_eq!(
+            std::mem::size_of::<Option<Box<ClientSpan>>>(),
+            std::mem::size_of::<usize>()
+        );
         let span = start("pg.query", Some("127.0.0.1:5432"), || {
             panic!("SQL closure must not be evaluated when tracing is off");
         });
@@ -166,6 +174,25 @@ mod tests {
             None,
         )
         .is_none());
+    }
+
+    #[test]
+    fn gateway_tracing_on_with_trace_pg_wire_false_skips_pg_spans() {
+        let tracing = TestTracing::start_with_pg_wire(1.0, true, false);
+        assert!(crate::observability::is_tracing_active());
+        assert!(!crate::observability::is_pg_wire_tracing_active());
+        let span = start("pg.query", Some("127.0.0.1:5432"), || {
+            panic!("SQL closure must not be evaluated when trace_pg_wire = false");
+        });
+        assert!(span.is_none());
+        assert!(crate::observability::pg_client_span(
+            "pg.query",
+            "SELECT 1",
+            "127.0.0.1:5432",
+            None,
+        )
+        .is_none());
+        assert!(tracing.spans().is_empty());
     }
 
     #[tokio::test]

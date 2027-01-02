@@ -576,6 +576,8 @@ Besides the counters above, the body carries:
 | `heliosdb_proxy_tenant_pool_dials_total`, `_pool_checkouts_total` | counter | `tenant` | Backend connections opened for the tenant's sessions, and parked connections they borrowed. |
 | `heliosdb_proxy_pool_idle_connections` | gauge | — | Backend connections parked in the data-path pool (transaction/statement pooling; this and the next rows only then). |
 | `heliosdb_proxy_pool_reuses_total` | counter | — | Checkouts that reused a parked connection. |
+| `heliosdb_proxy_pool_parked_total` | counter | — | Released backend connections parked in the data-path idle pool (since `4.1.0`). |
+| `heliosdb_proxy_pool_resets_skipped_total` | counter | — | Pooled backend connection releases where `DISCARD ALL` was skipped (since `4.1.0`). |
 | `heliosdb_proxy_pool_lifetime_expired_total` | counter | — | Pooled connections closed for outliving `max_lifetime_secs` (at release, checkout or by the reaper). |
 | `heliosdb_proxy_pool_acquire_timeouts_total` | counter | — | Requests refused with 53300 at `[pool_mode] acquire_timeout_secs`. |
 | `heliosdb_proxy_pool_stale_lease_redials_total` | counter | — | Connections leased without the liveness probe (`[pool] test_on_acquire = false`) that refused their first write and were replaced by a fresh dial. |
@@ -597,7 +599,7 @@ Histogram buckets are `[limits] latency_buckets_ms`, exported in seconds as `_bu
 `failover_duration`, `replay_queue_wait`, `tr_replay`, `admission_wait`, `journal_apply`,
 `operator_replay`, `backend_slot_wait`, `tenant_query_wait` and `rate_limit_wait`, and
 `tr_replay_refusals`), `gateway_pools`, `query_cache`, `edge_cache`, `tenant_slots`, `tenant_budgets`,
-`tenant_pools` and `backend_pool` (the pool counters above, unsuffixed).
+`tenant_pools` and `backend_pool` (the pool counters above, unsuffixed, including `parked` and `resets_skipped` since `4.1.0`).
 `query_cache` carries `entries`, `evictions` (each by `l1`, `l2`, `l3`) and
 `compression_saved_bytes` next to the counters above.
 `query_cache.semantic` is the semantic tier's state (`endpoint`, `embed_requests`,

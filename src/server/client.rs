@@ -349,7 +349,7 @@ impl ProxyServer {
         let Some(sql_str) = std::str::from_utf8(&msg.payload[..query_end]).ok() else {
             return Ok((msg, query_end, false));
         };
-        if let Some(guc) = crate::oads::maybe_handle_oads_guc(sql_str, &session.oads_session) {
+        if let Some(guc) = crate::oads::maybe_handle_oads_guc(sql_str, session.oads_session()) {
             let bytes = match guc {
                 crate::oads::OadsGucOutcome::Reply(synth) => synth.encode_pg_wire(rfq_status),
                 crate::oads::OadsGucOutcome::Refuse(refusal) => {
@@ -370,7 +370,7 @@ impl ProxyServer {
             return Ok((msg, query_end, false));
         }
         let ctx = session
-            .oads_session
+            .oads_session()
             .request_context(crate::oads::OadsProtocol::PgSimple, HashMap::new());
         let (action, exec) = reg.run_pre_query_pipeline(&ctx, sql_str).await;
         match action {
@@ -410,9 +410,9 @@ impl ProxyServer {
             }
             crate::oads::OadsPreQueryAction::Rewrite(new_sql) => {
                 session
-                    .oads_session
+                    .oads_session()
                     .set_current_statement(exec.effective_sql.clone(), exec.tables.clone());
-                *session.oads_session.active_exec.write() = Some(exec);
+                *session.oads_session().active_exec.write() = Some(exec);
                 session.tr_replay_tainted.store(true, Ordering::Relaxed);
                 let mut payload = BytesMut::with_capacity(new_sql.len() + 1);
                 payload.extend_from_slice(new_sql.as_bytes());
@@ -421,11 +421,11 @@ impl ProxyServer {
                 Ok((Message::new(MessageType::Query, payload), new_end, false))
             }
             crate::oads::OadsPreQueryAction::RouteBranch(branch) => {
-                *session.oads_session.pending_branch.write() = Some(branch);
+                *session.oads_session().pending_branch.write() = Some(branch);
                 session
-                    .oads_session
+                    .oads_session()
                     .set_current_statement(exec.effective_sql.clone(), exec.tables.clone());
-                *session.oads_session.active_exec.write() = Some(exec);
+                *session.oads_session().active_exec.write() = Some(exec);
                 Ok((msg, query_end, false))
             }
             crate::oads::OadsPreQueryAction::Forward => {
@@ -433,13 +433,91 @@ impl ProxyServer {
                     reg.invalidate_sem_cache_tables(&exec.tables);
                 }
                 session
-                    .oads_session
+                    .oads_session()
                     .set_current_statement(exec.effective_sql.clone(), exec.tables.clone());
-                *session.oads_session.active_exec.write() = Some(exec);
+                *session.oads_session().active_exec.write() = Some(exec);
                 Ok((msg, query_end, false))
             }
         }
     }
+    /// Claim and restore a migrated session (tracked GUCs + `min_lsn`) on
+    /// reconnect, and register this live session for future `SIGUSR2` drain
+    /// handoffs. Kept out-of-line so disabled sessions incur zero frame growth.
+    #[inline(never)]
+    async fn session_migrate_on_connect(
+        sm: &Arc<crate::session_migrate::SessionMigrate>,
+        session: &Arc<ClientSession>,
+        state: &Arc<ServerState>,
+        current_node_ref: Option<&str>,
+        conns: &mut ConnMap,
+    ) -> Vec<String> {
+        let (user, database, resume_sid) = {
+            let mut vars = session.variables.write().await;
+            let resume_sid = vars
+                .remove("__helios.resume_session_id")
+                .and_then(|s| uuid::Uuid::parse_str(&s).ok());
+            (
+                session
+                    .verified_user_id()
+                    .map(str::to_owned)
+                    .or_else(|| vars.get("user").cloned())
+                    .unwrap_or_default(),
+                vars.get("database").cloned().unwrap_or_default(),
+                resume_sid,
+            )
+        };
+        let mut restored_gucs = Vec::new();
+        if let Some(sid) = resume_sid {
+            if let Some((migrated, min_lsn)) = sm.take_received_session(&sid, &user, &database) {
+                if min_lsn > 0 {
+                    session
+                        .required_min_lsn
+                        .fetch_max(min_lsn, Ordering::AcqRel);
+                    session.explicit_min_lsn.store(true, Ordering::Release);
+                }
+                if !migrated.guc_statements.is_empty() {
+                    if let Some(node) = current_node_ref {
+                        if let Some(bc) = conns.get_mut(node) {
+                            let wt = state.limits.backend_write_timeout;
+                            let rt = state.limits.backend_read_timeout;
+                            let mf = state.limits.max_backend_frame_bytes;
+                            if let Err(e) = Self::tr_restore_session_state(
+                                &mut bc.stream,
+                                &migrated.guc_statements,
+                                wt,
+                                rt,
+                                mf,
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    session_id = %session.id,
+                                    source_session_id = %sid,
+                                    error = %e,
+                                    "could not replay migrated session GUCs on reconnect"
+                                );
+                            } else {
+                                restored_gucs = migrated.guc_statements;
+                            }
+                        } else {
+                            restored_gucs = migrated.guc_statements;
+                        }
+                    } else {
+                        restored_gucs = migrated.guc_statements;
+                    }
+                }
+            }
+        }
+        let node_id = current_node_ref
+            .map(crate::journal_capture::node_id_for_backend)
+            .unwrap_or_default();
+        let mut reg_state =
+            crate::session_migrate::SessionState::new(session.id, user, database, node_id);
+        reg_state.guc_statements = restored_gucs.clone();
+        let _ = sm.register_session(reg_state).await;
+        restored_gucs
+    }
+
     /// PostgreSQL `ErrorResponse` bytes for a connection refused because the
     /// `[limits] max_client_connections` cap is saturated.
     ///
@@ -1860,10 +1938,7 @@ impl ProxyServer {
             #[cfg(feature = "query-analytics")]
             response_rows: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "oads")]
-            oads_session: Arc::new(crate::oads::OadsSessionState::new(
-                session_id.to_string(),
-                addr.ip().to_string(),
-            )),
+            oads_session: std::sync::OnceLock::new(),
         });
 
         // Register the session, then attach an RAII guard that deregisters it on
@@ -2962,36 +3037,32 @@ impl ProxyServer {
             state.backend_pool.is_some() && config.pool_mode.reset_on_owner_change;
         #[cfg(not(feature = "pool-modes"))]
         let owner_reset_gucs = false;
-        tr.track_gucs |=
-            offload_on || state.batcher.is_some() || multiplex_gucs || owner_reset_gucs;
+        tr.track_gucs |= offload_on
+            || state.batcher.is_some()
+            || multiplex_gucs
+            || owner_reset_gucs
+            || state.session_migrate.is_some();
         let mut synced_guc_state: (u64, bool) = (
             tr.guc_epoch,
             tr.track_gucs && !tr.gucs_unknown && !tr.guc_cap_hit,
         );
         if let Some(sm) = state.session_migrate.as_ref() {
-            let current_node_ref = current_node.as_deref();
-            Box::pin(async move {
-                let (user, database) = {
-                    let vars = session.variables.read().await;
-                    (
-                        session
-                            .verified_user_id()
-                            .map(str::to_owned)
-                            .or_else(|| vars.get("user").cloned())
-                            .unwrap_or_default(),
-                        vars.get("database").cloned().unwrap_or_default(),
-                    )
-                };
-                let node_id = current_node_ref
-                    .map(crate::journal_capture::node_id_for_backend)
-                    .unwrap_or_default();
-                let _ = sm
-                    .register_session(crate::session_migrate::SessionState::new(
-                        session.id, user, database, node_id,
-                    ))
-                    .await;
-            })
+            let restored = Box::pin(Self::session_migrate_on_connect(
+                sm,
+                session,
+                state,
+                current_node.as_deref(),
+                conns,
+            ))
             .await;
+            if !restored.is_empty() {
+                tr.gucs.extend(restored);
+                tr.guc_epoch = tr.guc_epoch.wrapping_add(1);
+                synced_guc_state = (
+                    tr.guc_epoch,
+                    tr.track_gucs && !tr.gucs_unknown && !tr.guc_cap_hit,
+                );
+            }
         }
         if synced_guc_state.1 {
             session.guc_snapshot.lock().valid = true;
@@ -3558,7 +3629,8 @@ impl ProxyServer {
                 let msg = if ext_hooks_on
                     && hooks_due
                     && hook_refusal.is_none()
-                    && matches!(msg.msg_type, MessageType::Parse | MessageType::Bind)
+                    && (msg.msg_type == MessageType::Parse
+                        || (msg.msg_type == MessageType::Bind && Self::execution_hooks_on(state)))
                 {
                     match Box::pin(ext_hooks.on_message(
                         &msg,

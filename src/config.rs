@@ -618,6 +618,10 @@ pub struct ObservabilityConfig {
     /// comment, for `/sql`), and answer with the span's own `traceparent`.
     /// Spans are recorded and exported either way. Default `true`.
     pub propagate_traceparent: bool,
+    /// Emit opt-in PG-wire client and shard spans (`pg.query`, `pg.scatter`)
+    /// when `enabled = true`. Default `false` so enabling gateway tracing does
+    /// not add per-statement span overhead on hot PG-wire paths.
+    pub trace_pg_wire: bool,
 }
 
 impl Default for ObservabilityConfig {
@@ -634,6 +638,7 @@ impl Default for ObservabilityConfig {
             export_timeout_ms: 5000,
             headers: std::collections::BTreeMap::new(),
             propagate_traceparent: true,
+            trace_pg_wire: false,
         }
     }
 }
@@ -1042,6 +1047,31 @@ pub struct ShardingConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover_state_path: Option<std::path::PathBuf>,
     pub two_phase_journal_dir: Option<std::path::PathBuf>,
+    /// Batch concurrent 2PC journal durability flushes (`Preparing` / `Committing`)
+    /// through a dedicated writer thread. Default `true`.
+    #[serde(default = "default_true")]
+    pub group_commit_enabled: bool,
+    /// Maximum durable records coalesced into one `fsync` batch (`1` enforces
+    /// strict 1:1 per-record flush parity). Default `64`.
+    #[serde(default = "default_group_commit_max_batch")]
+    pub group_commit_max_batch: usize,
+    /// Optional coalescing window in microseconds when a batch is below
+    /// `group_commit_max_batch`. Default `250`.
+    #[serde(default = "default_group_commit_delay_us")]
+    pub group_commit_delay_us: u64,
+    /// Bounded queue capacity for the 2PC journal writer thread. Default `1024`.
+    #[serde(default = "default_group_commit_queue_capacity")]
+    pub group_commit_queue_capacity: usize,
+    /// Maximum idle delay in milliseconds before flushing piggybacked
+    /// `Completed` / `RolledBack` end records when no new durable write arrives.
+    /// Default `250`.
+    #[serde(default = "default_end_record_flush_ms")]
+    pub end_record_flush_ms: u64,
+    /// Byte threshold for atomic runtime compaction of `hdb_2pc_coordinator.log`
+    /// (`0` disables runtime compaction; startup compaction remains active).
+    /// Default `16 MiB`.
+    #[serde(default = "default_journal_compact_threshold_bytes")]
+    pub journal_compact_threshold_bytes: u64,
     pub max_scatter_wait_ms: u64,
     pub max_merge_memory_bytes: usize,
     pub partial_results: PartialResultPolicy,
@@ -1053,6 +1083,26 @@ pub struct ShardingConfig {
 
 fn default_scatter_wait_ms() -> u64 {
     5000
+}
+
+fn default_group_commit_max_batch() -> usize {
+    64
+}
+
+fn default_group_commit_delay_us() -> u64 {
+    250
+}
+
+fn default_group_commit_queue_capacity() -> usize {
+    1024
+}
+
+fn default_end_record_flush_ms() -> u64 {
+    250
+}
+
+fn default_journal_compact_threshold_bytes() -> u64 {
+    16 * 1024 * 1024
 }
 
 fn default_merge_memory_bytes() -> usize {
@@ -1072,6 +1122,12 @@ impl Default for ShardingConfig {
             replication: crate::sharding::ShardReplicationConfig::default(),
             handover_state_path: None,
             two_phase_journal_dir: None,
+            group_commit_enabled: true,
+            group_commit_max_batch: default_group_commit_max_batch(),
+            group_commit_delay_us: default_group_commit_delay_us(),
+            group_commit_queue_capacity: default_group_commit_queue_capacity(),
+            end_record_flush_ms: default_end_record_flush_ms(),
+            journal_compact_threshold_bytes: default_journal_compact_threshold_bytes(),
             max_scatter_wait_ms: default_scatter_wait_ms(),
             max_merge_memory_bytes: default_merge_memory_bytes(),
             partial_results: PartialResultPolicy::Fail,
@@ -1109,6 +1165,26 @@ impl ShardingConfig {
 
     /// Validate shard layout, slot ranges, table key policies, and limits.
     pub fn validate(&self) -> Result<()> {
+        if self.group_commit_max_batch == 0 {
+            return Err(ProxyError::Config(
+                "sharding.group_commit_max_batch must be >= 1".to_string(),
+            ));
+        }
+        if self.group_commit_delay_us > 50_000 {
+            return Err(ProxyError::Config(
+                "sharding.group_commit_delay_us must be <= 50000".to_string(),
+            ));
+        }
+        if self.group_commit_queue_capacity == 0 {
+            return Err(ProxyError::Config(
+                "sharding.group_commit_queue_capacity must be >= 1".to_string(),
+            ));
+        }
+        if self.end_record_flush_ms > 10_000 {
+            return Err(ProxyError::Config(
+                "sharding.end_record_flush_ms must be <= 10000".to_string(),
+            ));
+        }
         if self.max_scatter_wait_ms == 0 {
             return Err(ProxyError::Config(
                 "sharding.max_scatter_wait_ms must be >= 1".to_string(),

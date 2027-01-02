@@ -3034,8 +3034,7 @@ impl ProxyServer {
             state.node_overrides.clear(gone);
         }
         Self::apply_node_overrides(&state.node_overrides, &mut next);
-        state.health.store(Arc::new(next));
-        Self::publish_routing(state);
+        Self::store_health_and_publish(state, next);
     }
 
     /// TR-07: make recovered committed history visible to replay, charged to

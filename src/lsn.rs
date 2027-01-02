@@ -195,7 +195,7 @@ fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
 }
 
 /// Signed cross-instance causal resume token (`PX-H01`):
-/// `ht1.<base64url(json{v,min_lsn,db,issued_ms})>.<64-char hex HMAC-SHA256>`.
+/// `ht1.<base64url(json{v,min_lsn,db,issued_ms[,session_id]})>.<64-char hex HMAC-SHA256>`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResumeToken {
     pub min_lsn: u64,
@@ -203,6 +203,8 @@ pub struct ResumeToken {
     pub db: String,
     #[serde(default)]
     pub issued_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<uuid::Uuid>,
 }
 
 const RESUME_TOKEN_PREFIX: &str = "ht1";
@@ -218,7 +220,15 @@ impl ResumeToken {
             min_lsn,
             db,
             issued_ms,
+            session_id: None,
         }
+    }
+
+    /// Attach a source session ID so a peer proxy can correlate a migrated
+    /// session snapshot on post-auth reconnect.
+    pub fn with_session_id(mut self, session_id: uuid::Uuid) -> Self {
+        self.session_id = Some(session_id);
+        self
     }
 
     /// Encode this token; attaches an HMAC-SHA256 signature when `secret` is non-empty.

@@ -19,6 +19,7 @@ pub mod otlp;
 pub mod traceparent;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -112,6 +113,10 @@ impl TimingRegistry {
 /// The process-wide tracer, set at startup when tracing is enabled.
 static TRACER: OnceLock<Tracer> = OnceLock::new();
 
+/// Whether PG-wire client/shard spans (`pg.query`, `pg.scatter`) are enabled
+/// (`[observability] trace_pg_wire = true`, default `false`).
+static PG_WIRE_TRACING_ENABLED: AtomicBool = AtomicBool::new(false);
+
 /// Lazily initialized per-node/per-shard timing registry.
 static TIMINGS: OnceLock<TimingRegistry> = OnceLock::new();
 
@@ -157,10 +162,17 @@ pub struct ObservabilityStats {
 /// Start tracing by validated config; a no-op when `cfg.enabled` is `false`.
 /// Must be called inside a Tokio runtime, which runs the export task.
 pub fn install_config(cfg: &ObservabilityConfig) -> crate::Result<()> {
+    PG_WIRE_TRACING_ENABLED.store(cfg.enabled && cfg.trace_pg_wire, Ordering::Relaxed);
     if cfg.enabled && TRACER.get().is_none() {
         let _ = TRACER.set(start(cfg)?);
     }
     Ok(())
+}
+
+/// Enable or disable PG-wire client/shard span emission (`[observability] trace_pg_wire`).
+#[inline]
+pub fn set_pg_wire_tracing_enabled(enabled: bool) {
+    PG_WIRE_TRACING_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
 /// Start the exporter, and log whether spans will leave the process.
@@ -223,8 +235,19 @@ pub fn is_tracing_active() -> bool {
     TRACER.get().is_some()
 }
 
+/// Whether PG-wire client/shard span emission is active (requires both
+/// `[observability] enabled = true` and `trace_pg_wire = true`).
+#[inline]
+pub fn is_pg_wire_tracing_active() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_PG_WIRE_ENABLED.with_borrow(|v| *v) {
+        return is_tracing_active() && enabled;
+    }
+    TRACER.get().is_some() && PG_WIRE_TRACING_ENABLED.load(Ordering::Relaxed)
+}
+
 /// Start a PG-wire client span for a statement routed to `node` (and optional
-/// `shard`). Zero-allocation `None` fast-path when tracing is off.
+/// `shard`). Zero-allocation `None` fast-path when tracing or `trace_pg_wire` is off.
 #[inline]
 pub fn pg_client_span(
     operation: &'static str,
@@ -232,6 +255,9 @@ pub fn pg_client_span(
     node: &str,
     shard: Option<&str>,
 ) -> Option<ClientSpan> {
+    if !is_pg_wire_tracing_active() {
+        return None;
+    }
     #[cfg(test)]
     if let Some(span) = TEST_TRACER.with_borrow(|t| {
         t.as_ref()
@@ -355,20 +381,32 @@ pub(crate) struct TestTracing {
 thread_local! {
     static TEST_TRACER: std::cell::RefCell<Option<Tracer>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_PG_WIRE_ENABLED: std::cell::RefCell<Option<bool>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 impl TestTracing {
     pub(crate) fn start(sample_ratio: f64, propagate_traceparent: bool) -> Self {
+        Self::start_with_pg_wire(sample_ratio, propagate_traceparent, true)
+    }
+
+    pub(crate) fn start_with_pg_wire(
+        sample_ratio: f64,
+        propagate_traceparent: bool,
+        trace_pg_wire: bool,
+    ) -> Self {
         let cfg = ObservabilityConfig {
             enabled: true,
             otlp_endpoint: Some("http://127.0.0.1/v1/traces".to_string()),
             sample_ratio,
             propagate_traceparent,
+            trace_pg_wire,
             ..Default::default()
         };
         let exporter = Arc::new(OtlpExporter::new(&cfg).unwrap());
         TEST_TRACER.set(Some(Tracer::new(Arc::clone(&exporter), &cfg)));
+        TEST_PG_WIRE_ENABLED.set(Some(trace_pg_wire));
         Self { exporter }
     }
 
@@ -398,6 +436,7 @@ impl TestTracing {
 impl Drop for TestTracing {
     fn drop(&mut self) {
         TEST_TRACER.set(None);
+        TEST_PG_WIRE_ENABLED.set(None);
     }
 }
 

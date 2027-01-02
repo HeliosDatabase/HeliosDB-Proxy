@@ -99,3 +99,78 @@ fn deployment_issue4_defaults_do_not_bypass_validation() {
     .is_ok());
     assert!(load("strict_config = true\n[health]\ncheck_intervl_secs = 1\n[[nodes]]\nhost = '127.0.0.1'\nrole = 'primary'\n").unwrap_err().to_string().contains("health.check_intervl_secs"));
 }
+
+#[test]
+fn subsystem_profiles_parse_validate_and_match_expected_defaults() {
+    use heliosdb_proxy::config::{PoolingMode, RuntimeMode};
+
+    let cases = [
+        (
+            "config/profiles/dedicated-pg.toml",
+            RuntimeMode::ThreadPerCore,
+            true,
+            PoolingMode::Transaction,
+            true,
+            false,
+        ),
+        (
+            "config/profiles/colocated-nano.toml",
+            RuntimeMode::ThreadPerCore,
+            false,
+            PoolingMode::Transaction,
+            true,
+            false,
+        ),
+        (
+            "config/profiles/sharded.toml",
+            RuntimeMode::ThreadPerCore,
+            false,
+            PoolingMode::Transaction,
+            false,
+            true,
+        ),
+        (
+            "config/profiles/direct-sessions.toml",
+            RuntimeMode::ThreadPerCore,
+            false,
+            PoolingMode::Session,
+            true,
+            false,
+        ),
+    ];
+
+    for (rel_path, exp_rt, exp_pin, exp_pool, exp_tr, exp_shard) in cases {
+        let cfg = ProxyConfig::from_file(rel_path)
+            .unwrap_or_else(|e| panic!("profile {rel_path} failed to load: {e}"));
+        cfg.validate()
+            .unwrap_or_else(|e| panic!("profile {rel_path} failed validate(): {e}"));
+        assert_eq!(cfg.runtime.mode, exp_rt, "{rel_path}: runtime.mode");
+        assert_eq!(cfg.runtime.workers, 0, "{rel_path}: runtime.workers");
+        assert_eq!(cfg.runtime.pin_cores, exp_pin, "{rel_path}: pin_cores");
+        assert_eq!(cfg.pool_mode.mode, exp_pool, "{rel_path}: pool_mode.mode");
+        assert!(
+            !cfg.pool_mode.reset_on_owner_change,
+            "{rel_path}: reset_on_owner_change must default false"
+        );
+        assert!(
+            !cfg.pool_mode.skip_clean_reset,
+            "{rel_path}: skip_clean_reset must default false"
+        );
+        assert_eq!(cfg.tr_enabled, exp_tr, "{rel_path}: tr_enabled");
+        assert_eq!(
+            cfg.sharding.enabled, exp_shard,
+            "{rel_path}: sharding.enabled"
+        );
+        if exp_shard {
+            assert!(
+                cfg.sharding.group_commit_enabled,
+                "{rel_path}: group_commit"
+            );
+            assert_eq!(cfg.sharding.group_commit_max_batch, 64);
+        }
+        assert!(
+            heliosdb_proxy::capabilities::unavailable_enabled(&cfg).is_empty(),
+            "{rel_path}: unexpected unavailable_enabled entries"
+        );
+    }
+}

@@ -165,8 +165,20 @@ done
 BASELINE_ROOT="${BASELINE_ROOT:-${HELIOS_SPRINT:-$HOME/HDB/sprint}/baselines/proxy}"
 OUT="${OUT:-$BASELINE_ROOT/$LABEL/usertp}"
 LOCK="${LOCK:-${HELIOS_SPRINT:-$HOME/HDB/sprint}/coordination/build.lock}"
+LOCK2="${LOCK2:-${LOCK}.2}"
+HOLD_ALL_BUILD_SLOTS="${HOLD_ALL_BUILD_SLOTS:-0}"
+ISOLATE_MODES="${ISOLATE_MODES:-0}"
+COOLDOWN_SECS="${COOLDOWN_SECS:-0}"
+COOLDOWN_PASS_SECS="${COOLDOWN_PASS_SECS:-0}"
+HWCOUNT="${HWCOUNT:-0}"
 MEM="${MEM:-24G}"
 NO_LOCK="${NO_LOCK:-0}"
+for name in HOLD_ALL_BUILD_SLOTS ISOLATE_MODES HWCOUNT; do
+  [[ "${!name}" =~ ^[01]$ ]] || { echo "FATAL: $name must be 0 or 1" >&2; exit 2; }
+done
+for name in COOLDOWN_SECS COOLDOWN_PASS_SECS; do
+  [[ "${!name}" =~ ^[0-9]+$ ]] || { echo "FATAL: $name must be a whole number of seconds" >&2; exit 2; }
+done
 
 for bin in "$BASE_BIN" "$CAND_BIN"; do
   [ -x "$bin" ] || { echo "FATAL: $bin is not an executable file" >&2; exit 2; }
@@ -229,7 +241,11 @@ echo "backend: BK=$BK $PGHOST:$PGPORT, $BACKEND_VERSION, durability $BACKEND_DUR
 # fleet lock OUTSIDE, memory bound INSIDE — both mandatory on this host (see
 # scripts/bench-gate.sh, same pattern). NO_LOCK=1 is for CI containers only.
 heavy(){
-  if [ "$NO_LOCK" = 1 ]; then "$@"; else
+  if [ "$NO_LOCK" = 1 ]; then "$@";
+  elif [ "$HOLD_ALL_BUILD_SLOTS" = 1 ] && [ -e "$LOCK2" ]; then
+    flock "$LOCK" flock "$LOCK2" systemd-run --user --scope --collect --quiet \
+      -p MemoryMax="$MEM" -p MemorySwapMax=0 "$@"
+  else
     flock "$LOCK" systemd-run --user --scope --collect --quiet \
       -p MemoryMax="$MEM" -p MemorySwapMax=0 "$@"
   fi
@@ -282,14 +298,36 @@ run_pass(){
   fi
 }
 
-echo "== perf-gate-userpath($LABEL): $PASSES interleaved pass(es), BK=$BK ORDER=$ORDER, CLIENTS=\"$CLIENTS\" DUR=$DUR MODES=\"$MODES\" PGBENCH_PROTOCOL=${PGBENCH_PROTOCOL:-simple} =="
-for p in $(seq 1 "$PASSES"); do
-  if [ "$ORDER" = alternate ] && [ $((p % 2)) = 0 ]; then
-    run_pass "$CAND_BIN" cand "$p"
-    run_pass "$BASE_BIN" base "$p"
+run_pass_modes(){
+  local bin=$1 tag=$2 pass=$3
+  if [ "$ISOLATE_MODES" = 1 ]; then
+    local mode_idx=0
+    for mode in $MODES; do
+      if [ "$mode_idx" -gt 0 ] && [ "$COOLDOWN_SECS" -gt 0 ]; then
+        sleep "$COOLDOWN_SECS"
+      fi
+      MODES="$mode" run_pass "$bin" "$tag" "$pass"
+      mode_idx=$((mode_idx + 1))
+    done
   else
-    run_pass "$BASE_BIN" base "$p"
-    run_pass "$CAND_BIN" cand "$p"
+    run_pass "$bin" "$tag" "$pass"
+  fi
+  if [ "$HWCOUNT" = 1 ] && [ -f "$HERE/regress/hwcount-process.py" ]; then
+    echo "hwcount: enabled for pass $pass ($tag) — use scripts/regress/hwcount-process.py --pid <proxy_pid> for direct counter sampling"
+  fi
+}
+
+echo "== perf-gate-userpath($LABEL): $PASSES interleaved pass(es), BK=$BK ORDER=$ORDER, CLIENTS=\"$CLIENTS\" DUR=$DUR MODES=\"$MODES\" PGBENCH_PROTOCOL=${PGBENCH_PROTOCOL:-simple} ISOLATE_MODES=$ISOLATE_MODES HOLD_ALL_BUILD_SLOTS=$HOLD_ALL_BUILD_SLOTS =="
+for p in $(seq 1 "$PASSES"); do
+  if [ "$p" -gt 1 ] && [ "$COOLDOWN_PASS_SECS" -gt 0 ]; then
+    sleep "$COOLDOWN_PASS_SECS"
+  fi
+  if [ "$ORDER" = alternate ] && [ $((p % 2)) = 0 ]; then
+    run_pass_modes "$CAND_BIN" cand "$p"
+    run_pass_modes "$BASE_BIN" base "$p"
+  else
+    run_pass_modes "$BASE_BIN" base "$p"
+    run_pass_modes "$CAND_BIN" cand "$p"
   fi
 done
 

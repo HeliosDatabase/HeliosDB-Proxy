@@ -130,6 +130,10 @@ pub struct SessionState {
     pub temp_tables: Vec<TempTableInfo>,
     /// Prepared statements
     pub prepared_statements: HashMap<String, PreparedStatementInfo>,
+    /// Tracked session-level `SET` / `RESET` statements captured for replay
+    /// on cross-proxy reconnect restore.
+    #[serde(default)]
+    pub guc_statements: Vec<String>,
     /// Session created timestamp
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// Last activity timestamp
@@ -196,6 +200,7 @@ impl SessionState {
             custom_parameters: HashMap::new(),
             temp_tables: Vec::new(),
             prepared_statements: HashMap::new(),
+            guc_statements: Vec::new(),
             created_at: chrono::Utc::now(),
             last_activity: chrono::Utc::now(),
             original_node: node,
@@ -343,8 +348,9 @@ pub struct SessionHandoffBundle {
 impl SessionHandoffBundle {
     /// Build a handoff bundle signed with `secret` (when configured).
     pub fn seal(state: SessionState, min_lsn: u64, secret: Option<&str>) -> Self {
-        let resume_token =
-            crate::lsn::ResumeToken::new(min_lsn, state.database.clone()).encode(secret);
+        let resume_token = crate::lsn::ResumeToken::new(min_lsn, state.database.clone())
+            .with_session_id(state.session_id)
+            .encode(secret);
         Self {
             state,
             resume_token,
@@ -382,10 +388,10 @@ impl SessionHandoffBundle {
     }
 }
 
-/// Sessions other proxies handed over, each with the time it is kept until.
+/// Sessions other proxies handed over, each with expiry instant and verified `min_lsn`.
 #[derive(Default)]
 struct ReceivedSessions {
-    sessions: HashMap<Uuid, (Instant, SessionState)>,
+    sessions: HashMap<Uuid, (Instant, SessionState, u64)>,
     /// When expired sessions were last looked for.
     purged: Option<Instant>,
 }
@@ -399,7 +405,7 @@ impl ReceivedSessions {
             .purged
             .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
         {
-            self.sessions.retain(|_, (until, _)| *until > now);
+            self.sessions.retain(|_, (until, _, _)| *until > now);
             self.purged = Some(now);
         }
     }
@@ -476,6 +482,17 @@ impl SessionMigrate {
     /// `max_sessions` are kept, not counting this proxy's own sessions. The
     /// same session again replaces the snapshot, not the time it is kept.
     pub async fn import_session(&self, state: SessionState, keep: Duration) -> Result<()> {
+        self.import_session_with_lsn(state, 0, keep).await
+    }
+
+    /// Keep a verified session snapshot and its minimum causal LSN from a peer
+    /// proxy for `keep`.
+    pub async fn import_session_with_lsn(
+        &self,
+        state: SessionState,
+        min_lsn: u64,
+        keep: Duration,
+    ) -> Result<()> {
         if !self.enabled {
             return Err(ProxyError::SessionMigration(
                 "session migration is disabled".to_string(),
@@ -484,8 +501,9 @@ impl SessionMigrate {
         self.check_temp_tables(&state)?;
         let mut received = self.received.write();
         received.purge();
-        if let Some((_, known)) = received.sessions.get_mut(&state.session_id) {
+        if let Some((_, known, known_lsn)) = received.sessions.get_mut(&state.session_id) {
             *known = state;
+            *known_lsn = (*known_lsn).max(min_lsn);
             return Ok(());
         }
         if received.sessions.len() >= self.max_sessions {
@@ -499,15 +517,48 @@ impl SessionMigrate {
         let until = now
             .checked_add(keep)
             .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 86_400));
-        received.sessions.insert(state.session_id, (until, state));
+        received
+            .sessions
+            .insert(state.session_id, (until, state, min_lsn));
         Ok(())
     }
 
     /// The session `session_id` a peer handed over, while it is kept.
     pub async fn received_session(&self, session_id: &Uuid) -> Option<SessionState> {
         let received = self.received.read();
-        let (until, state) = received.sessions.get(session_id)?;
+        let (until, state, _) = received.sessions.get(session_id)?;
         (*until > Instant::now()).then(|| state.clone())
+    }
+
+    /// Claim and remove a peer-migrated session once post-auth `(user, database)`
+    /// match the stored snapshot. A mismatch returns `None` without evicting
+    /// the legitimate owner's entry.
+    pub fn take_received_session(
+        &self,
+        session_id: &Uuid,
+        user: &str,
+        database: &str,
+    ) -> Option<(SessionState, u64)> {
+        let mut received = self.received.write();
+        received.purge();
+        let now = Instant::now();
+        let matches = match received.sessions.get(session_id) {
+            Some((until, state, _)) if *until > now => {
+                state.user == user && state.database == database
+            }
+            Some(_) => {
+                received.sessions.remove(session_id);
+                return None;
+            }
+            None => return None,
+        };
+        if !matches {
+            return None;
+        }
+        received
+            .sessions
+            .remove(session_id)
+            .map(|(_, state, min_lsn)| (state, min_lsn))
     }
 
     /// Drop the sessions from peers whose time is over (called periodically).
@@ -520,7 +571,10 @@ impl SessionMigrate {
     pub fn tracked_sessions_approx(&self) -> usize {
         let now = Instant::now();
         let received = self.received.read();
-        let kept = received.sessions.values().filter(|(until, _)| *until > now);
+        let kept = received
+            .sessions
+            .values()
+            .filter(|(until, _, _)| *until > now);
         self.sessions.read().len() + kept.count()
     }
 
@@ -1284,5 +1338,48 @@ mod tests {
         migrate.purge_received();
         assert!(migrate.received.read().sessions.is_empty());
         migrate.import_session(session(), keep).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn take_received_session_verifies_identity_preserves_lsn_and_is_single_use() {
+        let migrate = SessionMigrate::new();
+        let mut state = SessionState::new(
+            Uuid::new_v4(),
+            "alice".into(),
+            "appdb".into(),
+            NodeId::new(),
+        );
+        state.guc_statements = vec!["SET work_mem = '16MB'".into()];
+        let sid = state.session_id;
+        migrate
+            .import_session_with_lsn(state, 0x99, Duration::from_secs(60))
+            .await
+            .unwrap();
+
+        // Legacy token without session_id still decodes cleanly.
+        let legacy_json = r#"{"min_lsn":66,"db":"appdb","issued_ms":123}"#;
+        let legacy: crate::lsn::ResumeToken = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.session_id, None);
+        assert_eq!(legacy.min_lsn, 66);
+
+        // Wrong user or wrong database fails without consuming the legitimate entry.
+        assert!(migrate
+            .take_received_session(&sid, "mallory", "appdb")
+            .is_none());
+        assert!(migrate
+            .take_received_session(&sid, "alice", "otherdb")
+            .is_none());
+
+        // Matching (user, database) claims once and preserves min_lsn + guc_statements.
+        let (claimed, min_lsn) = migrate
+            .take_received_session(&sid, "alice", "appdb")
+            .expect("legitimate owner must claim migrated session");
+        assert_eq!(min_lsn, 0x99);
+        assert_eq!(claimed.guc_statements, vec!["SET work_mem = '16MB'"]);
+
+        // Single-use: second claim returns None.
+        assert!(migrate
+            .take_received_session(&sid, "alice", "appdb")
+            .is_none());
     }
 }

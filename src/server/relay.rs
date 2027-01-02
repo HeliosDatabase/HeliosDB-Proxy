@@ -161,6 +161,31 @@ pub(super) fn may_be_proxy_control_sql(
 }
 
 impl ProxyServer {
+    /// Cold defense-in-depth handler when a primary became unhealthy or moved
+    /// in the window between `check_home_moved` and `choose_target_node` while
+    /// the client already has an open transaction on `lost`: refuse to silently
+    /// dispatch the statement in autocommit on a replacement node, dropping the
+    /// old socket and raising a `NotDelivered` fault so `tr_handle_fault`
+    /// replays `BEGIN` + prior statements or fails closed cleanly.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn abort_split_tx_target(
+        conns: &mut ConnMap,
+        lost: &str,
+        fault: &mut Option<BackendFault>,
+    ) -> ProxyError {
+        conns.remove(lost);
+        *fault = Some(BackendFault {
+            node: lost.to_string(),
+            phase: FaultPhase::NotDelivered,
+            progress: ResponseProgress::default(),
+            kind: None,
+            class: crate::FailureClass::NodeFault,
+            error: "transaction backend changed before delivery".to_string(),
+        });
+        ProxyError::Connection("backend connection lost".to_string())
+    }
+
     /// Zero-allocation fast path when `conns` already holds a ready connection
     /// for `target`; boxes the cold dial/pool-checkout future so `dial_backend`
     /// and SCRAM state machines stay out of every idle client task frame
@@ -477,7 +502,11 @@ impl ProxyServer {
                 .cloned()
                 .unwrap_or_default();
             let secret = state.causal_secret();
-            let token = crate::lsn::ResumeToken::new(lsn, db).encode(secret.as_deref());
+            let mut tok = crate::lsn::ResumeToken::new(lsn, db);
+            if state.session_migrate.is_some() {
+                tok = tok.with_session_id(session.id);
+            }
+            let token = tok.encode(secret.as_deref());
 
             let mut reply = Vec::with_capacity(128);
             let mut rd = BytesMut::new();
@@ -879,7 +908,9 @@ impl ProxyServer {
         // before the statement runs, or refuses the statement.
         #[cfg(feature = "oads")]
         let oads_branch = if state.oads_active() {
-            session.oads_session.take_pending_branch()
+            session
+                .oads_session_if_init()
+                .and_then(|s| s.take_pending_branch())
         } else {
             None
         };
@@ -1161,6 +1192,12 @@ impl ProxyServer {
             },
         };
         tracing::debug!(target: "helios::routing", node = %target, is_write, offloaded, "routed simple query");
+        if !offloaded && state.sharding.is_none() && session.in_transaction.load(Ordering::Relaxed)
+        {
+            if let Some(cur) = current_node.filter(|c| *c != target && conns.contains_key(*c)) {
+                return Err(Self::abort_split_tx_target(conns, cur, fault));
+            }
+        }
         if offloaded {
             Self::drop_if_unusable(conns, &target);
         }
@@ -2927,6 +2964,12 @@ impl ProxyServer {
             }
         };
 
+        if !offloaded && state.sharding.is_none() && session.in_transaction.load(Ordering::Relaxed)
+        {
+            if let Some(cur) = current_node.filter(|c| *c != target && conns.contains_key(*c)) {
+                return Err(Self::abort_split_tx_target(conns, cur, fault));
+            }
+        }
         if offloaded {
             Self::drop_if_unusable(conns, &target);
         }
@@ -5574,17 +5617,14 @@ impl ProxyServer {
     ) -> (std::borrow::Cow<'a, [u8]>, bool) {
         let inspect_rows = reg.has_response_hooks();
         let bytes = input.as_ref();
+        let oads_sess = session.oads_session();
         let tables = if inspect_rows {
-            session.oads_session.current_tables.read().clone()
+            oads_sess.current_tables.read().clone()
         } else {
             Vec::new()
         };
         let ctx = if inspect_rows {
-            Some(
-                session
-                    .oads_session
-                    .request_context(crate::oads::OadsProtocol::PgSimple, HashMap::new()),
-            )
+            Some(oads_sess.request_context(crate::oads::OadsProtocol::PgSimple, HashMap::new()))
         } else {
             None
         };
@@ -5605,12 +5645,9 @@ impl ProxyServer {
             match frame[0] {
                 b'T' => {
                     if let Some(cols) = crate::oads::wire::parse_row_description(frame) {
-                        *session.oads_session.last_columns.write() = cols.clone();
-                        if let Some(stmt_name) =
-                            session.oads_session.current_stmt_name.read().clone()
-                        {
-                            session
-                                .oads_session
+                        *oads_sess.last_columns.write() = cols.clone();
+                        if let Some(stmt_name) = oads_sess.current_stmt_name.read().clone() {
+                            oads_sess
                                 .prepared_columns
                                 .write()
                                 .insert(stmt_name, cols.clone());
@@ -5624,13 +5661,11 @@ impl ProxyServer {
                 b'D' if inspect_rows => {
                     cursor.row_count = cursor.row_count.saturating_add(1);
                     if cursor.columns.is_empty() {
-                        let stmt_name = session.oads_session.current_stmt_name.read().clone();
+                        let stmt_name = oads_sess.current_stmt_name.read().clone();
                         let hydrated = stmt_name
                             .as_deref()
-                            .and_then(|n| {
-                                session.oads_session.prepared_columns.read().get(n).cloned()
-                            })
-                            .unwrap_or_else(|| session.oads_session.last_columns.read().clone());
+                            .and_then(|n| oads_sess.prepared_columns.read().get(n).cloned())
+                            .unwrap_or_else(|| oads_sess.last_columns.read().clone());
                         cursor.columns = hydrated;
                     }
                     let mut action = crate::oads::OadsRowAction::Keep;
@@ -5707,18 +5742,12 @@ impl ProxyServer {
         latest_primary_lsn: &AtomicU64,
     ) {
         let elapsed_us = cursor.started_at.elapsed().as_micros() as u64;
-        let tables = session.oads_session.current_tables.read().clone();
-        let exec = session.oads_session.active_exec.write().take();
-        let sql = session
-            .oads_session
-            .current_sql
-            .read()
-            .clone()
-            .unwrap_or_default();
-        session.oads_session.clear_current_statement();
-        let ctx = session
-            .oads_session
-            .request_context(crate::oads::OadsProtocol::PgSimple, HashMap::new());
+        let oads_sess = session.oads_session();
+        let tables = oads_sess.current_tables.read().clone();
+        let exec = oads_sess.active_exec.write().take();
+        let sql = oads_sess.current_sql.read().clone().unwrap_or_default();
+        oads_sess.clear_current_statement();
+        let ctx = oads_sess.request_context(crate::oads::OadsProtocol::PgSimple, HashMap::new());
         if reg.has_response_hooks() {
             reg.notify_response_complete(
                 &ctx,

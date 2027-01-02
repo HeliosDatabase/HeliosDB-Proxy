@@ -4277,6 +4277,7 @@ impl AdminServer {
             "idle": p.idle_count(),
             "reuses": p.reuses(),
             "parked": p.parked(),
+            "resets_skipped": p.resets_skipped(),
             "over_capacity": p.over_capacity(),
             "stale_evicted": p.stale_evicted(),
             "reaped": p.reaped(),
@@ -4305,6 +4306,16 @@ impl AdminServer {
                 "heliosdb_proxy_pool_reuses_total",
                 "Checkouts that reused a parked backend connection",
                 p.reuses(),
+            ),
+            (
+                "heliosdb_proxy_pool_parked_total",
+                "Released backend connections parked in the data-path idle pool",
+                p.parked(),
+            ),
+            (
+                "heliosdb_proxy_pool_resets_skipped_total",
+                "Pooled backend connection releases where DISCARD ALL was skipped",
+                p.resets_skipped(),
             ),
             (
                 "heliosdb_proxy_pool_lifetime_expired_total",
@@ -7648,6 +7659,7 @@ mod tests {
             .unwrap();
         assert_eq!(json["backend_pool"]["idle"], 1);
         assert_eq!(json["backend_pool"]["parked"], 1);
+        assert_eq!(json["backend_pool"]["resets_skipped"], 0);
         assert_eq!(json["backend_pool"]["handed_over"], 0);
         let (_, body) = AdminServer::route_request("GET", "/metrics/prometheus", None, &state)
             .await
@@ -7655,6 +7667,10 @@ mod tests {
         let text = body["text"].as_str().unwrap();
         for line in [
             "heliosdb_proxy_pool_idle_connections 1\n",
+            "# TYPE heliosdb_proxy_pool_parked_total counter\n",
+            "heliosdb_proxy_pool_parked_total 1\n",
+            "# TYPE heliosdb_proxy_pool_resets_skipped_total counter\n",
+            "heliosdb_proxy_pool_resets_skipped_total 0\n",
             "# TYPE heliosdb_proxy_pool_lifetime_expired_total counter\n",
             "heliosdb_proxy_pool_acquire_timeouts_total 0\n",
             "heliosdb_proxy_pool_stale_lease_redials_total 0\n",

@@ -727,19 +727,20 @@ impl ProxyServer {
                     true
                 }
             });
-            *session.oads_session.user.write() = user.to_string();
-            *session.oads_session.database.write() = database.to_string();
+            let oads_sess = session.oads_session();
+            *oads_sess.user.write() = user.to_string();
+            *oads_sess.database.write() = database.to_string();
             if let Some(sv) = oads_params.get("oads.schema_version") {
-                *session.oads_session.schema_version.write() = Some(sv.clone());
+                *oads_sess.schema_version.write() = Some(sv.clone());
             }
             if let Some(tp) = oads_params.get("oads.traceparent") {
-                *session.oads_session.traceparent.write() = Some(tp.clone());
+                *oads_sess.traceparent.write() = Some(tp.clone());
             }
             if let Some(role) = oads_params.get("oads.actor_role") {
-                *session.oads_session.actor_role.write() = Some(role.clone());
+                *oads_sess.actor_role.write() = Some(role.clone());
             }
             if let Some(model) = oads_params.get("oads.model_id") {
-                *session.oads_session.model_id.write() = Some(model.clone());
+                *oads_sess.model_id.write() = Some(model.clone());
             }
             if let Some(raw_mask) = oads_params.get("oads.trust_mask") {
                 if let Some(hex) = raw_mask
@@ -747,10 +748,10 @@ impl ProxyServer {
                     .or_else(|| raw_mask.strip_prefix("0X"))
                 {
                     if let Ok(m) = u16::from_str_radix(hex, 16) {
-                        session.oads_session.join_taint_mask(m);
+                        oads_sess.join_taint_mask(m);
                     }
                 } else if let Ok(m) = raw_mask.parse::<u16>() {
-                    session.oads_session.join_taint_mask(m);
+                    oads_sess.join_taint_mask(m);
                 }
             }
             if let Some(reg) = state.load_oads() {
@@ -767,7 +768,7 @@ impl ProxyServer {
                     };
                     match reg.run_startup(&startup_ctx).await {
                         crate::oads::OadsStartupAction::Allow(attrs) => {
-                            session.oads_session.apply_startup_attributes(attrs);
+                            oads_sess.apply_startup_attributes(attrs);
                         }
                         crate::oads::OadsStartupAction::Deny(refusal) => {
                             let err = refusal.encode_pg_error("FATAL", None);
@@ -1306,6 +1307,18 @@ impl ProxyServer {
             let mut vars = session.variables.write().await;
             for (k, v) in params {
                 vars.insert(k.clone(), v.clone());
+            }
+            if state.session_migrate.is_some() {
+                if let Some(raw_tok) = params.get("helios.resume_token") {
+                    if let Ok(tok) = crate::lsn::ResumeToken::decode_and_verify(
+                        raw_tok,
+                        state.causal_secret().as_deref(),
+                    ) {
+                        if let Some(sid) = tok.session_id {
+                            vars.insert("__helios.resume_session_id".to_string(), sid.to_string());
+                        }
+                    }
+                }
             }
             #[cfg(feature = "pool-modes")]
             {

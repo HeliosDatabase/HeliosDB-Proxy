@@ -1,0 +1,37 @@
+# HeliosProxy Profile: Direct 1:1 Session Pooling
+#
+# Use when applications rely on long-lived session state (temp tables,
+# LISTEN/NOTIFY, advisory locks, WITH HOLD cursors) while keeping
+# failover-safe Transaction Replay and optional commit-outcome tokens.
+
+listen_address = "0.0.0.0:5432"
+admin_address = "127.0.0.1:9090"
+
+tr_enabled = true
+tr_mode = "session"
+
+[runtime]
+mode = "thread_per_core"
+workers = 0
+pin_cores = false
+
+[pool_mode]
+mode = "session"
+max_pool_size = 64
+reset_on_owner_change = false
+skip_clean_reset = false
+
+# Opt-in commit-outcome idempotency tokens (eliminates ambiguous 08007 on COMMIT).
+# [commit_outcome]
+# enabled = true
+
+[pool]
+max_connections = 100
+
+[health]
+check_interval_secs = 5
+
+[[nodes]]
+host = "127.0.0.1"
+port = 5432
+role = "primary"

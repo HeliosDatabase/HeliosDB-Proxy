@@ -70,6 +70,21 @@ impl ProxyServer {
         }
     }
 
+    /// Publish a new health map and routing snapshot while preserving the
+    /// lock-free ordering invariant for `any_node_unhealthy`: if ANY node in
+    /// `next` is unhealthy, `any_node_unhealthy` becomes `true` BEFORE
+    /// `state.health.store(...)` so no concurrent `home_moved` check can
+    /// observe `any_node_unhealthy == false` while `choose_target_node`
+    /// observes `healthy == false` in `state.health`. Clearing back to `false`
+    /// happens only AFTER `state.health.store(...)` inside `publish_routing`.
+    pub(super) fn store_health_and_publish(state: &ServerState, next: HashMap<String, NodeHealth>) {
+        if next.values().any(|h| !h.healthy) {
+            state.any_node_unhealthy.store(true, Ordering::Release);
+        }
+        state.health.store(Arc::new(next));
+        Self::publish_routing(state);
+    }
+
     /// Publish a fresh routing snapshot. When the leader moved to another
     /// node, close the idle pooled connections to the old leader: a demoted
     /// server is typically restarted by its HA manager, so they are likely

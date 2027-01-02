@@ -199,8 +199,7 @@ impl ProxyServer {
                         let src_addr = source.address().to_string();
                         if let Some(nh) = next.get_mut(&src_addr) {
                             nh.primary_lsn = Some(lsn);
-                            st.health.store(Arc::new(next));
-                            Self::publish_routing(&st);
+                            Self::store_health_and_publish(&st, next);
                         }
                     }
                     for addr in lag_nodes {
@@ -524,8 +523,7 @@ impl ProxyServer {
             }
         }
         Self::apply_node_overrides(&state.node_overrides, &mut next);
-        state.health.store(Arc::new(next));
-        Self::publish_routing(state);
+        Self::store_health_and_publish(state, next);
     }
 
     /// Advance the consecutive success/failure counters and decide health

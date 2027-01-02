@@ -4772,6 +4772,57 @@ async fn sharded_unhealthy_home_is_not_reported_moved() {
     );
 }
 
+/// Regression for the `tx-read-own/sent:Z:BEGIN@1/crash/1` race: marking a
+/// primary unhealthy via `store_health_and_publish` must make `home_moved`
+/// visible immediately, and `abort_split_tx_target` must fail closed with
+/// `FaultPhase::NotDelivered` instead of letting an open transaction switch
+/// nodes silently into autocommit.
+#[tokio::test]
+async fn store_health_and_abort_split_tx_target_prevent_silent_in_tx_reroute() {
+    let config = ProxyConfig {
+        nodes: vec![NodeConfig::new("pg-a", 5432), NodeConfig::new("pg-b", 5432)],
+        ..Default::default()
+    };
+    let server = ProxyServer::new(config.clone()).unwrap();
+    let state = &server.state;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let mut conns: ConnMap = ConnMap::default();
+    conns.insert(
+        "pg-a:5432".to_string(),
+        BackendConn::new(TcpStream::connect(&addr).await.unwrap()),
+    );
+
+    // Marking pg-a unhealthy through store_health_and_publish sets
+    // any_node_unhealthy before health.store so home_moved never misses it.
+    let mut next = (*state.health.load_full()).clone();
+    next.get_mut("pg-a:5432").unwrap().healthy = false;
+    ProxyServer::store_health_and_publish(state, next);
+    assert!(state.any_node_unhealthy.load(Ordering::Acquire));
+    assert_eq!(
+        ProxyServer::home_moved(&conns, Some("pg-a:5432"), state, &config).as_deref(),
+        Some("pg-a:5432")
+    );
+
+    // Even if a health flip occurs in the window between check_home_moved and
+    // choose_target_node, abort_split_tx_target drops the old connection and
+    // records a NotDelivered NodeFault so tr_handle_fault replays BEGIN first.
+    let mut fault: Option<BackendFault> = None;
+    let err = ProxyServer::abort_split_tx_target(&mut conns, "pg-a:5432", &mut fault);
+    assert!(matches!(err, ProxyError::Connection(_)));
+    assert!(!conns.contains_key("pg-a:5432"));
+    let f = fault.expect("fault must be populated");
+    assert_eq!(f.node, "pg-a:5432");
+    assert_eq!(f.phase, FaultPhase::NotDelivered);
+    assert_eq!(f.class, crate::FailureClass::NodeFault);
+
+    // Restoring all nodes healthy clears any_node_unhealthy after health.store.
+    let mut healthy_again = (*state.health.load_full()).clone();
+    healthy_again.get_mut("pg-a:5432").unwrap().healthy = true;
+    ProxyServer::store_health_and_publish(state, healthy_again);
+    assert!(!state.any_node_unhealthy.load(Ordering::Acquire));
+}
+
 /// The write path must re-route a session whose current node is the
 /// configured primary once the provider has demoted it, and must not route
 /// writes anywhere while the provider has no valid leader.

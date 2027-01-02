@@ -218,6 +218,14 @@ async fn row21_idle_session_footprint_within_20kib_budget() {
          (handle_client_fut={task_future_bytes}, ClientSession={session_bytes}, \
          TrSession={tr_bytes}, idle_buffers={idle_buffers_bytes})"
     );
+    #[cfg(feature = "oads")]
+    {
+        let sess = ClientSession::new_for_test();
+        assert!(
+            sess.oads_session_if_init().is_none(),
+            "oads_session must stay lazily uninitialized when [oads] enabled = false"
+        );
+    }
 }
 
 #[cfg(feature = "pool-modes")]

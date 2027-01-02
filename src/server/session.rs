@@ -357,8 +357,30 @@ pub struct ClientSession {
     #[cfg(feature = "query-analytics")]
     pub(super) response_rows: std::sync::atomic::AtomicU64,
     /// Per-session OADS state (taint watermark, active proposal, lease, trace, schema version).
+    /// Lazily initialized only when `[oads] enabled = true` so disabled sessions
+    /// incur zero heap allocation.
     #[cfg(feature = "oads")]
-    pub oads_session: Arc<crate::oads::OadsSessionState>,
+    pub(super) oads_session: std::sync::OnceLock<Arc<crate::oads::OadsSessionState>>,
+}
+
+#[cfg(feature = "oads")]
+impl ClientSession {
+    /// Lazily initialize and return the per-session OADS state.
+    #[inline]
+    pub fn oads_session(&self) -> &Arc<crate::oads::OadsSessionState> {
+        self.oads_session.get_or_init(|| {
+            Arc::new(crate::oads::OadsSessionState::new(
+                self.session_id_str.clone(),
+                self.client_ip_str.clone(),
+            ))
+        })
+    }
+
+    /// Return the per-session OADS state only if already initialized.
+    #[inline]
+    pub fn oads_session_if_init(&self) -> Option<&Arc<crate::oads::OadsSessionState>> {
+        self.oads_session.get()
+    }
 }
 
 /// The sharding state of a session's current explicit transaction
@@ -1008,10 +1030,7 @@ impl ClientSession {
             #[cfg(feature = "query-analytics")]
             response_rows: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "oads")]
-            oads_session: Arc::new(crate::oads::OadsSessionState::new(
-                id.to_string(),
-                client_addr.ip().to_string(),
-            )),
+            oads_session: std::sync::OnceLock::new(),
         })
     }
 }

@@ -1,0 +1,69 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy#software",
+      "name": "HeliosProxy",
+      "alternateName": [
+        "heliosdb-proxy",
+        "HeliosDB-Proxy",
+        "@heliosdb/proxy"
+      ],
+      "applicationCategory": "DeveloperApplication",
+      "applicationSubCategory": "Database Proxy",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (x86_64, aarch64)",
+      "softwareVersion": "4.1.0",
+      "datePublished": "2027-01-01",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com/heliosproxy.html",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Proxy",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/releases/4.1.0.md",
+      "programmingLanguage": "Rust",
+      "description": "Apache-2.0 single-binary Rust PostgreSQL wire-protocol (v3.0 and PG 18 v3.2) proxy enforcing #![forbid(unsafe_code)], defaulting to thread_per_core runtime (pin_cores = false; work_stealing opt-out), combining connection pooling with fair direct handoff, hardened opt-in owner-change/clean-reset reuse (default false), RLS GUC multiplexing, failover-safe Verified Transaction Replay with opt-in commit-outcome tokens, exact WAL LSN causal read-your-writes, GA coordinator-free 1-hop 16,384-slot sharding (strict_v2 default, startup auto key-family resolution, and 2PC journal group commit with writer-serialized atomic runtime compaction), pg_depend-verified L1/L2/L3 caching with HMAC-SHA256 invalidation streams, crash-safe hash-chained audit trail, zero-trust auth, WASM plugins (ABI 1.1), opt-in Open Agent-Data Standards hooks, experimental SIGUSR2 session_migrate reconnect restore, and HTTP /sql, GraphQL, and 13-tool governed MCP gateways with opt-in OTLP gateway and PG-wire tracing."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/releases/4.1.0.md",
+      "headline": "HeliosProxy 4.1.0 release notes: 2PC journal group commit and runtime compaction, idle allocation trims, session_migrate reconnect restore, opt-in trace_pg_wire, native Prometheus pool counters, and starter profiles",
+      "datePublished": "2027-01-01",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/configuration.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/sharding.md"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "How much faster is 2PC group commit in HeliosProxy v4.1.0?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "On spinning-disk RAID hardware (~13.3 ms mean fsync) with two durable PostgreSQL 18.4 shards (fsync=on, synchronous_commit=on, max_prepared_transactions=200), durable cross-shard 2PC improved from 10.56 / 13.07 / 14.31 TPS (c=1/8/32, 2,236.92 ms avg latency at c=32) on v4.0.0 to 12.18 / 39.72 / 118.22 TPS (270.68 ms avg at c=32, 8.26x throughput) with 0 failed transactions, 0 leaked pg_prepared_xacts, bounded runtime compaction (400 txns compacted to 25,184 B at threshold 65,536 B), and clean mid-load kill -9 recovery (5/2 prepared xacts resolved to 0/0 with exact balance conservation)."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "What changed in HeliosProxy v4.1.0?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosProxy v4.1.0 adds a dedicated hdb-2pc-journal writer thread with group commit, piggybacked end-record flushes, writer-serialized atomic runtime compaction, and Row 9 batch Uncertain/08007 propagation; trims idle/optional-feature allocations (lazy OnceLock oads_session, boxed ClientSpan, gated Bind hooks); wires verified single-use guc_statements and min_lsn restore for [fleet] session_migrate_enabled reconnects; adds opt-in [observability] trace_pg_wire = false; exports heliosdb_proxy_pool_parked_total and heliosdb_proxy_pool_resets_skipped_total; and adds 4 validated subsystem profiles under config/profiles/."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does enabling [observability] add per-statement overhead to PostgreSQL-wire traffic?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No by default. In v4.1.0, [observability] trace_pg_wire defaults to false, so gateway tracing covers HTTP /sql, GraphQL, and MCP only without emitting per-statement PG-wire spans. Opt into trace_pg_wire = true when you want pg.query and pg.scatter spans."
+          }
+        }
+      ]
+    }
+  ]
+}

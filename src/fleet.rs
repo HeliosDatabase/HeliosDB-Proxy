@@ -182,7 +182,7 @@ impl FleetCoordinator {
         let (state, min_lsn) = bundle.open(secret.as_deref(), max_age_secs)?;
         let session_id = state.session_id;
         migrate
-            .import_session(state, Duration::from_secs(max_age_secs))
+            .import_session_with_lsn(state, min_lsn, Duration::from_secs(max_age_secs))
             .await?;
         Ok((session_id, min_lsn))
     }

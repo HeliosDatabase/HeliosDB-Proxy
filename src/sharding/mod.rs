@@ -121,8 +121,10 @@ pub struct ShardRuntime {
 
 impl ShardRuntime {
     pub fn new(config: ShardingConfig) -> Result<Self, String> {
-        let two_phase = TwoPhaseCoordinator::new(config.two_phase_journal_dir.as_deref())
-            .map_err(|e| format!("failed to initialize 2PC journal: {e}"))?;
+        let log_cfg = write_coord::CoordLogConfig::from_sharding(&config);
+        let two_phase =
+            TwoPhaseCoordinator::with_config(config.two_phase_journal_dir.as_deref(), log_cfg)
+                .map_err(|e| format!("failed to initialize 2PC journal: {e}"))?;
         let map = Arc::new(ShardMap::from_config(&config));
         let replication = Arc::new(ShardReplicationManager::from_snapshot(&map.snapshot()));
         let handover = Arc::new(HandoverManager::in_memory(map.version()));

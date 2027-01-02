@@ -1,0 +1,53 @@
+# HeliosProxy Profile: Coordinator-Free Sharded Cluster (strict_v2 + 2PC Group Commit)
+#
+# Replace the placeholder shard addresses and table definitions with your
+# cluster topology. Requires PostgreSQL `max_prepared_transactions > 0` for
+# cross-shard 2PC (auto-negotiated 1PC on HeliosDB-Nano).
+
+listen_address = "0.0.0.0:5432"
+admin_address = "127.0.0.1:9090"
+
+tr_enabled = false
+
+[runtime]
+mode = "thread_per_core"
+workers = 0
+pin_cores = false
+
+[pool_mode]
+mode = "transaction"
+max_pool_size = 64
+reset_on_owner_change = false
+skip_clean_reset = false
+
+[sharding]
+enabled = true
+default_function = "hdb_slot_v1"
+hash_mode = "strict_v2"
+two_phase_commit = true
+two_phase_journal_dir = "/var/lib/heliosdb-proxy/2pc"
+group_commit_enabled = true
+group_commit_max_batch = 64
+group_commit_delay_us = 250
+end_record_flush_ms = 250
+journal_compact_threshold_bytes = 16777216
+
+[[sharding.shards]]
+id = "s0"
+primary = "127.0.0.1:5433"
+slot_ranges = [[0, 8191]]
+
+[[sharding.shards]]
+id = "s1"
+primary = "127.0.0.1:5434"
+slot_ranges = [[8192, 16383]]
+
+[[nodes]]
+host = "127.0.0.1"
+port = 5433
+role = "primary"
+
+[[nodes]]
+host = "127.0.0.1"
+port = 5434
+role = "primary"

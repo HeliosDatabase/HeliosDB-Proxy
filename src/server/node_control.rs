@@ -101,8 +101,7 @@ impl ProxyServer {
             healthy_after = nh.healthy;
         }
         Self::apply_node_overrides(&state.node_overrides, &mut next);
-        state.health.store(Arc::new(next));
-        Self::publish_routing(state);
+        Self::store_health_and_publish(state, next);
         Ok(healthy_after)
     }
 }
@@ -161,8 +160,7 @@ impl NodeControl for NodeControlHandle {
         });
         ProxyServer::apply_node_overrides(&self.state.node_overrides, &mut next);
         self.state.live_config.store(Arc::new(cfg));
-        self.state.health.store(Arc::new(next));
-        ProxyServer::publish_routing(&self.state);
+        ProxyServer::store_health_and_publish(&self.state, next);
         Ok(())
     }
 }

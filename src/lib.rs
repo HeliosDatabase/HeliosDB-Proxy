@@ -30,8 +30,8 @@
 //!   is the default since `3.6.0` (set `pin_cores = true` on dedicated Linux
 //!   PostgreSQL hosts; `work_stealing` remains available as opt-out). With the
 //!   opt-in `observability` feature, emits one OTLP/HTTP span per request to the
-//!   HTTP `/sql`, GraphQL and MCP gateways (PostgreSQL-wire statements are not
-//!   traced).
+//!   HTTP `/sql`, GraphQL and MCP gateways; set `[observability] trace_pg_wire = true`
+//!   to also emit PostgreSQL-wire client and shard spans (`pg.query`, `pg.scatter`).
 //!
 //! # Library Modules
 //!

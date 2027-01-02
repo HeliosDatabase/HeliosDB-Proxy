@@ -12,7 +12,7 @@ use crate::protocol::{Message, MessageType};
 use crate::switchover_buffer::{HoldReason, HoldScope, ReleaseCause, SwitchoverGate};
 use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -760,18 +760,115 @@ impl std::io::Read for TestFailingReader {
     }
 }
 
+/// Tunables for [`CoordLogWriter`] group commit, piggybacked end-record flush,
+/// and runtime atomic compaction.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CoordLogConfig {
+    pub group_commit_enabled: bool,
+    pub group_commit_max_batch: usize,
+    pub group_commit_delay_us: u64,
+    pub group_commit_queue_capacity: usize,
+    pub end_record_flush_ms: u64,
+    pub journal_compact_threshold_bytes: u64,
+}
+
+impl Default for CoordLogConfig {
+    fn default() -> Self {
+        Self {
+            group_commit_enabled: true,
+            group_commit_max_batch: 64,
+            group_commit_delay_us: 250,
+            group_commit_queue_capacity: 1024,
+            end_record_flush_ms: 250,
+            journal_compact_threshold_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+impl CoordLogConfig {
+    pub(crate) fn from_sharding(cfg: &crate::config::ShardingConfig) -> Self {
+        Self {
+            group_commit_enabled: cfg.group_commit_enabled,
+            group_commit_max_batch: cfg.group_commit_max_batch.max(1),
+            group_commit_delay_us: cfg.group_commit_delay_us,
+            group_commit_queue_capacity: cfg.group_commit_queue_capacity.max(1),
+            end_record_flush_ms: cfg.end_record_flush_ms,
+            journal_compact_threshold_bytes: cfg.journal_compact_threshold_bytes,
+        }
+    }
+}
+
+enum DurableReply {
+    Async(tokio::sync::oneshot::Sender<std::io::Result<()>>),
+    Sync(std::sync::mpsc::SyncSender<std::io::Result<()>>),
+}
+
+impl DurableReply {
+    fn send(self, res: std::io::Result<()>) {
+        match self {
+            Self::Async(tx) => {
+                let _ = tx.send(res);
+            }
+            Self::Sync(tx) => {
+                let _ = tx.send(res);
+            }
+        }
+    }
+}
+
+enum JournalCmd {
+    SeedAdopted {
+        records: Vec<TwoPhaseJournalRecord>,
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
+    Durable {
+        rec: TwoPhaseJournalRecord,
+        reply: DurableReply,
+    },
+    EndRecord {
+        rec: TwoPhaseJournalRecord,
+    },
+    Compact {
+        reply: tokio::sync::oneshot::Sender<std::io::Result<()>>,
+    },
+    FlushNow {
+        reply: std::sync::mpsc::SyncSender<std::io::Result<()>>,
+    },
+    Shutdown,
+}
+
+fn clone_io_err(e: &std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), e.to_string())
+}
+
+fn encode_journal_line(rec: &TwoPhaseJournalRecord, out: &mut String) -> std::io::Result<()> {
+    let payload = serde_json::to_string(rec)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let crc = ieee_crc32(payload.as_bytes());
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "{crc:08x}|{payload}");
+    Ok(())
+}
+
 struct CoordLogWriter {
     path: PathBuf,
+    cfg: CoordLogConfig,
     /// `true` once the log is known to end with a line break: after a crash
     /// its last line may be torn.
     whole_lines: parking_lot::Mutex<bool>,
     /// `true` only once the parent directory entry for the current log file
     /// (after initial creation or compaction rename) has been `fsync`ed.
     dir_synced: parking_lot::Mutex<bool>,
+    fsync_count: AtomicU64,
+    written_bytes: AtomicU64,
+    compaction_count: AtomicU64,
+    compaction_in_flight: std::sync::atomic::AtomicBool,
+    tx: parking_lot::Mutex<Option<std::sync::mpsc::SyncSender<JournalCmd>>>,
+    worker: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
     #[cfg(test)]
     test_delay: parking_lot::Mutex<Option<std::time::Duration>>,
     /// Test-only: inject an `io::Error` after `write_all` (before `sync_all`)
-    /// for the next N appends to model bytes reaching page cache before a
+    /// for the next N flushes to model bytes reaching page cache before a
     /// failed `fsync`.
     #[cfg(test)]
     fail_fsync_after_write: parking_lot::Mutex<usize>,
@@ -797,11 +894,49 @@ pub(crate) enum DecideCommitError {
 }
 
 impl CoordLogWriter {
-    fn append_fsync(&self, rec: &TwoPhaseJournalRecord) -> std::io::Result<()> {
-        let payload = serde_json::to_string(rec)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let crc = ieee_crc32(payload.as_bytes());
-        let mut line = format!("{crc:08x}|{payload}\n");
+    fn spawn(path: PathBuf, cfg: CoordLogConfig) -> std::io::Result<Arc<Self>> {
+        let writer = Arc::new(Self {
+            path,
+            cfg,
+            whole_lines: parking_lot::Mutex::new(false),
+            dir_synced: parking_lot::Mutex::new(false),
+            fsync_count: AtomicU64::new(0),
+            written_bytes: AtomicU64::new(0),
+            compaction_count: AtomicU64::new(0),
+            compaction_in_flight: std::sync::atomic::AtomicBool::new(false),
+            tx: parking_lot::Mutex::new(None),
+            worker: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            test_delay: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            fail_fsync_after_write: parking_lot::Mutex::new(0),
+            #[cfg(test)]
+            fail_dir_sync: parking_lot::Mutex::new(false),
+            #[cfg(test)]
+            fail_read_after_bytes: parking_lot::Mutex::new(None),
+        });
+        let (tx, rx) = std::sync::mpsc::sync_channel(cfg.group_commit_queue_capacity.max(1));
+        let bg = Arc::clone(&writer);
+        let handle = std::thread::Builder::new()
+            .name("hdb-2pc-journal".to_string())
+            .spawn(move || bg.run_writer_loop(rx))?;
+        *writer.tx.lock() = Some(tx);
+        *writer.worker.lock() = Some(handle);
+        Ok(writer)
+    }
+
+    fn batching_active(&self) -> bool {
+        self.cfg.group_commit_enabled && self.cfg.group_commit_max_batch > 1
+    }
+
+    fn flush_batch(&self, records: &[TwoPhaseJournalRecord]) -> std::io::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut buf = String::with_capacity(records.len() * 192);
+        for rec in records {
+            encode_journal_line(rec, &mut buf)?;
+        }
         let mut whole_lines = self.whole_lines.lock();
         #[cfg(test)]
         if let Some(d) = *self.test_delay.lock() {
@@ -821,9 +956,9 @@ impl CoordLogWriter {
             );
         }
         if !std::mem::take(&mut *whole_lines) && !ends_with_line_break(&mut f)? {
-            line.insert(0, '\n');
+            buf.insert(0, '\n');
         }
-        f.write_all(line.as_bytes())?;
+        f.write_all(buf.as_bytes())?;
         #[cfg(test)]
         {
             let mut n = self.fail_fsync_after_write.lock();
@@ -833,6 +968,9 @@ impl CoordLogWriter {
             }
         }
         f.sync_all()?;
+        self.fsync_count.fetch_add(1, Ordering::Relaxed);
+        self.written_bytes
+            .fetch_add(buf.len() as u64, Ordering::Relaxed);
         let mut dir_synced = self.dir_synced.lock();
         if !*dir_synced {
             sync_parent_dir(
@@ -846,29 +984,22 @@ impl CoordLogWriter {
         Ok(())
     }
 
-    /// Atomically replace the completed log with an empty file while the
-    /// caller holds the exclusive directory owner lock and knows zero
-    /// transactions are open and the prior log read cleanly to EOF.
-    /// Propagates parent directory `open` / `sync_all` errors so the caller
-    /// refuses new cross-shard commits until directory durability succeeds.
-    fn compact_empty(&self) -> std::io::Result<()> {
-        let mut whole_lines = self.whole_lines.lock();
-        let meta = match std::fs::metadata(&self.path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        if meta.len() == 0 {
-            *whole_lines = true;
-            return Ok(());
+    fn compact_with_open(&self, open_records: &[TwoPhaseJournalRecord]) -> std::io::Result<()> {
+        let mut buf = String::with_capacity(open_records.len() * 192);
+        for rec in open_records {
+            encode_journal_line(rec, &mut buf)?;
         }
+        let mut whole_lines = self.whole_lines.lock();
         let tmp = self.path.with_extension("log.compact");
         {
-            let f = OpenOptions::new()
+            let mut f = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .open(&tmp)?;
+            if !buf.is_empty() {
+                f.write_all(buf.as_bytes())?;
+            }
             f.sync_all()?;
         }
         std::fs::rename(&tmp, &self.path)?;
@@ -881,7 +1012,504 @@ impl CoordLogWriter {
         )?;
         *dir_synced = true;
         *whole_lines = true;
+        self.written_bytes
+            .store(buf.len() as u64, Ordering::Relaxed);
+        self.compaction_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn run_writer_loop(&self, rx: std::sync::mpsc::Receiver<JournalCmd>) {
+        let batching = self.batching_active();
+        let max_batch = self.cfg.group_commit_max_batch.max(1);
+        let delay = std::time::Duration::from_micros(self.cfg.group_commit_delay_us);
+        let end_flush_timeout = std::time::Duration::from_millis(self.cfg.end_record_flush_ms);
+        let mut pending_ends: Vec<TwoPhaseJournalRecord> = Vec::new();
+        let mut end_deadline: Option<std::time::Instant> = None;
+        let mut active: BTreeMap<String, TwoPhaseJournalRecord> = BTreeMap::new();
+        let mut poisoned = false;
+
+        let apply_flushed = |recs: &[TwoPhaseJournalRecord],
+                             res: &std::io::Result<()>,
+                             active: &mut BTreeMap<String, TwoPhaseJournalRecord>,
+                             poisoned: &mut bool| {
+            match res {
+                Ok(()) => {
+                    for r in recs {
+                        match r.state {
+                            TwoPhaseRecordState::Preparing | TwoPhaseRecordState::Committing => {
+                                active.insert(r.tx_id.clone(), r.clone());
+                            }
+                            TwoPhaseRecordState::Completed | TwoPhaseRecordState::RolledBack => {
+                                active.remove(&r.tx_id);
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    *poisoned = true;
+                    for r in recs {
+                        if matches!(
+                            r.state,
+                            TwoPhaseRecordState::Preparing | TwoPhaseRecordState::Committing
+                        ) {
+                            active.insert(r.tx_id.clone(), r.clone());
+                        }
+                    }
+                }
+            }
+        };
+
+        let flush_ends = |ends: &mut Vec<TwoPhaseJournalRecord>,
+                          deadline: &mut Option<std::time::Instant>,
+                          active: &mut BTreeMap<String, TwoPhaseJournalRecord>,
+                          poisoned: &mut bool|
+         -> std::io::Result<()> {
+            *deadline = None;
+            if ends.is_empty() {
+                return Ok(());
+            }
+            let batch = std::mem::take(ends);
+            let res = self.flush_batch(&batch);
+            apply_flushed(&batch, &res, active, poisoned);
+            if let Err(ref e) = res {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    count = batch.len(),
+                    error = %e,
+                    "failed to flush buffered 2PC end records"
+                );
+            }
+            res
+        };
+
+        let run_compact = |pending_ends: &mut Vec<TwoPhaseJournalRecord>,
+                           end_deadline: &mut Option<std::time::Instant>,
+                           active: &mut BTreeMap<String, TwoPhaseJournalRecord>,
+                           poisoned: &mut bool|
+         -> std::io::Result<()> {
+            if *poisoned {
+                return Err(std::io::Error::other(
+                    "2PC journal writer saw prior I/O error; refusing compaction",
+                ));
+            }
+            let pending_end_ids: HashSet<&str> =
+                pending_ends.iter().map(|r| r.tx_id.as_str()).collect();
+            let open_records: Vec<TwoPhaseJournalRecord> = active
+                .values()
+                .filter(|r| !pending_end_ids.contains(r.tx_id.as_str()))
+                .cloned()
+                .collect();
+            let res = self.compact_with_open(&open_records);
+            match &res {
+                Ok(()) => {
+                    for id in pending_end_ids {
+                        active.remove(id);
+                    }
+                    pending_ends.clear();
+                    *end_deadline = None;
+                }
+                Err(_) => {
+                    *poisoned = true;
+                }
+            }
+            res
+        };
+
+        loop {
+            let cmd = if let Some(deadline) = end_deadline {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    let _ = flush_ends(
+                        &mut pending_ends,
+                        &mut end_deadline,
+                        &mut active,
+                        &mut poisoned,
+                    );
+                    continue;
+                }
+                match rx.recv_timeout(deadline - now) {
+                    Ok(c) => c,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = flush_ends(
+                            &mut pending_ends,
+                            &mut end_deadline,
+                            &mut active,
+                            &mut poisoned,
+                        );
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        let _ = flush_ends(
+                            &mut pending_ends,
+                            &mut end_deadline,
+                            &mut active,
+                            &mut poisoned,
+                        );
+                        break;
+                    }
+                }
+            } else {
+                match rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => {
+                        let _ = flush_ends(
+                            &mut pending_ends,
+                            &mut end_deadline,
+                            &mut active,
+                            &mut poisoned,
+                        );
+                        break;
+                    }
+                }
+            };
+
+            match cmd {
+                JournalCmd::Shutdown => {
+                    let _ = flush_ends(
+                        &mut pending_ends,
+                        &mut end_deadline,
+                        &mut active,
+                        &mut poisoned,
+                    );
+                    break;
+                }
+                JournalCmd::SeedAdopted { records, reply } => {
+                    for rec in records {
+                        active.insert(rec.tx_id.clone(), rec);
+                    }
+                    let _ = reply.send(());
+                }
+                JournalCmd::FlushNow { reply } => {
+                    let res = flush_ends(
+                        &mut pending_ends,
+                        &mut end_deadline,
+                        &mut active,
+                        &mut poisoned,
+                    );
+                    let _ = reply.send(res);
+                }
+                JournalCmd::EndRecord { rec } => {
+                    if !batching || self.cfg.end_record_flush_ms == 0 {
+                        let batch = [rec];
+                        let res = self.flush_batch(&batch);
+                        apply_flushed(&batch, &res, &mut active, &mut poisoned);
+                    } else {
+                        pending_ends.push(rec);
+                        if end_deadline.is_none() {
+                            end_deadline = Some(std::time::Instant::now() + end_flush_timeout);
+                        }
+                        if pending_ends.len() >= max_batch {
+                            let _ = flush_ends(
+                                &mut pending_ends,
+                                &mut end_deadline,
+                                &mut active,
+                                &mut poisoned,
+                            );
+                        }
+                    }
+                }
+                JournalCmd::Compact { reply } => {
+                    let res = run_compact(
+                        &mut pending_ends,
+                        &mut end_deadline,
+                        &mut active,
+                        &mut poisoned,
+                    );
+                    let _ = reply.send(res);
+                }
+                JournalCmd::Durable { rec, reply } => {
+                    let mut durable_recs = Vec::with_capacity(max_batch.min(16));
+                    let mut waiters = Vec::with_capacity(max_batch.min(16));
+                    let mut trailing_cmds: Vec<JournalCmd> = Vec::new();
+                    durable_recs.push(rec);
+                    waiters.push(reply);
+
+                    if batching && durable_recs.len() < max_batch {
+                        let deadline = std::time::Instant::now() + delay;
+                        while durable_recs.len() < max_batch {
+                            match rx.try_recv() {
+                                Ok(JournalCmd::Durable { rec, reply }) => {
+                                    durable_recs.push(rec);
+                                    waiters.push(reply);
+                                }
+                                Ok(JournalCmd::EndRecord { rec }) => {
+                                    pending_ends.push(rec);
+                                }
+                                Ok(other) => {
+                                    trailing_cmds.push(other);
+                                    break;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                    if delay.is_zero() {
+                                        break;
+                                    }
+                                    let now = std::time::Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    match rx.recv_timeout(deadline - now) {
+                                        Ok(JournalCmd::Durable { rec, reply }) => {
+                                            durable_recs.push(rec);
+                                            waiters.push(reply);
+                                        }
+                                        Ok(JournalCmd::EndRecord { rec }) => {
+                                            pending_ends.push(rec);
+                                        }
+                                        Ok(other) => {
+                                            trailing_cmds.push(other);
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                            }
+                        }
+                    }
+
+                    // Piggyback any pending Completed / RolledBack records into this fsync.
+                    let mut all_recs = std::mem::take(&mut pending_ends);
+                    end_deadline = None;
+                    let ends_len = all_recs.len();
+                    all_recs.append(&mut durable_recs);
+
+                    let res = self.flush_batch(&all_recs);
+                    apply_flushed(&all_recs, &res, &mut active, &mut poisoned);
+                    match &res {
+                        Ok(()) => {
+                            for w in waiters {
+                                w.send(Ok(()));
+                            }
+                        }
+                        Err(e) => {
+                            // Propagate failure to every waiter in this batch (Row 9).
+                            let _ = ends_len;
+                            for w in waiters {
+                                w.send(Err(clone_io_err(e)));
+                            }
+                        }
+                    }
+
+                    for extra in trailing_cmds {
+                        match extra {
+                            JournalCmd::Shutdown => {
+                                let _ = flush_ends(
+                                    &mut pending_ends,
+                                    &mut end_deadline,
+                                    &mut active,
+                                    &mut poisoned,
+                                );
+                                return;
+                            }
+                            JournalCmd::SeedAdopted { records, reply } => {
+                                for rec in records {
+                                    active.insert(rec.tx_id.clone(), rec);
+                                }
+                                let _ = reply.send(());
+                            }
+                            JournalCmd::FlushNow { reply } => {
+                                let r = flush_ends(
+                                    &mut pending_ends,
+                                    &mut end_deadline,
+                                    &mut active,
+                                    &mut poisoned,
+                                );
+                                let _ = reply.send(r);
+                            }
+                            JournalCmd::Compact { reply } => {
+                                let r = run_compact(
+                                    &mut pending_ends,
+                                    &mut end_deadline,
+                                    &mut active,
+                                    &mut poisoned,
+                                );
+                                let _ = reply.send(r);
+                            }
+                            JournalCmd::EndRecord { rec } => pending_ends.push(rec),
+                            JournalCmd::Durable { rec, reply } => {
+                                let batch = [rec];
+                                let r = self.flush_batch(&batch);
+                                apply_flushed(&batch, &r, &mut active, &mut poisoned);
+                                reply.send(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn seed_adopted(&self, records: Vec<TwoPhaseJournalRecord>) -> std::io::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let tx = self.tx.lock().clone();
+        let Some(tx) = tx else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "2PC journal writer stopped",
+            ));
+        };
+        let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+        tx.send(JournalCmd::SeedAdopted {
+            records,
+            reply: rtx,
+        })
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "2PC journal writer stopped")
+        })?;
+        rrx.recv().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "2PC journal writer dropped reply",
+            )
+        })
+    }
+
+    fn append_fsync(&self, rec: &TwoPhaseJournalRecord) -> std::io::Result<()> {
+        let tx = self.tx.lock().clone();
+        let Some(tx) = tx else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "2PC journal writer stopped",
+            ));
+        };
+        let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+        tx.try_send(JournalCmd::Durable {
+            rec: rec.clone(),
+            reply: DurableReply::Sync(rtx),
+        })
+        .map_err(|e| match e {
+            std::sync::mpsc::TrySendError::Full(_) => std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "2PC journal group-commit queue full",
+            ),
+            std::sync::mpsc::TrySendError::Disconnected(_) => {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "2PC journal writer stopped")
+            }
+        })?;
+        rrx.recv().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "2PC journal writer dropped reply",
+            )
+        })?
+    }
+
+    async fn append_fsync_async(&self, rec: TwoPhaseJournalRecord) -> std::io::Result<()> {
+        let tx = self.tx.lock().clone();
+        let Some(tx) = tx else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "2PC journal writer stopped",
+            ));
+        };
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        tx.try_send(JournalCmd::Durable {
+            rec,
+            reply: DurableReply::Async(rtx),
+        })
+        .map_err(|e| match e {
+            std::sync::mpsc::TrySendError::Full(_) => std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "2PC journal group-commit queue full",
+            ),
+            std::sync::mpsc::TrySendError::Disconnected(_) => {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "2PC journal writer stopped")
+            }
+        })?;
+        rrx.await.map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "2PC journal writer dropped reply",
+            )
+        })?
+    }
+
+    fn enqueue_end_record(&self, rec: TwoPhaseJournalRecord) {
+        let tx = self.tx.lock().clone();
+        if let Some(tx) = tx {
+            if let Err(e) = tx.try_send(JournalCmd::EndRecord { rec }) {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %e,
+                    "cannot enqueue 2PC end record; recovery will resolve on next restart"
+                );
+            }
+        }
+    }
+
+    fn flush_now(&self) -> std::io::Result<()> {
+        let tx = self.tx.lock().clone();
+        let Some(tx) = tx else {
+            return Ok(());
+        };
+        let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+        tx.send(JournalCmd::FlushNow { reply: rtx }).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "2PC journal writer stopped")
+        })?;
+        rrx.recv().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "2PC journal writer dropped reply",
+            )
+        })?
+    }
+
+    async fn compact_async(&self) -> std::io::Result<()> {
+        let tx = self.tx.lock().clone();
+        let Some(tx) = tx else {
+            return Ok(());
+        };
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        match tx.try_send(JournalCmd::Compact { reply: rtx }) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                // Skip without blocking a Tokio worker; the next completion retries.
+                return Ok(());
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "2PC journal writer stopped",
+                ));
+            }
+        }
+        rrx.await.map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "2PC journal writer dropped reply",
+            )
+        })?
+    }
+
+    /// Atomically replace the completed log with an empty file while the
+    /// caller holds the exclusive directory owner lock and knows zero
+    /// transactions are open and the prior log read cleanly to EOF.
+    /// Propagates parent directory `open` / `sync_all` errors so the caller
+    /// refuses new cross-shard commits until directory durability succeeds.
+    fn compact_empty(&self) -> std::io::Result<()> {
+        let meta = match std::fs::metadata(&self.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if meta.len() == 0 {
+            *self.whole_lines.lock() = true;
+            return Ok(());
+        }
+        self.compact_with_open(&[])
+    }
+}
+
+impl Drop for CoordLogWriter {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.lock().take() {
+            let _ = tx.send(JournalCmd::Shutdown);
+        }
+        if let Some(handle) = self.worker.lock().take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -898,6 +1526,9 @@ pub struct TwoPhaseCoordinator {
     /// Set when reading the journal or syncing its parent directory fails;
     /// `begin_async` refuses all new cross-shard commits while `Some`.
     journal_unhealthy: parking_lot::Mutex<Option<String>>,
+    /// Set when `adopt_log` encountered damaged or torn lines so runtime
+    /// compaction never discards forensic history.
+    had_damaged_lines_on_adopt: std::sync::atomic::AtomicBool,
     /// TLS server names that differ from the host, by `host:port`
     /// (`[[nodes]] tls_sni`).
     tls_names: parking_lot::RwLock<HashMap<String, String>>,
@@ -905,27 +1536,23 @@ pub struct TwoPhaseCoordinator {
 
 impl TwoPhaseCoordinator {
     pub fn new(journal_dir: Option<&Path>) -> std::io::Result<Self> {
+        Self::with_config(journal_dir, CoordLogConfig::default())
+    }
+
+    pub(crate) fn with_config(
+        journal_dir: Option<&Path>,
+        cfg: CoordLogConfig,
+    ) -> std::io::Result<Self> {
         let log_path = if let Some(dir) = journal_dir {
             std::fs::create_dir_all(dir)?;
             Some(dir.join("hdb_2pc_coordinator.log"))
         } else {
             None
         };
-        let log_writer = log_path.as_ref().map(|p| {
-            Arc::new(CoordLogWriter {
-                path: p.clone(),
-                whole_lines: parking_lot::Mutex::new(false),
-                dir_synced: parking_lot::Mutex::new(false),
-                #[cfg(test)]
-                test_delay: parking_lot::Mutex::new(None),
-                #[cfg(test)]
-                fail_fsync_after_write: parking_lot::Mutex::new(0),
-                #[cfg(test)]
-                fail_dir_sync: parking_lot::Mutex::new(false),
-                #[cfg(test)]
-                fail_read_after_bytes: parking_lot::Mutex::new(None),
-            })
-        });
+        let log_writer = match log_path.as_ref() {
+            Some(p) => Some(CoordLogWriter::spawn(p.clone(), cfg)?),
+            None => None,
+        };
         Ok(Self {
             log_path,
             log_writer,
@@ -933,6 +1560,7 @@ impl TwoPhaseCoordinator {
             open: parking_lot::Mutex::new(BTreeMap::new()),
             log_owner: parking_lot::Mutex::new(None),
             journal_unhealthy: parking_lot::Mutex::new(None),
+            had_damaged_lines_on_adopt: std::sync::atomic::AtomicBool::new(false),
             tls_names: parking_lot::RwLock::new(HashMap::new()),
         })
     }
@@ -1019,8 +1647,8 @@ impl TwoPhaseCoordinator {
         writer.append_fsync(rec)
     }
 
-    /// Offload [`Self::append_fsync`] to `tokio::task::spawn_blocking` so
-    /// synchronous disk flushes never stall the calling async worker thread.
+    /// Flush via the dedicated group-commit journal writer thread so sibling
+    /// async workers never stall during 2PC durability flushes.
     pub(crate) async fn append_fsync_async(
         &self,
         rec: TwoPhaseJournalRecord,
@@ -1028,14 +1656,15 @@ impl TwoPhaseCoordinator {
         let Some(writer) = self.log_writer.clone() else {
             return Ok(());
         };
-        tokio::task::spawn_blocking(move || writer.append_fsync(&rec))
-            .await
-            .map_err(std::io::Error::other)?
+        writer.append_fsync_async(rec).await
     }
 
     /// Replay the durable coordinator log on startup to compute the latest state per `tx_id`.
-    /// Acquires the coordinator file lock before reading.
+    /// Flushes any buffered end records first and acquires the coordinator file lock before reading.
     pub fn load_latest_states(&self) -> std::io::Result<BTreeMap<String, TwoPhaseJournalRecord>> {
+        if let Some(writer) = &self.log_writer {
+            writer.flush_now()?;
+        }
         let mut latest = BTreeMap::new();
         self.read_log(|rec| {
             latest.insert(rec.tx_id.clone(), rec);
@@ -1671,17 +2300,52 @@ impl TwoPhaseCoordinator {
         problem.map_or(Ok(()), Err)
     }
 
-    /// Log that `record`'s transaction is over and forget it (blocking pool).
+    /// Enqueue the end record (`Completed` / `RolledBack`) to piggyback on the
+    /// next durable group-commit flush (or `end_record_flush_ms` idle timer),
+    /// remove the transaction from `self.open`, and trigger runtime atomic
+    /// compaction once `journal_compact_threshold_bytes` is reached.
     async fn record_end_async(&self, mut record: TwoPhaseJournalRecord) {
         record.state = if record.state == TwoPhaseRecordState::Committing {
             TwoPhaseRecordState::Completed
         } else {
             TwoPhaseRecordState::RolledBack
         };
-        if let Err(e) = self.append_fsync_async(record.clone()).await {
-            tracing::warn!(tx = %record.tx_id, error = %e, "cannot log the end of a cross-shard transaction");
+        if let Some(writer) = &self.log_writer {
+            writer.enqueue_end_record(record.clone());
         }
         self.open.lock().remove(&record.tx_id);
+        self.maybe_compact_runtime().await;
+    }
+
+    async fn maybe_compact_runtime(&self) {
+        let Some(writer) = self.log_writer.clone() else {
+            return;
+        };
+        let threshold = writer.cfg.journal_compact_threshold_bytes;
+        if threshold == 0
+            || writer.written_bytes.load(Ordering::Relaxed) < threshold
+            || self.had_damaged_lines_on_adopt.load(Ordering::Acquire)
+            || self.journal_unhealthy.lock().is_some()
+        {
+            return;
+        }
+        if writer
+            .compaction_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let res = writer.compact_async().await;
+        writer.compaction_in_flight.store(false, Ordering::Release);
+        if let Err(e) = res {
+            let msg = format!(
+                "cannot durably compact {} at runtime ({e}); refusing new cross-shard commits",
+                writer.path.display()
+            );
+            tracing::error!(path = %writer.path.display(), error = %e, "{msg}");
+            *self.journal_unhealthy.lock() = Some(msg);
+        }
     }
 
     /// Take over the log directory and read the transactions that its log
@@ -1732,6 +2396,8 @@ impl TwoPhaseCoordinator {
             }
         };
         if report.damaged_lines > 0 || report.torn_tail {
+            self.had_damaged_lines_on_adopt
+                .store(true, Ordering::Release);
             tracing::warn!(
                 path = %path.display(),
                 damaged_lines = report.damaged_lines,
@@ -1741,6 +2407,19 @@ impl TwoPhaseCoordinator {
         }
         let mut open = self.open.lock();
         let had_no_open = left.is_empty() && open.is_empty();
+        if !left.is_empty() {
+            if let Some(writer) = &self.log_writer {
+                if let Err(e) = writer.seed_adopted(left.clone()) {
+                    let msg = format!(
+                        "cannot seed adopted open transactions for {}: {e}",
+                        path.display()
+                    );
+                    tracing::error!(path = %path.display(), error = %e, "{msg}");
+                    *self.journal_unhealthy.lock() = Some(msg.clone());
+                    return Err(msg);
+                }
+            }
+        }
         for record in left {
             open.entry(record.tx_id.clone()).or_insert(OpenTransaction {
                 record,
@@ -1902,6 +2581,12 @@ impl CommittingTransaction<'_> {
     pub(crate) async fn decide_commit_async(&mut self) -> Result<(), DecideCommitError> {
         let mut decided = self.record.clone();
         decided.state = TwoPhaseRecordState::Committing;
+        // Record Committing in `self.open` BEFORE enqueuing so concurrent
+        // runtime compaction can never overwrite an in-flight Committing entry
+        // with a stale Preparing snapshot.
+        if let Some(open) = self.coord.open.lock().get_mut(&decided.tx_id) {
+            open.record.state = TwoPhaseRecordState::Committing;
+        }
         if let Err(e) = self.coord.append_fsync_async(decided.clone()).await {
             if self
                 .coord
@@ -1909,13 +2594,13 @@ impl CommittingTransaction<'_> {
                 .await
                 .is_ok()
             {
+                if let Some(open) = self.coord.open.lock().get_mut(&decided.tx_id) {
+                    open.record.state = TwoPhaseRecordState::Preparing;
+                }
                 return Err(DecideCommitError::Aborted(e));
             }
             self.ended = true;
             return Err(DecideCommitError::Uncertain(e));
-        }
-        if let Some(open) = self.coord.open.lock().get_mut(&decided.tx_id) {
-            open.record.state = decided.state;
         }
         self.record = decided;
         Ok(())
@@ -4442,5 +5127,576 @@ mod tests {
         pre_rename.adopt_log().unwrap();
         assert!(!pre_rename.recovery_pending());
         assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
+    }
+
+    fn dummy_shard_cfg() -> BackendConfig {
+        BackendConfig {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            user: "postgres".into(),
+            password: None,
+            database: Some("postgres".into()),
+            application_name: None,
+            tls_mode: crate::backend::TlsMode::Disable,
+            connect_timeout: std::time::Duration::from_secs(1),
+            query_timeout: std::time::Duration::from_secs(1),
+            tls_config: crate::backend::tls::default_client_config(),
+        }
+    }
+
+    #[tokio::test]
+    async fn group_commit_coalesces_concurrent_durable_flushes_and_parity_mode_is_1_to_1() {
+        let dir_batch = crate::test_tmp::tempdir();
+        let coord = Arc::new(
+            TwoPhaseCoordinator::with_config(
+                Some(dir_batch.path()),
+                CoordLogConfig {
+                    group_commit_enabled: true,
+                    group_commit_max_batch: 64,
+                    group_commit_delay_us: 25_000,
+                    group_commit_queue_capacity: 128,
+                    end_record_flush_ms: 250,
+                    journal_compact_threshold_bytes: 0,
+                },
+            )
+            .unwrap(),
+        );
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+        let mut tasks = Vec::new();
+        for i in 0..16 {
+            let c = Arc::clone(&coord);
+            let b = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                c.append_fsync_async(TwoPhaseJournalRecord {
+                    tx_id: format!("gc_tx_{i}"),
+                    state: TwoPhaseRecordState::Preparing,
+                    participants: vec![("s0".into(), format!("gid_{i}"))],
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let batched_fsyncs = coord
+            .log_writer
+            .as_ref()
+            .unwrap()
+            .fsync_count
+            .load(Ordering::Relaxed);
+        assert!(
+            batched_fsyncs < 8,
+            "expected group commit to coalesce 16 concurrent durable records into <8 fsyncs, got {batched_fsyncs}"
+        );
+        assert_eq!(coord.load_latest_states().unwrap().len(), 16);
+
+        // group_commit_max_batch = 1 guarantees strict 1:1 per-record fsync parity.
+        let dir_parity = crate::test_tmp::tempdir();
+        let parity = TwoPhaseCoordinator::with_config(
+            Some(dir_parity.path()),
+            CoordLogConfig {
+                group_commit_enabled: true,
+                group_commit_max_batch: 1,
+                group_commit_delay_us: 0,
+                group_commit_queue_capacity: 64,
+                end_record_flush_ms: 0,
+                journal_compact_threshold_bytes: 0,
+            },
+        )
+        .unwrap();
+        for i in 0..4 {
+            parity
+                .append_fsync_async(TwoPhaseJournalRecord {
+                    tx_id: format!("p_tx_{i}"),
+                    state: TwoPhaseRecordState::Preparing,
+                    participants: vec![("s0".into(), format!("pgid_{i}"))],
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            parity
+                .log_writer
+                .as_ref()
+                .unwrap()
+                .fsync_count
+                .load(Ordering::Relaxed),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn end_records_piggyback_and_flush_on_idle_timer() {
+        let dir = crate::test_tmp::tempdir();
+        let coord = TwoPhaseCoordinator::with_config(
+            Some(dir.path()),
+            CoordLogConfig {
+                group_commit_enabled: true,
+                group_commit_max_batch: 64,
+                group_commit_delay_us: 0,
+                group_commit_queue_capacity: 64,
+                end_record_flush_ms: 60,
+                journal_compact_threshold_bytes: 0,
+            },
+        )
+        .unwrap();
+        let fsync_before = coord
+            .log_writer
+            .as_ref()
+            .unwrap()
+            .fsync_count
+            .load(Ordering::Relaxed);
+        let mut tx = coord
+            .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+            .await
+            .unwrap();
+        let tx_id = tx.tx_id().to_string();
+        tx.decide_commit_async().await.unwrap();
+        let fsync_after_decide = coord
+            .log_writer
+            .as_ref()
+            .unwrap()
+            .fsync_count
+            .load(Ordering::Relaxed);
+        assert_eq!(fsync_after_decide - fsync_before, 2);
+
+        // Ending should enqueue without immediately triggering a 3rd fsync.
+        tx.end_async().await;
+        let fsync_immediately_after = coord
+            .log_writer
+            .as_ref()
+            .unwrap()
+            .fsync_count
+            .load(Ordering::Relaxed);
+        assert_eq!(fsync_immediately_after, fsync_after_decide);
+
+        // Next durable write piggybacks the Completed record with only 1 fsync.
+        coord
+            .append_fsync_async(TwoPhaseJournalRecord {
+                tx_id: "piggy_trigger".into(),
+                state: TwoPhaseRecordState::Preparing,
+                participants: vec![("s0".into(), "piggy_g".into())],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            coord
+                .log_writer
+                .as_ref()
+                .unwrap()
+                .fsync_count
+                .load(Ordering::Relaxed),
+            fsync_after_decide + 1
+        );
+        // Verify Completed is already durable on disk without calling flush_now.
+        let mut seen = BTreeMap::new();
+        coord
+            .read_log(|r| {
+                seen.insert(r.tx_id.clone(), r.state);
+            })
+            .unwrap();
+        assert_eq!(seen.get(&tx_id), Some(&TwoPhaseRecordState::Completed));
+
+        // Idle timer flushes trailing EndRecord automatically within end_record_flush_ms.
+        coord
+            .record_end_async(TwoPhaseJournalRecord {
+                tx_id: "piggy_trigger".into(),
+                state: TwoPhaseRecordState::Preparing,
+                participants: vec![("s0".into(), "piggy_g".into())],
+            })
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+        let mut seen2 = BTreeMap::new();
+        coord
+            .read_log(|r| {
+                seen2.insert(r.tx_id.clone(), r.state);
+            })
+            .unwrap();
+        assert_eq!(
+            seen2.get("piggy_trigger"),
+            Some(&TwoPhaseRecordState::RolledBack)
+        );
+    }
+
+    #[tokio::test]
+    async fn row9_batch_fsync_failure_returns_uncertain_to_every_committing_waiter() {
+        let dir = crate::test_tmp::tempdir();
+        let coord = Arc::new(
+            TwoPhaseCoordinator::with_config(
+                Some(dir.path()),
+                CoordLogConfig {
+                    group_commit_enabled: true,
+                    group_commit_max_batch: 64,
+                    group_commit_delay_us: 30_000,
+                    group_commit_queue_capacity: 64,
+                    end_record_flush_ms: 250,
+                    journal_compact_threshold_bytes: 0,
+                },
+            )
+            .unwrap(),
+        );
+        let mut txs = Vec::new();
+        for _ in 0..4 {
+            txs.push(
+                coord
+                    .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Fail both the coalesced Committing batch AND any fallback Preparing flushes.
+        *coord
+            .log_writer
+            .as_ref()
+            .unwrap()
+            .fail_fsync_after_write
+            .lock() = 16;
+        async fn run_one(
+            mut tx: CommittingTransaction<'_>,
+            b: &tokio::sync::Barrier,
+        ) -> (String, Result<(), DecideCommitError>) {
+            let id = tx.tx_id().to_string();
+            b.wait().await;
+            let res = tx.decide_commit_async().await;
+            (id, res)
+        }
+        let barrier = tokio::sync::Barrier::new(4);
+        let mut it = txs.into_iter();
+        let (tx0, tx1, tx2, tx3) = (
+            it.next().unwrap(),
+            it.next().unwrap(),
+            it.next().unwrap(),
+            it.next().unwrap(),
+        );
+        let (r0, r1, r2, r3) = tokio::join!(
+            run_one(tx0, &barrier),
+            run_one(tx1, &barrier),
+            run_one(tx2, &barrier),
+            run_one(tx3, &barrier),
+        );
+        let mut ids = Vec::new();
+        for (id, res) in [r0, r1, r2, r3] {
+            assert!(
+                matches!(res, Err(DecideCommitError::Uncertain(_))),
+                "every waiter in failed Committing batch must get Uncertain, got {res:?}"
+            );
+            ids.push(id);
+        }
+        let open = coord.open.lock();
+        for id in ids {
+            assert!(
+                open.get(&id).is_some_and(|t| t.running && t.record.state == TwoPhaseRecordState::Committing),
+                "open transaction {id} must stay running/Committing so recovery never rolls back"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_compaction_shrinks_log_preserves_open_tx_and_respects_damage_and_dir_sync() {
+        let dir = crate::test_tmp::tempdir();
+        let log_path = dir.path().join("hdb_2pc_coordinator.log");
+        let coord = TwoPhaseCoordinator::with_config(
+            Some(dir.path()),
+            CoordLogConfig {
+                group_commit_enabled: true,
+                group_commit_max_batch: 1,
+                group_commit_delay_us: 0,
+                group_commit_queue_capacity: 64,
+                end_record_flush_ms: 0,
+                journal_compact_threshold_bytes: 512,
+            },
+        )
+        .unwrap();
+        // Keep one open transaction across compaction.
+        let open_tx = coord
+            .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+            .await
+            .unwrap();
+        let open_id = open_tx.tx_id().to_string();
+        for _ in 0..8 {
+            let mut tx = coord
+                .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+                .await
+                .unwrap();
+            tx.decide_commit_async().await.unwrap();
+            tx.end_async().await;
+        }
+        assert!(
+            coord
+                .log_writer
+                .as_ref()
+                .unwrap()
+                .compaction_count
+                .load(Ordering::Relaxed)
+                >= 1,
+            "expected runtime compaction to trigger once threshold exceeded"
+        );
+        let latest = coord.load_latest_states().unwrap();
+        assert_eq!(latest.len(), 1, "only the still-open tx should remain");
+        assert!(latest.contains_key(&open_id));
+        drop(open_tx);
+
+        // If dir sync fails during compaction, coordinator fails closed.
+        *coord.log_writer.as_ref().unwrap().fail_dir_sync.lock() = true;
+        coord
+            .log_writer
+            .as_ref()
+            .unwrap()
+            .written_bytes
+            .store(1024, Ordering::Relaxed);
+        coord
+            .record_end_async(TwoPhaseJournalRecord {
+                tx_id: open_id,
+                state: TwoPhaseRecordState::Preparing,
+                participants: vec![("s0".into(), "g".into())],
+            })
+            .await;
+        assert!(
+            coord
+                .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+                .await
+                .is_err(),
+            "failed runtime compaction dir sync must refuse new commits"
+        );
+        drop(coord);
+
+        // Damaged log on adopt skips runtime compaction forever.
+        let dir2 = crate::test_tmp::tempdir();
+        let p2 = dir2.path().join("hdb_2pc_coordinator.log");
+        std::fs::write(&p2, "00000000|{\"corrupt\":true}\n").unwrap();
+        let c2 = TwoPhaseCoordinator::with_config(
+            Some(dir2.path()),
+            CoordLogConfig {
+                group_commit_enabled: true,
+                group_commit_max_batch: 1,
+                group_commit_delay_us: 0,
+                group_commit_queue_capacity: 64,
+                end_record_flush_ms: 0,
+                journal_compact_threshold_bytes: 64,
+            },
+        )
+        .unwrap();
+        assert!(c2.adopt_log().is_ok());
+        assert!(c2.had_damaged_lines_on_adopt.load(Ordering::Acquire));
+        for _ in 0..4 {
+            let mut tx = c2
+                .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+                .await
+                .unwrap();
+            tx.decide_commit_async().await.unwrap();
+            tx.end_async().await;
+        }
+        assert_eq!(
+            c2.log_writer
+                .as_ref()
+                .unwrap()
+                .compaction_count
+                .load(Ordering::Relaxed),
+            0,
+            "runtime compaction must never overwrite a damaged journal"
+        );
+        let _ = log_path;
+    }
+
+    #[tokio::test]
+    async fn torn_trailing_crc_in_group_write_preserves_prior_records_and_queue_full_fails_closed()
+    {
+        let dir = crate::test_tmp::tempdir();
+        let log_path = dir.path().join("hdb_2pc_coordinator.log");
+        let coord = TwoPhaseCoordinator::with_config(
+            Some(dir.path()),
+            CoordLogConfig {
+                group_commit_enabled: true,
+                group_commit_max_batch: 16,
+                group_commit_delay_us: 0,
+                group_commit_queue_capacity: 64,
+                end_record_flush_ms: 0,
+                journal_compact_threshold_bytes: 0,
+            },
+        )
+        .unwrap();
+        coord
+            .append_fsync_async(TwoPhaseJournalRecord {
+                tx_id: "good_tx".into(),
+                state: TwoPhaseRecordState::Committing,
+                participants: vec![("s0".into(), "g0".into())],
+            })
+            .await
+            .unwrap();
+        drop(coord);
+
+        // Append torn mid-JSONL trailing bytes simulating a crash mid-group-write.
+        use std::io::Write as _;
+        let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+        f.write_all(b"deadbeef|{\"tx_id\":\"torn").unwrap();
+        drop(f);
+
+        let reopened = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        reopened.adopt_log().unwrap();
+        let latest = reopened.load_latest_states().unwrap();
+        assert_eq!(
+            latest.get("good_tx").map(|r| r.state),
+            Some(TwoPhaseRecordState::Committing)
+        );
+        assert!(!latest.contains_key("torn"));
+
+        // Disconnected/stopped writer queue fails closed cleanly before PREPARE.
+        if let Some(w) = reopened.log_writer.as_ref() {
+            w.tx.lock().take();
+        }
+        assert!(reopened
+            .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn runtime_compaction_preserves_concurrent_committing_and_preparing_records() {
+        let dir = crate::test_tmp::tempdir();
+        let coord = Arc::new(
+            TwoPhaseCoordinator::with_config(
+                Some(dir.path()),
+                CoordLogConfig {
+                    group_commit_enabled: true,
+                    group_commit_max_batch: 64,
+                    group_commit_delay_us: 250,
+                    group_commit_queue_capacity: 256,
+                    end_record_flush_ms: 0,
+                    journal_compact_threshold_bytes: 1,
+                },
+            )
+            .unwrap(),
+        );
+
+        let mut expected_committing = Vec::new();
+        let mut expected_preparing = Vec::new();
+        for _ in 0..8 {
+            let mut tx = coord
+                .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+                .await
+                .unwrap();
+            expected_committing.push(tx.tx_id().to_string());
+            tx.decide_commit_async().await.unwrap();
+            std::mem::forget(tx);
+        }
+        for _ in 0..8 {
+            let tx = coord
+                .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+                .await
+                .unwrap();
+            expected_preparing.push(tx.tx_id().to_string());
+            std::mem::forget(tx);
+        }
+
+        // Drive completed txns alongside concurrent compaction triggers (threshold = 1).
+        let barrier = tokio::sync::Barrier::new(5);
+        let c1 = Arc::clone(&coord);
+        let c2 = Arc::clone(&coord);
+        let c3 = Arc::clone(&coord);
+        let c4 = Arc::clone(&coord);
+        let c5 = Arc::clone(&coord);
+        async fn churn(c: Arc<TwoPhaseCoordinator>, b: &tokio::sync::Barrier) {
+            b.wait().await;
+            for _ in 0..6 {
+                let mut tx = c
+                    .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+                    .await
+                    .unwrap();
+                tx.decide_commit_async().await.unwrap();
+                tx.end_async().await;
+            }
+        }
+        async fn compact_loop(c: Arc<TwoPhaseCoordinator>, b: &tokio::sync::Barrier) {
+            b.wait().await;
+            for _ in 0..12 {
+                c.maybe_compact_runtime().await;
+                tokio::task::yield_now().await;
+            }
+        }
+        tokio::join!(
+            churn(c1, &barrier),
+            churn(c2, &barrier),
+            churn(c3, &barrier),
+            churn(c4, &barrier),
+            compact_loop(c5, &barrier),
+        );
+
+        assert!(
+            coord
+                .log_writer
+                .as_ref()
+                .unwrap()
+                .compaction_count
+                .load(Ordering::Relaxed)
+                >= 1,
+            "expected runtime compaction to run concurrently"
+        );
+        drop(coord);
+
+        let reopened = TwoPhaseCoordinator::new(Some(dir.path())).unwrap();
+        let (left, report) = reopened.load_unfinished_locked(true).unwrap();
+        assert!(report.clean_eof);
+        let by_id: HashMap<String, TwoPhaseRecordState> =
+            left.into_iter().map(|r| (r.tx_id, r.state)).collect();
+        for id in &expected_committing {
+            assert_eq!(
+                by_id.get(id).copied(),
+                Some(TwoPhaseRecordState::Committing),
+                "in-flight Committing tx {id} must survive concurrent compaction"
+            );
+        }
+        for id in &expected_preparing {
+            assert_eq!(
+                by_id.get(id).copied(),
+                Some(TwoPhaseRecordState::Preparing),
+                "in-flight Preparing tx {id} must survive concurrent compaction"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_compaction_fails_closed_after_writer_io_error() {
+        let dir = crate::test_tmp::tempdir();
+        let coord = TwoPhaseCoordinator::with_config(
+            Some(dir.path()),
+            CoordLogConfig {
+                group_commit_enabled: true,
+                group_commit_max_batch: 1,
+                group_commit_delay_us: 0,
+                group_commit_queue_capacity: 64,
+                end_record_flush_ms: 0,
+                journal_compact_threshold_bytes: 1,
+            },
+        )
+        .unwrap();
+        let w = coord.log_writer.as_ref().unwrap();
+        let mut tx = coord
+            .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+            .await
+            .unwrap();
+        tx.decide_commit_async().await.unwrap();
+        // Inject an I/O error on the next durable flush (poisons writer).
+        *w.fail_fsync_after_write.lock() = 1;
+        assert!(coord
+            .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+            .await
+            .is_err());
+        let before = w.compaction_count.load(Ordering::Relaxed);
+        tx.end_async().await;
+        assert_eq!(
+            w.compaction_count.load(Ordering::Relaxed),
+            before,
+            "poisoned writer must refuse compaction"
+        );
+        assert!(
+            coord.journal_unhealthy.lock().is_some(),
+            "refused compaction must mark journal unhealthy"
+        );
+        assert!(coord
+            .begin_async(vec![("s0".into(), dummy_shard_cfg())])
+            .await
+            .is_err());
     }
 }

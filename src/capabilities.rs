@@ -227,7 +227,7 @@ pub fn manifest(config: &ProxyConfig) -> Vec<Capability> {
             cfg!(feature = "observability"),
             config.observability.enabled,
             cfg!(feature = "observability"),
-            Some("[observability] enabled = true; OTLP/HTTP JSON spans per HTTP /sql, GraphQL and MCP gateway request with W3C traceparent propagation; PG-wire client/shard span and per-node/shard timing helpers are available (daemon relay hookup pending)"),
+            Some("[observability] enabled = true; OTLP/HTTP JSON spans per HTTP /sql, GraphQL and MCP gateway request with W3C traceparent propagation; set trace_pg_wire = true to also emit PG-wire client/shard spans (pg.query, pg.scatter)"),
         ),
         c(
             "transaction-replay",

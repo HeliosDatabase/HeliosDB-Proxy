@@ -557,10 +557,12 @@ With `mode = "thread_per_core"`:
 - Only client connections run on the workers. The accept loop, the admin API, the gateways,
   the health checks and other background work stay on the coordinator runtime threads.
 - With `[sharding] two_phase_journal_dir`, a commit over several PostgreSQL shards offloads its
-  `fsync` calls onto `tokio::task::spawn_blocking` (as of `4.0.0`), so sibling non-2PC sessions
-  on the same worker do not stall. Concurrent 2PC commits still serialize on the journal lock
-  (`3` `fsync`s per 2PC transaction), so peak 2PC commits/s is bounded by the journal disk's
-  `fsync` latency; place the journal on a fast NVMe/SSD volume.
+  `fsync` calls onto a dedicated `"hdb-2pc-journal"` writer thread (since `4.1.0`, replacing
+  `4.0.0`'s per-call `spawn_blocking`), so sibling non-2PC sessions on the same worker do not
+  stall. Concurrent `Preparing` / `Committing` flushes coalesce via group commit
+  (`group_commit_enabled = true`, `group_commit_max_batch = 64`), and `Completed` /
+  `RolledBack` end records piggyback on the next durable flush (or `end_record_flush_ms = 250`).
+  Place the journal on a fast NVMe/SSD volume for peak durable cross-shard throughput.
 - Startup fails if a worker cannot start its event loop or if `driver = "epoll"` is requested on a non-Linux OS.
 
 `GET /runtime` (also `GET /api/runtime`) on the admin API shows the mode, the number of
@@ -2527,7 +2529,7 @@ with JSON. Since 3.5.0, off by default. It needs the `observability` cargo featu
 not part of `all-features`; the prebuilt binaries and images have it. The section is read at
 startup only: **every key needs a restart**.
 
-PostgreSQL-wire traffic is **not** traced, and the proxy sends no trace context to a backend.
+PostgreSQL-wire traffic is **not** traced by default; set `trace_pg_wire = true` (since `4.1.0`) to also emit `pg.query` / `pg.scatter` client and shard spans.
 
 ```toml
 [observability]
@@ -2541,6 +2543,7 @@ max_batch_size = 256
 export_interval_ms = 2000
 export_timeout_ms = 5000
 propagate_traceparent = true
+trace_pg_wire = false
 
 # [observability.headers]
 # x-api-key = "${OTLP_API_KEY}"
@@ -2559,6 +2562,7 @@ propagate_traceparent = true
 | `export_timeout_ms` | u64 | `5000` | Timeout of one export request. ≥ 1. It also bounds the last export when the proxy stops. |
 | `[observability.headers]` | table | empty | HTTP headers sent with every export request, for example an API key. An invalid name or value fails validation. `GET /config` does not show them. |
 | `propagate_traceparent` | bool | `true` | Read the caller's W3C trace context and answer with the span's own. `false`: ignore an inbound context and send none back. Spans are recorded either way. |
+| `trace_pg_wire` | bool | `false` | Since `4.1.0`. Also emit opt-in PG-wire client and shard spans (`pg.query`, `pg.scatter`) when `enabled = true`. Off by default so gateway tracing adds no per-statement overhead to hot PG-wire paths. |
 
 How it behaves:
 
@@ -4020,7 +4024,18 @@ use `[auth] mode = "scram"` with an `auth_file`, or backends that trust the prox
 
 ## Intelligent Sharding (`[sharding]`) and Fleet Coordination (`[fleet]`)
 
-- `[sharding]` enables key/hash routing (`hdb_slot_v1`, `pg_hash`, `list`, `range`, `schema`, `tenant`), Extended `Parse`/`Bind` extraction, automatic `key_columns` `family = "auto"` type inference, `[[sharding.tables]] columns` / `CREATE TABLE` / lazy `LIMIT 0` column resolution for columnless `INSERT` & `COPY FROM STDIN`, `SET`/`SHOW`/`RESET helios.tenant` session read/write pinning, colocation & fail-closed `keyless_write = "refuse"`, `EXPLAIN SHARD`, parallel scatter-gather merging (`max_merge_memory_bytes`, `partial_results = "fail"|"warn"`), multi-row `INSERT` & `COPY FROM STDIN` splitting, durable `fsync` Two-Phase Commit (`two_phase_commit`, `two_phase_commit_mode = "auto"|"off"|"on"`, `two_phase_journal_dir`), per-shard `replicas` read offload (`[load_balancer] read_write_split = true`), and slot-range live handovers. See [docs/sharding.md](sharding.md).
+- `[sharding]` enables key/hash routing (`hdb_slot_v1`, `pg_hash`, `list`, `range`, `schema`, `tenant`), Extended `Parse`/`Bind` extraction, automatic `key_columns` `family = "auto"` type inference, `[[sharding.tables]] columns` / `CREATE TABLE` / lazy `LIMIT 0` column resolution for columnless `INSERT` & `COPY FROM STDIN`, `SET`/`SHOW`/`RESET helios.tenant` session read/write pinning, colocation & fail-closed `keyless_write = "refuse"`, `EXPLAIN SHARD`, parallel scatter-gather merging (`max_merge_memory_bytes`, `partial_results = "fail"|"warn"`), multi-row `INSERT` & `COPY FROM STDIN` splitting, durable `fsync` Two-Phase Commit (`two_phase_commit`, `two_phase_commit_mode = "auto"|"off"|"on"`, `two_phase_journal_dir`), dedicated writer-thread group commit and runtime compaction (table below, since `4.1.0`), per-shard `replicas` read offload (`[load_balancer] read_write_split = true`), and slot-range live handovers. Ready-to-edit starter profiles live under `config/profiles/{dedicated-pg,colocated-nano,sharded,direct-sessions}.toml`. See [docs/sharding.md](sharding.md).
+
+### 2PC journal group-commit & compaction keys (`[sharding]`, since `4.1.0`)
+
+| Key | Type | Default | Validation / Description |
+|-----|------|---------|--------------------------|
+| `group_commit_enabled` | bool | `true` | Batch concurrent `Preparing` / `Committing` durability flushes through a dedicated `"hdb-2pc-journal"` writer thread. |
+| `group_commit_max_batch` | usize | `64` | Maximum durable records coalesced into one `fsync` batch (`>= 1`; `1` forces strict 1:1 per-record flush parity). |
+| `group_commit_delay_us` | u64 | `250` | Optional coalescing window in microseconds when a batch is below `group_commit_max_batch` (`<= 50000`). |
+| `group_commit_queue_capacity` | usize | `1024` | Bounded queue capacity for the writer thread (`>= 1`); overflow fails closed before any shard prepares. |
+| `end_record_flush_ms` | u64 | `250` | Maximum idle delay in milliseconds before flushing piggybacked `Completed` / `RolledBack` end records (`<= 10000`; `0` flushes immediately). |
+| `journal_compact_threshold_bytes` | u64 | `16777216` | Byte threshold (`16 MiB`) for writer-serialized atomic runtime compaction of `hdb_2pc_coordinator.log` (`0` disables runtime compaction; startup compaction remains active). |
 - `[fleet]` connects several proxies in front of the same databases: they authenticate each other with a shared secret (HMAC-SHA256), pass on cache invalidations, and vote before one of them promotes a standby. Its secret also signs `helios.resume_token` causal tokens; `[lag_routing] causal_token_secret` is used for them only when no fleet secret is set. See [docs/fleet-and-ha.md](fleet-and-ha.md) for this, the `heliosdb-proxy cluster` command and `/api/upgrade*`.
 
 ### Fleet keys
@@ -4049,10 +4064,13 @@ fanout_timeout_ms = 1500
 | `session_migrate_token_ttl_secs` | u64 | `300` | How long a peer keeps an entry it received, and the greatest age of an entry it accepts. ≥ 1 with `session_migrate_enabled = true`. Follows a SIGHUP. |
 
 **What `session_migrate_enabled` does.** When the proxy is drained with SIGUSR2, it sends the
-identity of each open session (session id, user, database and node) to its `peers`, which
-keep it until `session_migrate_token_ttl_secs` has passed. This is bookkeeping for later
-releases. Nothing is restored to a client that reconnects: no settings, no prepared
-statements and no transaction. A drain by SIGTERM or SIGINT sends nothing.
+identity, tracked `guc_statements`, and `min_lsn` of each open session to its `peers`, which
+keep it until `session_migrate_token_ttl_secs` has passed. Since `4.1.0`, a client that
+reconnects and presents a `helios.resume_token` containing the matching `session_id` (verified
+against `user` and `database`) restores `required_min_lsn` and replays `guc_statements` once
+(single-use; mismatched claims leave the legitimate entry intact). `session_migrate_temp_tables`
+remains reserved (temporary tables and open transactions are not migrated). A drain by SIGTERM
+or SIGINT sends nothing.
 `GET /api/fleet/status` shows the number of entries as `session_migrate_sessions`.
 
 The entries are sent once, while the drain runs. A peer that refuses one, or does not answer
