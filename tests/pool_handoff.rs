@@ -14,8 +14,8 @@
 #![cfg(feature = "pool-modes")]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
@@ -136,19 +136,62 @@ impl MockPgStats {
     }
 }
 
-struct ActiveConnGuard(Arc<MockPgStats>);
+struct PeerEntry {
+    probe: std::net::TcpStream,
+    alive: Arc<AtomicBool>,
+}
+
+struct ActiveConnGuard {
+    stats: Arc<MockPgStats>,
+    alive: Arc<AtomicBool>,
+}
 
 impl ActiveConnGuard {
-    fn enter(stats: Arc<MockPgStats>) -> Self {
+    fn enter(
+        stats: Arc<MockPgStats>,
+        peers: &Mutex<Vec<PeerEntry>>,
+        probe: std::net::TcpStream,
+    ) -> Self {
+        let mut list = peers.lock().unwrap();
+        list.retain(|p| {
+            if !p.alive.load(Ordering::Acquire) {
+                return false;
+            }
+            if peer_already_closed(&p.probe) {
+                if p.alive.swap(false, Ordering::AcqRel) {
+                    stats.active_conns.fetch_sub(1, Ordering::AcqRel);
+                }
+                return false;
+            }
+            true
+        });
+        let alive = Arc::new(AtomicBool::new(true));
         let cur = stats.active_conns.fetch_add(1, Ordering::AcqRel) + 1;
         stats.peak_conns.fetch_max(cur, Ordering::Relaxed);
-        Self(stats)
+        list.push(PeerEntry {
+            probe,
+            alive: Arc::clone(&alive),
+        });
+        Self { stats, alive }
     }
 }
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        self.0.active_conns.fetch_sub(1, Ordering::AcqRel);
+        if self.alive.swap(false, Ordering::AcqRel) {
+            self.stats.active_conns.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn peer_already_closed(probe: &std::net::TcpStream) -> bool {
+    let mut b = [0u8; 5];
+    match probe.peek(&mut b) {
+        Ok(0) => true,
+        Ok(n) if n >= 5 && b == [b'X', 0, 0, 0, 4] => true,
+        Ok(_) => false,
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(_) => true,
     }
 }
 
@@ -169,6 +212,8 @@ async fn start_mock_pg(
     let port = listener.local_addr().unwrap().port();
     let stats = MockPgStats::new();
     let stats_bg = Arc::clone(&stats);
+    let peers: Arc<Mutex<Vec<PeerEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let peers_bg = Arc::clone(&peers);
     let next_pid = Arc::new(AtomicUsize::new(100));
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
@@ -177,9 +222,14 @@ async fn start_mock_pg(
             tokio::select! {
                 _ = &mut stop_rx => break,
                 accepted = listener.accept() => {
-                    let Ok((mut stream, _)) = accepted else { break; };
+                    let Ok((tokio_stream, _)) = accepted else { break; };
+                    let Ok(std_stream) = tokio_stream.into_std() else { continue; };
+                    if std_stream.set_nonblocking(true).is_err() { continue; }
+                    let Ok(probe) = std_stream.try_clone() else { continue; };
+                    let Ok(mut stream) = TcpStream::from_std(std_stream) else { continue; };
                     let _ = stream.set_nodelay(true);
                     let stats = Arc::clone(&stats_bg);
+                    let peers = Arc::clone(&peers_bg);
                     let pid = next_pid.fetch_add(1, Ordering::Relaxed) as u32;
                     tokio::spawn(async move {
                         let codec = ProtocolCodec::new();
@@ -227,8 +277,12 @@ async fn start_mock_pg(
                             }
                         };
 
-                        let _active_guard =
-                            is_client_conn.then(|| ActiveConnGuard::enter(Arc::clone(&stats)));
+                        let _active_guard = if is_client_conn {
+                            Some(ActiveConnGuard::enter(Arc::clone(&stats), &peers, probe))
+                        } else {
+                            drop(probe);
+                            None
+                        };
                         let mut status = TransactionStatus::Idle;
                         let mut owner_tag = "clean".to_string();
 

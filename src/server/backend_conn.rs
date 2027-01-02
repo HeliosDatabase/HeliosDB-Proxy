@@ -4292,6 +4292,35 @@ mod handoff_dekker_race_tests {
         out.to_vec()
     }
 
+    struct PeerEntry {
+        probe: std::net::TcpStream,
+        alive: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct ClientActiveGuard {
+        active: Arc<AtomicUsize>,
+        alive: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for ClientActiveGuard {
+        fn drop(&mut self) {
+            if self.alive.swap(false, Ordering::AcqRel) {
+                self.active.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn peer_already_closed(probe: &std::net::TcpStream) -> bool {
+        let mut b = [0u8; 5];
+        match probe.peek(&mut b) {
+            Ok(0) => true,
+            Ok(n) if n >= 5 && b == [b'X', 0, 0, 0, 4] => true,
+            Ok(_) => false,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(_) => true,
+        }
+    }
+
     async fn spawn_counting_mock_pg(
     ) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>, oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4299,9 +4328,12 @@ mod handoff_dekker_race_tests {
         let dials = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let active = Arc::new(AtomicUsize::new(0));
+        let peers: Arc<std::sync::Mutex<Vec<PeerEntry>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
         let d_bg = Arc::clone(&dials);
         let p_bg = Arc::clone(&peak);
         let a_bg = Arc::clone(&active);
+        let peers_bg = Arc::clone(&peers);
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let mut pid = 100u32;
@@ -4309,12 +4341,17 @@ mod handoff_dekker_race_tests {
                 tokio::select! {
                     _ = &mut stop_rx => break,
                     acc = listener.accept() => {
-                        let Ok((mut s, _)) = acc else { break; };
+                        let Ok((tokio_stream, _)) = acc else { break; };
+                        let Ok(std_stream) = tokio_stream.into_std() else { continue; };
+                        if std_stream.set_nonblocking(true).is_err() { continue; }
+                        let Ok(probe) = std_stream.try_clone() else { continue; };
+                        let Ok(mut s) = TcpStream::from_std(std_stream) else { continue; };
                         pid += 1;
                         let my_pid = pid;
                         let dials = Arc::clone(&d_bg);
                         let peak = Arc::clone(&p_bg);
                         let active = Arc::clone(&a_bg);
+                        let peers = Arc::clone(&peers_bg);
                         tokio::spawn(async move {
                             let codec = ProtocolCodec::new();
                             let mut buf = BytesMut::with_capacity(1024);
@@ -4341,37 +4378,50 @@ mod handoff_dekker_race_tests {
                                     Err(_) => return,
                                 }
                             };
-                            if is_client {
+                            let _active_guard = if is_client {
+                                let mut list = peers.lock().unwrap();
+                                list.retain(|p| {
+                                    if !p.alive.load(Ordering::Acquire) {
+                                        return false;
+                                    }
+                                    if peer_already_closed(&p.probe) {
+                                        if p.alive.swap(false, Ordering::AcqRel) {
+                                            active.fetch_sub(1, Ordering::AcqRel);
+                                        }
+                                        return false;
+                                    }
+                                    true
+                                });
+                                let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
                                 let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
                                 peak.fetch_max(cur, Ordering::Relaxed);
-                            }
+                                list.push(PeerEntry {
+                                    probe,
+                                    alive: Arc::clone(&alive),
+                                });
+                                Some(ClientActiveGuard {
+                                    active: Arc::clone(&active),
+                                    alive,
+                                })
+                            } else {
+                                drop(probe);
+                                None
+                            };
                             let mut status = TransactionStatus::Idle;
                             loop {
                                 let msg = loop {
                                     match codec.decode_message(&mut buf) {
                                         Ok(Some(m)) => break m,
                                         Ok(None) => {
-                                            let Ok(n) = s.read(&mut tmp).await else {
-                                                if is_client { active.fetch_sub(1, Ordering::AcqRel); }
-                                                return;
-                                            };
-                                            if n == 0 {
-                                                if is_client { active.fetch_sub(1, Ordering::AcqRel); }
-                                                return;
-                                            }
+                                            let Ok(n) = s.read(&mut tmp).await else { return; };
+                                            if n == 0 { return; }
                                             buf.extend_from_slice(&tmp[..n]);
                                         }
-                                        Err(_) => {
-                                            if is_client { active.fetch_sub(1, Ordering::AcqRel); }
-                                            return;
-                                        }
+                                        Err(_) => return,
                                     }
                                 };
                                 match msg.msg_type {
-                                    MessageType::Terminate => {
-                                        if is_client { active.fetch_sub(1, Ordering::AcqRel); }
-                                        return;
-                                    }
+                                    MessageType::Terminate => return,
                                     MessageType::Query => {
                                         let sql = QueryMessage::parse(msg.payload)
                                             .map(|q| q.query)
@@ -4388,10 +4438,7 @@ mod handoff_dekker_race_tests {
                                         } else {
                                             encode_simple_reply("SELECT 1", status)
                                         };
-                                        if s.write_all(&reply).await.is_err() {
-                                            if is_client { active.fetch_sub(1, Ordering::AcqRel); }
-                                            return;
-                                        }
+                                        if s.write_all(&reply).await.is_err() { return; }
                                     }
                                     _ => {}
                                 }
