@@ -4612,9 +4612,10 @@ mod handoff_dekker_race_tests {
         // 3. Release C1 -> parks same-key conn -> pauses AFTER checkin, BEFORE Dekker recheck.
         // 4. Release C2 -> executes free_idle_*_excluding (MUST NOT evict same-key conn!).
         // 5. Verify conn is still parked & capacity_evictions unchanged, then release C1 into Dekker recheck -> direct handoff!
-        let (c1_pre_reached, c1_pre_go) = deliver_test_hook::arm_before_checkin(user);
-        let (c1_post_reached, c1_post_go) = deliver_test_hook::arm_after_checkin(user);
-        let (c2_pre_reached, c2_pre_go) = handoff_test_hook::arm_before_free_idle(user);
+        let hook_key_prefix = format!("127.0.0.1:{pg_port}\0{user}\0");
+        let (c1_pre_reached, c1_pre_go) = deliver_test_hook::arm_before_checkin(&hook_key_prefix);
+        let (c1_post_reached, c1_post_go) = deliver_test_hook::arm_after_checkin(&hook_key_prefix);
+        let (c2_pre_reached, c2_pre_go) = handoff_test_hook::arm_before_free_idle(&hook_key_prefix);
 
         let c1_task = tokio::spawn(async move {
             pg_query(&mut c1, "COMMIT").await;
@@ -4675,6 +4676,10 @@ mod handoff_dekker_race_tests {
 
         let dials_after = dials.load(Ordering::Acquire);
         let evictions_after = pool.capacity_evictions();
+        let hdead = tokio::time::Instant::now() + Duration::from_secs(1);
+        while pool.handed_over() == 0 && tokio::time::Instant::now() < hdead {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         let handed_over = pool.handed_over();
 
         deliver_test_hook::clear();
