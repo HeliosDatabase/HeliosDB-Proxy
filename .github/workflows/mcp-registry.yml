@@ -1,0 +1,77 @@
+name: Publish to MCP Registry
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag whose server.json & GHCR image are live (e.g. v4.2.0)"
+        required: true
+        type: string
+        default: "v4.2.0"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: mcp-registry-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish-mcp:
+    name: Publish server.json to Official MCP Registry
+    if: ${{ !contains(inputs.tag || github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Verify server.json version matches release tag
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          python3 - "$version" <<'PY'
+          import json, sys
+          expected = sys.argv[1]
+          data = json.load(open("server.json"))
+          actual = data["version"]
+          assert actual == expected, f"server.json version {actual!r} != tag {expected!r}"
+          assert len(data["description"]) <= 100, f"description too long: {len(data['description'])}"
+          PY
+
+      - name: Wait for GHCR OCI image to be live
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          image="ghcr.io/heliosdatabase/hdb-heliosdb-proxy:${version}"
+          for attempt in $(seq 1 45); do
+            if docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
+              echo "Verified OCI image live: $image"
+              exit 0
+            fi
+            echo "Attempt ${attempt}/45: waiting for ${image} on GHCR..."
+            sleep 30
+          done
+          echo "::error::Timed out waiting for ${image} on GHCR."
+          exit 1
+
+      - name: Install, validate & publish via GitHub OIDC
+        run: |
+          set -euo pipefail
+          ver="v1.8.69"
+          base="https://github.com/modelcontextprotocol/registry/releases/download/${ver}"
+          curl -fsSL "${base}/mcp-publisher_linux_amd64.tar.gz" -o mcp-publisher.tar.gz
+          curl -fsSL "${base}/registry_${ver#v}_checksums.txt" -o checksums.txt
+          grep "  mcp-publisher_linux_amd64.tar.gz$" checksums.txt | sha256sum -c -
+          tar -xzf mcp-publisher.tar.gz mcp-publisher
+          chmod +x mcp-publisher
+          ./mcp-publisher validate server.json
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish --skip-existing server.json
