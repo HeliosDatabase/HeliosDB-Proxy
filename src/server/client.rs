@@ -1863,6 +1863,8 @@ impl ProxyServer {
             variables: RwLock::new(HashMap::new()),
             #[cfg(feature = "pool-modes")]
             startup_pool_suffix: std::sync::OnceLock::new(),
+            #[cfg(feature = "pool-modes")]
+            reset_policy: std::sync::atomic::AtomicU8::new(0),
             created_at: chrono::Utc::now(),
             tr_mode: config.effective_tr_mode(),
             #[cfg(feature = "lag-routing")]
@@ -3033,8 +3035,13 @@ impl ProxyServer {
         #[cfg(not(feature = "pool-modes"))]
         let multiplex_gucs = false;
         #[cfg(feature = "pool-modes")]
-        let owner_reset_gucs =
-            state.backend_pool.is_some() && config.pool_mode.reset_on_owner_change;
+        let owner_reset_gucs = state.backend_pool.is_some()
+            && (session.reset_on_owner_change()
+                || config
+                    .pool_mode
+                    .overrides
+                    .iter()
+                    .any(|o| o.database.is_some() && o.reset_on_owner_change == Some(true)));
         #[cfg(not(feature = "pool-modes"))]
         let owner_reset_gucs = false;
         tr.track_gucs |= offload_on
@@ -4714,8 +4721,8 @@ impl ProxyServer {
                             }
                             #[cfg(feature = "pool-modes")]
                             if !session_pooling
-                                && (config.pool_mode.reset_on_owner_change
-                                    || config.pool_mode.skip_clean_reset
+                                && (session.reset_on_owner_change()
+                                    || session.skip_clean_reset()
                                     || config.pool_mode.multiplex_session_settings)
                             {
                                 Self::note_simple_owner_dirty_cold(
@@ -5393,7 +5400,7 @@ impl ProxyServer {
                                 && {
                                     #[cfg(feature = "pool-modes")]
                                     {
-                                        session_pooling || !config.pool_mode.reset_on_owner_change
+                                        session_pooling || !session.reset_on_owner_change()
                                     }
                                     #[cfg(not(feature = "pool-modes"))]
                                     {
@@ -6303,8 +6310,8 @@ impl ProxyServer {
                             };
                             #[cfg(feature = "pool-modes")]
                             if !session_pooling
-                                && (config.pool_mode.reset_on_owner_change
-                                    || config.pool_mode.skip_clean_reset
+                                && (session.reset_on_owner_change()
+                                    || session.skip_clean_reset()
                                     || config.pool_mode.multiplex_session_settings)
                             {
                                 let earlier = session_unnamed_parse
@@ -6704,7 +6711,7 @@ impl ProxyServer {
                         );
                         #[cfg(feature = "pool-modes")]
                         if !session_pooling
-                            && config.pool_mode.reset_on_owner_change
+                            && session.reset_on_owner_change()
                             && !batch_left_closed.is_empty()
                             && session.cycle_errored.load(Ordering::Relaxed)
                         {

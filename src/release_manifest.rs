@@ -22,10 +22,10 @@ use crate::config::{
     known_config_keys, AuthApiKeysToml, AuthCertToml, AuthJwtToml, AuthLdapToml, AuthOAuthToml,
     BackendTlsMode, CacheTableToml, CircuitBreakerNodeToml, DependencyResolution, GqlTableToml,
     HbaAction, HbaRule, KeyFamily, KeylessWritePolicy, McpPrincipal, NodeConfig, NodeRole,
-    ProxyConfig, RateLimitExceededAction, RateLimitOverrideToml, RewriteRuleToml, RoleMapRule,
-    SchemaRoutingRuleToml, SchemaRoutingTableToml, ShardFunction, ShardGroupConfig, ShardKeyColumn,
-    ShardedTableConfig, TableShardClass, TenantCacheTier, TenantIsolation, TenantSpec, TlsConfig,
-    TwoPhaseCommitMode,
+    PoolModeOverrideConfig, ProxyConfig, RateLimitExceededAction, RateLimitOverrideToml,
+    RewriteRuleToml, RoleMapRule, SchemaRoutingRuleToml, SchemaRoutingTableToml, ShardFunction,
+    ShardGroupConfig, ShardKeyColumn, ShardedTableConfig, TableShardClass, TenantCacheTier,
+    TenantIsolation, TenantSpec, TlsConfig, TwoPhaseCommitMode,
 };
 use crate::{ProxyError, Result};
 
@@ -696,6 +696,16 @@ fn sample_populated_config() -> ProxyConfig {
         pool_max_idle: Some(2),
         pool_max_connections: Some(4),
         cache_tier: Some(TenantCacheTier::L1Only),
+        reset_on_owner_change: Some(true),
+        skip_clean_reset: Some(false),
+    });
+    full.pool_mode.overrides.push(PoolModeOverrideConfig {
+        name: "fast-app".into(),
+        database: Some("app".into()),
+        user: Some("app_user".into()),
+        tenant: Some("acme".into()),
+        reset_on_owner_change: Some(true),
+        skip_clean_reset: Some(false),
     });
     full.rate_limit.overrides.push(RateLimitOverrideToml {
         key: "user:alice".into(),

@@ -166,6 +166,17 @@ impl ProxyServer {
             .write()
             .await
             .insert("database".to_string(), target.clone());
+        #[cfg(feature = "pool-modes")]
+        {
+            let tenant_id = session.tenant.get().map(|p| p.id());
+            let (rooc, scr) = config.pool_mode.effective_reset_policy(
+                &config.multi_tenancy,
+                &target,
+                &user,
+                tenant_id,
+            );
+            session.set_reset_policy(rooc, scr);
+        }
         let nodes: Vec<String> = conns.keys().cloned().collect();
         for node in nodes {
             Self::abandon_conn(conns, &node, session, state).await;

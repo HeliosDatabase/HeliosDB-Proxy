@@ -1016,7 +1016,7 @@ impl ProxyServer {
         wait: bool,
     ) -> Result<()> {
         #[cfg(feature = "pool-modes")]
-        if config.pool_mode.reset_on_owner_change && state.backend_pool.is_some() {
+        if session.reset_on_owner_change() && state.backend_pool.is_some() {
             for attempt in 0..2 {
                 Self::open_conn_deferred_reset(conns, target, session, config, state, wait).await?;
                 if conns.get(target).is_some_and(|b| b.pending_owner_reset) {
@@ -1112,7 +1112,7 @@ impl ProxyServer {
     ) -> Result<()> {
         #[cfg(feature = "pool-modes")]
         {
-            if config.pool_mode.reset_on_owner_change && state.backend_pool.is_some() {
+            if session.reset_on_owner_change() && state.backend_pool.is_some() {
                 let already_held = conns.contains_key(target);
                 let owner = Self::pool_owner_key_for(session, false).await;
                 let mut owner_state =
@@ -2941,12 +2941,26 @@ impl ProxyServer {
                 if let Some(tenant_suffix) = session.tenant.get().and_then(|p| p.pool_suffix()) {
                     key.push_str(tenant_suffix);
                 }
+                Self::append_reset_policy_suffix(&mut key, session);
                 return Some(key);
             }
         }
         let vars = session.variables.try_read().ok()?;
         Self::fill_pool_key(&mut key, target, &vars, session);
         Some(key)
+    }
+
+    #[cfg(feature = "pool-modes")]
+    #[inline]
+    fn append_reset_policy_suffix(key: &mut PoolKeyBuf, session: &ClientSession) {
+        let rp = session.reset_policy_bits();
+        if rp != 0 {
+            key.push_str(match rp {
+                1 => "\0rp=1",
+                2 => "\0rp=2",
+                _ => "\0rp=3",
+            });
+        }
     }
 
     #[cfg(feature = "pool-modes")]
@@ -2982,6 +2996,7 @@ impl ProxyServer {
         if let Some(suffix) = session.tenant.get().and_then(|p| p.pool_suffix()) {
             key.push_str(suffix);
         }
+        Self::append_reset_policy_suffix(key, session);
     }
 
     /// Synchronous, zero-`.await` warm pool checkout fast path for the default
@@ -2997,7 +3012,7 @@ impl ProxyServer {
         config: &ProxyConfig,
         state: &Arc<ServerState>,
     ) -> bool {
-        if config.pool_mode.reset_on_owner_change
+        if session.reset_on_owner_change()
             || config.pool_mode.multiplex_session_settings
             || session.fresh_dial.load(Ordering::Relaxed)
         {
@@ -3533,7 +3548,7 @@ impl ProxyServer {
         {
             return;
         }
-        if config.pool_mode.reset_on_owner_change {
+        if session.reset_on_owner_change() {
             Box::pin(async move {
                 let mut owner_state = crate::pool::ConnectionOwnerState::new();
                 owner_state.mark_owner(Self::pool_owner_key_for(session, false).await);
@@ -3927,9 +3942,7 @@ impl ProxyServer {
         if !needs_min_idle_note
             && holds_nothing
             && (untouched
-                || (config.pool_mode.skip_clean_reset
-                    && !bc.dirty
-                    && bc.applied_guc_digest == [0; 32]))
+                || (session.skip_clean_reset() && !bc.dirty && bc.applied_guc_digest == [0; 32]))
         {
             let settings = Self::parked_settings(&bc, None, session);
             let outcome = Self::deliver_or_park_sync(
@@ -4114,9 +4127,7 @@ impl ProxyServer {
         }
         if holds_nothing
             && (untouched
-                || (config.pool_mode.skip_clean_reset
-                    && !bc.dirty
-                    && bc.applied_guc_digest == [0; 32]))
+                || (session.skip_clean_reset() && !bc.dirty && bc.applied_guc_digest == [0; 32]))
         {
             let settings = Self::parked_settings(&bc, None, session);
             let outcome = Self::deliver_or_park_conn(
@@ -4707,5 +4718,49 @@ mod handoff_dekker_race_tests {
     async fn forced_dekker_window_tenant_capped_never_evicts_same_key() {
         run_forced_dekker_window(true, RuntimeMode::WorkStealing).await;
         run_forced_dekker_window(true, RuntimeMode::ThreadPerCore).await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "pool-modes")]
+    async fn pool_key_isolates_distinct_reset_policies() {
+        let s_strict = super::ClientSession::new_for_test();
+        let s_rooc = super::ClientSession::new_for_test();
+        let s_skip = super::ClientSession::new_for_test();
+        let s_both = super::ClientSession::new_for_test();
+
+        for s in [&s_strict, &s_rooc, &s_skip, &s_both] {
+            let mut vars = s.variables.write().await;
+            vars.insert("user".to_string(), "app".to_string());
+            vars.insert("database".to_string(), "main".to_string());
+            let _ = s.startup_pool_suffix.set("\0app\0main".to_string());
+        }
+
+        s_strict.set_reset_policy(false, false);
+        s_rooc.set_reset_policy(true, false);
+        s_skip.set_reset_policy(false, true);
+        s_both.set_reset_policy(true, true);
+
+        let k_strict = ProxyServer::pool_key_for("127.0.0.1:5432", &s_strict).await;
+        let k_rooc = ProxyServer::pool_key_for("127.0.0.1:5432", &s_rooc).await;
+        let k_skip = ProxyServer::pool_key_for("127.0.0.1:5432", &s_skip).await;
+        let k_both = ProxyServer::pool_key_for("127.0.0.1:5432", &s_both).await;
+
+        // Default strict policy preserves the exact legacy pool key (zero overhead).
+        assert_eq!(k_strict, "127.0.0.1:5432\0app\0main");
+        assert_eq!(k_rooc, "127.0.0.1:5432\0app\0main\0rp=1");
+        assert_eq!(k_skip, "127.0.0.1:5432\0app\0main\0rp=2");
+        assert_eq!(k_both, "127.0.0.1:5432\0app\0main\0rp=3");
+
+        // Verify slow fill_pool_key path produces byte-identical keys when branch_home is set.
+        for (s, expected) in [
+            (&s_strict, &k_strict),
+            (&s_rooc, &k_rooc),
+            (&s_skip, &k_skip),
+            (&s_both, &k_both),
+        ] {
+            let _ = s.branch_home.set("home".to_string());
+            let slow = ProxyServer::pool_key_for("127.0.0.1:5432", s).await;
+            assert_eq!(&slow, expected);
+        }
     }
 }

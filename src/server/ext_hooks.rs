@@ -1486,6 +1486,8 @@ mod ext_hooks_unit_tests {
             variables: RwLock::new(HashMap::new()),
             #[cfg(feature = "pool-modes")]
             startup_pool_suffix: std::sync::OnceLock::new(),
+            #[cfg(feature = "pool-modes")]
+            reset_policy: std::sync::atomic::AtomicU8::new(0),
             created_at: chrono::Utc::now(),
             tr_mode: crate::config::TrMode::default(),
             #[cfg(feature = "lag-routing")]

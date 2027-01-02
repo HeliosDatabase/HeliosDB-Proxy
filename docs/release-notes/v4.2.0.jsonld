@@ -1,0 +1,62 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy#software",
+      "name": "HeliosProxy",
+      "alternateName": [
+        "heliosdb-proxy",
+        "HeliosDB-Proxy",
+        "@heliosdb/proxy"
+      ],
+      "applicationCategory": "DeveloperApplication",
+      "applicationSubCategory": "Database Proxy",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (x86_64, aarch64)",
+      "softwareVersion": "4.2.0",
+      "datePublished": "2027-01-02",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com/heliosproxy.html",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Proxy",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/releases/4.2.0.md",
+      "programmingLanguage": "Rust",
+      "description": "Apache-2.0 single-binary Rust PostgreSQL wire-protocol (v3.0 and PG 18 v3.2) proxy enforcing #![forbid(unsafe_code)], defaulting to thread_per_core runtime (pin_cores = false; work_stealing opt-out), combining connection pooling with fair direct handoff, fail-closed per-tenant and per-route reset overrides (disjoint pool buckets, default false), RLS GUC multiplexing, failover-safe Verified Transaction Replay with opt-in commit-outcome tokens, exact WAL LSN causal read-your-writes, GA coordinator-free 1-hop 16,384-slot sharding (strict_v2 default, startup auto key-family resolution, 2PC journal group commit with writer-serialized atomic runtime compaction), pg_depend-verified L1/L2/L3 caching with HMAC-SHA256 invalidation streams, crash-safe hash-chained audit trail, zero-trust auth, WASM plugins (ABI 1.1), opt-in OADS hooks, experimental SIGUSR2 session_migrate reconnect restore, HTTP /sql, GraphQL, and 13-tool governed MCP gateways, and verified 6-driver and ORM compatibility (psycopg 3, asyncpg, pgx/v5, pgjdbc, Prisma, Drizzle)."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/releases/4.2.0.md",
+      "headline": "HeliosProxy 4.2.0 release notes: fail-closed per-tenant and per-route reset overrides, live PG/Nano sharding and HA CI, and 6-driver and ORM proof matrix",
+      "datePublished": "2027-01-02",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Proxy#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/configuration.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/drivers-and-orms.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Proxy/blob/main/docs/recipes/fast-shared-connections.md"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Can one HeliosProxy instance mix strict multi-tenant pools with fast reset_on_owner_change pools?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes, starting in HeliosProxy v4.2.0. Keep [pool_mode] reset_on_owner_change = false and skip_clean_reset = false globally, and opt in specific trusted tenants via [[multi_tenancy.tenant_settings]] or trusted routes via [[pool_mode.overrides]] (matching database, user, and/or tenant). Sessions with different effective reset policies are pooled in physically disjoint buckets, so relaxed connections are never handed to strict sessions."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Which PostgreSQL drivers and ORMs are end-to-end verified in HeliosProxy v4.2.0?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosProxy v4.2.0 ships a containerized verification harness (scripts/regress/drivers-orm-matrix.sh) covering psycopg 3, asyncpg, pgx/v5, pgjdbc, Prisma, and Drizzle ORM (both node-postgres and postgres.js with prepare: true) against live PostgreSQL 18.4 in transaction pooling mode with commit_outcome enabled and mixed strict/fast reset overrides."
+          }
+        }
+      ]
+    }
+  ]
+}

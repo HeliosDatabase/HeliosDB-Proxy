@@ -235,11 +235,17 @@ impl Relay {
         backend_conn.cache_scope_test_override = Some([0; 32]);
         conns.insert(addr.clone(), backend_conn);
         let (client_raw, peer) = pair().await;
+        let session = make_test_session();
+        #[cfg(feature = "pool-modes")]
+        session.set_reset_policy(
+            config.pool_mode.reset_on_owner_change,
+            config.pool_mode.skip_clean_reset,
+        );
         let relay = Self {
             server,
             config,
             addr,
-            session: make_test_session(),
+            session,
             conns,
             client: crate::client_tls::ClientStream::Plain(client_raw),
             peer,

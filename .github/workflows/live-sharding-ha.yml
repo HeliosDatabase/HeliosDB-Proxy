@@ -1,0 +1,227 @@
+name: Live Sharding & HA
+
+on:
+  schedule:
+    # Weekly Monday 04:00 UTC full live PostgreSQL 18.4 + HeliosDB-Nano drill.
+    - cron: "0 4 * * 1"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      pg_image:
+        description: "PostgreSQL image for live sharding, HA, and driver matrix drills"
+        required: false
+        default: "postgres:18.4-bookworm"
+        type: string
+      nano_image:
+        description: "HeliosDB-Nano image for live isolation, auto-family, and handover drills"
+        required: false
+        default: "ghcr.io/heliosdatabase/heliosdb-nano:5.6.1"
+        type: string
+      handover_moves:
+        description: "Number of slot-range handover moves in sharding-nano-handover-soak.sh"
+        required: false
+        default: "20"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-sharding-ha-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.101.0"
+  RUST_MIN_STACK: "16777216"
+  PG_IMAGE: ${{ inputs.pg_image || 'postgres:18.4-bookworm' }}
+  NANO_IMAGE: ${{ inputs.nano_image || 'ghcr.io/heliosdatabase/heliosdb-nano:5.6.1' }}
+  HANDOVER_MOVES: ${{ inputs.handover_moves || '20' }}
+
+jobs:
+  live-pg-sharding-ha:
+    name: Live PG 18.4 — Sharding, Isolation, Commit Outcome & 6-Driver Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "live-sharding-ha-${{ env.RUST_VERSION }}"
+
+      - name: Build proxy binary and live test binaries
+        run: |
+          cargo build --locked --release \
+            --features "all-features,postgres-topology,oads,observability" \
+            --bin heliosdb-proxy
+          cargo test --locked --features "all-features,postgres-topology" \
+            --test row14_live_isolation \
+            --test commit_outcome_token \
+            --test sharding_battery \
+            --test sharding_auto_family_live \
+            --no-run
+
+      - name: Run live PostgreSQL 18.4 isolation, commit-outcome, and sharding suites
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f ci-pg-s0 ci-pg-s1 ci-pg-s2 ci-pg-s3 >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          cleanup
+          for i in 0 1 2 3; do
+            port=$((32100 + i))
+            docker run -d --name "ci-pg-s${i}" --network host \
+              -e POSTGRES_HOST_AUTH_METHOD=trust \
+              -e POSTGRES_USER=postgres \
+              -e POSTGRES_DB=postgres \
+              "$PG_IMAGE" -p "$port" -c listen_addresses=127.0.0.1 \
+              -c max_prepared_transactions=200 -c max_connections=200 >/dev/null
+          done
+          for i in 0 1 2 3; do
+            port=$((32100 + i))
+            ok=0
+            for _ in $(seq 1 90); do
+              if docker run --rm --network host "$PG_IMAGE" \
+                psql -h 127.0.0.1 -p "$port" -U postgres -d postgres -qtAc "SELECT 1" \
+                2>/dev/null | grep -q 1; then
+                ok=1
+                break
+              fi
+              sleep 0.5
+            done
+            [ "$ok" = 1 ] || { echo "PG shard $i on $port not ready" >&2; exit 2; }
+          done
+
+          HELIOS_ROW14_PG_ADDR="127.0.0.1:32100" \
+            cargo test --locked --features "all-features,postgres-topology" \
+            --test row14_live_isolation live_pg_ -- --ignored --nocapture --test-threads=1
+
+          HELIOS_TEST_PG_HOST="127.0.0.1" \
+          HELIOS_TEST_PG_PORT="32100" \
+          HELIOS_TEST_PG_USER="postgres" \
+          HELIOS_TEST_PG_DB="postgres" \
+            cargo test --locked --features "all-features,postgres-topology" \
+            --test commit_outcome_token live_pg_ -- --ignored --nocapture --test-threads=1
+
+          HELIOS_SHARD_PG_URLS="postgres://postgres@127.0.0.1:32100,postgres://postgres@127.0.0.1:32101,postgres://postgres@127.0.0.1:32102,postgres://postgres@127.0.0.1:32103" \
+            cargo test --locked --features "all-features,postgres-topology" \
+            --test sharding_battery -- --include-ignored --nocapture --test-threads=1
+
+          HELIOS_SHARD_AUTO_PG_URLS="postgres://postgres@127.0.0.1:32101,postgres://postgres@127.0.0.1:32102" \
+            cargo test --locked --features "all-features,postgres-topology" \
+            --test sharding_auto_family_live live_pg_ -- --ignored --nocapture --test-threads=1
+
+      - name: Run 6-driver and ORM proof matrix
+        run: |
+          HELIOS_PG_IMAGE="$PG_IMAGE" \
+            bash scripts/regress/drivers-orm-matrix.sh target/release/heliosdb-proxy
+
+      - name: Run multi-driver sharding proof matrix
+        run: |
+          HELIOS_PG_IMAGE="$PG_IMAGE" \
+            bash scripts/regress/sharding-real-drivers.sh target/release/heliosdb-proxy
+
+  live-nano-sharding-ha:
+    name: Live HeliosDB-Nano — Isolation, Auto-Family & Handover Soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Non-blocking: Nano is released independently, matching ci.yml integrate-nano.
+    continue-on-error: true
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "live-sharding-ha-${{ env.RUST_VERSION }}"
+
+      - name: Log in to GHCR for Nano image pull
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build proxy binary and Nano live test binaries
+        run: |
+          cargo build --locked --release \
+            --features "all-features,postgres-topology,oads,observability" \
+            --bin heliosdb-proxy
+          cargo test --locked --features "all-features,postgres-topology" \
+            --test row14_live_isolation \
+            --test sharding_auto_family_live \
+            --test sharding_wave2_handover \
+            --no-run
+
+      - name: Run live HeliosDB-Nano isolation, auto-family, and handover suites
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f ci-nano-s0 ci-nano-s1 >/dev/null 2>&1 || true
+            docker volume rm -f ci-nano-vol0 ci-nano-vol1 >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          cleanup
+          docker volume create ci-nano-vol0 >/dev/null
+          docker volume create ci-nano-vol1 >/dev/null
+          for i in 0 1; do
+            port=$((32200 + i))
+            docker run -d --name "ci-nano-s${i}" --network host \
+              -v "ci-nano-vol${i}:/data" \
+              "$NANO_IMAGE" \
+              start --data-dir /data --auth trust --listen 127.0.0.1 --port "$port" \
+              --http-port 0 --no-durable --physical-replication=false --archive=false >/dev/null
+          done
+          for i in 0 1; do
+            port=$((32200 + i))
+            ok=0
+            for _ in $(seq 1 90); do
+              if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', ${port}), 0.5); s.close()" 2>/dev/null; then
+                ok=1
+                break
+              fi
+              sleep 0.5
+            done
+            [ "$ok" = 1 ] || { echo "Nano shard $i on $port not ready" >&2; exit 2; }
+          done
+
+          HELIOS_ROW14_NANO_ADDR="127.0.0.1:32200" \
+            cargo test --locked --features "all-features,postgres-topology" \
+            --test row14_live_isolation live_nano_ -- --ignored --nocapture --test-threads=1
+
+          HELIOS_SHARD_AUTO_NANO_URLS="postgres://postgres@127.0.0.1:32200,postgres://postgres@127.0.0.1:32201" \
+            cargo test --locked --features "all-features,postgres-topology" \
+            --test sharding_auto_family_live live_nano_ -- --ignored --nocapture --test-threads=1
+
+          HELIOS_NANO_SHARD0_ADDR="127.0.0.1:32200" \
+          HELIOS_NANO_SHARD1_ADDR="127.0.0.1:32201" \
+            cargo test --locked --features "all-features,postgres-topology" \
+            --test sharding_wave2_handover live_nano_ -- --ignored --nocapture --test-threads=1
+
+      - name: Run live HeliosDB-Nano slot handover SIGKILL soak
+        run: |
+          HELIOS_NANO_IMAGE="$NANO_IMAGE" \
+          MOVES="$HANDOVER_MOVES" \
+          KILL_EVERY=5 \
+            bash scripts/regress/sharding-nano-handover-soak.sh target/release/heliosdb-proxy

@@ -334,7 +334,54 @@ In `4.0.0`, `skip_clean_reset = true`, `multiplex_session_settings = true`, and 
 
 ## 7. Running One Fast Pool and One Strict Pool
 
-`[pool_mode]` settings are **process-global** (per-tenant overrides in `[[tenants]]` control `pool_max_idle` and connection caps, not `skip_clean_reset` or `reset_on_owner_change`). To keep strict reset isolation for multi-tenant traffic while accelerating a trusted service, run **two HeliosProxy instances**:
+### Option A: Single Proxy with Per-Tenant / Per-Route Overrides (`v4.2.0+`)
+
+Starting in `v4.2.0`, you can keep fail-closed global defaults (`reset_on_owner_change = false`, `skip_clean_reset = false`) and selectively opt in a trusted tenant (`[[multi_tenancy.tenant_settings]]`) or trusted route (`[[pool_mode.overrides]]`) inside **one** HeliosProxy instance. Precedence per knob is: explicit `[[multi_tenancy.tenant_settings]]` > first matching `[[pool_mode.overrides]]` > global `[pool_mode]`.
+
+Sessions with different effective reset policies are pooled in physically disjoint buckets (`\0rp=1..3`), so relaxed connections are **never** handed to strict sessions:
+
+```toml
+# single-proxy-mixed.toml — port 6432
+listen_address = "0.0.0.0:6432"
+admin_address  = "127.0.0.1:9100"
+
+[pool_mode]
+mode = "transaction"
+max_pool_size = 64
+skip_clean_reset = false
+reset_on_owner_change = false
+
+# Trusted prepared-statement service accelerated via route override:
+[[pool_mode.overrides]]
+name = "trusted-api"
+database = "app"
+user = "api_fast"
+reset_on_owner_change = true
+
+# Optional multi-tenant override (explicit tenant rule beats route overrides):
+[multi_tenancy]
+enabled = true
+identify_by = "application_name"
+
+[[multi_tenancy.tenant_settings]]
+id = "tenant_strict"
+reset_on_owner_change = false
+skip_clean_reset = false
+
+[[multi_tenancy.tenant_settings]]
+id = "tenant_trusted_batch"
+reset_on_owner_change = true
+
+[[nodes]]
+host = "pg-primary.internal"
+port = 5432
+role = "primary"
+enabled = true
+```
+
+### Option B: Two Proxy Instances (Process-Level Isolation)
+
+When you also want separate OS processes, listener ports, or independent memory/CPU cgroups for multi-tenant traffic vs a trusted service, run **two HeliosProxy instances**:
 
 ```toml
 # proxy-strict.toml (multi-tenant / RLS / triggers) — port 6432

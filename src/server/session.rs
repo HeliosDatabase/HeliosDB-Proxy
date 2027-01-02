@@ -172,6 +172,12 @@ pub struct ClientSession {
     /// `branch_home.get().is_none()`.
     #[cfg(feature = "pool-modes")]
     pub(crate) startup_pool_suffix: std::sync::OnceLock<String>,
+    /// Effective per-session `[pool_mode]` reset policy bits resolved once at
+    /// startup (and refreshed on branch moves): `bit 0` = `reset_on_owner_change`,
+    /// `bit 1` = `skip_clean_reset`. Defaults to `0` (fail-closed: unconditional
+    /// `DISCARD ALL`).
+    #[cfg(feature = "pool-modes")]
+    pub(crate) reset_policy: std::sync::atomic::AtomicU8,
     /// Created at
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// TR mode for this session
@@ -919,6 +925,46 @@ impl ClientSession {
         f(&self.client_ip_str)
     }
 
+    #[cfg(feature = "pool-modes")]
+    pub(crate) const RESET_POLICY_OWNER_CHANGE: u8 = 1 << 0;
+    #[cfg(feature = "pool-modes")]
+    pub(crate) const RESET_POLICY_SKIP_CLEAN: u8 = 1 << 1;
+
+    /// Raw effective per-session `[pool_mode]` reset policy bitmask (`0..=3`).
+    #[cfg(feature = "pool-modes")]
+    #[inline]
+    pub(crate) fn reset_policy_bits(&self) -> u8 {
+        self.reset_policy.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether `reset_on_owner_change` is active for this session.
+    #[cfg(feature = "pool-modes")]
+    #[inline]
+    pub(crate) fn reset_on_owner_change(&self) -> bool {
+        (self.reset_policy_bits() & Self::RESET_POLICY_OWNER_CHANGE) != 0
+    }
+
+    /// Whether `skip_clean_reset` is active for this session.
+    #[cfg(feature = "pool-modes")]
+    #[inline]
+    pub(crate) fn skip_clean_reset(&self) -> bool {
+        (self.reset_policy_bits() & Self::RESET_POLICY_SKIP_CLEAN) != 0
+    }
+
+    /// Store the effective per-session `[pool_mode]` reset policy.
+    #[cfg(feature = "pool-modes")]
+    pub(crate) fn set_reset_policy(&self, reset_on_owner_change: bool, skip_clean_reset: bool) {
+        let mut bits = 0u8;
+        if reset_on_owner_change {
+            bits |= Self::RESET_POLICY_OWNER_CHANGE;
+        }
+        if skip_clean_reset {
+            bits |= Self::RESET_POLICY_SKIP_CLEAN;
+        }
+        self.reset_policy
+            .store(bits, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     pub(super) fn new_for_test() -> Arc<Self> {
         let id = Uuid::new_v4();
@@ -955,6 +1001,8 @@ impl ClientSession {
             variables: RwLock::new(HashMap::new()),
             #[cfg(feature = "pool-modes")]
             startup_pool_suffix: std::sync::OnceLock::new(),
+            #[cfg(feature = "pool-modes")]
+            reset_policy: std::sync::atomic::AtomicU8::new(0),
             created_at: chrono::Utc::now(),
             tr_mode: TrMode::Session,
             #[cfg(feature = "lag-routing")]

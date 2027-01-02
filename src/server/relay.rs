@@ -1852,10 +1852,11 @@ impl ProxyServer {
             // clearing flags after `reset_backend_for_owner` would erase the
             // current statement's dirty mark (e.g., `DO $$ set_config(...) $$`).
             #[cfg(feature = "pool-modes")]
-            let owner_reset_err = if has_pool
-                && config.pool_mode.reset_on_owner_change
-                && backend.pending_owner_reset
-            {
+            let sess_rooc = session.reset_on_owner_change();
+            #[cfg(feature = "pool-modes")]
+            let sess_scr = session.skip_clean_reset();
+            #[cfg(feature = "pool-modes")]
+            let owner_reset_err = if has_pool && sess_rooc && backend.pending_owner_reset {
                 let base = config.pool_mode.reset_query.trim();
                 let base = if base.is_empty() { "DISCARD ALL" } else { base };
                 let role_reset = backend.owner_role_changed || backend.applied_guc_role;
@@ -1890,9 +1891,7 @@ impl ProxyServer {
             #[cfg(feature = "pool-modes")]
             if owner_reset_err.is_none()
                 && has_pool
-                && (config.pool_mode.skip_clean_reset
-                    || config.pool_mode.multiplex_session_settings
-                    || config.pool_mode.reset_on_owner_change)
+                && (sess_scr || config.pool_mode.multiplex_session_settings || sess_rooc)
                 && (!backend.dirty || !backend.non_guc_dirty || !backend.owner_role_changed)
             {
                 let opaque = Self::sql_may_call_opaque_function(facts.sql());
@@ -1901,11 +1900,10 @@ impl ProxyServer {
                     backend.non_guc_dirty = true;
                     backend.owner_role_changed = true;
                 } else if facts.leaves_session_state() {
-                    if config.pool_mode.skip_clean_reset || config.pool_mode.reset_on_owner_change {
+                    if sess_scr || sess_rooc {
                         backend.dirty = true;
                     }
-                    if (config.pool_mode.multiplex_session_settings
-                        || config.pool_mode.reset_on_owner_change)
+                    if (config.pool_mode.multiplex_session_settings || sess_rooc)
                         && !backend.non_guc_dirty
                         && !(config.pool_mode.multiplex_session_settings
                             && Self::is_pure_tracked_guc_query(facts.sql()))
@@ -2236,7 +2234,7 @@ impl ProxyServer {
                     #[cfg(feature = "pool-modes")]
                     if state.backend_pool.is_some()
                         && !scope_probe_failed
-                        && config.pool_mode.reset_on_owner_change
+                        && session.reset_on_owner_change()
                         && !session.last_response_error.load(Ordering::Relaxed)
                         && super::sql_prepared::may_change(facts.sql())
                     {
@@ -2314,7 +2312,7 @@ impl ProxyServer {
                 }
                 #[cfg(feature = "pool-modes")]
                 if state.backend_pool.is_some()
-                    && config.pool_mode.reset_on_owner_change
+                    && session.reset_on_owner_change()
                     && !session.last_response_error.load(Ordering::Relaxed)
                     && super::sql_prepared::may_change(facts.sql())
                 {
@@ -3212,8 +3210,7 @@ impl ProxyServer {
         // SQL-reprepare, buffered unread frames) never execute on a dirty
         // changed-owner socket.
         #[cfg(feature = "pool-modes")]
-        let owner_reset_enabled =
-            state.backend_pool.is_some() && config.pool_mode.reset_on_owner_change;
+        let owner_reset_enabled = state.backend_pool.is_some() && session.reset_on_owner_change();
         #[cfg(feature = "pool-modes")]
         let need_owner_reset = owner_reset_enabled
             && (!session.in_transaction.load(Ordering::Relaxed)
@@ -3789,9 +3786,9 @@ impl ProxyServer {
         // session leasing it could Bind that statement without a Parse.
         #[cfg(feature = "pool-modes")]
         let current_batch_dirty_unnamed = state.backend_pool.is_some()
-            && (config.pool_mode.skip_clean_reset
+            && (session.skip_clean_reset()
                 || config.pool_mode.multiplex_session_settings
-                || config.pool_mode.reset_on_owner_change)
+                || session.reset_on_owner_change())
             && unnamed.is_none()
             && Self::batch_parses_unnamed(batch);
         #[cfg(feature = "pool-modes")]

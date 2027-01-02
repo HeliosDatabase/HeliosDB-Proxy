@@ -205,6 +205,61 @@ pub struct PoolModeConfig {
     /// Defaults to `false`.
     #[serde(default)]
     pub deferred_backend_checkout: bool,
+    /// Optional per-route reset overrides (`[[pool_mode.overrides]]`), evaluated
+    /// in declaration order after explicit `[[multi_tenancy.tenant_settings]]`
+    /// reset overrides and before the global `[pool_mode]` defaults. Sessions
+    /// with different effective reset policies are pooled in disjoint buckets
+    /// so relaxed pools never share connections with strict pools.
+    #[serde(default)]
+    pub overrides: Vec<PoolModeOverrideConfig>,
+}
+
+/// Per-route pool reset override (`[[pool_mode.overrides]]`).
+///
+/// Matches sessions whose `(database, user, tenant)` satisfies every specified
+/// field (omitted matchers act as wildcards). At least one matcher and at least
+/// one reset knob (`reset_on_owner_change` or `skip_clean_reset`) must be set.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PoolModeOverrideConfig {
+    /// Unique non-empty rule name for diagnostics and validation.
+    pub name: String,
+    /// Match exact PostgreSQL database name when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    /// Match exact PostgreSQL user/role name when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Match exact resolved multi-tenancy tenant id when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    /// Override `[pool_mode] reset_on_owner_change` for matching sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_on_owner_change: Option<bool>,
+    /// Override `[pool_mode] skip_clean_reset` for matching sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_clean_reset: Option<bool>,
+}
+
+impl PoolModeOverrideConfig {
+    /// Return `true` when every configured matcher equals the session attribute.
+    pub fn matches(&self, database: &str, user: &str, tenant: Option<&str>) -> bool {
+        if let Some(ref db) = self.database {
+            if db != database {
+                return false;
+            }
+        }
+        if let Some(ref u) = self.user {
+            if u != user {
+                return false;
+            }
+        }
+        if let Some(ref t) = self.tenant {
+            if tenant != Some(t.as_str()) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 fn default_pool_mode_max_size() -> u32 {
@@ -250,6 +305,7 @@ impl Default for PoolModeConfig {
             multiplex_session_settings: false,
             reset_on_owner_change: false,
             deferred_backend_checkout: false,
+            overrides: Vec::new(),
         }
     }
 }
@@ -307,6 +363,35 @@ impl PoolModeConfig {
     /// Get max lifetime as Duration
     pub fn max_lifetime(&self) -> Duration {
         Duration::from_secs(self.max_lifetime_secs)
+    }
+
+    /// Resolve effective `(reset_on_owner_change, skip_clean_reset)` for a
+    /// session. Precedence per knob (fail-closed `false` default):
+    /// 1. Explicit `[[multi_tenancy.tenant_settings]]` override for `tenant`.
+    /// 2. First matching `[[pool_mode.overrides]]` rule.
+    /// 3. Global `[pool_mode]` defaults.
+    pub fn effective_reset_policy(
+        &self,
+        multi_tenancy: &MultiTenancyToml,
+        database: &str,
+        user: &str,
+        tenant: Option<&str>,
+    ) -> (bool, bool) {
+        let tenant_spec =
+            tenant.and_then(|id| multi_tenancy.tenant_settings.iter().find(|t| t.id == id));
+        let route = self
+            .overrides
+            .iter()
+            .find(|rule| rule.matches(database, user, tenant));
+        let reset_on_owner_change = tenant_spec
+            .and_then(|t| t.reset_on_owner_change)
+            .or_else(|| route.and_then(|r| r.reset_on_owner_change))
+            .unwrap_or(self.reset_on_owner_change);
+        let skip_clean_reset = tenant_spec
+            .and_then(|t| t.skip_clean_reset)
+            .or_else(|| route.and_then(|r| r.skip_clean_reset))
+            .unwrap_or(self.skip_clean_reset);
+        (reset_on_owner_change, skip_clean_reset)
     }
 
     /// Get acquire timeout as Duration
@@ -4404,6 +4489,12 @@ pub struct TenantSpec {
     /// Per-tenant result-cache tier (`SUP-113`; else `tenant_cache_tiers`,
     /// else `default_cache_tier`).
     pub cache_tier: Option<TenantCacheTier>,
+    /// Per-tenant override for `[pool_mode] reset_on_owner_change` (takes
+    /// precedence over `[[pool_mode.overrides]]` and global `[pool_mode]`).
+    pub reset_on_owner_change: Option<bool>,
+    /// Per-tenant override for `[pool_mode] skip_clean_reset` (takes
+    /// precedence over `[[pool_mode.overrides]]` and global `[pool_mode]`).
+    pub skip_clean_reset: Option<bool>,
 }
 
 /// The table form of [`TenantSpec`], as serde reads and writes it.
@@ -4432,6 +4523,10 @@ struct TenantTable {
     pool_max_connections: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cache_tier: Option<TenantCacheTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset_on_owner_change: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skip_clean_reset: Option<bool>,
 }
 
 impl From<TenantTable> for TenantSpec {
@@ -4449,6 +4544,8 @@ impl From<TenantTable> for TenantSpec {
             pool_max_idle: t.pool_max_idle,
             pool_max_connections: t.pool_max_connections,
             cache_tier: t.cache_tier,
+            reset_on_owner_change: t.reset_on_owner_change,
+            skip_clean_reset: t.skip_clean_reset,
         }
     }
 }
@@ -4468,6 +4565,8 @@ impl From<&TenantSpec> for TenantTable {
             pool_max_idle: t.pool_max_idle,
             pool_max_connections: t.pool_max_connections,
             cache_tier: t.cache_tier,
+            reset_on_owner_change: t.reset_on_owner_change,
+            skip_clean_reset: t.skip_clean_reset,
         }
     }
 }
@@ -9309,6 +9408,14 @@ const KNOWN_KEYS_NOT_IN_DEFAULT: &[&str] = &[
     "admin.db_vitals.database",
     "multi_tenancy.quota_state_path",
     "multi_tenancy.tenant_settings.cache_tier",
+    "multi_tenancy.tenant_settings.reset_on_owner_change",
+    "multi_tenancy.tenant_settings.skip_clean_reset",
+    "pool_mode.overrides.name",
+    "pool_mode.overrides.database",
+    "pool_mode.overrides.user",
+    "pool_mode.overrides.tenant",
+    "pool_mode.overrides.reset_on_owner_change",
+    "pool_mode.overrides.skip_clean_reset",
 ];
 
 /// Every dotted key path `ProxyConfig` knows, taken from a serialised default
@@ -9564,6 +9671,21 @@ impl ProxyConfig {
                     .tenant_settings
                     .iter()
                     .any(|t| t.pool_max_idle.is_some()),
+            ),
+            ("pool_mode.overrides", !m.overrides.is_empty()),
+            (
+                "multi_tenancy.tenant_settings.reset_on_owner_change",
+                self.multi_tenancy
+                    .tenant_settings
+                    .iter()
+                    .any(|t| t.reset_on_owner_change.is_some()),
+            ),
+            (
+                "multi_tenancy.tenant_settings.skip_clean_reset",
+                self.multi_tenancy
+                    .tenant_settings
+                    .iter()
+                    .any(|t| t.skip_clean_reset.is_some()),
             ),
         ]
         .into_iter()
@@ -11069,6 +11191,46 @@ impl ProxyConfig {
                 m.min_idle,
                 m.max_pool_size
             );
+        }
+        let mut override_names = std::collections::HashSet::with_capacity(m.overrides.len());
+        for (idx, rule) in m.overrides.iter().enumerate() {
+            if rule.name.trim().is_empty() {
+                return Err(ProxyError::Config(format!(
+                    "pool_mode.overrides[{idx}].name must not be empty"
+                )));
+            }
+            if !override_names.insert(rule.name.as_str()) {
+                return Err(ProxyError::Config(format!(
+                    "pool_mode.overrides: duplicate rule name {:?}",
+                    rule.name
+                )));
+            }
+            if rule.database.is_none() && rule.user.is_none() && rule.tenant.is_none() {
+                return Err(ProxyError::Config(format!(
+                    "pool_mode.overrides[{:?}]: must specify at least one matcher (database, user, or tenant)",
+                    rule.name
+                )));
+            }
+            for (field, val) in [
+                ("database", rule.database.as_deref()),
+                ("user", rule.user.as_deref()),
+                ("tenant", rule.tenant.as_deref()),
+            ] {
+                if let Some(v) = val {
+                    if v.is_empty() || v.contains('\0') {
+                        return Err(ProxyError::Config(format!(
+                            "pool_mode.overrides[{:?}].{field} must be non-empty and contain no NUL bytes",
+                            rule.name
+                        )));
+                    }
+                }
+            }
+            if rule.reset_on_owner_change.is_none() && rule.skip_clean_reset.is_none() {
+                return Err(ProxyError::Config(format!(
+                    "pool_mode.overrides[{:?}]: must set reset_on_owner_change and/or skip_clean_reset",
+                    rule.name
+                )));
+            }
         }
         let inert = self.pooled_only_keys_set();
         if !inert.is_empty() {
@@ -17190,6 +17352,16 @@ exclude = true
             pool_max_idle: Some(2),
             pool_max_connections: Some(4),
             cache_tier: Some(TenantCacheTier::L1Only),
+            reset_on_owner_change: Some(true),
+            skip_clean_reset: Some(false),
+        });
+        full.pool_mode.overrides.push(PoolModeOverrideConfig {
+            name: "fast-app".into(),
+            database: Some("app".into()),
+            user: Some("app_user".into()),
+            tenant: Some("acme".into()),
+            reset_on_owner_change: Some(true),
+            skip_clean_reset: Some(false),
         });
         full.rate_limit.overrides.push(RateLimitOverrideToml {
             key: "user:alice".into(),
@@ -17882,6 +18054,135 @@ authorization = "Bearer secret"
             let err = load(endpoint, header).unwrap_err().to_string();
             assert!(err.contains(named), "{endpoint} {header}: {err}");
             assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
+
+    #[test]
+    fn pool_mode_reset_overrides_precedence_and_validation() {
+        let toml_str = r#"
+[[nodes]]
+host = "127.0.0.1"
+port = 5432
+role = "primary"
+
+[pool_mode]
+mode = "transaction"
+reset_on_owner_change = false
+skip_clean_reset = false
+
+[[pool_mode.overrides]]
+name = "fast-trusted-app"
+database = "app"
+user = "app_fast"
+reset_on_owner_change = true
+
+[[pool_mode.overrides]]
+name = "clean-ro-db"
+database = "analytics"
+skip_clean_reset = true
+
+[multi_tenancy]
+enabled = true
+identify_by = "application_name"
+
+[[multi_tenancy.tenant_settings]]
+id = "tenant_strict"
+reset_on_owner_change = false
+skip_clean_reset = false
+
+[[multi_tenancy.tenant_settings]]
+id = "tenant_fast"
+reset_on_owner_change = true
+"#;
+        let cfg = ProxyConfig::from_toml_str(toml_str).unwrap();
+        assert!(cfg.ignored_keys.is_empty(), "{:?}", cfg.ignored_keys);
+        cfg.validate().unwrap();
+
+        // Default: fail-closed (false, false).
+        assert_eq!(
+            cfg.pool_mode
+                .effective_reset_policy(&cfg.multi_tenancy, "other", "other", None),
+            (false, false)
+        );
+        // Route override matches exact (database, user).
+        assert_eq!(
+            cfg.pool_mode
+                .effective_reset_policy(&cfg.multi_tenancy, "app", "app_fast", None),
+            (true, false)
+        );
+        // Partial mismatch stays fail-closed.
+        assert_eq!(
+            cfg.pool_mode
+                .effective_reset_policy(&cfg.multi_tenancy, "app", "other_user", None),
+            (false, false)
+        );
+        // Second route override matches database = "analytics".
+        assert_eq!(
+            cfg.pool_mode
+                .effective_reset_policy(&cfg.multi_tenancy, "analytics", "reader", None),
+            (false, true)
+        );
+        // Explicit tenant override beats matching route override (strict wins!).
+        assert_eq!(
+            cfg.pool_mode.effective_reset_policy(
+                &cfg.multi_tenancy,
+                "app",
+                "app_fast",
+                Some("tenant_strict")
+            ),
+            (false, false)
+        );
+        // Explicit tenant override enables rooc even on unmatched route.
+        assert_eq!(
+            cfg.pool_mode.effective_reset_policy(
+                &cfg.multi_tenancy,
+                "other",
+                "other",
+                Some("tenant_fast")
+            ),
+            (true, false)
+        );
+        // Tenant override + route override compose independently per knob.
+        assert_eq!(
+            cfg.pool_mode.effective_reset_policy(
+                &cfg.multi_tenancy,
+                "analytics",
+                "reader",
+                Some("tenant_fast")
+            ),
+            (true, true)
+        );
+
+        // Validation failures: empty name, duplicate name, no matcher, empty matcher, no knob.
+        for bad in [
+            r#"[[pool_mode.overrides]]
+name = ""
+database = "app"
+reset_on_owner_change = true"#,
+            r#"[[pool_mode.overrides]]
+name = "dup"
+database = "app"
+reset_on_owner_change = true
+[[pool_mode.overrides]]
+name = "dup"
+user = "u"
+skip_clean_reset = true"#,
+            r#"[[pool_mode.overrides]]
+name = "no-matcher"
+reset_on_owner_change = true"#,
+            r#"[[pool_mode.overrides]]
+name = "empty-matcher"
+user = ""
+reset_on_owner_change = true"#,
+            r#"[[pool_mode.overrides]]
+name = "no-knob"
+database = "app""#,
+        ] {
+            let full = format!(
+                "[[nodes]]\nhost = \"127.0.0.1\"\nrole = \"primary\"\n[pool_mode]\nmode = \"transaction\"\n{bad}\n"
+            );
+            let res = ProxyConfig::from_toml_str(&full).and_then(|c| c.validate());
+            assert!(res.is_err(), "expected validation error for:\n{bad}");
         }
     }
 }

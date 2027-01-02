@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.0] - 2027-01-02
+
+Minor release adding fail-closed per-tenant and per-route `[pool_mode]` reset overrides with physically isolated pool buckets, scheduled & release live PostgreSQL `18.4` and HeliosDB-Nano `5.6.1` sharding/HA CI automation, and a containerized 6-driver & ORM end-to-end verification matrix (`psycopg 3`, `asyncpg`, `pgx/v5`, `pgjdbc`, Prisma, Drizzle) with onboarding documentation. All `4.0.0` safe defaults remain unchanged (`reset_on_owner_change = false`, `skip_clean_reset = false`, `multiplex_session_settings = false`). Notes: [docs/releases/4.2.0.md](docs/releases/4.2.0.md).
+
+### Added
+
+- **Fail-closed per-tenant & per-route `[pool_mode]` reset overrides (`src/config.rs`, `src/server/{session,auth,branch_route,backend_conn,client,relay}.rs`):** allows mixing strict multi-tenant pools (`DISCARD ALL` on every release) and opted-in fast trusted-application pools (`reset_on_owner_change = true` / `skip_clean_reset = true`) inside a single HeliosProxy instance. Supports per-tenant overrides on `[[multi_tenancy.tenant_settings]]` (`reset_on_owner_change`, `skip_clean_reset`) and ordered per-route rules on `[[pool_mode.overrides]]` (`name`, optional exact matchers `database`, `user`, `tenant`, plus `reset_on_owner_change` / `skip_clean_reset`). Precedence per knob is explicit tenant override > first matching route rule > global `[pool_mode]` default (`false`). Sessions resolve their policy into a 1-byte `AtomicU8` at startup (and on branch moves) and isolate non-strict pools under distinct `\0rp=1..3` pool-key suffixes so strict and relaxed sessions never share backend connections. Verified live on both PostgreSQL `18.4` and HeliosDB-Nano `5.6.1` (`tests/row14_live_isolation.rs`).
+- **Automated live sharding, HA & driver CI workflow (`.github/workflows/live-sharding-ha.yml`):** runs weekly (`schedule`), on release publish (`release`), and via `workflow_dispatch`, executing live 4-shard PostgreSQL `18.4` suites (`sharding_battery`, `sharding_auto_family_live`, `row14_live_isolation`, `commit_outcome_token`, `drivers-orm-matrix.sh`, `sharding-real-drivers.sh`) and live 2-shard HeliosDB-Nano `5.6.1` suites (`row14_live_isolation`, `sharding_auto_family_live`, `sharding_wave2_handover`, `sharding-nano-handover-soak.sh`). Verified by `scripts/tests/release_workflows_test.py`.
+- **Containerized 6-driver & ORM onboarding proof harness (`scripts/regress/drivers-orm-matrix.sh`) & guide ([docs/drivers-and-orms.md](docs/drivers-and-orms.md)):** end-to-end containerized verification of `psycopg 3`, `asyncpg`, `pgx/v5`, `pgjdbc`, Prisma, and Drizzle ORM (`node-postgres` + `postgres.js` with `prepare: true`) against live PostgreSQL `18.4` + HeliosProxy (`PoolingMode::Transaction`, fail-closed global defaults, `[[pool_mode.overrides]]` `reset_on_owner_change = true`, and `[commit_outcome] enabled = true`).
+
+### Changed
+
+- **Single-proxy fast/strict recipe ([docs/recipes/fast-shared-connections.md](docs/recipes/fast-shared-connections.md)) & config reference ([docs/configuration.md](docs/configuration.md)):** documents Option A single-proxy per-tenant/per-route overrides alongside Option B two-instance process isolation, and updates `src/release_manifest.rs` so `config-reference.json` / `config-reference.md` emit all new `4.2.0` keys.
+
 ## [4.1.0] - 2027-01-01
 
 Minor release adding dedicated writer-thread group commit and writer-serialized runtime compaction for the 2PC coordinator journal, idle/inactive optional-feature allocation trims, verified single-use `[fleet] session_migrate_enabled` reconnect restore via `helios.resume_token`, opt-in `[observability] trace_pg_wire = false`, native Prometheus pool counters, reusable `hwcount-process.py` diagnostics, and 4 validated subsystem starter profiles under `config/profiles/`. All `4.0.0` safe defaults remain unchanged (`reset_on_owner_change = false`, `skip_clean_reset = false`, `multiplex_session_settings = false`). Notes: [docs/releases/4.1.0.md](docs/releases/4.1.0.md).

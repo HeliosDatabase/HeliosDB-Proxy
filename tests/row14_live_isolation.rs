@@ -91,6 +91,10 @@ impl QueryResp {
 
 impl WireClient {
     async fn connect(addr: &str, user: &str, db: &str) -> Self {
+        Self::connect_with_params(addr, user, db, &[]).await
+    }
+
+    async fn connect_with_params(addr: &str, user: &str, db: &str, extra: &[(&str, &str)]) -> Self {
         let mut sock = TcpStream::connect(addr).await.expect("connect");
         let mut body = Vec::new();
         body.extend_from_slice(&196_608u32.to_be_bytes());
@@ -98,6 +102,10 @@ impl WireClient {
         body.extend_from_slice(&cstr(user));
         body.extend_from_slice(&cstr("database"));
         body.extend_from_slice(&cstr(db));
+        for (k, v) in extra {
+            body.extend_from_slice(&cstr(k));
+            body.extend_from_slice(&cstr(v));
+        }
         body.push(0);
         let mut msg = Vec::with_capacity(4 + body.len());
         msg.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
@@ -1385,4 +1393,257 @@ async fn live_nano_both_true_isolation() {
     let backend = std::env::var("HELIOS_ROW14_NANO_ADDR")
         .expect("set HELIOS_ROW14_NANO_ADDR=host:port (trust auth)");
     run_nano_isolation(&backend, true, true, false).await;
+}
+
+#[cfg(feature = "multi-tenancy")]
+async fn fetch_resets_skipped(admin_addr: &str) -> u64 {
+    let mut sock = TcpStream::connect(admin_addr).await.expect("connect admin");
+    let req = format!(
+        "GET /metrics/prometheus HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"
+    );
+    sock.write_all(req.as_bytes()).await.expect("write http");
+    let mut resp = Vec::new();
+    sock.read_to_end(&mut resp).await.expect("read http");
+    let text = String::from_utf8_lossy(&resp);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("heliosdb_proxy_pool_resets_skipped_total ") {
+            return rest.trim().parse::<u64>().expect("parse resets_skipped");
+        }
+    }
+    panic!("heliosdb_proxy_pool_resets_skipped_total not found in:\n{text}");
+}
+
+#[cfg(feature = "multi-tenancy")]
+async fn run_mixed_pool_overrides_live(backend: &str, is_pg: bool) {
+    use heliosdb_proxy::config::{PoolModeOverrideConfig, TenantSpec};
+
+    let (host, port_s) = backend.rsplit_once(':').expect("host:port");
+    let port: u16 = port_s.parse().expect("port");
+    let listen_port = free_port();
+    let admin_port = free_port();
+
+    let mut node = NodeConfig::new(host, port);
+    node.role = NodeRole::Primary;
+    node.enabled = true;
+    node.name = Some("p1".into());
+
+    let mut cfg = ProxyConfig {
+        listen_address: format!("127.0.0.1:{listen_port}"),
+        admin_address: format!("127.0.0.1:{admin_port}"),
+        tr_enabled: false,
+        nodes: vec![node],
+        ..Default::default()
+    };
+    cfg.runtime.workers = 1;
+    cfg.pool.max_connections = 8;
+    cfg.pool_mode.mode = PoolingMode::Transaction;
+    cfg.pool_mode.max_pool_size = 2;
+    // Fail-closed global defaults.
+    cfg.pool_mode.reset_on_owner_change = false;
+    cfg.pool_mode.skip_clean_reset = false;
+    cfg.pool.test_on_acquire = false;
+    cfg.multi_tenancy.enabled = true;
+    cfg.multi_tenancy.identify_by = "application_name".into();
+    cfg.multi_tenancy.tenant_settings = vec![
+        TenantSpec {
+            id: "tenant_strict".into(),
+            // Explicitly strict even though a route rule below matches database="postgres".
+            reset_on_owner_change: Some(false),
+            skip_clean_reset: Some(false),
+            ..Default::default()
+        },
+        TenantSpec {
+            id: "tenant_fast_rooc".into(),
+            reset_on_owner_change: Some(true),
+            ..Default::default()
+        },
+        TenantSpec {
+            id: "tenant_route_skip".into(),
+            ..Default::default()
+        },
+    ];
+    cfg.pool_mode.overrides = vec![
+        PoolModeOverrideConfig {
+            name: "route-skip-clean".into(),
+            database: Some("postgres".into()),
+            user: Some("postgres".into()),
+            tenant: Some("tenant_route_skip".into()),
+            reset_on_owner_change: None,
+            skip_clean_reset: Some(true),
+        },
+        PoolModeOverrideConfig {
+            name: "fallback-db-rooc".into(),
+            database: Some("postgres".into()),
+            user: Some("postgres".into()),
+            tenant: None,
+            reset_on_owner_change: Some(true),
+            skip_clean_reset: None,
+        },
+    ];
+    cfg.validate().expect("validate mixed override config");
+
+    let listen_addr = cfg.listen_address.clone();
+    let admin_addr = cfg.admin_address.clone();
+    let server = ProxyServer::new(cfg).expect("new mixed proxy");
+    let jh = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    for _ in 0..80 {
+        if TcpStream::connect(&listen_addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Strict tenant ("tenant_strict") explicitly overrides fallback-db-rooc:
+    //    every transaction must reset (resets_skipped stays unchanged).
+    let mut s1 = WireClient::connect_with_params(
+        &listen_addr,
+        "postgres",
+        "postgres",
+        &[("application_name", "tenant_strict")],
+    )
+    .await;
+    let mut s2 = WireClient::connect_with_params(
+        &listen_addr,
+        "postgres",
+        "postgres",
+        &[("application_name", "tenant_strict")],
+    )
+    .await;
+    let skipped_0 = fetch_resets_skipped(&admin_addr).await;
+    for _ in 0..4 {
+        let r = s1.simple("SELECT 1").await;
+        assert!(r.error.is_none(), "strict s1 error: {:?}", r.error);
+        let r = s2.simple("SELECT 1").await;
+        assert!(r.error.is_none(), "strict s2 error: {:?}", r.error);
+    }
+    let skipped_after_strict = fetch_resets_skipped(&admin_addr).await;
+    assert_eq!(
+        skipped_after_strict, skipped_0,
+        "strict tenant unexpectedly skipped resets: {skipped_0} -> {skipped_after_strict}"
+    );
+    let pid_strict = if is_pg {
+        s1.simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string)
+    } else {
+        None
+    };
+
+    // 2. Relaxed tenant ("tenant_fast_rooc", reset_on_owner_change = true):
+    //    skips resets on clean same-owner prepared queries AND isolates dirty state,
+    //    AND uses a physically disjoint pool bucket from tenant_strict.
+    let mut f1 = WireClient::connect_with_params(
+        &listen_addr,
+        "postgres",
+        "postgres",
+        &[("application_name", "tenant_fast_rooc")],
+    )
+    .await;
+    let mut f2 = WireClient::connect_with_params(
+        &listen_addr,
+        "postgres",
+        "postgres",
+        &[("application_name", "tenant_fast_rooc")],
+    )
+    .await;
+    for _ in 0..4 {
+        let r = f1.extended("p_mix", "SELECT 'ok'", &[]).await;
+        assert_eq!(r.first_cell(), Some("ok"), "fast f1 error: {:?}", r.error);
+        let r = f2.extended("p_mix", "SELECT 'ok'", &[]).await;
+        assert_eq!(r.first_cell(), Some("ok"), "fast f2 error: {:?}", r.error);
+    }
+    let skipped_after_fast = fetch_resets_skipped(&admin_addr).await;
+    assert!(
+        skipped_after_fast > skipped_after_strict,
+        "tenant_fast_rooc did not skip resets: {skipped_after_strict} -> {skipped_after_fast}"
+    );
+    if is_pg {
+        let pid_fast = f1
+            .simple("SELECT pg_backend_pid()::text")
+            .await
+            .first_cell()
+            .map(str::to_string);
+        assert!(
+            pid_strict.is_some() && pid_fast.is_some() && pid_strict != pid_fast,
+            "strict and relaxed pools shared a backend PID! strict={pid_strict:?} fast={pid_fast:?}"
+        );
+    }
+    // Verify dirty state on fast tenant never leaks to either fast peer or strict tenant.
+    let r = f1.simple("SET search_path = custom_mixed_leak").await;
+    assert!(r.error.is_none(), "f1 set error: {:?}", r.error);
+    let r = f2.simple("SHOW search_path").await;
+    assert!(
+        !r.first_cell().unwrap_or("").contains("custom_mixed_leak"),
+        "dirty search_path leaked across fast clients: {:?}",
+        r.first_cell()
+    );
+    let r = s2.simple("SHOW search_path").await;
+    assert!(
+        !r.first_cell().unwrap_or("").contains("custom_mixed_leak"),
+        "dirty search_path leaked into strict tenant: {:?}",
+        r.first_cell()
+    );
+
+    // 3. Route override ("tenant_route_skip", skip_clean_reset = true via [[pool_mode.overrides]]):
+    //    skips resets on clean simple reads and resets dirty statements.
+    let mut r1 = WireClient::connect_with_params(
+        &listen_addr,
+        "postgres",
+        "postgres",
+        &[("application_name", "tenant_route_skip")],
+    )
+    .await;
+    let skipped_before_route = fetch_resets_skipped(&admin_addr).await;
+    for _ in 0..4 {
+        let r = r1.simple("SELECT 1").await;
+        assert!(r.error.is_none(), "route r1 error: {:?}", r.error);
+    }
+    let skipped_after_route = fetch_resets_skipped(&admin_addr).await;
+    assert!(
+        skipped_after_route > skipped_before_route,
+        "route skip_clean_reset override did not skip resets: {skipped_before_route} -> {skipped_after_route}"
+    );
+    let _ = r1.simple("SET search_path = route_dirty_ns").await;
+    let mut r2 = WireClient::connect_with_params(
+        &listen_addr,
+        "postgres",
+        "postgres",
+        &[("application_name", "tenant_route_skip")],
+    )
+    .await;
+    let chk = r2.simple("SHOW search_path").await;
+    assert!(
+        !chk.first_cell().unwrap_or("").contains("route_dirty_ns"),
+        "dirty search_path leaked under route skip_clean_reset: {:?}",
+        chk.first_cell()
+    );
+
+    s1.close_clean().await;
+    s2.close_clean().await;
+    f1.close_clean().await;
+    f2.close_clean().await;
+    r1.close_clean().await;
+    r2.close_clean().await;
+    jh.abort();
+}
+
+#[cfg(feature = "multi-tenancy")]
+#[tokio::test]
+#[ignore = "requires live PostgreSQL via HELIOS_ROW14_PG_ADDR=host:port"]
+async fn live_pg_mixed_pool_per_tenant_and_route_reset_overrides() {
+    let backend = std::env::var("HELIOS_ROW14_PG_ADDR")
+        .expect("set HELIOS_ROW14_PG_ADDR=host:port (trust auth)");
+    run_mixed_pool_overrides_live(&backend, true).await;
+}
+
+#[cfg(feature = "multi-tenancy")]
+#[tokio::test]
+#[ignore = "requires live HeliosDB-Nano via HELIOS_ROW14_NANO_ADDR=host:port"]
+async fn live_nano_mixed_pool_per_tenant_and_route_reset_overrides() {
+    let backend = std::env::var("HELIOS_ROW14_NANO_ADDR")
+        .expect("set HELIOS_ROW14_NANO_ADDR=host:port (trust auth)");
+    run_mixed_pool_overrides_live(&backend, false).await;
 }

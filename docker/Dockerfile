@@ -32,7 +32,7 @@ RUN cargo build --release \
 # =============================================================================
 FROM debian:bookworm-slim
 
-ARG VERSION=4.1.0
+ARG VERSION=4.2.0
 ARG REVISION=unknown
 ARG CREATED=unknown
 

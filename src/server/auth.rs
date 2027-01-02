@@ -1050,6 +1050,7 @@ impl ProxyServer {
             Self::finalize_session_startup_vars(
                 session,
                 state,
+                config,
                 &effective_params,
                 startup_min_lsn,
                 #[cfg(feature = "wasm-plugins")]
@@ -1285,6 +1286,7 @@ impl ProxyServer {
         Self::finalize_session_startup_vars(
             session,
             state,
+            config,
             params,
             startup_min_lsn,
             #[cfg(feature = "wasm-plugins")]
@@ -1298,6 +1300,7 @@ impl ProxyServer {
     async fn finalize_session_startup_vars(
         session: &Arc<ClientSession>,
         state: &Arc<ServerState>,
+        config: &ProxyConfig,
         params: &HashMap<String, String>,
         startup_min_lsn: Option<u64>,
         #[cfg(feature = "wasm-plugins")] client_params: &HashMap<String, String>,
@@ -1330,7 +1333,19 @@ impl ProxyServer {
                     let _ = write!(suffix, "\0{settings:016x}");
                 }
                 let _ = session.startup_pool_suffix.set(suffix);
+                // Resolve effective per-session reset policy fail-closed from
+                // verified tenant > first matching route override > global.
+                let tenant_id = session.tenant.get().map(|p| p.id());
+                let (rooc, scr) = config.pool_mode.effective_reset_policy(
+                    &config.multi_tenancy,
+                    database,
+                    user,
+                    tenant_id,
+                );
+                session.set_reset_policy(rooc, scr);
             }
+            #[cfg(not(feature = "pool-modes"))]
+            let _ = config;
         }
         if let Some(min_lsn) = startup_min_lsn {
             session

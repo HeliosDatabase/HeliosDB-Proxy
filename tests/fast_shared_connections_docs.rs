@@ -29,6 +29,8 @@ fn fast_shared_connections_docs_match_defaults_and_stats_fields() {
     assert!(recipe.contains("resets_skipped_total"));
     assert!(recipe.contains("parked_total"));
     assert!(recipe.contains("two HeliosProxy instances"));
+    assert!(recipe.contains("[[pool_mode.overrides]]"));
+    assert!(recipe.contains("[[multi_tenancy.tenant_settings]]"));
     // Every documented server-side bypass mechanism must be called out honestly.
     for mech in [
         "trigger",

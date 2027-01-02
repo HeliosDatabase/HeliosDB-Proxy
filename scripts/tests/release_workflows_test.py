@@ -222,6 +222,26 @@ class Workflows(unittest.TestCase):
         for name in ("Dockerfile", "Dockerfile.binary"):
             self.assertIn(label, (REPO / "docker" / name).read_text())
 
+    def test_live_sharding_ha_workflow_covers_pg_nano_and_drivers(self):
+        text = workflow("live-sharding-ha")
+        for trigger in ("schedule:", "workflow_dispatch:", "release:"):
+            self.assertIn(trigger, text)
+        for script in scripts("live-sharding-ha"):
+            self.assertNotRegex(script, r"\$\{\{\s*(inputs|github|env)\b")
+        for required in (
+            "sharding_battery",
+            "sharding_auto_family_live",
+            "row14_live_isolation",
+            "commit_outcome_token",
+            "sharding_wave2_handover",
+            "sharding-nano-handover-soak.sh",
+            "sharding-real-drivers.sh",
+            "drivers-orm-matrix.sh",
+            "heliosdb-nano:5.6.1",
+            "postgres:18.4-bookworm",
+        ):
+            self.assertIn(required, text, f"live-sharding-ha.yml missing {required}")
+
 
 if __name__ == "__main__":
     unittest.main()
